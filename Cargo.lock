@@ -831,6 +831,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "conwrt-agent-proto",
+ "conwrt-blankdl",
  "conwrt-core",
  "conwrt-image",
  "conwrt-local-std",

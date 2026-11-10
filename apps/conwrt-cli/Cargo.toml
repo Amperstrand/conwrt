@@ -28,6 +28,9 @@ conwrt-serial = { path = "../../crates/conwrt-serial" }
 conwrt-maas = { path = "../../crates/conwrt-maas" }
 conwrt-protocols = { path = "../../crates/conwrt-protocols" }
 conwrt-zycast = { path = "../../crates/conwrt-zycast" }
+conwrt-blankdl = { path = "../../crates/conwrt-blankdl" }
+conwrt-protocols = { path = "../../crates/conwrt-protocols", default-features = false, features = ["std"] }
+sha2 = "0.10"
 conwrt-probe-core = { path = "../../crates/conwrt-probe-core" }
 conwrt-profiles = { path = "../../crates/conwrt-profiles", features = ["toml"] }
 conwrt-provision = { path = "../../crates/conwrt-provision" }
