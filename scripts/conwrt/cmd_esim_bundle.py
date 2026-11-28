@@ -146,11 +146,17 @@ def _scp_and_install(image_ip: str, artifact: str,
     Bench-standard SSH options: the router's host key is regenerated
     on every initramfs boot, so strict host-key verification always
     fails on a freshly flashed unit (observed live: the first push
-    of the r1+ bundle died to 'Host key verification failed')."""
+    of the r1+ bundle died to 'Host key verification failed').
+
+    IPv6 targets (with or without a %zone) need the bracketed scp form:
+    scp treats bare-v6 colons as its host:path separator ('Could not
+    resolve hostname fe80' — observed live pushing to the v6 door)."""
+    scp_target = (f"root@[{image_ip}]" if ":" in image_ip
+                  else f"root@{image_ip}")
     remote_name = os.path.basename(artifact)
     scp = subprocess.run(
         ["scp", "-O", *_SSH_OPTS, artifact,
-         f"root@{image_ip}:/tmp/{remote_name}"],
+         f"{scp_target}:/tmp/{remote_name}"],
         capture_output=True, text=True, timeout=timeout, check=False)
     if scp.returncode != 0:
         return scp.returncode, f"scp failed: {scp.stderr.strip()[:200]}"
