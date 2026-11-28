@@ -40,6 +40,11 @@ must cover the MAC-HASH source subnets (10/8 — the profile's first-boot
 LAN is 10.<mac-hash>.x.1, not 192.168.1.x), and UDP 514 sends silently
 fail until the target's ARP entry is warm.
 
+Wire-verified bench-wide (2026-11-28): the bench SWITCH (rtl838x, also a
+DSA stack) is the same mute class — its "netconsole markers" also arrived
+via its syslog forwarder. Netconsole is mute on BOTH live bench devices;
+the logd→logread forwarder is the kernel-line path everywhere here.
+
 The WORKING kernel-line path on this bench: the logd→logread forwarder
 (`uci set system.@system[0].log_ip=<host>; uci set ...log_port='514';
 uci commit system; /etc/init.d/log restart`) — logd reads /dev/kmsg, so
