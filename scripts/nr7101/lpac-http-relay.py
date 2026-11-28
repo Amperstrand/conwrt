@@ -186,11 +186,13 @@ def main():
     )
     p = subprocess.Popen(SSH + [remote], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+    assert p.stdout is not None and p.stderr is not None and p.stdin is not None
 
     # Drain stderr on a thread: the router's stderr carries lpac's diagnostics
     # (AT_DEBUG, ES10B_RX), and piping it without draining would deadlock once
     # the pipe buffer fills.
     import threading
+
     def _drain(stream):
         for ln in stream:
             sys.stderr.write(ln)
