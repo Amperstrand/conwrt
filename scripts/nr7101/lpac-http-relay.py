@@ -60,7 +60,6 @@ HTTP_LOG = os.environ.get("LPAC_RELAY_LOG", "http-exchange.log")
 
 def _spki_sha256(der):
     """SPKI digest of a DER cert via openssl (avoids a cryptography dependency)."""
-    import hashlib
     p = subprocess.run(["openssl", "x509", "-inform", "der", "-pubkey", "-noout"],
                        input=der, capture_output=True)
     if p.returncode != 0:
