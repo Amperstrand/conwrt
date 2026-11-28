@@ -255,7 +255,9 @@ def stage_esim(args: argparse.Namespace) -> StageReport:
     # Check: can we SSH to the unit, and is lpac present there?
     ssh_target = getattr(args, "unit", None) or "root@192.168.5.1"
     rc_ssh, out_ssh = _run(["sh", "-c",
-        f"ssh -o ConnectTimeout=5 -o BatchMode=yes {ssh_target} "
+        f"ssh -o ConnectTimeout=5 -o BatchMode=yes "
+            f"-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+            f"{ssh_target} "
         f"'command -v lpac' 2>/dev/null"])
     if rc_ssh == 0 and "lpac" in (out_ssh or ""):
         # lpac on the router: check the HTTP path
@@ -264,7 +266,9 @@ def stage_esim(args: argparse.Namespace) -> StageReport:
         g.ok = True
         g.detail = f"lpac on-router at {ssh_target}; HTTP leg: "
         rc_http, out_http = _run(["sh", "-c",
-            f"ssh -o ConnectTimeout=5 -o BatchMode=yes {ssh_target} "
+            f"ssh -o ConnectTimeout=5 -o BatchMode=yes "
+            f"-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+            f"{ssh_target} "
             f"'command -v curl' 2>/dev/null"])
         if rc_http == 0 and "curl" in (out_http or ""):
             g.detail += "curl on-router (full on-router path)"
