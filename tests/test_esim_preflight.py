@@ -138,6 +138,19 @@ class TestConfigureStage:
         rep = fp.stage_configure(self._args())
         assert rep.gates[1].ok is False
 
+    def test_unit_with_root_prefix_normalizes(self, stub_run):
+        # --unit "root@<v6>": the door must normalize to the bare host or
+        # the ping target becomes "root@fe80::..." (invalid) and the ssh
+        # gets "root@root@fe80::..." (login fail). Found live on the
+        # stage-2 unit (2026-11-28).
+        stub_run.canned["ping -c2"] = (0, "alive")
+        stub_run.canned["ssh"] = (0, "zyxel,nr7101\n78:c5:7d:13:91:9c")
+        rep = fp.stage_configure(
+            self._args(unit="root@fe80::7ac5:7dff:fe13:919c%enp2s0.999"))
+        assert rep.gates[0].ok is True
+        assert "root@" not in rep.gates[0].detail
+        assert rep.gates[1].ok is True
+
     def test_preset_render_gate(self, stub_run):
         stub_run.canned["profile"] = (0, "PLAN: 7 steps")
         rep = fp.stage_configure(self._args(preset="ddns"))

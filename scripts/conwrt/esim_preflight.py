@@ -168,7 +168,11 @@ def stage_flash(args: argparse.Namespace) -> StageReport:
 
 def stage_configure(args: argparse.Namespace) -> StageReport:
     rep = StageReport(stage="configure")
-    door = args.unit or ""
+    # --unit accepts "root@<host>"; the gates use the door as BOTH a ping
+    # target and (with root@ re-added) an ssh target — normalize to the bare
+    # host or the ping gets "root@fe80::..." (invalid) and the ssh gets
+    # "root@root@fe80::..." (login fail). Found live against the stage-2 unit.
+    door = (args.unit or "").removeprefix("root@")
     if not door and args.specimen_mac:
         door = derive_v6(args.specimen_mac)
         if args.staging_iface:
