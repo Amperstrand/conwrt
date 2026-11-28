@@ -186,7 +186,11 @@ def main():
     )
     p = subprocess.Popen(SSH + [remote], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
-    assert p.stdout is not None and p.stderr is not None and p.stdin is not None
+
+    # All three pipes are requested explicitly above, so they are never None;
+    # bind them once and assert so the type checker agrees.
+    assert p.stdin is not None and p.stdout is not None and p.stderr is not None
+    p_in, p_out, p_err = p.stdin, p.stdout, p.stderr
 
     # Drain stderr on a thread: the router's stderr carries lpac's diagnostics
     # (AT_DEBUG, ES10B_RX), and piping it without draining would deadlock once
@@ -197,10 +201,11 @@ def main():
         for ln in stream:
             sys.stderr.write(ln)
         sys.stderr.flush()
-    _t = threading.Thread(target=_drain, args=(p.stderr,), daemon=True)
+
+    _t = threading.Thread(target=_drain, args=(p_err,), daemon=True)
     _t.start()
 
-    for line in p.stdout:
+    for line in p_out:
         line = line.strip()
         if not line:
             continue
@@ -211,8 +216,8 @@ def main():
             continue
         if msg.get("type") == "http":
             rep = do_http(msg.get("payload") or {})
-            p.stdin.write(json.dumps(rep) + "\n")
-            p.stdin.flush()
+            p_in.write(json.dumps(rep) + "\n")
+            p_in.flush()
         else:
             print(json.dumps(msg), flush=True)   # progress/lpa results
     p.wait()
