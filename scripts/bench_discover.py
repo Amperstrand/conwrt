@@ -40,6 +40,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from conwrt.sshbench import ssh_opts
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_INVENTORY = REPO_ROOT / "data" / "inventory.jsonl"
@@ -255,7 +256,7 @@ def build_ladder(ctx: DiscoverContext) -> list[Hypothesis]:
 
 def ssh_probe_host(probe_host: str, command: str, timeout: int = 120) -> tuple[int, str]:
     proc = subprocess.run(
-        ["ssh", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes", probe_host, command],
+        ["ssh", *ssh_opts(timeout=10, batch=True), probe_host, command],
         capture_output=True, text=True, timeout=timeout,
     )
     return proc.returncode, (proc.stdout + proc.stderr).strip()
