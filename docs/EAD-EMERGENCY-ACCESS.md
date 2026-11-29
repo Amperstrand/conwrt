@@ -109,6 +109,30 @@ Gotchas that will cost an hour each if skipped:
   and a truncated hash locks dropbear for every auth method including
   keys (total lockout, no error names it). Push a file and sed from it.
 
+## Persistent deployment (the field shape, proven 2026-11-28)
+
+On a flash-rooted unit the door stops being a per-boot ritual and becomes
+a service that survives power cycles with zero re-arming. The proven
+recipe (both cold cycles: daemon auto-starts, hash persists, doors
+survive, full `uid=0` cycle each time):
+
+- **Daemon**: `/usr/sbin/ead` (the clean build, sha256 `4df524da…`) +
+  `/etc/init.d/ead-bench` — the classic detached start
+  (`setsid /usr/sbin/ead -d lan -B -p /etc/shadow &`), enabled. procd
+  cannot supervise the `-B` fork pair; do not try.
+- **The hash**: MD5-crypt in `/etc/shadow` (the uci system password
+  does NOT feed ead). Transfer the shadow line by **stdin**
+  (`cat hashfile | ssh root@… 'cat > /tmp/s; sed -i …'`) — the v6 scp
+  bracket form fails silently and the hash never lands.
+- **The LAN netmask**: if the profile's ASU defaults wrote `ipaddr`
+  with no netmask, netifd defaults to /32 and every off-subnet target
+  (the syslog forwarder's, the relay's) silently fails to route. Set
+  `network.lan.netmask` explicitly.
+- **The forwarder target**: point `system.log_ip` at a host address ON
+  THE UNIT'S OWN SUBNET (for the mac-hash LANs, the host's
+  10.<mac-hash>.2 vantage address) — a cross-subnet target dies
+  silently, and the first sends drop until the ARP entry is warm.
+
 ## Where the full procedure lives
 
 The step-by-step bring-up, the diagnostic ladder (where a drop dies),
