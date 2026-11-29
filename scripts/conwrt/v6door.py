@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import subprocess
 from dataclasses import dataclass
+from conwrt.sshbench import ssh_opts
 
 
 def derive_linklocal(mac: str) -> str:
@@ -69,7 +70,7 @@ class SwitchDoor(Door):
             f"{_shquote(cmd)} </dev/null 2>&1 | grep -v Caution"
         )
         proc = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+            ["ssh", *ssh_opts(timeout=8, batch=True),
              f"root@{self.switch}", remote],
             capture_output=True, text=True, timeout=timeout + 15,
         )
@@ -84,8 +85,7 @@ class LocalDoor(Door):
     def run(self, cmd: str, timeout: int = 30) -> DoorResult:
         target = f"root@{derive_linklocal(self.mac)}%{self.iface}"
         proc = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            ["ssh", *ssh_opts(timeout=8, batch=True),
              target, cmd],
             capture_output=True, text=True, timeout=timeout,
         )
@@ -101,7 +101,7 @@ def probe_alive(switch: str, vlan: int, mac: str, timeout: int = 10) -> bool:
     """Ping the derived link-local from the on-link switch."""
     target = derive_linklocal(mac)
     proc = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+        ["ssh", *ssh_opts(timeout=8, batch=True),
          f"root@{switch}", f"ping -c 1 -W {timeout} {target}"],
         capture_output=True, text=True, timeout=timeout + 15,
     )
