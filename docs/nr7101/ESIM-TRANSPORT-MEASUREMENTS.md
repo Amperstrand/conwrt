@@ -72,7 +72,7 @@ throughout.
 | Short-form APDUs up to 255 bytes accepted | sizes 21/32/64/128/192/255 all accepted, card answered `6A82`/`02029000` |
 | Extended-length APDUs rejected | every size 255..2048 with `00 A4 04 00 00 LL LL` -> modem `ERROR`, no card response |
 | No inter-APDU pacing needed | 20 consecutive 127-byte APDUs at zero delay: 20/20 accepted; spaced control 0/4 failures |
-| lpac's default ISD-R AID is correct | `A0000005591010100FFFFFFFF8900000100` opened the channel twice in a row |
+| lpac's default ISD-R AID is correct | `A0000005591010FFFFFFFF8900000100` (as in both probes' code) opened the channel twice in a row |
 
 Two of those rows cost a false conclusion first: extended-length APDUs appeared
 to "prove" a 255-byte cap, and a hand-written APDU literal claimed `Lc=122`
