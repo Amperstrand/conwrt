@@ -1,0 +1,62 @@
+#!/bin/sh /etc/rc.common
+# conwrt-self-install — #910: stage-1 fetches and installs the real image.
+#
+# Baked into the zycast'd initramfs by `conwrt initramfs-bake
+# --self-install <url> --self-install-sha256 <sha>`. The operator flow
+# collapses to: run the zycast sender, power the unit, wait.
+#
+# Safety contract (#910): the sha256 pin means a wrong, missing, or
+# tampered image leaves the unit as a NORMAL stage-1 (reachable,
+# recoverable, nothing bricked). The only unconditional act is
+# `sysupgrade -n` on a VERIFIED image.
+#
+# Runs once per ramdisk boot (marker-guarded); START=99 = after the
+# network, so no boot-time blocking wait for interfaces.
+
+START=99
+STOP=90
+
+SELF_URL="__SELF_URL__"
+SELF_SHA256="__SELF_SHA256__"
+IMAGE=/tmp/conwrt-self-install.bin
+MARKER=/tmp/conwrt-self-install.attempted
+TRIES=3
+
+boot() {
+    [ -n "$SELF_URL" ] || return 0
+    [ -e "$MARKER" ] && return 0
+    : > "$MARKER"
+
+    log() { logger -t conwrt-self-install "$*"; }
+
+    log "start: url=$SELF_URL sha256=$SELF_SHA256"
+
+    i=1
+    while [ $i -le $TRIES ]; do
+        if wget -q -O "$IMAGE" "$SELF_URL"; then
+            log "fetched: $(wc -c < "$IMAGE") bytes (try $i)"
+            break
+        fi
+        log "fetch failed (try $i/$TRIES)"
+        i=$((i + 1))
+        sleep $((i * 10))
+    done
+    if [ ! -s "$IMAGE" ]; then
+        log "ABORT: image unfetchable after $TRIES tries — staying stage-1 (recoverable)"
+        return 0
+    fi
+
+    got=$(sha256sum "$IMAGE" | cut -d' ' -f1)
+    if [ "$got" != "$SELF_SHA256" ]; then
+        log "ABORT: sha mismatch (want $SELF_SHA256 got $got) — staying stage-1, REFUSING unverified image"
+        rm -f "$IMAGE"
+        return 0
+    fi
+    log "sha verified — installing (sysupgrade -n)"
+
+    # Detached: the upgrade tears down every process including this one
+    setsid sysupgrade -n "$IMAGE" >/dev/null 2>&1 &
+    log "sysupgrade issued — the next boot is the permanent image"
+}
+
+start() { boot; }
