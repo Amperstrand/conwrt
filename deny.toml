@@ -12,13 +12,12 @@ ignore = [
     # maintained 0.4.x drop-in. Revisit if time ships a fork adopted
     # by the ecosystem.
     "RUSTSEC-2026-0543",
-    # (2026-11-17) lane bring-up: rsa 0.10.0-rc.18 Marvin Attack
-    # (RUSTSEC-2023-0071, timing sidechannel in PKCS#1 v1.5 decryption).
-    # Fix is released rsa >= 0.10.0 which does not exist on crates.io —
-    # only the rc line does — and russh 0.65.1 (conwrt-local-std) pins
-    # that rc line. No in-range `--precise` target. Revisit when russh
-    # ships with released rsa 0.10.x (or ssh-key does).
-    "RUSTSEC-2023-0071",
+    # (2026-11-29) rebase note: RUSTSEC-2023-0071 (rsa Marvin Attack) was
+    # ignored here because russh 0.65.1 pinned rsa 0.10.0-rc.18 with no
+    # in-range fix. master's d55ac87b (#825) moved russh to 0.65.4 with
+    # released rsa 0.10.0, clearing the advisory — ignore DROPPED in the
+    # rebase so a future regression to the rc line hard-fails instead of
+    # being silently masked.
     # (2026-11-17) lane bring-up: atomic-polyfill unmaintained
     # (RUSTSEC-2023-0089): via heapless 0.7.17 <- postcard 1.1.x
     # (conwrt-agent-proto agent protocol). No safe upgrade inside
