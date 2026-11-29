@@ -34,7 +34,8 @@ from profile.overlay import _validate_lan_ip  # noqa: E402
 
 
 def bake(model_id: str, out_dir: Path, *, ssh_key_path: str | None = None,
-         hostname: str = "", lan_ip: str = "") -> Path:
+         hostname: str = "", lan_ip: str = "",
+         self_install_url: str = "", self_install_sha256: str = "") -> Path:
     """Write the overlay tree; returns the files/ root."""
     model = resolve_model_any(model_id)
     if model is None:
@@ -73,8 +74,43 @@ def bake(model_id: str, out_dir: Path, *, ssh_key_path: str | None = None,
     files_root.mkdir(parents=True, exist_ok=True)
     (files_root / "99-conwrt-identity").write_text(fragment + "\n")
 
+    if self_install_url:
+        if not self_install_sha256:
+            raise ValueError(
+                "--self-install needs --self-install-sha256: the pin is the "
+                "entire safety contract (an unpinned installer would flash "
+                "whatever the server serves)")
+        _emit_self_install(out_dir, self_install_url, self_install_sha256)
+
     (out_dir / "README-build.md").write_text(_build_recipe(model, lan_ip))
     return out_dir / "files"
+
+
+def _emit_self_install(out_dir: Path, url: str, sha256: str) -> None:
+    """Emit the #910 self-installer init script (post-network, one-shot).
+
+    Not a uci-default: the installer must wait for the network and act
+    AFTER it — uci-defaults run in preinit and would block boot. The
+    init.d shape (START=99) plus the enable symlink makes it fire once
+    per ramdisk boot, after the network, with the marker guarding
+    re-entry within a boot."""
+    import re
+    tpl = Path(__file__).parent / "templates" / "self-install.initd"
+    body = tpl.read_text()
+    for placeholder, value in (("__SELF_URL__", url), ("__SELF_SHA256__", sha256)):
+        # the values are operator-supplied constants, not shell metarisk:
+        # validate shape so a crafted value cannot escape the double quotes
+        if not re.fullmatch(r"[A-Za-z0-9:/._?=&-]+", value):
+            raise ValueError(
+                f"self-install value not a safe literal: {value!r}")
+        body = body.replace(placeholder, value)
+    initd = out_dir / "files" / "etc" / "init.d" / "conwrt-self-install"
+    initd.parent.mkdir(parents=True, exist_ok=True)
+    initd.write_text(body)
+    initd.chmod(0o755)
+    rc = out_dir / "files" / "etc" / "rc.d" / "S99conwrt-self-install"
+    rc.parent.mkdir(parents=True, exist_ok=True)
+    rc.symlink_to("../init.d/conwrt-self-install")
 
 
 def _build_recipe(model: dict, lan_ip: str) -> str:
@@ -122,7 +158,9 @@ def cmd_initramfs_bake(args: argparse.Namespace) -> int:
         files_root = bake(
             args.model_id, Path(args.out),
             ssh_key_path=args.ssh_key, hostname=args.hostname,
-            lan_ip=args.lan_ip)
+            lan_ip=args.lan_ip,
+            self_install_url=args.self_install,
+            self_install_sha256=args.self_install_sha256)
     except ValueError as exc:
         print(f"initramfs-bake: {exc}", file=sys.stderr)
         return 1
@@ -143,6 +181,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hostname", default="", help="stage-1 hostname")
     p.add_argument("--lan-ip", default="",
                    help="static stage-1 LAN IP (default: profile config)")
+    p.add_argument("--self-install", default="", metavar="URL",
+                   help="bake the #910 self-installer: stage-1 fetches URL "
+                        "and runs sysupgrade -n on it autonomously")
+    p.add_argument("--self-install-sha256", default="", metavar="SHA",
+                   help="the pinned sha256 of the self-install image (the "
+                        "safety contract — required with --self-install)")
     return p
 
 
