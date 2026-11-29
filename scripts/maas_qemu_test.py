@@ -15,6 +15,7 @@ Usage:
 """
 
 from __future__ import annotations
+from conwrt.sshbench import ssh_opts
 
 import argparse
 import subprocess
@@ -74,7 +75,7 @@ def build_qemu_cmd(bridge: str, kvm: bool, memory_mb: int, cpus: int) -> list[st
 def check_ssh_to_maas(maas_ip: str = "10.50.0.5") -> bool:
     """Quick SSH check to the MAAS host."""
     r = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+        ["ssh", *ssh_opts(timeout=5, batch=True),
          f"ubuntu@{maas_ip}", "echo ok"],
         capture_output=True, text=True, timeout=10
     )
@@ -84,7 +85,7 @@ def check_ssh_to_maas(maas_ip: str = "10.50.0.5") -> bool:
 def query_maas_machines(maas_ip: str = "10.50.0.5") -> int:
     """Query MAAS for machine count via the API."""
     r = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+        ["ssh", *ssh_opts(timeout=10, batch=True),
          f"ubuntu@{maas_ip}",
          "sudo maas apikey --username admin 2>/dev/null | xargs -I{} "
          "maas login admin http://localhost:5240/MAAS {} >/dev/null 2>&1; "
