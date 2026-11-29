@@ -37,5 +37,13 @@ jobs:
           toolchain: 1.99.0
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-deny
-        run: cargo install cargo-deny
+        # Pinned (issue #898): an unpinned install floated 0.20.2 -> 0.22.2
+        # mid-November and silently changed the lane's semantics — 0.22
+        # stopped surfacing unmaintained informational advisories entirely
+        # (the deny.toml ignore entries went inert as "not encountered"
+        # warnings, no red build ever fired). Same rationale as the
+        # toolchain pin in rust-toolchain.toml: bump DELIBERATELY, with the
+        # cargo-deny changelog checked for advisory-handling and config
+        # schema changes (e.g. the removed [advisories] unmaintained field).
+        run: cargo install cargo-deny --version 0.22.2 --locked
       - run: cargo deny check
