@@ -17,6 +17,7 @@ readback gates; automated execution lands with the next revision.
 from __future__ import annotations
 import argparse, os, ipaddress, re, subprocess, sys
 from pathlib import Path
+from conwrt.sshbench import ssh_opts
 
 import yaml
 
@@ -31,7 +32,7 @@ def load(device: str) -> tuple[dict, dict]:
 
 
 def ssh(host: str, cmd: str, timeout: int = 30) -> str:
-    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+    r = subprocess.run(["ssh", *ssh_opts(timeout=8, batch=True),
                         f"root@{host}", cmd], capture_output=True, text=True, timeout=timeout)
     return r.stdout.strip()
 
