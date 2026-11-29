@@ -42,7 +42,8 @@ Two properties that make it trustworthy:
   in ~1 s with a *decoded* error (`initialise_secure_channel`) rather than
   `unknown,unknown`. The `unknown,unknown` string is lpac conflating "card
   returned an unmapped code" with "response did not parse"
-  (upstream `estkme-group/lpac#866`).
+  (tracked here as #866; the upstream counterpart is
+  `estkme-group/lpac#474`).
 - **It cannot poison an order.** The `err:` path's cancel is gated on
   `bpp_file == NULL`. Offline replays have no ES9+ session to cancel.
 
@@ -103,7 +104,7 @@ instrument instead of a card.
 
 - **`profile download -h` hangs and initialises the eUICC.** Do not use `-h` to
   check a build; use `strings -a <bin> | grep` for the usage text
-  (`estkme-group/lpac#857`).
+  (`estkme-group/lpac#478`, tracked here as #857).
 - **`busybox` has no `timeout` and no `pkill` on 25.12.x.** Self-manage the
   watchdog with `setsid` + a `kill -0` loop, and note `pgrep -f <name>` matches
   its own shell — an apparent leftover process may be the probe itself.
