@@ -249,8 +249,8 @@ mod magic_gate_tests {
         assert!(r.is_err(), "tar must be refused");
         let msg = r.unwrap_err();
         assert!(
-            msg.contains("RAS magic"),
-            "message should name the check: {msg}"
+            msg.contains("sysupgrade tar") && msg.contains("two"),
+            "the tar refusal must teach the two-region reality: {msg}"
         );
     }
 
@@ -415,8 +415,8 @@ mod validate_mode_tests {
         tmp.write_all(b"\x1f\x8b garbage gzip").unwrap();
         let mut a = args("/dev/null", false);
         a.validate = true;
-        // reading /dev/null yields empty -> magic gate refuses
+        // reading /dev/null yields empty -> the TooShort refusal
         let err = inner(a).expect_err("empty image must be refused");
-        assert!(err.contains("RAS magic"));
+        assert!(err.contains("shorter than 4 bytes"), "got: {err}");
     }
 }
