@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import subprocess
 from dataclasses import dataclass
-from scripts.conwrt.sshbench import ssh_opts
+from conwrt.sshbench import ssh_opts
 
 
 def derive_linklocal(mac: str) -> str:

@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from scripts.conwrt.sshbench import BENCH_SSH_OPTS, scp_user_at, ssh_opts
+from conwrt.sshbench import BENCH_SSH_OPTS, scp_user_at, ssh_opts
 
 
 class TestSshOpts:
