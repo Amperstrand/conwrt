@@ -91,37 +91,16 @@ fn inner(a: ZycastArgs) -> Result<ExitCode, String> {
         .parse()
         .map_err(|e| format!("bad group address: {e}"))?;
     let image = std::fs::read(&a.image).map_err(|e| format!("read image: {e}"))?;
-    // Payload magic gate: kernel-slot flashes must be ZyXEL RAS images
-    // (0x8380_0000). A sysupgrade tar container ("sysu…"), a squashfs, or any
-    // stray file flashed raw into a bootloader slot is a brick. Found live:
-    // the Rust CLI happily accepted an ASU sysupgrade .bin as "type=ras"
-    // (that field is the PARTITION selector, not a format check).
-    if matches!(ty, ImageType::Ras | ImageType::Backup) && !a.allow_raw {
-        // Magic per the RE'd flash-commit gate (conwrt-bench
-        // docs/research/2026-11-10-zloader-re-findings.md §2 [P]):
-        // firmware 0x30524448 / bootloader 0x34524448 — which the REAL
-        // NR7101 images store LE-loaded as file bytes "0RDH"/"4RDH"
-        // (verified against the stock 25.12.6 image, sha b4b6c10a…,
-        // #836/#847). The ASCII "HDR0"/"HDR4" spellings are kept for
-        // synthetic/legacy payloads, as is the 83 80 00 00 constant from
-        // a different ZyXEL family.
-        const RAS_MAGICS: [[u8; 4]; 5] = [
-            *b"HDR0",
-            *b"HDR4",
-            *b"0RDH", // 0x30524448 LE-stored — real firmware images
-            *b"4RDH", // 0x34524448 LE-stored — real bootloader images
-            [0x83, 0x80, 0x00, 0x00],
-        ];
-        if image.len() < 4 || !RAS_MAGICS.iter().any(|m| image.starts_with(m)) {
-            return Err(
-                "refusing to send: payload does not carry a ZyXEL RAS magic \
-                 (HDR0/HDR4; or 83 80 00 00 legacy). Kernel-slot multicast of a non-RAS \
-                 file (tar/sysupgrade container, squashfs, arbitrary data) bricks every \
-                 listening unit. If this is a deliberate raw research payload, re-run \
-                 with --allow-raw."
-                    .into(),
-            );
-        }
+    // Payload magic gate (extracted to conwrt-protocols 2026-11-29 so the
+    // fixture tests can pin it — the #782/#847 lesson: the format question
+    // is answered offline, before any unit spends a listen window).
+    if let Err(e) = conwrt_zycast::protocol::validate_payload(&image, ty, a.allow_raw) {
+        return Err(format!(
+            "refusing to send: {e}. Kernel-slot multicast of a non-RAS \
+             file (tar/sysupgrade container, squashfs, arbitrary data) bricks \
+             every listening unit. If this is a deliberate raw research \
+             payload, re-run with --allow-raw."
+        ));
     }
     enforce_flash_mutex()?;
     if a.delay_ms < 10 {
@@ -270,8 +249,8 @@ mod magic_gate_tests {
         assert!(r.is_err(), "tar must be refused");
         let msg = r.unwrap_err();
         assert!(
-            msg.contains("RAS magic"),
-            "message should name the check: {msg}"
+            msg.contains("sysupgrade tar") && msg.contains("two"),
+            "the tar refusal must teach the two-region reality: {msg}"
         );
     }
 
@@ -436,8 +415,8 @@ mod validate_mode_tests {
         tmp.write_all(b"\x1f\x8b garbage gzip").unwrap();
         let mut a = args("/dev/null", false);
         a.validate = true;
-        // reading /dev/null yields empty -> magic gate refuses
+        // reading /dev/null yields empty -> the TooShort refusal
         let err = inner(a).expect_err("empty image must be refused");
-        assert!(err.contains("RAS magic"));
+        assert!(err.contains("shorter than 4 bytes"), "got: {err}");
     }
 }
