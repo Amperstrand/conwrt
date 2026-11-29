@@ -354,6 +354,7 @@ def build_plan(
     lan_ip: str = "",
     hostname_pattern: str = "",
     model_id: str = "",
+    self_install: Optional[dict] = None,
 ) -> ProfilePlan:
     """Build an ordered profile plan from operator config."""
     caps = list(model_capabilities or [])
@@ -733,6 +734,28 @@ def build_plan(
             kind=StepKind.TOFB,
             label="TOFB first-boot enrollment service (opt-in)",
             firstboot_script=_tofb_firstboot(),
+            include_in_post_install=False,
+        ))
+
+    if self_install:
+        # #910: the one-touch provisioner step — terminal, firstboot-only,
+        # guarded (board-match / no-retry / bounded wait / sha-verify).
+        # The parameters are the operator's declaration: which board this
+        # image may self-flash, which server serves stage-2, and the
+        # pinned digest the flash gate checks.
+        from .self_install import self_install_script
+
+        steps.append(ProfileStep(
+            kind=StepKind.SELF_INSTALL,
+            label=(
+                f"Self-install stage-2 from {self_install['server']} "
+                f"(board {self_install['board']}, sha {self_install['sha256'][:12]}…)"
+            ),
+            firstboot_script=self_install_script(
+                board=self_install["board"],
+                server=self_install["server"],
+                sha256=self_install["sha256"],
+            ),
             include_in_post_install=False,
         ))
 
