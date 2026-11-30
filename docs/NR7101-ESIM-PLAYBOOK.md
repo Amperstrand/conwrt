@@ -381,3 +381,25 @@ the `tmo` tool (conwrt #913) is the right shape for images without `timeout`.
   #865/#862 (the lpac bug closures), #921 (the mbedTLS/ECDSA species
   finding), #923 (the ubus IMEI path)
 - The fork's release notes (this build's exact contents)
+
+## The data-line accounting observation points (species-level, 2026-11-30)
+
+For studying how the provider's data accounting compares with reality, the
+NR7101 exposes these independent ledgers (the design is that each isolates
+a different drift source):
+
+- **A**: the vendor's quota API — the provider's CDR accounting (lags ~1 h)
+- **B**: `wwand0` (the netifd device) — the OS's demuxed IP byte counters
+- **B′**: `wwan0` (the raw QMAP parent) — the modem/USB-transport view; B′−B
+  = the aggregation framing overhead (measured ~0.7% live)
+- **C**: dedicated nft `quota_ledger_*` chains — the IP bytes BY CLASS
+  (forwarded up/down vs router-local up/down)
+- **D**: the urb transfer count (`wwandctl status`) — the USB-activity proxy
+- **E**: conntrack per-flow counters — the WHO (which connections)
+
+**Species finding**: the modem's own QMI WDS per-call counters
+(`GET_PACKET_STATISTICS` rx/tx_bytes_ok) are **architecturally zero** on this
+modem family (the QMAP/rmnet offload bypasses them; wwand's context monitor
+latches its netdev fallback — see its source comments). Do not build an
+accounting flow on them; the QMAP parent (B′) is the closest-to-modem ledger
+that counts.
