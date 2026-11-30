@@ -147,6 +147,45 @@ impl is built.
 | silent.link checkout/payment automation | Amperstrand/silentlink-lib | `acddfc1` | BTC-LN checkout flow (stock→fee→trocador→discount→checkout→BTCPay status polling) + `parse_order.sh` (activation code) + `provision_order.sh`. **First hardware run pending** (audit: `docs/BENCH-GAP-REPORT.md` in that repo once merged) |
 | The card | — | 9eSIM (ECP3 eUICC) | a paid nadanada profile downloaded + enabled through the modem reader, registered and passing live traffic (the physical card's current profile/allowance state is unit-level — track it in the operator's private registry, not here) |
 
+## Tested state — the 2026-11-29 campaign (lpac split transport, production SM-DP+)
+
+A second full-chain hardware validation, this time through the **on-device
+lpac + `LPAC_HTTP=stdio` host relay** (the transport this playbook's "current"
+section prescribes) against a **production IDEMIA SM-DP+** with a real
+purchased profile:
+
+| Component | Repo | Tested state | What was proven |
+|---|---|---|---|
+| lpac | Amperstrand/lpac @ `6b2e24e` (branch `aiexperimentalslop`, mipsel) | the 9-spec-fix build | **install `code:0` on a real production BPP (7.8 kB) at MSS 255** — the ES10x MSS class that produces `unknown,unknown` at MSS 120; PIR delivered (204 acks); the address verification vs the GSMA bundle through lpac's own HTTP driver; the IMEI carried+accepted in initiateAuth |
+| The transport | conwrt-bench `tools/esim-http-relay/relay.py` + the GSMA CA bundle | live all night | mutual auth → BPP → install → PIR, production IDEMIA, twice |
+| Optional direct path | conwrt-bench `tools/build-openssl-libcurl-mipsel.sh` | hardware-proven | an OpenSSL-backed `libcurl.so.4` (deployed via `LD_LIBRARY_PATH`, reversible) re-opens on-router verified TLS to production SM-DP+ |
+| Purchase tooling | conwrt-bench `tools/nadanada-buy.py` | live (Lightning, 43 s to paid) | the vendor's public OpenAPI → checkout → bolt11 QR → poll → activation code |
+
+Species-level operational rules from that campaign (all live-paid-for;
+unit-level evidence lives in the operator's private bench repo):
+
+1. **The stock 25.12 mipsel mbedTLS cannot parse ECDSA-signed certificates**
+   (X.509 `-0x2080`) — and every production SM-DP+ chain is GSMA-mandated
+   ECDSA. The stock stack cannot do on-router TLS to ANY production SM-DP+,
+   even with verification disabled. The split-transport relay is
+   architecturally required; the openssl-libcurl build above is the optional
+   on-router alternative. (#921)
+2. **Treat `getBoundProfilePackage` as the activation code's point of no
+   return**: failures BEFORE the BPP fetch leave the code fully usable;
+   failures after it should be assumed spent (live evidence both directions).
+3. **The eUICC channel-wedge (SW=6A81)** — leaked logical channels from
+   AT-timeout'd sessions block both the AT and QMI paths and survive warm
+   reboots. Recovery: the SIM slot toggle (slot 2 → 45 s → slot 1; the card
+   cold re-powers and re-registers in ~60 s).
+4. **`lpac notification process` needs `-r` to REMOVE** — without it the PIR
+   is delivered (204) but stays on the card's queue forever (upstream design
+   that every operator hits).
+5. **The enable leaves the modem's USIM session stale** ("card error") —
+   a router `reboot` (never `AT+CFUN=1,1`) re-reads the card and brings the
+   data session up.
+6. **A settle gap (~10 s between lpac process exits) avoids the AT
+   channel-open contention class**; back-to-back sessions flaked twice live.
+
 The card-safety doctrine that governed that run (and must govern yours):
 Amperstrand/ccid-firmware-rs `AGENTS.md` §"Card-Handling Doctrine" — never
 loop secure-channel-class commands, one-shot provisioning discipline,
