@@ -156,7 +156,7 @@ purchased profile:
 
 | Component | Repo | Tested state | What was proven |
 |---|---|---|---|
-| lpac | Amperstrand/lpac @ `6b2e24e` (branch `aiexperimentalslop`, mipsel) | the 9-spec-fix build | **install `code:0` on a real production BPP (7.8 kB) at MSS 255** — the ES10x MSS class that produces `unknown,unknown` at MSS 120; PIR delivered (204 acks); the address verification vs the GSMA bundle through lpac's own HTTP driver; the IMEI carried+accepted in initiateAuth |
+| lpac | Amperstrand/lpac @ `a78a498` (branch `converge/no-cancel-plus-replay` — the formal convergence of the fork's two lines; the live-fire binary was the same feature set, MSS 255 disassembly-proven) | the 9-spec-fix build + the order-preserving no-cancel + the `-b` replay | **install `code:0` on a real production BPP (7.8 kB) at MSS 255** (proven by disassembly of the deployed libeuicc.so, not just the source claim); PIR delivered (204 acks, `-r` semantics documented); the address verification vs the GSMA bundle through lpac's own HTTP driver; the IMEI carried+accepted in initiateAuth |
 | The transport | conwrt-bench `tools/esim-http-relay/relay.py` + the GSMA CA bundle | live all night | mutual auth → BPP → install → PIR, production IDEMIA, twice |
 | Optional direct path | conwrt-bench `tools/build-openssl-libcurl-mipsel.sh` | hardware-proven | an OpenSSL-backed `libcurl.so.4` (deployed via `LD_LIBRARY_PATH`, reversible) re-opens on-router verified TLS to production SM-DP+ |
 | Purchase tooling | conwrt-bench `tools/nadanada-buy.py` | live (Lightning, 43 s to paid) | the vendor's public OpenAPI → checkout → bolt11 QR → poll → activation code |
