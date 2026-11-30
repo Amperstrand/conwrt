@@ -217,7 +217,12 @@ fn command_lines(script: &str) -> Vec<String> {
 }
 
 fn assert_plan_matches_golden(profile: Profile, golden: &str) {
-    let model = model_with_capabilities(profile.requires().first().map(|cap| vec![(*cap).into()]));
+    // Supply ALL declared capabilities, not just the first. A profile that needs
+    // two (e.g. ethernet + wifi) otherwise fails to plan with
+    // "lacks required capability", which reads as a profile bug rather than a
+    // harness one. model_with_capabilities already accepts a list.
+    let needs: Vec<String> = profile.requires().iter().map(|c| (*c).into()).collect();
+    let model = model_with_capabilities(if needs.is_empty() { None } else { Some(needs) });
     let plan = plan_profile(&DeviceState::OpenWrt, &model, &profile)
         .unwrap_or_else(|e| panic!("plan must build: {e}"));
     let rendered = render_shell(&plan);
