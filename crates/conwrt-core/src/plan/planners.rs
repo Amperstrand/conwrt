@@ -4471,6 +4471,72 @@ pub(super) fn plan_ssl(model: &DeviceModel, ssl: &SslProfile) -> Result<Plan, Un
     })
 }
 
+/// RADIUS NAS — Python-parity port of `scripts/use_cases/radius_nas.py`
+/// (kept equal by the golden assertion in `use_case_goldens.rs`).
+///
+/// The AP is the NAS; the server is elsewhere. Same seven keys the
+/// `tollgate-auth init` onboarding file uses, so the halves compose.
+pub(super) fn plan_radius_nas(
+    model: &DeviceModel,
+    r: &RadiusNasProfile,
+) -> Result<Plan, Unsupported> {
+    r.validate()?;
+
+    let sets = vec![
+        "ieee8021x='1'".to_string(),
+        format!("auth_server='{}'", r.auth_server),
+        format!("auth_port='{}'", r.effective_auth_port()),
+        format!("auth_secret='{}'", r.auth_secret),
+        format!("acct_server='{}'", r.effective_acct_server()),
+        format!("acct_port='{}'", r.effective_acct_port()),
+        format!("acct_secret='{}'", r.effective_acct_secret()),
+    ];
+    let mut sets = sets;
+    if !r.nas_identifier.is_empty() {
+        sets.push(format!("nas_identifier='{}'", r.nas_identifier));
+    }
+
+    let body = sets
+        .iter()
+        .map(|s| format!("uci set wireless.$_s.{s}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    let ops = vec![
+        PlanOp::Shell {
+            command: "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface' | cut -d. -f2 | cut -d= -f1); do ".to_string() + &body + "; done",
+        },
+        PlanOp::CommitUci {
+            config: "wireless".into(),
+        },
+        PlanOp::Shell {
+            command: "wifi reload 2>/dev/null || true".into(),
+        },
+        // Read back; never trust `uci set` echo (bench lesson: a single-quote
+        // bug wrote a literal string as the LAN IP).
+        PlanOp::Shell {
+            command: "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface' | cut -d. -f2 | cut -d= -f1); do _v=$(uci -q get wireless.$_s.auth_server); [ -n \"$_v\" ] || { echo \"MISSING auth_server on $_s\"; exit 1; }; done; echo 'radius-nas: auth_* set on every wifi-iface'".into(),
+        },
+    ];
+
+    let verification = vec![VerificationCheck {
+        description: "every wifi-iface carries auth_server".into(),
+        command: "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface' | cut -d. -f2 | cut -d= -f1); do _v=$(uci -q get wireless.$_s.auth_server); [ -n \"$_v\" ] || exit 1; done && echo yes".into(),
+        expect_contains: "yes".into(),
+    }];
+
+    Ok(Plan {
+        profile_id: "radius-nas".into(),
+        model_id: model.id.clone(),
+        ops,
+        verification,
+        warnings: vec![
+            "the AP now requires the RADIUS server to be reachable at association time; if the server is down, clients cannot join this SSID".into(),
+            "wpad-basic-mbedtls cannot do 802.1X -- the plan swaps in wpad-mbedtls".into(),
+        ],
+    })
+}
+
 pub(super) fn plan_ap_nostr_id(
     model: &DeviceModel,
     ap: &ApNostrIdProfile,

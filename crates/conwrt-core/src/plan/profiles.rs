@@ -1237,6 +1237,141 @@ scripts/generate_nostr_keypair.py — the planner does not generate keys)"
     }
 }
 
+/// RADIUS NAS — configure this AP to authenticate clients against a RADIUS
+/// server set up by `tollgate-auth init`.
+///
+/// The AP is the NAS; the authorization server lives elsewhere. RADIUS's whole
+/// value is "use any WPA2-Enterprise AP", so this profile must never try to
+/// serve RADIUS itself — it only points hostapd at a server.
+///
+/// The field names mirror that tool's `ap-onboarding.txt` exactly. A second
+/// vocabulary would mean the two halves of the integration drift apart.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RadiusNasProfile {
+    /// RADIUS server hostname or IPv4 literal.
+    pub auth_server: String,
+    /// RADIUS auth port (default 1812).
+    pub auth_port: String,
+    /// Shared secret. Validated for shell safety: it is interpolated into a
+    /// single-quoted shell value, and a quote would run arbitrary shell on the
+    /// router.
+    pub auth_secret: String,
+    /// Accounting server; defaults to `auth_server` when empty.
+    pub acct_server: String,
+    /// RADIUS accounting port (default 1813).
+    pub acct_port: String,
+    /// Accounting secret; defaults to `auth_secret` when empty.
+    pub acct_secret: String,
+    /// Optional nas_identifier. Empty by default because `ap-nostr-id` owns it.
+    pub nas_identifier: String,
+}
+
+impl RadiusNasProfile {
+    /// The same shell-safety gate `ApNostrIdProfile` applies to npub, for the
+    /// same reason: these values land inside single-quoted shell strings.
+    pub fn validate(&self) -> Result<(), Unsupported> {
+        if self.auth_server.trim().is_empty() {
+            return Err(Unsupported::InvalidParams(
+                "auth_server is required (take it from `tollgate-auth init`'s ap-onboarding.txt)".into(),
+            ));
+        }
+        if self.auth_secret.trim().is_empty() {
+            return Err(Unsupported::InvalidParams(
+                "auth_secret is required (take it from `tollgate-auth init`'s ap-onboarding.txt)".into(),
+            ));
+        }
+        for (name, value) in [
+            ("auth_server", &self.auth_server),
+            ("acct_server", &self.acct_server),
+        ] {
+            if value.is_empty() {
+                continue;
+            }
+            if !value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            {
+                return Err(Unsupported::InvalidParams(format!(
+                    "{name} must be a plain hostname or IPv4 literal (letters, digits, '.', '-'); \
+                     no quotes or metacharacters"
+                )));
+            }
+        }
+        for (name, value) in [
+            ("auth_secret", &self.auth_secret),
+            ("acct_secret", &self.acct_secret),
+        ] {
+            if value.is_empty() {
+                continue;
+            }
+            if !value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=' || c == '_' || c == '-')
+            {
+                return Err(Unsupported::InvalidParams(format!(
+                    "{name} contains characters that are unsafe in a shell string; \
+                     a quote would break out of the single-quoted value"
+                )));
+            }
+        }
+        for (name, value) in [("auth_port", &self.auth_port), ("acct_port", &self.acct_port)] {
+            if value.is_empty() {
+                continue;
+            }
+            if !value.chars().all(|c| c.is_ascii_digit()) {
+                return Err(Unsupported::InvalidParams(format!(
+                    "{name} must be numeric, got {value:?}"
+                )));
+            }
+        }
+        if !self.nas_identifier.is_empty() {
+            let body = &self.nas_identifier;
+            if !body
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+            {
+                return Err(Unsupported::InvalidParams(
+                    "nas_identifier must be alphanumeric (or '_', '-', '.'); no quotes".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Effective accounting values: both default to the auth pair.
+    pub fn effective_acct_server(&self) -> &str {
+        if self.acct_server.is_empty() {
+            &self.auth_server
+        } else {
+            &self.acct_server
+        }
+    }
+
+    pub fn effective_acct_secret(&self) -> &str {
+        if self.acct_secret.is_empty() {
+            &self.auth_secret
+        } else {
+            &self.acct_secret
+        }
+    }
+
+    pub fn effective_auth_port(&self) -> &str {
+        if self.auth_port.is_empty() {
+            "1812"
+        } else {
+            &self.auth_port
+        }
+    }
+
+    pub fn effective_acct_port(&self) -> &str {
+        if self.acct_port.is_empty() {
+            "1813"
+        } else {
+            &self.acct_port
+        }
+    }
+}
+
 /// OpenTollGate — Bitcoin/Lightning payment gateway for selling
 /// internet access — port of the tested 1.x `tollgate` preset
 /// (`scripts/use_cases/tollgate.py`, ops characterization + transport

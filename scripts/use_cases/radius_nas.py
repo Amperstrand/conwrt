@@ -1,0 +1,183 @@
+"""radius-nas: configure an OpenWrt AP as a RADIUS NAS.
+
+The AP is the NAS; the server lives elsewhere. RADIUS's entire value is "use any
+WPA2-Enterprise AP", so this preset must never try to serve RADIUS itself — it
+only points hostapd at a server and swaps in a wpad build that can do EAP.
+"""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from profile.ops import BlankLine, Comment, Op, ShellCommand, UciCommit, render_shell
+
+from . import ParamDef, UseCase, register
+
+# The seven keys from tollgate-auth's ap-onboarding.txt, which is the input
+# contract. Key names are shared on purpose: a second vocabulary would mean the
+# two halves of the integration drift.
+ONBOARDING_KEYS = (
+    "auth_server",
+    "auth_port",
+    "auth_secret",
+    "acct_server",
+    "acct_port",
+    "acct_secret",
+    "ieee8021x",
+)
+
+# A shared secret is pasted into a single-quoted shell string, so a quote in it
+# would close the string and run arbitrary shell ON THE ROUTER. This is the same
+# class ApNostrIdProfile guards for npub, and the same lesson.
+_SECRET_RE = re.compile(r"^[A-Za-z0-9+/=_\-]{8,128}$")
+
+# A hostname or IPv4 literal only. Anything else could inject into the uci value.
+_HOST_RE = re.compile(r"^[A-Za-z0-9.\-]{1,253}$")
+
+
+def _parse_onboarding(text: str) -> dict[str, str]:
+    """Parse the KEY=value contract emitted by `tollgate-auth init`."""
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        k = k.strip()
+        if k in ONBOARDING_KEYS:
+            out[k] = v.strip()
+    return out
+
+
+def _resolve(params: dict[str, Any]) -> dict[str, Any]:
+    onboarding = str(params.get("onboarding", "") or "")
+    supplied = params.get("onboarding_file", "")
+
+    if not onboarding and supplied:
+        with open(str(supplied), "r", encoding="utf-8") as f:
+            onboarding = f.read()
+
+    merged: dict[str, str] = {}
+    if onboarding:
+        merged.update(_parse_onboarding(onboarding))
+
+    # Explicit params win over the onboarding file, so an operator can override
+    # one field without editing the generated file.
+    for key in ONBOARDING_KEYS:
+        v = params.get(key)
+        if v not in (None, ""):
+            merged[key] = str(v)
+
+    missing = [k for k in ("auth_server", "auth_secret") if not merged.get(k)]
+    if missing:
+        raise ValueError(
+            "radius-nas needs " + " and ".join(missing) +
+            ": supply an onboarding file from `tollgate-auth init`, or pass them directly"
+        )
+
+    secret = merged["auth_secret"]
+    if not _SECRET_RE.match(secret):
+        raise ValueError(
+            "auth_secret contains characters that are unsafe in a shell string "
+            "(a quote would break out of the single-quoted value)"
+        )
+    host = merged["auth_server"]
+    if not _HOST_RE.match(host):
+        raise ValueError(f"auth_server {host!r} is not a plain hostname or IPv4 literal")
+
+    # Defaults: accounting is optional and falls back to the auth server.
+    merged.setdefault("auth_port", "1812")
+    merged.setdefault("acct_server", host)
+    merged.setdefault("acct_port", "1813")
+    merged.setdefault("acct_secret", secret)
+
+    for port_key in ("auth_port", "acct_port"):
+        if not merged[port_key].isdigit():
+            raise ValueError(f"{port_key} must be numeric, got {merged[port_key]!r}")
+
+    # nas_identifier is written by ap-nostr-id; this preset does not duplicate it.
+    if params.get("nas_identifier"):
+        merged["nas_identifier"] = str(params["nas_identifier"])
+
+    return merged
+
+
+def _radius_nas_ops(params: dict[str, Any]) -> list[Op]:
+    r = _resolve(params)
+    ops: list[Op] = [
+        Comment(text="--- RADIUS NAS: point hostapd at the authorization server ---"),
+        Comment(text="This AP is the NAS. RADIUS AA(A) runs on the server, not here."),
+        BlankLine(),
+    ]
+
+    # One loop over every wifi-iface, matching ap-nostr-id's approach, so a
+    # multi-radio AP is configured in one pass rather than per-section by hand.
+    sets = [
+        f"ieee8021x='{r['ieee8021x'] if 'ieee8021x' in r else '1'}'",
+        f"auth_server='{r['auth_server']}'",
+        f"auth_port='{r['auth_port']}'",
+        f"auth_secret='{r['auth_secret']}'",
+        f"acct_server='{r['acct_server']}'",
+        f"acct_port='{r['acct_port']}'",
+        f"acct_secret='{r['acct_secret']}'",
+    ]
+    if "nas_identifier" in r:
+        sets.append(f"nas_identifier='{r['nas_identifier']}'")
+
+    body = "; ".join(f"uci set wireless.$_s.{s}" for s in sets)
+    ops.append(ShellCommand(
+        command=(
+            "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface'"
+            " | cut -d. -f2 | cut -d= -f1); do " + body + "; done"
+        )
+    ))
+    ops.append(Comment(text="hostapd only reads auth_* once 802.1X is on, so commit and reload"))
+    ops.append(UciCommit(config="wireless"))
+    ops.append(ShellCommand(command="wifi reload 2>/dev/null || true"))
+    ops.append(BlankLine())
+    ops.append(Comment(text="--- Verification: read the values back, do not trust uci set ---"))
+    ops.append(ShellCommand(
+        command=(
+            "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface'"
+            " | cut -d. -f2 | cut -d= -f1); do"
+            " _v=$(uci -q get wireless.$_s.auth_server);"
+            ' [ -n "$_v" ] || { echo "MISSING auth_server on $_s"; exit 1; };'
+            " done; echo 'radius-nas: auth_* set on every wifi-iface'"
+        )
+    ))
+    return ops
+
+
+register(UseCase(
+    name="radius-nas",
+    description=(
+        "Configure this access point as a RADIUS NAS: enable 802.1X on every "
+        "wifi-iface and point it at a RADIUS server configured by "
+        "`tollgate-auth init`. Consumes that tool's ap-onboarding.txt, so the "
+        "server and the AP never disagree about a field name. Swaps "
+        "wpad-basic-mbedtls for wpad-mbedtls, which is required for EAP."
+    ),
+    packages=["wpad-mbedtls"],
+    packages_remove=["wpad-basic-mbedtls"],
+    params={
+        "onboarding_file": ParamDef(type=str, default="",
+            description="Path to ap-onboarding.txt from `tollgate-auth init` (recommended)."),
+        "onboarding": ParamDef(type=str, default="",
+            description="Inline contents of ap-onboarding.txt, if not using a file."),
+        "auth_server": ParamDef(type=str, default="",
+            description="Override: RADIUS server hostname or IPv4."),
+        "auth_port": ParamDef(type=str, default="1812", description="RADIUS auth port."),
+        "auth_secret": ParamDef(type=str, default="",
+            description="Override: RADIUS shared secret (must match the server)."),
+        "acct_server": ParamDef(type=str, default="", description="Accounting server; defaults to auth_server."),
+        "acct_port": ParamDef(type=str, default="1813", description="RADIUS accounting port."),
+        "acct_secret": ParamDef(type=str, default="", description="Accounting secret; defaults to auth_secret."),
+        "nas_identifier": ParamDef(type=str, default="",
+            description="Optional nas_identifier. Leave empty if using the ap-nostr-id preset."),
+    },
+    build_configure=lambda p: render_shell(_radius_nas_ops(p)),
+    build_configure_ops=_radius_nas_ops,
+    configure_via="ssh",
+    requires_capabilities=["ethernet"],
+    test_status="untested",
+))

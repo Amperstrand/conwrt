@@ -138,7 +138,8 @@ use conwrt_core::plan::{
     AdguardProfile, ApNostrIdProfile, AutoSqmProfile, ConfigurationWizzardProfile, DdnsProfile,
     DohProfile, FipsBluetoothRfcommProfile, GuestWifiProfile, IotProfile, Ipv6WanProfile,
     Mesh11sdProfile, MptcpBondingProfile, Mwan3Profile, NodnsProfile, OpenClashProfile,
-    OpenPerfClientProfile, OpenPerfServerProfile, PbrProfile, Profile, RescueWatchdogProfile,
+    OpenPerfClientProfile, OpenPerfServerProfile, PbrProfile, Profile, RadiusNasProfile,
+    RescueWatchdogProfile,
     SqmProfile, SshHardeningProfile, SslProfile, TetherProfile, TetherVariant, TollgateProfile,
     TollgateSecurityProfile, TravelmateProfile, VpnIvpnProfile, VpnMullvadProfile, VpnNodeProfile,
     VpnNordvpnIke2Profile, VpnNordvpnOpenvpnProfile, VpnNordvpnProfile, VpnOpenvpnProfile,
@@ -545,6 +546,22 @@ fn ap_nostr_id_matches_1x_golden() {
             nsec: "nsec1qqv9p7wq3zq5x2swp3jv4tdd6syr8whs".into(),
         }),
         include_str!("goldens/ap-nostr-id.sh"),
+    );
+}
+
+#[test]
+fn radius_nas_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::RadiusNas(RadiusNasProfile {
+            auth_server: "radius.example.com".into(),
+            auth_port: "1812".into(),
+            auth_secret: "GOLDENplaceholder0123456789abc".into(),
+            acct_server: "radius.example.com".into(),
+            acct_port: "1813".into(),
+            acct_secret: "GOLDENplaceholder0123456789abc".into(),
+            nas_identifier: String::new(),
+        }),
+        include_str!("goldens/radius-nas.sh"),
     );
 }
 
