@@ -122,26 +122,36 @@ def _install_package(step: Step, target: dict[str, Any]) -> tuple[list[str], lis
     return host, router
 
 
-def _apply_use_case_ops(step: Step) -> list[Op]:
-    """Render the use case a step applies.
+def _apply_use_case_ops(step: Step, flow_params: dict[str, Any] | None = None) -> list[Op]:
+    """Render a use case, with flow-level params filling what the step omits.
 
     An unknown use case raises. Returning a Comment here would be the worst
     possible output: the render succeeds, the flow emits a complete-looking
     script, and the step that actually configures the device silently did
-    nothing — a router that looks configured and is not. A missing preset is a
-    bug in the flow definition.
+    nothing — a router that looks configured and is not. A missing preset is
+    a bug in the flow definition.
+
+    A step's own `use_case_params` are literal values chosen by the flow author;
+    flow-level params are what the operator supplies at run time. Steps
+    keep precedence: an explicit literal is never clobbered by a flow default.
     """
     from use_cases import get as get_use_case
+    from opcodes import Comment
 
     uc = get_use_case(step.use_case)
-    if uc is None or uc.build_configure_ops is None:
+    if uc is None or not getattr(uc, "build_configure_ops", None):
         raise ValueError(
             f"flow step references use case {step.use_case!r}, which is not "
             f"registered (or has no build_configure_ops). Refusing to render a "
             f"script that would silently skip it."
         )
-    return list(uc.build_configure_ops(step.use_case_params))
 
+    merged: dict[str, Any] = {}
+    for name in uc.params:
+        if flow_params and name in flow_params:
+            merged[name] = flow_params[name]
+    merged.update(step.use_case_params)
+    return list(uc.build_configure_ops(merged))
 
 def _password_ops() -> list[Op]:
     return [
@@ -271,7 +281,7 @@ def _step_parts(step: Step, target: dict[str, Any], params: dict[str, Any]) -> t
     if step.kind == "install_repo_package":
         return ([], _install_repo_package_ops(step, target))
     if step.kind == "apply_use_case":
-        return ([], _apply_use_case_ops(step))
+        return ([], _apply_use_case_ops(step, params))
     if step.kind == "password":
         return ([], _password_ops())
     if step.kind == "set_password":
