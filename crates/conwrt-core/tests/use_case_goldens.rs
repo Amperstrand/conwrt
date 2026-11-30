@@ -592,6 +592,37 @@ fn tollgate_security_matches_1x_golden() {
     );
 }
 
+/// A shared secret is pasted into a single-quoted shell string, so a quote in it
+/// closes the value and the remainder runs as shell on the router.
+///
+/// The Python builder rejects such input (`radius_nas.py:82`). The Rust planner
+/// carries the same charset gate (`profiles.rs:1312`) but had no test proving it,
+/// so a refactor could drop it silently — the golden only exercises happy-path
+/// values, which never contain a quote.
+///
+/// This pins the rejection on the Rust side, so the two implementations agree on
+/// the failure case as well as the success case.
+#[test]
+fn radius_nas_rejects_shell_unsafe_secret() {
+    let bad = RadiusNasProfile {
+        auth_server: "radius.example.com".into(),
+        auth_port: "1812".into(),
+        auth_secret: "abc';touch /tmp/pwned;#".into(),
+        acct_server: "radius.example.com".into(),
+        acct_port: "1813".into(),
+        acct_secret: "GOLDENplaceholder0123456789abc".into(),
+        nas_identifier: String::new(),
+    };
+    let err = bad
+        .validate()
+        .expect_err("a secret containing a quote must be rejected, not escaped");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("unsafe in a shell string"),
+        "rejection must say why; got: {msg}"
+    );
+}
+
 #[test]
 fn vpn_openvpn_matches_1x_golden() {
     assert_plan_matches_golden(
