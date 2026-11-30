@@ -1272,12 +1272,14 @@ impl RadiusNasProfile {
     pub fn validate(&self) -> Result<(), Unsupported> {
         if self.auth_server.trim().is_empty() {
             return Err(Unsupported::InvalidParams(
-                "auth_server is required (take it from `tollgate-auth init`'s ap-onboarding.txt)".into(),
+                "auth_server is required (take it from `tollgate-auth init`'s ap-onboarding.txt)"
+                    .into(),
             ));
         }
         if self.auth_secret.trim().is_empty() {
             return Err(Unsupported::InvalidParams(
-                "auth_secret is required (take it from `tollgate-auth init`'s ap-onboarding.txt)".into(),
+                "auth_secret is required (take it from `tollgate-auth init`'s ap-onboarding.txt)"
+                    .into(),
             ));
         }
         for (name, value) in [
@@ -1304,17 +1306,24 @@ impl RadiusNasProfile {
             if value.is_empty() {
                 continue;
             }
-            if !value
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=' || c == '_' || c == '-')
-            {
+            if !value.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || c == '+'
+                    || c == '/'
+                    || c == '='
+                    || c == '_'
+                    || c == '-'
+            }) {
                 return Err(Unsupported::InvalidParams(format!(
                     "{name} contains characters that are unsafe in a shell string; \
                      a quote would break out of the single-quoted value"
                 )));
             }
         }
-        for (name, value) in [("auth_port", &self.auth_port), ("acct_port", &self.acct_port)] {
+        for (name, value) in [
+            ("auth_port", &self.auth_port),
+            ("acct_port", &self.acct_port),
+        ] {
             if value.is_empty() {
                 continue;
             }
@@ -1347,6 +1356,10 @@ impl RadiusNasProfile {
         }
     }
 
+    /// Accounting secret, defaulting to the authentication secret.
+    ///
+    /// Most APs use one shared secret for both auth and accounting, so an empty
+    /// `acct_secret` means "same as auth" rather than "no accounting password".
     pub fn effective_acct_secret(&self) -> &str {
         if self.acct_secret.is_empty() {
             &self.auth_secret
@@ -1355,6 +1368,7 @@ impl RadiusNasProfile {
         }
     }
 
+    /// Authentication port, defaulting to 1812 (RFC 2865).
     pub fn effective_auth_port(&self) -> &str {
         if self.auth_port.is_empty() {
             "1812"
@@ -1363,6 +1377,7 @@ impl RadiusNasProfile {
         }
     }
 
+    /// Accounting port, defaulting to 1813 (RFC 2866).
     pub fn effective_acct_port(&self) -> &str {
         if self.acct_port.is_empty() {
             "1813"
