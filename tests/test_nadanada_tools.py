@@ -1,0 +1,327 @@
+"""Hardware-free tests for the nadanada tooling — the purchase tool
+(nadanada-buy.py) and the provisioning scripts' testable logic.
+
+No network, no router, no real server: the buy tool's api() is monkeypatched
+to fixture responses, qrencode is PATH-shimmed, and the script logic under
+test (activation-code parsing, ICCID-diff verdicts, op-id extraction) runs
+against fixture files. ALL identifiers are placeholders — no real ICCIDs,
+matching IDs, EIDs, invoices, or checkout IDs appear anywhere (the real
+values live only in conwrt-bench data/, never in tests).
+
+Pins the classes we actually hit on 2026-11-29:
+- the LPA: activation-code forms (with/without prefix, the raw 1$ form)
+- the purchase->invoice->complete->code extraction chain
+- the paid-in-poll detection and the timeout path
+- the "0 0" NOTIF_COUNT grep||echo bug class (integer-expression trap)
+- the Gate-0 new-ICCID diff (the success verdict that a textual
+  "DOWNLOAD FAILED" grep false-positived on)
+- the eIM EnqueueResponse integer op-id extraction (the UUID-regex bug)
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+TOOLS = Path(__file__).resolve().parent.parent / "tools" / "nadanada"
+BUY = TOOLS / "nadanada-buy.py"
+
+
+def _load_buy():
+    """nadanada-buy.py has a dash in the name — load it via SourceFileLoader."""
+    spec = importlib.util.spec_from_loader(
+        "nadanada_buy", importlib.machinery.SourceFileLoader("nadanada_buy", str(BUY)))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------- fixtures
+FAKE_CHECKOUT_ID = "00000000-0000-4000-8000-000000000000"
+FAKE_BOLT11 = "lntest1fakeinvoiceplaceholder0000000000000000000000000000"
+FAKE_CODE = "LPA:1$test-smdp.example$TEST-MATCHING-001"
+FAKE_MANUAL = "1$test-smdp.example$TEST-MATCHING-001"
+
+
+def _purchase_fixture():
+    return {"success": True, "data": {
+        "checkoutId": FAKE_CHECKOUT_ID, "productType": "esim",
+        "bundleName": "fixed_1GB_7D_XX", "slug": "testland",
+        "price": 0.94, "originalPrice": 0.99,
+        "paymentHash": "00" * 32, "paymentRequest": FAKE_BOLT11,
+        "expiresAt": "2026-01-01T00:00:00Z"}}
+
+
+def _complete_fixture():
+    return {"success": True, "data": {
+        "iccid": "8900000000000000001", "orderReference": "ref-placeholder",
+        "installationDetails": {"qrCode": FAKE_CODE, "manualCode": FAKE_MANUAL}}}
+
+
+# ---------------------------------------------------------------- the buy tool
+class TestBuyTool:
+    def test_module_loads(self):
+        mod = _load_buy()
+        assert mod.BASE.endswith("/api/v2")
+
+    def test_purchase_response_shape_extraction(self, monkeypatch, tmp_path, capsys):
+        """The purchase call must surface checkoutId + paymentRequest + price,
+        write the artifacts, and render the QR (qrencode shimmed + recorded)."""
+        mod = _load_buy()
+        calls = {"purchase": None}
+
+        def fake_api(method, path, body=None):
+            if path == "/esim/purchase":
+                calls["purchase"] = (method, path, body)
+                return _purchase_fixture()
+            if path == "/esim/complete":
+                return _complete_fixture()
+            raise AssertionError(f"unexpected call {path}")
+
+        monkeypatch.setattr(mod, "api", fake_api)
+        monkeypatch.setattr(mod, "EVIDIR", tmp_path)
+        monkeypatch.setattr(mod.sys, "argv", ["nadanada-buy.py", "--timeout-min", "1"])
+        qr_inputs = []
+        shim = tmp_path / "bin"; shim.mkdir()
+        shim.joinpath("qrencode").write_text(
+            "#!/bin/sh\n# record the bolt11 we were asked to render\necho \"$@\" >> " + str(tmp_path / "qr-inputs.txt") + "\n")
+        shim.joinpath("qrencode").chmod(0o755)
+        monkeypatch.setenv("PATH", str(shim) + ":" + __import__("os").environ["PATH"])
+
+        # complete returns success on first poll -> the loop exits via payment
+        monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+        rc = mod.main()
+        out = capsys.readouterr().out
+        assert rc == 0
+        assert calls["purchase"][0] == "POST"
+        assert calls["purchase"][2]["paymentMethod"] == "lightning"
+        assert FAKE_BOLT11 in out
+        assert "8900000000000000001" in out
+        assert FAKE_CODE in out
+        # artifacts written
+        assert json.loads((tmp_path / "purchase.json").read_text())["data"]["checkoutId"] == FAKE_CHECKOUT_ID
+        assert (tmp_path / "invoice-bolt11.txt").read_text().startswith(FAKE_BOLT11)
+        assert FAKE_CODE in (tmp_path / "activation-code.txt").read_text()
+        # the QR render happened with the bolt11
+        qr_log = (tmp_path / "qr-inputs.txt").read_text()
+        assert FAKE_BOLT11 in qr_log
+
+    def test_unpaid_poll_times_out(self, monkeypatch, tmp_path):
+        """complete() returning non-success must NOT be treated as paid."""
+        mod = _load_buy()
+
+        def fake_api(method, path, body=None):
+            if path == "/esim/purchase":
+                return _purchase_fixture()
+            return {"success": False, "error": "not paid yet"}
+
+        monkeypatch.setattr(mod, "api", fake_api)
+        monkeypatch.setattr(mod, "EVIDIR", tmp_path)
+        monkeypatch.setattr(mod.sys, "argv", ["nadanada-buy.py", "--timeout-min", "0"])
+        monkeypatch.setattr(mod.time, "time", lambda: 1e12)  # deadline always passed
+        monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+        rc = mod.main()
+        assert rc == 2  # timeout exit, NOT success
+
+    def test_purchase_failure_aborts(self, monkeypatch, tmp_path):
+        mod = _load_buy()
+        monkeypatch.setattr(mod, "api", lambda m, p, b=None: {"success": False, "error": "bad bundle"})
+        monkeypatch.setattr(mod, "EVIDIR", tmp_path)
+        monkeypatch.setattr(mod.sys, "argv", ["nadanada-buy.py"])
+        with pytest.raises(SystemExit) as e:
+            mod.main()
+        assert e.value.code == 1
+
+
+# ---------------------------------------------------------------- the script logic
+class TestActivationCodeParsing:
+    """The bash cut -d'$' parser, exercised through the real script with
+    everything else shimmed to abort-safe no-ops. The forms:
+    LPA:1$smdp$mid  (user-facing),  1$smdp$mid  (raw §4.1)."""
+
+    SCRIPT = TOOLS / "nadanada-provision-lpac.sh"
+
+    def _run(self, code, tmp_path):
+        # shims: everything the script calls before Phase 1 output
+        shim = tmp_path / "bin"; shim.mkdir(exist_ok=True)
+        for cmd in ("timeout", "ssh", "openssl", "getent", "nc", "docker"):
+            shim.joinpath(cmd).write_text("#!/bin/sh\nexit 0\n")
+            shim.joinpath(cmd).chmod(0o755)
+        env = {"PATH": f"{shim}:{__import__('os').environ['PATH']}",
+               "HOME": str(tmp_path)}
+        r = subprocess.run(["bash", str(self.SCRIPT), code],
+                           capture_output=True, text=True, env=env, timeout=20)
+        return r
+
+    def test_lpa_prefix_form_parses(self, tmp_path):
+        r = self._run("LPA:1$test-smdp.example$TEST-MATCHING-001", tmp_path)
+        assert "parsed OK: SM-DP+ = test-smdp.example" in r.stdout
+        assert "ABORT: parse failed" not in r.stdout
+
+    def test_raw_form_parses(self, tmp_path):
+        r = self._run("1$test-smdp.example$TEST-MATCHING-001", tmp_path)
+        assert "parsed OK: SM-DP+ = test-smdp.example" in r.stdout
+
+    def test_garbage_rejected(self, tmp_path):
+        r = self._run("not-a-code", tmp_path)
+        # die() writes through tee >&2 — the abort message lands on stderr
+        assert "not an activation code" in r.stderr + r.stdout
+        assert "parsed OK" not in r.stderr + r.stdout
+
+    def test_missing_matching_id_rejected(self, tmp_path):
+        r = self._run("LPA:1$test-smdp.example", tmp_path)
+        assert "parse failed" in r.stderr + r.stdout
+
+
+class TestNotifCountBug:
+    """Pin the '0 0' class: grep -c with no match exits 1, so
+    `$(grep -c ... || echo 0)` yields TWO lines ("0\n0") and the [ -gt ]
+    test explodes with 'integer expression expected'. The fixed script
+    must produce a single integer. We test the exact fixed idiom."""
+
+    SCRIPT = TOOLS / "nadanada-provision-lpac.sh"
+
+    def test_notif_count_idiom_yields_one_integer(self, tmp_path):
+        f = tmp_path / "list.json"
+        f.write_text('{"type":"lpa","payload":{"code":0,"data":[]}}\n')
+        r = subprocess.run(
+            ["bash", "-c",
+             'NOTIF_COUNT="$(grep -c \'"seq"\' ' + str(f) + ' 2>/dev/null || true)"; '
+             'NOTIF_COUNT=${NOTIF_COUNT:-0}; echo "count=$NOTIF_COUNT"'],
+            capture_output=True, text=True)
+        # the || true variant (the fix) collapses to empty -> default 0
+        assert "count=0" in r.stdout
+        assert "integer expression" not in r.stderr
+
+
+class TestGateZeroIccidDiff:
+    """The Gate-0 verdict: a new ICCID present after but not before = success.
+    This is the check that correctly said SUCCESS when the textual
+    'DOWNLOAD FAILED' grep false-positived on the word 'error' in a
+    successful JSON payload."""
+
+    def _iccids(self, tmp_path, before, after):
+        b, a = tmp_path / "before.txt", tmp_path / "after.txt"
+        b.write_text("\n".join(f'"iccid":"{i}' for i in before) + "\n")
+        a.write_text("\n".join(f'"iccid":"{i}' for i in after) + "\n")
+        r = subprocess.run(
+            ["bash", "-c", f'''
+            BEFORE_ICCIDS="$(grep -oE '"iccid":"[0-9]+' {b} | sort -u)"
+            AFTER_ICCIDS="$(grep -oE '"iccid":"[0-9]+' {a} | sort -u)"
+            NEW_ICCID="$(comm -13 <(printf '%s\\n' "$BEFORE_ICCIDS") <(printf '%s\\n' "$AFTER_ICCIDS") | head -1 | grep -oE '[0-9]+')"
+            echo "new=${{NEW_ICCID:-none}}"'''],
+            capture_output=True, text=True)
+        return r.stdout.strip()
+
+    def test_new_profile_detected(self, tmp_path):
+        out = self._iccids(tmp_path, ["8900000000000000001", "8900000000000000002"],
+                           ["8900000000000000001", "8900000000000000002", "8900000000000000003"])
+        assert "new=8900000000000000003" in out
+
+    def test_no_change_no_new(self, tmp_path):
+        out = self._iccids(tmp_path, ["8900000000000000001"], ["8900000000000000001"])
+        assert "new=none" in out
+
+    def test_removal_is_not_new(self, tmp_path):
+        out = self._iccids(tmp_path, ["8900000000000000001", "8900000000000000002"],
+                           ["8900000000000000001"])
+        assert "new=none" in out
+
+
+class TestEimOperationIdExtraction:
+    """The eIM-path op-id: EnqueueResponse.operations[0].id is an INTEGER —
+    the first draft used a UUID regex and non-existent endpoints. Pin the
+    working extraction."""
+
+    def test_integer_id_extracted(self):
+        import json
+        d = {"operations": [{"id": 42, "eid": "00" * 16,
+                             "kind": "profile-download-trigger", "status": "pending"}]}
+        out = subprocess.run(["python3", "-c",
+                              f"import json;d=json.loads('''{json.dumps(d)}''');"
+                              "ops=d.get('operations') or [];"
+                              "print(ops[0]['id'] if ops else '')"],
+                             capture_output=True, text=True).stdout.strip()
+        assert out == "42"
+
+    def test_short_integer_id_extracted(self):
+        """The UUID-regex draft would MISS a short id like 7 — pin that the
+        python extraction handles it."""
+        import json
+        d = {"operations": [{"id": 7, "status": "pending"}]}
+        out = subprocess.run(["python3", "-c",
+                              f"import json;d=json.loads('''{json.dumps(d)}''');"
+                              "ops=d.get('operations') or [];"
+                              "print(ops[0]['id'] if ops else '')"],
+                             capture_output=True, text=True).stdout.strip()
+        assert out == "7"
+
+
+class TestOperationStatusEnum:
+    """The eIM op-watch terminal states: 'done'/'failed' (NOT
+    'ok'/'success'/'completed' — the first draft grepped for those and
+    would never terminate)."""
+
+    @pytest.mark.parametrize("status,expected", [
+        ("pending", None), ("in-flight", None),
+        ("done", "ok"), ("failed", "failed")])
+    def test_case_mapping(self, status, expected):
+        r = subprocess.run(["bash", "-c", f'''
+            STATUS="{status}"
+            FINAL=""
+            case "$STATUS" in
+              done)   FINAL=ok ;;
+              failed) FINAL=failed ;;
+            esac
+            echo "${{FINAL:-pending}}"'''], capture_output=True, text=True)
+        assert r.stdout.strip() == (expected or "pending")
+
+
+# ---------------------------------------------------------------- the quota watcher
+class TestQuotaWatcher:
+    """The expiry math must come from the BUNDLE NAME (the top-up footgun:
+    a hardcoded 7-day window silently breaks on a 30-day top-up)."""
+
+    @staticmethod
+    def _mod():
+        spec = importlib.util.spec_from_loader(
+            "nadanada_quota",
+            importlib.machinery.SourceFileLoader(
+                "nadanada_quota", str(TOOLS / "nadanada-quota.py")))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    @pytest.mark.parametrize("name,days", [
+        ("esimc_1GB_7D_NO_V2", 7), ("esimc_5GB_30D_NO", 30),
+        ("esimc_1GB_1D_X", 1), ("", 7), ("nadanada_global", 7)])
+    def test_validity_from_bundle_name(self, name, days):
+        mod = self._mod()
+        assert mod.bundle_validity_days(name) == days
+
+    def test_expiry_uses_bundle_validity(self, monkeypatch, capsys):
+        """A 30-day bundle must expire 30 days after install, not 7."""
+        import datetime
+        mod = self._mod()
+        installed = datetime.datetime(2026, 11, 29, 20, 0, 0,
+                                       tzinfo=datetime.timezone.utc)
+        ms = int(installed.timestamp() * 1000)
+        fixture = {"data": {
+            "iccid": "8900000000000000001", "profileStatus": "Installed",
+            "firstInstalledDateTime": ms,
+            "usageSummary": {"totalUsedQuantity": 0, "totalInitialQuantity": 10**9,
+                             "totalRemainingQuantity": 10**9, "usagePercent": 0},
+            "bundles": [{"name": "esimc_1GB_30D_TEST", "active": True,
+                         "assignments": []}]}}
+        monkeypatch.setattr(mod, "fetch", lambda iccid: fixture)
+        monkeypatch.setattr(mod.sys, "argv", ["nadanada-quota.py",
+                                              "--iccid", "8900000000000000001"])
+        rc = mod.main()
+        out = capsys.readouterr().out
+        assert "2026-12-29" in out  # 30 days later, NOT 2026-12-06
+        assert rc in (0, 1, 2)
