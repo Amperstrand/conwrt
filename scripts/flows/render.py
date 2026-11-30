@@ -122,13 +122,27 @@ def _install_package(step: Step, target: dict[str, Any]) -> tuple[list[str], lis
     return host, router
 
 
-def _apply_use_case_ops(step: Step) -> list[Op]:
+def _apply_use_case_ops(step: Step, flow_params: dict[str, Any] | None = None) -> list[Op]:
+    """Render a use case, letting flow-level params fill in what the step omits.
+
+    A step's own `use_case_params` are literal values chosen by the flow author;
+    flow-level params are what the operator supplies at run time. Until now only
+    the former reached the use case, so a preset with a required operator field
+    rendered its empty default even though the flow collected the value. Steps
+    keep precedence: an explicit literal is never clobbered by a flow default.
+    """
     from use_cases import get as get_use_case
 
     uc = get_use_case(step.use_case)
     if uc is None or uc.build_configure_ops is None:
         return [Comment(f"use case '{step.use_case}' unavailable or has no ops")]
-    return list(uc.build_configure_ops(step.use_case_params))
+
+    merged: dict[str, Any] = {}
+    for name in uc.params:
+        if flow_params and name in flow_params:
+            merged[name] = flow_params[name]
+    merged.update(step.use_case_params)
+    return list(uc.build_configure_ops(merged))
 
 
 def _password_ops() -> list[Op]:
@@ -259,7 +273,7 @@ def _step_parts(step: Step, target: dict[str, Any], params: dict[str, Any]) -> t
     if step.kind == "install_repo_package":
         return ([], _install_repo_package_ops(step, target))
     if step.kind == "apply_use_case":
-        return ([], _apply_use_case_ops(step))
+        return ([], _apply_use_case_ops(step, params))
     if step.kind == "password":
         return ([], _password_ops())
     if step.kind == "set_password":
