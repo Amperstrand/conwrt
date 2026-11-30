@@ -763,3 +763,30 @@ fn sqm_and_doh_renders_unchanged_shape() {
         "uci set https-dns-proxy.main.resolver_url='https://cloudflare-dns.com/dns-query'"
     ));
 }
+
+/// Pin the harness fix directly.
+///
+/// `assert_plan_matches_golden` used to forward only `profile.requires().first()`
+/// as the model's capability. No profile in this tree requires more than one, so
+/// the golden sweep cannot catch a regression here - the mutation survives it.
+/// This test therefore exercises the helper with a genuinely multi-capability
+/// list, which is the only construction that fails if the helper reverts to
+/// forwarding a single tag.
+#[test]
+fn harness_forwards_every_capability_it_is_given() {
+    let wanted = vec!["ethernet".to_string(), "wifi".to_string()];
+    let model = model_with_capabilities(Some(wanted.clone()));
+    let declared = model.capabilities.as_deref().unwrap_or(&[]);
+
+    assert_eq!(
+        declared.len(),
+        wanted.len(),
+        "helper dropped capabilities: got {declared:?}, wanted {wanted:?}"
+    );
+    for cap in &wanted {
+        assert!(
+            declared.iter().any(|c| c == cap),
+            "helper lost capability {cap:?}; got {declared:?}"
+        );
+    }
+}
