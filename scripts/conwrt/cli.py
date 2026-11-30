@@ -402,6 +402,12 @@ def _build_parser() -> argparse.ArgumentParser:
     bake_parser.add_argument("--ssh-key", default=None)
     bake_parser.add_argument("--hostname", default="")
     bake_parser.add_argument("--lan-ip", default="")
+    bake_parser.add_argument("--self-install", default="", metavar="URL",
+                             help="bake the #910 self-installer: stage-1 fetches URL "
+                                  "and runs sysupgrade -n on it autonomously")
+    bake_parser.add_argument("--self-install-sha256", default="", metavar="SHA",
+                             help="the pinned sha256 of the self-install image (the "
+                                  "safety contract — required with --self-install)")
     bake_parser.set_defaults(func=bake_mod.cmd_initramfs_bake)
 
     from conwrt import esim_preflight as esim_pf_mod
