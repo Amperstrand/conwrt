@@ -34,6 +34,14 @@ _SECRET_RE = re.compile(r"^[A-Za-z0-9+/=_\-]{8,128}$")
 # A hostname or IPv4 literal only. Anything else could inject into the uci value.
 _HOST_RE = re.compile(r"^[A-Za-z0-9.\-]{1,253}$")
 
+# A whole-value site-bundle placeholder, e.g. `{{auth_secret}}`.
+#
+# generate_site.py renders every flow with `{{name}}` tokens and substitutes them
+# in the browser, so the preview path must accept one. The anchor is what keeps
+# this safe: the token must be the ENTIRE value, so `{{x}};reboot`, `a'{{x}}` and
+# `{{ x }}` all still fail the charset gates above rather than slipping through.
+_WHOLE_PLACEHOLDER_RE = re.compile(r"^\{\{[A-Za-z_][A-Za-z0-9_]*\}\}$")
+
 
 def _parse_onboarding(text: str) -> dict[str, str]:
     """Parse the KEY=value contract emitted by `tollgate-auth init`."""
@@ -76,13 +84,18 @@ def _resolve(params: dict[str, Any]) -> dict[str, Any]:
         )
 
     secret = merged["auth_secret"]
-    if not _SECRET_RE.match(secret):
+    # The site bundle renders previews with `{{name}}` tokens and substitutes them
+    # in the browser, so the preview path must be able to build a script from a
+    # placeholder. Accept ONLY a whole-value token: `{{x}};reboot` and `a'{{x}}`
+    # still fail the charset gate, because the anchor requires the token to be the
+    # entire value.
+    if not _WHOLE_PLACEHOLDER_RE.match(secret) and not _SECRET_RE.match(secret):
         raise ValueError(
             "auth_secret contains characters that are unsafe in a shell string "
             "(a quote would break out of the single-quoted value)"
         )
     host = merged["auth_server"]
-    if not _HOST_RE.match(host):
+    if not _WHOLE_PLACEHOLDER_RE.match(host) and not _HOST_RE.match(host):
         raise ValueError(f"auth_server {host!r} is not a plain hostname or IPv4 literal")
 
     # Defaults: accounting is optional and falls back to the auth server.
