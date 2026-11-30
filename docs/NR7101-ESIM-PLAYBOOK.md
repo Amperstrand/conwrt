@@ -374,6 +374,17 @@ The tooling hygiene that prevents the wedge: never `kill -9` an lpac
 session (SIGTERM first — every SIGKILL mid-session risks an orphan);
 the `tmo` tool (conwrt #913) is the right shape for images without `timeout`.
 
+### The line's real capacity (2026-11-30, measured)
+
+A single-stream speedtest on this line reads ~2 Mbps — **that is a
+TCP-window/RTT artifact (~780 ms RTT), not the line's capacity**. Parallel
+streams scale to broadband class: 4 concurrent = ~72 Mbps, 8 = ~115 Mbps
+(still scaling). Any throughput-critical flow (bulk transfer, a workload,
+a deliberate drain) must run MULTI-STREAM. Other measured facts: v4-only
+PDP (no global IPv6), CGNAT (100.102.x wwan → the 51.198.x public pool,
+session-stable), clean DNS (proper NXDOMAIN, no captive-portal hijack),
+MTU 1388 (the QMAP overhead).
+
 ### Where the evidence lives (all public)
 
 - conwrt #919 (the unblock thread), #896 (the cancel-semantics
