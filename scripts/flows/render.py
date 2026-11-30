@@ -136,7 +136,6 @@ def _apply_use_case_ops(step: Step, flow_params: dict[str, Any] | None = None) -
     keep precedence: an explicit literal is never clobbered by a flow default.
     """
     from use_cases import get as get_use_case
-    from opcodes import Comment
 
     uc = get_use_case(step.use_case)
     if uc is None or not getattr(uc, "build_configure_ops", None):
