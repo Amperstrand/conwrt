@@ -291,3 +291,93 @@ bench-gap audit.
 4. conwrt `docs/NR7101-FLEET.md` + `recipes/zyxel/nr7101/notes.md`.
 5. ccid-firmware-rs `AGENTS.md` — the card-safety doctrine, before any
    hardware session.
+
+## The current-flow runbook (2026-11-30 — everything needed, public-only)
+
+> **For the remote-unit lane (felixfelix-bot) and anyone without the private
+> bench repo**: this section + the lpac fork's releases + the linked issues
+> are the COMPLETE kit. Nothing below requires private material.
+
+### 0. The binary — fetch it, don't build it
+
+The formal convergence build is a public release on the fork:
+
+```
+gh release download v2.3.0-amperstrand-converge-a78a498 \
+  --repo Amperstrand/lpac --pattern '*.tar.gz'
+tar -xzf lpac-25.12.5-ramips-mt7621-mipsel.tar.gz -C /   # on the router
+```
+
+MSS 255, the ES10b debug (`LPAC_DEBUG_ES10B=1`), the order-preserving
+no-cancel, the `-b` replay, the 9 spec fixes. Verify after install with the
+cheap read (below) BEFORE any profile operation.
+
+### 1. The gates (in order — each is free)
+
+```sh
+# the cheap read: proves APDU + transport before anything costs anything
+ssh root@<router> 'LPAC_APDU=at_csim LPAC_APDU_AT_HEX=UPPER \
+  LPAC_APDU_AT_DEVICE=/dev/ttyUSB2 lpac profile list'
+```
+
+- **Settle ≥10 s between lpac invocations** (back-to-back sessions on the
+  modem tty flake — the channel-open AT-timeout class, hit repeatedly).
+- **A failed cheap read with `SW=6A81` or a silent AT port = the channel
+  wedge** — recover BEFORE proceeding (the ladder, §5).
+
+### 2. The purchase (nadanada, no KYC, Lightning)
+
+Manual: https://nadanada.me/esim → pick the $0.99 data plan → Lightning at
+checkout → pay → the activation code (`LPA:1$…$…`) appears. The vendor's
+API is public (`/api/v2/openapi.json`) if you want to automate; the flow is
+POST /esim/purchase → bolt11 → pay → POST /esim/complete.
+
+### 3. The download (the split transport)
+
+APDU on-router + HTTP relayed to an interneted host (`LPAC_HTTP=stdio`);
+the host relay does TLS against the GSMA RSP2 Root CI1 (pin the SPKI or
+use the CA bundle — the default system store CANNOT verify the SM-DP+
+chain).
+
+```sh
+lpac profile download -s <smdp> -m <matching-id> -i <imei>
+# the IMEI is readable via: ubus call wwand status | grep imei
+```
+
+**THE CONSUMPTION RULE**: with this build, failures before
+`getBoundProfilePackage` leave the code usable (the order is preserved);
+after the BPP fetch, assume spent. Never run a paid download on an unfixed
+lpac (auto-cancel terminal-kills the order — conwrt #896).
+
+### 4. After the install
+
+```sh
+lpac notification process -a -r   # deliver the PIRs AND remove them (-r is mandatory)
+lpac profile enable <iccid>       # then:
+reboot                            # the enable leaves the modem's USIM session stale
+                                 # ("card error"); the reboot re-reads the card.
+                                 # NEVER AT+CFUN=1,1 (the crash-loop class)
+```
+
+### 5. The recovery ladder (the wedge classes, proven)
+
+1. `AT+CCHC=<n>` — close an orphaned logical channel (the targeted fix;
+   the signature: `AT+CCHO` → plain ERROR while latched)
+2. `wwandctl reattach` — QMI detach/re-attach (no full reset)
+3. Router `reboot` — clears the modem's UIM state, NOT the card's channel state
+4. **The SIM slot toggle** — the full recovery: `uci set
+   network.wwmodem_auto.sim_slot="2"; uci commit network; ubus call wwand
+   reload` → 45 s → back to `"1"` → reload. The card cold re-powers; both
+   channel and session state clear; re-registration ~60 s.
+
+The tooling hygiene that prevents the wedge: never `kill -9` an lpac
+session (SIGTERM first — every SIGKILL mid-session risks an orphan);
+the `tmo` tool (conwrt #913) is the right shape for images without `timeout`.
+
+### Where the evidence lives (all public)
+
+- conwrt #919 (the unblock thread), #896 (the cancel-semantics
+  reconciliation), #912 (the wedge classes + the recovery ladder), #866/
+  #865/#862 (the lpac bug closures), #921 (the mbedTLS/ECDSA species
+  finding), #923 (the ubus IMEI path)
+- The fork's release notes (this build's exact contents)
