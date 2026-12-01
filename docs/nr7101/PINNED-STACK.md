@@ -18,27 +18,47 @@ reproducible result — pin it before claiming it.
 | SM-DP+ TLS trust | the GSMA RSP2 CI bundle (`/root/vpcd-nr7101/ci-bundle.pem` — the relay's `CTX`) | the TLS gate; the default CA store CANNOT verify the SM-DP+ chain (8.1.1's sibling lesson) |
 | 9eSIM card | EID `89086030…62` (the full EID lives in the private inventory), production GSMA CI (euiccCiPKId `81370f51…`) — no free/public code is obtainable for it (EID-locked family + empty pools + SGP.26 PKI mismatch: see FREE-PROFILE-AVAILABILITY.md) | felixfelix-bot #868 |
 
-## The wwand question (why a fork, and what the fork is for)
+## The wwand question — resolved (2026-12-01): the fork is upstream; pin the feed
 
-The OpenWrt **feed** ships upstream ddimension/wwand — that base is fine
-for a stock single-card user (felix's flow needs no fork feature: lpac
-at_csim + the modem's own tty; he even drove the slot with raw AT).
+The OpenWrt **feed** ships upstream ddimension/wwand, and that is now
+the whole story. The **Amperstrand fork** existed for the BENCH flow —
+`wwandctl sims` (the authoritative card↔seat map), `slot <n>` (the
+daemon-managed seat switch — the only clean way we found off the
+post-profile-flip seat), `reset` (the GPIO modem reset door — the cure
+for the sim_transport wedge class), the recovery watchdogs, the MF286D
+port entries, and the rsim/remote-SIM system — and **all of it is
+merged upstream**: the fork's tip (`8e0f8690`) is an ancestor of the
+feed's own pin, and every door above is in the tree at that pin
+(`sims`, `slot`, `rsim`, the MF286D `LOCAL_PORTS` entry, the TX-stall
+watchdog). There are no forward-PR candidates left to gate. A stock
+single-card user needs none of these doors (lpac at_csim + the modem's
+own tty); the bench flow needs them and gets them from the feed.
 
-The **Amperstrand fork** (ddimension main + our ~54 commits, always kept
-containing upstream's HEAD) exists for the BENCH flow, and the eSIM
-test bed depends on its doors: `wwandctl sims` (the authoritative
-card↔seat map), `slot <n>` (the daemon-managed seat switch — the only
-clean way we found off the post-profile-flip seat), `reset` (the GPIO
-modem reset door — the cure for the sim_transport wedge class), the
-recovery watchdogs, the MF286D port entries, and the rsim/remote-SIM
-system. Upstream has none of those yet; they are the forward-PR
-candidates when the owner gates them.
+**The pin** (built 2026-12-01 from the ddimension openwrt-repo feed
+Makefile in the ramips/mt7621 SDK 25.12.4; kmod DEPENDS stripped for
+the kernel-less SDK — the unit already runs those modules):
 
-**Known pinning debt (do not trust, re-pin):** the wwand daemon +
-wwandctl binaries on the bench unit are an **October 17 2026 build of
-the fork at an untracked commit** (raw scp'd binaries, no package, no
-build record). The next wwand-touching session must rebuild from the
-current fork HEAD, deploy as a package, and record the commit here.
+| Package | Version | Source | sha256 |
+|---|---|---|---|
+| wwand | 1.10.0_pre35-r1 | ddimension/wwand @ `748ee4a3ca8a40ac9a4b9ab02a0eff71e098da69` (the feed's own `PKG_SOURCE_VERSION`) | `079a1559d6f4c2f7767db19cba2f5dea3ffa0584e586662f81096177a306b3f6` |
+| wwand-qmi | 1.10.0_pre35-r1 | same | `2f6cf1bc8e6b9c7d034dcb3a23e438db887adc8055b97eeb80ee34703f353177` |
+
+The same build emits the rest of the set (mbim, ncm, esim, gps, mhi,
+the datapath variants). The artifacts and the pin record are banked in
+the private bench records (`wwand-upstream-pin-20261201/`).
+
+**Caveat on the earlier reading.** This file long described the fork
+as "~54 commits ahead", and it was once miscounted as 856 — both were
+shallow-clone ancestry artifacts. Run `git fetch --unshallow` before
+trusting any fork/upstream count.
+
+**Deployed-binary caveat (still true, owner-gated):** the wwand daemon
++ wwandctl on the eSIM bench unit are an **October 17 2026 build at an
+untracked commit** (raw scp'd, no package). The pin above is the
+reproducible replacement — but the only unit running the daemon is a
+live production deployment whose data session an upgrade would bounce,
+so the install waits for a maintenance window. Until then "do not
+trust" applies to the *deployed* binaries, not to the supply.
 `wwand-lpac-2.3.0-r4` on the unit is the feed's package (tracked).
 
 ## Rule for every future run
