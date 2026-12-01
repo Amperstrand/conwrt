@@ -95,6 +95,24 @@ cat <&3 & exec cat >&3`) that owns the modem AT tty directly.
 > [MODEM-AS-READER-PLAYBOOK.md](MODEM-AS-READER-PLAYBOOK.md) §"ifd-modemifd's
 > ongoing role" for the full boundary.
 
+### The driver rule (2026-12-01 — learned from a replication's failed paid attempt)
+
+**Use `LPAC_APDU=at_csim` (AT+CSIM) for the NR7101 eSIM spike. Not `at` (AT+CGLA).**
+
+- Upstream marks the `at` backend **"FOR DEMO PURPOSES ONLY"** and plans its
+  **removal in lpac 3.0** (estkme-group/lpac#479); the maintainers are actively
+  hardening `at_csim` (#482, #471, #468). The AT-only static build carries both.
+- **The proof is on `at_csim`**: the production install this playbook documents
+  (7823 B IDEMIA BPP, install `code:0`) ran on it. A replication using `at`
+  for the same install **failed at `loadBoundProfilePackage` with
+  `unknown,unknown`** — the `at` driver sends each 255-byte STORE DATA block as
+  a ~530-character `AT+CGLA` line, and the RG502Q's CGLA path is not the
+  verified carrier for those blocks. **`at` passes reads** (`chip info`,
+  `profile list`) — which proves nothing about the load. The long-block
+  behavior of `at` on this modem is unverified; treat it as the legacy/demo
+  fallback only.
+- The public harness (`tools/nadanada/`) already hardcodes `at_csim`.
+
 Why this beats the alternatives:
 
 | Option | Verdict | Why |
@@ -112,8 +130,9 @@ port-shuffle finding is in ifd-modemifd's README).
 
 > **25.12.x note (2026-11-26): the APDU and HTTP legs can be split.** `lpac`'s
 > APDU driver and HTTP driver are independent, so a router with **no WAN** can
-> still provision: keep `LPAC_APDU=at` on the router against the local tty
-> (fast), and set `LPAC_HTTP=stdio` so only the HTTPS bodies are relayed to a
+> still provision: keep `LPAC_APDU=at_csim` on the router against the local tty
+> (fast — **`at_csim`, not `at`: see the driver rule below**), and set
+> `LPAC_HTTP=stdio` so only the HTTPS bodies are relayed to a
 > host that has internet. `driver/http/stdio.c` is always compiled in and
 > speaks a small JSON protocol, so the AT-only static build already contains
 > it — no curl, no NAT, no fleet uplink, and the router's wrong clock stops
