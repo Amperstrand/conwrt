@@ -1094,3 +1094,41 @@ no better. A wrong theory filed as an issue with its evidence is still
 worth more than a silent correct workaround — the issue is searchable,
 the workaround is not (see #841's retraction chain: filed, disproven,
 corrected, all in public).
+
+## eSIM Campaign Lessons (2026-11-29 → 12-01, the nadanada/SGP.22/SGP.32 engagement)
+
+Rules from the NR7101 eSIM campaign (the complete record: the public
+`docs/NR7101-ESIM-PLAYBOOK.md` + the private bench session log). The
+species-specific rules (the `at_csim` driver rule, the activation-code
+consumption semantics, the channel-wedge recovery ladder) live in the
+playbook; these are the cross-cutting ones. Each was paid for.
+
+1. **Documentation drift is a failure root cause — grep for the old path
+   the minute a new one is proven.** The split-transport note said
+   `LPAC_APDU=at`; the production install proved `at_csim`; the docs were
+   never updated. A replicator followed the docs exactly and lost a paid
+   activation code at the load stage. Fixing the instance (the install) and
+   leaving the docs pointing at the superseded path is a scheduled
+   recurrence — the "fix the class" rule applied to prose.
+2. **A release asset is not proven by the binary's sha alone — verify it was
+   built AFTER the build-script fix it depends on.** The convergence release
+   carried a dangling `libcurl.so.4` symlink: the binary was bit-identical
+   across builds while the bundle assembly was broken, because the asset was
+   uploaded three hours before the sibling lane's `cp -aL` fix landed. The
+   first consumer's extraction found it; our own deployment had it too
+   (masked by a code path that never loaded that library). Check the
+   artifact's full contents against the current build script, not the
+   binary against its pin.
+3. **Empty ≠ success — any "it's empty" verdict checks the call's own
+   status.** A notification drain was declared complete because the
+   follow-up list returned zero items; the list call had actually failed
+   (a transport timeout) and an error payload has no items to count. Seven
+   notifications sat pending until a closing sweep caught it. A count of
+   zero from a call that could fail is not evidence of zero.
+4. **A converged lane is retired, not polled.** After every artifact is
+   banked and every remaining action sits on an external clock (reviewers,
+   a maintainer, the owner's gates, an expiry), a lane polling "unchanged"
+   every twenty minutes is quota for nothing. Write the handoff
+   (outcome/state/validation/blockers/next) into the lane notes, say so,
+   and let the sequencer retire it; a fresh lane resumes from the handoff
+   when a real input lands.
