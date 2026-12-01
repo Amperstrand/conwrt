@@ -69,11 +69,17 @@ The only local patch is the kmod `DEPENDS` strip for the kernel-less SDK
 flavor (the unit already runs those modules). Full set built: wwand,
 -qmi, -mbim, -ncm, -esim, -gps, -mhi, -apntest, the datapath variants.
 
-**Deploying the pin is owner-gated.** The only unit running wwand is
-the live nadanada production deployment; upgrading its modem daemon
-bounces the real data session. The bench's non-production unit runs no
-wwand, so there is no idle install target — the artifact set is the
-pinned supply for the next maintenance window.
+**Deployed (verified live 2026-12-01, read-only SSH):** the production
+unit already runs the feed's `wwand-1.10.0_pre35-r1` and
+`wwand-qmi-1.10.0_pre35-r1` — installed 2026-11-25 20:36 as packages
+from the bench package mirror, `apk audit` clean on the binaries (no
+raw-scp'd overrides left). Same source commit as the pin; a different
+*build* than the local apk table above (the binaries differ in size and
+hash — build-host difference, same source), so the table is the
+reproducible supply, not the bytes on the unit. The bench's
+non-production unit runs no wwand. Upgrading the production unit's
+modem daemon bounces the real data session, so any *future* bump of
+this pin is owner-gated — this one is already in place.
 
 ## Rule for every future run
 
