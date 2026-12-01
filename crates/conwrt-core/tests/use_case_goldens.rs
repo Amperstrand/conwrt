@@ -549,6 +549,23 @@ fn ap_nostr_id_matches_1x_golden() {
 }
 
 #[test]
+fn radius_nas_wpa2_only_validation() {
+    let mut profile = RadiusNasProfile {
+        auth_server: "radius.example.com".into(),
+        auth_secret: "GOLDENplaceholder0123456789abc".into(),
+        ..RadiusNasProfile::default()
+    };
+    assert_eq!(profile.effective_encryption(), "wpa2+ccmp");
+    assert!(profile.validate().is_ok());
+    profile.encryption = "wpa2+ccmp".into();
+    assert!(profile.validate().is_ok());
+    for mode in ["wpa3", "wpa3+ccmp", "wpa3-ccmp", "wpa3-mixed+ccmp", "wpa2-mixed+ccmp", "none", "psk2"] {
+        profile.encryption = mode.into();
+        assert!(profile.validate().is_err(), "must reject {mode}");
+    }
+}
+
+#[test]
 fn radius_nas_matches_1x_golden() {
     assert_plan_matches_golden(
         Profile::RadiusNas(RadiusNasProfile {
@@ -558,6 +575,7 @@ fn radius_nas_matches_1x_golden() {
             acct_server: "radius.example.com".into(),
             acct_port: "1813".into(),
             acct_secret: "GOLDENplaceholder0123456789abc".into(),
+            encryption: String::new(),
             nas_identifier: String::new(),
         }),
         include_str!("goldens/radius-nas.sh"),
@@ -610,6 +628,7 @@ fn radius_nas_rejects_shell_unsafe_secret() {
         acct_server: "radius.example.com".into(),
         acct_port: "1813".into(),
         acct_secret: "GOLDENplaceholder0123456789abc".into(),
+        encryption: String::new(),
         nas_identifier: String::new(),
     };
     let err = bad

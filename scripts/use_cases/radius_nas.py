@@ -42,6 +42,10 @@ _HOST_RE = re.compile(r"^[A-Za-z0-9.\-]{1,253}$")
 # and ordinary values. Browser substitution security is not verified here.
 _WHOLE_PLACEHOLDER_RE = re.compile(r"^\{\{[A-Za-z_][A-Za-z0-9_]*\}\}$")
 
+# Only WPA2-Enterprise/CCMP is supported; WPA3 requires PMF research.
+_EAP_ENCRYPTION_MODES = frozenset({"wpa2+ccmp"})
+_DEFAULT_EAP_ENCRYPTION = "wpa2+ccmp"
+
 
 def _parse_onboarding(text: str) -> dict[str, str]:
     """Parse the KEY=value contract emitted by `tollgate-auth init`."""
@@ -112,6 +116,19 @@ def _resolve(params: dict[str, Any]) -> dict[str, Any]:
     if params.get("nas_identifier"):
         merged["nas_identifier"] = str(params["nas_identifier"])
 
+    # Encryption must be 802.1X-capable. Without an EAP mode, `ieee8021x=1` is set
+    # but hostapd has no EAP mode to run: it either refuses the config or brings
+    # the AP up as an OPEN network, which authenticates nobody while looking like
+    # it works. A PSK mode is the same class of bug -- stations would join with a
+    # shared key and never contact the RADIUS server.
+    encryption = str(params.get("encryption") or "").strip()
+    if encryption and encryption not in _EAP_ENCRYPTION_MODES:
+        raise ValueError(
+            f"encryption {encryption!r} is unsupported (WPA3 PMF behavior not verified); "
+            f"use one of {sorted(_EAP_ENCRYPTION_MODES)}"
+        )
+    merged["encryption"] = encryption or _DEFAULT_EAP_ENCRYPTION
+
     return merged
 
 
@@ -136,12 +153,21 @@ def _radius_nas_ops(params: dict[str, Any]) -> list[Op]:
     ]
     if "nas_identifier" in r:
         sets.append(f"nas_identifier='{r['nas_identifier']}'")
+    # Enable AP sections explicitly. Hardware verification of this patch: NOT RUN.
+    sets.append("disabled='0'")
+    sets.append(f"encryption='{r['encryption']}'")
 
     body = "; ".join(f"uci set wireless.$_s.{s}" for s in sets)
+    # Filter to AP interfaces. A travelmate/wwansta/mesh uplink is also a
+    # wifi-iface, so an unfiltered loop would write enterprise-AP settings onto the
+    # uplink and -- via disabled='0' -- force-enable an interface the operator had
+    # deliberately left down.
     ops.append(ShellCommand(
         command=(
             "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface'"
-            " | cut -d. -f2 | cut -d= -f1); do " + body + "; done"
+            " | cut -d. -f2 | cut -d= -f1); do"
+            ' [ "$(uci -q get wireless.$_s.mode)" = "ap" ] || continue; '
+            + body + "; done"
         )
     ))
     ops.append(Comment(text="hostapd only reads auth_* once 802.1X is on, so commit and reload"))
@@ -153,6 +179,7 @@ def _radius_nas_ops(params: dict[str, Any]) -> list[Op]:
         command=(
             "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface'"
             " | cut -d. -f2 | cut -d= -f1); do"
+            ' [ "$(uci -q get wireless.$_s.mode)" = "ap" ] || continue;'
             " _v=$(uci -q get wireless.$_s.auth_server);"
             ' [ -n "$_v" ] || { echo "MISSING auth_server on $_s"; exit 1; };'
             " done; echo 'radius-nas: auth_* set on every wifi-iface'"
@@ -173,6 +200,9 @@ register(UseCase(
     packages=["wpad-mbedtls"],
     packages_remove=["wpad-basic-mbedtls"],
     params={
+        "encryption": ParamDef(type=str, default=_DEFAULT_EAP_ENCRYPTION,
+            choices=("wpa2+ccmp",), allow_empty=False,
+            description="WPA2-Enterprise/CCMP only; WPA3 PMF behavior not yet verified."),
         "onboarding_file": ParamDef(type=str, default="",
             description="Path to ap-onboarding.txt from `tollgate-auth init` (recommended)."),
         "onboarding": ParamDef(type=str, default="",

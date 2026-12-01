@@ -1237,6 +1237,9 @@ scripts/generate_nostr_keypair.py — the planner does not generate keys)"
     }
 }
 
+/// WPA2-Enterprise/CCMP only; WPA3 support awaits PMF research.
+pub const EAP_ENCRYPTION_MODES: [&str; 1] = ["wpa2+ccmp"];
+
 /// RADIUS NAS — configure this AP to authenticate clients against a RADIUS
 /// server set up by `tollgate-auth init`.
 ///
@@ -1262,6 +1265,11 @@ pub struct RadiusNasProfile {
     pub acct_port: String,
     /// Accounting secret; defaults to `auth_secret` when empty.
     pub acct_secret: String,
+    /// 802.1X-capable encryption mode. Empty means 'not specified' and the
+    /// planner emits `wpa2+ccmp`. `'none'` and the PSK/SAE modes are rejected:
+    /// they would produce an AP that never contacts the RADIUS server, which
+    /// looks like it works while authenticating nobody.
+    pub encryption: String,
     /// Optional nas_identifier. Empty by default because `ap-nostr-id` owns it.
     pub nas_identifier: String,
 }
@@ -1270,6 +1278,13 @@ impl RadiusNasProfile {
     /// The same shell-safety gate `ApNostrIdProfile` applies to npub, for the
     /// same reason: these values land inside single-quoted shell strings.
     pub fn validate(&self) -> Result<(), Unsupported> {
+        if !self.encryption.is_empty() && !EAP_ENCRYPTION_MODES.contains(&self.encryption.as_str())
+        {
+            return Err(Unsupported::InvalidParams(format!(
+                "encryption {:?} is unsupported (WPA3 PMF behavior not verified); use one of {:?}",
+                self.encryption, EAP_ENCRYPTION_MODES
+            )));
+        }
         if self.auth_server.trim().is_empty() {
             return Err(Unsupported::InvalidParams(
                 "auth_server is required (take it from `tollgate-auth init`'s ap-onboarding.txt)"
@@ -1383,6 +1398,19 @@ impl RadiusNasProfile {
             "1813"
         } else {
             &self.acct_port
+        }
+    }
+
+    /// Effective encryption mode: defaults to `wpa2+ccmp` when unset.
+    ///
+    /// Always 802.1X-capable. There is deliberately no "leave the mode alone"
+    /// state: a NAS that configures RADIUS but serves a PSK or open network is
+    /// the exact bug this field exists to prevent.
+    pub fn effective_encryption(&self) -> &str {
+        if self.encryption.is_empty() {
+            "wpa2+ccmp"
+        } else {
+            &self.encryption
         }
     }
 }

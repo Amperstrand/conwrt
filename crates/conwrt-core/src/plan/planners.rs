@@ -4490,8 +4490,13 @@ pub(super) fn plan_radius_nas(
         format!("acct_server='{}'", r.effective_acct_server()),
         format!("acct_port='{}'", r.effective_acct_port()),
         format!("acct_secret='{}'", r.effective_acct_secret()),
+        // Without this the interface stays down and no AP appears at all.
+        "disabled='0'".to_string(),
     ];
     let mut sets = sets;
+    if !r.effective_encryption().is_empty() {
+        sets.push(format!("encryption='{}'", r.effective_encryption()));
+    }
     if !r.nas_identifier.is_empty() {
         sets.push(format!("nas_identifier='{}'", r.nas_identifier));
     }
@@ -4504,7 +4509,7 @@ pub(super) fn plan_radius_nas(
 
     let ops = vec![
         PlanOp::Shell {
-            command: "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface' | cut -d. -f2 | cut -d= -f1); do ".to_string() + &body + "; done",
+            command: "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface' | cut -d. -f2 | cut -d= -f1); do [ \"$(uci -q get wireless.$_s.mode)\" = \"ap\" ] || continue; ".to_string() + &body + "; done",
         },
         PlanOp::CommitUci {
             config: "wireless".into(),
@@ -4515,13 +4520,13 @@ pub(super) fn plan_radius_nas(
         // Read back; never trust `uci set` echo (bench lesson: a single-quote
         // bug wrote a literal string as the LAN IP).
         PlanOp::Shell {
-            command: "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface' | cut -d. -f2 | cut -d= -f1); do _v=$(uci -q get wireless.$_s.auth_server); [ -n \"$_v\" ] || { echo \"MISSING auth_server on $_s\"; exit 1; }; done; echo 'radius-nas: auth_* set on every wifi-iface'".into(),
+            command: "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface' | cut -d. -f2 | cut -d= -f1); do [ \"$(uci -q get wireless.$_s.mode)\" = \"ap\" ] || continue; _v=$(uci -q get wireless.$_s.auth_server); [ -n \"$_v\" ] || { echo \"MISSING auth_server on $_s\"; exit 1; }; done; echo 'radius-nas: auth_* set on every wifi-iface'".into(),
         },
     ];
 
     let verification = vec![VerificationCheck {
         description: "every wifi-iface carries auth_server".into(),
-        command: "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface' | cut -d. -f2 | cut -d= -f1); do _v=$(uci -q get wireless.$_s.auth_server); [ -n \"$_v\" ] || exit 1; done && echo yes".into(),
+        command: "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface' | cut -d. -f2 | cut -d= -f1); do [ \"$(uci -q get wireless.$_s.mode)\" = \"ap\" ] || continue; _v=$(uci -q get wireless.$_s.auth_server); [ -n \"$_v\" ] || exit 1; done && echo yes".into(),
         expect_contains: "yes".into(),
     }];
 
