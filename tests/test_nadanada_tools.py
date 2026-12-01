@@ -98,8 +98,10 @@ class TestBuyTool:
         rc = mod.main()
         out = capsys.readouterr().out
         assert rc == 0
-        assert calls["purchase"][0] == "POST"
-        assert calls["purchase"][2]["paymentMethod"] == "lightning"
+        purchase = calls["purchase"]
+        assert purchase is not None, "the purchase API call must have fired"
+        assert purchase[0] == "POST"
+        assert purchase[2]["paymentMethod"] == "lightning"
         assert FAKE_BOLT11 in out
         assert "8900000000000000001" in out
         assert FAKE_CODE in out
