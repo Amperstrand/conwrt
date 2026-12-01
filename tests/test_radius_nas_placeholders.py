@@ -64,6 +64,20 @@ def test_placeholder_in_host_is_rejected_when_embedded():
             _ops(auth_server=bad)
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("auth_server", "{{auth_server}}"),
+        ("auth_server", "rad.example.net"),
+        ("auth_secret", "{{auth_secret}}"),
+        ("auth_secret", "abcdefghijklmnopqrstuvwx"),
+    ],
+)
+def test_terminal_newline_is_rejected(field, value):
+    with pytest.raises(ValueError):
+        _ops(**{field: value + "\n"})
+
+
 def test_real_values_still_validate():
     """The gate must not have been loosened for ordinary values."""
     assert _ops()
