@@ -73,45 +73,157 @@ The only local patch is the kmod `DEPENDS` strip for the kernel-less SDK
 flavor (the unit already runs those modules). Full set built: wwand,
 -qmi, -mbim, -ncm, -esim, -gps, -mhi, -apntest, the datapath variants.
 
-**Install route without an SDK build (verified 2026-12-02, read-only):**
-ddimension publishes built packages at `https://ddimension.github.io/openwrt-repo/`
-in two channels per release/arch — `stable/` (tagged releases only;
-`wwand-1.9.0-r1` at check time) and `main/` (development). For
-`openwrt-25.12/mipsel_24kc` the `main` channel carries
-**`wwand-1.10.0_pre35-r1` and `wwand-qmi-1.10.0_pre35-r1`** — the pin: the
-feed commit that built them (`6f8f5622`) has `PKG_SOURCE_VERSION = 748ee4a3…`,
-the same source as the table above — alongside `pre39` and `pre44` (feed
-`main` at check time: `1.10.0_pre44` @ `33abd5ec`), which are newer than
-the pin and unverified on the RG502Q by us. The feed build compiles bytecode
+**Install from the feed — no SDK build (live-verified 2026-12-02).** ddimension
+publishes built packages at `https://ddimension.github.io/openwrt-repo/` in
+two channels per release and arch: `stable/` (tagged releases only —
+`wwand-1.9.0-r1` at check time) and `main` (development). The `main` index
+is cumulative: every version ever published stays installable after the
+channel moves on (`pre39` and `pre44` were the newest at check time,
+unverified by us). The feed build compiles bytecode
 (`CONFIG_WWAND_UCODE_SOURCE` off, its default — 340,614 B) where the local
-build above ships the `.uc` sources (664,629 B): same commit, different bytes.
+build above ships the `.uc` sources (664,629 B): same commit (`6f8f5622` pins
+`PKG_SOURCE_VERSION = 748ee4a3…`), different bytes. The table above is the
+from-source reproduction; this is the route with silicon behind it.
+
+**What the production unit runs** (read-only audit 2026-12-02 — every file of
+every package below hashed on the unit and compared with the feed's apk):
+
+| Package | Version | Bytes on the unit |
+|---|---|---|
+| wwand | `1.10.0_pre35-r1` | the feed's, plus one line in `/etc/init.d/wwand` (below) |
+| wwand-qmi | `1.10.0_pre35-r1` | the feed's, identical |
+| wwand-esim | `1.9.0_pre49-r1` | the feed's, identical |
+| wwand-ipa | `0.2.0_p3-r1` | the feed's, identical |
+| wwand-ipad | `0.2.0_p2-r1` | the feed's, except `/usr/lib/wwand/ipad` — a local build |
+| wwand-lpac | `2.3.0-r4` | bookkeeping only: `/usr/bin/lpac` is an Amperstrand/lpac build and `/usr/lib/lpac/` its bundle directory, neither from this package |
+
+Installed from the bench package mirror, whose copies are byte-identical to
+the feed's. The package files' mtimes are the source commit's time (the feed
+builds reproducibly), so they do not date the install; the feed lists these
+apks as published 2026-11-26. The init line (2026-11-29) and the lpac
+bundle directory (2026-11-30 … 12-01) are later edits.
+Note the mixed lines: the daemon is `1.10.0_pre35`, the eSIM plugin
+`1.9.0_pre49`. That is the combination the unit carries, and apk resolves it
+in one transaction — no dependency ties the plugin to the daemon's line. The
+line-matched `wwand-esim-1.10.0_pre35-r1` is in the feed as well; we have
+not run it.
+
+apk sha256 of the six, as fetched from `main` on 2026-12-02 (the feed's
+`versions.json` records commit, run and size per apk, no hashes):
+
+```text
+e2bc145adbcefbb4fa1a4f1fe72d8ef6c2f4e4a2c50737a85de1be4619ad162c  wwand-1.10.0_pre35-r1.apk       340614
+ddd7f18cb64331a8f030fcd4ac93e2b0b1754f2f28c4cf7f239fef95bdb1883b  wwand-qmi-1.10.0_pre35-r1.apk   43927
+0a50302912de1f8d14d215c8aa490a7d253675dc009bd19efd0739ac60d4a779  wwand-esim-1.9.0_pre49-r1.apk   20239
+2ce6ca90b143851b1eb97fd88a7a5dea9388b317619ac3a40408358ac8ddb505  wwand-ipa-0.2.0_p3-r1.apk      20805
+3382cfb94176197a44f4618d9cb26bd6e230ea2938203b0e4272d7ef88ec68d2  wwand-ipad-0.2.0_p2-r1.apk    306476
+1321fd1c84be1d72c366cb0e11605c1e98c392a08581ee22df81e6fc828bbb4f  wwand-lpac-2.3.0-r4.apk      471291
+```
+
+**The line the packages do not carry.** In `/etc/init.d/wwand`, inside
+`start_service`, right after `procd_set_param command /usr/sbin/wwand`:
 
 ```sh
+	procd_set_param env LPAC_HTTP_CURL_CAINFO=/usr/lib/lpac/etc/ssl/certs/ca-certificates-gsma.crt
+```
+
+Why: `esim_bridge` spawns lpac with `LPAC_APDU=stdio LPAC_HTTP=curl`
+(wwand `docs/architecture.md`) and the child inherits the daemon's
+environment. Nothing in wwand sets a CA path, and the variable is not
+upstream lpac's: it is read by our fork's curl backend (Amperstrand/lpac,
+`driver/http/curl.c`), which verifies the SM-DP+ certificate by default and
+takes the bundle from `LPAC_HTTP_CURL_CAINFO` — here the GSMA bundle the
+stack table pins. Upstream lpac verifies nothing at v2.3.0, and on `main`
+(its #452) only on opt-in, through `LPAC_HTTP_SSL_VERIFY` and
+`LPAC_HTTP_TRUST_STORE`. So the line matters only together with the fork's
+lpac: with the feed's stock `wwand-lpac` it is inert. The fork and upstream
+also read `LPAC_HTTP_SSL_VERIFY` with opposite defaults — reconcile that
+before the fork is rebased. With this one line the script hashes exactly as
+the production unit's
+(`bd43b5bfc3b0c8a0a1f7ccc4a6bd12892d3d2bddf86ef12943357d4071aab4fe`): it is
+the package's file plus nothing else. Two properties to know: apk does not
+report the edit (`/etc/init.d` is a protected path, `apk audit` is silent —
+diff the file against the package's copy instead), and `apk del wwand`
+leaves the edited script behind.
+
+**The procedure, as run on a clean unit** (a second NR7101 on stock 25.12.6,
+no wwand, restored to baseline afterwards):
+
+```sh
+# 0. The unit needs egress, a correct clock, and its own release repos
+#    reachable — apk pulls ucode-mod-struct and kmod-rmnet from them.
+# 1. One-time trust bootstrap: the only --allow-untrusted in the flow.
+#    It installs /etc/apk/keys/ddimension.pem and two repository lists.
 apk --allow-untrusted \
   -X https://ddimension.github.io/openwrt-repo/main/openwrt-25.12/mipsel_24kc/packages.adb \
   add ddimension-feed
-apk update
-apk add wwand=1.10.0_pre35-r1 wwand-qmi=1.10.0_pre35-r1   # wwand-qmi depends on kmod-rmnet
+# 2. Check what landed before relying on it, then refresh.
+sha256sum /etc/apk/keys/ddimension.pem   # a7c3ffb3838b0a810a50e95d3239d62cff3806ec8d87c34c17fb41ca1cde4f3e
+apk update                                # no "UNTRUSTED signature" line
+# 3. The production set, version-pinned.
+apk add wwand=1.10.0_pre35-r1 wwand-qmi=1.10.0_pre35-r1 \
+        wwand-esim=1.9.0_pre49-r1 wwand-ipa=0.2.0_p3-r1 \
+        wwand-ipad=0.2.0_p2-r1 wwand-lpac=2.3.0-r4
+# 4. The daemon starts during step 3, before its backend exists.
+/etc/init.d/wwand restart
+# 5. The gate — this exact banner. "backends: NONE" means step 4 was skipped.
+logread | grep 'wwand 1.10.0_pre35-r1; backends: qmi'
 ```
 
-Pin the version in the `apk add`: on the `main` channel a bare `apk upgrade`
-follows the feed to the next pre-release. Not verified by the bench: the
-feed-built `pre35` bytes have not run on a bench unit (the production unit
-runs a different build of the same commit), and the no-profile status text
-of a fresh install has not been captured. If `apk add` names a dependency
-the unit's release cannot satisfy, stop there — do not force it.
+For the eSIM stage, add the init line above and restart again. The check is
+the daemon's environment, not the log (the process is named `ucode`, so
+`pidof wwand` finds nothing):
 
-**Deployed (verified live 2026-12-01, read-only SSH):** the production
-unit already runs the feed's `wwand-1.10.0_pre35-r1` and
-`wwand-qmi-1.10.0_pre35-r1` — installed 2026-11-25 20:36 as packages
-from the bench package mirror, `apk audit` clean on the binaries (no
-raw-scp'd overrides left). Same source commit as the pin; a different
-*build* than the local apk table above (the binaries differ in size and
-hash — build-host difference, same source), so the table is the
-reproducible supply, not the bytes on the unit. The bench's
-non-production unit runs no wwand. Upgrading the production unit's
-modem daemon bounces the real data session, so any *future* bump of
-this pin is owner-gated — this one is already in place.
+```sh
+/etc/init.d/wwand restart
+p=$(ps w | grep '[/]usr/sbin/wwand' | awk '{print $1}')
+tr '\0' '\n' < /proc/$p/environ | grep LPAC_HTTP_CURL_CAINFO
+```
+
+The path it names must exist: that is the lpac bundle of the stack table,
+and the feed's `wwand-lpac` does not put it there. On the clean unit the
+line was applied and the environment verified; the lpac replacement itself
+was not redone there.
+
+What the run also showed:
+
+- **Plan:** 8 packages — the six plus `ucode-mod-struct` and `kmod-rmnet`
+  from the official repos — 10.4 → 13.2 MiB, six version-pinned world
+  entries. No init script and no config file comes from the eSIM-side
+  packages.
+- **The restart is not optional:** started mid-install the daemon logs
+  `backends: NONE — install wwand-qmi, -mbim or -ncm` and never recovers on
+  its own.
+- **A fresh install reports `no modems managed`** (`wwandctl status`), and
+  that is not a failure: the daemon blocklists the device the stock `wan`
+  claims (`/dev/cdc-wdm0 (interface wan, proto qmi)`). Managing the modem is
+  the Stage-2 interface change in NR7101-CELLULAR-GUIDE.md.
+- **The pin holds:** `apk upgrade --simulate` proposed only a dnsmasq
+  revision bump, for the base pair and for the full set alike, and
+  `apk upgrade --available --simulate` (base pair) same-version replacements
+  of rebuilt official packages plus that bump. `apk list --upgradable` lists
+  the newer feed versions, but it is not a plan. Only an explicit
+  `apk add wwand=<version>` moves the pin.
+- **Trust is enforced on the device:** with the feed's list present but its
+  key removed, `apk update` refuses the index (`UNTRUSTED signature`, exit
+  1) and `apk extract` refuses the package (exit 99).
+- **Without egress,** every fetch fails with
+  `wget: Failed to send request: Operation not permitted` and apk installs
+  nothing. That text is a routing problem, not a permission one.
+- **Not verified:** reboot persistence (the service is enabled, S19/K84),
+  modem-managed operation on the clean unit, the eSIM verbs, and the lpac
+  override.
+
+Egress: apk fetches with uclient-fetch, which behind an `http_proxy` sends a
+plaintext absolute-form request and never CONNECTs — on 25.12 there is no TLS
+between apk and a proxy, so do this only over a network you trust; the
+device-side signature check above is what protects the packages. A unit
+without a clock source needs its date set before the first fetch (the clean
+unit was six weeks behind).
+
+Upgrading the production unit's modem daemon bounces the real data session,
+so any *future* bump of this pin is owner-gated — this one is already in
+place.
 
 ## Rule for every future run
 
@@ -119,3 +231,4 @@ Pins drift. The preflight (`esim-dryrun` gate set) checks the pins it
 can (lpac build id, resolver presence, reachability) — extend it when
 you add a component. A green preflight with an unpinned component is
 only evidence for THIS machine, TODAY.
+
