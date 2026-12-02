@@ -40,11 +40,19 @@ The purchase facts that shape your timing:
 - Activate within **6 weeks**; the eSIM lives **6 months** without a
   connection (each connection re-extends).
 - Top-ups are by ICCID and run **consecutively**.
-- **A failed install does NOT consume the code** — only a successful
-  install transitions the SM-DP+ order to Installed. Diagnose and retry
-  freely (measured, not assumed: the 2026-11-29 campaign).
-- After a BPP fetch began, assume the attempt consumed the matching ID —
-  before that, failures are free.
+- **The consumption rule — `getBoundProfilePackage` is the point of no
+  return.** A failure BEFORE the BPP fetch leaves the code usable (the
+  pinned fork build preserves the order; an unfixed lpac's auto-cancel
+  destroys it instead — `ESIM-ORDER-SAFETY-AND-REPLAY.md` §1). After the
+  BPP fetch, **assume spent** even when the install then fails: the
+  2026-12-01 probe of exactly that case answered `8.2.6/3.8` (conwrt
+  #933). The vendor dashboard cannot overrule this — it still showed the
+  order as `queued / firstInstalled: null` after it was spent.
+- **Check before buying a replacement — never buy on inference.** A
+  single `authenticateClient` with that matching ID fetches no BPP:
+  `8.2.6/3.8` = spent, a successful answer = the order is alive and the
+  download can be completed (the probe is documented in conwrt #919 and
+  Amperstrand/lpac#13).
 
 ## 2. Prove the transport with a cheap read (before spending the code)
 
