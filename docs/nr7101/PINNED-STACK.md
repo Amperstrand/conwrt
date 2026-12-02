@@ -20,8 +20,12 @@ reproducible result — pin it before claiming it.
 
 ## The wwand question (resolved 2026-12-01: the fork is upstream — pin upstream)
 
-The OpenWrt **feed** ships upstream ddimension/wwand, and so does the
-bench: the **Amperstrand fork is fully landed upstream.** After
+wwand ships from **ddimension's own package feed** — not the official
+OpenWrt `packages` feed and not the 25.12.x release repositories (verified
+2026-12-02: no `net/wwand` on the feed's `openwrt-25.12` branch, no wwand
+apk under `downloads.openwrt.org/releases/25.12.{4,6}/packages/mipsel_24kc/`).
+The bench runs that same upstream: the **Amperstrand fork is fully landed
+upstream.** After
 `git fetch --unshallow`, `git rev-list --count origin/main..amperstrand/main`
 is **0** and the merge-base is the fork's own tip — there is no fork-only
 commit left. Earlier readings of "54+/856 commits ahead" were
@@ -68,6 +72,34 @@ own documented opt-out; the unit's ucode interpreter runs them, and the
 The only local patch is the kmod `DEPENDS` strip for the kernel-less SDK
 flavor (the unit already runs those modules). Full set built: wwand,
 -qmi, -mbim, -ncm, -esim, -gps, -mhi, -apntest, the datapath variants.
+
+**Install route without an SDK build (verified 2026-12-02, read-only):**
+ddimension publishes built packages at `https://ddimension.github.io/openwrt-repo/`
+in two channels per release/arch — `stable/` (tagged releases only;
+`wwand-1.9.0-r1` at check time) and `main/` (development). For
+`openwrt-25.12/mipsel_24kc` the `main` channel carries
+**`wwand-1.10.0_pre35-r1` and `wwand-qmi-1.10.0_pre35-r1`** — the pin: the
+feed commit that built them (`6f8f5622`) has `PKG_SOURCE_VERSION = 748ee4a3…`,
+the same source as the table above — alongside `pre39` and `pre44` (feed
+`main` at check time: `1.10.0_pre44` @ `33abd5ec`), which are newer than
+the pin and unverified on the RG502Q by us. The feed build compiles bytecode
+(`CONFIG_WWAND_UCODE_SOURCE` off, its default — 340,614 B) where the local
+build above ships the `.uc` sources (664,629 B): same commit, different bytes.
+
+```sh
+apk --allow-untrusted \
+  -X https://ddimension.github.io/openwrt-repo/main/openwrt-25.12/mipsel_24kc/packages.adb \
+  add ddimension-feed
+apk update
+apk add wwand=1.10.0_pre35-r1 wwand-qmi=1.10.0_pre35-r1   # wwand-qmi depends on kmod-rmnet
+```
+
+Pin the version in the `apk add`: on the `main` channel a bare `apk upgrade`
+follows the feed to the next pre-release. Not verified by the bench: the
+feed-built `pre35` bytes have not run on a bench unit (the production unit
+runs a different build of the same commit), and the no-profile status text
+of a fresh install has not been captured. If `apk add` names a dependency
+the unit's release cannot satisfy, stop there — do not force it.
 
 **Deployed (verified live 2026-12-01, read-only SSH):** the production
 unit already runs the feed's `wwand-1.10.0_pre35-r1` and
