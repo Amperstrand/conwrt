@@ -319,17 +319,49 @@ bench-gap audit.
 
 ### 0. The binary — fetch it, don't build it
 
-The formal convergence build is a public release on the fork:
+The formal convergence build is a public release on the fork. Use **r3** —
+the first cut whose bundled HTTP (curl) driver actually loads on a clean
+unit:
 
 ```
-gh release download v2.3.0-amperstrand-converge-a78a498 \
+gh release download v2.3.0-amperstrand-converge-a78a498-r3 \
   --repo Amperstrand/lpac --pattern '*.tar.gz'
-tar -xzf lpac-25.12.5-ramips-mt7621-mipsel.tar.gz -C /   # on the router
+sha256sum lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz
+# 4b88e2d922e0d5551c5902a0a85cc627310bbbaf08ab4f6722bae95a3b4abdba
+scp -O lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz root@<router>:/tmp/
+ssh root@<router> 'cd / && tar -xzf /tmp/lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz'
 ```
 
-MSS 255, the ES10b debug (`LPAC_DEBUG_ES10B=1`), the order-preserving
-no-cancel, the `-b` replay, the 9 spec fixes. Verify after install with the
-cheap read (below) BEFORE any profile operation.
+Source commit `a78a498712fa3e16413db0a7afaae5ea06facb75` (Amperstrand/lpac,
+branch `aiexperimentalslop` — pin the tag or the commit, never the branch
+tip, which moves). MSS 255, the ES10b debug (`LPAC_DEBUG_ES10B=1`), the
+order-preserving no-cancel, the `-b` replay, the 9 spec fixes.
+
+**Prove the bundle is whole before you trust it** — one line, on the router:
+
+```sh
+LD_PRELOAD=/usr/lib/lpac/driver/driver_http_curl.so /bin/true; echo $?   # 0, no output
+```
+
+Why this check exists: every bundle published before r3 (r1 and r2 of this
+release, the r484 release, the three 11-02 cuts) ships a curl
+HTTP driver that cannot load on a clean unit. r1 and the older cuts carry
+dangling `libcurl.so.4`/`libnghttp2.so.14` symlinks, and none of them shipped
+the `libatomic.so.1` that the bundled `libssl.so.3`/`libcrypto.so.3` need.
+The symptom is `No HTTP driver found` the moment anything needs HTTPS on the
+router (#933). The `LPAC_HTTP=stdio` relay path never loads the curl driver,
+which is why the bench did not catch it. r3 = r2 + exactly that one file (the
+official `libatomic1` package's `libatomic.so.1`); the other 19 files are
+byte-identical to r2. Stuck on r2 with egress? `apk add libatomic1` is the
+equivalent quick fix.
+
+Ordering with the ddimension feed: `wwand-lpac` installs `/usr/lib/lpac` as a
+regular file. Install the feed packages FIRST and lay this bundle down
+AFTERWARDS, or `apk add` fails with `failed to commit usr/lib/lpac: Is a
+directory`.
+
+Verify after install with the cheap read (below) BEFORE any profile
+operation.
 
 ### 1. The gates (in order — each is free)
 
