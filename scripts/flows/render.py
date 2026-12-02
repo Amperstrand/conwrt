@@ -138,7 +138,10 @@ def _apply_use_case_ops(step: Step, flow_params: dict[str, Any] | None = None) -
     from use_cases import get as get_use_case
 
     uc = get_use_case(step.use_case)
-    if uc is None or not getattr(uc, "build_configure_ops", None):
+    # Bound to a local so a type checker can narrow it: `getattr(...)` inline
+    # in the condition leaves the call below an Optional call.
+    build = getattr(uc, "build_configure_ops", None)
+    if uc is None or not build:
         raise ValueError(
             f"flow step references use case {step.use_case!r}, which is not "
             f"registered (or has no build_configure_ops). Refusing to render a "
@@ -150,7 +153,7 @@ def _apply_use_case_ops(step: Step, flow_params: dict[str, Any] | None = None) -
         if flow_params and name in flow_params:
             merged[name] = flow_params[name]
     merged.update(step.use_case_params)
-    return list(uc.build_configure_ops(merged))
+    return list(build(merged))
 
 def _password_ops() -> list[Op]:
     return [
