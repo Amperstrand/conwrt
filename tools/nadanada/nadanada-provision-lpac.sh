@@ -6,8 +6,9 @@
 #
 # Usage: nadanada-provision-lpac.sh <LPA-activation-code> [confirmation-code]
 #
-# Phases (each gated; a FAILED install does NOT consume the activation code —
-# only a successful install transitions the SM-DP+ order to Installed):
+# Phases (each gated; consumption rule: a failure BEFORE getBoundProfilePackage
+# leaves the activation code usable — after the BPP fetch, assume spent even
+# when the install then fails, conwrt #933):
 #   0. Environment snapshot (versions, card state) — via the SAME transport
 #      the download will use (relay.py), proving the path with a cheap read
 #      BEFORE spending the code (Felix's #867 rule, paid for 3 times).
@@ -18,7 +19,8 @@
 #   3. Gate 0 BEFORE via relay: profile list + notification list.
 #   4. IMEI collection (AT+CGSN) for -i (PR 3, the check-digit nibble fix).
 #   5. THE DOWNLOAD: relay.py -- profile download -s <smdp> -m <matching>
-#      -i <imei> [-c <cc>]   (full output captured; CancelSession fires on err)
+#      -i <imei> [-c <cc>]   (full output captured; the no-cancel fork build
+#      sends no CancelSession on error — ESIM-ORDER-SAFETY-AND-REPLAY.md §1)
 #   6. PIR delivery: notification list -> notification process (PR 4).
 #   7. Gate 0 AFTER + new-ICCID detection + evidence bundle.
 set -euo pipefail
@@ -205,4 +207,4 @@ log "PHASE 8: summary (FINAL=$FINAL)"
 } | tee -a "$EVIDIR/run.log"
 
 [ "$FINAL" = ok ] && echo "RESULT: SUCCESS — profile downloaded+installed via the lpac split transport (Felix's flow)" \
-                  || echo "RESULT: $FINAL — inspect $EVIDIR (download-run.log first; the code is NOT consumed)"
+                  || echo "RESULT: $FINAL — inspect $EVIDIR (download-run.log first). Consumption: the code is reusable ONLY if this run failed BEFORE getBoundProfilePackage; after the BPP fetch, assume spent (conwrt #933)"

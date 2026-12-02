@@ -382,3 +382,49 @@ class TestQuotaWatcher:
         out = capsys.readouterr().out
         assert "2026-12-29" in out  # 30 days later, NOT 2026-12-06
         assert rc in (0, 1, 2)
+
+
+class TestConsumptionRuleWording:
+    """Operator-facing text must carry the consumption rule that was MEASURED,
+    in both places an operator reads right after a failed run.
+
+    The 2026-11-29 draft said "a failed install does NOT consume the code" and
+    "retry freely". That holds only for failures BEFORE
+    ``getBoundProfilePackage``: the 2026-12-01 probe of an order whose load
+    had failed after the BPP fetch answered ``8.2.6/3.8`` — spent (conwrt
+    #933) — while the vendor dashboard still showed the order as queued. An
+    unconditional "not consumed" in the final RESULT line or the playbook is
+    read exactly when it can cost a second purchase (conwrt #919).
+
+    Source-text pins: the rule reaches the operator AS text, so the test
+    asserts text — the stale phrases must not return, and the conditional rule
+    must be present.
+    """
+
+    SCRIPT = TOOLS / "nadanada-provision-lpac.sh"
+    PLAYBOOK = REPO_ROOT / "docs" / "nr7101" / "NADANADA-NR7101-PLAYBOOK.md"
+    # The exact stale claims — NOT every "not consumed": the script's TLS
+    # pre-check comment ("no ES9+ message is sent — the matching ID is NOT
+    # consumed") is true and must stay sayable.
+    STALE = ("install does NOT consume", "the code is NOT consumed",
+             "retry freely", "transitions the SM-DP+ order to Installed",
+             "CancelSession fires on err")
+
+    def test_stale_unconditional_claims_are_gone(self):
+        for path in (self.SCRIPT, self.PLAYBOOK):
+            text = path.read_text()
+            for stale in self.STALE:
+                assert stale not in text, f"{path.name} still says {stale!r}"
+
+    def test_final_result_line_carries_the_conditional_rule(self):
+        lines = [ln for ln in self.SCRIPT.read_text().splitlines()
+                 if "RESULT: $FINAL" in ln]
+        assert len(lines) == 1, "exactly one final RESULT line"
+        assert "getBoundProfilePackage" in lines[0]
+        assert "assume spent" in lines[0]
+
+    def test_playbook_states_the_rule_and_its_evidence(self):
+        doc = self.PLAYBOOK.read_text()
+        assert "getBoundProfilePackage" in doc
+        assert "assume spent" in doc
+        assert "#933" in doc  # the probe that disproved the broad claim
