@@ -55,6 +55,7 @@ danger is the *error path itself*.
 | lpac | Amperstrand fork `fix/no-cancel-on-error` @ **b8f921b** = release **v2.3.0-amperstrand-r484**, artifact `lpac-25.12.4-ramips-mt7621-mipsel.tar.gz`, sha256 **da92ec7911518c928867bec823f71193ae78d32a4226e1f46f6e6c34af16609b** |
 | Carried in that build | MSS 250 default (SGP.22 §2.5.5; estkme #474/#473) · `LPAC_APDU_AT_TIMEOUT_MS` override (fork PR #9) · bounded at_expect + termios (#862) · `--help` without card access (#857; upstream estkme#478) · TLS on by default (#865) · `LPAC_DEBUG_ES10B` (#866) · `-b` offline replay + the no-cancel gate (b8f921b) |
 | Build toolchain | OpenWrt SDK 25.12.4 ramips/mt7621 via `build-lpac-openwrt-25.12.sh` (lpac-openwrt main) |
+| Bundle caveat | the r484 artifact's curl HTTP driver does not load on a clean unit (dangling `libcurl.so.4`/`libnghttp2.so.14`, no `libatomic.so.1`). Irrelevant to the proofs on this page — they run through the `LPAC_HTTP=stdio` relay — but for on-router direct HTTPS use converge r3 (see PINNED-STACK.md) |
 | AT-tty resolver | `lpac-at-tty` (conwrt-bench) — sysfs `bInterfaceProtocol` filter, no raw probe |
 | Flow harness | `esim-dryrun.sh` + `esim-http-relay/relay.py` (conwrt-bench) |
 | SM-DP+ TLS trust | the GSMA CI bundle (`ci-bundle.pem`) — the DEFAULT CA store CANNOT verify the SM-DP+ chain |
