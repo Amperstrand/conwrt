@@ -5,6 +5,16 @@ Everything below was proven live on bench units (conwrt-bench evidence
 links inline). Apply on a clean branch cut from origin/master.
 
 ## 0.1 The complete wwand deployment recipe (all pieces, 2026-11-04)
+
+> **Superseded 2026-12-01 — pin upstream, not the fork.** The fork's
+> `main` has zero commits outside ddimension/wwand, and the one patch this
+> recipe exists for (the RG502Q `GET_VERSION_INFO` best-effort change)
+> landed upstream in evolved form (`modem_init_qmi.uc` continues on an
+> unanswered version query). The current pin is upstream
+> `1.10.0_pre35-r1` @ `748ee4a3` with sha256s and the reproducible
+> SDK/feed build record in `docs/nr7101/PINNED-STACK.md`. The text below
+> is kept as the 2026-11-04 bench record.
+
 1. Fork: Amperstrand/wwand@feat/nr7101-rg502q (one patch: CTL
    GET_VERSION_INFO timeout treated as best-effort — this firmware
    never answers it; quectel-CM never asks, which is why it worked).

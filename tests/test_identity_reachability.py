@@ -72,10 +72,16 @@ class TestResolveOverlayIdentity:
         with pytest.raises(ValueError, match="IPv4"):
             resolve_overlay_identity("not-an-ip", cfg=_cfg())
 
-    def test_no_config_no_flags_all_none(self, monkeypatch):
-        # no config file resolvable -> (None, None), never a crash
+    def test_no_config_no_flags_all_none(self, monkeypatch, tmp_path):
+        # no config file resolvable -> (None, None), never a crash.
+        # Isolation (#922): the expanduser stub alone does NOT stop the lazy
+        # load_config() from finding the PROJECT-ROOT config.toml (resolved
+        # via _CONFIG_PATH, not expanduser) — the test used to fail on any
+        # host with a real config.toml. CONWRT_CONFIG is load_config's own
+        # escape hatch: point it at a nonexistent path in a tmp dir.
         import profile.overlay as ov
         monkeypatch.setattr(ov.os.path, "expanduser", lambda p: "/nonexistent")
+        monkeypatch.setenv("CONWRT_CONFIG", str(tmp_path / "absent-config.toml"))
         ip, keys = resolve_overlay_identity()
         assert ip is None and keys is None
 
