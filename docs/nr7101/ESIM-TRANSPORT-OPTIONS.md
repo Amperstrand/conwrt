@@ -116,7 +116,10 @@ Host pcscd ← ifd-modemifd ← ssh:// ← router busybox relay ← AT tty
 
 1. Flash the router (ZERO-TO-DATA Stages 1-2)
 2. Side-load the toolchain: `conwrt esim-bundle --artifact <tarball>`
-   (--push does it for you)
+   (--push does it for you). It refuses a bundle whose libraries do not
+   all resolve inside the tarball — every release before converge r3 fails
+   that check — and with `--push` it proves each driver loads on the unit
+   before it calls the install done.
 3. Verify card state (Gate 0): `lpac chip info` + `profile list`
 4. Free rehearsal: the Speedtest test profile through the split transport
    (`relay.py 'profile download -a LPA:1$rsp.truphone.com$QRF-SPEEDTEST'`)

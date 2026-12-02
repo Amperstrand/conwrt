@@ -355,6 +355,17 @@ official `libatomic1` package's `libatomic.so.1`); the other 19 files are
 byte-identical to r2. Stuck on r2 with egress? `apk add libatomic1` is the
 equivalent quick fix.
 
+`conwrt esim-bundle` performs both halves itself now. `--verify-only` reads
+every ELF in the tarball and refuses the bundle unless each library it needs
+is inside the tarball or provided by the base image — all eight release
+assets published before r3 are refused (r1/r2: `libcrypto.so.3 needs
+libatomic.so.1`; r483, r484 and the 11-02 cuts: dangling symlinks as well);
+r3 passes with 16 ELF files / 65 lib refs closed. `--push` then runs the
+one-line probe above on the unit for every driver and, if a required driver
+does not load, prints the loader's own error text and the undo instead of
+calling the install done. `lpac version` proves nothing here: on a clean
+unit r2 prints its version while the curl driver is dead.
+
 Ordering with the ddimension feed: `wwand-lpac` installs `/usr/lib/lpac` as a
 regular file. Install the feed packages FIRST and lay this bundle down
 AFTERWARDS, or `apk add` fails with `failed to commit usr/lib/lpac: Is a
