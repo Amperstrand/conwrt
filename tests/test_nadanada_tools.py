@@ -30,6 +30,34 @@ import pytest
 
 TOOLS = Path(__file__).resolve().parent.parent / "tools" / "nadanada"
 BUY = TOOLS / "nadanada-buy.py"
+REPO_ROOT = TOOLS.parent.parent
+
+# Both nadanada tools default their evidence dir to a CWD-RELATIVE path —
+# deliberately: a paid download's evidence (transcripts, activation-code.txt)
+# must stay where the operator ran the tool, not in a tmp dir a reboot or a
+# scratch sweeper removes. The cost of that default: any test that runs the
+# tools from the repo root leaves `nadanada-lpac-<ts>/activation-code.txt`
+# behind as untracked residue (#942). Harnesses pin cwd + NADANADA_EVIDIR;
+# this module-wide guard is the regression test for the class.
+_RESIDUE_GLOBS = ("nadanada-lpac-*", "nadanada-buy*")
+
+
+def _evidence_residue_in_repo_root() -> set[str]:
+    found: set[str] = set()
+    for pattern in _RESIDUE_GLOBS:
+        found.update(p.name for p in REPO_ROOT.glob(pattern) if p.is_dir())
+    return found
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _no_evidence_residue_in_repo_root():
+    """Nothing in this module may leave an evidence dir in the repo root."""
+    before = _evidence_residue_in_repo_root()
+    yield
+    new = _evidence_residue_in_repo_root() - before
+    assert not new, (
+        f"tests left nadanada evidence dirs in the repo root: {sorted(new)} "
+        "— the harness must pin cwd and NADANADA_EVIDIR (#942)")
 
 
 def _load_buy():
@@ -148,36 +176,63 @@ class TestActivationCodeParsing:
 
     SCRIPT = TOOLS / "nadanada-provision-lpac.sh"
 
-    def _run(self, code, tmp_path):
+    def _run(self, code, tmp_path, evidence=None, cwd=None):
         # shims: everything the script calls before Phase 1 output
         shim = tmp_path / "bin"; shim.mkdir(exist_ok=True)
         for cmd in ("timeout", "ssh", "openssl", "getent", "nc", "docker"):
             shim.joinpath(cmd).write_text("#!/bin/sh\nexit 0\n")
             shim.joinpath(cmd).chmod(0o755)
+        # The script writes its evidence bundle to NADANADA_EVIDIR and defaults
+        # that to a cwd-relative dir. Pin BOTH, so nothing can land in the repo
+        # root whatever pytest's own cwd is (#942). `evidence=None` deliberately
+        # exercises the default — only test_default_evidence_dir_follows_cwd
+        # may do that, and it pins cwd itself.
         env = {"PATH": f"{shim}:{__import__('os').environ['PATH']}",
                "HOME": str(tmp_path)}
+        if evidence is not None:
+            env["NADANADA_EVIDIR"] = str(evidence)
         r = subprocess.run(["bash", str(self.SCRIPT), code],
-                           capture_output=True, text=True, env=env, timeout=20)
+                           capture_output=True, text=True, env=env, timeout=20,
+                           cwd=cwd or tmp_path)
         return r
 
     def test_lpa_prefix_form_parses(self, tmp_path):
-        r = self._run("LPA:1$test-smdp.example$TEST-MATCHING-001", tmp_path)
+        evidence = tmp_path / "evidence"
+        r = self._run("LPA:1$test-smdp.example$TEST-MATCHING-001", tmp_path, evidence)
         assert "parsed OK: SM-DP+ = test-smdp.example" in r.stdout
         assert "ABORT: parse failed" not in r.stdout
+        # the evidence bundle went where the harness said — never the cwd
+        assert (evidence / "activation-code.txt").read_text().startswith(
+            "smdp=test-smdp.example\n")
+        assert (evidence / "run.log").exists()
 
     def test_raw_form_parses(self, tmp_path):
-        r = self._run("1$test-smdp.example$TEST-MATCHING-001", tmp_path)
+        r = self._run("1$test-smdp.example$TEST-MATCHING-001", tmp_path, tmp_path / "evidence")
         assert "parsed OK: SM-DP+ = test-smdp.example" in r.stdout
 
     def test_garbage_rejected(self, tmp_path):
-        r = self._run("not-a-code", tmp_path)
+        r = self._run("not-a-code", tmp_path, tmp_path / "evidence")
         # die() writes through tee >&2 — the abort message lands on stderr
         assert "not an activation code" in r.stderr + r.stdout
         assert "parsed OK" not in r.stderr + r.stdout
 
     def test_missing_matching_id_rejected(self, tmp_path):
-        r = self._run("LPA:1$test-smdp.example", tmp_path)
+        r = self._run("LPA:1$test-smdp.example", tmp_path, tmp_path / "evidence")
         assert "parse failed" in r.stderr + r.stdout
+
+    def test_default_evidence_dir_follows_cwd(self, tmp_path):
+        """With NADANADA_EVIDIR unset the script writes its evidence under the
+        CURRENT DIRECTORY. This pins the production default (evidence stays
+        where the operator ran the tool) AND the reason every harness must pin
+        cwd: run from a repo root, this default is untracked residue."""
+        run_here = tmp_path / "run-here"
+        run_here.mkdir()
+        r = self._run("LPA:1$test-smdp.example$TEST-MATCHING-001", tmp_path,
+                      evidence=None, cwd=run_here)
+        assert "parsed OK" in r.stdout
+        created = sorted(p for p in run_here.iterdir() if p.is_dir())
+        assert [p.name.rsplit("-", 2)[0] for p in created] == ["nadanada-lpac"]
+        assert (created[0] / "activation-code.txt").exists()
 
 
 class TestNotifCountBug:

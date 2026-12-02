@@ -2,8 +2,8 @@
 
 > Purchase → mutual-auth download → install → PIR → enable → data. Proven
 > end-to-end against a **production IDEMIA SM-DP+** on 2026-11-29 (the
-> full byte-level transcript and the 24-test offline suite live in this
-> repo): every hop succeeded — `initiateAuthentication` 200 → card
+> full byte-level transcript and the hardware-free offline suite live in
+> this repo): every hop succeeded — `initiateAuthentication` 200 → card
 > `AuthenticateServer` signature → `authenticateClient` 200 → 7823 B BPP
 > → `load_bound_profile_package` code:0 → install notifications acked
 > 204 ×2 → enable → registered LTE, ~50-60 Mbps, public IPv4.
@@ -118,7 +118,7 @@ SUCCESS, not a misroute. Record the ICCID (top-ups), the purchase date
 ## Where the deep evidence lives
 
 - `tools/nadanada/` — the three tools + the GSMA RSP2 Root CI1 bundle
-- `tests/test_nadanada_tools.py` — 24 hardware-free regression tests
+- `tests/test_nadanada_tools.py` — the hardware-free regression tests
   (the parsing/verdict/quota logic; placeholder data only)
 - The byte-level campaign transcript and per-unit evidence stay in the
   private bench repo (species-level facts only here)
