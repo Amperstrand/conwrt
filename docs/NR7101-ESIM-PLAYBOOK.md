@@ -344,7 +344,7 @@ LD_PRELOAD=/usr/lib/lpac/driver/driver_http_curl.so /bin/true; echo $?   # 0, no
 ```
 
 Why this check exists: every bundle published before r3 (r1 and r2 of this
-release, the r484 release, the three 11-02 cuts) ships a curl
+release, the r483 and r484 releases, the three 11-02 cuts) ships a curl
 HTTP driver that cannot load on a clean unit. r1 and the older cuts carry
 dangling `libcurl.so.4`/`libnghttp2.so.14` symlinks, and none of them shipped
 the `libatomic.so.1` that the bundled `libssl.so.3`/`libcrypto.so.3` need.
