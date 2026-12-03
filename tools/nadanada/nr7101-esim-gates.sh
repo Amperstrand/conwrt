@@ -75,6 +75,37 @@ lpac() {
       "$LPAC_BIN" "$@"
 }
 
+# Settle between consecutive lpac invocations.
+#
+# MEASURED, NOT GUESSED: two lpac runs back-to-back on this modem family fail
+# the second one with euicc_init / "no +CSIM response", because the serial port
+# has not released the previous session. Ten seconds from the completion of the
+# prior call is what the bench settled on. A single retry after a settle also
+# rescues the case where the port release is slower than usual.
+#
+# This matters most in Ansible because tasks run back-to-back with no operator
+# pause, so a role that omits the settle turns a working sequence into a
+# failure. The gate script owns this so every caller gets it.
+lpac_settle() {
+  s="${LPAC_SETTLE:-10}"
+  [ "$s" -gt 0 ] 2>/dev/null || return 0
+  sleep "$s"
+}
+
+# Run lpac with one settle-and-retry on the contention signature. Only the
+# AT-contention error is retried; anything else is returned immediately so a
+# real failure is not masked by a second attempt.
+lpac_stable() {
+  out="$("$@" 2>&1)"
+  case "$out" in
+    *euicc_init*|*"no +CSIM response"*)
+      lpac_settle
+      out="$("$@" 2>&1)"
+      ;;
+  esac
+  printf '%s\n' "$out"
+}
+
 # ---------------------------------------------------------------- G0: artifact
 # Gate 0: the binary runs at all, and is the artifact we think it is.
 # The sha256 check exists because a stale tarball wasted a whole session: the
@@ -148,6 +179,7 @@ gate_transport() {
     *)  say "LPAC_APDU=${LPAC_APDU:-unset}" ;;
   esac
 
+  lpac_settle
   out="$(lpac chip info 2>&1 | tail -2)"
   case "$out" in
     *'"code":0'*) pass "chip info code:0" ;;
@@ -165,6 +197,7 @@ gate_transport() {
 # read of a healthy empty card, not a transport failure.
 # So: assert code:0 (the read worked) and record the profile count separately.
 gate_card_readable() {
+  lpac_settle
   out="$(lpac profile list 2>&1 | tail -1)"
   case "$out" in
     *'"code":0'*) : ;;
@@ -180,6 +213,7 @@ gate_card_readable() {
 # undrained. `notification process -a -r` clears them (the -r is mandatory:
 # without it lpac delivers but leaves the entries on the card).
 gate_notifications() {
+  lpac_settle
   out="$(lpac notification list 2>&1 | tail -1)"
   case "$out" in
     *'"code":0'*) pass "notification list code:0" ;;
