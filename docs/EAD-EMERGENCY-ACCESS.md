@@ -26,6 +26,12 @@ images. The tradeoffs:
 - The daemon **reads the password file you point it at** and the
   protocol/crypto are 2008-vintage; treat the session as
   "better than nothing", not "hardened".
+- Anyone who can reach the port could **crash the daemon with one
+  crafted packet** — no password needed (CVE-2026-55490, an integer
+  underflow in `handle_send_a()`). Upstream fixed it in
+  openwrt/openwrt `63c0767f3d02` (June 2026, on `main`); the fix is
+  present in the 25.12.6 package source that both build paths below
+  start from (verified by content). Do not build from anything older.
 - The sanctioned pattern: an **isolated DUT VLAN** (the bench
   100N-bay discipline — one DHCP/RA authority per segment), daemon
   started only for the troubleshooting window, killed after.
