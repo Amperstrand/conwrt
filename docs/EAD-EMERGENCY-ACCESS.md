@@ -97,8 +97,10 @@ hash and the built binaries live in conwrt-bench
   with the stale `config.h` plus `-DSIXTY_FOUR_BIT`: 8-byte limbs, two
   word paths defined at once — correct on the same vectors, and
   live-proven. `scripts/build-ead-musl.sh` rebuilds it byte-for-byte
-  from the tracked inputs (stripped sha256 `a90f27604d86…`) and
-  refuses the build while a `config.h` sits in the tree.
+  from the tracked inputs plus the build host's cross-compiler (Ubuntu
+  `gcc-12-mipsel-linux-gnu` 12.4.0, hashed in each build's manifest;
+  stripped sha256 `a90f27604d86…`) and refuses the build while a
+  `config.h` sits in the tree.
 - `ead-mipsel-fixed` — the 2026-11-27 "fix" build, staged on the unit
   as `/tmp/ead-fixed6`. It has 4-byte limbs; which `config.h` it was
   built with is not established. A record, not a deployable artifact.
@@ -119,11 +121,16 @@ SDK ships with no `.config` — run `make defconfig` first, or `make`
 opens menuconfig and waits.
 
 For the **patched** daemon (the fixes are not upstream): toolchain
-musl 1.2.5 with `-msoft-float -march=mips32r2` (zig/Debian crosses
-default to hard-float → SIGILL on FPU-less 24Kc), built by
+musl 1.2.5 with `-msoft-float -march=mips32r2` (zig and the host's
+cross GCC default to hard-float → SIGILL on FPU-less 24Kc), built by
 `data/bench/ead-emergency/scripts/build-ead-musl.sh` from a hash-pinned
 source snapshot and toolchain; in its default mode it exits non-zero
-unless the result reproduces the banked binary. A shared build tree
+unless the result reproduces the banked binary. The two build paths
+link different libpcap versions: the recipe pins 1.10.4, the version
+the proven binary was built with, while the 25.12.6 SDK package links
+libpcap 1.10.6. Their binaries therefore differ in that statically
+linked input; a recipe moved to 1.10.6 builds a new binary that has to
+be proven on the target first. A shared build tree
 loses patches silently — the tree the old recipe pointed at had
 reverted to stock `ead.c` — so build from tracked inputs, never from a
 working tree. Verify the binary under `qemu-mipsel -cpu 24Kc` for basic
