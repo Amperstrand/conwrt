@@ -87,8 +87,8 @@ of the 2026-11 live bring-up (items 1–3) and two launch/build rules
    before trusting the math.
 
 Fixed source: **`Amperstrand/openwrt` branch `ead-bench-fixes`** (items
-1–3, plus a `bn.h` comment that still states the withdrawn 32-bit
-rationale). Ready-made mipsel musl recipe, toolchain, every input by
+1–3, plus a `bn.h` routing of 32-bit platforms to 64-bit words, kept as
+defence in depth). Ready-made mipsel musl recipe, toolchain, every input by
 hash and the built binaries live in conwrt-bench
 `data/bench/ead-emergency/` (tracked in that private repo):
 
