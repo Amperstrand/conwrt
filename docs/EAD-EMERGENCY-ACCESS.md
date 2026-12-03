@@ -113,7 +113,8 @@ Root cause and evidence: conwrt-bench
 
 For a **stock** daemon, build the package in the official OpenWrt SDK
 rather than by hand: the package generates the right `config.h` itself
-and built byte-identically twice (25.12.6 SDK, 2026-12-03). A fresh
+and built byte-identically in two separately unpacked SDK trees
+(25.12.6, 2026-12-03: same inputs, same `.apk` bytes). A fresh
 SDK ships with no `.config` — run `make defconfig` first, or `make`
 opens menuconfig and waits.
 
