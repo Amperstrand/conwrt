@@ -57,17 +57,33 @@ conwrt-bench `sessions/2026-11-26-ead-emergency-access.md`):
 5. **`-f` foreground mode is deaf on DSA devices** — the RX re-open
    onto the bridge port only happens in the monitor loop that `-B`
    runs. Always `setsid ead -d <user-port> -B`.
-6. **tinysrp's THIRTY_TWO_BIT BN path is broken** on 32-bit targets:
-   `BigIntegerAdd` returns wrong bytes and `BN_mod_exp` returns
-   zero/hangs, surfacing as `B` length 0, `u = SHA1("")`, and a
+6. **A `config.h` that disagrees with the compiler selects the wrong
+   BN word path.** On the wire: `B` length 0, `u = SHA1("")`, and a
    clean "Authentication failed" while the daemon looks healthy.
-   bn.h now routes 32-bit platforms to the 64-bit-word path.
+   This was first recorded (2026-11-27) as "the THIRTY_TWO_BIT path
+   is broken on 32-bit targets". That reading was withdrawn: with a
+   `config.h` that matches the target, **both** the 32-bit and the
+   64-bit-word paths return the same `BN_mod_exp` and `BigIntegerAdd`
+   vectors as a Python reference — on i686 and on mipsel (qemu-user;
+   measured 2026-11-30, re-measured 2026-12-03) — while a build
+   whose `config.h` was left over from another target segfaults on
+   the same vectors. The package's own build runs `configure` in
+   `tinysrp/` with the target's arguments, so it cannot hit this;
+   a hand-driven cross-build can (this is the same hazard as item 4).
+   The fork routes 32-bit platforms to the 64-bit-word path, which is
+   also correct — but that routing is no longer a reason to need the
+   fork.
 
 Fixed source: **`Amperstrand/openwrt` branch `ead-bench-fixes`** (all
-six; the bn.h fix also repairs the official package build on 32-bit
-targets). Ready-made mipsel musl build recipe, per-arch configs, and
-the built binary live in conwrt-bench
-`data/bench/ead-emergency/` (gitignored artifact cache).
+six; its `bn.h` comment still states the withdrawn 32-bit rationale —
+the comment predates the re-test). Ready-made mipsel musl build
+recipe, per-arch configs, and the built binaries live in conwrt-bench
+`data/bench/ead-emergency/` (tracked in that private repo):
+`ead-mipsel-fixed` (the first staged build) and `ead-mipsel-clean` —
+the binary that carried the live `uid=0` and persistent-door proofs
+(sha256 `4df524da9561d972…`). Audit and re-measurement record:
+conwrt-bench `docs/research/EAD-SERIES-STATUS.md` and
+`sessions/2026-12-03-ead-state-and-thread-sweep.md`.
 
 ## Building the daemon for a DUT (mipsel example)
 
