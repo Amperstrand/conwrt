@@ -559,7 +559,15 @@ fn radius_nas_wpa2_only_validation() {
     assert!(profile.validate().is_ok());
     profile.encryption = "wpa2+ccmp".into();
     assert!(profile.validate().is_ok());
-    for mode in ["wpa3", "wpa3+ccmp", "wpa3-ccmp", "wpa3-mixed+ccmp", "wpa2-mixed+ccmp", "none", "psk2"] {
+    for mode in [
+        "wpa3",
+        "wpa3+ccmp",
+        "wpa3-ccmp",
+        "wpa3-mixed+ccmp",
+        "wpa2-mixed+ccmp",
+        "none",
+        "psk2",
+    ] {
         profile.encryption = mode.into();
         assert!(profile.validate().is_err(), "must reject {mode}");
     }
