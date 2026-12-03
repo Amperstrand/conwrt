@@ -41,7 +41,7 @@ def defaults() -> dict:
 
 @pytest.fixture(scope="module")
 def task_list() -> list:
-    return yaml.safe_load(TASKS.read_text())["tasks"] if "tasks" in yaml.safe_load(TASKS.read_text()) else yaml.safe_load(TASKS.read_text())
+    return _task_list()
 
 
 def _raw_of(task: dict) -> str:
@@ -50,11 +50,13 @@ def _raw_of(task: dict) -> str:
     return str(task.get("ansible.builtin.raw", ""))
 
 
-def _task_list() -> list:
+def _task_list() -> list[dict]:
+    """Tasks file is a bare list; tolerate a `tasks:` wrapper if one is added."""
     doc = yaml.safe_load(TASKS.read_text())
-    if isinstance(doc, dict) and "tasks" in doc:
-        return doc["tasks"]
-    return doc
+    if isinstance(doc, dict):
+        tasks = doc.get("tasks", [])
+        return tasks if isinstance(tasks, list) else []
+    return doc if isinstance(doc, list) else []
 
 
 # ------------------------------------------------------------------ structure ---
