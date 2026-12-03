@@ -1095,7 +1095,7 @@ worth more than a silent correct workaround — the issue is searchable,
 the workaround is not (see #841's retraction chain: filed, disproven,
 corrected, all in public).
 
-## eSIM Campaign Lessons (2026-11-29 → 12-01, the nadanada/SGP.22/SGP.32 engagement)
+## eSIM Campaign Lessons (2026-11-29 → 12-02, the nadanada/SGP.22/SGP.32 engagement)
 
 Rules from the NR7101 eSIM campaign (the complete record: the public
 `docs/NR7101-ESIM-PLAYBOOK.md` + the private bench session log). The
@@ -1110,15 +1110,24 @@ playbook; these are the cross-cutting ones. Each was paid for.
    activation code at the load stage. Fixing the instance (the install) and
    leaving the docs pointing at the superseded path is a scheduled
    recurrence — the "fix the class" rule applied to prose.
-2. **A release asset is not proven by the binary's sha alone — verify it was
-   built AFTER the build-script fix it depends on.** The convergence release
-   carried a dangling `libcurl.so.4` symlink: the binary was bit-identical
-   across builds while the bundle assembly was broken, because the asset was
-   uploaded three hours before the sibling lane's `cp -aL` fix landed. The
-   first consumer's extraction found it; our own deployment had it too
-   (masked by a code path that never loaded that library). Check the
-   artifact's full contents against the current build script, not the
-   binary against its pin.
+2. **A release asset is proven by its contents, not by its provenance —
+   run the closure check on the artifact itself.** The rule first read
+   "verify it was built AFTER the build-script fix it depends on", and
+   that is not enough: converge r1 and r2 were built after the `cp -aL`
+   fix, carry no dangling symlink, and still cannot load on a clean unit
+   (their bundled libssl/libcrypto NEED a `libatomic.so.1` the tarball
+   does not ship). `usr/bin/lpac` is byte-identical in r1, r2 and r3;
+   only r3 loads. Seven distinct bundles preceded it (eight release
+   assets across two repos): five had dangling soname links, none
+   carried libatomic, and all eight passed a verifier built from sha256
+   + string fingerprints. An install check that never loads the library
+   proves nothing either: `lpac version` prints its version on a clean
+   unit with the curl driver dead (the drivers are dlopen'ed; our own
+   relay used the stdio driver and never noticed). Gate on closure at
+   both ends of the hand-off — the build script refuses to package
+   (`CLOSURE FAIL`), `conwrt esim-bundle --verify-only` refuses to
+   side-load — and on the unit the loader is the arbiter:
+   `LD_PRELOAD=/usr/lib/lpac/driver/driver_http_curl.so /bin/true`.
 3. **Empty ≠ success — any "it's empty" verdict checks the call's own
    status.** A notification drain was declared complete because the
    follow-up list returned zero items; the list call had actually failed
