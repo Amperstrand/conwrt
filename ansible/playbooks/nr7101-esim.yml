@@ -1,0 +1,40 @@
+---
+# NR7101 eSIM — pre-flight and install gates.
+#
+# This role installs the PINNED lpac bundle and proves, on the unit, that the
+# install path is sound — before any activation code is spent. It deliberately
+# does not purchase, does not hold activation codes, and does not run the paid
+# download unless you ask for it.
+#
+# Everything it checks is a mistake that was paid for at least once on live
+# hardware. The gates themselves live in tools/nadanada/nr7101-esim-gates.sh
+# (with hardware-free tests in tests/test_nr7101_esim_gates.py) and this role
+# asserts on their verdict rather than reimplementing them.
+#
+# Usage — read-only inspection (safe, no card mutation, --check friendly):
+#   ansible-playbook -i inventory/nr7101.yml ansible/playbooks/nr7101-esim.yml
+#
+# Usage — include the cold re-power (the documented cure for a latched load
+# session; this is the ONLY mutating step):
+#   ansible-playbook -i inventory/nr7101.yml ansible/playbooks/nr7101-esim.yml \
+#     -e nr7101_esim_run_repower=true
+#
+# Usage — stage the pinned artifact first (deliberately manual):
+#   gh release download v2.3.0-amperstrand-converge-a78a498 \
+#     --repo Amperstrand/lpac \
+#     --pattern 'lpac-25.12.5-ramips-mt7621-mipsel.tar.gz' --dir /tmp
+#
+# Paid provisioning (buying a code, running the download) stays in
+# tools/nadanada/nadanada-provision-lpac.sh, owner-gated. See
+# docs/nr7101/NADANADA-NR7101-PLAYBOOK.md.
+
+- name: Zyxel NR7101 — eSIM stack and pre-flight gates
+  hosts: nr7101
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+
+  tasks:
+    - name: Apply the eSIM role
+      ansible.builtin.include_role:
+        name: nr7101_esim

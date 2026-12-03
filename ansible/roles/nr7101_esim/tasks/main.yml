@@ -1,0 +1,364 @@
+---
+# NR7101 eSIM stack: pinned lpac, verified closure, and the pre-flight gates.
+#
+# Design rules (same as ansible/README.md, plus two of this role's own):
+#   * ansible.builtin.raw everywhere — no Python on the target.
+#   * stream files with raw heredocs — dropbear has no sftp-server.
+#   * IDENTITY BEFORE ACTION. The board gate runs first; nothing is written to
+#     a unit that has not said what it is. This is the check that stops a
+#     two-unit bench from being flashed on the wrong lane.
+#   * READ-ONLY BY DEFAULT. Only the repower mutates, and only when asked.
+#     `--check` is meaningful: every read task is changed_when: false.
+#
+# The gates themselves live in tools/nadanada/nr7101-esim-gates.sh and are
+# TESTED there (tests/test_nr7101_esim_gates.py). This role streamlines that
+# script onto the router and asserts on its output — it does not reimplement
+# the sequences, because two copies of a gate is how they drift.
+
+- name: Read the board name
+  ansible.builtin.raw: cat /tmp/sysinfo/board_name
+  register: nr7101_esim_board
+  changed_when: false
+  check_mode: false
+
+- name: Refuse to touch a unit that is not the intended model
+  ansible.builtin.assert:
+    that:
+      - nr7101_esim_board.stdout | trim == nr7101_esim_expected_board
+    fail_msg: >-
+      This play is for {{ nr7101_esim_expected_board }};
+      the unit reports '{{ nr7101_esim_board.stdout | trim }}'.
+      Nothing has been written. Check the inventory entry / the unit on the wire.
+    success_msg: "board is {{ nr7101_esim_expected_board }}"
+    quiet: true
+
+- name: Record the firmware the gates will run against
+  ansible.builtin.raw: |
+    . /etc/openwrt_release 2>/dev/null || true
+    printf '%s %s\n' "${DISTRIB_RELEASE:-unknown}" "${DISTRIB_REVISION:-unknown}"
+  register: nr7101_esim_fw
+  changed_when: false
+  check_mode: false
+
+- name: Report the runtime identity (provenance for the evidence log)
+  ansible.builtin.debug:
+    msg: >-
+      {{ nr7101_esim_board.stdout | trim }} on OpenWrt
+      {{ nr7101_esim_fw.stdout | trim }} — expected lpac
+      {{ nr7101_esim_lpac_sha256[:12] }}…, transport
+      {{ nr7101_esim_apdu }}/{{ nr7101_esim_http_transport }}
+
+# ---------------------------------------------------------------- artifact ---
+# The role never builds and never downloads. A staged tarball is verified, and
+# the binary inside it is verified again after extraction — a stale extract once
+# kept a fixed defect alive for a whole session because nobody re-checked.
+
+- name: Require a staged lpac bundle on the host
+  ansible.builtin.stat:
+    path: "{{ nr7101_esim_artifact_path }}"
+  delegate_to: localhost
+  register: nr7101_esim_artifact
+  check_mode: false
+
+- name: Explain how to stage the pinned artifact
+  ansible.builtin.assert:
+    that:
+      - nr7101_esim_artifact.stat.exists
+    fail_msg: >-
+      No bundle at {{ nr7101_esim_artifact_path }}. Stage the pinned release
+      first (this is deliberately not automated, so a play run cannot install a
+      binary nobody chose):
+        gh release download {{ nr7101_esim_lpac_release }} \
+          --repo Amperstrand/lpac --pattern '{{ nr7101_esim_lpac_asset }}' \
+          --dir {{ nr7101_esim_artifact_path | dirname }}
+      then re-run. Expected sha256 {{ nr7101_esim_asset_sha256 }}.
+    quiet: true
+
+- name: Verify the staged bundle's sha256
+  ansible.builtin.command: "sha256sum {{ nr7101_esim_artifact_path }}"
+  delegate_to: localhost
+  register: nr7101_esim_asset_hash
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: State the bundle hash verdict
+  ansible.builtin.set_fact:
+    nr7101_esim_asset_ok: >-
+      {{ nr7101_esim_asset_hash.stdout.split()[0] | default('') == nr7101_esim_asset_sha256 }}
+
+- name: Warn when the staged bundle is not the pinned asset
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: staged bundle sha256 is
+      {{ nr7101_esim_asset_hash.stdout.split()[0] | default('unreadable') }},
+      not the pinned {{ nr7101_esim_asset_sha256 }}. The BINARY check below
+      still decides pass/fail; this only says the tarball differs from the one
+      recorded here (a re-uploaded asset is the usual cause).
+  when: not nr7101_esim_asset_ok
+
+# ------------------------------------------------------------------ install ---
+# The tarball is transferred with a local `scp` over the ssh transport, NOT
+# through a raw stdin pipe and NOT with the copy module.
+#
+# Two measured failures led here:
+#   1. `raw` with binary stdin hung indefinitely — a line-oriented channel has
+#      no framing for a payload of any size.
+#   2. `copy` failed with "Shared connection closed" because OpenWrt's dropbear
+#      ships no sftp-server, and copy defaults to sftp.
+# A host-side `scp` speaks the legacy scp protocol, which dropbear DOES support.
+
+- name: Stage the bundle on the router (scp over ssh)
+  ansible.builtin.command:
+    argv:
+      - scp
+      - -O
+      - -q
+      - "{{ nr7101_esim_artifact_path }}"
+      - "{{ ansible_user }}@{{ ansible_host }}:/tmp/{{ nr7101_esim_lpac_asset }}"
+      # dropbear has no sftp-server; -O forces the legacy protocol
+  delegate_to: localhost
+  register: nr7101_esim_copy
+  changed_when: nr7101_esim_copy.rc == 0
+  when: not ansible_check_mode
+
+- name: Verify the transferred bundle hash on the router
+  ansible.builtin.raw: sha256sum /tmp/{{ nr7101_esim_lpac_asset }}
+  register: nr7101_esim_remote_hash
+  changed_when: false
+  check_mode: false
+
+- name: Assert the transfer is intact (hash verified where it landed)
+  ansible.builtin.assert:
+    that:
+      - nr7101_esim_remote_hash.stdout.split()[0] == nr7101_esim_asset_sha256
+    fail_msg: >-
+      Transfer corrupted: the bundle on the router hashes
+      {{ nr7101_esim_remote_hash.stdout.split()[0] | default('unreadable') }},
+      expected {{ nr7101_esim_asset_sha256 }}. A truncated download that still
+      unpacks is the failure this catches — the host's own hash proves nothing
+      about what arrived.
+    quiet: true
+
+- name: Extract the pinned lpac bundle on the router
+  ansible.builtin.raw: |
+    set -e
+    mkdir -p {{ nr7101_esim_install_dir }}
+    cd {{ nr7101_esim_install_dir }}
+    tar -xzf /tmp/{{ nr7101_esim_lpac_asset }}
+    echo extracted
+  register: nr7101_esim_extract
+  changed_when: "'extracted' in nr7101_esim_extract.stdout"
+  when: not ansible_check_mode
+
+- name: Optionally stage libatomic (the release bundle omits it)
+  ansible.builtin.raw: |
+    set -e
+    if [ -n "{{ nr7101_esim_libatomic_path }}" ] && [ -f \
+         "{{ nr7101_esim_libatomic_path }}" ]; then
+      cp "{{ nr7101_esim_libatomic_path }}" \
+         {{ nr7101_esim_driver_home }}/lib/libatomic.so.1.2.0
+      ln -sf libatomic.so.1.2.0 {{ nr7101_esim_driver_home }}/lib/libatomic.so.1
+      echo staged
+    else
+      echo skipped
+    fi
+  register: nr7101_esim_libatomic
+  changed_when: "'staged' in nr7101_esim_libatomic.stdout"
+  when:
+    - nr7101_esim_libatomic_path | length > 0
+    - not ansible_check_mode
+
+- name: Install the gates script on the router (scp, then verify it parses)
+  ansible.builtin.command:
+    argv:
+      - scp
+      - -O
+      - -q
+      - "{{ playbook_dir }}/../../tools/nadanada/nr7101-esim-gates.sh"
+      - "{{ ansible_user }}@{{ ansible_host }}:/usr/libexec/nr7101-esim-gates.sh"
+  delegate_to: localhost
+  register: nr7101_esim_gates_copy
+  changed_when: nr7101_esim_gates_copy.rc == 0
+  when: not ansible_check_mode
+
+- name: Make the gates script executable and prove it parses on the target
+  ansible.builtin.raw: |
+    set -e
+    chmod 755 /usr/libexec/nr7101-esim-gates.sh
+    sh -n /usr/libexec/nr7101-esim-gates.sh && echo syntax-ok
+  register: nr7101_esim_gates_install
+  changed_when: false
+  check_mode: false
+  failed_when: "'syntax-ok' not in nr7101_esim_gates_install.stdout"
+
+# ------------------------------------------------------------- gate: artifact ---
+# The gates script does the work; Ansible asserts on the verdict. One source of
+# truth for the sequence, and CI tests that source.
+
+- name: Gate — artifact identity (the binary is the pinned one)
+  ansible.builtin.raw: |
+    LPAC_HOME={{ nr7101_esim_install_dir }} \
+    LPAC_BIN={{ nr7101_esim_bin }} \
+    LPAC_SHA256_EXPECTED={{ nr7101_esim_lpac_sha256 }} \
+    sh /usr/libexec/nr7101-esim-gates.sh gate_artifact
+  register: nr7101_esim_g_artifact
+  changed_when: false
+  check_mode: false
+  failed_when: nr7101_esim_g_artifact.rc != 0
+
+# -------------------------------------------------------------- gate: closure ---
+# This is the gate that catches the two release defects: the dangling
+# libcurl/libnghttp2 symlinks, and the libatomic that neither the bundle nor
+# the base image provides.
+
+- name: Gate — shared-object closure
+  ansible.builtin.raw: |
+    LPAC_HOME={{ nr7101_esim_install_dir }} \
+    LPAC_BIN={{ nr7101_esim_bin }} \
+    sh /usr/libexec/nr7101-esim-gates.sh gate_closure
+  register: nr7101_esim_g_closure
+  changed_when: false
+  check_mode: false
+  failed_when: nr7101_esim_g_closure.rc != 0
+
+# ------------------------------------------------------------ gate: transport ---
+- name: Gate — APDU transport answers (chip info over at_csim)
+  ansible.builtin.raw: |
+    LPAC_HOME={{ nr7101_esim_install_dir }} \
+    LPAC_BIN={{ nr7101_esim_bin }} \
+    LPAC_APDU={{ nr7101_esim_apdu }} \
+    LPAC_APDU_AT_HEX={{ nr7101_esim_apdu_hex }} \
+    LPAC_APDU_AT_DEVICE={{ nr7101_esim_at_device }} \
+    sh /usr/libexec/nr7101-esim-gates.sh gate_transport
+  register: nr7101_esim_g_transport
+  changed_when: false
+  check_mode: false
+  failed_when: nr7101_esim_g_transport.rc != 0
+
+# --------------------------------------------------------------- gate: card ---
+# An EMPTY CARD IS VALID. This gate asserts the read succeeded (code:0), not
+# that a profile exists — requiring a profile is the defect that made the
+# public provisioner abort on every fresh eUICC.
+
+- name: Gate — card is readable (empty is a valid answer)
+  ansible.builtin.raw: |
+    LPAC_HOME={{ nr7101_esim_install_dir }} \
+    LPAC_BIN={{ nr7101_esim_bin }} \
+    LPAC_APDU={{ nr7101_esim_apdu }} \
+    LPAC_APDU_AT_HEX={{ nr7101_esim_apdu_hex }} \
+    LPAC_APDU_AT_DEVICE={{ nr7101_esim_at_device }} \
+    sh /usr/libexec/nr7101-esim-gates.sh gate_card_readable
+  register: nr7101_esim_g_card
+  changed_when: false
+  check_mode: false
+  failed_when: nr7101_esim_g_card.rc != 0
+
+- name: Assert the installed-profile count meets expectation
+  ansible.builtin.assert:
+    that:
+      - (nr7101_esim_g_card.stdout | regex_search('[0-9]+ profile') | default('0 profile', true) | regex_search('[0-9]+') | int) >= nr7101_esim_min_profiles
+    fail_msg: >-
+      {{ nr7101_esim_g_card.stdout }} — expected at least
+      {{ nr7101_esim_min_profiles }} profile(s). On a fresh eUICC set
+      nr7101_esim_min_profiles=0.
+    quiet: true
+
+- name: Gate — notification queue is readable
+  ansible.builtin.raw: |
+    LPAC_HOME={{ nr7101_esim_install_dir }} \
+    LPAC_BIN={{ nr7101_esim_bin }} \
+    LPAC_APDU={{ nr7101_esim_apdu }} \
+    LPAC_APDU_AT_HEX={{ nr7101_esim_apdu_hex }} \
+    LPAC_APDU_AT_DEVICE={{ nr7101_esim_at_device }} \
+    sh /usr/libexec/nr7101-esim-gates.sh gate_notifications
+  register: nr7101_esim_g_notif
+  changed_when: false
+  check_mode: false
+  failed_when: nr7101_esim_g_notif.rc != 0
+
+# ------------------------------------------------------------ gate: slot id ---
+# Read-only proof that the configured LOGICAL slot is the eUICC: a SELECT of the
+# ISD-R AID answering 9000. A plain SIM refuses that AID, so this is what
+# distinguishes "right card" from "some card".
+
+- name: Gate — the configured logical slot is the eUICC
+  ansible.builtin.raw: |
+    WDM_DEV={{ nr7101_esim_wdm_device }} \
+    SIM_SLOT={{ nr7101_esim_logical_slot }} \
+    sh /usr/libexec/nr7101-esim-gates.sh gate_slot_identity
+  register: nr7101_esim_g_slot
+  changed_when: false
+  check_mode: false
+  failed_when: nr7101_esim_g_slot.rc != 0
+
+# ------------------------------------------------------- gate: cold re-power ---
+# THE ONLY MUTATING STEP. Explicit, off by default, and skipped in --check.
+# 6985 on the first STORE DATA survives reads, so every gate above can be green
+# while the load session is latched. This is the documented cure; a power-off
+# that returns success while the card still answers is NOT a reset, which is why
+# the gate proves both ends.
+
+- name: Gate — cold re-power of the eUICC (MUTATING, opt-in)
+  ansible.builtin.raw: |
+    WDM_DEV={{ nr7101_esim_wdm_device }} \
+    SIM_SLOT={{ nr7101_esim_logical_slot }} \
+    REPOWER_SECS={{ nr7101_esim_repower_seconds }} \
+    sh /usr/libexec/nr7101-esim-gates.sh gate_cold_repower
+  register: nr7101_esim_g_repower
+  changed_when: true
+  when:
+    - nr7101_esim_run_repower | bool
+    - not ansible_check_mode
+
+- name: Say when the load session was NOT proven clean
+  ansible.builtin.debug:
+    msg: >-
+      Cold re-power skipped (nr7101_esim_run_repower=false). The READ gates
+      passed, but a latched load session is invisible to reads — set
+      nr7101_esim_run_repower=true before any paid download.
+  when: not (nr7101_esim_run_repower | bool)
+
+# ------------------------------------------------------------- HTTP transport ---
+# Resolve `auto` to a concrete transport by probing the closure, and report it.
+# This is the decision that was guessed wrong repeatedly: on-router curl needs a
+# complete lib closure AND an uplink; with no default route the relay is the
+# only path regardless of how healthy the closure looks.
+
+- name: Probe whether the router has its own uplink
+  ansible.builtin.raw: ip route show default | grep -c '^default' || true
+  register: nr7101_esim_default_routes
+  changed_when: false
+  check_mode: false
+
+- name: Resolve the HTTP transport
+  ansible.builtin.set_fact:
+    nr7101_esim_transport_resolved: >-
+      {{ 'curl' if (nr7101_esim_http_transport == 'curl')
+         else ('relay' if (nr7101_esim_http_transport == 'relay')
+         else ('curl' if (nr7101_esim_default_routes.stdout | trim | int > 0)
+         else 'relay')) }}
+
+- name: Report the transport and why
+  ansible.builtin.debug:
+    msg: >-
+      HTTP transport = {{ nr7101_esim_transport_resolved }}
+      ({{ 'unit has a default route' if (nr7101_esim_default_routes.stdout | trim | int > 0)
+         else 'no default route on the unit — on-router HTTPS cannot reach an SM-DP+, so the relay is required' }}).
+
+# ------------------------------------------------------------ summary ---
+- name: Gate summary
+  ansible.builtin.debug:
+    msg:
+      board: "{{ nr7101_esim_board.stdout | trim }}"
+      openwrt: "{{ nr7101_esim_fw.stdout | trim }}"
+      lpac: "{{ nr7101_esim_lpac_sha256[:12] }}…"
+      artifact_gate: "{{ 'PASS' if nr7101_esim_g_artifact.rc == 0 else 'FAIL' }}"
+      closure_gate: "{{ 'PASS' if nr7101_esim_g_closure.rc == 0 else 'FAIL' }}"
+      transport_gate: "{{ 'PASS' if nr7101_esim_g_transport.rc == 0 else 'FAIL' }}"
+      card_gate: "{{ 'PASS' if nr7101_esim_g_card.rc == 0 else 'FAIL' }}"
+      notifications: "{{ 'PASS' if nr7101_esim_g_notif.rc == 0 else 'FAIL' }}"
+      slot_identity: "{{ 'PASS' if nr7101_esim_g_slot.rc == 0 else 'FAIL' }}"
+      repower: "{{ 'ran' if (nr7101_esim_g_repower is defined and nr7101_esim_g_repower.rc is defined and nr7101_esim_g_repower.rc == 0) else ('skipped' if not nr7101_esim_run_repower | bool else 'FAILED') }}"
+      http_transport: "{{ nr7101_esim_transport_resolved }}"
+      ready_for_paid_download: "{{ (nr7101_esim_g_artifact.rc == 0) and (nr7101_esim_g_closure.rc == 0) and (nr7101_esim_g_transport.rc == 0) and (nr7101_esim_g_card.rc == 0) and (nr7101_esim_run_repower | bool) }}"
