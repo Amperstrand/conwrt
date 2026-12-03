@@ -1,0 +1,342 @@
+#!/bin/sh
+# nr7101-esim-gates.sh — the pre-flight gates for the NR7101 eSIM install path.
+#
+# WHY THIS FILE EXISTS
+# Every one of these gates is a mistake that was paid for at least once. They
+# live here, executable and version-controlled, instead of in prose, because a
+# documented gate that nobody runs is the same as no gate at all.
+#
+# Each function returns 0 (pass) or non-zero (fail) and prints a one-line
+# verdict. `run_all` runs them in order and aborts on the first failure — the
+# ordering matters: a transport that cannot read must not be asked to install.
+#
+# SAFETY ENVELOPE
+#   * Nothing here writes to the card. The only state-changing call is
+#     `gate_cold_repower`, which is OPT-IN (--repower) and powers the SIM down
+#     and back up — the documented recovery for a latched ISD-R session.
+#   * No purchase, no download, no activation code is consumed by any gate.
+#   * Every gate that reads a number prints it; none assume a value.
+#
+# USAGE
+#   scp nr7101-esim-gates.sh root@<router>:/usr/libexec/nr7101-esim-gates.sh
+#   ssh root@<router> 'sh /usr/libexec/nr7101-esim-gates.sh run_all'
+#   ssh root@<router> 'sh /usr/libexec/nr7101-esim-gates.sh gate_cold_repower'
+#
+# The gates are deliberately POSIX sh + BusyBox only: this image has no bash,
+# no `stat`, no `readelf`, no `timeout` applet and no fractional `sleep`.
+
+set -u
+
+LPAC_HOME="${LPAC_HOME:-/opt/converge-r3}"
+LPAC_BIN="${LPAC_BIN:-$LPAC_HOME/bin/lpac}"
+APDU_DEV="${APDU_DEV:-/dev/ttyUSB2}"
+WDM_DEV="${WDM_DEV:-/dev/cdc-wdm0}"
+ISDR_AID="${ISDR_AID:-a0000005591010ffffffff8900000100}"
+
+# Expected artifact identity. Blank = do not check (a hash you have not been
+# given is worse than no check: it fails for the wrong reason).
+LPAC_SHA256_EXPECTED="${LPAC_SHA256_EXPECTED:-}"
+
+say()  { printf '[gate] %s\n' "$*"; }
+pass() { printf '[gate] PASS  %s\n' "$*"; return 0; }
+fail() { printf '[gate] FAIL  %s\n' "$*"; return 1; }
+
+# lpac needs its driver home and lib dir; the layout differs between the
+# converge release (/opt/converge-r3/{bin,lib/lpac}) and the flat r484 build.
+#
+# THE TRAP THIS AVOIDS: LPAC_DRIVER_HOME must point at the directory that
+# CONTAINS driver/ — i.e. .../lib/lpac, not the install root. Pointing it at the
+# root makes lpac report "No APDU driver found", which reads exactly like a
+# missing or broken driver bundle and sends you hunting the wrong fault. This
+# was hit live while writing this script; the resolver therefore DISCOVERS the
+# directory instead of assuming it.
+lpac_home_dir() {
+  for cand in "$LPAC_HOME/lib/lpac" "$LPAC_HOME"; do
+    [ -d "$cand/driver" ] && { echo "$cand"; return 0; }
+  done
+  return 1
+}
+
+lpac_env() {
+  home="$(lpac_home_dir)" || { echo ""; return 0; }
+  if [ -d "$home/lib" ]; then
+    echo "LPAC_DRIVER_HOME=$home LD_LIBRARY_PATH=$home/lib"
+  else
+    echo "LPAC_DRIVER_HOME=$home"
+  fi
+}
+
+# shellcheck disable=SC2046
+lpac() {
+  env $(lpac_env) \
+      LPAC_APDU="${LPAC_APDU:-at_csim}" \
+      LPAC_APDU_AT_HEX="${LPAC_APDU_AT_HEX:-UPPER}" \
+      LPAC_APDU_AT_DEVICE="$APDU_DEV" \
+      "$LPAC_BIN" "$@"
+}
+
+# ---------------------------------------------------------------- G0: artifact
+# Gate 0: the binary runs at all, and is the artifact we think it is.
+# The sha256 check exists because a stale tarball wasted a whole session: the
+# release was re-uploaded with a fix, and the old extract was still in place,
+# so a fixed defect kept being re-reported. An unverified binary is a variable
+# that looks like a constant.
+gate_artifact() {
+  [ -x "$LPAC_BIN" ] || { fail "lpac not executable at $LPAC_BIN"; return 1; }
+  if [ -n "$LPAC_SHA256_EXPECTED" ]; then
+    # sha256sum IS present on this image (base-files depends on it);
+    # md5sum is not, and the fleet rule is sha256 for that reason.
+    got="$(sha256sum "$LPAC_BIN" | cut -d' ' -f1)"
+    [ "$got" = "$LPAC_SHA256_EXPECTED" ] || {
+      fail "lpac sha256 $got != expected $LPAC_SHA256_EXPECTED"
+      return 1
+    }
+    pass "artifact $got matches expectation"
+  else
+    pass "artifact present (no expected sha256 supplied)"
+  fi
+}
+
+# --------------------------------------------------------------- G0b: closure
+# Gate 0b: every shared object the bundle needs actually loads.
+# `ldd` on the curl HTTP driver is the cheap whole-closure test: it walks
+# NEEDED recursively, so a missing transitive library shows up here rather
+# than as "symbol not found" at the moment an install is attempted.
+# This is the gate that would have caught the two release defects:
+#   1. libcurl.so.4 -> libcurl.so.4.8.0 (dangling symlink; target not shipped)
+#   2. libatomic.so.1 (needed by libssl/libcrypto; in neither bundle nor base)
+gate_closure() {
+  drv=""
+  for d in "$LPAC_HOME/lib/lpac/driver" "$LPAC_HOME/driver"; do
+    [ -f "$d/driver_http_curl.so" ] && drv="$d/driver_http_curl.so" && break
+  done
+  [ -n "$drv" ] || { say "no curl driver in $LPAC_HOME — skipping closure gate"; return 0; }
+
+  # dangling symlinks are invisible to ldd (it reports the resolved name), so
+  # check them explicitly first
+  libdir="$(dirname "$drv")/../lib"
+  [ -d "$libdir" ] || libdir="$(dirname "$LPAC_HOME")/lib/lpac/lib"
+  if [ -d "$libdir" ]; then
+    for f in "$libdir"/*; do
+      [ -L "$f" ] || continue
+      [ -e "$f" ] || { fail "dangling symlink: $f -> $(readlink "$f")"; return 1; }
+    done
+  fi
+
+  # shellcheck disable=SC2046
+  missing="$(env $(lpac_env) ldd "$drv" 2>/dev/null | grep -c 'not found' || true)"
+  [ "${missing:-0}" -eq 0 ] || {
+    # shellcheck disable=SC2046
+    env $(lpac_env) ldd "$drv" 2>/dev/null | grep 'not found'
+    fail "closure: $missing unresolved librar(ies) in $drv"
+    return 1
+  }
+  pass "closure complete (0 unresolved) for $(basename "$drv")"
+}
+
+# ----------------------------------------------------------------- G1: transport
+# Gate 1: the card answers over the APDU transport. chip info reads the EID and
+# EUICCInfo2, so a pass proves transport + card in one call.
+# NOTE on drivers: LPAC_APDU=at (AT+CGLA) is upstream's "for demo purposes only"
+# backend and is slated for removal; at_csim (AT+CSIM) is the supported one.
+# A 255-byte STORE DATA block becomes a ~530-char CGLA line, which is not the
+# proven carrier on the RG502Q. This gate asserts the driver, not just a reply.
+gate_transport() {
+  case "${LPAC_APDU:-at_csim}" in
+    at_csim) : ;;
+    at) fail "LPAC_APDU=at is the demo backend — use at_csim (see header)"; return 1 ;;
+    *)  say "LPAC_APDU=${LPAC_APDU:-unset}" ;;
+  esac
+
+  out="$(lpac chip info 2>&1 | tail -2)"
+  case "$out" in
+    *'"code":0'*) pass "chip info code:0" ;;
+    *) fail "chip info: $out"; return 1 ;;
+  esac
+}
+
+# ------------------------------------------------------------ G2: card empty/known
+# Gate 2: the profile list is readable AND parseable.
+#
+# This is the gate that broke the public provisioner: it required the word
+# "iccid" in the profile list, which is correct for a unit that already has a
+# profile and impossible for an EMPTY eUICC — the one situation the gate exists
+# to protect. `profile list` returning {"code":0,"data":[]} is a successful
+# read of a healthy empty card, not a transport failure.
+# So: assert code:0 (the read worked) and record the profile count separately.
+gate_card_readable() {
+  out="$(lpac profile list 2>&1 | tail -1)"
+  case "$out" in
+    *'"code":0'*) : ;;
+    *) fail "profile list: $out"; return 1 ;;
+  esac
+  n="$(printf '%s' "$out" | grep -o '"iccid"' | grep -c . || true)"
+  pass "profile list code:0, ${n:-0} profile(s) installed"
+}
+
+# --------------------------------------------------------- G2b: notification queue
+# Gate 2b: the pending-notification queue is readable.
+# A non-empty queue before an install means a previous operation left PIRs
+# undrained. `notification process -a -r` clears them (the -r is mandatory:
+# without it lpac delivers but leaves the entries on the card).
+gate_notifications() {
+  out="$(lpac notification list 2>&1 | tail -1)"
+  case "$out" in
+    *'"code":0'*) pass "notification list code:0" ;;
+    *) fail "notification list: $out"; return 1 ;;
+  esac
+}
+
+# ---------------------------------------------------------------- G2c: IMEI path
+# Gate 2c: the IMEI is obtainable for the -i argument.
+#
+# Three paths have been tried and only one works on this species with no wwand:
+#   * AT+CGSN     — unreadable on this unit (raw tty writes got no digit run)
+#   * ubus wwand  — requires wwand, which is NOT installed here
+#   * uqmi DMS    — WORKS (verified: 354351111282702)
+# The download runs without -i if none work (the IMEI is optional in
+# es10b_authenticate_server_r: `if (param_user->imei)`), but the check-digit
+# nibble fix then goes unexercised, so a missing IMEI is a WARNING not a FAIL.
+gate_imei() {
+  v="$(uqmi -t 8000 -d "$WDM_DEV" --get-imei 2>/dev/null | tr -d '"[[:space:]]')"
+  case "$v" in
+    ''|*[!0-9]*) say "WARN  IMEI not readable via uqmi — download will run without -i"; return 0 ;;
+  esac
+  [ "${#v}" -eq 15 ] && pass "IMEI readable via uqmi (15 digits)" \
+                     || { say "WARN  IMEI '$v' is not 15 digits — not passing it as -i"; return 0; }
+}
+
+# ------------------------------------------------------------- G3: cold re-power
+# Gate 3: a cold re-power of the ACTIVE eUICC, before any paid download.
+#
+# Why it is unconditional: `6985` (conditions of use not satisfied) on the first
+# STORE DATA is a card-state refusal that survives reads. Reads do not prove a
+# clean load session, so "profile list works" is not evidence the load will.
+#
+# TWO NAMESPACES — this is the trap this gate exists to prevent:
+#   * AT (AT+QUIMSLOT) numbers the PHYSICAL slot. This card is 2.
+#   * QMI numbers the LOGICAL slot. The same card is 1.
+# wwand's src-ucode/sim.uc (`uim_slot()`) states QMI logical-channel operations
+# address the logical slot while the public APDU API takes a physical one, and an
+# active physical slot 2 maps to logical 1.
+#
+# Measured on this unit (read-only, no mutation):
+#   AT+QUIMSLOT? -> 2   | uqmi --uim-get-sim-state -> card_slot 1
+#   uqmi --uim-channel-open <ISD-R AID> --uim-slot=1 -> sw1=144 sw2=0 (=9000)
+# The 9000 on an ISD-R SELECT is what proves logical slot 1 IS the eUICC: a
+# plain SIM refuses that AID. So the slot argument here is 1, NOT the 2 that AT
+# reports — and a switch aimed at the AT number would have toggled the OTHER
+# card.
+#
+# The upstream checklist's `--uim-switch-slot` verb does not exist in the stock
+# uqmi on 25.12.4; --uim-power-off/--uim-power-on with --uim-slot is the door
+# that does, and is verified here (card genuinely disappears, returns in ~5 s).
+SIM_SLOT="${SIM_SLOT:-1}"
+REPOWER_SECS="${REPOWER_SECS:-20}"
+
+gate_slot_identity() {
+  # Pre-flight: confirm that logical slot SIM_SLOT really answers as an eUICC
+  # BEFORE powering anything, so a wrong slot number is caught without mutation.
+  st="$(uqmi -t 8000 -d "$WDM_DEV" --uim-channel-close --uim-slot="$SIM_SLOT" \
+        --uim-channel-id=1 2>/dev/null || true)"
+  out="$(uqmi -t 10000 -d "$WDM_DEV" --uim-channel-open "$ISDR_AID" \
+        --uim-slot="$SIM_SLOT" 2>&1)"
+  case "$out" in
+    *'"sw1": 144'*) : ;;
+    *'"sw1":144'*)  : ;;
+    *) fail "logical slot $SIM_SLOT did not answer the ISD-R AID: $out"; return 1 ;;
+  esac
+  ch="$(printf '%s' "$out" | sed -n 's/.*"channel_id": *\([0-9]*\).*/\1/p')"
+  [ -n "$ch" ] && uqmi -t 8000 -d "$WDM_DEV" --uim-channel-close \
+        --uim-slot="$SIM_SLOT" --uim-channel-id="$ch" >/dev/null 2>&1 || true
+  pass "logical slot $SIM_SLOT is the eUICC (ISD-R SELECT 9000)"
+}
+
+gate_cold_repower() {
+  gate_slot_identity || return 1
+
+  say "powering OFF logical slot $SIM_SLOT"
+  uqmi -t 10000 -d "$WDM_DEV" --uim-power-off --uim-slot="$SIM_SLOT" >/dev/null 2>&1 \
+    || { fail "uim-power-off refused"; return 1; }
+
+  # PROVE the card is gone. This is the whole point: a "power-off" that returns
+  # success while the card still answers is the state that has been mistaken for
+  # a reset before. qmi answers {} with no card application.
+  i=0
+  gone=0
+  while [ "$i" -lt 10 ]; do
+    s="$(uqmi -t 5000 -d "$WDM_DEV" --uim-get-sim-state 2>/dev/null | tr -d ' \n')"
+    case "$s" in
+      *card_application_state*) : ;;
+      *) gone=1; break ;;
+    esac
+    i=$((i + 1))
+  done
+  [ "$gone" -eq 1 ] || { fail "card still reports an application after power-off — not a real reset"; return 1; }
+  say "card confirmed absent after power-off"
+
+  sleep "$REPOWER_SECS"
+
+  say "powering ON logical slot $SIM_SLOT"
+  uqmi -t 15000 -d "$WDM_DEV" --uim-power-on --uim-slot="$SIM_SLOT" >/dev/null 2>&1 \
+    || { fail "uim-power-on refused"; return 1; }
+
+  # AND PROVE IT CAME BACK. A power-on that returns success and leaves a dead
+  # card turns the next paid download into a guaranteed failure.
+  i=0
+  while [ "$i" -lt 30 ]; do
+    s="$(uqmi -t 5000 -d "$WDM_DEV" --uim-get-sim-state 2>/dev/null | tr -d ' \n')"
+    case "$s" in
+      *'"card_application_state":"ready"'*) pass "card ready again after ${i}s"; return 0 ;;
+    esac
+    i=$((i + 1))
+    sleep 1
+  done
+  fail "card did not return to ready within 30s of power-on"
+}
+
+# ------------------------------------------------------------------ run_all
+run_all() {
+  repower=0
+  [ "${1:-}" = "--repower" ] && repower=1
+  gate_artifact      || return 1
+  gate_closure       || return 1
+  gate_transport     || return 1
+  gate_card_readable || return 1
+  gate_notifications || return 1
+  gate_imei          || return 1
+  if [ "$repower" -eq 1 ]; then
+    gate_cold_repower || return 1
+  else
+    say "G3 cold re-power NOT run (pass --repower to enable; it is required before a paid download)"
+  fi
+  say "ALL GATES PASSED"
+}
+
+case "${1:-}" in
+  run_all)            shift; run_all "$@" ;;
+  gate_artifact)      gate_artifact ;;
+  gate_closure)       gate_closure ;;
+  gate_transport)     gate_transport ;;
+  gate_card_readable) gate_card_readable ;;
+  gate_notifications) gate_notifications ;;
+  gate_imei)          gate_imei ;;
+  gate_slot_identity) gate_slot_identity ;;
+  gate_cold_repower)  gate_cold_repower ;;
+  *) cat <<'USAGE'
+nr7101-esim-gates.sh — pre-flight gates for the NR7101 eSIM install path
+
+  run_all [--repower]   every gate in order; --repower enables G3
+  gate_artifact         binary present (+ sha256 when LPAC_SHA256_EXPECTED set)
+  gate_closure          no dangling symlinks / unresolved libs in the bundle
+  gate_transport        chip info code:0 over at_csim
+  gate_card_readable    profile list code:0 (EMPTY CARD IS VALID)
+  gate_notifications    notification list code:0
+  gate_imei             IMEI via uqmi DMS (warning if absent)
+  gate_slot_identity    prove logical slot N answers as an eUICC (no mutation)
+  gate_cold_repower     G3: power-off -> prove gone -> power-on -> prove ready
+
+Env: LPAC_HOME LPAC_BIN APDU_DEV WDM_DEV SIM_SLOT REPOWER_SECS LPAC_SHA256_EXPECTED
+USAGE
+     exit 2 ;;
+esac

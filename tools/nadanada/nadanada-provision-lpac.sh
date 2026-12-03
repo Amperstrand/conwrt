@@ -83,19 +83,85 @@ log "PHASE 0/3: environment + Gate 0 BEFORE via relay (cheap read proves the tra
   echo "--- notification list (BEFORE) ---"
   timeout 120 python3 "$RELAY" -- notification list 2>&1
 } > "$EVIDIR/environment-before.txt" 2>&1
-grep -q '"iccid"' "$EVIDIR/environment-before.txt" \
-  || die "relay transport check failed — profile list did not return ICCIDs (see environment-before.txt; FIX THIS BEFORE SPENDING THE CODE)"
-log "relay transport proven: profile list returned $(grep -c '"iccid"' "$EVIDIR/environment-before.txt") profiles"
+
+# THE EMPTY-CARD GATE (fixed 2026-12).
+# This used to require the literal word "iccid" in the profile list, i.e. it
+# demanded that a profile ALREADY be installed. On a fresh eUICC `profile list`
+# correctly answers {"code":0,"data":[]} and the script died with "relay
+# transport check failed — FIX THIS BEFORE SPENDING THE CODE" — aborting every
+# run on precisely the situation the gate exists to protect. It was written
+# against a bench unit that happened to have a profile on it.
+#
+# The property that actually proves the transport is that the READ SUCCEEDED:
+# code:0 from profile list means the APDU channel opened, the ISD-R answered and
+# the response parsed. A profile count is a separate fact, recorded separately.
+grep -qE '"code":[[:space:]]*0' "$EVIDIR/environment-before.txt" \
+  || die "relay transport check failed — profile list did not return code:0 (see environment-before.txt; FIX THIS BEFORE SPENDING THE CODE)"
+BEFORE_PROFILES="$(grep -o '"iccid"' "$EVIDIR/environment-before.txt" | grep -c . || true)"
+log "relay transport proven: profile list code:0, ${BEFORE_PROFILES:-0} profile(s) installed (an empty eUICC is the normal case before an install)"
 
 # ---------- Phase 4: IMEI ----------
 log "PHASE 4: reading the modem IMEI (for -i; exercises the check-digit nibble fix)"
-# The ubus path (2026-11-30, #923's correction): the wwand daemon reads the IMEI
-# via QMI DMS GET_IDS and exposes it in its ubus status payload — `wwandctl
-# status` just does not PRINT it. The raw-AT read is dead on this species
-# (unresponsive ttys) and uqmi is blocked by the daemon's client hold.
-IMEI="$(ssh "${SSH_OPTS[@]}" "$ROUTER" "ubus call wwand status" 2>/dev/null | grep -oE '"imei": *"[0-9]{15}"' | grep -oE '[0-9]{15}' | head -1 || true)"
-[ -n "$IMEI" ] || log "WARNING: IMEI not readable — download will run without -i (PR 3 untested)"
+# IMEI for -i. THREE paths tried; only one works on a unit with no wwand:
+#   1. ubus call wwand status  — requires the wwand daemon. ABSENT here, and it
+#      is absent on a stock 25.12.4 install, so this path silently yielded "".
+#   2. AT+CGSN over the raw tty — unreadable on this unit (no digit run came
+#      back from a raw write).
+#   3. uqmi DMS --get-imei      — WORKS on stock 25.12.4 with no wwand. This is
+#      now the primary path; the ubus read is kept as a fallback for units that
+#      do run wwand.
+# The IMEI is genuinely optional (es10b_authenticate_server_r:
+# `if (param_user->imei)`), so its absence is a WARNING, not a die — but the
+# check-digit nibble fix then goes unexercised and that is worth saying out loud.
+IMEI=""
+if command -v uqmi >/dev/null 2>&1; then
+  IMEI="$(ssh "${SSH_OPTS[@]}" "$ROUTER" 'uqmi -t 8000 -d /dev/cdc-wdm0 --get-imei 2>/dev/null' 2>/dev/null | tr -d '"[[:space:]]' || true)"
+fi
+case "$IMEI" in
+  ''|*[!0-9]*) IMEI="" ;;
+  *) [ "${#IMEI}" -eq 15 ] || IMEI="" ;;
+esac
+if [ -z "$IMEI" ]; then
+  # fallback: a unit that does run wwand exposes it in the ubus payload
+  # (wwandctl status simply does not PRINT it — #923's correction).
+  IMEI="$(ssh "${SSH_OPTS[@]}" "$ROUTER" "ubus call wwand status" 2>/dev/null | grep -oE '\"imei\": *\"[0-9]{15}\"' | grep -oE '[0-9]{15}' | head -1 || true)"
+fi
+[ -n "$IMEI" ] || log "WARNING: IMEI not readable via uqmi or wwand — download will run without -i (the check-digit nibble fix goes untested)"
 log "IMEI: ${IMEI:-<none>}"
+
+# ---------- Phase 4b: G3 COLD RE-POWER (mandatory before a paid download) ----------
+# MISSING FROM THE ORIGINAL SCRIPT, and this is the omission that matters most:
+# a `6985` (conditions of use not satisfied) on the FIRST STORE DATA is a
+# card-state refusal that survives reads. Every read gate above can be green
+# while the load session is latched, so "profile list works" is not evidence.
+#
+# Implemented by delegating to the gates script so the sequence exists in one
+# place: tools/nadanada/nr7101-esim-gates.sh gate_cold_repower. That function
+# proves BOTH ends (card genuinely disappears, then returns ready) — a
+# power-off that returns success while the card still answers is the failure
+# mode that has been mistaken for a reset before.
+#
+# The namespace trap it encodes: AT+QUIMSLOT numbers the PHYSICAL slot (this
+# card is 2) while QMI numbers the LOGICAL one (the same card is 1). The
+# upstream checklist's `--uim-switch-slot` verb does not exist in the stock
+# 25.12.4 uqmi; --uim-power-off/--uim-power-on with --uim-slot does.
+if [ "${NADANADA_SKIP_REPOWER:-0}" = "1" ]; then
+  log "PHASE 4b: cold re-power SKIPPED by NADANADA_SKIP_REPOWER=1 — the load session is NOT proven clean"
+else
+  log "PHASE 4b: G3 cold re-power (mandatory — reads do not prove a clean load session)"
+  GATES="${NADANADA_GATES:-$(dirname "$0")/nr7101-esim-gates.sh}"
+  if [ -f "$GATES" ]; then
+    ssh "${SSH_OPTS[@]}" "$ROUTER" "sh -s -- gate_cold_repower" < "$GATES" \
+      > "$EVIDIR/repower.txt" 2>&1 || {
+        cat "$EVIDIR/repower.txt" | tail -5
+        die "cold re-power failed — do NOT spend the code on an unproven load session"
+      }
+    log "cold re-power OK (card confirmed absent, then ready): $(grep -c PASS "$EVIDIR/repower.txt") proof(s)"
+  else
+    die "missing gates script $GATES — cannot prove a clean load session, refusing to spend the code"
+  fi
+fi
+sleep "${RELAY_SETTLE:-10}"
 
 # ---------- Phase 5: THE DOWNLOAD ----------
 log "PHASE 5: profile download (direct, split transport) — the live fire"
