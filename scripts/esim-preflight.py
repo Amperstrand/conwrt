@@ -74,28 +74,46 @@ def gather(host: str, lpac_root: str, code_file: str | None) -> dict:
         if os.environ.get(key):
             env_present[key] = os.environ[key]
 
-    # 3. Bundle: does the curl driver actually load, and are all sonames found?
+    # 3. Bundle. Two measurements, because "the driver preloaded" is not
+    # evidence: on musl, LD_PRELOAD of a MISSING file also returns 0. First prove
+    # the mechanism can report a failure (positive control), then run the binary.
     lib = f"{lpac_root}/lib/lpac/lib"
     drv = f"{lpac_root}/lib/lpac/driver/driver_http_curl.so"
+    binp = f"{lpac_root}/bin/lpac"
     probe = ssh(
         host,
+        f"LD_PRELOAD=/nonexistent/control.so /bin/true >/dev/null 2>&1; "
+        f"echo control_rc=$?; "
+        f"echo ---; "
         f"LD_LIBRARY_PATH={lib} LD_PRELOAD={drv} /bin/true >/dev/null 2>&1; "
         f"echo preload_rc=$?; "
+        f"echo ---; "
+        f"LD_LIBRARY_PATH={lib} {binp} version 2>&1 | grep -c '\"code\":0' || true; "
         f"echo ---; "
         f"LD_LIBRARY_PATH={lib} ldd {drv} 2>&1 | grep 'not found' || true",
     )
     out = probe[1]
-    m = re.search(r"preload_rc=(\d+)", out)
-    preload_rc = int(m.group(1)) if m else None
-    missing = [
-        line.split()[0].strip(":")
-        for line in out.splitlines()
-        if "not found" in line and line.strip()
-    ]
-    # ldd prints "<soname> => not found"
+    def _int(pat: str) -> int | None:
+        m = re.search(pat, out)
+        return int(m.group(1)) if m else None
+
+    control_rc = _int(r"control_rc=(\d+)")
+    preload_rc = _int(r"preload_rc=(\d+)")
+    # The control must FAIL (non-zero). If it returns 0 the mechanism is blind.
+    discriminating = control_rc is not None and control_rc != 0
+
+    # binary_runs: the last `---` section before ldd holds the grep -c count.
+    sections = out.split("---")
+    binary_runs: bool | None = None
+    if len(sections) >= 3:
+        try:
+            binary_runs = int(sections[2].strip().splitlines()[0]) > 0
+        except (ValueError, IndexError):
+            binary_runs = None
+
     sonames = []
     for line in out.splitlines():
-        if "not found" in line:
+        if " not found" in line:
             sonames.append(line.split("=>")[0].strip())
 
     # 5. Which card-reset verbs does the installed uqmi actually have?
@@ -113,7 +131,9 @@ def gather(host: str, lpac_root: str, code_file: str | None) -> dict:
     return {
         "env": env_present,
         "driver_preload_rc": preload_rc,
-        "missing_sonames": sonames or missing,
+        "missing_sonames": sonames,
+        "preload_is_discriminating": discriminating,
+        "binary_runs": binary_runs,
         "uqmi_help": help_text,
         "sim_state_before": (state or {}).get("before"),
         "sim_state_powered_off": (state or {}).get("powered_off"),

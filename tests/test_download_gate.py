@@ -95,19 +95,45 @@ def test_unmeasured_driver_load_is_blocked() -> None:
 
 
 def test_failed_driver_preload_is_blocked() -> None:
-    result = check_bundle_loaded(127, ["libcurl.so.4"])
+    result = check_bundle_loaded(127, ["libcurl.so.4"], binary_runs=True)
     assert result.ok is False
 
 
 def test_missing_soname_is_blocked_even_when_preload_succeeds() -> None:
     """The libatomic.so.1 case: sonames unresolved, driver still 'loads'."""
-    result = check_bundle_loaded(0, ["libatomic.so.1"])
+    result = check_bundle_loaded(0, ["libatomic.so.1"], binary_runs=True)
     assert result.ok is False
     assert "libatomic.so.1" in result.detail
 
 
 def test_clean_bundle_passes() -> None:
-    assert check_bundle_loaded(0, []).ok is True
+    assert check_bundle_loaded(0, [], binary_runs=True).ok is True
+
+
+def test_non_discriminating_preload_is_rejected() -> None:
+    """The bug this replaces: LD_PRELOAD of a MISSING file returns 0 on musl.
+
+    rc=0 from a mechanism that cannot report failure is not a pass, so a
+    non-discriminating check must be refused even when everything else is green.
+    """
+    result = check_bundle_loaded(
+        0, [], preload_is_discriminating=False, binary_runs=True
+    )
+    assert result.ok is False
+    assert "not evidence" in result.detail
+
+
+def test_binary_not_exercised_is_blocked() -> None:
+    """A driver can load while the main binary is unloadable (FHS layout bug)."""
+    result = check_bundle_loaded(0, [], binary_runs=None)
+    assert result.ok is False
+    assert "not exercised" in result.detail
+
+
+def test_binary_failing_to_run_is_blocked() -> None:
+    result = check_bundle_loaded(0, [], binary_runs=False)
+    assert result.ok is False
+    assert "fails to run" in result.detail
 
 
 # --- mistake 4: reads do not prove a clean load session ---------------------
@@ -175,6 +201,7 @@ def test_full_gate_passes_on_the_verified_configuration() -> None:
         env=GOOD_ENV,
         driver_preload_rc=0,
         missing_sonames=[],
+        binary_runs=True,
         sim_state_before='{"card_application_state": "ready"}',
         sim_state_powered_off="{}",
         sim_state_after='{"card_application_state": "ready"}',

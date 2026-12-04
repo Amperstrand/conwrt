@@ -113,19 +113,44 @@ def check_diagnostics(env: dict[str, str]) -> GateResult:
 
 
 def check_bundle_loaded(
-    driver_preload_rc: int | None, missing_sonames: list[str] | None
+    driver_preload_rc: int | None,
+    missing_sonames: list[str] | None,
+    preload_is_discriminating: bool = True,
+    binary_runs: bool | None = None,
 ) -> GateResult:
-    """The curl driver must actually load: rc 0 and no unresolved sonames.
+    """The stack must actually run: rc 0, no unresolved sonames, binary works.
 
     ``lpac version`` answering is NOT evidence — a bundle with dangling
-    libcurl/nghttp2 symlinks or a missing libatomic.so.1 still prints a version.
+    libcurl/nghttp2 symlinks or a missing libatomic.so.1 can still print a
+    version.
+
+    ``preload_is_discriminating`` exists because ``LD_PRELOAD=<driver> /bin/true``
+    is NOT a working check on musl: preloading a **nonexistent** file also
+    returns 0, so the gate can never fail. Callers must prove the mechanism can
+    report a failure (positive control) before trusting a pass; until then the
+    result is rejected as unmeasurable.
     """
     if driver_preload_rc is None:
         return GateResult(
             "bundle",
             False,
-            "curl driver load not measured (LD_PRELOAD=<driver> /bin/true)",
+            "driver load not measured (LD_PRELOAD=<driver> /bin/true)",
         )
+    if not preload_is_discriminating:
+        return GateResult(
+            "bundle",
+            False,
+            "LD_PRELOAD cannot report a failed load on this build, so a rc=0 "
+            "result is not evidence — use the run-the-binary check instead",
+        )
+    if binary_runs is None:
+        return GateResult(
+            "bundle",
+            False,
+            "lpac binary not exercised — build may still be unloadable",
+        )
+    if not binary_runs:
+        return GateResult("bundle", False, "lpac binary fails to run")
     if driver_preload_rc != 0:
         return GateResult(
             "bundle", False, f"curl driver failed to preload (rc {driver_preload_rc})"
@@ -136,7 +161,9 @@ def check_bundle_loaded(
             False,
             "unresolved sonames: " + ", ".join(sorted(set(missing_sonames))),
         )
-    return GateResult("bundle", True, "curl driver loads, no unresolved sonames")
+    return GateResult(
+        "bundle", True, "binary runs, driver loads, no unresolved sonames"
+    )
 
 
 def check_cold_reset(
@@ -207,6 +234,8 @@ def evaluate_download_gate(
     driver_preload_rc: int | None,
     missing_sonames: list[str] | None,
     sim_state_before: str | None,
+    preload_is_discriminating: bool = True,
+    binary_runs: bool | None = None,
     sim_state_powered_off: str | None,
     sim_state_after: str | None,
     uqmi_help: str,
@@ -215,7 +244,14 @@ def evaluate_download_gate(
     report = GateReport()
     report.results.append(check_backend(env))
     report.results.append(check_diagnostics(env))
-    report.results.append(check_bundle_loaded(driver_preload_rc, missing_sonames))
+    report.results.append(
+        check_bundle_loaded(
+            driver_preload_rc,
+            missing_sonames,
+            preload_is_discriminating=preload_is_discriminating,
+            binary_runs=binary_runs,
+        )
+    )
     for verb in CARD_RESET_VERBS:
         report.results.append(check_gate_verb_exists(uqmi_help, verb))
     report.results.append(
