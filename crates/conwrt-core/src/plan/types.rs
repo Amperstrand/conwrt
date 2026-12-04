@@ -68,6 +68,8 @@ pub enum Profile {
     MptcpBonding(MptcpBondingProfile),
     /// Per-AP Nostr identity (npub as `nas_identifier`).
     ApNostrId(ApNostrIdProfile),
+    /// RADIUS NAS: point this AP's hostapd at a `tollgate-auth` server.
+    RadiusNas(RadiusNasProfile),
     /// Generic OpenVPN client for providers without a WireGuard API
     /// (inline .ovpn config; 1.x marks the preset untested).
     VpnOpenvpn(VpnOpenvpnProfile),
@@ -139,6 +141,7 @@ impl Profile {
             Profile::VpnPia(_) => "vpn-pia",
             Profile::MptcpBonding(_) => "mptcp-bonding",
             Profile::ApNostrId(_) => "ap-nostr-id",
+            Profile::RadiusNas(_) => "radius-nas",
             Profile::VpnOpenvpn(_) => "vpn-openvpn",
             Profile::VpnSurfshark(_) => "vpn-surfshark",
             Profile::VpnIvpn(_) => "vpn-ivpn",
@@ -190,6 +193,7 @@ impl Profile {
             Profile::VpnPia(_) => &[],
             Profile::MptcpBonding(_) => &[],
             Profile::ApNostrId(_) => &[],
+            Profile::RadiusNas(_) => &["ethernet"],
             Profile::VpnOpenvpn(_) => &[],
             Profile::VpnSurfshark(_) => &[],
             Profile::VpnIvpn(_) => &[],

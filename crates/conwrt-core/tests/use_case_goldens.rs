@@ -138,12 +138,12 @@ use conwrt_core::plan::{
     AdguardProfile, ApNostrIdProfile, AutoSqmProfile, ConfigurationWizzardProfile, DdnsProfile,
     DohProfile, FipsBluetoothRfcommProfile, GuestWifiProfile, IotProfile, Ipv6WanProfile,
     Mesh11sdProfile, MptcpBondingProfile, Mwan3Profile, NodnsProfile, OpenClashProfile,
-    OpenPerfClientProfile, OpenPerfServerProfile, PbrProfile, Profile, RescueWatchdogProfile,
-    SqmProfile, SshHardeningProfile, SslProfile, TetherProfile, TetherVariant, TollgateProfile,
-    TollgateSecurityProfile, TravelmateProfile, VpnIvpnProfile, VpnMullvadProfile, VpnNodeProfile,
-    VpnNordvpnIke2Profile, VpnNordvpnOpenvpnProfile, VpnNordvpnProfile, VpnOpenvpnProfile,
-    VpnPiaOpenvpnProfile, VpnPiaProfile, VpnSurfsharkProfile, WireguardClientProfile,
-    WireguardServerProfile, plan_profile, render_shell,
+    OpenPerfClientProfile, OpenPerfServerProfile, PbrProfile, Profile, RadiusNasProfile,
+    RescueWatchdogProfile, SqmProfile, SshHardeningProfile, SslProfile, TetherProfile,
+    TetherVariant, TollgateProfile, TollgateSecurityProfile, TravelmateProfile, VpnIvpnProfile,
+    VpnMullvadProfile, VpnNodeProfile, VpnNordvpnIke2Profile, VpnNordvpnOpenvpnProfile,
+    VpnNordvpnProfile, VpnOpenvpnProfile, VpnPiaOpenvpnProfile, VpnPiaProfile, VpnSurfsharkProfile,
+    WireguardClientProfile, WireguardServerProfile, plan_profile, render_shell,
 };
 use conwrt_core::state::DeviceState;
 use conwrt_types::DeviceModel;
@@ -554,6 +554,40 @@ fn ap_nostr_id_matches_1x_golden() {
 }
 
 #[test]
+fn radius_nas_wpa2_only_validation() {
+    let mut profile = RadiusNasProfile {
+        auth_server: "radius.example.com".into(),
+        auth_secret: "GOLDENplaceholder0123456789abc".into(),
+        ..RadiusNasProfile::default()
+    };
+    assert_eq!(profile.effective_encryption(), "wpa2+ccmp");
+    assert!(profile.validate().is_ok());
+    profile.encryption = "wpa2+ccmp".into();
+    assert!(profile.validate().is_ok());
+    for mode in ["wpa3", "wpa3+ccmp", "wpa3-ccmp", "wpa3-mixed+ccmp", "wpa2-mixed+ccmp", "none", "psk2"] {
+        profile.encryption = mode.into();
+        assert!(profile.validate().is_err(), "must reject {mode}");
+    }
+}
+
+#[test]
+fn radius_nas_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::RadiusNas(RadiusNasProfile {
+            auth_server: "radius.example.com".into(),
+            auth_port: "1812".into(),
+            auth_secret: "GOLDENplaceholder0123456789abc".into(),
+            acct_server: "radius.example.com".into(),
+            acct_port: "1813".into(),
+            acct_secret: "GOLDENplaceholder0123456789abc".into(),
+            encryption: String::new(),
+            nas_identifier: String::new(),
+        }),
+        include_str!("goldens/radius-nas.sh"),
+    );
+}
+
+#[test]
 fn tollgate_matches_1x_golden() {
     assert_plan_matches_golden(
         Profile::Tollgate(TollgateProfile {
@@ -577,6 +611,38 @@ fn tollgate_security_matches_1x_golden() {
     assert_plan_matches_golden(
         Profile::TollgateSecurity(TollgateSecurityProfile),
         include_str!("goldens/tollgate-security.sh"),
+    );
+}
+
+/// A shared secret is pasted into a single-quoted shell string, so a quote in it
+/// closes the value and the remainder runs as shell on the router.
+///
+/// The Python builder rejects such input (`radius_nas.py:82`). The Rust planner
+/// carries the same charset gate (`profiles.rs:1312`) but had no test proving it,
+/// so a refactor could drop it silently — the golden only exercises happy-path
+/// values, which never contain a quote.
+///
+/// This pins the rejection on the Rust side, so the two implementations agree on
+/// the failure case as well as the success case.
+#[test]
+fn radius_nas_rejects_shell_unsafe_secret() {
+    let bad = RadiusNasProfile {
+        auth_server: "radius.example.com".into(),
+        auth_port: "1812".into(),
+        auth_secret: "abc';touch /tmp/pwned;#".into(),
+        acct_server: "radius.example.com".into(),
+        acct_port: "1813".into(),
+        acct_secret: "GOLDENplaceholder0123456789abc".into(),
+        encryption: String::new(),
+        nas_identifier: String::new(),
+    };
+    let err = bad
+        .validate()
+        .expect_err("a secret containing a quote must be rejected, not escaped");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("unsafe in a shell string"),
+        "rejection must say why; got: {msg}"
     );
 }
 

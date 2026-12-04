@@ -115,6 +115,7 @@ pub fn plan_profile(
         Profile::VpnPia(pia) => plan_vpn_pia(model, pia),
         Profile::MptcpBonding(mp) => plan_mptcp_bonding(model, mp),
         Profile::ApNostrId(a) => plan_ap_nostr_id(model, a),
+        Profile::RadiusNas(a) => plan_radius_nas(model, a),
         Profile::VpnOpenvpn(vo) => plan_vpn_openvpn(model, vo),
         Profile::VpnSurfshark(ss) => plan_vpn_surfshark(model, ss),
         Profile::VpnIvpn(iv) => plan_vpn_ivpn(model, iv),
