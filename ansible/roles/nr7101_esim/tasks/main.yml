@@ -174,18 +174,36 @@
 # <root>/lib/lpac/..., which is what gate_artifact and gate_closure look for.
 # Extracting straight into the root lands the files under <root>/usr/... and
 # the artifact gate then fails with "lpac not executable".
+#
+# Verify, then swap. The tree is built beside the live one and the binary is
+# hashed on the target filesystem first, so a failed or corrupt extract leaves
+# the previous install untouched. A successful one REPLACES the tree: copying
+# over the old one kept every file of an older bundle.
 - name: Extract the pinned lpac bundle on the router
   ansible.builtin.raw: |
     set -e
-    stage="$(mktemp -d {{ nr7101_esim_remote_dir }}/lpac-stage.XXXXXX)"
-    trap 'rm -rf "$stage"' exit
-    tar -xzf {{ nr7101_esim_remote_dir }}/{{ nr7101_esim_lpac_asset }} -C "$stage"
+    case "{{ nr7101_esim_install_dir }}" in
+      /*/*) ;;
+      *) echo "refusing: nr7101_esim_install_dir must be an absolute path with at least two components, got '{{ nr7101_esim_install_dir }}'" >&2; exit 1 ;;
+    esac
+    new="{{ nr7101_esim_install_dir }}.new"
+    stage="$(mktemp -d "{{ nr7101_esim_remote_dir }}/lpac-stage.XXXXXX")"
+    trap 'rm -rf "$stage" "$new"' exit
+    rm -rf "$new"
+    tar -xzf "{{ nr7101_esim_remote_dir }}/{{ nr7101_esim_lpac_asset }}" -C "$stage"
     test -x "$stage/usr/bin/lpac"
     test -d "$stage/usr/lib/lpac/driver"
     test -d "$stage/usr/lib/lpac/lib"
-    mkdir -p {{ nr7101_esim_install_dir }}/bin {{ nr7101_esim_install_dir }}/lib
-    cp -a "$stage/usr/bin/." {{ nr7101_esim_install_dir }}/bin/
-    cp -a "$stage/usr/lib/lpac" {{ nr7101_esim_install_dir }}/lib/
+    mkdir -p "$new/bin" "$new/lib"
+    cp -a "$stage/usr/bin/." "$new/bin/"
+    cp -a "$stage/usr/lib/lpac" "$new/lib/"
+    got="$(sha256sum "$new/bin/lpac" | cut -d' ' -f1)"
+    [ "$got" = "{{ nr7101_esim_lpac_sha256 }}" ] || {
+      echo "the extracted tree does not carry the pinned binary (sha256 $got)" >&2
+      exit 1
+    }
+    rm -rf "{{ nr7101_esim_install_dir }}"
+    mv "$new" "{{ nr7101_esim_install_dir }}"
     echo extracted
   register: nr7101_esim_extract
   changed_when: "'extracted' in nr7101_esim_extract.stdout"
@@ -217,7 +235,7 @@
     chmod 755 {{ nr7101_esim_gates_path }}
     sh -n {{ nr7101_esim_gates_path }} && echo syntax-ok
   register: nr7101_esim_gates_install
-  changed_when: false
+  changed_when: true
   check_mode: false
   failed_when: "'syntax-ok' not in nr7101_esim_gates_install.stdout"
   when: not ansible_check_mode

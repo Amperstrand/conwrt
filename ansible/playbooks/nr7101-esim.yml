@@ -17,7 +17,8 @@
 #   ansible-playbook -i ansible/inventory/nr7101.yml ansible/playbooks/nr7101-esim.yml
 #
 # Usage — dry run (--check writes nothing; the read gates run against whatever
-# is already installed, so on a unit without the bundle the artifact gate fails):
+# is already installed — on a unit with nothing installed the play says so
+# and stops):
 #   ansible-playbook -i ansible/inventory/nr7101.yml ansible/playbooks/nr7101-esim.yml --check
 #
 # Usage — include the cold re-power (the documented cure for a latched load
@@ -38,6 +39,9 @@
   hosts: nr7101
   gather_facts: false
   become: false
+  # One unit at a time. The opt-in cold re-power is per unit, and a refusal
+  # on the first unit must stop the play before the next one is touched.
+  serial: 1
   any_errors_fatal: true
 
   tasks:

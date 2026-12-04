@@ -17,7 +17,7 @@ the cause was a gate that could not pass, or a step that was missing:
 | Transport gate aborted on a fresh card | it required the word `iccid` in `profile list`, i.e. demanded a profile already be installed | `gate_card_readable` asserts `code:0`; an empty card is valid |
 | `/i` IMEI fix never exercised | the IMEI read used `ubus call wwand`, which needs a daemon a stock image does not ship | `gate_imei` reads via `uqmi --get-imei`, with wwand as fallback |
 | `6985` on the first STORE DATA | no cold re-power phase existed at all; reads do not prove a clean load session | `gate_cold_repower`, opt-in and proven at both ends |
-| curl driver would not load | the bundle shipped a dangling `libcurl.so.4` symlink, then omitted `libatomic.so.1` | `gate_closure` — dangling symlinks and unresolved `NEEDED` libs, and the loader itself |
+| curl driver would not load | bundles before converge r3 shipped a dangling `libcurl.so.4` symlink, then omitted `libatomic.so.1` | `gate_closure` — dangling symlinks and unresolved `NEEDED` libs, and the loader itself |
 | `No APDU driver found` with a perfect bundle | `LPAC_DRIVER_HOME` pointed at the install root instead of the dir containing `driver/` | derived by the gates script, never configured |
 | Re-power toggled the wrong card | AT numbers the **physical** slot, QMI the **logical** one | `gate_slot_identity` proves it with a read-only ISD-R SELECT |
 | Artifact gate failed on a clean unit | the release layout is root-relative, and the bundle was extracted into the install root as `usr/...` | the install maps `/usr` onto the install root; pinned by a test that runs the real `gate_artifact` |
@@ -72,8 +72,8 @@ ansible-playbook -i ansible/inventory/nr7101.yml ansible/playbooks/nr7101-esim.y
   -e ansible_host=<your-unit>
 
 # dry run: writes nothing (no transfer, no install, no re-power). The read
-# gates run against whatever is already installed — on a unit without the
-# bundle the artifact gate fails with "lpac not executable".
+# gates run against whatever is already installed — on a unit with nothing
+# installed the play says so and stops.
 ansible-playbook -i ansible/inventory/nr7101.yml ansible/playbooks/nr7101-esim.yml \
   -e ansible_host=<your-unit> --check
 
@@ -92,7 +92,8 @@ always false, whatever the read gates said.
 
 ## Undo
 
-The role writes exactly three things. To remove them from the unit:
+The role leaves exactly three things behind (the staging directory it
+extracts into is removed on exit). To remove them from the unit:
 
 ```sh
 rm -rf /opt/converge-r3            # nr7101_esim_install_dir
@@ -100,9 +101,11 @@ rm -f /usr/libexec/nr7101-esim-gates.sh   # nr7101_esim_gates_path
 rm -f /tmp/lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz   # the staged bundle (tmpfs: gone after a reboot anyway)
 ```
 
-An install over an earlier one merges files; it does not remove files the
-earlier bundle had and the new one lacks. Remove the install root first when
-that matters.
+An install replaces the tree instead of copying over it. The new tree is
+built beside the live one, the binary is hashed on the unit against the pin,
+and only then is the old tree removed — so a failed or corrupt extract leaves
+the previous install untouched, and no file of an older bundle survives a
+successful one.
 
 ## Variables worth knowing
 

@@ -30,5 +30,3 @@ all:
             -o StrictHostKeyChecking=accept-new
             -o UserKnownHostsFile=~/.ssh/known_hosts_nr7101
             -o ConnectTimeout=10
-      vars:
-        ansible_python_interpreter: /usr/bin/python3

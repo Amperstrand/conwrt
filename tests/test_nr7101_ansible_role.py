@@ -25,6 +25,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -416,21 +417,24 @@ def test_undo_section_names_every_write(defaults: dict) -> None:
 def _make_bundle(path: Path) -> str:
     """A tarball with the release layout (root-relative usr/...): a fake lpac
     binary, a driver, a library and a soname symlink."""
-    root = path.parent / "tree"
-    (root / "usr/bin").mkdir(parents=True)
-    (root / "usr/lib/lpac/driver").mkdir(parents=True)
-    (root / "usr/lib/lpac/lib").mkdir(parents=True)
-    lpac = root / "usr/bin/lpac"
-    lpac.write_bytes(b"#!/bin/sh\necho fake-lpac\n")
-    lpac.chmod(0o755)
-    (root / "usr/lib/lpac/driver/driver_http_curl.so").write_bytes(b"driver")
-    (root / "usr/lib/lpac/lib/libatomic.so.1").write_bytes(b"libatomic")
-    (root / "usr/lib/lpac/lib/liblpac.so.1").write_bytes(b"liblpac")
-    os.symlink("liblpac.so.1", root / "usr/lib/lpac/lib/liblpac.so")
-    with tarfile.open(path, "w:gz") as tar:
-        for member in sorted(root.rglob("*")):
-            tar.add(member, arcname="./" + member.relative_to(root).as_posix())
-    return hashlib.sha256(lpac.read_bytes()).hexdigest()
+    # Built outside the caller's directories: the tests inspect those.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "tree"
+        (root / "usr/bin").mkdir(parents=True)
+        (root / "usr/lib/lpac/driver").mkdir(parents=True)
+        (root / "usr/lib/lpac/lib").mkdir(parents=True)
+        lpac = root / "usr/bin/lpac"
+        lpac_bytes = b"#!/bin/sh\necho fake-lpac\n"
+        lpac.write_bytes(lpac_bytes)
+        lpac.chmod(0o755)
+        (root / "usr/lib/lpac/driver/driver_http_curl.so").write_bytes(b"driver")
+        (root / "usr/lib/lpac/lib/libatomic.so.1").write_bytes(b"libatomic")
+        (root / "usr/lib/lpac/lib/liblpac.so.1").write_bytes(b"liblpac")
+        os.symlink("liblpac.so.1", root / "usr/lib/lpac/lib/liblpac.so")
+        with tarfile.open(path, "w:gz") as tar:
+            for member in sorted(root.rglob("*")):
+                tar.add(member, arcname="./" + member.relative_to(root).as_posix())
+    return hashlib.sha256(lpac_bytes).hexdigest()
 
 
 def _busybox_path(tmp: Path) -> Path | None:
@@ -463,11 +467,8 @@ def test_install_builds_the_tree_the_gates_expect(tmp_path: Path, bb_path: Path)
     remote.mkdir()
     shutil.copy(asset, remote / asset.name)
     root = tmp_path / "opt" / "converge"
-    script = _render(
-        _raw_of(_task(_task_list(), "Extract the pinned lpac bundle")),
-        {"nr7101_esim_remote_dir": remote, "nr7101_esim_lpac_asset": asset.name,
-         "nr7101_esim_install_dir": root})
-    proc = subprocess.run([str(bb_path / "sh"), "-c", script], env={"PATH": str(bb_path)}, capture_output=True, text=True)
+    proc = _run_busybox(bb_path, _install_script(lpac_sha),
+                        {"@REMOTE@": remote, "@ASSET@": asset.name, "@ROOT@": root})
     assert proc.returncode == 0, proc.stderr
     assert "extracted" in proc.stdout
 
@@ -485,6 +486,81 @@ def test_install_builds_the_tree_the_gates_expect(tmp_path: Path, bb_path: Path)
              "LPAC_SHA256_EXPECTED": lpac_sha},
         capture_output=True, text=True)
     assert gate.returncode == 0, gate.stdout + gate.stderr
+
+
+def _install_script(lpac_sha: str) -> str:
+    return _render(
+        _raw_of(_task(_task_list(), "Extract the pinned lpac bundle")),
+        {"nr7101_esim_remote_dir": "@REMOTE@", "nr7101_esim_lpac_asset": "@ASSET@",
+         "nr7101_esim_install_dir": "@ROOT@", "nr7101_esim_lpac_sha256": lpac_sha})
+
+
+def _run_busybox(bb_path: Path, script: str, values: dict) -> subprocess.CompletedProcess[str]:
+    for key, value in values.items():
+        script = script.replace(key, shlex.quote(str(value)))
+    return subprocess.run([str(bb_path / "sh"), "-c", script], env={"PATH": str(bb_path)},
+                          capture_output=True, text=True)
+
+
+@pytest.mark.skipif(BUSYBOX is None, reason="busybox is not installed")
+def test_a_successful_install_replaces_the_tree(tmp_path: Path, bb_path: Path) -> None:
+    """Copying over the old tree kept every file of an older bundle (the
+    libatomic workaround of a previous install, a renamed driver). A
+    successful install swaps the tree: what is on the unit afterwards is what
+    the pinned bundle contains."""
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    asset = remote / "lpac-test.tar.gz"
+    lpac_sha = _make_bundle(asset)
+    root = tmp_path / "opt" / "converge"
+    script = _install_script(lpac_sha)
+    values = {"@REMOTE@": remote, "@ASSET@": asset.name, "@ROOT@": root}
+    _run_busybox(bb_path, script, values)
+    stale = root / "lib/lpac/lib/stale-from-an-older-bundle.so"
+    stale.write_text("old")
+    proc = _run_busybox(bb_path, script, values)
+    assert proc.returncode == 0 and "extracted" in proc.stdout, proc.stderr
+    assert not stale.exists(), "a file of an older install survived"
+    assert not Path(str(root) + ".new").exists()
+    assert [p.name for p in remote.iterdir()] == [asset.name], "the staging directory was not removed"
+
+
+@pytest.mark.skipif(BUSYBOX is None, reason="busybox is not installed")
+def test_a_tree_that_fails_verification_never_reaches_the_install_root(
+        tmp_path: Path, bb_path: Path) -> None:
+    """The binary is hashed where it will live, before the swap. A tree that
+    does not carry the pinned binary leaves the previous install untouched."""
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    asset = remote / "lpac-test.tar.gz"
+    _make_bundle(asset)
+    root = tmp_path / "opt" / "converge"
+    (root / "bin").mkdir(parents=True)
+    (root / "bin/lpac").write_text("previous install")
+    script = _install_script("0" * 64)
+    proc = _run_busybox(bb_path, script,
+                        {"@REMOTE@": remote, "@ASSET@": asset.name, "@ROOT@": root})
+    assert proc.returncode != 0
+    assert "does not carry the pinned binary" in proc.stderr
+    assert (root / "bin/lpac").read_text() == "previous install"
+    assert not Path(str(root) + ".new").exists()
+    assert [p.name for p in remote.iterdir()] == [asset.name], "the staging directory was not removed"
+
+
+@pytest.mark.skipif(BUSYBOX is None, reason="busybox is not installed")
+def test_a_short_install_dir_is_refused(tmp_path: Path, bb_path: Path) -> None:
+    """The install replaces its tree with rm -rf. A root of `/` or `opt`
+    must stop before anything is removed."""
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    asset = remote / "lpac-test.tar.gz"
+    lpac_sha = _make_bundle(asset)
+    for bad in ("/", "/opt", "opt/converge", ""):
+        proc = _run_busybox(bb_path, _install_script(lpac_sha),
+                            {"@REMOTE@": remote, "@ASSET@": asset.name, "@ROOT@": bad})
+        assert proc.returncode != 0, f"{bad!r} was accepted"
+        assert "refusing" in proc.stderr
+    assert [p.name for p in remote.iterdir()] == [asset.name], "a refused install staged files"
 
 
 @pytest.mark.skipif(BUSYBOX is None, reason="busybox is not installed")
@@ -565,6 +641,7 @@ class Lab:
         self.remote = tmp / "unit/tmp"
         self.libexec = tmp / "unit/usr/libexec/nr7101-esim-gates.sh"
         asset = tmp / "host/lpac-test-r3.tar.gz"
+        asset.parent.mkdir(parents=True, exist_ok=True)
         self.lpac_sha = _make_bundle(asset)
         self.asset = asset
         self.asset_sha = hashlib.sha256(asset.read_bytes()).hexdigest()
