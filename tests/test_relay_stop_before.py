@@ -159,6 +159,21 @@ def test_the_stop_is_the_last_path_element_not_a_prefix(monkeypatch, capsys, tmp
     assert "not sent" not in capsys.readouterr().out
 
 
+def test_a_line_that_is_json_but_not_an_object_is_ignored(monkeypatch, capsys, tmp_path):
+    """The relay used to call .get() on anything json.loads accepted, so one such line on the
+    unit's stdout crashed it — and with it the only HTTP path the unit's lpac has. (An earlier
+    stand-in for these tests echoed each answer as a JSON string and found it.)"""
+    mod = _relay(monkeypatch)
+    _unit(tmp_path, monkeypatch, [GBP], echo="json.dumps(line)")
+    sent = []
+    _server(monkeypatch, mod, sent)
+    _run(monkeypatch, ["profile", "download"], **STOP)
+    mod.main()
+
+    assert sent == []
+    assert "[relay] lpac exited rc=3" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("value", ["getBoundProfilePackage/..", "a b", "  ", "8.2.6", "x;y"])
 def test_a_stop_that_is_not_a_function_name_is_refused_before_any_transport(monkeypatch, value):
     """Popen is still the refusing stub here: nothing may start."""

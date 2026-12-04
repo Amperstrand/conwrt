@@ -111,7 +111,7 @@ def main():
             j = json.loads(line)
         except Exception:
             continue
-        if j.get("type") != "http":
+        if not isinstance(j, dict) or j.get("type") != "http":
             continue
         pl = j["payload"]
         url, tx_hex = pl["url"], pl.get("tx") or ""
