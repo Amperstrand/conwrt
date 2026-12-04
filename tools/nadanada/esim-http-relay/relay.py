@@ -3,8 +3,9 @@
 Runs lpac ON the router (at_csim) and serves its SM-DP+ HTTP requests locally.
 
 Host variables: NADANADA_ROUTER (ssh destination), NADANADA_AT_DEVICE (the router-side
-AT port), NADANADA_CA_BUNDLE (PEM for the SM-DP+ TLS check). The lpac variables in
-PASSTHROUGH_ENV are forwarded to the router only when set on this host."""
+AT port), NADANADA_CA_BUNDLE (PEM for the SM-DP+ TLS check), NADANADA_RELAY_STOP_BEFORE
+(an ES9+ function the relay answers itself instead of sending it to the SM-DP+). The lpac
+variables in PASSTHROUGH_ENV are forwarded to the router only when set on this host."""
 import os, re, subprocess, json, sys, urllib.request, ssl
 
 CTX = os.environ.get(
@@ -27,6 +28,12 @@ PASSTHROUGH_ENV = ("LPAC_APDU_AT_TIMEOUT_MS", "LPAC_APDU_AT_DEBUG", "LPAC_APDU_D
 # every word joins ONE remote shell command line: a value outside this set would be
 # split or interpreted there
 FORWARDED_VALUE = re.compile(r"^[A-Za-z0-9_./:-]+$")
+# NADANADA_RELAY_STOP_BEFORE=<ES9+ function>: that one request is answered on the unit's stdin
+# with an injected failure and is never sent to the SM-DP+. With getBoundProfilePackage this makes
+# `profile download` an order-liveness check: authenticateClient still reaches the SM-DP+ (a
+# spent order is refused there, 8.2.6/3.8) and an alive one stops before a package is issued.
+# Everything before the stop IS sent — this is not a dry run of those steps.
+STOP_NAME = re.compile(r"^[A-Za-z]+$")
 
 
 def forwarded(name, value):
@@ -60,6 +67,29 @@ def remote_cmd(args, environ):
     return SSH + [" ".join(remote_env(environ)) + f" lpac {quote_args(args)}"]
 
 
+def stop_before(environ):
+    """The ES9+ function to stop before, or None. Anything but a function name is refused:
+    the value is compared with the URL's last path element and echoed in the injected body."""
+    name = environ.get("NADANADA_RELAY_STOP_BEFORE")
+    if not name:
+        return None
+    if not STOP_NAME.match(name):
+        print(f"relay: refusing NADANADA_RELAY_STOP_BEFORE={name!r}: not an ES9+ function name",
+              file=sys.stderr, flush=True)
+        sys.exit(2)
+    return name
+
+
+def stop_reply(name):
+    """What the unit gets instead of the SM-DP+'s answer: an ES9+ failure that names the relay,
+    so it cannot be mistaken for the server's verdict in lpac's output."""
+    return json.dumps({"header": {"functionExecutionStatus": {
+        "status": "Failed",
+        "statusCodeData": {"subjectCode": "0.0", "reasonCode": "0.0",
+                           "message": f"stopped by the relay before {name} (NADANADA_RELAY_STOP_BEFORE)"},
+    }}}).encode()
+
+
 def main():
     args = sys.argv[1:]
     if args and args[0] == "--":
@@ -67,6 +97,7 @@ def main():
     if not args:
         print("usage: relay.py -- <lpac args, e.g. 'notification process -a'>", flush=True)
         sys.exit(2)
+    stop = stop_before(os.environ)
     cmd = remote_cmd(args, os.environ)
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True, bufsize=1)
@@ -85,26 +116,30 @@ def main():
         pl = j["payload"]
         url, tx_hex = pl["url"], pl.get("tx") or ""
         headers = pl.get("headers") or []
-        data = bytes.fromhex(tx_hex) if tx_hex else None
-        req = urllib.request.Request(url, data=data, method="POST" if data else "GET")
-        for h in headers:
-            k, _, v = h.partition(":")
-            if k.strip().lower() in ("host", "content-length"):
-                continue
-            req.add_header(k.strip(), v.strip())
-        ctx = ssl.create_default_context(cafile=CTX)
-        try:
-            r = urllib.request.urlopen(req, context=ctx, timeout=30)
-            body, rcode = r.read(), r.status
-        except urllib.error.HTTPError as e:
-            body, rcode = e.read(), e.code
-        except Exception as e:
-            print(f"[relay] HTTP ERROR {url}: {e}", flush=True)
-            body, rcode = b"", -1
+        if stop and url.rsplit("/", 1)[-1] == stop:
+            body, rcode = stop_reply(stop), 200
+            print(f"[relay] {url} -> not sent: stopped before {stop}", flush=True)
+        else:
+            data = bytes.fromhex(tx_hex) if tx_hex else None
+            req = urllib.request.Request(url, data=data, method="POST" if data else "GET")
+            for h in headers:
+                k, _, v = h.partition(":")
+                if k.strip().lower() in ("host", "content-length"):
+                    continue
+                req.add_header(k.strip(), v.strip())
+            ctx = ssl.create_default_context(cafile=CTX)
+            try:
+                r = urllib.request.urlopen(req, context=ctx, timeout=30)
+                body, rcode = r.read(), r.status
+            except urllib.error.HTTPError as e:
+                body, rcode = e.read(), e.code
+            except Exception as e:
+                print(f"[relay] HTTP ERROR {url}: {e}", flush=True)
+                body, rcode = b"", -1
+            print(f"[relay] {url} -> {rcode} ({len(body)}B)", flush=True)
         resp = {"type": "http", "payload": {"rcode": rcode, "rx": body.hex()}}
         p.stdin.write(json.dumps(resp) + "\n")
         p.stdin.flush()
-        print(f"[relay] {url} -> {rcode} ({len(body)}B)", flush=True)
     p.wait()
     print(f"[relay] lpac exited rc={p.returncode}", flush=True)
 
