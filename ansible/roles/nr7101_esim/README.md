@@ -4,8 +4,8 @@ Installs the pinned lpac bundle on a Zyxel NR7101 and proves, **on the unit**,
 that the eSIM install path is sound — before any activation code is spent.
 
 It does not purchase, does not hold activation codes, and does not run the paid
-download unless explicitly asked. Everything it checks is a mistake that was
-paid for at least once on live hardware.
+download. Everything it checks is a mistake that was paid for at least once on
+live hardware.
 
 ## Why this exists
 
@@ -17,9 +17,10 @@ the cause was a gate that could not pass, or a step that was missing:
 | Transport gate aborted on a fresh card | it required the word `iccid` in `profile list`, i.e. demanded a profile already be installed | `gate_card_readable` asserts `code:0`; an empty card is valid |
 | `/i` IMEI fix never exercised | the IMEI read used `ubus call wwand`, which needs a daemon a stock image does not ship | `gate_imei` reads via `uqmi --get-imei`, with wwand as fallback |
 | `6985` on the first STORE DATA | no cold re-power phase existed at all; reads do not prove a clean load session | `gate_cold_repower`, opt-in and proven at both ends |
-| curl driver would not load | the bundle shipped a dangling `libcurl.so.4` symlink, then omitted `libatomic.so.1` | `gate_closure` — dangling symlinks and unresolved `NEEDED` libs |
-| `No APDU driver found` with a perfect bundle | `LPAC_DRIVER_HOME` pointed at the install root instead of the dir containing `driver/` | derived, not configured |
+| curl driver would not load | the bundle shipped a dangling `libcurl.so.4` symlink, then omitted `libatomic.so.1` | `gate_closure` — dangling symlinks and unresolved `NEEDED` libs, and the loader itself |
+| `No APDU driver found` with a perfect bundle | `LPAC_DRIVER_HOME` pointed at the install root instead of the dir containing `driver/` | derived by the gates script, never configured |
 | Re-power toggled the wrong card | AT numbers the **physical** slot, QMI the **logical** one | `gate_slot_identity` proves it with a read-only ISD-R SELECT |
+| Artifact gate failed on a clean unit | the release layout is root-relative, and the bundle was extracted into the install root as `usr/...` | the install maps `/usr` onto the install root; pinned by a test that runs the real `gate_artifact` |
 
 The gate sequences live in [`tools/nadanada/nr7101-esim-gates.sh`](../../../tools/nadanada/nr7101-esim-gates.sh)
 and are tested without hardware in [`tests/test_nr7101_esim_gates.py`](../../../tests/test_nr7101_esim_gates.py).
@@ -34,61 +35,87 @@ of a gate is how they drift.
 
 No Python is required on the target: every remote action is `ansible.builtin.raw`.
 
+Run the playbook from the repo root with the documented `-i` and path. The
+role is resolved relative to the playbook file (`ansible/playbooks/` →
+`ansible/roles/`), so no `ansible.cfg` or `ANSIBLE_ROLES_PATH` is needed.
+
 ## Stage the artifact
 
 Deliberately manual, so a play run can never install a binary nobody chose.
 
 ```bash
-gh release download v2.3.0-amperstrand-converge-a78a498 \
+gh release download v2.3.0-amperstrand-converge-a78a498-r3 \
   --repo Amperstrand/lpac \
-  --pattern 'lpac-25.12.5-ramips-mt7621-mipsel.tar.gz' --dir /tmp
+  --pattern 'lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz' --dir /tmp
 ```
 
+Expected tarball sha256: `4b88e2d922e0d5551c5902a0a85cc627310bbbaf08ab4f6722bae95a3b4abdba`
+(the role refuses any other bundle unless `nr7101_esim_allow_unpinned_bundle=true`).
+
 Expected binary sha256 after extraction: `61d5162e7f6702ff945e6f2fc386299a2a97bd8193be34f1e9cd8376aa068df3`
-(the role asserts this — a stale extract once kept a fixed defect alive).
+(the role asserts this too — a stale extract once kept a fixed defect alive).
+
+### Why r3
+
+Every bundle published before converge r3 could not load its own curl driver on
+a clean unit: its `libssl`/`libcrypto` need `libatomic.so.1`, which neither the
+bundle nor the base image provides. r3 carries the same `lpac` binary and ships
+`libatomic.so.1` inside the bundle, so there is nothing left to stage by hand.
+`conwrt esim-bundle` refuses every pre-r3 asset for the same reason.
 
 ## Run it
 
 ```bash
-# read-only: install, verify, run every read gate. No card mutation.
+# install the bundle + the gates script, verify both where they landed, run
+# every read gate. No card mutation.
 ansible-playbook -i ansible/inventory/nr7101.yml ansible/playbooks/nr7101-esim.yml \
   -e ansible_host=<your-unit>
+
+# dry run: writes nothing (no transfer, no install, no re-power). The read
+# gates run against whatever is already installed — on a unit without the
+# bundle the artifact gate fails with "lpac not executable".
+ansible-playbook -i ansible/inventory/nr7101.yml ansible/playbooks/nr7101-esim.yml \
+  -e ansible_host=<your-unit> --check
 
 # with the cold re-power — REQUIRED before any paid download
 ansible-playbook -i ansible/inventory/nr7101.yml ansible/playbooks/nr7101-esim.yml \
   -e ansible_host=<your-unit> -e nr7101_esim_run_repower=true
-
-# dry run: every read task is check_mode:false + changed_when:false, so this is
-# meaningful; the repower and the install are skipped
-ansible-playbook ... --check
 ```
+
+A non-22 port or a dedicated key goes where every other Ansible ssh variable
+goes (`ansible_port`, `ansible_ssh_private_key_file`, `ansible_ssh_common_args`
+in the inventory or `-e`): the role forwards all three to its `scp`.
+
+The summary's `ready_for_paid_download` is true only when all six read gates
+passed **and** the cold re-power ran and passed. With the re-power off it is
+always false, whatever the read gates said.
+
+## Undo
+
+The role writes exactly three things. To remove them from the unit:
+
+```sh
+rm -rf /opt/converge-r3            # nr7101_esim_install_dir
+rm -f /usr/libexec/nr7101-esim-gates.sh   # nr7101_esim_gates_path
+rm -f /tmp/lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz   # the staged bundle (tmpfs: gone after a reboot anyway)
+```
+
+An install over an earlier one merges files; it does not remove files the
+earlier bundle had and the new one lacks. Remove the install root first when
+that matters.
 
 ## Variables worth knowing
 
 | Variable | Default | Notes |
 |---|---|---|
+| `nr7101_esim_lpac_release` / `_lpac_asset` / `_asset_sha256` | converge r3, pinned by the tarball's sha256 | the bundle the role installs; another one is refused unless `nr7101_esim_allow_unpinned_bundle=true` |
 | `nr7101_esim_lpac_sha256` | `61d5162e…` | the binary the role insists on |
 | `nr7101_esim_apdu` | `at_csim` | `at` is upstream's demo backend, slated for removal |
+| `nr7101_esim_at_device` | `/dev/ttyUSB2` | passed to the gates as `APDU_DEV` |
 | `nr7101_esim_logical_slot` | `1` | **QMI/logical**, not the AT/physical number |
 | `nr7101_esim_run_repower` | `false` | the only mutating step |
 | `nr7101_esim_http_transport` | `auto` | `curl` needs an uplink *and* a complete closure; otherwise `relay` |
 | `nr7101_esim_min_profiles` | `0` | a fresh eUICC legitimately has none |
-| `nr7101_esim_libatomic_path` | `""` | the release bundle omits it; see below |
-
-## The libatomic caveat
-
-The pinned bundle does **not** include `libatomic.so.1`, and neither does a stock
-OpenWrt 25.12.4 image — but its vendored `libssl.so.3`/`libcrypto.so.3` need it,
-so `driver_http_curl.so` cannot load without it. `gate_closure` will tell you
-this plainly. To supply it, point `nr7101_esim_libatomic_path` at a copy from
-the same SDK the release was built with:
-
-```
-staging_dir/toolchain-mipsel_24kc_gcc-14.3.0_musl/lib/libatomic.so.1.2.0
-sha256 802ea71c8ceb41929039b73f03345cc2b6530176dac697ed566237745f0b9adc
-```
-
-This does not affect the `relay` transport, which never loads libcurl.
 
 ## What this role does NOT do
 

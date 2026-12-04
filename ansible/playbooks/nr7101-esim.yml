@@ -1,28 +1,34 @@
 ---
-# NR7101 eSIM — pre-flight and install gates.
+# NR7101 eSIM — install and pre-flight gates.
 #
 # This role installs the PINNED lpac bundle and proves, on the unit, that the
 # install path is sound — before any activation code is spent. It deliberately
 # does not purchase, does not hold activation codes, and does not run the paid
-# download unless you ask for it.
+# download.
 #
 # Everything it checks is a mistake that was paid for at least once on live
 # hardware. The gates themselves live in tools/nadanada/nr7101-esim-gates.sh
 # (with hardware-free tests in tests/test_nr7101_esim_gates.py) and this role
 # asserts on their verdict rather than reimplementing them.
 #
-# Usage — read-only inspection (safe, no card mutation, --check friendly):
-#   ansible-playbook -i inventory/nr7101.yml ansible/playbooks/nr7101-esim.yml
+# Usage — install the bundle, then run every read gate. No card mutation, but
+# it WRITES to the unit (the bundle under /opt, the gates script under
+# /usr/libexec). Run from the repo root:
+#   ansible-playbook -i ansible/inventory/nr7101.yml ansible/playbooks/nr7101-esim.yml
+#
+# Usage — dry run (--check writes nothing; the read gates run against whatever
+# is already installed, so on a unit without the bundle the artifact gate fails):
+#   ansible-playbook -i ansible/inventory/nr7101.yml ansible/playbooks/nr7101-esim.yml --check
 #
 # Usage — include the cold re-power (the documented cure for a latched load
-# session; this is the ONLY mutating step):
-#   ansible-playbook -i inventory/nr7101.yml ansible/playbooks/nr7101-esim.yml \
+# session; this is the ONLY card mutation):
+#   ansible-playbook -i ansible/inventory/nr7101.yml ansible/playbooks/nr7101-esim.yml \
 #     -e nr7101_esim_run_repower=true
 #
 # Usage — stage the pinned artifact first (deliberately manual):
-#   gh release download v2.3.0-amperstrand-converge-a78a498 \
+#   gh release download v2.3.0-amperstrand-converge-a78a498-r3 \
 #     --repo Amperstrand/lpac \
-#     --pattern 'lpac-25.12.5-ramips-mt7621-mipsel.tar.gz' --dir /tmp
+#     --pattern 'lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz' --dir /tmp
 #
 # Paid provisioning (buying a code, running the download) stays in
 # tools/nadanada/nadanada-provision-lpac.sh, owner-gated. See
@@ -35,6 +41,10 @@
   any_errors_fatal: true
 
   tasks:
+    # The role lives in ansible/roles/, this file in ansible/playbooks/, and
+    # the repo has no ansible.cfg. A bare name resolves only through
+    # ANSIBLE_ROLES_PATH, so the documented command failed with "the role
+    # 'nr7101_esim' was not found". The path is relative to this file.
     - name: Apply the eSIM role
       ansible.builtin.include_role:
-        name: nr7101_esim
+        name: "{{ playbook_dir }}/../roles/nr7101_esim"

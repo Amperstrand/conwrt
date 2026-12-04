@@ -21,8 +21,11 @@ all:
           ansible_user: root
           ansible_connection: ssh
           # OpenWrt's dropbear has no sftp-server, so pipelining/ssh-transfer
-          # mechanisms that assume SFTP are off. The role streams files with
-          # raw heredocs for exactly this reason.
+          # mechanisms that assume SFTP are off. The role transfers files with
+          # `scp -O` (the legacy protocol, which dropbear does support) and
+          # passes these common args to it explicitly.
+          # To use a non-22 port or a dedicated key, set ansible_port /
+          # ansible_ssh_private_key_file here; the role forwards both to scp.
           ansible_ssh_common_args: >-
             -o StrictHostKeyChecking=accept-new
             -o UserKnownHostsFile=~/.ssh/known_hosts_nr7101
