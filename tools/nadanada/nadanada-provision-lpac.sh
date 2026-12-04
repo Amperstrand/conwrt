@@ -17,12 +17,20 @@
 #      its TLS chain VERIFIES against the bundle from the host (openssl
 #      s_client — no protocol messages, nothing consumed).
 #   3. Gate 0 BEFORE via relay: profile list + notification list.
-#   4. IMEI collection (AT+CGSN) for -i (PR 3, the check-digit nibble fix).
+#   4. IMEI collection (uqmi DMS --get-imei on the router; ubus/wwand fallback)
+#      for -i (PR 3, the check-digit nibble fix).
+#   4b. G3 cold re-power (mandatory): delegates to nr7101-esim-gates.sh
+#      gate_cold_repower — power-off, card PROVEN absent, power-on, card ready.
 #   5. THE DOWNLOAD: relay.py -- profile download -s <smdp> -m <matching>
 #      -i <imei> [-c <cc>]   (full output captured; the no-cancel fork build
 #      sends no CancelSession on error — ESIM-ORDER-SAFETY-AND-REPLAY.md §1)
 #   6. PIR delivery: notification list -> notification process (PR 4).
 #   7. Gate 0 AFTER + new-ICCID detection + evidence bundle.
+#   8. Summary.
+#
+# The read gates and the cold re-power live in nr7101-esim-gates.sh (it runs on
+# the router). This script owns the paid sequence and never spends a code on an
+# unproven load session.
 set -euo pipefail
 
 ROUTER="${NADANADA_ROUTER:-}"
@@ -78,11 +86,17 @@ log "PHASE 0/3: environment + Gate 0 BEFORE via relay (cheap read proves the tra
     echo "modem: $(wwandctl status 2>/dev/null | grep MODEM | head -1)"
     echo "net: $(wwandctl status 2>/dev/null | grep network | head -1)"
   '
-  echo "--- relay transport check: profile list ---"
-  timeout 120 python3 "$RELAY" -- profile list 2>&1
-  echo "--- notification list (BEFORE) ---"
-  timeout 120 python3 "$RELAY" -- notification list 2>&1
 } > "$EVIDIR/environment-before.txt" 2>&1
+
+# Each relay read gets its OWN transcript and its own exit status. They used to
+# share one file, so the gate below (reading "code":0 anywhere in it) was
+# satisfied by the notification list while the profile list had failed.
+echo "--- relay transport check: profile list ---" >> "$EVIDIR/environment-before.txt"
+PROFILES_RC=0; timeout 120 python3 "$RELAY" -- profile list > "$EVIDIR/profile-list-before.txt" 2>&1 || PROFILES_RC=$?
+cat "$EVIDIR/profile-list-before.txt" >> "$EVIDIR/environment-before.txt"
+echo "--- notification list (BEFORE) ---" >> "$EVIDIR/environment-before.txt"
+timeout 120 python3 "$RELAY" -- notification list > "$EVIDIR/notification-list-before.txt" 2>&1 || true
+cat "$EVIDIR/notification-list-before.txt" >> "$EVIDIR/environment-before.txt"
 
 # THE EMPTY-CARD GATE (fixed 2026-12).
 # This used to require the literal word "iccid" in the profile list, i.e. it
@@ -95,9 +109,19 @@ log "PHASE 0/3: environment + Gate 0 BEFORE via relay (cheap read proves the tra
 # The property that actually proves the transport is that the READ SUCCEEDED:
 # code:0 from profile list means the APDU channel opened, the ISD-R answered and
 # the response parsed. A profile count is a separate fact, recorded separately.
-grep -qE '"code":[[:space:]]*0' "$EVIDIR/environment-before.txt" \
-  || die "relay transport check failed — profile list did not return code:0 (see environment-before.txt; FIX THIS BEFORE SPENDING THE CODE)"
-BEFORE_PROFILES="$(grep -o '"iccid"' "$EVIDIR/environment-before.txt" | grep -c . || true)"
+#
+# The verdict reads ONLY the profile-list transcript. relay.py does not
+# propagate lpac's exit status, so the transcript is the evidence: "code":0
+# present and no lpac error payload. A relay that itself failed is not a
+# transport proof either.
+[ "$PROFILES_RC" -eq 0 ] \
+  || die "relay transport check failed — relay exited $PROFILES_RC on profile list (see profile-list-before.txt; FIX THIS BEFORE SPENDING THE CODE)"
+grep -qF '"type":"lpa","payload":{"code":-1' "$EVIDIR/profile-list-before.txt" \
+  && die "relay transport check failed — lpac reported an error on profile list (see profile-list-before.txt; FIX THIS BEFORE SPENDING THE CODE)"
+grep -qE '"code":[[:space:]]*0' "$EVIDIR/profile-list-before.txt" \
+  || die "relay transport check failed — profile list did not return code:0 (see profile-list-before.txt; FIX THIS BEFORE SPENDING THE CODE)"
+# Counted on the profile list alone (the notification list carries ICCIDs too).
+BEFORE_PROFILES="$(grep -o '"iccid"' "$EVIDIR/profile-list-before.txt" | grep -c . || true)"
 log "relay transport proven: profile list code:0, ${BEFORE_PROFILES:-0} profile(s) installed (an empty eUICC is the normal case before an install)"
 
 # ---------- Phase 4: IMEI ----------
@@ -114,9 +138,11 @@ log "PHASE 4: reading the modem IMEI (for -i; exercises the check-digit nibble f
 # `if (param_user->imei)`), so its absence is a WARNING, not a die — but the
 # check-digit nibble fix then goes unexercised and that is worth saying out loud.
 IMEI=""
-if command -v uqmi >/dev/null 2>&1; then
-  IMEI="$(ssh "${SSH_OPTS[@]}" "$ROUTER" 'uqmi -t 8000 -d /dev/cdc-wdm0 --get-imei 2>/dev/null' 2>/dev/null | tr -d '"[[:space:]]' || true)"
-fi
+# uqmi is a ROUTER binary. The primary path is the router itself, over ssh: a
+# `command -v uqmi` guard here ran on the HOST, where it never exists, so the
+# primary path was dead and every run fell through to the ubus/wwand fallback.
+# shellcheck disable=SC2029
+IMEI="$(ssh "${SSH_OPTS[@]}" "$ROUTER" "uqmi -t 8000 -d \"${WDM_DEV:-/dev/cdc-wdm0}\" --get-imei 2>/dev/null" 2>/dev/null | tr -d '"[[:space:]]' || true)"
 case "$IMEI" in
   ''|*[!0-9]*) IMEI="" ;;
   *) [ "${#IMEI}" -eq 15 ] || IMEI="" ;;
@@ -153,9 +179,13 @@ else
   if [ -f "$GATES" ]; then
     ssh "${SSH_OPTS[@]}" "$ROUTER" "sh -s -- gate_cold_repower" < "$GATES" \
       > "$EVIDIR/repower.txt" 2>&1 || {
-        cat "$EVIDIR/repower.txt" | tail -5
+        tail -5 "$EVIDIR/repower.txt"
         die "cold re-power failed — do NOT spend the code on an unproven load session"
       }
+    # ssh's status alone is not the verdict: a gate that exits 0 without the
+    # proof line (empty transcript, wrong gate) must not read as "re-power OK".
+    grep -q 'PASS  card ready again' "$EVIDIR/repower.txt" \
+      || { tail -5 "$EVIDIR/repower.txt"; die "cold re-power transcript carries no 'card ready again' proof — do NOT spend the code on an unproven load session"; }
     log "cold re-power OK (card confirmed absent, then ready): $(grep -c PASS "$EVIDIR/repower.txt") proof(s)"
   else
     die "missing gates script $GATES — cannot prove a clean load session, refusing to spend the code"
@@ -177,7 +207,6 @@ run_download() {
   setsid nohup timeout 600 python3 "$RELAY" -- "${DL_ARGS[@]}" > "$DL_LOG" 2>&1 < /dev/null &
   echo $! > "$DL_PIDFILE"
 }
-sleep "${RELAY_SETTLE:-10}"   # settle AFTER the Phase-0/3 relay session (contention class)
 run_download
 log "download running detached (pid $(cat "$DL_PIDFILE")) — transcript: download-run.log"
 DL_DEADLINE=$((SECONDS + 620))
