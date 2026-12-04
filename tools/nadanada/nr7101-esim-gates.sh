@@ -199,12 +199,22 @@ gate_closure() {
 # backend and is slated for removal; at_csim (AT+CSIM) is the supported one.
 # A 255-byte STORE DATA block becomes a ~530-char CGLA line, which is not the
 # proven carrier on the RG502Q. This gate asserts the driver, not just a reply.
+# It also asserts the backend and the hex case, before the first call: the
+# paid step must run with the ones the gates validated, and a backend nobody
+# has run on a unit is not a pass, whatever chip info answers (it used to be a
+# note). LPAC_APDU_AT_HEX upper-cases the APDUs only when it reads UPPER, in
+# any case; any other value leaves them as sent, silently.
 gate_transport() {
   case "${LPAC_APDU:-at_csim}" in
     at_csim) : ;;
     at) fail "LPAC_APDU=at is the demo backend — use at_csim (see header)"; return 1 ;;
-    *)  say "LPAC_APDU=${LPAC_APDU:-unset}" ;;
+    *)  fail "LPAC_APDU='${LPAC_APDU}' is not a backend validated on a unit — only at_csim is"; return 1 ;;
   esac
+  case "$(printf '%s' "${LPAC_APDU_AT_HEX:-UPPER}" | tr 'a-z' 'A-Z')" in
+    UPPER|LOWER) : ;;
+    *) fail "LPAC_APDU_AT_HEX='${LPAC_APDU_AT_HEX}': only UPPER or LOWER — anything else silently sends lower-case hex"; return 1 ;;
+  esac
+  say "backend at_csim, APDU hex case ${LPAC_APDU_AT_HEX:-UPPER}"
 
   lpac_settle
   out="$(lpac_stable lpac chip info 2>&1 | tail -2)"
