@@ -21,7 +21,7 @@
 | The purchase tool | `tools/nadanada/nadanada-buy.py` (nadanada's public API: creates the checkout, renders the Lightning QR, polls, extracts the code) |
 | The provisioner | `tools/nadanada/nadanada-provision-lpac.sh` (phases 0-8, every artifact captured; phase 4b is the mandatory G3 cold re-power) |
 | The pre-flight gates | `tools/nadanada/nr7101-esim-gates.sh` (runs on the router: artifact, closure, transport, card, notifications, IMEI, slot identity, and the opt-in `--repower` cold re-power) |
-| A bounding runner | never `kill -9` an lpac mid-transaction (the orphaned-channel/6985 class); the provisioner runs detached with its own discipline |
+| A bounding runner | never `kill -9` an lpac mid-transaction (a live load was lost that way on 2026-11-29: 29 APDUs in, order spent); the provisioner runs detached with its own discipline |
 
 All three tools are env-configured: `NADANADA_ROUTER` (the ssh target,
 default `root@192.168.1.1`), `NADANADA_CA_BUNDLE` (default: the bundled
@@ -49,11 +49,15 @@ The purchase facts that shape your timing:
   2026-12-01 probe of exactly that case answered `8.2.6/3.8` (conwrt
   #933). The vendor dashboard cannot overrule this — it still showed the
   order as `queued / firstInstalled: null` after it was spent.
-- **Check before buying a replacement — never buy on inference.** A
-  single `authenticateClient` with that matching ID fetches no BPP:
-  `8.2.6/3.8` = spent, a successful answer = the order is alive and the
-  download can be completed (the probe is documented in conwrt #919 and
-  Amperstrand/lpac#13).
+- **Check before buying a replacement — never buy on inference.** The
+  check is one `authenticateClient` with that matching ID **that stops
+  before `getBoundProfilePackage`**: `8.2.6/3.8` = spent, an
+  `Executed-Success` answer = still open at that moment. Plain
+  `lpac profile download` is NOT that check: if the order is alive it
+  fetches the package and runs the load — that is the paid attempt, under
+  whatever invocation you used. The relay needs a stop-before-`getBoundProfilePackage`
+  mode to make the check free (conwrt #919); until it has one, the run is
+  free only on an order already believed spent.
 
 ## 2. Prove the transport with a cheap read (before spending the code)
 
@@ -116,11 +120,11 @@ SUCCESS, not a misroute. Record the ICCID (top-ups), the purchase date
 
 | Symptom | Class | Cure |
 |---|---|---|
-| `unknown,unknown` at loadBoundProfilePackage | the MSS bug | the fork build (MSS 250/255) — never upstream lpac for this flow |
-| 6985 on the first STORE DATA | orphaned APDU channel | never kill -9 mid-run; the provisioner's detached runner is the discipline |
+| `unknown,unknown` at loadBoundProfilePackage | no result came back after a STORE DATA: a bare status word, an empty `9000`, or the transport failed. Upstream's MSS 120 splits the first block wrong and lands here too | read the first `[APDU] [RX]` line after an `INS: E2` in that run's stderr; the fork build (MSS 250/255) removes the MSS cause |
+| `69 85` on the first STORE DATA of a `-b` run | a healthy card refusing content it cannot validate | nothing to cure: a stored or synthetic package is refused by construction (`OFFLINE-BPP-REPLAY.md`). On a live run it is a real refusal — keep the trace |
 | `euicc_init` AT-timeout on the download, cheap read OK | port contention | the provisioner retries once after the settle delay |
 | relay transport check fails | argv/TLS/AT-port | fix before spending the code — the check exists for this |
-| cold re-power (`gate_cold_repower`, provisioner phase 4b) fails | the card did not disappear on power-off, or did not come back | do NOT spend the code — a latched load session survives reads; the gate prints the manual `--uim-power-on` command if it had to leave the slot off |
+| cold re-power (`gate_cold_repower`, provisioner phase 4b) fails | the card did not disappear on power-off, or did not come back | do NOT spend the code — the card's load state is unknown; the gate prints the manual `--uim-power-on` command if it had to leave the slot off |
 | enable succeeds, "no service" | the stale-USIM gotcha | reboot the router |
 | `illegal coding` on enable | the keyword form | positional ICCID |
 | textual "FAILED" but the install landed | the false-positive grep class | Gate-0 ICCID diff is the verdict, not text |
