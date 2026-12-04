@@ -3,8 +3,7 @@
 The relay joins the lpac environment into ONE remote shell command line, so what it
 forwards is both a behaviour (a diagnostic switch that is not forwarded is a silent
 no-op on the unit) and an injection surface (a value the remote shell would split).
-The last test runs the whole relay against a stand-in `ssh` that speaks the
-line-JSON protocol; nothing touches the network.
+Two tests run the whole relay against a stand-in `ssh`; nothing touches the network.
 """
 from __future__ import annotations
 
@@ -53,7 +52,7 @@ def test_the_at_port_comes_from_the_host_variable(monkeypatch):
 
 
 @pytest.mark.parametrize("name", [
-    "LPAC_APDU_AT_TIMEOUT_MS", "LPAC_APDU_DEBUG", "LPAC_HTTP_DEBUG", "LPAC_DEBUG_ES10B",
+    "LPAC_APDU_AT_TIMEOUT_MS", "LPAC_APDU_AT_DEBUG", "LPAC_APDU_DEBUG", "LPAC_HTTP_DEBUG", "LPAC_DEBUG_ES10B",
 ])
 def test_a_diagnostic_variable_set_on_the_host_is_forwarded(monkeypatch, name):
     mod = _relay(monkeypatch)
@@ -62,7 +61,63 @@ def test_a_diagnostic_variable_set_on_the_host_is_forwarded(monkeypatch, name):
 
 def test_an_empty_diagnostic_variable_is_not_forwarded(monkeypatch):
     mod = _relay(monkeypatch)
-    assert mod.remote_env({"LPAC_APDU_DEBUG": ""}) == BASE_WORDS
+    assert mod.remote_env({"LPAC_APDU_AT_DEBUG": ""}) == BASE_WORDS
+
+
+def _stand_in_ssh(tmp_path, lines):
+    """An `ssh` stand-in: records its argv, prints LINES on stderr like the unit's lpac does, exits 255."""
+    seen = tmp_path / "ssh-argv.json"
+    fake_ssh = tmp_path / "ssh"
+    body = "".join(f"print({line!r}, file=sys.stderr, flush=True)\n" for line in lines)
+    fake_ssh.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "with open(os.environ['RELAY_TEST_SEEN'], 'w') as f:\n"
+        "    f.write(json.dumps(sys.argv[1:]))\n"
+        + body +
+        "sys.exit(255)\n")
+    fake_ssh.chmod(0o755)
+    return seen
+
+
+def test_the_at_wire_dump_reaches_the_relay_output(monkeypatch, capsys, tmp_path):
+    """The raw AT lines are printed by the unit's lpac under LPAC_APDU_AT_DEBUG, on stderr.
+
+    Lines as captured from a bench unit (2026-12-04, r3 bundle, no eUICC seated): the
+    modem answers MANAGE CHANNEL with +CME ERROR and lpac then waits out its deadline.
+    A relay that forwards LPAC_APDU_DEBUG alone shows none of this: that switch logs
+    APDUs as hex once a card session is up, and this exchange never gets that far.
+    """
+    real_popen = subprocess.Popen
+    mod = _relay(monkeypatch)   # proves import starts nothing …
+    monkeypatch.setattr(subprocess, "Popen", real_popen)   # … then lets main() start the stand-in
+
+    def _no_http(*_args, **_kwargs):
+        raise AssertionError("an AT debug line was taken for an HTTP frame")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", _no_http)
+    lines = [
+        'WARNING: AT driver is for demo purposes only.',
+        'AT_DEBUG_TX(0.6299485): AT+CSIM=10,"0070000001"',
+        'AT_DEBUG_RX(0.7829557): +CME ERROR: 0',
+        'AT command timeout (10000 ms)',
+        '{"type":"lpa","payload":{"code":-1,"message":"euicc_init","data":""}}',
+    ]
+    seen = _stand_in_ssh(tmp_path, lines)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("RELAY_TEST_SEEN", str(seen))
+    monkeypatch.setenv("LPAC_APDU_AT_DEBUG", "1")
+    monkeypatch.setattr(sys, "argv", ["relay.py", "--", "chip", "info"])
+
+    mod.main()
+
+    remote = shlex.split(json.loads(seen.read_text())[-1])
+    assert remote[:6] == BASE_WORDS + ["LPAC_APDU_AT_DEBUG=1", "lpac"]
+    assert remote[6:] == ["chip", "info"]
+    out = capsys.readouterr().out
+    assert '[lpac] AT_DEBUG_TX(0.6299485): AT+CSIM=10,"0070000001"' in out
+    assert "[lpac] AT_DEBUG_RX(0.7829557): +CME ERROR: 0" in out
+    assert "[relay] lpac exited rc=255" in out
 
 
 def _refusal(monkeypatch, capsys, environ):

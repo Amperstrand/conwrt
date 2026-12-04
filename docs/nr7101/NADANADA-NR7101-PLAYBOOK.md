@@ -60,9 +60,14 @@ The purchase facts that shape your timing:
 python3 tools/nadanada/esim-http-relay/relay.py -- profile list
 # must return ICCIDs — this exercises the exact argv-quoting/TLS/AT-port
 # path the download will use, at zero cost
-# diagnostics: LPAC_APDU_DEBUG=1, LPAC_DEBUG_ES10B=1, LPAC_HTTP_DEBUG=1 and
-# LPAC_APDU_AT_TIMEOUT_MS=<ms> set in front of the command reach the unit's
-# lpac (AT wire dumps, raw card responses) — unset, nothing is sent
+# diagnostics set in front of the command reach the unit's lpac — unset, nothing is sent:
+#   LPAC_APDU_AT_DEBUG=1          every AT line sent and received: the MANAGE CHANNEL
+#                                 exchange, i.e. the first place a unit without a working
+#                                 eUICC fails
+#   LPAC_APDU_DEBUG=1             APDUs as hex, once a card session is up
+#   LPAC_DEBUG_ES10B=1            the card's raw replies during a download
+#   LPAC_HTTP_DEBUG=1             the SM-DP+ requests and responses
+#   LPAC_APDU_AT_TIMEOUT_MS=<ms>  the per-AT-command deadline
 ```
 
 ## 3. Run the gated provisioner

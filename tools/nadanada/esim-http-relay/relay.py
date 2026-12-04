@@ -14,9 +14,16 @@ CTX = os.environ.get(
 SSH = ["ssh", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no",
        os.environ.get("NADANADA_ROUTER", "root@192.168.1.1")]
 # lpac variables forwarded to the router only when set on the relay host: the at_csim
-# per-APDU deadline and the wire-dump switches. Unset means not sent, so the router's
-# lpac keeps its own defaults.
-PASSTHROUGH_ENV = ("LPAC_APDU_AT_TIMEOUT_MS", "LPAC_APDU_DEBUG", "LPAC_HTTP_DEBUG", "LPAC_DEBUG_ES10B")
+# per-AT-command deadline and the diagnostic switches. Unset means not sent, so the
+# router's lpac keeps its own defaults. What each switch prints (lpac at the r3 release
+# commit and later):
+#   LPAC_APDU_AT_DEBUG   every AT line sent and received (AT_DEBUG_TX / AT_DEBUG_RX, on
+#                        stderr) — the only switch that shows the MANAGE CHANNEL exchange
+#   LPAC_APDU_DEBUG      APDUs as hex, once a card session is up (never that exchange)
+#   LPAC_HTTP_DEBUG      the SM-DP+ requests and responses
+#   LPAC_DEBUG_ES10B     the card's raw replies during a download
+PASSTHROUGH_ENV = ("LPAC_APDU_AT_TIMEOUT_MS", "LPAC_APDU_AT_DEBUG", "LPAC_APDU_DEBUG", "LPAC_HTTP_DEBUG",
+                   "LPAC_DEBUG_ES10B")
 # every word joins ONE remote shell command line: a value outside this set would be
 # split or interpreted there
 FORWARDED_VALUE = re.compile(r"^[A-Za-z0-9_./:-]+$")
