@@ -649,6 +649,77 @@ fn radius_nas_rejects_shell_unsafe_secret() {
     );
 }
 
+/// generate_site.py renders every flow with `{{name}}` tokens and substitutes
+/// them in the browser, so the preview path has to accept a whole-value
+/// placeholder on this side too -- otherwise the site bundle renders a script
+/// the CLI would refuse. Only whole: an embedded token still fails the gate.
+#[test]
+fn radius_nas_whole_value_placeholders_are_accepted_like_1x() {
+    let preview = RadiusNasProfile {
+        auth_server: "{{auth_server}}".into(),
+        auth_secret: "{{auth_secret}}".into(),
+        acct_server: "{{acct_server}}".into(),
+        acct_secret: "{{acct_secret}}".into(),
+        nas_identifier: "{{nas_identifier}}".into(),
+        ..RadiusNasProfile::default()
+    };
+    assert!(preview.validate().is_ok(), "{:?}", preview.validate());
+    for embedded in ["{{x}};reboot", "a'{{x}}", "{{x}}y", "{{}}"] {
+        let bad = RadiusNasProfile {
+            auth_server: embedded.into(),
+            acct_secret: embedded.into(),
+            nas_identifier: embedded.into(),
+            ..preview.clone()
+        };
+        assert!(bad.validate().is_err(), "must reject {embedded}");
+    }
+}
+
+/// 1.x `_SECRET_RE` is `{8,128}`; pin the same bounds so the two sides accept
+/// the same secrets (the 1.x test file bounds them, this side did not).
+#[test]
+fn radius_nas_secret_length_is_bounded_like_1x() {
+    let with = |secret: String| RadiusNasProfile {
+        auth_server: "radius.example.com".into(),
+        auth_secret: secret,
+        ..RadiusNasProfile::default()
+    };
+    assert!(with("abcdefgh".into()).validate().is_ok());
+    assert!(
+        with("abcdefg".into()).validate().is_err(),
+        "below the 1.x minimum"
+    );
+    assert!(with("a".repeat(128)).validate().is_ok());
+    assert!(
+        with("a".repeat(129)).validate().is_err(),
+        "above the 1.x maximum"
+    );
+}
+
+/// The verification must not pass on a device with no AP-mode wifi-iface:
+/// `for` over an empty list succeeds, so the check counts and prints its
+/// sentinel only after verifying at least one section. (The shell behaviour is
+/// exercised by tests/test_radius_nas_input_gates.py against a fake uci.)
+#[test]
+fn radius_nas_verification_fails_on_zero_ap_sections() {
+    let profile = Profile::RadiusNas(RadiusNasProfile {
+        auth_server: "radius.example.com".into(),
+        auth_secret: "GOLDENplaceholder0123456789abc".into(),
+        ..RadiusNasProfile::default()
+    });
+    let model = model_with_capabilities(profile.requires().first().map(|cap| vec![(*cap).into()]));
+    let plan = plan_profile(&DeviceState::OpenWrt, &model, &profile).expect("plan must build");
+    let check = &plan.verification[0];
+    assert_eq!(check.expect_contains, "yes");
+    assert!(
+        check
+            .command
+            .contains("_n=$((_n+1)); done; [ \"$_n\" -gt 0 ] && echo yes"),
+        "verification must gate its sentinel on a non-zero AP count; got: {}",
+        check.command
+    );
+}
+
 #[test]
 fn vpn_openvpn_matches_1x_golden() {
     assert_plan_matches_golden(

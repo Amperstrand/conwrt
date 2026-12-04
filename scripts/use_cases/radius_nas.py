@@ -42,6 +42,10 @@ _HOST_RE = re.compile(r"^[A-Za-z0-9.\-]{1,253}$")
 # and ordinary values. Browser substitution security is not verified here.
 _WHOLE_PLACEHOLDER_RE = re.compile(r"^\{\{[A-Za-z_][A-Za-z0-9_]*\}\}$")
 
+# nas_identifier: hostapd's NAS-Identifier attribute. Same class as the Rust
+# validator (alphanumeric plus '_', '-', '.'); ap-nostr-id writes an npub here.
+_NAS_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,253}$")
+
 # Only WPA2-Enterprise/CCMP is supported; WPA3 requires PMF research.
 _EAP_ENCRYPTION_MODES = frozenset({"wpa2+ccmp"})
 _DEFAULT_EAP_ENCRYPTION = "wpa2+ccmp"
@@ -107,14 +111,34 @@ def _resolve(params: dict[str, Any]) -> dict[str, Any]:
     merged.setdefault("acct_server", host)
     merged.setdefault("acct_port", "1813")
     merged.setdefault("acct_secret", secret)
+    # nas_identifier is written by ap-nostr-id; this preset does not duplicate it.
+    if params.get("nas_identifier"):
+        merged["nas_identifier"] = str(params["nas_identifier"])
 
     for port_key in ("auth_port", "acct_port"):
         if not merged[port_key].isdigit():
             raise ValueError(f"{port_key} must be numeric, got {merged[port_key]!r}")
 
-    # nas_identifier is written by ap-nostr-id; this preset does not duplicate it.
-    if params.get("nas_identifier"):
-        merged["nas_identifier"] = str(params["nas_identifier"])
+    # acct_* and nas_identifier land in single-quoted shell values exactly like
+    # auth_*, so they get the same gate. The Rust validator already rejects
+    # them; the two sides must reject the same inputs or parity is skin-deep.
+    for key, pattern, what in (
+        ("acct_server", _HOST_RE, "a plain hostname or IPv4 literal"),
+        ("acct_secret", _SECRET_RE, "a shell-safe secret"),
+        ("nas_identifier", _NAS_ID_RE, "alphanumeric (or '_', '-', '.')"),
+    ):
+        value = merged.get(key, "")
+        if value and not _WHOLE_PLACEHOLDER_RE.fullmatch(value) and not pattern.fullmatch(value):
+            raise ValueError(f"{key} {value!r} is not {what}")
+
+    # 802.1X is the whole point. An onboarding file carrying ieee8021x=0 would
+    # put RADIUS keys on an AP that never authenticates against them -- the
+    # "looks configured, authenticates nobody" class, from the input file.
+    if merged.get("ieee8021x", "1") != "1":
+        raise ValueError(
+            "ieee8021x must be 1 (radius-nas configures 802.1X); "
+            f"got {merged['ieee8021x']!r}"
+        )
 
     # Encryption must be 802.1X-capable. Without an EAP mode, `ieee8021x=1` is set
     # but hostapd has no EAP mode to run: it either refuses the config or brings
@@ -162,12 +186,18 @@ def _radius_nas_ops(params: dict[str, Any]) -> list[Op]:
     # wifi-iface, so an unfiltered loop would write enterprise-AP settings onto the
     # uplink and -- via disabled='0' -- force-enable an interface the operator had
     # deliberately left down.
+    #
+    # The loop also counts what it configured and fails on zero. A `for` over an
+    # empty list succeeds, so on a device with no AP-mode section (sta-only uplink,
+    # or no wireless config at all) the script would otherwise print its success
+    # line having configured nothing -- the same "looks like it works" class.
     ops.append(ShellCommand(
         command=(
-            "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface'"
+            "_n=0; for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface'"
             " | cut -d. -f2 | cut -d= -f1); do"
             ' [ "$(uci -q get wireless.$_s.mode)" = "ap" ] || continue; '
-            + body + "; done"
+            + body + "; _n=$((_n+1)); done;"
+            ' [ "$_n" -gt 0 ] || { echo "radius-nas: no AP-mode wifi-iface found" >&2; exit 1; }'
         )
     ))
     ops.append(Comment(text="hostapd only reads auth_* once 802.1X is on, so commit and reload"))
@@ -177,12 +207,14 @@ def _radius_nas_ops(params: dict[str, Any]) -> list[Op]:
     ops.append(Comment(text="--- Verification: read the values back, do not trust uci set ---"))
     ops.append(ShellCommand(
         command=(
-            "for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface'"
+            "_n=0; for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface'"
             " | cut -d. -f2 | cut -d= -f1); do"
             ' [ "$(uci -q get wireless.$_s.mode)" = "ap" ] || continue;'
             " _v=$(uci -q get wireless.$_s.auth_server);"
             ' [ -n "$_v" ] || { echo "MISSING auth_server on $_s"; exit 1; };'
-            " done; echo 'radius-nas: auth_* set on every wifi-iface'"
+            " _n=$((_n+1)); done;"
+            ' [ "$_n" -gt 0 ] || { echo "radius-nas: no AP-mode wifi-iface to verify" >&2; exit 1; };'
+            " echo 'radius-nas: auth_* set on every AP-mode wifi-iface'"
         )
     ))
     return ops

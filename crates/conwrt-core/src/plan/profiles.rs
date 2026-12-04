@@ -516,6 +516,21 @@ pub(super) fn is_ipv4(s: &str) -> bool {
         })
 }
 
+/// A whole-value site-bundle placeholder, e.g. `{{auth_secret}}` (1.x
+/// `_WHOLE_PLACEHOLDER_RE` parity). generate_site.py renders every flow with
+/// `{{name}}` tokens and the browser substitutes them, so the preview path has
+/// to accept one -- and ONLY whole: `{{x}};reboot` must still fail the charset
+/// gates, which is why this is a separate predicate and not a filter character.
+pub(super) fn whole_placeholder(s: &str) -> bool {
+    if !(s.starts_with("{{") && s.ends_with("}}")) || s.len() < 5 {
+        return false;
+    }
+    let body = &s[2..s.len() - 2];
+    let mut chars = body.chars();
+    matches!(chars.next(), Some(f) if f.is_ascii_alphabetic() || f == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// Hostname-or-IPv4 check (1.x `shell_safe::validate_host` parity).
 pub(super) fn valid_host(s: &str) -> bool {
     if s.is_empty() || s.len() > 253 {
@@ -1297,11 +1312,14 @@ impl RadiusNasProfile {
                     .into(),
             ));
         }
+        // generate_site.py renders every flow with `{{name}}` tokens and the
+        // browser substitutes them, so the preview path must accept a
+        // whole-value placeholder -- exactly as the 1.x Python validator does.
         for (name, value) in [
             ("auth_server", &self.auth_server),
             ("acct_server", &self.acct_server),
         ] {
-            if value.is_empty() {
+            if value.is_empty() || whole_placeholder(value) {
                 continue;
             }
             if !value
@@ -1318,8 +1336,15 @@ impl RadiusNasProfile {
             ("auth_secret", &self.auth_secret),
             ("acct_secret", &self.acct_secret),
         ] {
-            if value.is_empty() {
+            if value.is_empty() || whole_placeholder(value) {
                 continue;
+            }
+            // 1.x `_SECRET_RE` is `{8,128}`: bound the length here too, or the
+            // two sides accept different secrets.
+            if !(8..=128).contains(&value.len()) {
+                return Err(Unsupported::InvalidParams(format!(
+                    "{name} must be 8-128 characters"
+                )));
             }
             if !value.chars().all(|c| {
                 c.is_ascii_alphanumeric()
@@ -1348,7 +1373,7 @@ impl RadiusNasProfile {
                 )));
             }
         }
-        if !self.nas_identifier.is_empty() {
+        if !self.nas_identifier.is_empty() && !whole_placeholder(&self.nas_identifier) {
             let body = &self.nas_identifier;
             if !body
                 .chars()
