@@ -1,0 +1,153 @@
+#!/bin/sh
+# esim-lpac — wrapper around the pinned lpac stack on an OpenWrt eSIM router.
+#
+#   esim-lpac port           print the detected AT tty
+#   esim-lpac chip info      read-only card gate
+#   esim-lpac profile list
+#   esim-lpac notification list
+#   esim-lpac card-reset     QMI UIM power-off/on, verified
+#   esim-lpac download       install from the code file (CONSUMES THE CODE)
+#   esim-lpac <anything>     passed straight to lpac
+#
+# Learned the hard way, all encoded here:
+#   * AT+CSIM, never AT+CGLA. Reads pass on 'at' and the load dies silently.
+#   * Both debug switches on, or a failure reports only unknown,unknown.
+#   * The LPA string contains '$' — use the code file, never an argument.
+#   * Never kill -9 an lpac run: it strands the modem's logical channel.
+#   * busybox has no `timeout`; do not depend on it.
+set -u
+
+LPAC_BIN="{{ esim_lpac_bin }}"
+LPAC_DIR="{{ esim_lpac_install_dir }}"
+CA_BUNDLE="{{ esim_lpac_ca_bundle }}"
+AT_BAUD="{{ esim_lpac_at_baud }}"
+AT_DEVICE_CFG="{{ esim_lpac_at_device }}"
+CODE_FILE="{{ esim_lpac_code_file }}"
+SETTLE="{{ esim_lpac_settle_s }}"
+
+export LPAC_APDU="{{ esim_lpac_apdu }}"
+export LPAC_APDU_AT_HEX="{{ esim_lpac_at_hex }}"
+export LPAC_HTTP_SSL_VERIFY=1
+export LPAC_HTTP_CURL_CAINFO="$CA_BUNDLE"
+export LPAC_DRIVER_HOME="$LPAC_DIR"
+export LD_LIBRARY_PATH="$LPAC_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+{% if esim_lpac_debug %}
+export LPAC_APDU_DEBUG=1
+export LPAC_DEBUG_ES10B=1
+{% endif %}
+
+CACHE=/tmp/.esim-lpac-at
+
+usage() {
+	cat <<'EOF'
+usage: esim-lpac <command> [args...]
+
+  esim-lpac port                 print the detected AT tty
+  esim-lpac chip info            read-only card gate
+  esim-lpac profile list
+  esim-lpac notification list
+  esim-lpac card-reset           QMI UIM power-off/on (verified, no card writes)
+  esim-lpac download             install from the code file (CONSUMES THE CODE)
+  esim-lpac <anything else>      passed straight to lpac
+
+The activation code lives in a 0600 file; never as an argument.
+Never run AT+CFUN=1,1 after a profile operation.
+EOF
+}
+
+# Detect the AT port by asking lpac itself to read the card.
+#
+# An AT-level probe is the wrong instrument on a stock image: stty is not
+# installed, busybox sleep rejects fractional seconds, and `timeout` does not
+# exist. Worse, a port can answer AT and still fail APDUs. So the probe is a
+# real read: the port that can run `chip info` IS the port lpac can use.
+# chip info is read-only and writes nothing to the card.
+detect_port() {
+	if [ "$AT_DEVICE_CFG" != "auto" ]; then
+		echo "$AT_DEVICE_CFG"
+		return 0
+	fi
+	# A cached winner is only reused while it still works: AT ports move across
+	# re-enumeration, so a cache without a liveness check is a trap.
+	if [ -s "$CACHE" ]; then
+		cached=$(cat "$CACHE" 2>/dev/null)
+		if [ -n "$cached" ] && [ -c "$cached" ]; then
+			if _try_port "$cached" >/dev/null 2>&1; then echo "$cached"; return 0; fi
+		fi
+		rm -f "$CACHE"
+	fi
+	for tty in /dev/ttyUSB2 /dev/ttyUSB3 /dev/ttyUSB1 /dev/ttyUSB0; do
+		[ -c "$tty" ] || continue
+		if _try_port "$tty" >/dev/null 2>&1; then
+			echo "$tty" >"$CACHE"
+			echo "$tty"
+			return 0
+		fi
+		sleep 2
+	done
+	echo "esim-lpac: no tty could read the card (tried ttyUSB0-3)" >&2
+	return 1
+}
+
+_try_port() {
+	LPAC_APDU_AT_DEVICE="$1" "$LPAC_BIN" chip info 2>/dev/null | grep -q '"code":0'
+}
+
+card_reset() {
+	[ -e /dev/cdc-wdm0 ] || { echo "esim-lpac: /dev/cdc-wdm0 absent" >&2; return 1; }
+	U="uqmi -t 20000 -d /dev/cdc-wdm0"
+	before=$($U --uim-get-sim-state 2>&1 | tr -d '\n\t ')
+	case "$before" in
+		*ready*) : ;;
+		*) echo "esim-lpac: card not ready at baseline: $before" >&2; return 1 ;;
+	esac
+
+	$U --uim-power-off --uim-slot=1 >/dev/null || { echo "esim-lpac: power-off rejected" >&2; return 1; }
+	sleep "$SETTLE"
+	off=$($U --uim-get-sim-state 2>&1 | tr -d '\n\t ')
+	# The whole point: if the card is still ready, nothing was power-cycled.
+	case "$off" in
+		*ready*)
+			echo "esim-lpac: card STILL ready while powered off — wrong slot or a no-op, not a reset" >&2
+			$U --uim-power-on --uim-slot=1 >/dev/null 2>&1
+			return 1 ;;
+	esac
+
+	$U --uim-power-on --uim-slot=1 >/dev/null || { echo "esim-lpac: power-on rejected" >&2; return 1; }
+	i=0
+	while [ $i -lt 12 ]; do
+		sleep 5
+		after=$($U --uim-get-sim-state 2>&1 | tr -d '\n\t ')
+		case "$after" in
+			*ready*)
+				printf '%s\n%s\n%s\n' "$before" "$off" "$after" >/tmp/.esim-lpac-reset-ok
+				echo "esim-lpac: card cold reset proven (gone, then ready)"
+				return 0 ;;
+		esac
+		i=$((i + 1))
+	done
+	echo "esim-lpac: card did not return — reboot the router (the modem re-powers the UIM at boot)" >&2
+	return 1
+}
+
+case "${1:-}" in
+	"")  usage; exit 2 ;;
+	-h|--help|help) usage ;;
+	port) detect_port ;;
+	card-reset) card_reset ;;
+	download)
+		[ -s "$CODE_FILE" ] || { echo "esim-lpac: no code file at $CODE_FILE" >&2; exit 1; }
+		port=$(detect_port) || exit 1
+		export LPAC_APDU_AT_DEVICE="$port"
+		exec "$LPAC_BIN" profile download -a "$(cat "$CODE_FILE")" ;;
+	*)
+		port=$(detect_port) || exit 1
+		export LPAC_APDU_AT_DEVICE="$port"
+		# Settle between invocations: back-to-back sessions on one modem tty
+		# flake with euicc_init and zero APDUs, seconds after a clean read.
+		[ -f /tmp/.esim-lpac-last ] && sleep "$SETTLE"
+		"$LPAC_BIN" "$@"
+		rc=$?
+		: >/tmp/.esim-lpac-last
+		exit $rc ;;
+esac

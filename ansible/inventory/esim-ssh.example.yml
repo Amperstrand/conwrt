@@ -1,0 +1,16 @@
+---
+# SSH transport for eSIM routers. Copy to inventory/esim-ssh.yml and edit.
+#
+# Stock OpenWrt dropbear refuses password logins for root by default. Set a
+# root password (or install your key) on the router first, then point
+# ansible_ssh_private_key_file at the key.
+#
+# The router has no Python, so the playbook runs with gather_facts: false and
+# every task uses raw. No ansible_python_interpreter is needed or wanted.
+esim_routers:
+  hosts:
+    nr7101:
+      ansible_host: 192.168.1.1
+      ansible_user: root
+      # ansible_ssh_private_key_file: ~/.ssh/id_ed25519
+      ansible_ssh_common_args: "-o StrictHostKeyChecking=accept-new"

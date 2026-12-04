@@ -1,0 +1,102 @@
+---
+# esim_lpac — install and drive a pinned lpac stack on an OpenWrt eSIM router.
+#
+# Ported from the GL-E750 role (c03rad0r/e750-repair), generalised so the same
+# role covers more than one board. Everything that was board-specific there is
+# a default here, and everything that was hand-derived is a gate.
+#
+# The role is deliberately conservative: it installs and verifies, and by
+# default it does not download a profile. A download consumes a one-time
+# activation code, so it can never be a side effect of a converge.
+
+# --- identity ---------------------------------------------------------------
+# Refuse to touch a unit whose board name does not match. This is the gate that
+# stops a role from "succeeding" against the wrong hardware — the E750 port
+# learned it after a wrong-unit flash nearly landed elsewhere on the bench.
+# Set to "" to skip (NOT recommended; only for a first-time bring-up).
+esim_lpac_require_board: "zyxel,nr7101"
+
+# --- artifact ---------------------------------------------------------------
+# Pinned, checksum-verified. A bare URL with no checksum is not acceptable: an
+# asset can be re-uploaded under the same tag, so "latest" is not reproducible.
+#
+# Defaults below are the NR7101 / ramips-mt7621 (mipsel_24kc) build, verified
+# self-contained on a stock OpenWrt 25.12.4 unit:
+#   * dangling libcurl.so.4 / libnghttp2.so.14  -> fixed in r2
+#   * libatomic.so.1 required by vendored libssl -> added in r3
+esim_lpac_artifact_url: "https://github.com/Amperstrand/lpac/releases/download/v2.3.0-amperstrand-converge-a78a498-r3/lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz"
+esim_lpac_artifact_sha256: "4b88e2d922e0d5551c5902a0a85cc627310bbbaf08ab4f6722bae95a3b4abdba"
+
+# Where the tarball is staged on the device. /tmp is RAM-backed; that is fine,
+# because the role unpacks it into the install dir below.
+esim_lpac_artifact_path: "/tmp/lpac-esim-bundle.tar.gz"
+
+# The controller-side copy. The router cannot fetch it itself (a unit with no
+# installed profile has no WAN), so the controller downloads and pushes.
+esim_lpac_local_artifact: "{{ playbook_dir | dirname }}/.cache/lpac-esim-bundle.tar.gz"
+
+# Non-invasive layout: the bundle unpacks here and nothing is written into /.
+# The binary hardcodes RUNPATH=/usr/lib/lpac[:/usr/lib/lpac/lib], so the role
+# points /usr/lib/lpac at this directory with a symlink.
+esim_lpac_install_dir: "/usr/lib/lpac"
+# The bundle is an FHS tree: the binary lives in /usr/bin and the libraries,
+# drivers and CA store in /usr/lib/lpac. Do not look for the binary inside the
+# install dir -- that is the flat-layout assumption, and it is wrong here.
+esim_lpac_bin: "/usr/bin/lpac"
+esim_lpac_wrapper: "/usr/bin/esim-lpac"
+esim_lpac_ca_bundle: "{{ esim_lpac_install_dir }}/etc/ssl/certs/ca-certificates-gsma.crt"
+
+# --- transport --------------------------------------------------------------
+# AT+CSIM, not AT+CGLA. This is the single most important setting in the role:
+# 'at' (AT+CGLA) returns every read successfully and then mangles the 255-byte
+# STORE DATA blocks into ~530-character command lines, which die on load as
+# `unknown,unknown`. Reads passing on 'at' is what makes the mistake invisible.
+esim_lpac_apdu: "at_csim"
+esim_lpac_at_hex: "UPPER"
+
+# "auto" probes /dev/ttyUSB* with AT+CPIN? (never a bare AT) and caches the
+# winner. AT ports shuffle across re-enumeration, so hardcoding a tty is the
+# main reason a working recipe fails on someone else's unit.
+esim_lpac_at_device: "auto"
+esim_lpac_at_baud: "115200"
+
+# Both debug switches must be on, or a failed load reports only unknown,unknown
+# and the activation code is spent with no diagnosis. There is no good reason to
+# run without them, so they are on by default.
+esim_lpac_debug: true
+
+# Seconds between lpac invocations. Back-to-back sessions on one modem tty flake
+# with `euicc_init` and zero APDUs, seconds after a read that succeeded — an
+# artifact of the diagnostic loop, not a card fault.
+esim_lpac_settle_s: 10
+
+# --- gates ------------------------------------------------------------------
+# Read-only gate: chip info + profile list + notification list. Needs the card
+# seated and the modem answering, so it is opt-in.
+esim_lpac_run_readonly_gate: false
+
+# Card cold reset before a download. Successful reads do NOT prove the load
+# session is clean; only a power cycle does. The role refuses a download without
+# this unless explicitly overridden.
+esim_lpac_cold_reset: true
+
+# --- paid step --------------------------------------------------------------
+# Off by default. Turning this on spends a one-time activation code.
+esim_lpac_download: false
+# The activation code lives in a 0600 file ON THE DEVICE. Never pass it as a
+# task argument: it contains '$', which an unquoted shell expands into garbage,
+# and argv is world-readable in `ps`.
+esim_lpac_code_file: "/tmp/esim-activation-code"
+
+# --- optional APN -----------------------------------------------------------
+# Per profile. Do not silently rewrite a live APN: the modem may already hold
+# the correct one, and clobbering it breaks a working line.
+esim_lpac_apn: "data.esim"
+esim_lpac_wwan_interface: "wwan0"
+esim_lpac_configure_apn: false
+
+# --- tools ------------------------------------------------------------------
+esim_lpac_required_tools:
+  - sha256sum
+  - tar
+  - uqmi

@@ -1,0 +1,290 @@
+---
+# Install and verify a pinned lpac stack on an OpenWrt eSIM router.
+#
+# Target actions use ansible.builtin.raw exclusively: stock OpenWrt images have
+# no Python interpreter, so command/copy/template are unavailable. `gather_facts`
+# is false in the playbook for the same reason.
+#
+# Every task is either read-only (`changed_when: false`) or idempotent. The one
+# irreversible action — spending an activation code — is gated behind
+# `esim_lpac_download: false` and several assertions.
+
+# --- identity gate ----------------------------------------------------------
+- name: Read the board name
+  ansible.builtin.raw: cat /tmp/sysinfo/board_name
+  register: _esim_board
+  changed_when: false
+
+- name: Refuse to run on a different board
+  ansible.builtin.assert:
+    that:
+      - esim_lpac_require_board | length == 0 or (_esim_board.stdout | trim) == esim_lpac_require_board
+    fail_msg: >-
+      esim_lpac targets {{ esim_lpac_require_board }};
+      this unit reports {{ _esim_board.stdout | trim | default('nothing') }}.
+      Set esim_lpac_require_board explicitly if this is intentional.
+    success_msg: "board is {{ _esim_board.stdout | trim }}"
+  when: esim_lpac_require_board | length > 0
+
+- name: Assert the artifact is pinned by checksum
+  ansible.builtin.assert:
+    that:
+      - esim_lpac_artifact_sha256 | length == 64
+    fail_msg: >-
+      esim_lpac_artifact_sha256 must be a 64-char sha256. An unpinned artifact
+      is not reproducible: a release asset can be re-uploaded under the same
+      tag, so the file you tested may not be the file you get.
+    success_msg: "artifact pinned by sha256"
+
+# --- tooling ----------------------------------------------------------------
+- name: Ensure the required tools exist
+  ansible.builtin.raw: |
+    set -e
+    for t in {{ esim_lpac_required_tools | join(' ') }}; do
+      command -v "$t" >/dev/null 2>&1 || { echo "missing required tool: $t" >&2; exit 1; }
+    done
+    echo tools-ok
+  register: _esim_tools
+  changed_when: false
+  failed_when: "'tools-ok' not in _esim_tools.stdout"
+
+# --- artifact: fetch on the CONTROLLER, then push --------------------------
+# A router with no installed profile has no WAN, so it cannot fetch its own
+# bundle — the one case where you most need this role is the case where the
+# on-device download is impossible. Fetch on the controller and push instead.
+# This also keeps the checksum verification on a machine we control.
+- name: Create the controller-side cache directory
+  ansible.builtin.file:
+    path: "{{ esim_lpac_local_artifact | dirname }}"
+    state: directory
+    mode: "0755"
+  delegate_to: localhost
+  become: false
+  changed_when: false
+
+- name: Fetch the pinned bundle on the controller
+  ansible.builtin.get_url:
+    url: "{{ esim_lpac_artifact_url }}"
+    dest: "{{ esim_lpac_local_artifact }}"
+    checksum: "sha256:{{ esim_lpac_artifact_sha256 }}"
+    mode: "0644"
+  delegate_to: localhost
+  become: false
+  register: _esim_fetch
+  changed_when: false
+
+- name: Check whether the pinned bundle is already staged on the device
+  ansible.builtin.raw: |
+    if [ -s "{{ esim_lpac_artifact_path }}" ] && \
+       [ "$(sha256sum "{{ esim_lpac_artifact_path }}" | cut -d' ' -f1)" = "{{ esim_lpac_artifact_sha256 }}" ]; then
+      echo already-staged
+    else
+      echo needs-push
+    fi
+  register: _esim_staged
+  changed_when: false
+
+# `scp -O` = legacy SCP protocol: dropbear has no sftp-server, so the default
+# scp (which speaks SFTP) fails with "Connection closed".
+- name: Push the bundle to the device
+  ansible.builtin.command:
+    cmd: >-
+      scp -O -q
+      {{ esim_lpac_local_artifact }}
+      {{ ansible_user }}@{{ ansible_host | default(inventory_hostname) }}:{{ esim_lpac_artifact_path }}
+  delegate_to: localhost
+  become: false
+  changed_when: true
+  when: "'already-staged' not in _esim_staged.stdout"
+
+- name: Verify the pushed bundle's checksum on the device
+  ansible.builtin.raw: |
+    set -e
+    got=$(sha256sum "{{ esim_lpac_artifact_path }}" | cut -d' ' -f1)
+    want="{{ esim_lpac_artifact_sha256 }}"
+    if [ "$got" != "$want" ]; then
+      echo "sha256 mismatch on device: got $got want $want" >&2
+      exit 1
+    fi
+    echo verified
+  register: _esim_verify
+  changed_when: false
+  failed_when: "'verified' not in _esim_verify.stdout"
+
+- name: Unpack the bundle, preserving its FHS layout
+  ansible.builtin.raw: |
+    set -e
+    tar xzf {{ esim_lpac_artifact_path }} -C /
+    if [ ! -e /usr/lib/lpac ]; then
+      ln -s {{ esim_lpac_install_dir }} /usr/lib/lpac
+    fi
+    echo unpacked
+  register: _esim_unpack
+  changed_when: "'unpacked' in _esim_unpack.stdout"
+
+- name: Assert the binary and its libraries are where the RUNPATH expects
+  ansible.builtin.raw: |
+    set -e
+    b="{{ esim_lpac_bin }}"
+    d="{{ esim_lpac_install_dir }}"
+    [ -x "$b" ] || { echo "$b missing or not executable" >&2; exit 1; }
+    [ -d "$d/lib" ] || { echo "$d/lib missing" >&2; exit 1; }
+    miss=$(LD_LIBRARY_PATH="$d/lib" ldd "$b" 2>&1 | grep -c 'not found' || true)
+    if [ "$miss" != "0" ]; then
+      echo "$miss unresolved sonames for $b:" >&2
+      LD_LIBRARY_PATH="$d/lib" ldd "$b" 2>&1 | grep 'not found' >&2 || true
+      exit 1
+    fi
+    echo bin-ok
+  register: _esim_bin
+  changed_when: false
+  failed_when: "'bin-ok' not in _esim_bin.stdout"
+
+# --- closure gate: the check `lpac version` cannot make --------------------
+# A bundle can ship dangling sonames and still answer `version`. Only the HTTP
+# driver's own load proves the stack can do TLS.
+- name: Verify the stack actually runs (closure gate)
+  ansible.builtin.raw: |
+    set -e
+    d={{ esim_lpac_install_dir }}
+    b={{ esim_lpac_bin }}
+    drv=$d/driver/driver_http_curl.so
+    [ -f "$drv" ] || { echo "driver missing: $drv" >&2; exit 1; }
+    miss=$(LD_LIBRARY_PATH=$d/lib ldd "$b" 2>&1 | grep -c 'not found' || true)
+    if [ "$miss" != "0" ]; then
+      echo "$miss unresolved sonames for the binary" >&2
+      exit 1
+    fi
+    miss=$(LD_LIBRARY_PATH=$d/lib ldd "$drv" 2>&1 | grep -c 'not found' || true)
+    if [ "$miss" != "0" ]; then
+      echo "$miss unresolved sonames for the http driver" >&2
+      exit 1
+    fi
+    out=$(LD_LIBRARY_PATH=$d/lib $b version 2>&1) || {
+      echo "lpac version failed:" >&2
+      echo "$out" >&2
+      exit 1
+    }
+    echo "$out" | grep -q '"code":0' || {
+      echo "lpac version did not return code:0: $out" >&2
+      exit 1
+    }
+    echo closure-ok
+  register: _esim_closure
+  changed_when: false
+  failed_when: "'closure-ok' not in _esim_closure.stdout"
+
+- name: Read the lpac version
+  ansible.builtin.raw: "{{ esim_lpac_bin }} version 2>/dev/null | tail -1"
+  register: _esim_version
+  changed_when: false
+
+# --- wrapper ----------------------------------------------------------------
+- name: Install the esim-lpac wrapper
+  ansible.builtin.raw: |
+    cat > "{{ esim_lpac_wrapper }}" <<'ESIM_LPAC_EOF'
+    {{ lookup('template', 'esim-lpac.sh.j2') }}
+    ESIM_LPAC_EOF
+    chmod 755 "{{ esim_lpac_wrapper }}"
+    echo wrapper-installed
+  register: _esim_wrapper
+  changed_when: "'wrapper-installed' in _esim_wrapper.stdout"
+
+- name: Report the installed stack
+  ansible.builtin.debug:
+    msg:
+      - "board:   {{ _esim_board.stdout | trim }}"
+      - "lpac:    {{ _esim_version.stdout | trim }}"
+      - "apdu:    {{ esim_lpac_apdu }} (hex {{ esim_lpac_at_hex }})"
+      - "wrapper: {{ esim_lpac_wrapper }}"
+
+# --- read-only gate ---------------------------------------------------------
+- name: Detect the functional AT port
+  ansible.builtin.raw: "{{ esim_lpac_wrapper }} port"
+  register: _esim_port
+  changed_when: false
+  when: esim_lpac_run_readonly_gate | bool
+
+- name: Report the detected AT port
+  ansible.builtin.debug:
+    msg: "AT port: {{ _esim_port.stdout | trim }}"
+  when: esim_lpac_run_readonly_gate | bool
+
+- name: G1 — chip info
+  ansible.builtin.raw: "{{ esim_lpac_wrapper }} chip info"
+  register: _esim_g1
+  changed_when: false
+  failed_when: "'\"code\":0' not in _esim_g1.stdout"
+  when: esim_lpac_run_readonly_gate | bool
+
+- name: G2 — profile list
+  ansible.builtin.raw: "{{ esim_lpac_wrapper }} profile list"
+  register: _esim_g2
+  changed_when: false
+  failed_when: "'\"code\":0' not in _esim_g2.stdout"
+  when: esim_lpac_run_readonly_gate | bool
+
+- name: G2b — notification list
+  ansible.builtin.raw: "{{ esim_lpac_wrapper }} notification list"
+  register: _esim_g2b
+  changed_when: false
+  failed_when: "'\"code\":0' not in _esim_g2b.stdout"
+  when: esim_lpac_run_readonly_gate | bool
+
+- name: Report the read-only gate result
+  ansible.builtin.debug:
+    msg:
+      - "profiles:      {{ _esim_g2.stdout | trim }}"
+      - "notifications: {{ _esim_g2b.stdout | trim }}"
+  when: esim_lpac_run_readonly_gate | bool
+
+# --- paid step --------------------------------------------------------------
+- name: Refuse a download that is not explicitly authorized
+  ansible.builtin.assert:
+    that:
+      - esim_lpac_download | bool
+    fail_msg: "esim_lpac_download is false; a download consumes a one-time code"
+  when: esim_lpac_download | bool
+
+- name: Confirm an activation code is staged
+  ansible.builtin.raw: "test -s {{ esim_lpac_code_file }} && echo code-present"
+  register: _esim_code
+  changed_when: false
+  failed_when: "'code-present' not in _esim_code.stdout"
+  when: esim_lpac_download | bool
+
+- name: Card cold reset before spending a code
+  ansible.builtin.raw: "{{ esim_lpac_wrapper }} card-reset"
+  register: _esim_reset
+  changed_when: true
+  failed_when: "'cold reset proven' not in _esim_reset.stdout"
+  when:
+    - esim_lpac_download | bool
+    - esim_lpac_cold_reset | bool
+
+- name: Install the profile (CONSUMES THE ACTIVATION CODE)
+  ansible.builtin.raw: "{{ esim_lpac_wrapper }} download"
+  register: _esim_download
+  changed_when: "'\"code\":0' in _esim_download.stdout"
+  when: esim_lpac_download | bool
+
+- name: Report the download result
+  ansible.builtin.debug:
+    msg: "{{ _esim_download.stdout_lines | default([]) | last(25) }}"
+  when: esim_lpac_download | bool
+
+# --- optional APN -----------------------------------------------------------
+- name: Configure the APN for this profile
+  ansible.builtin.raw: |
+    set -e
+    cur=$(uci -q get network.{{ esim_lpac_wwan_interface }}.apn || true)
+    if [ "$cur" = "{{ esim_lpac_apn }}" ]; then
+      echo "apn unchanged ($cur)"
+    else
+      echo "apn was '${cur}', setting to '{{ esim_lpac_apn }}'"
+      uci set network.{{ esim_lpac_wwan_interface }}.apn="{{ esim_lpac_apn }}"
+      uci commit network
+    fi
+  register: _esim_apn
+  changed_when: "'setting to' in _esim_apn.stdout"
+  when: esim_lpac_configure_apn | bool

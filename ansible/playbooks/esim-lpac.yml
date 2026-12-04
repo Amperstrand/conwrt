@@ -1,0 +1,29 @@
+---
+# Install and verify a pinned lpac/eSIM stack on an OpenWrt eSIM router.
+#
+#   LC_ALL=C.UTF-8 ansible-playbook -i inventory/nr7101-ssh.yml \
+#     playbooks/esim-lpac.yml
+#
+# Read-only card gate (card seated, modem answering, no writes):
+#   ... playbooks/esim-lpac.yml -e esim_lpac_run_readonly_gate=true
+#
+# Spend a paid activation code (owner-gated; consumes the code):
+#   ... playbooks/esim-lpac.yml -e esim_lpac_download=true
+#
+# Different board, same role: override the defaults that name the board, the
+# artifact, and the APDU device, e.g.
+#   -e esim_lpac_require_board=glinet,gl-e750
+#   -e esim_lpac_artifact_url=... -e esim_lpac_artifact_sha256=...
+#
+# gather_facts is false: stock OpenWrt has no Python interpreter, so the setup
+# module cannot run. Every target action uses ansible.builtin.raw.
+- name: OpenWrt eSIM / lpac stack
+  hosts: esim_routers
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+
+  tasks:
+    - name: Apply the esim_lpac role
+      ansible.builtin.include_role:
+        name: esim_lpac
