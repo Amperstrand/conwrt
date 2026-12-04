@@ -482,6 +482,46 @@ def test_transport_gate_accepts_at_csim(gate_env):
     assert r.returncode == 0
 
 
+def test_transport_gate_rejects_a_backend_nobody_validated(gate_env):
+    """An unknown backend used to be a note, and then chip info decided.
+
+    The paid step must run with the backend the gates validated. A backend
+    nobody has run on a unit is not a pass, whatever chip info answers. The
+    stub answers ``code:0`` here, so only the backend can fail this.
+    """
+    env, set_out, _ = gate_env
+    set_out("chip.out", '{"type":"lpa","payload":{"code":0,"message":"success","data":{}}}\n')
+    env["LPAC_APDU"] = "qmi"
+    r = run_gate(env, "gate_transport")
+    assert r.returncode != 0
+    assert "not a backend validated on a unit" in r.stdout
+    assert "PASS" not in r.stdout
+
+
+def test_transport_gate_rejects_an_unknown_hex_case(gate_env):
+    """lpac upper-cases the APDUs only when LPAC_APDU_AT_HEX reads UPPER, in
+    any case. Any other value leaves them as sent, silently, so a typo runs
+    lower-case hex on a modem that may reject it."""
+    env, set_out, _ = gate_env
+    set_out("chip.out", '{"type":"lpa","payload":{"code":0,"message":"success","data":{}}}\n')
+    env["LPAC_APDU_AT_HEX"] = "UPPRE"
+    r = run_gate(env, "gate_transport")
+    assert r.returncode != 0
+    assert "only UPPER or LOWER" in r.stdout
+    assert "PASS" not in r.stdout
+
+
+def test_transport_gate_states_the_backend_and_hex_case_it_ran_with(gate_env):
+    """The evidence log must show the settings the gates ran with: the paid
+    step has to run with the same ones."""
+    env, set_out, _ = gate_env
+    set_out("chip.out", '{"type":"lpa","payload":{"code":0,"message":"success","data":{}}}\n')
+    env["LPAC_APDU_AT_HEX"] = "upper"  # read case-insensitively by the driver
+    r = run_gate(env, "gate_transport")
+    assert r.returncode == 0
+    assert "[gate] backend at_csim, APDU hex case upper" in r.stdout
+
+
 # --------------------------------------------------------------------------
 # class 5: artifact identity, and the IMEI fallback
 # --------------------------------------------------------------------------
