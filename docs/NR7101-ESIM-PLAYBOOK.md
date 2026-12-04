@@ -403,7 +403,8 @@ chain).
 
 ```sh
 lpac profile download -s <smdp> -m <matching-id> -i <imei>
-# the IMEI is readable via: ubus call wwand status | grep imei
+# the IMEI for -i is read on the router: uqmi -d /dev/cdc-wdm0 --get-imei
+# (the provisioner collects it itself; ubus wwand status is only the fallback)
 ```
 
 **THE CONSUMPTION RULE**: with this build, failures before

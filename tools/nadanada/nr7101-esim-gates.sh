@@ -31,6 +31,9 @@ LPAC_HOME="${LPAC_HOME:-/opt/converge-r3}"
 LPAC_BIN="${LPAC_BIN:-$LPAC_HOME/bin/lpac}"
 APDU_DEV="${APDU_DEV:-/dev/ttyUSB2}"
 WDM_DEV="${WDM_DEV:-/dev/cdc-wdm0}"
+# Any dynamically linked program the loader can start with the driver
+# preloaded. Overridable only so the test suite can observe the probe.
+TRUE_BIN="${TRUE_BIN:-/bin/true}"
 ISDR_AID="${ISDR_AID:-a0000005591010ffffffff8900000100}"
 
 # Expected artifact identity. Blank = do not check (a hash you have not been
@@ -141,7 +144,9 @@ gate_closure() {
   for d in "$LPAC_HOME/lib/lpac/driver" "$LPAC_HOME/driver"; do
     [ -f "$d/driver_http_curl.so" ] && drv="$d/driver_http_curl.so" && break
   done
-  [ -n "$drv" ] || { say "no curl driver in $LPAC_HOME — skipping closure gate"; return 0; }
+  # No curl driver means the closure cannot be proven, and the paid download
+  # needs that driver. This gate fails closed like the others.
+  [ -n "$drv" ] || { fail "no curl driver under $LPAC_HOME — closure cannot be proven"; return 1; }
 
   # dangling symlinks are invisible to ldd (it reports the resolved name), so
   # check them explicitly first
@@ -154,15 +159,37 @@ gate_closure() {
     done
   fi
 
+  # ldd answers in two formats. glibc prints "\tlibatomic.so.1 => not found"
+  # on stdout. musl (OpenWrt) is the loader itself: it prints "Error loading
+  # shared library X: No such file or directory (needed by Y)" on STDERR and
+  # exits 127, and never prints "not found". So read the status and BOTH
+  # streams; a stderr-discarding grep for "not found" cannot fail there.
   # shellcheck disable=SC2046
-  missing="$(env $(lpac_env) ldd "$drv" 2>/dev/null | grep -c 'not found' || true)"
-  [ "${missing:-0}" -eq 0 ] || {
-    # shellcheck disable=SC2046
-    env $(lpac_env) ldd "$drv" 2>/dev/null | grep 'not found'
-    fail "closure: $missing unresolved librar(ies) in $drv"
+  out="$(env $(lpac_env) ldd "$drv" 2>&1)"; rc=$?
+  case "$out" in
+    *'not found'*|*'Error loading shared library'*)
+      printf '%s\n' "$out" | grep -E 'not found|Error loading shared library' | head -5
+      fail "closure: unresolved librar(ies) in $drv"
+      return 1 ;;
+  esac
+  [ "$rc" -eq 0 ] || {
+    printf '%s\n' "$out" | tail -5
+    fail "closure: ldd exited $rc for $drv"
     return 1
   }
-  pass "closure complete (0 unresolved) for $(basename "$drv")"
+
+  # The arbiter is the loader itself. Preloading the driver forces every
+  # NEEDED entry (its own and the transitive ones) to resolve now; on musl a
+  # missing one is "Error loading shared library ..." and a non-zero status.
+  # The probe must succeed silently.
+  # shellcheck disable=SC2046
+  perr="$(env $(lpac_env) LD_PRELOAD="$drv" "$TRUE_BIN" 2>&1)"; prc=$?
+  if [ "$prc" -ne 0 ] || [ -n "$perr" ]; then
+    printf '%s\n' "$perr" | tail -5
+    fail "closure: loader could not preload $(basename "$drv") (rc $prc)"
+    return 1
+  fi
+  pass "closure complete (ldd clean, loader preloads $(basename "$drv"))"
 }
 
 # ----------------------------------------------------------------- G1: transport
@@ -180,7 +207,7 @@ gate_transport() {
   esac
 
   lpac_settle
-  out="$(lpac chip info 2>&1 | tail -2)"
+  out="$(lpac_stable lpac chip info 2>&1 | tail -2)"
   case "$out" in
     *'"code":0'*) pass "chip info code:0" ;;
     *) fail "chip info: $out"; return 1 ;;
@@ -198,7 +225,7 @@ gate_transport() {
 # So: assert code:0 (the read worked) and record the profile count separately.
 gate_card_readable() {
   lpac_settle
-  out="$(lpac profile list 2>&1 | tail -1)"
+  out="$(lpac_stable lpac profile list 2>&1 | tail -1)"
   case "$out" in
     *'"code":0'*) : ;;
     *) fail "profile list: $out"; return 1 ;;
@@ -214,7 +241,7 @@ gate_card_readable() {
 # without it lpac delivers but leaves the entries on the card).
 gate_notifications() {
   lpac_settle
-  out="$(lpac notification list 2>&1 | tail -1)"
+  out="$(lpac_stable lpac notification list 2>&1 | tail -1)"
   case "$out" in
     *'"code":0'*) pass "notification list code:0" ;;
     *) fail "notification list: $out"; return 1 ;;
@@ -227,7 +254,7 @@ gate_notifications() {
 # Three paths have been tried and only one works on this species with no wwand:
 #   * AT+CGSN     — unreadable on this unit (raw tty writes got no digit run)
 #   * ubus wwand  — requires wwand, which is NOT installed here
-#   * uqmi DMS    — WORKS (verified: 354351111282702)
+#   * uqmi DMS    — WORKS (verified on the bench unit)
 # The download runs without -i if none work (the IMEI is optional in
 # es10b_authenticate_server_r: `if (param_user->imei)`), but the check-digit
 # nibble fix then goes unexercised, so a missing IMEI is a WARNING not a FAIL.
@@ -271,19 +298,37 @@ REPOWER_SECS="${REPOWER_SECS:-20}"
 gate_slot_identity() {
   # Pre-flight: confirm that logical slot SIM_SLOT really answers as an eUICC
   # BEFORE powering anything, so a wrong slot number is caught without mutation.
-  st="$(uqmi -t 8000 -d "$WDM_DEV" --uim-channel-close --uim-slot="$SIM_SLOT" \
-        --uim-channel-id=1 2>/dev/null || true)"
+  #
+  # One deliberate exception: a stale QMI-UIM logical channel (left behind by a
+  # killed run) makes the open below fail with a misleading error, so channel 1
+  # is closed first. A logical channel is a session with the card, not card
+  # state; closing one changes nothing on the eUICC.
+  uqmi -t 8000 -d "$WDM_DEV" --uim-channel-close --uim-slot="$SIM_SLOT" \
+        --uim-channel-id=1 >/dev/null 2>&1 || true
   out="$(uqmi -t 10000 -d "$WDM_DEV" --uim-channel-open "$ISDR_AID" \
         --uim-slot="$SIM_SLOT" 2>&1)"
-  case "$out" in
-    *'"sw1": 144'*) : ;;
-    *'"sw1":144'*)  : ;;
-    *) fail "logical slot $SIM_SLOT did not answer the ISD-R AID: $out"; return 1 ;;
+  # 9000 is BOTH bytes: sw1 144 and sw2 0. Matching sw1 alone let a
+  # 61xx / 63Cx status through as a proven eUICC.
+  case "$(printf '%s' "$out" | tr -d ' ')" in
+    *'"sw1":144,"sw2":0'*) : ;;
+    *) fail "logical slot $SIM_SLOT did not answer the ISD-R AID with 9000: $out"; return 1 ;;
   esac
   ch="$(printf '%s' "$out" | sed -n 's/.*"channel_id": *\([0-9]*\).*/\1/p')"
   [ -n "$ch" ] && uqmi -t 8000 -d "$WDM_DEV" --uim-channel-close \
         --uim-slot="$SIM_SLOT" --uim-channel-id="$ch" >/dev/null 2>&1 || true
   pass "logical slot $SIM_SLOT is the eUICC (ISD-R SELECT 9000)"
+}
+
+# Put the slot back the way the gate found it. Called on every failure path
+# AFTER a power-off: a gate that leaves the eUICC powered off turns the next
+# attempt into a transport hunt. The verdict stays FAIL; this only limits the
+# damage and names the manual command.
+restore_power() {
+  if uqmi -t 15000 -d "$WDM_DEV" --uim-power-on --uim-slot="$SIM_SLOT" >/dev/null 2>&1; then
+    say "RECOVER: power-on re-issued on logical slot $SIM_SLOT (card state not re-proven)"
+  else
+    say "RECOVER: power-on REFUSED — run by hand: uqmi -d $WDM_DEV --uim-power-on --uim-slot=$SIM_SLOT"
+  fi
 }
 
 gate_cold_repower() {
@@ -295,25 +340,35 @@ gate_cold_repower() {
 
   # PROVE the card is gone. This is the whole point: a "power-off" that returns
   # success while the card still answers is the state that has been mistaken for
-  # a reset before. qmi answers {} with no card application.
+  # a reset before.
+  #
+  # The ONLY reply that counts as gone is the measured no-card answer: uqmi
+  # prints {} with no card application. Everything else keeps polling. A probe
+  # that times out, fails or prints something unrecognized is NOT evidence of a
+  # reset: read as "gone", it hands a latched session to the paid step.
   i=0
   gone=0
+  last=none
   while [ "$i" -lt 10 ]; do
-    s="$(uqmi -t 5000 -d "$WDM_DEV" --uim-get-sim-state 2>/dev/null | tr -d ' \n')"
-    case "$s" in
-      *card_application_state*) : ;;
-      *) gone=1; break ;;
-    esac
+    s="$(uqmi -t 5000 -d "$WDM_DEV" --uim-get-sim-state 2>/dev/null)"; rc=$?
+    s="$(printf '%s' "$s" | tr -d ' \n')"
+    if [ "$rc" -eq 0 ] && [ "$s" = "{}" ]; then gone=1; break; fi
+    last="rc=$rc reply=${s:-<empty>}"
     i=$((i + 1))
+    sleep 1
   done
-  [ "$gone" -eq 1 ] || { fail "card still reports an application after power-off — not a real reset"; return 1; }
-  say "card confirmed absent after power-off"
+  [ "$gone" -eq 1 ] || {
+    fail "card still answers after power-off — not a real reset (last probe: $last)"
+    restore_power
+    return 1
+  }
+  say "card confirmed absent after power-off (probe answered {})"
 
   sleep "$REPOWER_SECS"
 
   say "powering ON logical slot $SIM_SLOT"
   uqmi -t 15000 -d "$WDM_DEV" --uim-power-on --uim-slot="$SIM_SLOT" >/dev/null 2>&1 \
-    || { fail "uim-power-on refused"; return 1; }
+    || { fail "uim-power-on refused — the eUICC is POWERED OFF; run by hand: uqmi -d $WDM_DEV --uim-power-on --uim-slot=$SIM_SLOT"; return 1; }
 
   # AND PROVE IT CAME BACK. A power-on that returns success and leaves a dead
   # card turns the next paid download into a guaranteed failure.
@@ -326,13 +381,20 @@ gate_cold_repower() {
     i=$((i + 1))
     sleep 1
   done
-  fail "card did not return to ready within 30s of power-on"
+  fail "card did not return to ready within 30s of power-on (slot is powered; check the card)"
 }
 
 # ------------------------------------------------------------------ run_all
 run_all() {
   repower=0
-  [ "${1:-}" = "--repower" ] && repower=1
+  # An unknown option used to mean "no re-power" with a passing verdict.
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --repower) repower=1 ;;
+      *) fail "run_all: unknown argument '$1' — only --repower is accepted"; return 2 ;;
+    esac
+    shift
+  done
   gate_artifact      || return 1
   gate_closure       || return 1
   gate_transport     || return 1
@@ -341,10 +403,10 @@ run_all() {
   gate_imei          || return 1
   if [ "$repower" -eq 1 ]; then
     gate_cold_repower || return 1
+    say "ALL GATES PASSED (G3 cold re-power proven)"
   else
-    say "G3 cold re-power NOT run (pass --repower to enable; it is required before a paid download)"
+    say "READ GATES PASSED — G3 cold re-power NOT proven (pass --repower; it is required before a paid download)"
   fi
-  say "ALL GATES PASSED"
 }
 
 case "${1:-}" in
@@ -370,7 +432,7 @@ nr7101-esim-gates.sh — pre-flight gates for the NR7101 eSIM install path
   gate_slot_identity    prove logical slot N answers as an eUICC (no mutation)
   gate_cold_repower     G3: power-off -> prove gone -> power-on -> prove ready
 
-Env: LPAC_HOME LPAC_BIN APDU_DEV WDM_DEV SIM_SLOT REPOWER_SECS LPAC_SHA256_EXPECTED
+Env: LPAC_HOME LPAC_BIN APDU_DEV WDM_DEV SIM_SLOT REPOWER_SECS LPAC_SHA256_EXPECTED TRUE_BIN
 USAGE
      exit 2 ;;
 esac

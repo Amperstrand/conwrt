@@ -19,7 +19,8 @@
 | lpac on the unit | the Amperstrand fork build (see `PINNED-STACK.md`; the MSS fix is MANDATORY — upstream's MSS 120 splits the initial SBPP segment and dies at `loadBoundProfilePackage` with `unknown,unknown`) |
 | The relay | `tools/nadanada/esim-http-relay/relay.py` (split transport: `LPAC_APDU=at_csim` on-router, `LPAC_HTTP=stdio` relayed to your host; SPKI-pinned TLS via the bundled GSMA RSP2 Root CI1) |
 | The purchase tool | `tools/nadanada/nadanada-buy.py` (nadanada's public API: creates the checkout, renders the Lightning QR, polls, extracts the code) |
-| The provisioner | `tools/nadanada/nadanada-provision-lpac.sh` (8 gated phases, every artifact captured) |
+| The provisioner | `tools/nadanada/nadanada-provision-lpac.sh` (phases 0-8, every artifact captured; phase 4b is the mandatory G3 cold re-power) |
+| The pre-flight gates | `tools/nadanada/nr7101-esim-gates.sh` (runs on the router: artifact, closure, transport, card, notifications, IMEI, slot identity, and the opt-in `--repower` cold re-power) |
 | A bounding runner | never `kill -9` an lpac mid-transaction (the orphaned-channel/6985 class); the provisioner runs detached with its own discipline |
 
 All three tools are env-configured: `NADANADA_ROUTER` (the ssh target,
@@ -119,6 +120,7 @@ SUCCESS, not a misroute. Record the ICCID (top-ups), the purchase date
 | 6985 on the first STORE DATA | orphaned APDU channel | never kill -9 mid-run; the provisioner's detached runner is the discipline |
 | `euicc_init` AT-timeout on the download, cheap read OK | port contention | the provisioner retries once after the settle delay |
 | relay transport check fails | argv/TLS/AT-port | fix before spending the code — the check exists for this |
+| cold re-power (`gate_cold_repower`, provisioner phase 4b) fails | the card did not disappear on power-off, or did not come back | do NOT spend the code — a latched load session survives reads; the gate prints the manual `--uim-power-on` command if it had to leave the slot off |
 | enable succeeds, "no service" | the stale-USIM gotcha | reboot the router |
 | `illegal coding` on enable | the keyword form | positional ICCID |
 | textual "FAILED" but the install landed | the false-positive grep class | Gate-0 ICCID diff is the verdict, not text |
