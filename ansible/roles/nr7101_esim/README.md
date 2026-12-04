@@ -15,17 +15,27 @@ the cause was a gate that could not pass, or a step that was missing:
 | Failure | Why it happened | Caught now by |
 |---|---|---|
 | Transport gate aborted on a fresh card | it required the word `iccid` in `profile list`, i.e. demanded a profile already be installed | `gate_card_readable` asserts `code:0`; an empty card is valid |
-| `/i` IMEI fix never exercised | the IMEI read used `ubus call wwand`, which needs a daemon a stock image does not ship | `gate_imei` reads via `uqmi --get-imei`, with wwand as fallback |
+| `/i` IMEI fix never exercised | the IMEI read used `ubus call wwand`, which needs a daemon a stock image does not ship | `gate_imei` reads via `uqmi --get-imei` where the QMI device is free, else via wwand — and never runs `uqmi` beside another reader |
 | `6985` on the first STORE DATA | no cold re-power phase existed at all; reads do not prove a clean load session | `gate_cold_repower`, opt-in and proven at both ends |
 | curl driver would not load | bundles before converge r3 shipped a dangling `libcurl.so.4` symlink, then omitted `libatomic.so.1` | `gate_closure` — dangling symlinks and unresolved `NEEDED` libs, and the loader itself |
 | `No APDU driver found` with a perfect bundle | `LPAC_DRIVER_HOME` pointed at the install root instead of the dir containing `driver/` | derived by the gates script, never configured |
 | Re-power toggled the wrong card | AT numbers the **physical** slot, QMI the **logical** one | `gate_slot_identity` proves it with a read-only ISD-R SELECT |
 | Artifact gate failed on a clean unit | the release layout is root-relative, and the bundle was extracted into the install root as `usr/...` | the install maps `/usr` onto the install root; pinned by a test that runs the real `gate_artifact` |
+| A "read-only" `uqmi` probe next to wwand wedged the eUICC (`6A81` until the SIM slot toggle) | two readers on one `/dev/cdc-wdm0` take each other's replies | every `uqmi` in the gates goes through one check that lists the holders first (`qmi_owners`) and refuses |
 
 The gate sequences live in [`tools/nadanada/nr7101-esim-gates.sh`](../../../tools/nadanada/nr7101-esim-gates.sh)
 and are tested without hardware in [`tests/test_nr7101_esim_gates.py`](../../../tests/test_nr7101_esim_gates.py).
 This role asserts on their verdict rather than reimplementing them — two copies
 of a gate is how they drift.
+
+**On a unit that runs wwand, the two QMI gates refuse — by design (#970).**
+`gate_slot_identity` and `gate_cold_repower` are `uqmi`, and `uqmi` cannot
+share `/dev/cdc-wdm0` with a daemon. On such a unit the play stops at the slot
+gate and names the holder. That is a refusal, not a verdict on the card. The
+role has no non-QMI proof of the slot yet (#972); until it has, the
+wwand-native re-power is the SIM slot toggle in
+[`docs/NR7101-ESIM-PLAYBOOK.md`](../../../docs/NR7101-ESIM-PLAYBOOK.md)
+(recovery rung 4).
 
 ## Requirements
 
