@@ -102,10 +102,19 @@ def _fake_proc(proc: Path, pid: int, comm: str, cmd: bytes, holds: list[str]) ->
         os.symlink(target, d / str(n))
 
 
-def _group_members(pgid: int) -> list[tuple[int, str]]:
-    """(pid, command line) of the live processes in process group pgid, on the real /proc."""
+def _group_members(pgid: int, proc: Path = Path("/proc")) -> list[tuple[int, str]]:
+    """(pid, command line) of the live processes in process group pgid, read from `proc`.
+
+    A process without a command line is left out, as a zombie is, and so is
+    one gone by the time its command line is read. Both are a fork in flight:
+    the suite's sleep forks and execs `/usr/bin/sleep 0.01` every 10 ms, and
+    for some tens of microseconds around each exec the new process shows no
+    command line. Judged as a member, that failed CI's 3.10 leg on master
+    (2026-12-05): of 6000 runs of the test, 46 were asserted on such a
+    snapshot and 17 raised on a member gone between the two reads.
+    """
     out = []
-    for d in Path("/proc").iterdir():
+    for d in proc.iterdir():
         if not d.name.isdigit():
             continue
         try:
@@ -116,7 +125,12 @@ def _group_members(pgid: int) -> list[tuple[int, str]]:
         if rest[0] == "Z":
             continue
         if int(rest[2]) == pgid:
-            out.append((int(d.name), (d / "cmdline").read_bytes().replace(b"\0", b" ").decode()))
+            try:
+                cmd = (d / "cmdline").read_bytes()
+            except OSError:  # gone between the two reads
+                continue
+            if cmd:
+                out.append((int(d.name), cmd.replace(b"\0", b" ").decode()))
     return out
 
 
@@ -378,10 +392,18 @@ def _is_deadman(pid: int) -> bool:
     return MARK in cmd
 
 
-def _wait_group(pgid: int, count: int) -> list[tuple[int, str]]:
+def _settled_group(pgid: int, count: int) -> list[tuple[int, str]]:
+    """The group once it has `count` members and the marker once: the snapshot
+    to assert on. The last snapshot, if it never gets there.
+
+    The first snapshot with enough members is not the group. Until the fork
+    for the sleep has exec'd it still shows its parent's command line, marker
+    included: of 300 deadmen started on an idle host (2026-12-05), two were
+    first seen with the marker twice.
+    """
     members = _group_members(pgid)
     for _ in range(200):
-        if len(members) >= count:
+        if len(members) >= count and sum(MARK in c for _, c in members) == 1:
             break
         time.sleep(0.01)
         members = _group_members(pgid)
@@ -452,10 +474,10 @@ def test_the_deadman_is_a_process_group_and_is_cancelled_as_one(win, shell):
     # The shell, and under dash, on the unit and under most BusyBox builds its
     # wait as a second process. Ubuntu's busybox runs the sleep inside the shell.
     wanted = 2 if shell != "busybox sh" or len(_group_members(pid)) >= 2 else 1
-    members = _wait_group(pid, wanted)
-    assert sum(MARK in c for _, c in members) == 1
-    assert all("sleep" in c for _, c in members if MARK not in c)
-    assert len(members) >= 1
+    members = _settled_group(pid, wanted)
+    assert sum(MARK in c for _, c in members) == 1, members
+    assert all("sleep" in c for _, c in members if MARK not in c), members
+    assert len(members) >= 1, members
 
     r = win.run("status", "X1")
     assert r.returncode == 0 and "deadman=armed" in r.stdout and "holders=[none]" in r.stdout
@@ -464,6 +486,41 @@ def test_the_deadman_is_a_process_group_and_is_cancelled_as_one(win, shell):
     assert win.init_calls() == ["stop", "start"]
     assert _group_members(pid) == []
     assert not win.armed()
+
+
+def test_a_member_without_a_command_line_is_not_read(tmp_path):
+    """What is read as a member of the group. A process in its exec shows no
+    command line, and one gone between the two reads cannot be read: neither
+    is a member (2026-12-05: 46 and 17 of 6000 runs of the test, and the 3.10
+    leg of CI red)."""
+    proc = tmp_path / "proc"
+
+    def process(pid, pgrp, state, cmd):
+        d = proc / str(pid)
+        d.mkdir(parents=True)
+        (d / "stat").write_text(f"{pid} (sleep (stub)) {state} 1 {pgrp} {pgrp} 0 0\n")
+        if cmd is not None:
+            (d / "cmdline").write_bytes(cmd)
+
+    process(10, 7, "S", b"sh\0sleep\0")
+    process(11, 7, "R", b"")  # in its exec
+    process(12, 7, "S", None)  # gone between the two reads
+    process(13, 7, "Z", b"")  # a zombie
+    process(14, 8, "S", b"another\0group\0")
+    (proc / "cpuinfo").write_text("not a process\n")
+    assert _group_members(7, proc) == [(10, "sh sleep ")]
+
+
+def test_the_group_is_asserted_on_once_its_fork_has_exec_d(monkeypatch):
+    """The first snapshot with enough members is not the group: until the fork
+    for the sleep has exec'd, it shows its parent's command line, marker
+    included (2026-12-05: two deadmen in 300)."""
+    shell = (10, f"sh -c '.' {MARK} X1")
+    fork = (11, shell[1])
+    wait = (11, "/bin/sh /stubs/sleep 480")
+    snapshots = iter([[shell, fork], [shell, wait]])
+    monkeypatch.setitem(globals(), "_group_members", lambda pgid: next(snapshots))
+    assert _settled_group(10, 2) == [shell, wait]
 
 
 def test_kill_form_is_the_one_every_shell_accepts():
