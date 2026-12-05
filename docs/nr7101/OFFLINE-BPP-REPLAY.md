@@ -101,7 +101,9 @@ open("garbage.b64", "wb").write(b"AAAAAAA=\n")
 PY
 ```
 
-Run them with the debug switch on and stderr kept, 10–15 s apart:
+Run them with the debug switch on and stderr kept, 10–15 s apart (on a unit
+that runs wwand a session that overlaps a daemon poll starves for its whole
+30 s deadline; wait 15 s and run it once more):
 
 ```sh
 for f in garbage zeros184 plausible184 plausible400; do
@@ -145,7 +147,9 @@ If `declared` > what you actually decoded, the capture is partial. Re-capture.
 ## Full sequence used on the NR7101
 
 ```sh
-# 0. one owner of the modem, ports free
+# 0. one owner of the modem: no lpac, no uqmi, no other AT reader.
+#    On a unit that runs wwand the daemon legitimately holds ttyUSB2 and ttyUSB3.
+#    It polls the same port lpac uses: keep 10-15 s between runs and never loop.
 for d in /dev/ttyUSB0 /dev/ttyUSB1 /dev/ttyUSB2 /dev/ttyUSB3; do fuser $d; done
 
 # 1. build the patched binary against the SDK already on this host
@@ -191,3 +195,7 @@ instrument instead of a card.
   signed `cancelSession` back with a different reason returns
   `8.10.1 / 3.9 TransactionId Unknown`. Once cancelled, only the provider can
   reissue.
+- **A session that dies after its MANAGE CHANNEL open leaks that channel.**
+  Two leaked channels and every read fails with `6A81`. Never run the probe
+  set in a loop: that is how the bench locked its own card on 2026-12-04. The
+  close is `AT+CSIM=10,"0070800NN00"` (`NR7101-ESIM-PLAYBOOK.md` §5, conwrt #977).

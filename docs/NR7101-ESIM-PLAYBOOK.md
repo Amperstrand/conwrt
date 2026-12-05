@@ -103,14 +103,18 @@ cat <&3 & exec cat >&3`) that owns the modem AT tty directly.
   **removal in lpac 3.0** (estkme-group/lpac#479); the maintainers are actively
   hardening `at_csim` (#482, #471, #468). The AT-only static build carries both.
 - **The proof is on `at_csim`**: the production install this playbook documents
-  (7823 B IDEMIA BPP, install `code:0`) ran on it. A replication using `at`
-  for the same install **failed at `loadBoundProfilePackage` with
-  `unknown,unknown`** — the `at` driver sends each 255-byte STORE DATA block as
-  a ~530-character `AT+CGLA` line, and the RG502Q's CGLA path is not the
-  verified carrier for those blocks. **`at` passes reads** (`chip info`,
+  (7823 B IDEMIA BPP, install `code:0`) ran on it. A replication on `at` failed
+  at `loadBoundProfilePackage` with `unknown,unknown`, and until 2026-12-04 this
+  page read that as the `at` driver's ~530-character `AT+CGLA` line failing on
+  the RG502Q. **Withdrawn.** No status word was captured in that run, so its
+  cause is not known (conwrt #919, 2026-12-04). The same unit had already
+  carried a real load 29 APDUs deep on `at`, `9000` on every block, and on the
+  bench unit both drivers read at the same speed (`chip info`: 0.129 s on
+  `at_csim`, 0.119 s on `at`). `at_csim` is the rule for the reason above, not
+  because `at` was shown to fail. **`at` passes reads** (`chip info`,
   `profile list`) — which proves nothing about the load. The long-block
-  behavior of `at` on this modem is unverified; treat it as the legacy/demo
-  fallback only.
+  behavior of `at` on this modem is unverified here; treat it as the
+  legacy/demo fallback only.
 - The public harness (`tools/nadanada/`) already hardcodes `at_csim`.
 
 Why this beats the alternatives:
@@ -193,9 +197,11 @@ unit-level evidence lives in the operator's private bench repo):
    return**: failures BEFORE the BPP fetch leave the code fully usable;
    failures after it should be assumed spent (live evidence both directions).
 3. **The eUICC channel-wedge (SW=6A81)** — leaked logical channels from
-   AT-timeout'd sessions block both the AT and QMI paths and survive warm
-   reboots. Recovery: the SIM slot toggle (slot 2 → 45 s → slot 1; the card
-   cold re-powers and re-registers in ~60 s).
+   sessions that died after their MANAGE CHANNEL open (AT-timeout'd, starved
+   or killed) block both the AT and QMI paths and survive warm reboots.
+   Recovery: close each leaked channel on the basic channel
+   (`AT+CSIM=10,"0070800NN00"`, 2026-12-04) or the SIM slot toggle (slot 2 → 45 s →
+   slot 1; the card cold re-powers and re-registers in ~60 s).
 4. **`lpac notification process` needs `-r` to REMOVE** — without it the PIR
    is delivered (204) but stays on the card's queue forever (upstream design
    that every operator hits).
@@ -384,8 +390,11 @@ ssh root@<router> 'LPAC_APDU=at_csim LPAC_APDU_AT_HEX=UPPER \
 
 - **Settle ≥10 s between lpac invocations** (back-to-back sessions on the
   modem tty flake — the channel-open AT-timeout class, hit repeatedly).
+- **Never run lpac in a loop against the AT port** — on a unit that runs
+  wwand, lpac shares it (§5, "ONE reader per AT port"); a loop is how the
+  bench locked its own card for 15 minutes on 2026-12-04.
 - **A failed cheap read with `SW=6A81` or a silent AT port = the channel
-  wedge** — recover BEFORE proceeding (the ladder, §5).
+  wedge** — recover BEFORE proceeding (the ladder, §5; rung 1 first).
 
 ### 2. The purchase (nadanada, no KYC, Lightning)
 
@@ -426,8 +435,18 @@ reboot                            # the enable leaves the modem's USIM session s
 
 ### 5. The recovery ladder (the wedge classes, proven)
 
-1. `AT+CCHC=<n>` — close an orphaned logical channel (the targeted fix;
-   the signature: `AT+CCHO` → plain ERROR while latched)
+1. **Close the leaked channel on the basic channel** — the targeted fix, and
+   the one that needs no uqmi: `AT+CSIM=10,"0070800NN00"` (MANAGE CHANNEL close,
+   `NN` = the channel id, two hex digits). 2026-12-04: after two leaked
+   channels the lines for `03` and `02` were written to the port, and the
+   next session, seconds later, opened channel 2 where every open had failed
+   with `6A81` for 15 minutes. The card's answers to those lines were not
+   captured (the reader competed for the same port), so the recovery is known
+   by what followed, not by a `9000`. `AT+CCHC=<n>` is the same close in AT
+   form where the modem has it; on this modem `AT+CCHO`/`AT+CCHC` are
+   disabled (2026-10-24). **Close only the ids lpac opened** (they are in
+   that run's `[APDU]` trace): a channel someone else holds is not yours to
+   close.
 2. `wwandctl reattach` — QMI detach/re-attach (no full reset)
 3. Router `reboot` — clears the modem's UIM state, NOT the card's channel state
 4. **The SIM slot toggle** — the full recovery: `uci set
@@ -451,6 +470,34 @@ check. G3's cold re-power is uqmi too: on a wwand unit the documented re-power
 is rung 4, and the provisioner stops before the paid step
 (`NADANADA_SKIP_REPOWER=1` says the toggle was done).
 
+**ONE reader per AT port (#977).** On a unit that runs wwand, lpac is the
+second reader by design: `ubus call wwand status` reports `at_tty:
+/dev/ttyUSB2`, the port lpac opens, and the daemon polls it every 60 s. A
+session that overlaps a poll gets no echo and no answer for its whole
+deadline (`AT command timeout (30000 ms)`: 2 of 65 back-to-back reads at
+5–6 s spacing on 2026-12-04; the next session is always fine). If the starved
+session had already sent its MANAGE CHANNEL open, **it leaks that channel**
+(rung 1): the next session opens one id higher, so the open had reached the
+card while its reply never reached lpac. Two leaks and every open answers
+`6A81`. On such a unit:
+
+- 10–15 s between sessions, and never lpac in a loop — a retry loop, or a
+  watchdog that restarts it.
+- no third reader either: a second lpac, a raw `AT` probe.
+- after a session that starved or was killed: run one cheap read with
+  `LPAC_APDU_DEBUG=1`. A higher channel id than the session before means a
+  leak; rung 1.
+- for a paid download the session is longer than a read, so the chance of
+  overlapping a poll is about its length in seconds over 60. Stop the daemon
+  for the install window (`/etc/init.d/wwand stop`, start it again after;
+  the relay carries the HTTP, so the unit's own uplink is not needed for the
+  install). That is the logical fix, **not live-verified here** — or do not
+  run the paid step on that unit until it is.
+- the daemon's ubus surface has no pause or lock, and there is no passive
+  way to see a poll from outside (`fdinfo` `pos` does not move for the tty;
+  `logread` has no per-poll line). The race-free path is lpac sending APDUs
+  through wwand (`modem_apdu`), which is not built.
+
 ### The line's real capacity (2026-11-30, measured)
 
 A single-stream speedtest on this line reads ~2 Mbps — **that is a
@@ -464,8 +511,11 @@ MTU 1388 (the QMAP overhead).
 
 ### Where the evidence lives (all public)
 
-- conwrt #919 (the unblock thread), #896 (the cancel-semantics
-  reconciliation), #912 (the wedge classes + the recovery ladder), #866/
+- conwrt #919 (the unblock thread; the 2026-12-04 corrections comment),
+  #896 (the cancel-semantics reconciliation), #912 (the wedge classes + the
+  recovery ladder; its "card/session-state wedge" reading of `6985` is
+  withdrawn, see `nr7101/OFFLINE-BPP-REPLAY.md`), #970 and #977 (one reader
+  per control device: QMI and AT), #866/
   #865/#862 (the lpac bug closures), #921 (the mbedTLS/ECDSA species
   finding), #923 (the ubus IMEI path)
 - The fork's release notes (this build's exact contents)
