@@ -13,6 +13,10 @@ usage: dev_session_ledger.py drop LEDGER key value
        dev_session_ledger.py note LEDGER session key=value [key=value ...]
            rewrites the one row of that session, compact; an empty value
            removes the key; prints the row
+       dev_session_ledger.py get LEDGER key value field
+           prints the field of the one row whose key holds the value: exit 0,
+           3 when no row does, 2 when more than one does, 1 when the ledger
+           cannot be read
 """
 from __future__ import annotations
 
@@ -64,6 +68,23 @@ def drop(path: Path, key: str, value: str) -> int:
     return len(lines) - len(kept)
 
 
+def get(path: Path, key: str, value: str, field: str) -> tuple[int, str]:
+    """One field of the one row whose key holds the value: (exit, text).
+
+    Exit 0 and the field (empty where the row has none) for exactly one row,
+    3 for none, 2 for several: which of them is meant is not the tool's to
+    guess. A missing ledger has no rows."""
+    if not path.exists():
+        return 3, ""
+    rows = [row for _, row in _lines(path) if row is not None and row.get(key) == value]
+    if not rows:
+        return 3, ""
+    if len(rows) > 1:
+        raise LedgerError(f"{len(rows)} ledger rows for {key} '{value}': expected one")
+    found = rows[0].get(field)
+    return 0, "" if found is None else str(found)
+
+
 def note(path: Path, session: str, changes: list[tuple[str, str]]) -> dict:
     """Rewrites the one row of a session, compact, in its place. An empty value removes the key."""
     if not path.exists():
@@ -88,6 +109,14 @@ def main(argv: list[str]) -> int:
     if len(argv) == 4 and argv[0] == "drop":
         print(drop(Path(argv[1]), argv[2], argv[3]))
         return 0
+    if len(argv) == 5 and argv[0] == "get":
+        try:
+            code, text = get(Path(argv[1]), argv[2], argv[3], argv[4])
+        except LedgerError as e:
+            print(f"dev_session_ledger: {e}", file=sys.stderr)
+            return 2
+        print(text)
+        return code
     if len(argv) >= 3 and argv[0] == "note":
         changes: list[tuple[str, str]] = []
         for arg in argv[3:]:

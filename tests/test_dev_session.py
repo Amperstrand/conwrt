@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -314,6 +315,24 @@ def test_stop_refuses_a_lane_whose_rows_disagree_and_touches_nothing(lab):
     assert lab.lane("t").exists()
     assert len(lab.ledger.read_text().splitlines()) == 2
 
+def test_stop_stands_on_the_default_path_where_the_row_names_no_place(lab):
+    """A row without a worktree field is still a claim: the lane is where `start`
+    puts it (#999)."""
+    lab.start("k")
+    lab.ledger.write_text(json.dumps({"session": "k", "ports": ""}) + "\n")
+    r = lab.run("stop", "k")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not lab.lane("k").exists() and "k" not in lab.sessions()
+
+def test_stop_finds_a_lane_nobody_claimed_at_the_default_path(lab):
+    """No row at all (removed by hand): the default path is the only place left."""
+    lab.start("k")
+    lab.ledger.write_text("")
+    r = lab.run("stop", "k")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "ledger: no row for 'k' was there" in r.stdout
+    assert not lab.lane("k").exists()
+
 def test_stop_runs_from_inside_the_lane_it_stops(lab):
     """The invocation AGENTS.md documents. Removing the lane took the ledger
     helper with it, the row then stayed behind, and the exit was 1 (#999)."""
@@ -417,3 +436,40 @@ def test_note_leaves_a_line_that_is_not_json_where_it_is(tmp_path):
     assert row["pr"] == "7" and row["session"] == "a"
     lines = path.read_text().splitlines()
     assert lines[0] == "not json" and json.loads(lines[1]) == row
+
+
+def test_get_reads_one_field_of_the_one_row(tmp_path):
+    """`stop` asks the row where the lane is; `sweep` asks what a lane is called."""
+    path = tmp_path / "active-sessions.jsonl"
+    compact = '{"session":"a","worktree":"/p/conwrt-a","ports":""}'
+    spaced = json.dumps({"session": "b", "worktree": "/p/conwrt-b", "ports": ""})
+    path.write_text("\n".join([compact, spaced, "not json", ""]) + "\n")
+    assert ledger.get(path, "session", "a", "worktree") == (0, "/p/conwrt-a")
+    assert ledger.get(path, "worktree", "/p/conwrt-b", "session") == (0, "b")
+    assert ledger.get(path, "session", "a", "pr") == (0, "")  # the row has no such field
+    assert ledger.get(path, "session", "nobody", "worktree") == (3, "")
+    assert ledger.get(tmp_path / "no-such-ledger", "session", "a", "worktree") == (3, "")
+    with pytest.raises(ledger.LedgerError, match="2 ledger rows for ports"):
+        ledger.get(path, "ports", "", "session")
+
+
+def test_get_from_the_command_line_returns_which_of_the_three_it_is(tmp_path):
+    """The exit status is what the shell keys on: 0 the row, 3 no row, 2 several."""
+    path = tmp_path / "active-sessions.jsonl"
+
+    def get(key: str, value: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(SCRIPTS / "dev_session_ledger.py"), "get", str(path), key, value, "worktree"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    assert get("session", "a").returncode == 3  # no ledger yet
+    path.write_text('{"session":"a","worktree":"/p/conwrt-a"}\n')
+    r = get("session", "a")
+    assert (r.returncode, r.stdout) == (0, "/p/conwrt-a\n")
+    with path.open("a") as f:
+        f.write('{"session":"a","worktree":"/p/other"}\n')
+    r = get("session", "a")
+    assert r.returncode == 2 and "2 ledger rows for session 'a'" in r.stderr
