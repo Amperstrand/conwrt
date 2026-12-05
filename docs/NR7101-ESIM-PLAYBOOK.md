@@ -541,3 +541,110 @@ modem family (the QMAP/rmnet offload bypasses them; wwand's context monitor
 latches its netdev fallback — see its source comments). Do not build an
 accounting flow on them; the QMAP parent (B′) is the closest-to-modem ledger
 that counts.
+
+## The daemon-stop window as a command (`tools/nadanada/wwand-window.sh`, 2026-12-05)
+
+This supersedes two things in §5: the advice to "stop the daemon for the
+install window … **not live-verified here**", and the hand-run form of the
+recipe (`setsid sh -c 'sleep 240; /etc/init.d/wwand start' &`, cancelled by
+its PID). Both are true as far as they go. The window is live-verified, and
+the script is the same recipe with the parts a hand-run leaves to memory
+made into checks.
+
+Nothing is installed on the unit. The script is streamed, one command per
+ssh call:
+
+```
+ssh root@<unit> 'sh -s -- open X1 480'  < tools/nadanada/wwand-window.sh
+#   the card session, inside the window (a relay on the LAN carries its HTTP)
+ssh root@<unit> 'sh -s -- close X1'     < tools/nadanada/wwand-window.sh
+```
+
+- **`open <tag> <240|480|600>`** arms a deadman first — a process group of
+  its own that runs `/etc/init.d/wwand start` when the limit passes — and
+  stops the daemon only once everything it checks holds: every modem READY,
+  every context CONNECTED, the port it watches being the daemon's own
+  `at_tty`, and the port held by the daemon and nothing else. The cellular
+  line is down from here.
+- **`close <tag>`** starts the daemon and ends only when it has proven three
+  things: every modem READY, the same contexts CONNECTED as before the
+  window, and the port held by the daemon and nothing else. Then, and only
+  then, is the deadman cancelled — as a process group, and its group proven
+  empty.
+- **`status [<tag>]`** reads only: the window file, the modem, the line, who
+  holds the port, and the deadman: `armed`, `fired` or `gone`.
+
+What it refuses, and why each refusal is the safe side:
+
+| Situation | What it does |
+|---|---|
+| A session still holds the port at `close` | Starts nothing, names the holder, leaves the deadman armed: the daemon comes back by itself when the limit passes |
+| A second `open` while a window is open | Refuses |
+| The line is down, or a modem is not READY, at `open` | Refuses: `close` could not prove the line came back |
+| Someone other than the daemon holds the port | Refuses and names it; stops nothing |
+| The holder scan sees no file descriptor at all | Refuses: unknown is never free |
+| The daemon does not let go of the port within 45 s | Starts it again; cancels the deadman only once the daemon holds the port |
+| The line is not back at `close` | Fails, keeps the window file, leaves the deadman armed |
+| The deadman had already fired | Says so, also while its start is still running: a session that ran under the restarted daemon may have lost replies — check its result before trusting it |
+
+What it costs: about 10 s of line down when nothing else happens in between
+(the port is free when `stop` returns; the daemon is READY 5 s after
+`start`, the line a second later — NR7101, 2026-12-05). The card keeps its
+state across the stop and the start. The LAN is not affected, and management
+over it keeps working inside the window. A session that needs the unit's own
+uplink does not fit in the window; one that talks to a relay on the LAN does.
+
+Limits to know. One window at a time. The limit is one of three fixed
+values, so that a typo cannot choose one shorter than the session. The
+window file, the deadman's pid file and the log (`/tmp/wwand-window.*`) live
+in RAM: a reboot clears them, and starts the daemon as it always does. The
+script watches one AT port (`NADANADA_AT_DEVICE`, `/dev/ttyUSB2` by default)
+and refuses when it is not the daemon's `at_tty`: a modem whose port is
+elsewhere needs the variable set.
+
+Why the deadman is a process group, and other things the unit taught
+(the tests pin each):
+
+- On the unit a deadman is two processes, a shell and its `sleep`. Killing
+  the shell by PID, which is all a hand-run recipe does, leaves the sleep.
+- BusyBox's builtin `kill` refuses `--` in `kill -TERM -- -PGID` ("invalid
+  number") and leaves the group alone; dash refuses it too. The form that
+  works on BusyBox ash, dash and bash is `kill -TERM -PGID`.
+- ash runs the last command of a `sh -c` string by exec-ing it. A deadman
+  body that ends in the sleep, or in the init script, stops being a shell,
+  and its command line — the marker that tells it from any later process
+  with the same pid — is gone. The body ends in a builtin.
+- `sh` reads its script from stdin here, so nothing in the script may read
+  stdin: every external command gets `</dev/null`.
+- A scan for `/usr/sbin/wwand` over `/proc/*/cmdline` finds itself under
+  ash: the pattern is on the grep's own command line, and the grep's own
+  entry is among the files it reads. Written `[/]usr/sbin/wwand`, the
+  pattern does not match its own text.
+- `jsonfilter` takes `@.modems[*].state` and the other wildcard forms on
+  this unit; BusyBox `sleep` takes whole seconds only.
+- "Fired" is a fact the deadman writes into the window file when its limit
+  passes, and `close` and `status` read it from there. The first version
+  concluded it from the deadman being gone plus a line in the log, so a
+  close that arrived while the deadman was still running its start was told
+  "cancelled", without the warning. CI taught that one, with a flaky test on
+  a runner slower than the host the suite was written on.
+
+How it was verified. A hardware-free suite (`tests/test_wwand_window.py`)
+runs the real script against a fake unit — stub `ubus`, `jsonfilter`, init
+script and `sleep`, a fake `/proc` — under `sh`, and where the shell matters
+under `busybox sh`, which is the unit's shell family. The deadman in those
+tests is a real process group on the host. On a unit that runs wwand
+(2026-12-05) two cycles ran with no card command inside: a plain
+`open`/`close`, and one where the daemon was started by hand before `close`.
+Both were read back independently of the tool's own words: the new daemon
+the sole holder of the AT port, modem READY, context CONNECTED, no process
+of the deadman left, the line passing traffic. A third cycle let the deadman
+fire for real (limit 240 s, nothing inside the window): it started the daemon
+by itself, `status` said `deadman=fired`, and `close` took the path it takes
+when the daemon is already back. Read back the same way. The refusal paths
+have the suite for evidence, not the unit.
+
+Relationship to the gates (#987): `at_owners` answers the same question this
+script asks before it stops anything — who holds the port — and the gates
+refuse lpac beside a holder. This script is how the holder is moved out of
+the way for a session, and moved back.
