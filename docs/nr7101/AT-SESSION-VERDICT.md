@@ -118,9 +118,10 @@ driver starts, which is why the tool prints `+14.12ms`: that far into the
 session.
 
 Read as a decimal fraction, the same stamp says 141 ms, and every session's
-times run backwards. That wrong reading is easy to make: it is in the second
-look on conwrt#977 ("0.14–0.30 s into its session"). "What it found" below
-has the corrected numbers.
+times run backwards. That wrong reading is easy to make. The second look on
+conwrt#977 states the rule and then gives "0.14–0.30 s into its session" for
+its four starved commands; by the rule they are 1.2 ms, 14.1 ms, 30.0 ms and
+138.8 ms. "What it found" below has them.
 
 ## What a starved command looks like
 
@@ -179,23 +180,31 @@ of the profiles. Its output stays private.
 
 ## What it found on 2026-12-05
 
-Of the sessions kept as evidence from 2026-12-04 and 2026-12-05, the eight
-that starved and carry debug stamps all starved at the start:
+Of the sessions kept as evidence from 2026-12-04 and 2026-12-05, nine lost
+a reply with no line reaching lpac, and all nine carry debug stamps. By the
+first command each lost:
 
-| What went unanswered | Sessions |
-|---|---|
-| The plain `AT` (the first thing lpac sends) | 2 |
-| MANAGE CHANNEL open | 4 |
-| SELECT ISD-R | 2 |
+| What went unanswered | Sessions | Where it went out |
+|---|---|---|
+| The plain `AT`, the first thing lpac sends | 3 | 1.1 ms to 1.2 ms |
+| MANAGE CHANNEL open, the third command | 2 | 7.0 ms and 9.8 ms |
+| SELECT ISD-R, the fourth command | 2 | 13.9 ms and 14.1 ms |
+| GET RESPONSE, the sixth command | 2 | 30.0 ms and 138.8 ms |
 
-Each went out **1.1 ms to 14 ms into its session**. The one later loss is a
-channel close 3.0 s in, after a 3 s wait, in a session whose SELECT had
-starved right before it.
+One session lost a second reply as well: its channel close, 3.0 s in, after
+a 3 s wait, in a session whose SELECT had starved right before it.
 
-So a loss is not spread over a session. It happens where the port has just
-got a new writer, at the first, second or third thing sent. Why there, and
-not later, is not known; the second look on conwrt#977 proved the mechanism
-for one reply, not the timing. Any explanation has to start with these
+Not counted: five runs of 2026-12-04 on a unit with no card seated. There
+the modem answered the open with `+CME ERROR: 0` and lpac's driver ran on to
+its deadline (conwrt#967). Lines reached lpac; nothing was lost.
+
+So seven of the nine losses came in the first 15 ms, among the first four
+commands of the session, and two came later: each the first GET RESPONSE of
+its session. A loss favours the start of a session, where the port has just
+got a new writer, and is not confined to it. Why it favours the start, and
+why those two did not wait for it, is not known. The second look on
+conwrt#977 proved the mechanism for three of the nine (their replies are in
+the daemon's log), not the timing. Any explanation has to start with these
 numbers.
 
 ## How it was verified
