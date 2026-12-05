@@ -137,10 +137,34 @@ def check_bundle_loaded(
     result is rejected as unmeasurable.
     """
     if driver_preload_rc is None:
+        # The LD_PRELOAD path was not used. That is legitimate when the caller
+        # measured the closure a different, sound way — `ldd` on the driver does
+        # report unresolved sonames, and unlike LD_PRELOAD it CAN report failure
+        # on this image (busybox re-execs; musl-ld ignores LD_PRELOAD, so a bogus
+        # .so also returns 0). Require the ldd measurement to be present, and
+        # keep refusing when neither measurement exists.
+        if binary_runs is None and missing_sonames is None:
+            return GateResult(
+                "bundle",
+                False,
+                "driver load not measured (neither LD_PRELOAD nor ldd produced a result)",
+            )
+        if binary_runs is None:
+            return GateResult(
+                "bundle", False, "lpac binary not exercised — build may still be unloadable"
+            )
+        if not binary_runs:
+            return GateResult("bundle", False, "lpac binary fails to run")
+        if missing_sonames is None:
+            return GateResult("bundle", False, "dependency closure not measured")
+        if missing_sonames:
+            return GateResult(
+                "bundle",
+                False,
+                "unresolved sonames: " + ", ".join(sorted(set(missing_sonames))),
+            )
         return GateResult(
-            "bundle",
-            False,
-            "driver load not measured (LD_PRELOAD=<driver> /bin/true)",
+            "bundle", True, "binary runs, ldd closure complete (0 unresolved sonames)"
         )
     if not preload_is_discriminating:
         return GateResult(

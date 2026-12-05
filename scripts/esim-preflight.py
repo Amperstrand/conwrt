@@ -77,46 +77,89 @@ def gather(host: str, lpac_root: str, code_file: str | None, dp_address: str | N
         if os.environ.get(key):
             env_present[key] = os.environ[key]
 
-    # 3. Bundle. Two measurements, because "the driver preloaded" is not
-    # evidence: on musl, LD_PRELOAD of a MISSING file also returns 0. First prove
-    # the mechanism can report a failure (positive control), then run the binary.
-    lib = f"{lpac_root}/lib/lpac/lib"
-    drv = f"{lpac_root}/lib/lpac/driver/driver_http_curl.so"
-    binp = f"{lpac_root}/bin/lpac"
-    probe = ssh(
-        host,
-        f"LD_PRELOAD=/nonexistent/control.so /bin/true >/dev/null 2>&1; "
-        f"echo control_rc=$?; "
-        f"echo ---; "
-        f"LD_LIBRARY_PATH={lib} LD_PRELOAD={drv} /bin/true >/dev/null 2>&1; "
-        f"echo preload_rc=$?; "
-        f"echo ---; "
-        f"LD_LIBRARY_PATH={lib} {binp} version 2>&1; "
-        f"echo binary_rc=$?; "
-        f"echo ---; "
-        f"LD_LIBRARY_PATH={lib} ldd {drv} 2>&1; echo ldd_rc=$?",
-    )
-    # Never salvage plausible stdout from a failed SSH measurement.
+    # 3. Bundle closure.
+    #
+    # TWO traps here, both measured on the unit:
+    #
+    #  a) LD_PRELOAD is unusable as the check. On this image /bin/true is
+    #     busybox (re-execs) and musl-ld ignores LD_PRELOAD, so preloading a
+    #     NONEXISTENT file also returns 0. A check that cannot report failure
+    #     is not a check. Measured: bogus .so -> rc 0.
+    #  b) The bundle layout is not fixed. The converge release is
+    #     <root>/lib/lpac/{lib,driver}; the deployed unit is <root>/{lib,driver}.
+    #     Assuming one made every path miss and looked like a missing driver.
+    #
+    # `ldd` on the curl driver is authoritative and DOES report unresolved
+    # sonames, so that is the measurement. Probe both layouts, use whichever
+    # exists.
+    # Binary location varies too: the converge bundle ships <root>/bin/lpac,
+    # while a deployed unit has the binary on PATH (/usr/bin/lpac) with the
+    # driver tree at <root>. Try both rather than assume one.
+    candidates = [
+        (f"{lpac_root}/lib", f"{lpac_root}/driver/driver_http_curl.so",
+         f"{lpac_root}/bin/lpac"),
+        (f"{lpac_root}/lib/lpac/lib", f"{lpac_root}/lib/lpac/driver/driver_http_curl.so",
+         f"{lpac_root}/bin/lpac"),
+        (f"{lpac_root}/lib", f"{lpac_root}/driver/driver_http_curl.so", "lpac"),
+    ]
+    probe_lines = []
+    for i, (lib, drv, binp) in enumerate(candidates):
+        probe_lines.append(
+            f"if [ -f {drv} ]; then "
+            f"LD_LIBRARY_PATH={lib} {binp} version >/dev/null 2>&1; echo layout{i}_binary_rc=$?; "
+            # ldd's OWN status must be captured. Do not pipe it through grep:
+            # `grep -c` returns 1 when the count is zero, which would report a
+            # clean closure as a failed measurement.
+            f"LD_LIBRARY_PATH={lib} ldd {drv} >/tmp/.ldd{i} 2>&1; echo layout{i}_ldd_rc=$?; "
+            f"cat /tmp/.ldd{i}; "
+            f"echo layout{i}_drv={drv}; "
+            f"fi"
+        )
+    probe = ssh(host, "; ".join(probe_lines), timeout=60)
     out = probe[1] if probe[0] == 0 else ""
 
     def _int(pat: str) -> int | None:
         matches = re.findall(pat, out, re.MULTILINE)
         return int(matches[0]) if len(matches) == 1 else None
 
-    control_rc = _int(r"^control_rc=(\d+)$")
-    preload_rc = _int(r"^preload_rc=(\d+)$")
-    discriminating = control_rc is not None and control_rc != 0
-    binary_rc = _int(r"^binary_rc=(\d+)$")
-    binary_runs = None if binary_rc is None else binary_rc == 0
-    ldd_rc = _int(r"^ldd_rc=(\d+)$")
-    sonames = [] if ldd_rc == 0 else None
-    if sonames is not None:
-        for line in out.splitlines():
-            if " not found" in line:
-                sonames.append(line.split("=>")[0].strip())
+    # Pick a layout where the BINARY EXISTS as well as the driver. Keying on
+    # the driver alone selected layout0, whose bin/lpac does not exist on a
+    # deployed unit (rc=127), and reported "binary fails to run" for a perfectly
+    # good install.
+    layout = None
+    for i in range(len(candidates)):
+        if f"layout{i}_ldd_rc=" not in out:
+            continue
+        brc_i = re.findall(rf"^layout{i}_binary_rc=(\d+)$", out, re.MULTILINE)
+        if brc_i and int(brc_i[0]) == 127:
+            continue  # binary absent in this layout; try the next
+        layout = i
+        break
 
+    if layout is None:
+        binary_runs = None
+        sonames = None
+    else:
+        brc = _int(rf"^layout{layout}_binary_rc=(\d+)$")
+        binary_runs = None if brc is None else brc == 0
+        lrc = _int(rf"^layout{layout}_ldd_rc=(\d+)$")
+        sonames = [] if lrc == 0 else None
+        if sonames is not None:
+            for line in out.splitlines():
+                if " not found" in line:
+                    sonames.append(line.split("=>")[0].strip())
+
+    # The preload path was deliberately NOT used, so the gate is told the truth
+    # rather than being handed an unmeasurable rc=0.
+    preload_rc = None
+    discriminating = False
+
+    # `uqmi --help` exits 1 on stock BusyBox even though it prints the full usage.
+    # Discarding the output on a non-zero rc made this check report every verb as
+    # missing — a false FAIL on a capability the unit demonstrably has (the cold
+    # reset was proven working on this exact unit). Judge the TEXT, not the rc.
     help_rc, help_text = ssh(host, "uqmi --help 2>&1")
-    if help_rc != 0:
+    if not help_text.strip():
         help_text = ""
 
     # External G3 files are untrusted, reusable and not bound to target/boot/
