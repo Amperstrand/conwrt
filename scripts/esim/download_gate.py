@@ -252,6 +252,7 @@ def evaluate_download_gate(
     sim_state_powered_off: str | None,
     sim_state_after: str | None,
     uqmi_help: str,
+    evidence_blockers: list[str] | None = None,
 ) -> GateReport:
     """Full pre-flight for a paid download. Callers must call ``require()``."""
     report = GateReport()
@@ -269,5 +270,15 @@ def evaluate_download_gate(
         report.results.append(check_gate_verb_exists(uqmi_help, verb))
     report.results.append(
         check_cold_reset(sim_state_before, sim_state_powered_off, sim_state_after)
+    )
+    # Evidence that could not be BOUND to this unit/boot/attempt is a blocker in
+    # its own right, even when the payloads look right.
+    report.results.append(
+        GateResult(
+            "cold_reset_evidence",
+            not evidence_blockers,
+            "; ".join(evidence_blockers) if evidence_blockers
+            else "evidence bound to this unit, boot and attempt",
+        )
     )
     return report

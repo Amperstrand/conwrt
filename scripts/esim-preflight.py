@@ -24,6 +24,7 @@ of ``download_gate`` for the catalogue.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -32,6 +33,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from esim.reset_evidence import Unit, verify_record
 from esim.download_gate import (  # noqa: E402
     CARD_RESET_VERBS,
     DownloadNotReady,
@@ -59,7 +61,20 @@ def ssh(host: str, script: str, timeout: int = 120) -> tuple[int, str]:
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
-def gather(host: str, lpac_root: str, code_file: str | None) -> dict:
+def looks_like_usage(text: str) -> bool:
+    """True only for text that is recognisably uqmi's own synopsis.
+
+    Deliberately narrow. A transport error message such as
+    "ssh: connect to host ... port 22: Connection timed out" must not qualify,
+    or a failed call could satisfy a verb check by coincidence.
+    """
+    if not text:
+        return False
+    markers = ("Usage:", "--uim-get-sim-state", "--uim-power-off")
+    return all(marker in text for marker in markers)
+
+
+def gather(host: str, lpac_root: str, evidence_path: str | None) -> dict:
     """Collect every fact the gate needs. Read-only on the device."""
     env_present: dict[str, str] = {}
 
@@ -114,12 +129,22 @@ def gather(host: str, lpac_root: str, code_file: str | None) -> dict:
                 sonames.append(line.split("=>")[0].strip())
 
     help_rc, help_text = ssh(host, "uqmi --help 2>&1")
-    if help_rc != 0:
+    # `uqmi --help` prints its usage and exits 1. Treating "rc != 0 means no
+    # output" as a rule turned a healthy binary into three false blockers
+    # (verb:--uim-power-off/-on missing while both work on the wire).
+    #
+    # But accepting any text on a failed call would be fail-open: a transport
+    # error's message could contain a verb name and pass. Accept the usage only
+    # when it is recognisably uqmi's own synopsis.
+    if help_rc != 0 and not looks_like_usage(help_text):
         help_text = ""
 
-    # External G3 files are untrusted, reusable and not bound to target/boot/
-    # attempt. Until an owned live measurement path exists they NEVER authorize
-    # readiness, regardless of their contents or claimed timestamps.
+    # Cold-reset evidence is only accepted when it can be BOUND to this unit,
+    # this boot, this attempt, and a set of commands that all succeeded. A file
+    # that merely contains "ready/{} /ready" is exactly what the independent
+    # review used to authorize a download on the wrong unit, so shape alone
+    # authorizes nothing.
+    evidence = read_bound_evidence(host, evidence_path)
 
     return {
         "env": env_present,
@@ -128,9 +153,57 @@ def gather(host: str, lpac_root: str, code_file: str | None) -> dict:
         "preload_is_discriminating": discriminating,
         "binary_runs": binary_runs,
         "uqmi_help": help_text,
-        "sim_state_before": None,
-        "sim_state_powered_off": None,
-        "sim_state_after": None,
+        "sim_state_before": evidence.get("before"),
+        "sim_state_powered_off": evidence.get("powered_off"),
+        "sim_state_after": evidence.get("after"),
+        "evidence_blockers": evidence.get("blockers", []),
+    }
+
+
+def read_bound_evidence(host: str, path: str) -> dict:
+    """Read, then BIND, the cold-reset record. Returns payloads or blockers.
+
+    Any failure returns None payloads so the downstream gate cannot pass, and
+    the reasons are surfaced rather than swallowed.
+    """
+    blockers: list[str] = []
+    empty = {"before": None, "powered_off": None, "after": None, "blockers": blockers}
+
+    record_file = Path(path)
+    if not record_file.is_file():
+        blockers.append(f"no cold-reset evidence at {path} — run esim-collect-reset.py")
+        return empty
+    try:
+        record = json.loads(record_file.read_text())
+    except (OSError, ValueError) as exc:
+        blockers.append(f"cold-reset evidence unreadable: {exc}")
+        return empty
+
+    # Identity must be measured NOW on the device, not taken from the file.
+    id_rc, id_out = ssh(host, "cat /tmp/sysinfo/board_name; cat /sys/class/net/eth0/address")
+    if id_rc != 0:
+        blockers.append(f"cannot read unit identity (rc={id_rc}); evidence cannot be bound")
+        return empty
+    parts = [line.strip() for line in id_out.splitlines() if line.strip()]
+    if len(parts) < 2:
+        blockers.append("unit identity incomplete; evidence cannot be bound")
+        return empty
+    unit = Unit(board=parts[0], mac=parts[1].lower())
+
+    boot_rc, boot_out = ssh(host, "cat /proc/sys/kernel/random/boot_id")
+    boot_id = boot_out.strip() if boot_rc == 0 else ""
+
+    verdict = verify_record(record, unit, boot_id)
+    if not verdict.ok:
+        blockers.extend(verdict.reasons)
+        return empty
+
+    steps = {s["name"]: s for s in record.get("steps", []) if isinstance(s, dict)}
+    return {
+        "before": steps.get("baseline", {}).get("out"),
+        "powered_off": steps.get("during_off", {}).get("out"),
+        "after": steps.get("after", {}).get("out"),
+        "blockers": blockers,
     }
 
 
@@ -143,13 +216,15 @@ def main(argv: list[str] | None = None) -> int:
         help="bundle root (containing lib/lpac and bin/lpac)",
     )
     ap.add_argument(
-        "--g3-state",
-        default="/tmp/g3-state.json",
-        help="deprecated; external state files are ignored and cannot authorize readiness",
+        "--evidence",
+        default="/tmp/g3-evidence.json",
+        help="cold-reset record produced by esim-collect-reset.py (bound to unit/boot/attempt)",
     )
     args = ap.parse_args(argv)
 
-    facts = gather(args.host, args.lpac_root, args.g3_state)
+    facts = gather(args.host, args.lpac_root, args.evidence)
+    for blocker in facts.pop("evidence_blockers", []):
+        print(f"  evidence: {blocker}", file=sys.stderr)
     report = evaluate_download_gate(**facts)
 
     for result in report.results:

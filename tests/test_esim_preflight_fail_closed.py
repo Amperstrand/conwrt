@@ -14,6 +14,7 @@ preflight = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(preflight)
 READY = '{"card_application_state":"ready"}'
 HELP = "--uim-power-off --uim-power-on"
+BOOT_ID = "6f1c9a2e-1111-2222-3333-444455556666"
 PROBE = "control_rc=1\n---\npreload_rc=0\n---\n1\nbinary_rc=0\n---\nldd_rc=0\n"
 
 
@@ -45,8 +46,14 @@ def collect(monkeypatch, tmp_path):
     state.write_text(json.dumps({"before": READY, "powered_off": "{}", "after": READY,
                                  "timestamp": 0, "host": "other-host"}))
 
-    def run(probe=(0, PROBE), help_result=(0, HELP)):
-        replies = iter([probe, help_result])
+    # Identity and boot id are read AFTER the probe/help calls, so they are part
+    # of the same scripted sequence. A failed identity read must block, which is
+    # why it is a reply and not a fixture constant.
+    ident = (0, "zyxel,nr7101\nd4:1a:d1:d2:1a:78")
+    boot = (0, BOOT_ID)
+
+    def run(probe=(0, PROBE), help_result=(0, HELP), identity=ident, boot_id=boot):
+        replies = iter([probe, help_result, identity, boot_id])
         monkeypatch.setattr(preflight, "ssh", lambda *a, **kw: next(replies))
         return preflight.gather("target.invalid", "/opt/lpac", str(state))
     return run
@@ -71,7 +78,81 @@ def test_missing_or_failed_probe_status_blocks_bundle(collect, probe):
     assert "bundle" in {r.name for r in report.blockers}
 
 
-def test_external_g3_json_never_authorizes_readiness(collect):
+def test_shape_only_g3_json_never_authorizes_readiness(collect):
+    """The review's replay: a file full of correct-looking payloads.
+
+    It has no digest, no unit binding, no boot binding and no per-step status,
+    so it cannot authorize anything — the payloads are discarded and the
+    reasons surface as a blocker.
+    """
     facts = collect()
     assert facts["sim_state_before"] is None
-    assert not evaluate_download_gate(**facts).ok
+    assert facts["evidence_blockers"], "rejection must say why"
+    report = evaluate_download_gate(**facts)
+    assert not report.ok
+    assert "cold_reset_evidence" in {r.name for r in report.blockers}
+
+
+def test_evidence_from_another_unit_blocks(collect, tmp_path, monkeypatch):
+    """Even a well-formed record from a different box must not authorize."""
+    from esim.reset_evidence import Step, Unit, build_record
+
+    other = build_record(
+        Unit("zyxel,nr7101", "aa:bb:cc:dd:ee:ff"),
+        BOOT_ID,
+        [Step("baseline", 0, READY), Step("power_off", 0, ""),
+         Step("during_off", 0, "{}"), Step("power_on", 0, ""),
+         Step("after", 0, READY)],
+        "attempt-x",
+    )
+    path = tmp_path / "other.json"
+    path.write_text(json.dumps(other))
+    facts = collect()
+    replies = iter([(0, PROBE), (0, HELP),
+                    (0, "zyxel,nr7101\nd4:1a:d1:d2:1a:78"), (0, BOOT_ID)])
+    monkeypatch.setattr(preflight, "ssh", lambda *a, **kw: next(replies))
+    facts = preflight.gather("target.invalid", "/opt/lpac", str(path))
+    assert facts["sim_state_before"] is None
+    assert any("different unit" in b for b in facts["evidence_blockers"])
+
+
+def test_failed_identity_read_blocks_evidence(collect, monkeypatch):
+    """If identity cannot be read, evidence cannot be bound — so it blocks."""
+    facts = collect(identity=(255, ""))
+    assert facts["sim_state_before"] is None
+    assert any("identity" in b for b in facts["evidence_blockers"])
+
+
+# --- uqmi usage detection ------------------------------------------------
+# `uqmi --help` prints its synopsis and exits 1. A blanket "rc != 0 means no
+# output" rule produced three false blockers on a healthy unit; a blanket
+# "accept any text" rule would let a transport error satisfy a verb check.
+
+USAGE = """Usage: uqmi [OPTIONS] COMMAND
+  --uim-get-sim-state:              Get current SIM state
+  --uim-power-off:                  Power off SIM card
+  --uim-power-on:                   Power on SIM card
+"""
+
+
+def test_usage_text_recognised_despite_nonzero_rc():
+    assert preflight.looks_like_usage(USAGE)
+
+
+@pytest.mark.parametrize("bad", [
+    "",
+    "ssh: connect to host 192.0.2.1 port 22: Connection timed out",
+    "ash: uqmi: not found",
+    "--uim-power-off: Power off SIM card",              # a fragment, no synopsis
+    "Usage: uqmi [OPTIONS] COMMAND\n--uim-power-off",    # missing the state verb
+])
+def test_non_usage_text_is_rejected(bad):
+    assert not preflight.looks_like_usage(bad)
+
+
+def test_transport_error_cannot_satisfy_a_verb_check(collect):
+    """The fail-open direction: an error mentioning a verb must not pass."""
+    facts = collect(help_result=(255, "ssh: connect to host x port 22: timed out"))
+    assert facts["uqmi_help"] == ""
+    report = evaluate_download_gate(**facts)
+    assert "verb:--uim-power-off" in {r.name for r in report.blockers}
