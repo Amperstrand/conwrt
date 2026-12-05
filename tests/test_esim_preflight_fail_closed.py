@@ -52,8 +52,14 @@ def collect(monkeypatch, tmp_path):
     ident = (0, "zyxel,nr7101\nd4:1a:d1:d2:1a:78")
     boot = (0, BOOT_ID)
 
+    # The binary is resolved on the device before the probe; a fixed reply keeps
+    # the ordering explicit.
+    # Resolution order: driver path (2 tries), binary path (1 try), probe,
+    # uqmi help, unit identity, boot id.
+    resolve = [(0, ""), (1, ""), (0, "/usr/bin/esim-lpac")]
+
     def run(probe=(0, PROBE), help_result=(0, HELP), identity=ident, boot_id=boot):
-        replies = iter([probe, help_result, identity, boot_id])
+        replies = iter(resolve + [probe, help_result, identity, boot_id])
         monkeypatch.setattr(preflight, "ssh", lambda *a, **kw: next(replies))
         return preflight.gather("target.invalid", "/opt/lpac", str(state))
     return run
@@ -108,7 +114,7 @@ def test_evidence_from_another_unit_blocks(collect, tmp_path, monkeypatch):
     path = tmp_path / "other.json"
     path.write_text(json.dumps(other))
     facts = collect()
-    replies = iter([(0, PROBE), (0, HELP),
+    replies = iter([(0, ""), (1, ""), (0, "/usr/bin/esim-lpac"), (0, PROBE), (0, HELP),
                     (0, "zyxel,nr7101\nd4:1a:d1:d2:1a:78"), (0, BOOT_ID)])
     monkeypatch.setattr(preflight, "ssh", lambda *a, **kw: next(replies))
     facts = preflight.gather("target.invalid", "/opt/lpac", str(path))

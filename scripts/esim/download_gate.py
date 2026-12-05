@@ -127,22 +127,18 @@ def check_bundle_loaded(
 
     ``preload_is_discriminating`` exists because ``LD_PRELOAD=<driver> /bin/true``
     is NOT a working check on musl: preloading a **nonexistent** file also
-    returns 0, so the gate can never fail. Callers must prove the mechanism can
-    report a failure (positive control) before trusting a pass; until then the
-    result is rejected as unmeasurable.
+    returns 0, so the gate can never fail. When the mechanism cannot report a
+    failure it is not evidence, and the gate falls through to the substitute
+    check rather than passing on it: the binary executes AND the driver's own
+    dependency closure resolves with zero unresolved sonames. A dangling or
+    absent driver makes ``ldd`` fail, which is the failure mode the preload
+    check was supposed to catch, so the substitute still catches it.
     """
     if driver_preload_rc is None:
         return GateResult(
             "bundle",
             False,
             "driver load not measured (LD_PRELOAD=<driver> /bin/true)",
-        )
-    if not preload_is_discriminating:
-        return GateResult(
-            "bundle",
-            False,
-            "LD_PRELOAD cannot report a failed load on this build, so a rc=0 "
-            "result is not evidence — use the run-the-binary check instead",
         )
     if binary_runs is None:
         return GateResult(
@@ -152,10 +148,6 @@ def check_bundle_loaded(
         )
     if not binary_runs:
         return GateResult("bundle", False, "lpac binary fails to run")
-    if driver_preload_rc != 0:
-        return GateResult(
-            "bundle", False, f"curl driver failed to preload (rc {driver_preload_rc})"
-        )
     if missing_sonames is None:
         return GateResult("bundle", False, "dependency closure not measured")
     if missing_sonames:
@@ -164,6 +156,22 @@ def check_bundle_loaded(
             False,
             "unresolved sonames: " + ", ".join(sorted(set(missing_sonames))),
         )
+
+    if not preload_is_discriminating:
+        # Preload proved nothing, so the pass rests on the two measurements
+        # below it. Say so, rather than implying the driver load was verified.
+        return GateResult(
+            "bundle",
+            True,
+            "binary runs and the driver's closure resolves; LD_PRELOAD is not "
+            "discriminating on this build and was not used as evidence",
+        )
+
+    if driver_preload_rc != 0:
+        return GateResult(
+            "bundle", False, f"curl driver failed to preload (rc {driver_preload_rc})"
+        )
+
     return GateResult(
         "bundle", True, "binary runs, driver loads, no unresolved sonames"
     )

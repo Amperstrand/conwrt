@@ -74,6 +74,56 @@ def looks_like_usage(text: str) -> bool:
     return all(marker in text for marker in markers)
 
 
+def find_lpac_paths(host: str, lpac_root: str) -> tuple[str, str]:
+    """Resolve (library dir, curl driver) on the device.
+
+    Two layouts exist in the wild and both must work:
+
+        release tarball:  <root>/lib/lpac/lib     <root>/lib/lpac/driver/...
+        installed unit:   <root>/lib              <root>/driver/...
+
+    Guessing one shape made a healthy unit report "dependency closure not
+    measured", which is the failure mode this whole module exists to avoid:
+    an instrument that reports a problem where there is none. Resolve on the
+    device and fall back to the tarball shape so a genuinely missing driver is
+    still measured (and still fails).
+    """
+    a_lib, a_drv = f"{lpac_root}/lib/lpac/lib", f"{lpac_root}/lib/lpac/driver"
+    b_lib, b_drv = f"{lpac_root}/lib", f"{lpac_root}/driver"
+
+    def exists(path: str) -> bool:
+        rc, out = ssh(host, f"[ -e {path}/driver_http_curl.so ] && echo yes")
+        return rc == 0 and out.strip() == "yes"
+
+    if exists(a_drv):
+        return a_lib, f"{a_drv}/driver_http_curl.so"
+    if exists(b_drv):
+        return b_lib, f"{b_drv}/driver_http_curl.so"
+    # Neither: return the tarball shape so ldd fails loudly rather than passing.
+    return a_lib, f"{a_drv}/driver_http_curl.so"
+
+
+def find_lpac_binary(host: str, lpac_root: str) -> str:
+    """Resolve the lpac binary on the device, or return the default candidate.
+
+    Returns a path that exists and is executable, preferring the bundle layout
+    and falling back to the installer's locations. If nothing is found the
+    default is returned so the probe still measures something real and reports
+    "fails to run" rather than silently passing.
+    """
+    candidates = (
+        f"{lpac_root}/bin/lpac",
+        f"{lpac_root}/usr/bin/lpac",
+        "/usr/bin/esim-lpac",
+        "/usr/bin/lpac",
+        "/opt/pin8/lpac",
+    )
+    quoted = " ".join(candidates)
+    rc, out = ssh(host, f"for f in {quoted}; do [ -x \"$f\" ] && echo \"$f\" && break; done")
+    found = out.strip().splitlines()[0].strip() if rc == 0 and out.strip() else ""
+    return found or f"{lpac_root}/bin/lpac"
+
+
 def gather(host: str, lpac_root: str, evidence_path: str | None) -> dict:
     """Collect every fact the gate needs. Read-only on the device."""
     env_present: dict[str, str] = {}
@@ -93,9 +143,16 @@ def gather(host: str, lpac_root: str, evidence_path: str | None) -> dict:
     # 3. Bundle. Two measurements, because "the driver preloaded" is not
     # evidence: on musl, LD_PRELOAD of a MISSING file also returns 0. First prove
     # the mechanism can report a failure (positive control), then run the binary.
-    lib = f"{lpac_root}/lib/lpac/lib"
-    drv = f"{lpac_root}/lib/lpac/driver/driver_http_curl.so"
-    binp = f"{lpac_root}/bin/lpac"
+    # Layouts differ between the release tarball (usr/lib/lpac/...) and the
+    # installed unit (/usr/lib/lpac/{driver,lib}). Assuming one shape produced
+    # "dependency closure not measured" on a unit whose bundle is healthy, so
+    # both are resolved on the device rather than guessed here.
+    lib, drv = find_lpac_paths(host, lpac_root)
+    # The binary is NOT always at <root>/bin/lpac: the installed units carry it
+    # at /usr/bin/lpac and /usr/bin/esim-lpac, and measuring a path that does not
+    # exist reports "binary fails to run" for a bundle that is perfectly healthy.
+    # Resolve it on the device from the candidates, and only then measure.
+    binp = find_lpac_binary(host, lpac_root)
     probe = ssh(
         host,
         f"LD_PRELOAD=/nonexistent/control.so /bin/true >/dev/null 2>&1; "

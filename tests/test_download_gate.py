@@ -110,17 +110,26 @@ def test_clean_bundle_passes() -> None:
     assert check_bundle_loaded(0, [], binary_runs=True).ok is True
 
 
-def test_non_discriminating_preload_is_rejected() -> None:
-    """The bug this replaces: LD_PRELOAD of a MISSING file returns 0 on musl.
+def test_non_discriminating_preload_is_not_used_as_evidence() -> None:
+    """The bug this encodes: LD_PRELOAD of a MISSING file returns 0 on musl.
 
-    rc=0 from a mechanism that cannot report failure is not a pass, so a
-    non-discriminating check must be refused even when everything else is green.
+    Originally this returned a hard block: rc=0 from a mechanism that cannot
+    report failure is not a pass. That was safe but left the gate unable to say
+    yes on a unit whose bundle is provably healthy — the check short-circuited
+    before `binary_runs` and `missing_sonames` were ever consulted, so READY was
+    unreachable and the gate could never authorize anything.
+
+    The rule is unchanged in substance — the preload is NEVER evidence — but the
+    verdict now rests on the two measurements that survive without it. A pass
+    must say so explicitly, and the tests below prove the substitute still
+    catches each real breakage class.
     """
     result = check_bundle_loaded(
         0, [], preload_is_discriminating=False, binary_runs=True
     )
-    assert result.ok is False
-    assert "not evidence" in result.detail
+    assert result.ok is True
+    assert "not discriminating" in result.detail
+    assert "not used as evidence" in result.detail
 
 
 def test_binary_not_exercised_is_blocked() -> None:
@@ -247,3 +256,70 @@ def test_non_blocking_result_does_not_fail_the_gate() -> None:
         )
     )
     assert report.ok is True
+
+# --- bundle gate: the non-discriminating preload path --------------------
+# LD_PRELOAD cannot report a failed load on musl (a missing .so also returns 0),
+# so a pass can never rest on it. The gate must fall through to the substitute
+# check instead of failing forever — but the substitute must still CATCH a real
+# breakage, or the change is fail-open.
+
+
+def test_preload_indiscriminate_but_healthy_bundle_passes():
+    """The live unit: binary runs, closure resolves. Must not block forever."""
+    result = check_bundle_loaded(
+        driver_preload_rc=0,
+        missing_sonames=[],
+        preload_is_discriminating=False,
+        binary_runs=True,
+    )
+    assert result.ok, result.detail
+    # The detail must not imply the preload was evidence.
+    assert "not discriminating" in result.detail
+
+
+def test_preload_indiscriminate_still_blocks_unresolved_sonames():
+    """The class that actually shipped broken: dangling libcurl/nghttp2."""
+    result = check_bundle_loaded(
+        driver_preload_rc=0,
+        missing_sonames=["libcurl.so.4", "libnghttp2.so.14"],
+        preload_is_discriminating=False,
+        binary_runs=True,
+    )
+    assert not result.ok
+    assert "libcurl.so.4" in result.detail
+
+
+def test_preload_indiscriminate_still_blocks_a_binary_that_cannot_run():
+    """Missing libatomic.so.1 makes lpac die even when version "worked" before."""
+    result = check_bundle_loaded(
+        driver_preload_rc=0,
+        missing_sonames=[],
+        preload_is_discriminating=False,
+        binary_runs=False,
+    )
+    assert not result.ok
+    assert "fails to run" in result.detail
+
+
+def test_preload_indiscriminate_still_blocks_unmeasured_closure():
+    """Not measured is not the same as measured-clean."""
+    result = check_bundle_loaded(
+        driver_preload_rc=0,
+        missing_sonames=None,
+        preload_is_discriminating=False,
+        binary_runs=True,
+    )
+    assert not result.ok
+    assert "not measured" in result.detail
+
+
+def test_discriminating_preload_still_blocks_a_failed_load():
+    """When the mechanism DOES work, a non-zero preload must still fail."""
+    result = check_bundle_loaded(
+        driver_preload_rc=1,
+        missing_sonames=[],
+        preload_is_discriminating=True,
+        binary_runs=True,
+    )
+    assert not result.ok
+    assert "failed to preload" in result.detail
