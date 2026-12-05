@@ -16,6 +16,8 @@
 #                                                     # branches. A stop that refuses
 #                                                     # (pidfiles left, or git keeping
 #                                                     # the worktree) keeps the row.
+#                                                     # The lane is where its ledger
+#                                                     # row says, else ../conwrt-<name>.
 #   scripts/dev-session.sh list
 #   scripts/dev-session.sh note <name> key=value [key=value ...]
 #                                                     # update that lane's ledger row;
@@ -75,6 +77,16 @@ ledger_rewrite() { # arguments for dev_session_ledger.py
       flock 9
       python3 "$HERE/dev_session_ledger.py" "$@"
     ) 9>"$(ledger_lock)"
+}
+
+# The session name of a lane, for its pid dir (/tmp/opencode/conwrt-<session>):
+# the row says where there is one, else the directory's name (conwrt-<name>).
+# By the directory's name alone a lane claimed under another name has no pid
+# dir as far as the sweep is concerned (#999).
+lane_session() { # worktree
+    local found rc=0
+    found="$(ledger_rewrite get "$LEDGER" worktree "$1" session 2>/dev/null)" || rc=$?
+    if [ "$rc" = 0 ] && [ -n "$found" ]; then echo "$found"; else echo "${1##*/}" | sed 's/^conwrt-//'; fi
 }
 
 ledger_drop_worktree() {
@@ -139,7 +151,30 @@ EOF
     ;;
   stop)
     name="${1:?usage: dev-session.sh stop <name>}"
+    # The row is the claim, and it says where the lane is. A lane made by hand
+    # (`git worktree add ../conwrt-pgrp …`) does not sit at conwrt-<name>: up to
+    # #999 this looked there only, said "worktree already gone", and dropped
+    # the row: an orphan worktree announced as stopped. Where there is no row,
+    # or the row names no place, the default path stands, as before. Two rows
+    # for one name are not the tool's to untangle: it stops and touches nothing.
     worktree="$(dirname "$REPO_ROOT")/conwrt-$name"
+    claimed_rc=0
+    claimed="$(ledger_rewrite get "$LEDGER" session "$name" worktree)" || claimed_rc=$?
+    case "$claimed_rc:$claimed" in
+      0:?*) worktree="$claimed" ;;
+      0:|3:) ;;
+      *) echo "ERROR: session '$name' not stopped: the ledger does not say where its lane is (one row expected)" >&2
+         exit 1 ;;
+    esac
+    # Run from inside the lane it stops (the invocation AGENTS.md documents):
+    # the removal takes scripts/dev_session_ledger.py with it, and the row is
+    # dropped after the removal (#999). The helper is kept outside the lane.
+    helper_src="$HERE/dev_session_ledger.py"
+    if [ "$(cd "$HERE/.." 2>/dev/null && pwd -P)" = "$(cd "$worktree" 2>/dev/null && pwd -P)" ]; then
+        HERE="$(mktemp -d)"
+        cp "$helper_src" "$HERE/"
+        trap 'rm -rf "$HERE"' EXIT
+    fi
     branch="$(git -C "$REPO_ROOT" worktree list --porcelain \
         | awk -v wt="$worktree" '$1=="worktree"{p=substr($0,10)} $1=="branch" && p==wt{print substr($2,12); exit}')"
     # The ledger row is the claim on the lane: it goes last, and only once the
@@ -309,7 +344,7 @@ for pr in json.load(sys.stdin):
             fi
             if [ "$remote_merged" = no ]; then
                 action="report only (remote branch ahead of merged local tip)"
-            elif compgen -G "$(pid_dir "${name#conwrt-}")/*.pid" >/dev/null; then
+            elif compgen -G "$(pid_dir "$(lane_session "$wt")")/*.pid" >/dev/null; then
                 action="PROTECTED (leftover pidfiles — run stop)"
             else
                 action="retire (remove worktree + branch)"
