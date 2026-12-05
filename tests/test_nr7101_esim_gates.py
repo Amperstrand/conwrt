@@ -737,6 +737,127 @@ def test_no_uqmi_call_bypasses_the_guard():
 
 
 # --------------------------------------------------------------------------
+# class 6b: the one-reader law, AT (conwrt#977)
+# --------------------------------------------------------------------------
+def _hold_at(gate_env, pid=1708, comm="ucode", target=None) -> None:
+    """A process that holds the AT port in the fake /proc.
+
+    wwand runs as "ucode"; ``comm="lpac"`` is a previous session left on the
+    port. ``target`` defaults to the port itself.
+    """
+    env = gate_env[0]
+    proc = Path(env["PROC_ROOT"])
+    (proc / str(pid) / "fd").mkdir(parents=True)
+    os.symlink(target or env.get("APDU_DEV", "/dev/ttyUSB2"), proc / str(pid) / "fd" / "4")
+    (proc / str(pid) / "comm").write_text(comm + "\n")
+
+
+def _lpac_ran(gate_env) -> bool:
+    return gate_env[2]("driver-home.log").exists()
+
+
+def test_at_owners_reports_free_when_nobody_holds_the_AT_port(gate_env):
+    env, _, _ = gate_env
+    r = run_gate(env, "at_owners")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout == "free\n"
+
+
+def test_the_daemon_on_the_AT_port_is_named_though_its_process_is_called_ucode(gate_env):
+    """The bench unit on 2026-12-05: one "ucode" process held the port all day."""
+    env, set_out, _ = gate_env
+    _hold_at(gate_env, pid=1708, comm="ucode")
+    set_out("ubus.list", "wwand\n")
+    r = run_gate(env, "at_owners")
+    assert r.returncode == 1
+    assert r.stdout.splitlines()[0] == "held"
+    assert "1708 ucode" in r.stdout
+
+
+def test_the_AT_law_counts_the_descriptor_not_the_ubus_registration(gate_env):
+    """A registered wwand with no descriptor on the AT port is not managing this
+    modem: free for lpac, with a note in the answer. QMI differs on purpose
+    (the daemon closes that device between requests) and must not change."""
+    env, set_out, _ = gate_env
+    set_out("ubus.list", "wwand\n")
+    r = run_gate(env, "at_owners")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines()[0] == "free"
+    assert "wwand" in r.stdout and "no descriptor" in r.stdout
+    r = run_gate(env, "qmi_owners")
+    assert r.returncode == 1 and r.stdout.splitlines()[0] == "held"
+
+
+def test_a_previous_lpac_left_on_the_port_is_a_holder(gate_env):
+    """The kill -9 class: a session that died without releasing its port."""
+    env, _, _ = gate_env
+    _hold_at(gate_env, pid=5150, comm="lpac")
+    r = run_gate(env, "gate_at_port")
+    assert r.returncode != 0
+    assert "5150 lpac" in r.stdout
+
+
+def test_gate_at_port_passes_with_the_port_free(gate_env):
+    env, _, _ = gate_env
+    r = run_gate(env, "gate_at_port")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "PASS" in r.stdout and "only reader" in r.stdout
+
+
+def test_a_blind_holder_scan_is_not_a_free_AT_port(gate_env):
+    env, _, _ = gate_env
+    env["PROC_ROOT"] = str(Path(env["PROC_ROOT"]) / "does-not-exist")
+    r = run_gate(env, "gate_at_port")
+    assert r.returncode != 0
+    assert "FAIL" in r.stdout and "unknown" in r.stdout
+    r = run_gate(env, "at_owners")
+    assert r.returncode == 2 and r.stdout.splitlines()[0] == "unknown"
+
+
+def test_no_card_read_runs_while_the_daemon_holds_the_AT_port(gate_env):
+    """The stub would answer code:0 — the gate must not even ask.
+
+    A read beside the daemon is a coin toss on every reply, so a PASS from one
+    proves nothing. The refusal names the holder and does not read as a dead
+    card.
+    """
+    env, set_out, _ = gate_env
+    _hold_at(gate_env)
+    set_out("chip.out", '{"type":"lpa","payload":{"code":0,"message":"success","data":{"eidValue":"0"}}}\n')
+    r = run_gate(env, "gate_transport")
+    assert r.returncode != 0
+    assert "held by another reader" in r.stdout and "1708 ucode" in r.stdout
+    assert "chip info code:0" not in r.stdout
+    assert not _lpac_ran(gate_env), "lpac ran on a port another process holds"
+
+
+def test_run_all_stops_at_the_AT_port_before_reading_the_card(gate_env):
+    """A port someone else holds is a verdict of its own, before transport:
+    "chip info failed" would send the operator hunting a dead card."""
+    env, set_out, _ = gate_env
+    _need_loadable_driver(env)
+    _all_reads_green(set_out)
+    _hold_at(gate_env)
+    r = run_gate(env, "run_all")
+    assert r.returncode != 0
+    assert "AT port" in r.stdout and "1708 ucode" in r.stdout
+    assert "READ GATES PASSED" not in r.stdout
+    assert not _lpac_ran(gate_env)
+
+
+def test_no_lpac_call_bypasses_the_guard():
+    """The guard is only as good as its coverage: the wrapper is the one door."""
+    text = GATES.read_text()
+    i = text.index("\nlpac() {")
+    wrapper = text[i : text.index("\n}\n", i)]
+    assert "at_check FAIL" in wrapper, "the wrapper must consult the guard"
+    assert text.count('"$LPAC_BIN" "$@"') == 1, "lpac is started in more than one place"
+    code = (ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    bypasses = [ln for ln in code if re.search(r"(command\s+lpac|/bin/lpac\s)", ln)]
+    assert bypasses == [], bypasses
+
+
+# --------------------------------------------------------------------------
 # the provisioner must actually call the repower before the paid step
 # --------------------------------------------------------------------------
 def test_provisioner_runs_g3_before_the_download():
@@ -850,6 +971,7 @@ printf '%s\\n' "$*" >> "$SHIM/ssh.args"
 case "$*" in
   *--get-imei*)         cat "$SHIM/imei.out" 2>/dev/null ;;
   *qmi_owners*)         cat > /dev/null; cat "$SHIM/owners.out" 2>/dev/null || echo free ;;
+  *at_owners*)          cat > /dev/null; cat "$SHIM/at-owners.out" 2>/dev/null || echo free ;;
   *"ubus call wwand status"*) cat "$SHIM/ubus.out" 2>/dev/null ;;
   *gate_cold_repower*)  cat > /dev/null; cat "$SHIM/repower.out" 2>/dev/null
                         [ ! -f "$SHIM/repower.rc" ] || exit "$(cat "$SHIM/repower.rc")" ;;
@@ -1009,7 +1131,9 @@ HELD = (
 
 
 def _ssh_calls(run) -> str:
-    return (run.shim_dir / "ssh.args").read_text()
+    """Every ssh invocation, one per line; "" when the run made none at all."""
+    args = run.shim_dir / "ssh.args"
+    return args.read_text() if args.exists() else ""
 
 
 def test_provisioner_never_runs_uqmi_on_a_held_device(provisioner):
@@ -1076,6 +1200,9 @@ def test_provisioner_treats_anything_but_free_as_held(provisioner, answer):
 
 
 def test_provisioner_does_not_run_uqmi_without_the_gates_script(provisioner):
+    """Without the gates script the holder scan cannot run, so nothing may run:
+    since the AT-port check (conwrt#977) the run stops before its FIRST ssh
+    call — it used to stop later, at the re-power, after the Gate 0 reads."""
     _green_before_repower(provisioner)
     (provisioner.shim_dir / "imei.out").write_text('"123456789012345"\n')
     (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
@@ -1083,6 +1210,59 @@ def test_provisioner_does_not_run_uqmi_without_the_gates_script(provisioner):
     assert r.returncode != 0, out
     assert "missing gates script" in out, "the reason must be the missing script, not a holder"
     assert "--get-imei" not in _ssh_calls(provisioner)
+    assert _ssh_calls(provisioner) == "", "the run reached the router without the gates"
+    assert not (provisioner.shim_dir / "relay.args").exists(), "a card read ran without the gates"
+
+
+# --------------------------------------------------------------------------
+# the AT-port check comes before the first card read (conwrt#977)
+# --------------------------------------------------------------------------
+def test_provisioner_refuses_to_spend_while_the_AT_port_is_held(provisioner):
+    """Every card session in the provisioner goes through the modem's AT port,
+    and a daemon on it takes whichever reply it reads first (4 of 8 sessions
+    lost one on 2026-12-05). The run stops before the first card read, names
+    the holder, and keeps the scan in the evidence."""
+    _green_before_repower(provisioner)
+    (provisioner.shim_dir / "at-owners.out").write_text("held\n1708 ucode (/usr/sbin/wwand)\n")
+    r, out = provisioner()
+    assert r.returncode != 0
+    assert "ABORT" in out and "AT port" in out
+    assert "1708 ucode" in out, "the refusal must name the holder"
+    assert not (provisioner.shim_dir / "relay.args").exists(), (
+        "a card read ran on a port another process holds"
+    )
+    assert "--get-imei" not in _ssh_calls(provisioner)
+    assert (provisioner.evidence_dir / "at-owners.txt").read_text().splitlines()[0] == "held"
+
+
+def test_provisioner_refuses_on_an_AT_port_it_could_not_inspect(provisioner):
+    """An unreadable scan is "unknown", never "free": a blank answer too."""
+    _green_before_repower(provisioner)
+    (provisioner.shim_dir / "at-owners.out").write_text(
+        "unknown\nthe holder scan under /proc saw no file descriptors\n"
+    )
+    r, out = provisioner()
+    assert r.returncode != 0
+    assert "ABORT" in out and "AT port" in out
+    assert not (provisioner.shim_dir / "relay.args").exists()
+    (provisioner.shim_dir / "at-owners.out").write_text("")  # an older gates script
+    r, out = provisioner()
+    assert r.returncode != 0, "an empty answer must not pass as free"
+    assert not (provisioner.shim_dir / "relay.args").exists()
+
+
+def test_provisioner_asks_who_holds_the_AT_port_and_goes_on_when_it_is_free(provisioner):
+    """The positive control: the check costs one ssh call and stops nothing."""
+    (provisioner.shim_dir / "profile-list.seq").write_text(
+        "".join(line + "\n" for line in (OK_PROFILE_LIST, INSTALLED))
+    )
+    (provisioner.shim_dir / "notification-list.out").write_text(EMPTY_QUEUE + "\n")
+    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    r, out = provisioner()
+    assert r.returncode == 0, out
+    assert "RESULT: SUCCESS" in out
+    assert "at_owners" in _ssh_calls(provisioner)
+    assert (provisioner.evidence_dir / "at-owners.txt").read_text() == "free\n"
 
 
 # --------------------------------------------------------------------------

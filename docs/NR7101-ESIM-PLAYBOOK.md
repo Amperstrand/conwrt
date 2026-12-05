@@ -503,6 +503,32 @@ card while its reply never reached lpac. Two leaks and every open answers
   `logread` has no per-poll line). The race-free path is lpac sending APDUs
   through wwand (`modem_apdu`), which is not built.
 
+**Correction, 2026-12-05: the window is live-verified, and the race is not the
+poll.** Three statements above are superseded by a day of sessions on a unit
+that runs wwand:
+
+- The daemon's reader is registered for the life of its process and reads
+  whenever data arrives on the port. It is not the 60 s poll. Of eight short
+  read sessions run beside it, four lost at least one reply — "the session's
+  length in seconds over 60" understates it. There is no safe moment, and no
+  spacing between sessions that helps.
+- A taken reply IS visible from outside: the daemon logs what it read
+  (`logread | grep 'urc\[at\]: +CSIM'`). Count those lines before and after a
+  session; a difference of one or more means a reply was taken.
+- The daemon-stop window is live-verified, six times in one day — for a
+  delete, a notification delivery and a full download. Arm the restart first
+  (`setsid sh -c 'sleep 240; /etc/init.d/wwand start' &`, and cancel it by
+  its PID afterwards), `/etc/init.d/wwand stop`; the port is free within 4 s
+  and a card session runs clean in about a second; `/etc/init.d/wwand start`;
+  the line is back within 5 s. The card keeps its state across the stop and
+  start (same profiles, same states, same notification queue).
+
+The gates enforce it now. `sh nr7101-esim-gates.sh at_owners` prints `free`,
+`held` or `unknown` and names the holder; every `lpac` in the gates — and
+`run_all`, before its first card read — stops while the port is held, with no
+override. The provisioner asks the same question before its first card read
+and keeps the answer in its evidence directory (`at-owners.txt`).
+
 ### The line's real capacity (2026-11-30, measured)
 
 A single-stream speedtest on this line reads ~2 Mbps — **that is a
