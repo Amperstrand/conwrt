@@ -3,6 +3,7 @@ drives the gate ladder; nothing here dials a network."""
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -118,6 +119,33 @@ class TestAdoptLadder:
         # the failing rung is named as a gate, not as transport boilerplate
         assert report.gates[-1].name == "shell"
         assert "uname -a" in report.gates[-1].detail
+
+
+class TestDoorsDialQuietly:
+    """The bench opts send ssh's "Permanently added ... known hosts" line to
+    stderr on EVERY dial (UserKnownHostsFile=/dev/null); both real doors fold
+    stderr into the reply, and the gates parse readbacks out of that reply
+    (the rogue gate failed on a correct readback, 2026-12-05). So the doors
+    ask ssh for errors only — and still return the unit's own stderr."""
+
+    @pytest.mark.parametrize("door", [
+        V.LocalDoor("enp2s0.1006", "02:00:00:00:10:06"),
+        V.SwitchDoor("root@10.12.0.2", 1006, "02:00:00:00:10:06"),
+    ], ids=["local", "switch"])
+    def test_ssh_is_asked_for_errors_only(self, door, monkeypatch) -> None:
+        argv_seen: list[str] = []
+
+        def fake_run(argv, **kwargs):
+            argv_seen.extend(argv)
+            return subprocess.CompletedProcess(argv, 255, "1\ndisabled", "uci: not found")
+
+        monkeypatch.setattr(V.subprocess, "run", fake_run)
+        result = door.run("uci get dhcp.lan.ra")
+        assert "LogLevel=ERROR" in argv_seen
+        assert argv_seen[:2] == ["ssh", "-o"] and argv_seen[2] == "StrictHostKeyChecking=no"
+        # a failed dial still carries the unit's own error text into the gate
+        assert result.rc == 255
+        assert "uci: not found" in result.out and "disabled" in result.out
 
 
 class TestDryRun:
