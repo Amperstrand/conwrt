@@ -16,11 +16,16 @@
 #   2. Pre-checks: ci-bundle has the production root, the SM-DP+ resolves and
 #      its TLS chain VERIFIES against the bundle from the host (openssl
 #      s_client — no protocol messages, nothing consumed).
-#   3. Gate 0 BEFORE via relay: profile list + notification list.
-#   4. IMEI collection (uqmi DMS --get-imei on the router; ubus/wwand fallback)
-#      for -i (PR 3, the check-digit nibble fix).
+#   3. Gate 0 BEFORE via relay: profile list + notification list (each read
+#      must answer code:0 — a failed read is not an empty queue).
+#   4. Who holds the QMI device (the one-reader law, conwrt#970), then IMEI
+#      collection: uqmi DMS --get-imei on the router ONLY while nothing else
+#      holds the device; ubus/wwand otherwise. For -i (PR 3, the nibble fix).
 #   4b. G3 cold re-power (mandatory): delegates to nr7101-esim-gates.sh
 #      gate_cold_repower — power-off, card PROVEN absent, power-on, card ready.
+#      Refused while another reader holds the QMI device: on a wwand unit the
+#      documented re-power is the SIM slot toggle, and the run stops here
+#      unless NADANADA_SKIP_REPOWER=1 says the operator did it.
 #   5. THE DOWNLOAD: relay.py -- profile download -s <smdp> -m <matching>
 #      -i <imei> [-c <cc>]   (full output captured; the no-cancel fork build
 #      sends no CancelSession on error — ESIM-ORDER-SAFETY-AND-REPLAY.md §1)
@@ -45,6 +50,25 @@ log()  { printf '\n[%s] %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$EVIDIR/run.log
 # sessions on the same modem tty flake if fired back-to-back. Settle between.
 relay() { sleep "${RELAY_SETTLE:-10}"; timeout "${2:-180}" python3 "$RELAY" -- "${@:3}" 2>&1; }
 die()  { printf '\n!!! ABORT: %s\n' "$*" | tee -a "$EVIDIR/run.log" >&2; exit 1; }
+
+# grep exits 1 on "no match", which under `set -o pipefail` fails the whole
+# pipeline — fatal to an assignment, and silent (conwrt#971): the verdict
+# lines below used to die on an empty notification list, a drained queue, a
+# fresh eUICC and a failed download, each without an ABORT or a RESULT line.
+# "Nothing matched" is an answer; these two return it as one.
+count_matches() { { grep -o  "$1" "$2" 2>/dev/null || true; } | wc -l; }
+match_lines()  { { grep -oE "$1" "$2" 2>/dev/null || true; } | sort -u; }
+
+# Counts the pending notifications in a FRESH `notification list` transcript
+# ($1). Non-zero when the read itself failed: a failed read is "unknown",
+# never zero — the live-fire lesson, and the reason #961 has to stay visible
+# here (relay.py's exit status is always 0, so the transcript is the verdict).
+count_notifications() {
+  sleep "${RELAY_SETTLE:-10}"
+  timeout 120 python3 "$RELAY" -- notification list > "$1" 2>&1 || true
+  grep -qE '"code":[[:space:]]*0' "$1" || return 1
+  count_matches '"seqNumber":[0-9]*' "$1"
+}
 
 AC="${1:-}"; CC="${2:-}"
 [ -n "$AC" ] || die "usage: $0 <LPA-activation-code> [confirmation-code]"
@@ -95,8 +119,24 @@ echo "--- relay transport check: profile list ---" >> "$EVIDIR/environment-befor
 PROFILES_RC=0; timeout 120 python3 "$RELAY" -- profile list > "$EVIDIR/profile-list-before.txt" 2>&1 || PROFILES_RC=$?
 cat "$EVIDIR/profile-list-before.txt" >> "$EVIDIR/environment-before.txt"
 echo "--- notification list (BEFORE) ---" >> "$EVIDIR/environment-before.txt"
-timeout 120 python3 "$RELAY" -- notification list > "$EVIDIR/notification-list-before.txt" 2>&1 || true
+# The BEFORE baseline (conwrt#971 E). This read used to be fired back-to-back
+# after the profile list and swallowed with `|| true` — no settle (the AT
+# contention class; hit live: "AT command timeout" -> "modem reports no +CSIM
+# support") and no verdict, so the run went on to the paid download with
+# nothing to diff the PIRs against. One retry behind a longer settle; the
+# failed attempt is kept. Two failures stop the run: no baseline, no spend.
+NOTIF_RC=0
+count_notifications "$EVIDIR/notification-list-before.txt" || NOTIF_RC=$?
+if [ "$NOTIF_RC" -ne 0 ]; then
+  cp "$EVIDIR/notification-list-before.txt" "$EVIDIR/notification-list-before.attempt1.txt"
+  log "BEFORE notification list did not return code:0 — one retry after a longer settle (attempt 1 kept as notification-list-before.attempt1.txt)"
+  sleep 15
+  NOTIF_RC=0
+  count_notifications "$EVIDIR/notification-list-before.txt" || NOTIF_RC=$?
+fi
 cat "$EVIDIR/notification-list-before.txt" >> "$EVIDIR/environment-before.txt"
+[ "$NOTIF_RC" -eq 0 ] \
+  || { tail -5 "$EVIDIR/notification-list-before.txt"; die "no notification baseline — the BEFORE notification list failed twice (see notification-list-before.txt; FIX THIS BEFORE SPENDING THE CODE)"; }
 
 # THE EMPTY-CARD GATE (fixed 2026-12).
 # This used to require the literal word "iccid" in the profile list, i.e. it
@@ -124,36 +164,67 @@ grep -qE '"code":[[:space:]]*0' "$EVIDIR/profile-list-before.txt" \
 BEFORE_PROFILES="$(grep -o '"iccid"' "$EVIDIR/profile-list-before.txt" | grep -c . || true)"
 log "relay transport proven: profile list code:0, ${BEFORE_PROFILES:-0} profile(s) installed (an empty eUICC is the normal case before an install)"
 
-# ---------- Phase 4: IMEI ----------
+# ---------- Phase 4: who holds the QMI device, then the IMEI ----------
 log "PHASE 4: reading the modem IMEI (for -i; exercises the check-digit nibble fix)"
 # IMEI for -i. THREE paths tried; only one works on a unit with no wwand:
-#   1. ubus call wwand status  — requires the wwand daemon. ABSENT here, and it
-#      is absent on a stock 25.12.4 install, so this path silently yielded "".
+#   1. ubus call wwand status  — requires the wwand daemon. ABSENT on a stock
+#      25.12.4 install, so this path yields "" there.
 #   2. AT+CGSN over the raw tty — unreadable on this unit (no digit run came
 #      back from a raw write).
-#   3. uqmi DMS --get-imei      — WORKS on stock 25.12.4 with no wwand. This is
-#      now the primary path; the ubus read is kept as a fallback for units that
-#      do run wwand.
+#   3. uqmi DMS --get-imei      — WORKS on stock 25.12.4 with no wwand. The
+#      primary path WHERE THE QMI DEVICE IS FREE — and forbidden where it is
+#      not: see the one-reader law below. ubus is the path there.
 # The IMEI is genuinely optional (es10b_authenticate_server_r:
 # `if (param_user->imei)`), so its absence is a WARNING, not a die — but the
 # check-digit nibble fix then goes unexercised and that is worth saying out loud.
-IMEI=""
-# uqmi is a ROUTER binary. The primary path is the router itself, over ssh: a
-# `command -v uqmi` guard here ran on the HOST, where it never exists, so the
-# primary path was dead and every run fell through to the ubus/wwand fallback.
-# shellcheck disable=SC2029
-IMEI="$(ssh "${SSH_OPTS[@]}" "$ROUTER" "uqmi -t 8000 -d \"${WDM_DEV:-/dev/cdc-wdm0}\" --get-imei 2>/dev/null" 2>/dev/null | tr -d '"[[:space:]]' || true)"
-case "$IMEI" in
-  ''|*[!0-9]*) IMEI="" ;;
-  *) [ "${#IMEI}" -eq 15 ] || IMEI="" ;;
+#
+# ONE READER PER QMI CONTROL DEVICE (conwrt#970). uqmi and a daemon such as
+# wwand both open /dev/cdc-wdm0 directly, and the driver hands each reply to
+# whichever reader reads first. A "read-only" uqmi next to wwand is therefore
+# not harmless: it loses its own replies AND takes the daemon's, and on
+# 2026-12-04 that most likely left an eUICC answering SW=6A81 until the SIM
+# slot was toggled. So uqmi runs only when the gates' holder scan says the
+# device is free. Anything else — held, an unreadable scan, an empty answer, an
+# older gates script's usage text — means no uqmi.
+GATES="${NADANADA_GATES:-$(dirname "$0")/nr7101-esim-gates.sh}"
+QMI_OWNERS="unknown"
+if [ -f "$GATES" ]; then
+  QMI_OWNERS="$(ssh "${SSH_OPTS[@]}" "$ROUTER" "sh -s -- qmi_owners" < "$GATES" 2>/dev/null || true)"
+fi
+printf '%s\n' "$QMI_OWNERS" > "$EVIDIR/qmi-owners.txt"
+case "$QMI_OWNERS" in
+  free) QMI_HELD=0 ;;
+  *)    QMI_HELD=1 ;;
 esac
+IMEI=""
+if [ "$QMI_HELD" -eq 0 ]; then
+  # uqmi is a ROUTER binary. The primary path is the router itself, over ssh: a
+  # `command -v uqmi` guard here ran on the HOST, where it never exists, so the
+  # primary path was dead and every run fell through to the ubus/wwand fallback.
+  # shellcheck disable=SC2029
+  IMEI="$(ssh "${SSH_OPTS[@]}" "$ROUTER" "uqmi -t 8000 -d \"${WDM_DEV:-/dev/cdc-wdm0}\" --get-imei 2>/dev/null" 2>/dev/null | tr -d '"[[:space:]]' || true)"
+  case "$IMEI" in
+    ''|*[!0-9]*) IMEI="" ;;
+    *) [ "${#IMEI}" -eq 15 ] || IMEI="" ;;
+  esac
+else
+  log "PHASE 4: uqmi NOT run — the gates did not report the QMI device as free, and a second reader takes its replies (conwrt#970). The gates report:"
+  printf '%s\n' "$QMI_OWNERS" | sed 's/^/    /' | tee -a "$EVIDIR/run.log"
+fi
 if [ -z "$IMEI" ]; then
-  # fallback: a unit that does run wwand exposes it in the ubus payload
-  # (wwandctl status simply does not PRINT it — #923's correction).
+  # ubus is a socket, not the QMI device: this read contends with nobody. A
+  # unit that runs wwand exposes the IMEI in the ubus payload (wwandctl status
+  # simply does not PRINT it — #923's correction).
   IMEI="$(ssh "${SSH_OPTS[@]}" "$ROUTER" "ubus call wwand status" 2>/dev/null | grep -oE '\"imei\": *\"[0-9]{15}\"' | grep -oE '[0-9]{15}' | head -1 || true)"
 fi
-[ -n "$IMEI" ] || log "WARNING: IMEI not readable via uqmi or wwand — download will run without -i (the check-digit nibble fix goes untested)"
-log "IMEI: ${IMEI:-<none>}"
+if [ -n "$IMEI" ]; then
+  if [ "$QMI_HELD" -eq 0 ]; then IMEI_VIA=uqmi; else IMEI_VIA="wwand (ubus)"; fi
+  log "IMEI: $IMEI (via $IMEI_VIA)"
+elif [ "$QMI_HELD" -eq 1 ]; then
+  log "WARNING: IMEI not read — the QMI device is held and wwand did not expose it; the download will run without -i (the check-digit nibble fix goes untested)"
+else
+  log "WARNING: IMEI not readable via uqmi or wwand — download will run without -i (the check-digit nibble fix goes untested)"
+fi
 
 # ---------- Phase 4b: G3 COLD RE-POWER (mandatory before a paid download) ----------
 # MISSING FROM THE ORIGINAL SCRIPT, and this is the omission that matters most:
@@ -175,21 +246,28 @@ if [ "${NADANADA_SKIP_REPOWER:-0}" = "1" ]; then
   log "PHASE 4b: cold re-power SKIPPED by NADANADA_SKIP_REPOWER=1 — the load session is NOT proven clean"
 else
   log "PHASE 4b: G3 cold re-power (mandatory — reads do not prove a clean load session)"
-  GATES="${NADANADA_GATES:-$(dirname "$0")/nr7101-esim-gates.sh}"
-  if [ -f "$GATES" ]; then
-    ssh "${SSH_OPTS[@]}" "$ROUTER" "sh -s -- gate_cold_repower" < "$GATES" \
-      > "$EVIDIR/repower.txt" 2>&1 || {
-        tail -5 "$EVIDIR/repower.txt"
-        die "cold re-power failed — do NOT spend the code on an unproven load session"
-      }
-    # ssh's status alone is not the verdict: a gate that exits 0 without the
-    # proof line (empty transcript, wrong gate) must not read as "re-power OK".
-    grep -q 'PASS  card ready again' "$EVIDIR/repower.txt" \
-      || { tail -5 "$EVIDIR/repower.txt"; die "cold re-power transcript carries no 'card ready again' proof — do NOT spend the code on an unproven load session"; }
-    log "cold re-power OK (card confirmed absent, then ready): $(grep -c PASS "$EVIDIR/repower.txt") proof(s)"
-  else
-    die "missing gates script $GATES — cannot prove a clean load session, refusing to spend the code"
+  [ -f "$GATES" ] \
+    || die "missing gates script $GATES — cannot prove a clean load session, refusing to spend the code"
+  # The one-reader law (conwrt#970) stops this here, before anything is spent:
+  # G3 is uqmi, uqmi is refused while another reader holds the device, and
+  # an unproven load session is exactly what the paid step must not get. On a
+  # wwand unit the documented re-power is the SIM slot toggle — it interrupts
+  # the line for about two minutes, so it is the operator's step, not this
+  # script's; NADANADA_SKIP_REPOWER=1 then says it was done.
+  if [ "$QMI_HELD" -eq 1 ]; then
+    printf '%s\n' "$QMI_OWNERS" | sed 's/^/    /' | tee -a "$EVIDIR/run.log"
+    die "cold re-power needs uqmi and the QMI device has another reader — do NOT spend the code on an unproven load session. On a wwand unit: do the SIM slot toggle first (docs/NR7101-ESIM-PLAYBOOK.md, the recovery ladder), then re-run with NADANADA_SKIP_REPOWER=1"
   fi
+  ssh "${SSH_OPTS[@]}" "$ROUTER" "sh -s -- gate_cold_repower" < "$GATES" \
+    > "$EVIDIR/repower.txt" 2>&1 || {
+      tail -5 "$EVIDIR/repower.txt"
+      die "cold re-power failed — do NOT spend the code on an unproven load session"
+    }
+  # ssh's status alone is not the verdict: a gate that exits 0 without the
+  # proof line (empty transcript, wrong gate) must not read as "re-power OK".
+  grep -q 'PASS  card ready again' "$EVIDIR/repower.txt" \
+    || { tail -5 "$EVIDIR/repower.txt"; die "cold re-power transcript carries no 'card ready again' proof — do NOT spend the code on an unproven load session"; }
+  log "cold re-power OK (card confirmed absent, then ready): $(grep -c PASS "$EVIDIR/repower.txt") proof(s)"
 fi
 sleep "${RELAY_SETTLE:-10}"
 
@@ -254,15 +332,19 @@ if grep -qF '"type":"lpa","payload":{"code":-1' "$EVIDIR/notifications-after-ins
   sleep 15
   timeout 120 python3 "$RELAY" -- notification list > "$EVIDIR/notifications-after-install.txt" 2>&1 || true
 fi
-NOTIF_COUNT="$(grep -o '"seqNumber":[0-9]*' "$EVIDIR/notifications-after-install.txt" 2>/dev/null | wc -l)"
+# count_matches, not `grep | wc -l`: an empty queue is the normal answer after
+# a download that installed nothing, and under pipefail that grep killed the
+# script here (conwrt#971 A, hit live) — before Gate 0 AFTER could say so.
+NOTIF_COUNT="$(count_matches '"seqNumber":[0-9]*' "$EVIDIR/notifications-after-install.txt")"
 if [ "${NOTIF_COUNT:-0}" -gt 0 ]; then
   sleep "${RELAY_SETTLE:-10}"
   timeout 300 python3 "$RELAY" -- notification process -a -r > "$EVIDIR/notification-process.log" 2>&1 || true
-  sleep "${RELAY_SETTLE:-10}"
   # The truthful count: re-list AFTER processing (the earlier version logged
   # the PRE count and called it "processed" while the run had died — a lie).
-  LEFT_COUNT="$(timeout 120 python3 "$RELAY" -- notification list 2>&1 | grep -o '"seqNumber":[0-9]*' | wc -l)"
-  log "pending before: $NOTIF_COUNT | remaining after: ${LEFT_COUNT:-?} (see notification-process.log)"
+  # Zero only when the list was actually read; a failed read says unknown.
+  LEFT_COUNT="$(count_notifications "$EVIDIR/notifications-after-process.txt")" \
+    || LEFT_COUNT="UNKNOWN — the list after processing did not return code:0, PIRs may still be pending (see notifications-after-process.txt)"
+  log "pending before: $NOTIF_COUNT | remaining after: $LEFT_COUNT (see notification-process.log)"
 else
   log "no pending notifications (list empty)"
 fi
@@ -282,9 +364,13 @@ gather_after() {
   } > "$EVIDIR/environment-after.txt" 2>&1
 }
 gather_after || { log "Gate-0 gather had a transient failure — retrying once"; sleep 15; gather_after; } || true
-BEFORE_ICCIDS="$(grep -oE '"iccid":"[0-9]+' "$EVIDIR/environment-before.txt" | sort -u)"
-AFTER_ICCIDS="$(grep -oE '"iccid":"[0-9]+' "$EVIDIR/environment-after.txt" | sort -u)"
-NEW_ICCID="$(comm -13 <(printf '%s\n' "$BEFORE_ICCIDS") <(printf '%s\n' "$AFTER_ICCIDS") | head -1 | grep -oE '[0-9]+')"
+# match_lines, not bare grep (conwrt#971 C): a fresh eUICC carries no ICCID
+# in the BEFORE transcript — the normal case before a first install — and the
+# old line killed the script AFTER the paid step had succeeded.
+BEFORE_ICCIDS="$(match_lines '"iccid":"[0-9]+' "$EVIDIR/environment-before.txt")"
+AFTER_ICCIDS="$(match_lines '"iccid":"[0-9]+' "$EVIDIR/environment-after.txt")"
+# No new ICCID is the definition of "failed" (conwrt#971 D), not a silent exit.
+NEW_ICCID="$({ comm -13 <(printf '%s\n' "$BEFORE_ICCIDS") <(printf '%s\n' "$AFTER_ICCIDS") | head -1 || true; } | { grep -oE '[0-9]+' || true; })"
 if [ -n "$NEW_ICCID" ]; then
   FINAL=ok; log "SUCCESS — NEW PROFILE ON CARD: ICCID $NEW_ICCID"
 else
@@ -303,3 +389,6 @@ log "PHASE 8: summary (FINAL=$FINAL)"
 
 [ "$FINAL" = ok ] && echo "RESULT: SUCCESS — profile downloaded+installed via the lpac split transport (Felix's flow)" \
                   || echo "RESULT: $FINAL — inspect $EVIDIR (download-run.log first). Consumption: the code is reusable ONLY if this run failed BEFORE getBoundProfilePackage; after the BPP fetch, assume spent (conwrt #933)"
+# The exit status says what the RESULT line says (conwrt#971 F): a failed
+# install used to exit 0, because the last command was a successful echo.
+[ "$FINAL" = ok ] || exit 1

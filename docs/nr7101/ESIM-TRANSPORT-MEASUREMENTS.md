@@ -33,6 +33,21 @@ The QMI UIM service is not reachable in the current modem state, although
 `/dev/cdc-wdm0` exists and `cdc_wdm` is loaded. So the QMI APDU route
 (`--uim-apdu-send`) is present in the `uqmi` binary but unusable here.
 
+> **Correction, 2026-12-04 (#970).** That message has a second cause, and it
+> is not a harmless one. With a daemon (wwand) holding `/dev/cdc-wdm0`, the
+> same command printed exactly this — `Request timed out` / `Failed to
+> connect to service` — and was still not harmless. **One reader per QMI
+> control device.** `uqmi` and a daemon both open the device directly, and
+> the driver hands each reply to whichever reader reads first: a `uqmi` next
+> to a running daemon loses its own replies and takes the daemon's (that day
+> it most likely cost wwand two UIM channel opens, and the eUICC answered
+> `6A81` to every MANAGE CHANNEL until the SIM slot was toggled). Whether the
+> 2026-11-28 readings above were that or a modem that was really down was not
+> recorded. Before any `uqmi` on a unit that may run wwand:
+> `sh nr7101-esim-gates.sh qmi_owners` — and the gates refuse `uqmi`
+> themselves when there is a holder. The "Net" below still holds for the unit
+> as it was configured that day.
+
 - No `libmbim`, no `libqmi-glib`, no `umbim`, no `mbimcli` on the image.
 - No package index on the device (`apk list` returns nothing), so these cannot
   be installed offline.

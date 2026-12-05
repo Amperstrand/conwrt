@@ -23,14 +23,20 @@ Pinned classes:
    ~530-char CGLA line, which is not the proven carrier on the RG502Q.
 5. THE POWER-CYCLE PROOF. A power-off that returns success while the card still
    answers is not a reset. Both ends must be proven.
+6. THE ONE-READER LAW. ``uqmi`` next to a daemon on the same QMI control device
+   does not "fail" — it takes the daemon's replies, and on 2026-12-04 that left
+   an eUICC answering ``SW=6A81`` until the SIM slot was toggled (conwrt#970).
+   The gates ran it unguarded.
 
 No router, no network, no card: the gates script is driven through ``sh`` with
-stub binaries on PATH, and the provisioner's gate text is inspected statically.
+stub binaries on PATH and a fake ``/proc``, and the provisioner runs against a
+fake router built from PATH shims.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import stat
 import subprocess
 from pathlib import Path
@@ -50,6 +56,23 @@ def _write_stub(dirpath: Path, name: str, body: str) -> None:
     p = dirpath / name
     p.write_text("#!/bin/sh\n" + body)
     p.chmod(p.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _hold_qmi(gate_env, pid=4242, comm="uqmi", target=None) -> None:
+    """A process that holds the QMI control device in the fake /proc.
+
+    ``target`` defaults to the device itself; a test passes ``"<dev> (deleted)"``
+    for the inode an orphaned probe holds after a modem re-enumeration.
+    """
+    env = gate_env[0]
+    proc = Path(env["PROC_ROOT"])
+    (proc / str(pid) / "fd").mkdir(parents=True)
+    os.symlink(target or env["WDM_DEV"], proc / str(pid) / "fd" / "4")
+    (proc / str(pid) / "comm").write_text(comm + "\n")
+
+
+def _uqmi_ran(gate_env) -> bool:
+    return gate_env[2]("uqmi.calls").exists()
 
 
 @pytest.fixture()
@@ -103,13 +126,16 @@ esac
 
     # stub uqmi: the actions the gates use. The ACTION is not the last
     # option on the line (e.g. --uim-channel-open <aid> --uim-slot=1), so match
-    # on the set of args rather than the trailing one.
+    # on the set of args rather than the trailing one. Every call is logged:
+    # a gate that must NOT run uqmi (the one-reader law) is proven by an empty
+    # log, not by its output.
     # state.seq (one "RC|REPLY" per line) replays a different answer per call;
     # poweroff.rc / poweron.rc make that verb refuse.
     _write_stub(
         respond,
         "uqmi",
         """
+printf '%s\\n' "$*" >> "$STUB_DIR/uqmi.calls"
 has() { w="$1"; shift; for a in "$@"; do [ "$a" = "$w" ] && return 0; done; return 1; }
 if [ -f "$STUB_DIR/imei.out" ] && has --get-imei "$@";        then cat "$STUB_DIR/imei.out" 2>/dev/null
 elif has --uim-channel-open "$@";  then cat "$STUB_DIR/open.out" 2>/dev/null
@@ -144,6 +170,17 @@ fi
     # no real waiting in a hardware-free suite
     _write_stub(respond, "sleep", "exit 0\n")
 
+    # stub ubus: `ubus list` answers from a file; no file = no wwand object
+    _write_stub(respond, "ubus", '[ "$1" = list ] && cat "$STUB_DIR/ubus.list" 2>/dev/null\nexit 0\n')
+
+    # a fake /proc for the holder scan: one process holding something that is
+    # NOT the QMI device, so the scan works and finds nobody. A test that
+    # needs a holder adds one with _hold_qmi().
+    proc = tmp_path / "proc"
+    (proc / "1" / "fd").mkdir(parents=True)
+    os.symlink("/dev/console", proc / "1" / "fd" / "0")
+    (proc / "1" / "comm").write_text("init\n")
+
     env = dict(os.environ)
     env.update(
         {
@@ -152,6 +189,7 @@ fi
             "LPAC_HOME": str(home),
             "LPAC_BIN": str(respond / "lpac"),
             "WDM_DEV": "/dev/null",
+            "PROC_ROOT": str(proc),
             "REPOWER_SECS": "0",
             "LPAC_SETTLE": "0",
             "TRUE_BIN": str(respond / "true-bin"),
@@ -573,6 +611,132 @@ def test_imei_gate_rejects_a_wrong_length(gate_env):
 
 
 # --------------------------------------------------------------------------
+# class 6: the one-reader law (conwrt#970)
+# --------------------------------------------------------------------------
+def test_qmi_owners_reports_free_on_an_unmanaged_device(gate_env):
+    """The scan works, finds a holder of something else, and says free."""
+    env, _, _ = gate_env
+    r = run_gate(env, "qmi_owners")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout == "free\n"
+
+
+def test_slot_identity_is_refused_while_another_process_holds_the_device(gate_env):
+    """The stub would answer 9000 — the gate must not even ask.
+
+    A second reader on the QMI control device takes the other one's replies.
+    The refusal must name the holder, and uqmi must not run at all.
+    """
+    env, set_out, _ = gate_env
+    _hold_qmi(gate_env, pid=4242, comm="uqmi")
+    set_out("open.out", '{"channel_id": 1, "sw1": 144, "sw2": 0}\n')
+    r = run_gate(env, "gate_slot_identity")
+    assert r.returncode != 0
+    assert "uqmi not run" in r.stdout and "held by another reader" in r.stdout
+    assert "4242 uqmi" in r.stdout, "the refusal must name the holder"
+    assert "did not answer the ISD-R AID" not in r.stdout, (
+        "a refusal must not read as a dead slot"
+    )
+    assert not _uqmi_ran(gate_env), "uqmi ran on a device another process holds"
+
+
+def test_a_deleted_device_inode_still_counts_as_a_holder(gate_env):
+    """An orphaned probe holds "<dev> (deleted)" for days; it is a reader all the same.
+
+    Found on the bench unit on 2026-12-04: a uqmi started five days earlier,
+    without a timeout, still holding the pre-re-enumeration inode.
+    """
+    env, _, _ = gate_env
+    _hold_qmi(gate_env, pid=3439, comm="uqmi", target=env["WDM_DEV"] + " (deleted)")
+    r = run_gate(env, "gate_slot_identity")
+    assert r.returncode != 0
+    assert "3439 uqmi" in r.stdout
+    assert not _uqmi_ran(gate_env)
+
+
+def test_wwand_is_named_even_though_its_process_is_called_ucode(gate_env):
+    """wwand is a ucode program: the scan reports "ucode", ubus says wwand."""
+    env, set_out, _ = gate_env
+    _hold_qmi(gate_env, pid=1708, comm="ucode")
+    set_out("ubus.list", "network\nwwand\nlog\n")
+    r = run_gate(env, "qmi_owners")
+    assert r.returncode == 1
+    assert r.stdout.splitlines()[0] == "held"
+    assert "1708 ucode" in r.stdout
+    assert "wwand" in r.stdout
+
+
+def test_wwand_on_ubus_refuses_uqmi_even_with_the_device_closed(gate_env):
+    """Between two opens wwand has no descriptor on the device — and reopens it."""
+    env, set_out, _ = gate_env
+    set_out("ubus.list", "wwand\n")
+    set_out("open.out", '{"channel_id": 1, "sw1": 144, "sw2": 0}\n')
+    r = run_gate(env, "gate_slot_identity")
+    assert r.returncode != 0
+    assert "wwand" in r.stdout
+    assert not _uqmi_ran(gate_env)
+
+
+def test_imei_gate_warns_and_does_not_run_uqmi_when_the_device_is_held(gate_env):
+    """The IMEI is optional; the holder's replies are not the gate's to take."""
+    env, set_out, _ = gate_env
+    _hold_qmi(gate_env)
+    set_out("imei.out", '"123456789012345"\n')
+    r = run_gate(env, "gate_imei")
+    assert r.returncode == 0, "a held device must not block a download that needs no IMEI"
+    assert "WARN" in r.stdout and "PASS" not in r.stdout
+    assert "4242 uqmi" in r.stdout, "the warning must name the holder, not read as 'no IMEI'"
+    assert not _uqmi_ran(gate_env)
+
+
+def test_cold_repower_is_refused_before_anything_is_powered_off(gate_env):
+    """G3 starts with slot identity; a refusal there must leave the card as it is."""
+    env, set_out, _ = gate_env
+    _hold_qmi(gate_env)
+    set_out("open.out", '{"channel_id": 1, "sw1": 144, "sw2": 0}\n')
+    set_out("state.seq", "0|{}\n0|{}\n" + ("0|" + READY + "\n") * 40)
+    r = run_gate(env, "gate_cold_repower", timeout=60)
+    assert r.returncode != 0
+    assert "held by another reader" in r.stdout
+    assert "powering OFF" not in r.stdout and "RECOVER" not in r.stdout
+    assert not _uqmi_ran(gate_env)
+
+
+def test_a_blind_holder_scan_refuses_uqmi(gate_env):
+    """/proc unreadable is "unknown", never "free" — the guard must fail closed."""
+    env, _, _ = gate_env
+    env["PROC_ROOT"] = str(Path(env["PROC_ROOT"]) / "does-not-exist")
+    r = run_gate(env, "qmi_owners")
+    assert r.returncode == 2
+    assert r.stdout.splitlines()[0] == "unknown"
+    r = run_gate(env, "gate_slot_identity")
+    assert r.returncode != 0
+    assert "is unknown" in r.stdout
+    assert not _uqmi_ran(gate_env)
+
+
+def test_no_uqmi_call_bypasses_the_guard():
+    """The guard is only as good as its coverage: the wrapper is the one door.
+
+    A function named ``uqmi`` shadows the binary for every later call in the
+    script, so a bare ``command uqmi`` or an absolute path is the only way
+    around it.
+    """
+    text = GATES.read_text()
+    i = text.index("uqmi() {")
+    wrapper = text[i : text.index("}", i)]
+    assert "qmi_check FAIL" in wrapper, "the wrapper must consult the guard"
+    assert 'command uqmi "$@"' in wrapper
+    code = (ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+    bypasses = [ln for ln in code if re.search(r"(command\s+uqmi|/uqmi\s)", ln)]
+    assert bypasses == ['  command uqmi "$@"'], bypasses
+    for gate in ("gate_imei", "gate_slot_identity"):
+        body = text[text.index(gate + "() {") :]
+        body = body[: body.index("\n}\n")]
+        assert "qmi_check" in body, f"{gate} must check before its first uqmi call"
+
+
+# --------------------------------------------------------------------------
 # the provisioner must actually call the repower before the paid step
 # --------------------------------------------------------------------------
 def test_provisioner_runs_g3_before_the_download():
@@ -662,7 +826,9 @@ def provisioner(tmp_path):
     relay.write_text("#!/bin/sh\n")
     relay.chmod(0o755)
 
-    _write_stub(shim, "sleep", "exit 0\n")
+    # sleep and the relay both log to calls.log, so a test can assert ORDER
+    # ("settle between the two Gate 0 reads"), not just "sleep was called"
+    _write_stub(shim, "sleep", 'printf \'sleep %s\\n\' "$*" >> "$SHIM/calls.log"\nexit 0\n')
     _write_stub(shim, "timeout", 'shift; exec "$@"\n')  # drop the duration
     _write_stub(shim, "getent", "exit 0\n")
     _write_stub(
@@ -683,6 +849,8 @@ esac
 printf '%s\\n' "$*" >> "$SHIM/ssh.args"
 case "$*" in
   *--get-imei*)         cat "$SHIM/imei.out" 2>/dev/null ;;
+  *qmi_owners*)         cat > /dev/null; cat "$SHIM/owners.out" 2>/dev/null || echo free ;;
+  *"ubus call wwand status"*) cat "$SHIM/ubus.out" 2>/dev/null ;;
   *gate_cold_repower*)  cat > /dev/null; cat "$SHIM/repower.out" 2>/dev/null
                         [ ! -f "$SHIM/repower.rc" ] || exit "$(cat "$SHIM/repower.rc")" ;;
 esac
@@ -691,15 +859,27 @@ exit 0
     )
     # python3: the relay. relay.py does NOT propagate lpac's exit status, which
     # is exactly why the provisioner has to verdict on the transcript.
+    # <stem>.seq (one transcript per line) answers a different transcript per
+    # call; without it every call answers from <stem>.out.
     _write_stub(
         shim,
         "python3",
         """
 printf '%s\\n' "$*" >> "$SHIM/relay.args"
+printf 'relay %s\\n' "$*" >> "$SHIM/calls.log"
+answer() {
+  if [ -f "$SHIM/$1.seq" ]; then
+    n="$(cat "$SHIM/$1.n" 2>/dev/null || echo 1)"; echo $((n + 1)) > "$SHIM/$1.n"
+    sed -n "${n}p" "$SHIM/$1.seq"
+  else
+    cat "$SHIM/$1.out" 2>/dev/null
+  fi
+}
 case "$*" in
-  *"profile list"*)      cat "$SHIM/profile-list.out" 2>/dev/null ;;
-  *"notification list"*) cat "$SHIM/notification-list.out" 2>/dev/null ;;
-  *"profile download"*)  echo '{"type":"lpa","payload":{"code":-1,"message":"stub"}}' ;;
+  *"profile list"*)        answer profile-list ;;
+  *"notification list"*)   answer notification-list ;;
+  *"notification process"*) echo '{"type":"lpa","payload":{"code":0,"message":"success"}}' ;;
+  *"profile download"*)    echo '{"type":"lpa","payload":{"code":-1,"message":"stub"}}' ;;
 esac
 exit 0
 """,
@@ -722,14 +902,16 @@ exit 0
         env.pop(k, None)
 
     class Runner:
-        """Callable: run([code]) -> (CompletedProcess, stdout+stderr)."""
+        """Callable: run([code], env_extra={...}) -> (CompletedProcess, stdout+stderr)."""
 
         shim_dir = shim
         evidence_dir = evidence
 
-        def __call__(self, code="LPA:1$smdp.example$ABC123", timeout=60):
+        def __call__(self, code="LPA:1$smdp.example$ABC123", timeout=60, env_extra=None):
+            run_env = dict(env)
+            run_env.update(env_extra or {})
             r = subprocess.run(
-                ["bash", str(PROVISION), code], env=env, capture_output=True, text=True, timeout=timeout
+                ["bash", str(PROVISION), code], env=run_env, capture_output=True, text=True, timeout=timeout
             )
             return r, r.stdout + r.stderr
 
@@ -810,3 +992,207 @@ def test_provisioner_refuses_a_failed_repower_before_the_paid_step(provisioner):
     assert "do NOT spend the code" in out
     assert "not a real reset" in out, "the gate's reason must reach the operator"
     assert "PHASE 5" not in out
+
+
+# --------------------------------------------------------------------------
+# the one-reader law, in the provisioner (conwrt#970)
+#
+# The ssh stub would answer --get-imei and gate_cold_repower perfectly well.
+# That is the point: on a unit where another reader holds the QMI device the
+# provisioner must not ask.
+# --------------------------------------------------------------------------
+HELD = (
+    "held\n"
+    "1708 ucode (ucode /usr/sbin/wwand )\n"
+    "wwand (ubus object registered — it opens /dev/cdc-wdm0 itself)\n"
+)
+
+
+def _ssh_calls(run) -> str:
+    return (run.shim_dir / "ssh.args").read_text()
+
+
+def test_provisioner_never_runs_uqmi_on_a_held_device(provisioner):
+    _green_before_repower(provisioner)
+    (provisioner.shim_dir / "owners.out").write_text(HELD)
+    (provisioner.shim_dir / "imei.out").write_text('"123456789012345"\n')
+    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    r, out = provisioner()
+    assert r.returncode != 0, out
+    assert "do NOT spend the code" in out
+    assert "PHASE 5" not in out, "the code was spent where uqmi is forbidden"
+    calls = _ssh_calls(provisioner)
+    assert "qmi_owners" in calls
+    assert "--get-imei" not in calls, "uqmi ran next to the daemon"
+    assert "gate_cold_repower" not in calls, "G3 ran uqmi next to the daemon"
+    assert "1708 ucode" in out and "wwand" in out, "the operator must see who holds the device"
+    assert "SIM slot toggle" in out and "NADANADA_SKIP_REPOWER=1" in out
+    assert (provisioner.evidence_dir / "qmi-owners.txt").read_text() == HELD
+
+
+def test_provisioner_takes_the_imei_from_wwand_when_qmi_is_held(provisioner):
+    """ubus is a socket: reading the IMEI there contends with nobody."""
+    _green_before_repower(provisioner)
+    (provisioner.shim_dir / "owners.out").write_text(HELD)
+    (provisioner.shim_dir / "imei.out").write_text('"111111111111111"\n')  # must not be used
+    (provisioner.shim_dir / "ubus.out").write_text('{"imei": "123456789012345", "state": "READY"}\n')
+    r, out = provisioner(env_extra={"NADANADA_SKIP_REPOWER": "1"})
+    assert "PHASE 5" in out, out
+    assert "--get-imei" not in _ssh_calls(provisioner)
+    assert "IMEI: 123456789012345 (via wwand (ubus))" in out
+    assert " -i 123456789012345" in (provisioner.shim_dir / "relay.args").read_text()
+
+
+def test_provisioner_runs_without_the_imei_when_the_device_is_held_and_wwand_has_none(
+    provisioner,
+):
+    """The IMEI is optional; a held device must not block the download (#970)."""
+    _green_before_repower(provisioner)
+    (provisioner.shim_dir / "owners.out").write_text(HELD)
+    r, out = provisioner(env_extra={"NADANADA_SKIP_REPOWER": "1"})
+    assert "PHASE 5" in out, out
+    assert "the QMI device is held and wwand did not expose it" in out
+    assert " -i " not in (provisioner.shim_dir / "relay.args").read_text()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "",  # ssh failed: no answer at all
+        "usage text of an older gates script\n",
+        "unknown\nthe holder scan under /proc saw no file descriptors\n",
+    ],
+)
+def test_provisioner_treats_anything_but_free_as_held(provisioner, answer):
+    """Only an explicit `free` lets uqmi run: no answer, an old script, a blind scan — none do."""
+    _green_before_repower(provisioner)
+    (provisioner.shim_dir / "owners.out").write_text(answer)
+    (provisioner.shim_dir / "imei.out").write_text('"123456789012345"\n')
+    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    r, out = provisioner()
+    assert r.returncode != 0, out
+    assert "--get-imei" not in _ssh_calls(provisioner), out
+    assert "PHASE 5" not in out, out
+
+
+def test_provisioner_does_not_run_uqmi_without_the_gates_script(provisioner):
+    _green_before_repower(provisioner)
+    (provisioner.shim_dir / "imei.out").write_text('"123456789012345"\n')
+    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    r, out = provisioner(env_extra={"NADANADA_GATES": "/nonexistent/nr7101-esim-gates.sh"})
+    assert r.returncode != 0, out
+    assert "missing gates script" in out, "the reason must be the missing script, not a holder"
+    assert "--get-imei" not in _ssh_calls(provisioner)
+
+
+# --------------------------------------------------------------------------
+# the verdict path must survive its own answers (conwrt#971)
+#
+# Under `set -o pipefail` a `grep` that matches nothing fails its assignment,
+# and the script died silently — no ABORT, no RESULT — on an empty queue, a
+# drained queue, a fresh eUICC and a failed download.
+# --------------------------------------------------------------------------
+EMPTY_QUEUE = '{"type":"lpa","payload":{"code":0,"message":"success","data":[]}}'
+INSTALLED = '{"type":"lpa","payload":{"code":0,"message":"success","data":[{"iccid":"89000000000000000001"}]}}'
+AT_TIMEOUT = (
+    '{"type":"lpa","payload":{"code":-1,"message":"euicc_init",'
+    '"data":"AT command timeout (30000 ms)"}}'
+)
+
+
+def _reaches_the_paid_step(provisioner, notifications):
+    (provisioner.shim_dir / "profile-list.out").write_text(OK_PROFILE_LIST + "\n")
+    (provisioner.shim_dir / "notification-list.out").write_text(notifications)
+    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+
+
+def test_provisioner_reports_a_failed_install_instead_of_dying(provisioner):
+    """Nothing installed, empty queue, fresh card: the failed-download shape."""
+    _reaches_the_paid_step(provisioner, EMPTY_QUEUE + "\n")
+    r, out = provisioner()
+    assert "RESULT: failed" in out, out
+    assert r.returncode != 0, "a failed install must not exit 0"
+    assert "final_state: failed" in (provisioner.evidence_dir / "run.log").read_text()
+
+
+def test_provisioner_survives_a_drained_queue(provisioner):
+    """One PIR before, none after processing: zero remaining is the goal, not a crash."""
+    (provisioner.shim_dir / "profile-list.out").write_text(OK_PROFILE_LIST + "\n")
+    (provisioner.shim_dir / "notification-list.seq").write_text(
+        "".join(line + "\n" for line in (OK_NOTIFICATIONS, OK_NOTIFICATIONS, EMPTY_QUEUE, EMPTY_QUEUE))
+    )
+    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    r, out = provisioner()
+    assert "pending before: 1 | remaining after: 0" in out, out
+    assert "RESULT:" in out, "the run died before its summary"
+
+
+def test_provisioner_does_not_count_a_failed_read_as_zero_remaining(provisioner):
+    """The list after processing failed: UNKNOWN, not "nothing left"."""
+    (provisioner.shim_dir / "profile-list.out").write_text(OK_PROFILE_LIST + "\n")
+    (provisioner.shim_dir / "notification-list.seq").write_text(
+        "".join(line + "\n" for line in (OK_NOTIFICATIONS, OK_NOTIFICATIONS, AT_TIMEOUT, EMPTY_QUEUE))
+    )
+    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    r, out = provisioner()
+    assert "remaining after: UNKNOWN" in out and "may still be pending" in out, out
+
+
+def test_provisioner_reports_a_successful_first_install_on_a_fresh_card(provisioner):
+    """No ICCID before, one after — the script used to die AFTER the paid step worked."""
+    (provisioner.shim_dir / "profile-list.seq").write_text(
+        "".join(line + "\n" for line in (OK_PROFILE_LIST, INSTALLED))
+    )
+    (provisioner.shim_dir / "notification-list.out").write_text(EMPTY_QUEUE + "\n")
+    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    r, out = provisioner()
+    assert "NEW PROFILE ON CARD: ICCID 89000000000000000001" in out, out
+    assert "RESULT: SUCCESS" in out, out
+    assert r.returncode == 0, out
+
+
+def test_no_verdict_line_puts_a_bare_grep_in_a_command_substitution():
+    """The pipefail class, pinned at the source: every `grep` in a `X="$(…)"` must tolerate no match."""
+    text = PROVISION.read_text()
+    bare = [ln for ln in text.splitlines() if '="$(' in ln and "| grep" in ln and "|| true" not in ln]
+    assert bare == [], bare
+    assert "set -euo pipefail" in text, "the helpers exist because of pipefail; keep both or neither"
+    for helper in ("count_matches()", "match_lines()"):
+        assert helper in text
+
+
+def test_provisioner_refuses_to_spend_without_a_notification_baseline(provisioner):
+    """The BEFORE list failed twice: no baseline, no spend (#971 E — hit live)."""
+    (provisioner.shim_dir / "profile-list.out").write_text(OK_PROFILE_LIST + "\n")
+    (provisioner.shim_dir / "notification-list.out").write_text(AT_TIMEOUT + "\n")
+    r, out = provisioner()
+    assert r.returncode != 0, out
+    assert "no notification baseline" in out and "FIX THIS BEFORE SPENDING THE CODE" in out
+    assert "PHASE 4" not in out, "the run reached the paid sequence with no baseline"
+    assert (provisioner.evidence_dir / "notification-list-before.attempt1.txt").exists()
+
+
+def test_provisioner_retries_the_notification_baseline_once(provisioner):
+    (provisioner.shim_dir / "profile-list.out").write_text(OK_PROFILE_LIST + "\n")
+    (provisioner.shim_dir / "notification-list.seq").write_text(
+        "".join(line + "\n" for line in (AT_TIMEOUT, OK_NOTIFICATIONS, OK_NOTIFICATIONS, EMPTY_QUEUE, EMPTY_QUEUE))
+    )
+    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    r, out = provisioner()
+    assert "one retry" in out, out
+    relay_calls = (provisioner.shim_dir / "relay.args").read_text().splitlines()
+    paid_step = next(i for i, line in enumerate(relay_calls) if "profile download" in line)
+    assert sum("notification list" in line for line in relay_calls[:paid_step]) == 2, relay_calls
+
+
+def test_provisioner_settles_between_the_gate0_reads(provisioner):
+    """profile list -> settle -> notification list: back-to-back relay reads flake."""
+    _reaches_the_paid_step(provisioner, EMPTY_QUEUE + "\n")
+    r, out = provisioner()
+    calls = (provisioner.shim_dir / "calls.log").read_text().splitlines()
+    # "relay <path> -- <args>" and "sleep <secs>": keep the part after the "--"
+    steps = [line.split(" -- ", 1)[-1] for line in calls]
+    first_profile = steps.index("profile list")
+    first_notification = next(i for i, step in enumerate(steps) if "notification list" in step)
+    assert first_profile < first_notification, calls
+    assert any(step.startswith("sleep") for step in steps[first_profile + 1 : first_notification]), calls

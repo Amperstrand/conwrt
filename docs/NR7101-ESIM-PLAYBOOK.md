@@ -403,8 +403,10 @@ chain).
 
 ```sh
 lpac profile download -s <smdp> -m <matching-id> -i <imei>
-# the IMEI for -i is read on the router: uqmi -d /dev/cdc-wdm0 --get-imei
-# (the provisioner collects it itself; ubus wwand status is only the fallback)
+# the IMEI for -i is read on the router: `ubus call wwand status` on a wwand
+# unit; `uqmi -d /dev/cdc-wdm0 --get-imei` ONLY where nothing else holds the
+# device. The provisioner asks the gates first (qmi_owners) — one reader per
+# QMI control device (#970).
 ```
 
 **THE CONSUMPTION RULE**: with this build, failures before
@@ -436,6 +438,18 @@ reboot                            # the enable leaves the modem's USIM session s
 The tooling hygiene that prevents the wedge: never `kill -9` an lpac
 session (SIGTERM first — every SIGKILL mid-session risks an orphan);
 the `tmo` tool (conwrt #913) is the right shape for images without `timeout`.
+
+**ONE reader per QMI control device (#970).** Never run `uqmi` on a unit
+where wwand holds `/dev/cdc-wdm0` — not even a "read-only"
+`--uim-get-sim-state`. The driver hands each reply to whichever reader reads
+first, so the probe both loses its own replies (it prints `Failed to connect
+to service`) and takes the daemon's; on 2026-12-04 three such probes most
+likely cost wwand two UIM channel opens, and the eUICC answered `6A81` to
+every MANAGE CHANNEL until rung 4 cleared it. `sh nr7101-esim-gates.sh
+qmi_owners` lists the holders, and every `uqmi` in the gates goes through that
+check. G3's cold re-power is uqmi too: on a wwand unit the documented re-power
+is rung 4, and the provisioner stops before the paid step
+(`NADANADA_SKIP_REPOWER=1` says the toggle was done).
 
 ### The line's real capacity (2026-11-30, measured)
 
