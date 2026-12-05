@@ -189,20 +189,21 @@ mesh_id = "MyHomeMesh"
 ssid = "MeshNet"
 encryption = "1"
 key = "YourSecretPassword"
+fast_roaming = "1"
 auto_config = "2"
 </pre>
 
   <p>Flash each router (same command, repeat for each device):</p>
   <pre>
-python3 scripts/conwrt.py --model-id <your-model-id> --request-image --no-password
+python3 scripts/conwrt.py --model-id &lt;your-model-id&gt; --request-image --no-password
 </pre>
 
-  <p>Power on all routers. They auto-discover each other via the mesh ID and form a network. Connect your devices to <code>MeshNet</code> WiFi and roam seamlessly between nodes.</p>
+  <p>Power on all routers. They auto-discover each other via the mesh ID and form a network. Cable the node that has your uplink into the router: it becomes the portal (the gateway for the mesh), the others join it as peers. Connect your devices to <code>MeshNet</code> WiFi and roam between the gates with <code>fast_roaming = "1"</code> (802.11k/v/r staged on every gate).</p>
 
   <h3>Result</h3>
   <p>Whole-house WiFi mesh built from repurposed routers. No vendor lock-in, no proprietary apps, no expensive hardware. All nodes run the same firmware and can be managed with conwrt's SSH-based inventory and configuration tools.</p>
 
-  <p class="note">Note: <code>mesh11sd</code> is an untested and experimental preset. The uci commands and package lists are based on OpenWrt wiki documentation and community guides. This feature needs real-device validation before production use. Do not deploy to production routers until tested.</p>
+  <p class="note">Note: <code>mesh11sd</code> is hardware-verified on one device class only: a single Extreme Networks WS-AP3915i on OpenWrt 25.12.6 (mesh11sd 7.3.1). conwrt applied its options, the 802.11s mesh and the gate APs came up as configured and survived a reboot. A mesh of several nodes, client association and roaming between nodes are not yet hardware-verified — treat those as experimental.</p>
 </div>
 
 <div class="story" id="developer">

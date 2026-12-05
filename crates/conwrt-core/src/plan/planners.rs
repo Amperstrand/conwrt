@@ -2932,48 +2932,148 @@ pub(super) fn plan_adguard(model: &DeviceModel, ag: &AdguardProfile) -> Result<P
     })
 }
 
+/// 802.11r mobility domain derived from the SSID — the 16-bit fold of
+/// FNV-1a that `_mobility_domain` in `scripts/use_cases/mesh11sd.py`
+/// computes: every node of one mesh derives the same value with no shared
+/// secret and no hash dependency (parity: byte-for-byte, `{:04x}`).
+pub(super) fn mesh11sd_mobility_domain(ssid: &str) -> String {
+    let mut h: u32 = 0x811C_9DC5;
+    for byte in ssid.bytes() {
+        h = (h ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    }
+    format!("{:04x}", (h ^ (h >> 16)) & 0xFFFF)
+}
+
+/// 802.11k/v (+r) staged on every AP interface — the sections mesh11sd
+/// turns into mesh gates. ONE line on purpose: the transport joins
+/// line-contained control flow with ` && `, and a split loop is invalid
+/// shell (mirrors `_roaming_command` in the Python builder byte for
+/// byte). `ft_psk_generate_local=1` for PSK gates only: every PSK BSS
+/// derives the same PMK, so each gate can generate the key-holder keys
+/// itself (netifd's own default for PSK). An SAE handshake yields a
+/// per-BSS PMK, so SAE and mixed gates leave the option to netifd (25.12
+/// derives r0kh/r1kh from the key instead).
+fn mesh11sd_roaming_command(encryption: &str, ssid: &str) -> String {
+    let mut sets = String::new();
+    for option in [
+        "ieee80211k",
+        "rrm_neighbor_report",
+        "rrm_beacon_report",
+        "ieee80211v",
+        "bss_transition",
+    ] {
+        sets.push_str("uci set wireless.$s.");
+        sets.push_str(option);
+        sets.push_str("='1'; ");
+    }
+    if matches!(encryption, "1" | "2" | "3") {
+        sets.push_str("uci set wireless.$s.ieee80211r='1'; ");
+        sets.push_str("uci set wireless.$s.mobility_domain='");
+        sets.push_str(&mesh11sd_mobility_domain(ssid));
+        sets.push_str("'; ");
+        sets.push_str("uci set wireless.$s.ft_over_ds='1'; ");
+        if encryption == "3" {
+            sets.push_str("uci set wireless.$s.ft_psk_generate_local='1'; ");
+        }
+    }
+    format!(
+        "for s in $(uci -q show wireless 2>/dev/null \
+         | sed -n 's/^wireless\\.\\([^.]*\\)=wifi-iface$/\\1/p'); do \
+         [ \"$(uci -q get wireless.$s.mode)\" = ap ] || continue; {sets}done"
+    )
+}
+
+/// The wpad-basic -> full wpad swap for the 2.x apply path. 1.x carried
+/// opkg-era lines in the configure script (no-ops on apk systems); the
+/// Python side now rides packages / packages_remove
+/// (`opkg_install_script` in `scripts/profile/render.py`, whose apk
+/// branch this mirrors). `apk add` runs FIRST so an offline device keeps
+/// its working wpad; the removal runs only when the real `apk add`
+/// failure names the package we were told to drop AND is a conflict
+/// (`conflicts` / `breaks`, or apk v3's `trying to overwrite`), which is
+/// how wpad-basic-mbedtls -> wpad-mbedtls fails on 25.12.6. Every other
+/// failure is re-printed and fails the script. The opkg branch keeps the
+/// 1.x order (remove, then `EnsurePackage` installs full wpad). ONE line
+/// starting with `if command -v apk ` so the golden and parity
+/// comparators drop it like the `EnsurePackage` lines; pinned by unit
+/// test instead.
+fn mesh11sd_wpad_swap() -> String {
+    let install = "wpad-mbedtls";
+    let remove = "wpad-basic-mbedtls";
+    format!(
+        "if command -v apk >/dev/null 2>&1; then \
+         {{ _cw_out=$(apk add {install} 2>&1) && printf '%s\\n' \"$_cw_out\" \
+         || {{ _cw_out=$(apk update 2>&1 && apk add {install} 2>&1) && printf '%s\\n' \"$_cw_out\"; }} \
+         || {{ _cw_hit=; for _cw_r in {remove}; do case \"$_cw_out\" in *\"$_cw_r\"*) _cw_hit=1;; esac; done; \
+         case \"$_cw_out\" in *conflicts*|*breaks*|*\"trying to overwrite\"*) \
+         [ -n \"$_cw_hit\" ] && apk del {remove} && apk add {install};; \
+         *) printf '%s\\n' \"$_cw_out\" >&2; false;; esac; }}; }}; \
+         else opkg remove wpad-basic-mbedtls wpad-basic-wolfssl wpad-basic-openssl wpad-basic 2>/dev/null || true; fi"
+    )
+}
+
 pub(super) fn plan_mesh11sd(
     model: &DeviceModel,
     mesh: &Mesh11sdProfile,
 ) -> Result<Plan, Unsupported> {
     mesh.validate()?;
-    let literal = |v: String| UciValue::Literal(v);
-    let mut setup_options = vec![
-        ("auto_mesh_id".into(), literal(mesh.mesh_id.clone())),
-        ("mesh_gate_base_ssid".into(), literal(mesh.ssid.clone())),
-        (
-            "mesh_gate_encryption".into(),
-            literal(mesh.encryption.clone()),
-        ),
-    ];
-    if !mesh.key.is_empty() {
-        setup_options.push(("mesh_gate_key".into(), literal(mesh.key.clone())));
+    let literal = |v: &str| UciValue::Literal(v.to_string());
+    // Option order matters for byte parity (the Python dict insertion
+    // order); mesh11sd reads them all at daemon start.
+    let mut setup_options: Vec<(String, UciValue)> =
+        vec![("auto_mesh_id".into(), literal(&mesh.mesh_id))];
+    if !mesh.mesh_key.is_empty() {
+        setup_options.push(("auto_mesh_key".into(), literal(&mesh.mesh_key)));
     }
-    setup_options.push(("auto_config".into(), literal(mesh.auto_config.clone())));
-    let ops = vec![
-        PlanOp::EnsurePackage {
-            name: "mesh11sd".into(),
-        },
-        PlanOp::EnsurePackage {
-            name: "ip-full".into(),
-        },
-        PlanOp::EnsurePackage {
-            name: "kmod-nft-bridge".into(),
-        },
-        PlanOp::EnsurePackage {
-            name: "vxlan".into(),
-        },
-        PlanOp::Shell {
-            command: "opkg remove wpad-basic-mbedtls wpad-basic-wolfssl wpad-basic-openssl \
-                      wpad-basic 2>/dev/null || true"
-                .into(),
-        },
-        PlanOp::Shell {
-            command: "opkg install wpad-mbedtls 2>/dev/null || true".into(),
-        },
-        PlanOp::Shell {
-            command: "service wpad restart 2>/dev/null || true".into(),
-        },
+    setup_options.push(("auto_mesh_band".into(), literal(&mesh.mesh_band)));
+    if !mesh.portal_channel.is_empty() {
+        setup_options.push(("portal_channel".into(), literal(&mesh.portal_channel)));
+    }
+    setup_options.push(("mesh_gate_base_ssid".into(), literal(&mesh.ssid)));
+    setup_options.push(("mesh_gate_encryption".into(), literal(&mesh.encryption)));
+    if !mesh.key.is_empty() {
+        setup_options.push(("mesh_gate_key".into(), literal(&mesh.key)));
+    }
+    for (option, value) in [
+        ("auto_config", &mesh.auto_config),
+        ("ssid_suffix_enable", &mesh.ssid_suffix),
+        ("vtun_enable", &mesh.vtun_enable),
+        ("portal_detect", &mesh.portal_detect),
+    ] {
+        setup_options.push((option.into(), literal(value)));
+    }
+    if !mesh.country.is_empty() {
+        setup_options.push(("country".into(), literal(&mesh.country)));
+    }
+    setup_options.push((
+        "portal_use_default_ipv4".into(),
+        literal(&mesh.keep_lan_ipv4),
+    ));
+
+    // The swap must precede `EnsurePackage wpad-mbedtls`: apk refuses to
+    // select a package that conflicts with an installed one, and under
+    // the 2.x `set -e` preamble that abort would never reach the swap.
+    let mut ops: Vec<PlanOp> = vec![PlanOp::Shell {
+        command: mesh11sd_wpad_swap(),
+    }];
+    for name in [
+        "mesh11sd",
+        "wpad-mbedtls",
+        "ip-full",
+        "kmod-nft-bridge",
+        "vxlan",
+    ] {
+        ops.push(PlanOp::EnsurePackage { name: name.into() });
+    }
+    if mesh.fast_roaming == "1" {
+        ops.push(PlanOp::Shell {
+            command: mesh11sd_roaming_command(&mesh.encryption, &mesh.ssid),
+        });
+        ops.push(PlanOp::CommitUci {
+            config: "wireless".into(),
+        });
+    }
+    ops.extend([
         PlanOp::SetUciOptions {
             config: "mesh11sd".into(),
             section: "setup".into(),
@@ -2982,16 +3082,24 @@ pub(super) fn plan_mesh11sd(
         PlanOp::CommitUci {
             config: "mesh11sd".into(),
         },
-        PlanOp::Shell {
-            command: "service mesh11sd restart 2>/dev/null || true".into(),
+        PlanOp::Service {
+            name: "mesh11sd".into(),
+            action: ServiceAction::Enable,
+        },
+        PlanOp::Service {
+            name: "mesh11sd".into(),
+            action: ServiceAction::Restart,
         },
         PlanOp::Shell {
             command: format!(
-                "echo \"Mesh11sd configured: mesh_id={} ssid={}\"",
-                mesh.mesh_id, mesh.ssid
+                "echo {}",
+                shell_quote(&format!(
+                    "Mesh11sd configured: mesh_id={} ssid={}",
+                    mesh.mesh_id, mesh.ssid
+                ))
             ),
         },
-    ];
+    ]);
     let verification = vec![VerificationCheck {
         description: "mesh id persisted".into(),
         command: "uci -q get mesh11sd.setup.auto_mesh_id".into(),

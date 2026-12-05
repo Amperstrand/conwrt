@@ -191,12 +191,18 @@ class TestParityDoh:
 class TestParityMesh11sd:
     def test_default(self):
         from use_cases.mesh11sd import _build_mesh11sd_ops
-        _assert_parity(_build_mesh11sd_ops, {"mesh_id": "test-mesh"})
+        _assert_parity(_build_mesh11sd_ops, {"mesh_id": "test-mesh", "key": "meshpass123"})
 
     def test_with_ap(self):
         from use_cases.mesh11sd import _build_mesh11sd_ops
         _assert_parity(_build_mesh11sd_ops, {
-            "mesh_id": "test-mesh", "ssid": "MeshNet", "key": "secret",
+            "mesh_id": "test-mesh", "ssid": "MeshNet", "key": "meshpass123",
+        })
+
+    def test_roaming(self):
+        from use_cases.mesh11sd import _build_mesh11sd_ops
+        _assert_parity(_build_mesh11sd_ops, {
+            "mesh_id": "test-mesh", "key": "meshpass123", "encryption": "3", "fast_roaming": "1",
         })
 
 

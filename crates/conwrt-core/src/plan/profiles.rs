@@ -799,52 +799,144 @@ impl Default for AdguardProfile {
     }
 }
 
-/// Automated 802.11s mesh networking — port of the tested 1.x
-/// `mesh11sd` preset (`scripts/use_cases/mesh11sd.py`). The plan swaps
-/// wpad-basic for full wpad (verbatim 1.x shell, opkg-era commands
-/// kept for parity — they no-op on apk systems), then shapes the
-/// daemon's `setup` section. Option order matters for byte parity:
-/// `mesh_gate_key` lands BETWEEN `mesh_gate_encryption` and
-/// `auto_config` (1.x dict insertion order).
+/// Automated 802.11s mesh networking via the mesh11sd daemon — port of
+/// `scripts/use_cases/mesh11sd.py`, written against OpenWrt 25.12.x /
+/// mesh11sd 7.3.x and verified on a WS-AP3915i (single node): the
+/// daemon reads `mesh11sd.setup` when it starts, so every option is
+/// committed before it is restarted, and a portal keeps
+/// `network.lan.ipaddr`. Option order matters for byte parity (the
+/// Python dict insertion order).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mesh11sdProfile {
-    /// Unique mesh network ID, required — must match on all nodes
-    /// (1.x required-param gate).
+    /// Unique mesh network ID, required — must match on all nodes.
     pub mesh_id: String,
-    /// Base SSID for the mesh gate AP (1.x default `MeshNet`).
-    /// WiFi uplink SSID (required for kind=wifi).
+    /// SAE key of the mesh backhaul itself (empty = derived from mesh_id).
+    pub mesh_key: String,
+    /// Base SSID for the mesh gate AP (default `MeshNet`; at most 30
+    /// bytes, 22 with the per-gate suffix enabled).
     pub ssid: String,
-    /// Mesh gate encryption: `0`=none, `1`=wpa3, `2`=wpa2, `3`=mixed
-    /// (1.x default `1`; kept a string for parity).
-    /// none | psk2 | sae | sae-mixed (1.x `_WIFI_ENCRYPTIONS`).
+    /// Mesh gate encryption: `0`=none, `1`=WPA3 (sae), `2`=WPA2+WPA3
+    /// mixed, `3`=WPA2 (psk2), `4`=OWE.
     pub encryption: String,
-    /// WiFi key for the mesh gate AP (empty = none).
-    /// WiFi PSK (required unless encryption=none).
+    /// WiFi key for the mesh gate AP: 8-63 characters, required for
+    /// encryption 1/2/3, unused for 0/4.
     pub key: String,
-    /// Auto-config mode: `0`=disabled, `1`=auto, `2`=auto+commit
-    /// (1.x default `0`).
+    /// Auto-config mode: `0`=off, `1`=mesh11sd configures mesh and gates,
+    /// `2`=configure and commit all.
     pub auto_config: String,
+    /// Radio band carrying the mesh backhaul (2g = 2.4 GHz at 20 MHz).
+    pub mesh_band: String,
+    /// 2.4 GHz mesh channel: 1-13, `auto` or `default`; empty keeps the
+    /// radio's (forced portals only).
+    pub portal_channel: String,
+    /// `1` = append the per-gate `-<band>-<mac>-<radio>` suffix to each
+    /// gate SSID.
+    pub ssid_suffix: String,
+    /// `1` = mesh11sd VTunnel guest network.
+    pub vtun_enable: String,
+    /// `0`=force portal on this node, `1`=auto detect upstream.
+    pub portal_detect: String,
+    /// `1` = the portal keeps `network.lan.ipaddr` as configured; `0` =
+    /// mesh11sd replaces it with an address hashed from mesh_id.
+    pub keep_lan_ipv4: String,
+    /// ISO regulatory country for the mesh radios (e.g. `NO`); empty
+    /// leaves mesh11sd's default.
+    pub country: String,
+    /// `1` = stage 802.11k/v (+802.11r for PSK/SAE gates) on the gate APs.
+    pub fast_roaming: String,
 }
 
 impl Default for Mesh11sdProfile {
     fn default() -> Self {
         Self {
             mesh_id: String::new(),
+            mesh_key: String::new(),
             ssid: "MeshNet".into(),
             encryption: "1".into(),
             key: String::new(),
-            auto_config: "0".into(),
+            auto_config: "1".into(),
+            mesh_band: "2g".into(),
+            portal_channel: String::new(),
+            ssid_suffix: "0".into(),
+            vtun_enable: "0".into(),
+            portal_detect: "1".into(),
+            keep_lan_ipv4: "1".into(),
+            country: String::new(),
+            fast_roaming: "0".into(),
         }
     }
 }
 
 impl Mesh11sdProfile {
-    /// 1.x has exactly one gate: `mesh_id` is a required param.
+    /// Mirrors `_resolve_params` in the Python builder field for field.
     pub fn validate(&self) -> Result<(), Unsupported> {
         if self.mesh_id.is_empty() {
             return Err(Unsupported::InvalidParams(
-                "mesh_id is required (must match on all mesh nodes)".into(),
+                "mesh_id is required (it must match on all nodes)".into(),
             ));
+        }
+        for (field, value, choices) in [
+            (
+                "encryption",
+                &self.encryption,
+                &["0", "1", "2", "3", "4"][..],
+            ),
+            ("auto_config", &self.auto_config, &["0", "1", "2"][..]),
+            (
+                "mesh_band",
+                &self.mesh_band,
+                &["2g", "2g40", "5g", "6g", "60g"][..],
+            ),
+            ("ssid_suffix", &self.ssid_suffix, &["0", "1"][..]),
+            ("vtun_enable", &self.vtun_enable, &["0", "1"][..]),
+            (
+                "portal_detect",
+                &self.portal_detect,
+                &["0", "1", "3", "4", "5"][..],
+            ),
+            ("keep_lan_ipv4", &self.keep_lan_ipv4, &["0", "1"][..]),
+            ("fast_roaming", &self.fast_roaming, &["0", "1"][..]),
+        ] {
+            if !choices.contains(&value.as_str()) {
+                return Err(Unsupported::InvalidParams(format!(
+                    "mesh11sd: {field} must be one of: {}",
+                    choices.join(", ")
+                )));
+            }
+        }
+        let ssid_max = if self.ssid_suffix == "1" { 22 } else { 30 };
+        if self.ssid.is_empty() || self.ssid.len() > ssid_max {
+            return Err(Unsupported::InvalidParams(format!(
+                "mesh11sd: ssid must be 1-{ssid_max} bytes when ssid_suffix is {}, got {:?}",
+                self.ssid_suffix, self.ssid
+            )));
+        }
+        if matches!(self.encryption.as_str(), "1" | "2" | "3")
+            && !(8..=63).contains(&self.key.len())
+        {
+            return Err(Unsupported::InvalidParams(format!(
+                "mesh11sd: key must be 8-63 characters when encryption is 1, 2 or 3, got {}",
+                self.key.len()
+            )));
+        }
+        let country_ok =
+            self.country.len() == 2 && self.country.bytes().all(|b| b.is_ascii_uppercase());
+        if !self.country.is_empty() && !country_ok {
+            return Err(Unsupported::InvalidParams(format!(
+                "mesh11sd: country must be two capital letters (ISO 3166-1), got {:?}",
+                self.country
+            )));
+        }
+        let channel_ok = matches!(self.portal_channel.as_str(), "auto" | "default")
+            || self
+                .portal_channel
+                .parse::<u8>()
+                .is_ok_and(|n| (1..=13).contains(&n) && n.to_string() == self.portal_channel);
+        if !self.portal_channel.is_empty() && !channel_ok {
+            return Err(Unsupported::InvalidParams(format!(
+                "mesh11sd: portal_channel must be auto, default or 1-13, got {:?}",
+                self.portal_channel
+            )));
         }
         Ok(())
     }
