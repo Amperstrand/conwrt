@@ -319,8 +319,12 @@ class TestCmdEsimBundle:
         assert "LPAC_APDU_AT_HEX=UPPER" in out
         assert "Gate 0" in out
         assert "esim-http-relay" in out
-        # the proof that the bundle LOADS on this unit, not just that it arrived
-        assert "LD_PRELOAD=" in out and "/usr/lib/lpac/driver/" in out
+        # the proof that the bundle LOADS on this unit, not just that it arrived:
+        # two tests per driver, the object first (#966: on musl a preload that
+        # cannot be loaded is skipped with status 0, so LD_PRELOAD alone proves nothing)
+        proof = [ln for ln in out.splitlines() if "LD_PRELOAD=" in ln]
+        assert len(proof) == 1 and "/usr/lib/lpac/driver/" in proof[0]
+        assert proof[0].index("ldd ") < proof[0].index("LD_PRELOAD=")
 
     def test_corrupted_artifact_refused(self, tmp_path, capsys):
         art = build_bundle(tmp_path)
@@ -347,9 +351,11 @@ class TestCmdEsimBundle:
             calls.append(list(argv))
             if argv[0] == "scp":
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            # the probe's two lines per driver, as the unit prints them
             return subprocess.CompletedProcess(
                 argv, 0, stdout="lpac 2.3.0\nBUNDLE-INSTALLED\n"
-                + "".join(f"DRIVER-RC {d} 0\n" for d in REQUIRED_DRIVERS),
+                + "".join(f"DRIVER-OBJ {d} 0\nDRIVER-RC {d} 0\n"
+                          for d in REQUIRED_DRIVERS),
                 stderr="")
 
         monkeypatch.setattr(cmd_esim_bundle.subprocess, "run", fake_run)
@@ -357,8 +363,12 @@ class TestCmdEsimBundle:
         assert rc == 0
         assert calls[0][0] == "scp" and calls[0][1] == "-O"
         assert "tar -xzf" in calls[1][-1]
-        # the install step makes the unit's own loader prove each driver loads
-        assert "LD_PRELOAD=" in calls[1][-1] and "/usr/lib/lpac/driver/" in calls[1][-1]
+        # the install step proves each driver twice on the unit: a loadable
+        # object (ldd), then loaded (the loader itself)
+        install = calls[1][-1]
+        assert "DRIVER-OBJ" in install and "DRIVER-RC" in install
+        assert install.index("ldd ") < install.index("LD_PRELOAD=")
+        assert "/usr/lib/lpac/driver/" in install
         out = capsys.readouterr().out
         assert "installed on 192.168.5.1" in out
         assert "driver_http_curl.so loads on this unit" in out
@@ -378,7 +388,12 @@ class TestCmdEsimBundle:
                 argv, 0, stdout=(
                     '{"type":"lpa","payload":{"code":0,"message":"success",'
                     '"data":"2.3.0.r489.a78a498712fa"}}\nBUNDLE-INSTALLED\n'
-                    "DRIVER-RC driver_apdu_at_csim.so 0\n"
+                    "DRIVER-OBJ driver_apdu_at_csim.so 0\nDRIVER-RC driver_apdu_at_csim.so 0\n"
+                    "DRIVER-OBJ driver_http_curl.so 127\n"
+                    "DRIVER-OBJERR driver_http_curl.so: Error loading shared library "
+                    "libatomic.so.1: No such file or directory "
+                    "(needed by /usr/lib/lpac/driver/../lib/libssl.so.3)\n"
+                    "DRIVER-RC driver_http_curl.so 127\n"
                     "DRIVER-ERR driver_http_curl.so: Error loading shared library "
                     "libatomic.so.1: No such file or directory "
                     "(needed by /usr/lib/lpac/driver/../lib/libssl.so.3)\n"
@@ -414,6 +429,50 @@ class TestCmdEsimBundle:
         rc = cmd_esim_bundle.cmd_esim_bundle(self._args(art, push="192.168.5.1"))
         assert rc == 1
         assert "no load verdict" in capsys.readouterr().err
+
+    def test_push_refused_when_a_driver_is_not_a_loadable_object(self, tmp_path, monkeypatch, capsys):
+        # #966: the driver file is there but is not an ELF shared object (a
+        # truncated or empty extraction). On musl the preload of it is skipped
+        # with status 0 and no message, so the load test alone calls this a
+        # pass. The object test is what refuses it. ldd's wording is the one
+        # recorded in #966.
+        art = build_bundle(tmp_path)
+
+        def fake_run(argv, **kw):
+            if argv[0] == "scp":
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(
+                argv, 0, stdout=(
+                    "lpac 2.3.0\nBUNDLE-INSTALLED\n"
+                    "DRIVER-OBJ driver_apdu_at_csim.so 0\nDRIVER-RC driver_apdu_at_csim.so 0\n"
+                    "DRIVER-OBJ driver_http_curl.so 1\n"
+                    "DRIVER-OBJERR driver_http_curl.so: ldd: cannot load "
+                    "/usr/lib/lpac/driver/driver_http_curl.so: Not a dynamic program\n"
+                    "DRIVER-RC driver_http_curl.so 0\n"),
+                stderr="")
+
+        monkeypatch.setattr(cmd_esim_bundle.subprocess, "run", fake_run)
+        rc = cmd_esim_bundle.cmd_esim_bundle(self._args(art, push="192.168.5.1"))
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert "driver_http_curl.so does not load" in err
+        assert "Not a dynamic program" in err
+        assert "installed on" not in capsys.readouterr().out
+
+    def test_one_line_alone_is_not_a_verdict(self):
+        # a driver with only one of its two lines is unmeasured, whichever
+        # line is missing: the load test's 0 could be a skipped preload
+        out = ("DRIVER-OBJ a.so 0\nDRIVER-RC a.so 0\n"
+               "DRIVER-OBJ b.so 0\n"          # no load line
+               "DRIVER-RC c.so 0\n")          # no object line
+        assert set(cmd_esim_bundle._driver_verdicts(out)) == {"a.so"}
+
+    def test_object_test_failure_is_the_verdict_when_the_preload_says_zero(self):
+        out = ("DRIVER-OBJ d.so 1\n"
+               "DRIVER-OBJERR d.so: ldd: cannot load d.so: No such file or directory\n"
+               "DRIVER-RC d.so 0\n")
+        assert cmd_esim_bundle._driver_verdicts(out) == {
+            "d.so": (1, "ldd: cannot load d.so: No such file or directory")}
 
     def test_cli_dispatch_end_to_end(self, tmp_path):
         """Full argv path through scripts/conwrt.py — the entry the docs name

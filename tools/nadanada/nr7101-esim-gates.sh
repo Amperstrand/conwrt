@@ -182,12 +182,12 @@ gate_closure() {
   # NEEDED entry (its own and the transitive ones) to resolve now, and one
   # that cannot resolve fails the process: status 127, "Error relocating
   # driver_http_curl.so: libatomic.so.1: ..." (r2 on a clean NR7101).
-  # What the probe cannot prove, and why the steps above come first: a
-  # preload the loader cannot even open is SKIPPED, in silence, with status 0
-  # (musl 1.2.5, measured 2026-12-04: a nonexistent path, a text file,
-  # /dev/null, busybox, a kernel module). The status alone is never the
-  # evidence: the file is known to exist, and the probe must exit 0 AND
-  # print nothing.
+  # What the probe cannot prove, and why ldd comes first: a preload the
+  # loader cannot load is SKIPPED, in silence, with status 0 (musl 1.2.5,
+  # measured 2026-12-04: a nonexistent path, a text file, /dev/null,
+  # busybox, a kernel module). ldd is what refuses those, so the probe's
+  # status is evidence only after it, and only together with an empty
+  # output: exit 0 AND nothing printed (#966).
   # There is no positive control for the probe on a healthy unit, so it
   # rests on that recorded failure, not on a self-test (#981).
   # shellcheck disable=SC2046
