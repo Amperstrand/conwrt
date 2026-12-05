@@ -340,8 +340,16 @@ order-preserving no-cancel, the `-b` replay, the 9 spec fixes.
 **Prove the bundle is whole before you trust it** — one line, on the router:
 
 ```sh
-LD_PRELOAD=/usr/lib/lpac/driver/driver_http_curl.so /bin/true; echo $?   # 0, no output
+LD_PRELOAD=/usr/lib/lpac/driver/driver_http_curl.so /bin/true; echo $?   # 0, and nothing else printed
 ```
+
+Both halves of that line are the evidence. On musl the status alone is not:
+a preload the loader cannot open (a mistyped path, a file that is not an
+ELF shared object) is skipped in silence with status 0 (measured on
+25.12.6, 2026-12-04, #981). The line proves something because the path is
+the one the bundle installed, and because a driver that exists but cannot
+resolve its dependencies fails it loudly: status 127, `Error relocating
+driver_http_curl.so: libatomic.so.1: ...`.
 
 Why this check exists: every bundle published before r3 (r1 and r2 of this
 release, the r483 and r484 releases, the three 11-02 cuts) ships a curl

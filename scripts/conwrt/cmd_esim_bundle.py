@@ -361,6 +361,10 @@ _SSH_OPTS = ["-o", "StrictHostKeyChecking=no",
 #: into /bin/true makes the dynamic linker relocate it and do nothing else,
 #: so exit 0 with no output means it loads. (r2 on a clean NR7101: exit 127,
 #: "Error relocating driver_http_curl.so: libatomic.so.1: symbol ...".)
+#: The status alone is not the evidence on musl: a preload it cannot open is
+#: skipped in silence with status 0. "Exit 0" counts only because the path
+#: came from this glob of the installed directory, and only together with
+#: the empty stderr (#981).
 DRIVER_PROBE = (
     "for d in /usr/lib/lpac/driver/*.so; do n=$(basename \"$d\"); "
     "err=$(LD_PRELOAD=\"$d\" /bin/true 2>&1); echo \"DRIVER-RC $n $?\"; "

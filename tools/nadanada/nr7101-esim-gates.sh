@@ -179,9 +179,17 @@ gate_closure() {
   }
 
   # The arbiter is the loader itself. Preloading the driver forces every
-  # NEEDED entry (its own and the transitive ones) to resolve now; on musl a
-  # missing one is "Error loading shared library ..." and a non-zero status.
-  # The probe must succeed silently.
+  # NEEDED entry (its own and the transitive ones) to resolve now, and one
+  # that cannot resolve fails the process: status 127, "Error relocating
+  # driver_http_curl.so: libatomic.so.1: ..." (r2 on a clean NR7101).
+  # What the probe cannot prove, and why the steps above come first: a
+  # preload the loader cannot even open is SKIPPED, in silence, with status 0
+  # (musl 1.2.5, measured 2026-12-04: a nonexistent path, a text file,
+  # /dev/null, busybox, a kernel module). The status alone is never the
+  # evidence: the file is known to exist, and the probe must exit 0 AND
+  # print nothing.
+  # There is no positive control for the probe on a healthy unit, so it
+  # rests on that recorded failure, not on a self-test (#981).
   # shellcheck disable=SC2046
   perr="$(env $(lpac_env) LD_PRELOAD="$drv" "$TRUE_BIN" 2>&1)"; prc=$?
   if [ "$prc" -ne 0 ] || [ -n "$perr" ]; then

@@ -1127,7 +1127,10 @@ playbook; these are the cross-cutting ones. Each was paid for.
    both ends of the hand-off — the build script refuses to package
    (`CLOSURE FAIL`), `conwrt esim-bundle --verify-only` refuses to
    side-load — and on the unit the loader is the arbiter:
-   `LD_PRELOAD=/usr/lib/lpac/driver/driver_http_curl.so /bin/true`.
+   `LD_PRELOAD=/usr/lib/lpac/driver/driver_http_curl.so /bin/true` must
+   exit 0 **and print nothing**. The status alone is not evidence on musl:
+   a preload the loader cannot open is skipped in silence with status 0, so
+   the path must be the one the bundle installed (#957, #981).
 3. **Empty ≠ success — any "it's empty" verdict checks the call's own
    status.** A notification drain was declared complete because the
    follow-up list returned zero items; the list call had actually failed
