@@ -12,11 +12,15 @@ that errors, fails to parse, or times out proves nothing, and treating it as
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 
 import pytest
 
-from scripts.esim.download_gate import check_cold_reset, evaluate_download_gate
-from scripts.esim.reset_collect import (
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+
+from esim.download_gate import check_cold_reset, evaluate_download_gate  # noqa: E402
+from esim.reset_collect import (  # noqa: E402
     ColdResetEvidence,
     _is_gone,
     _is_ready,
