@@ -42,10 +42,11 @@ class Lab:
         assert r.returncode == 0, f"git {' '.join(args)}: {r.stderr}"
         return r.stdout.strip()
 
-    def run(self, *args: str) -> subprocess.CompletedProcess[str]:
-        script = self.hub / "scripts" / "dev-session.sh"
-        assert script.exists(), "the copy in the throwaway hub, never the real script"
-        return subprocess.run(["bash", str(script), *args], cwd=self.hub, env=self.env, capture_output=True, text=True, timeout=60)
+    def run(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+        """The tool as checked out in `cwd` (the hub by default), run from there."""
+        script = (cwd or self.hub) / "scripts" / "dev-session.sh"
+        assert script.exists(), "the copy in the throwaway repository, never the real script"
+        return subprocess.run(["bash", str(script), *args], cwd=cwd or self.hub, env=self.env, capture_output=True, text=True, timeout=60)
 
     def start(self, name: str) -> subprocess.CompletedProcess[str]:
         r = self.run("start", name)
@@ -79,6 +80,22 @@ class Lab:
         self.git("push", "-q", "-u", "origin", f"{name}/feat", cwd=self.lane(name))
         self.merge(name)
         self.git("push", "-q", "origin", f":{name}/feat")
+
+    def hand_made(self, session: str, dirname: str) -> Path:
+        """A lane made by hand, the way AGENTS.md says not to (#999): the worktree
+        sits where `git worktree add` was told, and the ledger row says so under
+        a name the directory does not carry. Merged and landed like the others."""
+        lane = self.root / dirname
+        self.git("worktree", "add", "-q", str(lane), "-b", f"{session}/feat", "origin/master")
+        self.commit(lane, "hand-made work")
+        self.git("push", "-q", "-u", "origin", f"{session}/feat", cwd=lane)
+        self.merge(session)
+        self.git("push", "-q", "origin", f":{session}/feat")
+        self.ledger.parent.mkdir(exist_ok=True)
+        row = {"session": session, "worktree": str(lane), "ports": "", "started": "by hand"}
+        with self.ledger.open("a") as f:
+            f.write(json.dumps(row) + "\n")
+        return lane
 
     def checkout_twice(self, name: str) -> Path:
         """The lane's branch, checked out in a second worktree that sweep has to
@@ -271,6 +288,65 @@ def test_stop_reports_a_branch_it_could_not_delete_apart_from_the_worktree(lab):
     assert "branch z/feat kept (git refused: checked out somewhere?)" in r.stdout
     assert "z/feat" in lab.branches()
     assert "z" not in lab.sessions()
+
+
+def test_stop_follows_the_ledger_row_to_a_lane_that_is_not_at_conwrt_name(lab):
+    """The row is the claim and it says where the lane is (#999). `stop` used to
+    look at conwrt-<name> only, say "worktree already gone", and drop the row:
+    an orphan worktree with its branch, announced as stopped."""
+    lane = lab.hand_made("h", "elsewhere")
+    r = lab.run("stop", "h")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "worktree removed" in r.stdout
+    assert not lane.exists()
+    assert "h/feat" not in lab.branches()
+    assert "h" not in lab.sessions()
+
+def test_stop_refuses_a_lane_whose_rows_disagree_and_touches_nothing(lab):
+    """Two rows for one name, two worktrees: which one is the lane is not the
+    tool's to guess. The refusal leaves the lane and both rows (#999)."""
+    lab.start("t")
+    with lab.ledger.open("a") as f:
+        f.write(json.dumps({"session": "t", "worktree": "/elsewhere"}) + "\n")
+    r = lab.run("stop", "t")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "2 ledger rows for session 't'" in r.stderr
+    assert lab.lane("t").exists()
+    assert len(lab.ledger.read_text().splitlines()) == 2
+
+def test_stop_runs_from_inside_the_lane_it_stops(lab):
+    """The invocation AGENTS.md documents. Removing the lane took the ledger
+    helper with it, the row then stayed behind, and the exit was 1 (#999)."""
+    lab.start("s")
+    lab.commit(lab.lane("s"), "work")
+    lab.land("s")
+    r = lab.run("stop", "s", cwd=lab.lane("s"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "session 's' stopped" in r.stdout
+    assert not lab.lane("s").exists()
+    assert "s" not in lab.sessions()
+    assert "s/feat" not in lab.branches()
+
+def test_sweep_protects_a_lane_at_another_path_through_its_own_pid_dir(lab):
+    """The leftover-pidfile protection looked in conwrt-<directory name>/pids.
+    For a lane claimed under another name that is the wrong directory, and the
+    protection was silently off: a merged lane with processes was retired,
+    pidfiles included (#999)."""
+    lane = lab.hand_made("h", "elsewhere")
+    pids = lab.root / "tmp" / "opencode" / "conwrt-h" / "pids"
+    pids.mkdir(parents=True)
+    (pids / "vm.pid").write_text("999999999\n")
+    r = lab.run("sweep", "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    line = next(l for l in r.stdout.splitlines() if l.startswith("elsewhere "))
+    assert "MERGED" in line and "PROTECTED (leftover pidfiles" in line, line
+    assert lane.exists() and "h" in lab.sessions()
+    (pids / "vm.pid").unlink()
+    r = lab.run("sweep", "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    line = next(l for l in r.stdout.splitlines() if l.startswith("elsewhere "))
+    assert "RETIRED (worktree removed, branch deleted)" in line, line
+    assert not lane.exists() and "h" not in lab.sessions()
 
 
 def test_sweep_drops_the_row_of_a_worktree_that_was_deleted_by_hand(lab):
