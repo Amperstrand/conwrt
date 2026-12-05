@@ -14,6 +14,13 @@ Verified on a WS-AP3915i (OpenWrt 25.12.6, mesh11sd 7.3.1-r1), 2026-12-05:
   transport onto the device, and mesh + gates came back by themselves
   after a reboot (daemon enabled, options committed).
 
+Known limit seen on that unit (OpenWrt 25.12.6): a portal whose only uplink
+is its own LAN (static ``network.lan.gateway``, single-port AP) lost that
+default route in 3 of 5 fresh daemon starts. mesh11sd restarts the LAN
+interface and br-lan flaps right after, and netifd did not always put the
+route back, so mesh clients had no internet until it was re-added by hand.
+No other uplink arrangement was tried.
+
 Not verified on hardware: a mesh of two or more nodes, SAE/OWE gates,
 client association and roaming, and the ubus transport (the roaming line
 is shell-only).

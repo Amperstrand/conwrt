@@ -203,7 +203,7 @@ python3 scripts/conwrt.py --model-id &lt;your-model-id&gt; --request-image --no-
   <h3>Result</h3>
   <p>Whole-house WiFi mesh built from repurposed routers. No vendor lock-in, no proprietary apps, no expensive hardware. All nodes run the same firmware and can be managed with conwrt's SSH-based inventory and configuration tools.</p>
 
-  <p class="note">Note: <code>mesh11sd</code> is hardware-verified on one device class only: a single Extreme Networks WS-AP3915i on OpenWrt 25.12.6 (mesh11sd 7.3.1). conwrt applied its options, the 802.11s mesh and the gate APs came up as configured and survived a reboot. A mesh of several nodes, client association and roaming between nodes are not yet hardware-verified — treat those as experimental.</p>
+  <p class="note">Note: <code>mesh11sd</code> is hardware-verified on one device class only: a single Extreme Networks WS-AP3915i on OpenWrt 25.12.6 (mesh11sd 7.3.1). conwrt applied its options, the 802.11s mesh and the gate APs came up as configured and survived a reboot. A mesh of several nodes, client association and roaming between nodes are not yet hardware-verified — treat those as experimental. One limit seen on that unit: a portal whose only uplink is its own LAN port (a static gateway on the LAN) can lose its default route when the daemon starts, which leaves mesh clients without internet until the route is put back; no other uplink arrangement was tried.</p>
 </div>
 
 <div class="story" id="developer">
