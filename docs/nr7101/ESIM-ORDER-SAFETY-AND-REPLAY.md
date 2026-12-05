@@ -59,7 +59,7 @@ danger is the *error path itself*.
 | AT-tty resolver | `lpac-at-tty` (conwrt-bench) — sysfs `bInterfaceProtocol` filter, no raw probe |
 | Flow harness | `esim-dryrun.sh` + `esim-http-relay/relay.py` (conwrt-bench) |
 | SM-DP+ TLS trust | the GSMA CI bundle (`ci-bundle.pem`) — the DEFAULT CA store CANNOT verify the SM-DP+ chain |
-| Card (bench) | 9eSIM ECP3, EID 89086030202200000025000080784062, production GSMA CI — no free code obtainable (EID-locked family; see FREE-PROFILE-AVAILABILITY.md) |
+| Card (bench) | 9eSIM ECP3, EID `<EID>`, production GSMA CI — no free code obtainable (EID-locked family; see FREE-PROFILE-AVAILABILITY.md) |
 
 Full stack table: `docs/nr7101/PINNED-STACK.md`.
 
