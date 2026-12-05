@@ -487,6 +487,11 @@ card while its reply never reached lpac. Two leaks and every open answers
 - after a session that starved or was killed: run one cheap read with
   `LPAC_APDU_DEBUG=1`. A higher channel id than the session before means a
   leak; rung 1.
+- to see which reply a starved session lost, and whether the daemon's reader
+  took it: `tools/nadanada/at-session-verdict.py` on the session's output
+  (`LPAC_APDU_AT_DEBUG=1`) and a `logread` capture:
+  [Did this card session lose a reply?](nr7101/AT-SESSION-VERDICT.md)
+  (2026-12-05).
 - for a paid download the session is longer than a read, so the chance of
   overlapping a poll is about its length in seconds over 60. Stop the daemon
   for the install window (`/etc/init.d/wwand stop`, start it again after;
