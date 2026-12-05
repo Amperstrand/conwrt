@@ -16,6 +16,10 @@
 #   2. Pre-checks: ci-bundle has the production root, the SM-DP+ resolves and
 #      its TLS chain VERIFIES against the bundle from the host (openssl
 #      s_client — no protocol messages, nothing consumed).
+#   2b. Who holds the AT port (the one-reader law, conwrt#977): the gates'
+#      holder scan must report it free BEFORE the first card read. A daemon
+#      on that port takes whichever reply it reads first; the run stops here
+#      otherwise, before anything touches the card.
 #   3. Gate 0 BEFORE via relay: profile list + notification list (each read
 #      must answer code:0 — a failed read is not an empty queue).
 #   4. Who holds the QMI device (the one-reader law, conwrt#970), then IMEI
@@ -99,6 +103,34 @@ echo | timeout 20 openssl s_client -connect "$SMDP:443" -servername "$SMDP" \
 grep -q "Verify return code: 0" "$EVIDIR/smdp-tls-result.txt" \
   || { cat "$EVIDIR/smdp-tls-verify.txt" | tail -5; die "TLS chain to $SMDP does not verify against the GSMA bundle"; }
 log "$SMDP TLS chain verifies against the production root (RSP2 Root CI1)"
+
+# ---------- Phase 2b: the one-reader law (AT) ----------
+# Every card session in this script — the Gate 0 reads, the re-power's proof
+# reads, the download — goes through the modem's AT port, and the relay runs
+# lpac beside whatever else holds it. A daemon such as wwand keeps a reader on
+# that port for the life of its process and reads whenever data arrives: each
+# reply goes to whichever reader reads first. On 2026-12-05, 4 of 8 sessions
+# beside it lost at least one reply (conwrt#977) — an AT timeout each, a
+# leaked channel when the lost reply was the channel OPEN, and in a paid
+# download the last thing the code bought. Timing against the daemon's poll
+# does not help: the reader is not the poll.
+# So the first card read waits until the gates' holder scan says the port is
+# free. Anything else — held, a blind scan, an empty answer, a missing gates
+# script, an older gates script's usage text — stops the run here, before
+# anything touches the card.
+GATES="${NADANADA_GATES:-$(dirname "$0")/nr7101-esim-gates.sh}"
+[ -f "$GATES" ] \
+  || die "missing gates script $GATES — cannot prove who holds the AT port, and a second reader there takes whichever reply it reads first (conwrt#977); refusing to spend the code"
+AT_OWNERS="$(ssh "${SSH_OPTS[@]}" "$ROUTER" "sh -s -- at_owners" < "$GATES" 2>/dev/null || true)"
+printf '%s\n' "$AT_OWNERS" > "$EVIDIR/at-owners.txt"
+case "$AT_OWNERS" in
+  free|free$'\n'*)
+    log "PHASE 2b: the AT port is free — every card session below is its only reader" ;;
+  *)
+    printf '%s\n' "$AT_OWNERS" | sed 's/^/    /' | tee -a "$EVIDIR/run.log"
+    die "the AT port is not reported free by the gates, and a second reader takes whichever reply it reads first (conwrt#977). Stop the holder for the session — arm its restart FIRST — and run again"
+    ;;
+esac
 
 # ---------- Phases 0+3: environment + Gate 0 BEFORE (through the SAME relay path) ----------
 log "PHASE 0/3: environment + Gate 0 BEFORE via relay (cheap read proves the transport)"
@@ -186,7 +218,6 @@ log "PHASE 4: reading the modem IMEI (for -i; exercises the check-digit nibble f
 # slot was toggled. So uqmi runs only when the gates' holder scan says the
 # device is free. Anything else — held, an unreadable scan, an empty answer, an
 # older gates script's usage text — means no uqmi.
-GATES="${NADANADA_GATES:-$(dirname "$0")/nr7101-esim-gates.sh}"
 QMI_OWNERS="unknown"
 if [ -f "$GATES" ]; then
   QMI_OWNERS="$(ssh "${SSH_OPTS[@]}" "$ROUTER" "sh -s -- qmi_owners" < "$GATES" 2>/dev/null || true)"

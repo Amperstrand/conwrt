@@ -20,12 +20,16 @@
 #     is no override for that: two readers take each other's replies
 #     (conwrt#970 — it most likely left an eUICC answering SW=6A81 until the
 #     SIM slot was toggled). `qmi_owners` prints who holds the device.
+#   * lpac is refused while anything else holds the AT port, for the same
+#     reason (conwrt#977 — 4 of 8 card sessions beside a daemon lost a reply).
+#     There is no override for that either. `at_owners` prints who holds it.
 #
 # USAGE
 #   scp nr7101-esim-gates.sh root@<router>:/usr/libexec/nr7101-esim-gates.sh
 #   ssh root@<router> 'sh /usr/libexec/nr7101-esim-gates.sh run_all'
 #   ssh root@<router> 'sh /usr/libexec/nr7101-esim-gates.sh gate_cold_repower'
 #   ssh root@<router> 'sh /usr/libexec/nr7101-esim-gates.sh qmi_owners'
+#   ssh root@<router> 'sh /usr/libexec/nr7101-esim-gates.sh at_owners'
 #
 # The gates are deliberately POSIX sh + BusyBox only: this image has no bash,
 # no `stat`, no `readelf`, no `timeout` applet and no fractional `sleep`.
@@ -77,8 +81,12 @@ lpac_env() {
   fi
 }
 
+# The only way this script runs lpac. The one-reader law for the AT port is
+# consulted HERE, so that no gate can forget it (see "the one-reader law (AT)");
+# the reason goes to stderr, and a caller that captures it sees it in the reply.
 # shellcheck disable=SC2046
 lpac() {
+  at_check FAIL >&2 || return 1
   env $(lpac_env) \
       LPAC_APDU="${LPAC_APDU:-at_csim}" \
       LPAC_APDU_AT_HEX="${LPAC_APDU_AT_HEX:-UPPER}" \
@@ -289,18 +297,16 @@ gate_notifications() {
 # or, on a wwand unit, not to use uqmi at all. This is a point-in-time check:
 # it catches the standing cases, not a process that opens the device a moment
 # later.
-qmi_holders() {
-  # Prints one line per holder of the QMI control device, or nothing when
-  # nobody holds it (exit 0 in both cases — callers test the OUTPUT). Exit 2
-  # with a reason means the scan itself is blind, which is "unknown", never
-  # "free".
+# One line per process that holds device $1, or nothing. Exit 2 with a reason
+# on stdout means the scan itself is blind, which is "unknown", never "free".
+dev_holders() {
   scan="$(ls -l "$PROC_ROOT"/[0-9]*/fd/* 2>/dev/null)"
   seen="$(printf '%s\n' "$scan" | grep -c -- ' -> ')"
   [ "$seen" -gt 0 ] 2>/dev/null \
     || { printf 'the holder scan under %s saw no file descriptors\n' "$PROC_ROOT"; return 2; }
   # The target is matched as a prefix so a deleted inode ("... (deleted)")
   # counts: that is what an orphaned probe holds after a modem re-enumeration.
-  pids="$(printf '%s\n' "$scan" | grep -F -- " -> $WDM_DEV" \
+  pids="$(printf '%s\n' "$scan" | grep -F -- " -> $1" \
            | sed -n 's=^.*/\([0-9][0-9]*\)/fd/[0-9][0-9]* -> .*$=\1=p' | sort -u)"
   for pid in $pids; do
     # the shell running this script is not "another reader"
@@ -312,6 +318,15 @@ qmi_holders() {
     cmd="$(tr '\0\n' '  ' 2>/dev/null < "$PROC_ROOT/$pid/cmdline" | cut -c1-90)"
     printf '%s %s%s\n' "$pid" "$(cat "$PROC_ROOT/$pid/comm" 2>/dev/null || echo '?')" "${cmd:+ ($cmd)}"
   done
+  return 0
+}
+
+qmi_holders() {
+  # Prints one line per holder of the QMI control device, or nothing when
+  # nobody holds it (exit 0 in both cases — callers test the OUTPUT). Exit 2
+  # with a reason means the scan itself is blind, which is "unknown", never
+  # "free".
+  dev_holders "$WDM_DEV" || return $?
   if command -v ubus >/dev/null 2>&1 && ubus list 2>/dev/null | grep -qx wwand; then
     printf '%s\n' "wwand (ubus object registered — it opens $WDM_DEV itself)"
   fi
@@ -349,6 +364,88 @@ qmi_owners() {
   if [ -n "$holders" ]; then printf 'held\n%s\n' "$holders"; return 1; fi
   printf 'free\n'
   return 0
+}
+
+# ------------------------------------------------- the one-reader law (AT)
+# lpac is refused while anything else holds the AT port the card answers on.
+#
+# PAID FOR (2026-12-05, conwrt#977): a daemon such as wwand registers a reader
+# on the AT port for the life of its process and reads whenever data arrives,
+# not only when it polls. Linux hands each reply to whichever reader reads
+# first, so a second opener does not get a copy of the reply; it gets a coin
+# toss. On 2026-12-05, 4 of 8 card sessions run beside the daemon lost at
+# least one reply. Each loss costs an AT timeout (30 s). A lost reply to a
+# channel OPEN costs more: lpac never learns the channel number, cannot close
+# it, and the card answers SW=6A81 to the next MANAGE CHANNEL. In a paid
+# download the lost reply is the last thing the code bought.
+#
+# Timing the session against the daemon's poll does not help — the reader is
+# not the poll. The remedy is the window: stop the holder, run, start it
+# again, with its restart armed BEFORE the stop so it comes back whatever
+# happens to the shell that stopped it. On the bench unit that window took 4 s
+# to release the port and 5 s to get the line back, and the card kept its
+# state across it.
+#
+# The decision is by file descriptor. Unlike the QMI check, a wwand registered
+# on ubus is NOT counted as a holder here: the daemon holds the AT port from
+# its own start-up for the life of the process (every read of a running unit
+# showed its descriptor), so a registered wwand with no descriptor on the port
+# is a daemon that is not managing this modem. That is a note on a PASS, not a
+# refusal; the descriptor is the fact.
+#
+# Like the QMI check this is a point-in-time check: it catches the standing
+# holder, not a process that opens the port a moment later.
+
+# For callers over ssh (`sh -s -- at_owners`): one word — free / held /
+# unknown — then the holders (or a note). The exit status carries the verdict.
+at_owners() {
+  holders="$(dev_holders "$APDU_DEV")"; rc=$?
+  if [ "$rc" -ne 0 ]; then printf 'unknown\n%s\n' "$holders"; return 2; fi
+  if [ -n "$holders" ]; then printf 'held\n%s\n' "$holders"; return 1; fi
+  if command -v ubus >/dev/null 2>&1 && ubus list 2>/dev/null | grep -qx wwand; then
+    printf 'free\nwwand is registered on ubus and holds no descriptor on %s: it is not managing this modem\n' "$APDU_DEV"
+  else
+    printf 'free\n'
+  fi
+  return 0
+}
+
+# 0 when lpac may open the port. Otherwise prints why, under the verdict word
+# $1, and returns 1.
+at_check() {
+  holders="$(dev_holders "$APDU_DEV")"; rc=$?
+  [ "$rc" -eq 0 ] && [ -z "$holders" ] && return 0
+  if [ "$rc" -eq 0 ]; then
+    # The first holder shares the headline's line: callers keep the tail of a
+    # reply (two lines is common), and a refusal that loses its own headline
+    # reads as an unnamed failure. Further holders follow indented.
+    first="$(printf '%s\n' "$holders" | head -1)"
+    rest="$(printf '%s\n' "$holders" | sed 1d)"
+    printf '[gate] %s  lpac not run — %s is held by another reader: %s\n' "$1" "$APDU_DEV" "$first"
+    [ -z "$rest" ] || printf '%s\n' "$rest" | sed 's/^/[gate]       /'
+  else
+    printf '[gate] %s  lpac not run — %s; the state of %s is unknown\n' "$1" "$holders" "$APDU_DEV"
+  fi
+  say "one reader per AT port: two readers take each other's replies (conwrt#977). Stop the holder for the session, its restart armed first, and start it again afterwards"
+  return 1
+}
+
+# The gate form: a verdict of its own before any card read, so that a port
+# held by someone else never reads as a dead card or a broken bundle.
+gate_at_port() {
+  holders="$(dev_holders "$APDU_DEV")"; rc=$?
+  if [ "$rc" -ne 0 ]; then
+    fail "AT port $APDU_DEV is unknown — $holders (unknown is never free)"
+    return 1
+  fi
+  if [ -n "$holders" ]; then
+    printf '[gate] FAIL  AT port %s is held by another reader:\n' "$APDU_DEV"
+    printf '%s\n' "$holders" | sed 's/^/[gate]       /'
+    say "one reader per AT port: two readers take each other's replies — 4 of 8 sessions lost one beside a daemon on 2026-12-05 (conwrt#977)"
+    say "stop the holder for the session, its restart armed first, and start it again afterwards"
+    return 1
+  fi
+  pass "AT port $APDU_DEV is free: every card read below is its only reader"
 }
 
 # ---------------------------------------------------------------- G2c: IMEI path
@@ -513,6 +610,7 @@ run_all() {
   done
   gate_artifact      || return 1
   gate_closure       || return 1
+  gate_at_port       || return 1
   gate_transport     || return 1
   gate_card_readable || return 1
   gate_notifications || return 1
@@ -529,6 +627,8 @@ case "${1:-}" in
   run_all)            shift; run_all "$@" ;;
   gate_artifact)      gate_artifact ;;
   gate_closure)       gate_closure ;;
+  gate_at_port)       gate_at_port ;;
+  at_owners)          at_owners ;;
   gate_transport)     gate_transport ;;
   gate_card_readable) gate_card_readable ;;
   gate_notifications) gate_notifications ;;
@@ -542,6 +642,8 @@ nr7101-esim-gates.sh — pre-flight gates for the NR7101 eSIM install path
   run_all [--repower]   every gate in order; --repower enables G3
   gate_artifact         binary present (+ sha256 when LPAC_SHA256_EXPECTED set)
   gate_closure          no dangling symlinks / unresolved libs in the bundle
+  gate_at_port          nobody else holds APDU_DEV (one reader per AT port, conwrt#977)
+  at_owners             free / held / unknown, then whoever holds the AT port
   gate_transport        chip info code:0 over at_csim
   gate_card_readable    profile list code:0 (EMPTY CARD IS VALID)
   gate_notifications    notification list code:0
@@ -551,8 +653,10 @@ nr7101-esim-gates.sh — pre-flight gates for the NR7101 eSIM install path
   gate_cold_repower     G3: power-off -> prove gone -> power-on -> prove ready
 
 uqmi is refused while another process holds WDM_DEV (one reader per control
-device, conwrt#970). There is no override: stop the holder, or on a wwand unit
-do not use uqmi.
+device, conwrt#970), and lpac while another process holds APDU_DEV (one reader
+per AT port, conwrt#977). There is no override for either: stop the holder.
+On a wwand unit that means stopping the daemon for the session, with its
+restart armed first.
 
 Env: LPAC_HOME LPAC_BIN APDU_DEV WDM_DEV PROC_ROOT SIM_SLOT REPOWER_SECS
      LPAC_SHA256_EXPECTED TRUE_BIN

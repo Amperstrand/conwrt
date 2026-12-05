@@ -100,3 +100,43 @@ from `lpac`, into `8.1.1/3.8 subjectIdentifier=EID` and then into
 `9.4/10.1 campaign resource pool is empty`. **Log the transport bodies.** A
 client's summarized error string is not diagnostic; the server's own status
 block is.
+
+## Correction, 2026-12-05: the QRF codes are not one order — `8.2.6 / 3.8 "Matching ID"` follows the notifications
+
+Two statuses were folded into one paragraph above. The `8.1.1 / 3.8 / EID`
+block belongs to codes bound to another eUICC. The four QRF codes were refused
+with a different block:
+
+```json
+{"functionExecutionStatus":{"status":"Failed","statusCodeData":{
+  "subjectCode":"8.2.6","reasonCode":"3.8",
+  "subjectIdentifier":"Matching ID","message":"Refused"}}}
+```
+
+and that one is a statement about the record the SM-DP+ keeps for the EID, not
+about the code. Field record from one eUICC:
+
+| when | BetterRoaming profile on the card | answer to a QRF-BETTERROAMING code |
+|---|---|---|
+| 2026-11-27, 2026-12-04 | present | `8.2.6 / 3.8 "Matching ID"`, three different codes |
+| 2026-12-05, after `profile delete` **and** after the card's delete notification was delivered | absent | `authenticateClient` Executed-Success for all three codes; a full download then completed |
+
+So "Matching ID / Refused" from this SM-DP+ means "my records say this EID
+still has this profile", and the record follows the notifications: an install
+notice closes the code for that EID, a delivered delete notice reopens it. The
+record is per product — the Speedtest code was refused again the same day,
+while the BetterRoaming codes were open. It changes only when the server is
+told:
+
+- after every delete, deliver the notice: `lpac notification list`, then
+  `lpac notification process -r <seq>`. Put `-r` BEFORE the number: on a musl
+  build, options after an operand are ignored and the notice is delivered but
+  left on the card.
+- a profile removed without its delete notice being delivered leaves the code
+  closed for that EID. Nothing on the card can regenerate the signed notice
+  afterwards.
+
+This supersedes item 1 of "What this means" for the QRF codes (item 2, the
+SGP.26 point, is unchanged): a free profile IS obtainable for a card whose
+record says the profile is absent, and the code is reusable once the deletion
+has been reported.
