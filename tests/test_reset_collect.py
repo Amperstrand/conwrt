@@ -98,6 +98,10 @@ def test_end_to_end_gate_accepts_a_clean_unit() -> None:
         preload_is_discriminating=True,
         binary_runs=True,
         uqmi_help="--uim-power-off --uim-power-on",
+        relay_present=True,
+        relay_protocol_ok=True,
+        dp_probe_rc=0,
+        dp_probe_detail="HTTP 403",
         **ev.as_gate_inputs(),
     )
     cold = [r for r in report.results if r.name == "cold_reset"][0]

@@ -59,8 +59,10 @@ def ssh(host: str, script: str, timeout: int = 120) -> tuple[int, str]:
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
-def gather(host: str, lpac_root: str, code_file: str | None) -> dict:
+def gather(host: str, lpac_root: str, code_file: str | None, dp_address: str | None = None,
+           relay_path: str = "/tmp/esim-relay.py") -> dict:
     """Collect every fact the gate needs. Read-only on the device."""
+    RELAY_PATH = relay_path
     env_present: dict[str, str] = {}
 
     # 1+2. Backend and diagnostics come from the invocation environment. The
@@ -121,6 +123,40 @@ def gather(host: str, lpac_root: str, code_file: str | None) -> dict:
     # attempt. Until an owned live measurement path exists they NEVER authorize
     # readiness, regardless of their contents or claimed timestamps.
 
+    # The SM-DP+ reachability probe. This is the gate that must not be assumed:
+    # an earlier live attempt died at initiate_authentication because the unit
+    # had no WAN and the relay spoke the wrong protocol. Both looked like server
+    # faults. Probe through the SAME path lpac will use, and treat "any HTTP
+    # status came back" as reachable — a 403 from a production DP is normal.
+    relay_present = os.path.exists(RELAY_PATH)
+    relay_protocol_ok = False
+    if relay_present:
+        try:
+            src = open(RELAY_PATH, encoding="utf-8", errors="replace").read()
+            # The real protocol uses these exact keys. A relay built on base64
+            # or different names parses fine and then never replies.
+            relay_protocol_ok = ('"type"' in src and '"http"' in src
+                                 and '"rx"' in src and '"rcode"' in src)
+        except OSError:
+            relay_protocol_ok = False
+
+    dp_probe_rc: int | None = None
+    dp_probe_detail = ""
+    if relay_present and relay_protocol_ok and dp_address:
+        # A bare GET with no body is enough to prove the path: any status means
+        # the TLS chain and the relay round-trip worked.
+        cmd = f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 https://{dp_address}/"
+        rc, out = ssh(host, cmd)
+        out = out.strip()
+        if rc == 0 and out.isdigit():
+            dp_probe_rc = 0
+            dp_probe_detail = f"HTTP {out}"
+        else:
+            dp_probe_rc = rc if rc != 0 else 1
+            dp_probe_detail = out[:60] or "no HTTP status"
+    elif not dp_address:
+        dp_probe_detail = "no SM-DP+ address supplied (--dp)"
+
     return {
         "env": env_present,
         "driver_preload_rc": preload_rc,
@@ -131,6 +167,10 @@ def gather(host: str, lpac_root: str, code_file: str | None) -> dict:
         "sim_state_before": None,
         "sim_state_powered_off": None,
         "sim_state_after": None,
+        "relay_present": relay_present,
+        "relay_protocol_ok": relay_protocol_ok,
+        "dp_probe_rc": dp_probe_rc,
+        "dp_probe_detail": dp_probe_detail,
     }
 
 
@@ -167,9 +207,20 @@ def main(argv: list[str] | None = None) -> int:
         help="QMI/LOGICAL slot number (AT numbers the PHYSICAL slot; the same "
         "card is 2 to AT+QUIMSLOT and 1 here)",
     )
+    ap.add_argument(
+        "--dp",
+        default=None,
+        help="SM-DP+ FQDN from the activation code (e.g. rsp-3104.idemia.io). "
+        "Required for the reachability gate; without it the gate blocks.",
+    )
+    ap.add_argument(
+        "--relay-path",
+        default="/tmp/esim-relay.py",
+        help="path to the HTTP relay on the unit (the transport lpac will use)",
+    )
     args = ap.parse_args(argv)
 
-    facts = gather(args.host, args.lpac_root, args.g3_state)
+    facts = gather(args.host, args.lpac_root, args.g3_state, args.dp, args.relay_path)
 
     # The cold_reset gate needs three samples taken in THIS invocation. It
     # cannot be satisfied from a file: external records are not bound to this

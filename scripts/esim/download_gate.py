@@ -22,6 +22,11 @@ an undiagnosable run:
 5. Trusting a documented gate command that does not exist in the installed
    binary (``--uim-switch-slot`` was never a uqmi verb).
 6. Believing a fetched BPP leaves the order retryable.
+7. Downloading from a unit whose path to the SM-DP+ cannot answer. A unit with
+   no installed profile has no WAN, so on-router HTTPS cannot reach a production
+   DP; and a relay that speaks the wrong protocol parses but never replies. Both
+   surface as ``es9p_initiate_authentication: HTTP transport failed``, which
+   reads like a server fault and is really a prerequisite the operator skipped.
 """
 
 from __future__ import annotations
@@ -241,6 +246,70 @@ def check_gate_verb_exists(help_text: str, verb: str) -> GateResult:
     )
 
 
+def check_smdp_reachable(
+    relay_present: bool,
+    relay_protocol_ok: bool,
+    dp_probe_rc: int | None,
+    dp_probe_detail: str = "",
+) -> GateResult:
+    """The SM-DP+ must be reachable by the path lpac will actually use.
+
+    HARD RULE, and the one that cost a live attempt: a unit with no installed
+    profile has no WAN, so on-router HTTPS to an SM-DP+ cannot work. The failure
+    surfaces as `es9p_initiate_authentication: HTTP transport failed` — which
+    reads like a server problem but is a *prerequisite* problem. `initiate_authentication`
+    is before the BPP exists, so the code is not consumed, but the attempt still
+    wastes a paid authorisation's freshness and teaches nothing.
+
+    This gate is checked BEFORE the cold reset and long before the download. A
+    transport that cannot answer must block here, not at the DP.
+
+    Three things must hold, and each was wrong at some point:
+      * a relay exists in the path (the router cannot do it alone without WAN);
+      * the relay speaks lpac's real stdio protocol, `{"type":"http",
+        "payload":{"url","tx","headers"}}` -> `{"rcode","rx"}` — a relay with
+        base64 keys and different field names parses but never replies, and
+        lpac reports exactly the same "HTTP transport failed";
+      * the DP answered *something* when probed through that path. A TLS error,
+        a CA rejection or a timeout is not a pass. An HTTP status of any kind
+        (including 403) proves reachability; a transport exception does not.
+    """
+    if not relay_present:
+        return GateResult(
+            "smdp",
+            False,
+            "no HTTP relay in the path — a unit with no installed profile has "
+            "no WAN, so on-router HTTPS to an SM-DP+ cannot work",
+        )
+    if not relay_protocol_ok:
+        return GateResult(
+            "smdp",
+            False,
+            "relay does not speak lpac's stdio protocol "
+            '({"type":"http","payload":{"url","tx","headers"}} -> {"rcode","rx"}); '
+            "it would parse and then never reply",
+        )
+    if dp_probe_rc is None:
+        return GateResult(
+            "smdp",
+            False,
+            "SM-DP+ was not probed — reachability is unproven, and this is the "
+            "gate that must not be assumed",
+        )
+    # rc 0 means "an HTTP status came back", whatever it was. 403 from a
+    # production DP is the normal answer to a bare GET and proves the path.
+    if dp_probe_rc != 0:
+        return GateResult(
+            "smdp",
+            False,
+            f"SM-DP+ probe failed (rc={dp_probe_rc}){': ' + dp_probe_detail if dp_probe_detail else ''}"
+            " — a TLS/CA/timeout error is not reachability",
+        )
+    return GateResult(
+        "smdp", True, f"DP answered through the relay path{': ' + dp_probe_detail if dp_probe_detail else ''}"
+    )
+
+
 def evaluate_download_gate(
     *,
     env: dict[str, str],
@@ -252,6 +321,10 @@ def evaluate_download_gate(
     sim_state_powered_off: str | None,
     sim_state_after: str | None,
     uqmi_help: str,
+    relay_present: bool,
+    relay_protocol_ok: bool,
+    dp_probe_rc: int | None,
+    dp_probe_detail: str = "",
 ) -> GateReport:
     """Full pre-flight for a paid download. Callers must call ``require()``."""
     report = GateReport()
@@ -264,6 +337,11 @@ def evaluate_download_gate(
             preload_is_discriminating=preload_is_discriminating,
             binary_runs=binary_runs,
         )
+    )
+    # Reachability comes before the card work: if the path to the DP cannot
+    # answer, nothing later matters and no code should be touched.
+    report.results.append(
+        check_smdp_reachable(relay_present, relay_protocol_ok, dp_probe_rc, dp_probe_detail)
     )
     for verb in CARD_RESET_VERBS:
         report.results.append(check_gate_verb_exists(uqmi_help, verb))

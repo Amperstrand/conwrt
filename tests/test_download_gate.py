@@ -206,6 +206,10 @@ def test_full_gate_passes_on_the_verified_configuration() -> None:
         sim_state_powered_off="{}",
         sim_state_after='{"card_application_state": "ready"}',
         uqmi_help=UQMI_HELP,
+        relay_present=True,
+        relay_protocol_ok=True,
+        dp_probe_rc=0,
+        dp_probe_detail="HTTP 403",
     )
     assert report.ok is True
     assert report.blockers == []
@@ -222,6 +226,9 @@ def test_full_gate_blocks_on_the_historic_failure_shape() -> None:
         sim_state_powered_off=None,
         sim_state_after='{"card_application_state": "ready"}',
         uqmi_help=UQMI_HELP,
+        relay_present=False,
+        relay_protocol_ok=False,
+        dp_probe_rc=None,
     )
     assert report.ok is False
     names = {b.name for b in report.blockers}
