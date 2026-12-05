@@ -40,6 +40,8 @@ class FakeDoor(V.Door):
         # sensible per-gate defaults
         if "uname -a" in cmd:
             return V.DoorResult(0, "Linux OpenWrt 6.6.74 #0 SMP")
+        if "uci commit dhcp" in cmd:
+            return V.DoorResult(0, "COMMITTED\n---READBACK---\n0\n1\ndisabled\ndisabled")
         if "dhcp.lan.ignore" in cmd and "---READBACK---" in cmd:
             return V.DoorResult(0, "---READBACK---\n1\ndisabled\ndisabled")
         if "network.lan.ipaddr" in cmd and "---READBACK---" in cmd:
@@ -80,6 +82,37 @@ class TestAdoptLadder:
         assert "rogue" in names[-1] and not report.gates[-1].ok
         # the mgmt-ip and key gates never ran
         assert not any("uci commit network" in c for c in door.calls)
+        # and nothing was committed on a lying readback
+        assert not any("uci commit dhcp" in c for c in door.calls)
+
+    def test_rogue_quiet_is_committed_and_restarts_the_servers(self) -> None:
+        # a staged value reaches neither dnsmasq nor odhcpd, and an
+        # uncommitted one is re-armed by the next reboot (2026-12-05: adopt
+        # left a flash-fresh unit with DHCP/RA only staged)
+        door = FakeDoor()
+        A.run_adoption(PLAN, door, v4_timeout=0)
+        rogue_calls = [c for c in door.calls if "dhcp.lan" in c]
+        assert len(rogue_calls) == 2
+        staging, commit = rogue_calls
+        assert "---READBACK---" in staging and "uci commit" not in staging
+        assert "uci revert dhcp" in staging
+        assert "uci commit dhcp" in commit and "---READBACK---" in commit
+        assert "/etc/init.d/dnsmasq restart" in commit
+        assert "/etc/init.d/odhcpd restart" in commit
+
+    def test_lying_readback_after_commit_stops_the_ladder(self) -> None:
+        # one of the three keys still staged after the commit: not quiet
+        door = FakeDoor(replies={
+            "uci commit dhcp": "COMMITTED\n---READBACK---\n1\n1\ndisabled\ndisabled",
+        })
+        report = A.run_adoption(PLAN, door)
+        assert "rogue" in report.gates[-1].name and not report.gates[-1].ok
+        assert "after commit" in report.gates[-1].detail
+        assert not any("uci commit network" in c for c in door.calls)
+
+    def test_dry_run_ladder_prints_the_rogue_gate_verbatim(self) -> None:
+        ladder = A._dry_run_ladder(PLAN)
+        assert A._ROGUE_STAGE in ladder and A._ROGUE_COMMIT in ladder
 
     def test_lying_ip_readback_never_commits(self) -> None:
         door = FakeDoor(replies={
