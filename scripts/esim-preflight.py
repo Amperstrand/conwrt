@@ -8,10 +8,10 @@ eUICC and never spends anything.
 
 Usage::
 
-    esim-preflight.py --host 192.168.1.1 --lpac-root /opt/converge-r3
+    esim-preflight.py --host <unit> --lpac-root <root> [--collect-cold-reset]
 
 Exit codes:
-    0  reserved; readiness authorization is currently disabled
+    0  READY — all gates pass (requires --collect-cold-reset)
     1  a blocking gate failed — do not spend a code
     2  the harness could not gather a fact (also treated as blocking)
 
@@ -147,9 +147,56 @@ def main(argv: list[str] | None = None) -> int:
         default="/tmp/g3-state.json",
         help="deprecated; external state files are ignored and cannot authorize readiness",
     )
+    ap.add_argument(
+        "--collect-cold-reset",
+        action="store_true",
+        help=(
+            "perform and OBSERVE a SIM cold reset now (power-cycles the card; "
+            "no code is used and nothing is written to the eUICC). Required for "
+            "the cold_reset gate to be satisfiable at all — external state files "
+            "are deliberately not trusted."
+        ),
+    )
+    ap.add_argument(
+        "--wdm", default="/dev/cdc-wdm0", help="QMI control device"
+    )
+    ap.add_argument(
+        "--sim-slot",
+        type=int,
+        default=1,
+        help="QMI/LOGICAL slot number (AT numbers the PHYSICAL slot; the same "
+        "card is 2 to AT+QUIMSLOT and 1 here)",
+    )
     args = ap.parse_args(argv)
 
     facts = gather(args.host, args.lpac_root, args.g3_state)
+
+    # The cold_reset gate needs three samples taken in THIS invocation. It
+    # cannot be satisfied from a file: external records are not bound to this
+    # attempt, this unit, or this boot. Without --collect-cold-reset the gate
+    # stays blocked, which is the correct default.
+    if args.collect_cold_reset:
+        from esim.reset_collect import collect_cold_reset
+
+        def runner(command: str) -> tuple[int, str]:
+            return ssh(args.host, command)
+
+        evidence = collect_cold_reset(
+            runner, wdm=args.wdm, slot=args.sim_slot
+        )
+        if evidence.error:
+            print(f"cold-reset collection failed: {evidence.error}", file=sys.stderr)
+            for step in evidence.steps:
+                print(
+                    f"  {step['step']}: rc={step['rc']} {str(step.get('value'))[:80]}",
+                    file=sys.stderr,
+                )
+        else:
+            print(
+                f"cold reset observed on boot_id={evidence.boot_id}", file=sys.stderr
+            )
+        facts.update(evidence.as_gate_inputs())
+
     report = evaluate_download_gate(**facts)
 
     for result in report.results:
