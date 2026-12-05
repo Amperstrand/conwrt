@@ -122,7 +122,9 @@ SUCCESS, not a misroute. Record the ICCID (top-ups), the purchase date
 |---|---|---|
 | `unknown,unknown` at loadBoundProfilePackage | no result came back after a STORE DATA: a bare status word, an empty `9000`, or the transport failed. Upstream's MSS 120 splits the first block wrong and lands here too | read the first `[APDU] [RX]` line after an `INS: E2` in that run's stderr; the fork build (MSS 250/255) removes the MSS cause |
 | `69 85` on the first STORE DATA of a `-b` run | a healthy card refusing content it cannot validate | nothing to cure: a stored or synthetic package is refused by construction (`OFFLINE-BPP-REPLAY.md`). On a live run it is a real refusal — keep the trace |
-| `euicc_init` AT-timeout on the download, cheap read OK | port contention | the provisioner retries once after the settle delay |
+| `euicc_init` AT-timeout on the download, cheap read OK | port contention | the provisioner retries once after the settle delay. A session that starved after its channel open leaked it: see the `6A81` row |
+| `6A81` at every MANAGE CHANNEL open, so every read fails at `euicc_init` | leaked logical channels: sessions died after their open (starved or killed) | close each leaked channel on the basic channel: `AT+CSIM=10,"0070800NN00"`, `NN` = the channel id lpac opened (rung 1 of the playbook ladder). No slot toggle, no uqmi. Then a cheap read |
+| `AT command timeout (30000 ms)` on an occasional read, on a unit that runs wwand | the session overlapped the daemon's poll on the shared AT port (2 of 65 reads at 5–6 s spacing) | wait 15 s, run once more, never in a loop. A paid download on such a unit needs the daemon stopped for the window (#977) |
 | relay transport check fails | argv/TLS/AT-port | fix before spending the code — the check exists for this |
 | cold re-power (`gate_cold_repower`, provisioner phase 4b) fails | the card did not disappear on power-off, or did not come back | do NOT spend the code — the card's load state is unknown; the gate prints the manual `--uim-power-on` command if it had to leave the slot off |
 | enable succeeds, "no service" | the stale-USIM gotcha | reboot the router |

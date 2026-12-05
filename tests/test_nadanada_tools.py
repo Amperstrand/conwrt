@@ -528,3 +528,84 @@ class TestOfflineReplayWording:
         assert produced == sorted(self.MEASURED)
         for name, digest in self.MEASURED.items():
             assert hashlib.sha256((tmp_path / name).read_bytes()).hexdigest() == digest, name
+
+
+class TestAtPortWording:
+    """What the docs say about the AT port on a wwand unit must match what
+    was measured on 2026-12-04 (conwrt #977).
+
+    lpac and wwand share ``/dev/ttyUSB2``. A session that overlaps a daemon
+    poll starves for its whole 30 s deadline and, if it had already sent its
+    MANAGE CHANNEL open, leaks that channel; two leaks and every open answers
+    ``6A81``. Until that evening rung 1 of the recovery ladder was
+    ``AT+CCHC``, which this modem does not have, and the ``at`` driver was
+    named as the cause of a replication's failed load with no status word
+    captured.
+
+    Source-text pins, whitespace-normalised, like the classes above.
+    """
+
+    PLAYBOOK = REPO_ROOT / "docs" / "NR7101-ESIM-PLAYBOOK.md"
+    NADANADA = REPO_ROOT / "docs" / "nr7101" / "NADANADA-NR7101-PLAYBOOK.md"
+    REPLAY = REPO_ROOT / "docs" / "nr7101" / "OFFLINE-BPP-REPLAY.md"
+    MEASUREMENTS = REPO_ROOT / "docs" / "nr7101" / "ESIM-TRANSPORT-MEASUREMENTS.md"
+
+    CLOSE = '`AT+CSIM=10,"0070800NN00"`'
+
+    STALE = {
+        PLAYBOOK: [
+            "A replication using `at` for the same install",
+            "the RG502Q's CGLA path is not the verified carrier for those blocks",
+            "1. `AT+CCHC=<n>` — close an orphaned logical channel",
+            "Recovery: the SIM slot toggle (slot 2",
+        ],
+        REPLAY: ["# 0. one owner of the modem, ports free"],
+    }
+    REQUIRED = {
+        PLAYBOOK: [
+            CLOSE,
+            "ONE reader per AT port (#977)",
+            "it leaks that channel",
+            "Close only the ids lpac opened",
+            "not live-verified here",
+            "**Withdrawn.**",
+        ],
+        NADANADA: [
+            CLOSE,
+            "`6A81` at every MANAGE CHANNEL open",
+            "leaked logical channels",
+            "never in a loop",
+        ],
+        REPLAY: ["no lpac, no uqmi, no other AT reader", "leaks that channel"],
+        MEASUREMENTS: ["Second cause, same state", CLOSE, "0.129 s", "0.119 s"],
+    }
+
+    @staticmethod
+    def _norm(path):
+        return " ".join(path.read_text().split())
+
+    @pytest.mark.parametrize("path", sorted(STALE), ids=lambda p: p.name)
+    def test_stale_readings_are_gone(self, path):
+        text = self._norm(path)
+        for stale in self.STALE[path]:
+            assert stale not in text, f"{path.name} still says {stale!r}"
+
+    @pytest.mark.parametrize("path", sorted(REQUIRED), ids=lambda p: p.name)
+    def test_measured_readings_are_present(self, path):
+        text = self._norm(path)
+        for phrase in self.REQUIRED[path]:
+            assert phrase in text, f"{path.name} lost {phrase!r}"
+
+    def test_the_close_line_is_a_manage_channel_close(self):
+        """``0070800NN00``: CLA 00, INS 70 (MANAGE CHANNEL), P1 80 (close), P2
+        the channel, Lc 00 — the line that ran on the card for channels 3 and
+        2. Pinned so the repair cannot drift into an open (P1 00) or another
+        channel's close."""
+        for channel in (2, 3):
+            apdu = bytes.fromhex(f"007080{channel:02d}00")
+            assert len(apdu) == 5
+            assert apdu[:3] == b"\x00\x70\x80"
+            assert apdu[3] == channel
+            assert apdu[4:] == b"\x00"
+        for path in (self.PLAYBOOK, self.NADANADA, self.MEASUREMENTS, self.REPLAY):
+            assert self.CLOSE in self._norm(path), path.name
