@@ -33,7 +33,10 @@ Pinned classes:
 7. OPEN ONLY ON A LINE THAT IS UP. And only on the daemon's own AT port, only
    when the daemon alone holds it, and only one window at a time.
 8. A DEADMAN THAT HAS FIRED IS REPORTED, never hidden: the daemon was started
-   under a session that may still have been running.
+   under a session that may still have been running. The deadman writes
+   "fired" into the window file when its limit passes, so it is reported
+   also while its start is still running, and a later window with the same
+   tag is not marked by it.
 9. STREAMED, NOT INSTALLED. The documented way to run the script is
    ``sh -s`` over ssh. A command in it that read stdin would eat the rest of
    the script.
@@ -161,6 +164,9 @@ class Unit:
     def flag(self, name: str, text: str = "") -> None:
         (self.stubs / name).write_text(text)
 
+    def unflag(self, name: str) -> None:
+        (self.stubs / name).unlink(missing_ok=True)
+
     def holder_pids(self) -> list[int]:
         out = set()
         for d in self.proc.iterdir():
@@ -226,6 +232,9 @@ case "$1" in
   start)
     touch "$STUB_DIR/started"
     echo 0 > "$STUB_DIR/status.n"
+    # A start that does not return while the flag is there: the daemon is
+    # coming up, and whoever ran this script is still inside it.
+    while [ -f "$STUB_DIR/hang" ]; do "$REAL_SLEEP" 0.01; done
     ;;
 esac
 exit 0
@@ -338,6 +347,7 @@ esac
         {
             "PATH": f"{stubs}:{os.environ.get('PATH', '')}",
             "STUB_DIR": str(stubs),
+            "REAL_SLEEP": REAL_SLEEP,
             "PROC_ROOT": str(proc),
             "WINDOW_STATE_DIR": str(state),
             "WWAND_INIT": str(stubs / "wwand.init"),
@@ -376,6 +386,16 @@ def _wait_group(pgid: int, count: int) -> list[tuple[int, str]]:
         time.sleep(0.01)
         members = _group_members(pgid)
     return members
+
+
+def _wait_until(cond, count: int = 500) -> bool:
+    """Up to `count` polls 10 ms apart for cond to hold: a state the deadman reaches."""
+    for _ in range(count):
+        if cond():
+            return True
+        time.sleep(0.01)
+    return bool(cond())
+
 
 
 # --------------------------------------------------------------------------
@@ -677,13 +697,16 @@ def test_close_accepts_a_daemon_that_is_already_back(win):
 # --------------------------------------------------------------------------
 def test_close_reports_a_deadman_that_fired(win):
     assert win.run("open", "X1", "480").returncode == 0
+    pid = int(win.window_field("DEADMAN"))
     win.flag("fire")  # the limit passes
-    for _ in range(500):
-        if "DEADMAN [X1] start rc=" in win.log():
-            break
-        time.sleep(0.01)
+    assert _wait_until(lambda: "DEADMAN [X1] start rc=" in win.log()), "the deadman did not finish"
     assert "DEADMAN [X1] fired after 480s" in win.log()
-    assert not win.armed()  # it is gone: it did its work and exited
+    assert win.window_field("FIRED")  # the fact, written before its log line and its start
+    # It writes its last line first and disarms and exits after. Asserted at
+    # once, "disarmed" raced on a CI runner (2026-12-05: the pid file was
+    # still there; 1 in 40 under load on the host). That it ended is a state
+    # to wait for, not a fact of the line.
+    assert _wait_until(lambda: not win.armed() and not _is_deadman(pid)), "the deadman did not end"
 
     r = win.run("close", "X1")
     assert r.returncode == 0, r.stdout + r.stderr
@@ -691,6 +714,80 @@ def test_close_reports_a_deadman_that_fired(win):
     assert "the deadman had fired" in r.stdout and "Was a session still running then?" in r.stdout
     assert win.holder_pids() == [DAEMON2]
     assert not (win.state / "wwand-window.state").exists()
+
+
+def test_close_reports_a_deadman_whose_start_has_not_returned(win):
+    """A deadman that fired is alive as well while it runs the init script.
+
+    The first version concluded "fired" from the deadman being gone, plus a
+    line in the log. A close that arrived inside that start killed the deadman
+    and said "cancelled", and left out the one warning this tool exists to
+    give. "Fired" is now a fact in the window file.
+    """
+    assert win.run("open", "X1", "480").returncode == 0
+    pid = int(win.window_field("DEADMAN"))
+    win.flag("hang")  # the deadman's start does not return
+    win.flag("fire")  # the limit passes
+    try:
+        assert _wait_until(lambda: (win.stubs / "started").exists()), "the deadman did not start the daemon"
+        assert _is_deadman(pid)  # and it is still inside that start
+        # The daemon comes up while the start is still running. One status
+        # read brings the fake one back.
+        win.flag("back.after", "1")
+        assert win.run("status", "X1").returncode == 0
+        assert win.holder_pids() == [DAEMON2]
+        assert _is_deadman(pid)
+
+        r = win.run("close", "X1")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "deadman had-fired" in r.stdout, r.stdout
+        assert "the deadman had fired" in r.stdout and "Was a session still running then?" in r.stdout
+        assert win.init_calls() == ["stop", "start"]  # the deadman's start; close added none
+        assert _group_members(pid) == []  # the deadman, and the start it was in
+        assert not (win.state / "wwand-window.state").exists()
+    finally:
+        win.unflag("hang")
+
+
+def test_status_says_a_deadman_has_fired(win):
+    """While its start is still running, and after it has returned."""
+    assert win.run("open", "X1", "480").returncode == 0
+    win.flag("hang")
+    win.flag("fire")
+    try:
+        assert _wait_until(lambda: (win.stubs / "started").exists()), "the deadman did not start the daemon"
+        win.flag("back.after", "1")
+        r = win.run("status", "X1")
+        assert r.returncode == 0, r.stdout
+        assert "deadman=fired,start-running" in r.stdout, r.stdout
+    finally:
+        win.unflag("hang")
+    pid = int(win.window_field("DEADMAN"))
+    assert _wait_until(lambda: not _is_deadman(pid)), "the deadman did not end"
+    r = win.run("status", "X1")
+    assert r.returncode == 0, r.stdout
+    assert "deadman=fired " in r.stdout, r.stdout  # no longer running
+    assert win.run("close", "X1").returncode == 0
+
+
+def test_a_fired_deadman_marks_its_window_only(win):
+    """The same tag again, after a window whose deadman fired. The log keeps
+    the earlier line for good: it is not where "fired" is read from."""
+    assert win.run("open", "X1", "480").returncode == 0
+    win.flag("fire")
+    assert _wait_until(lambda: "DEADMAN [X1] start rc=" in win.log()), "the deadman did not finish"
+    r = win.run("close", "X1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "deadman had-fired" in r.stdout
+
+    win.unflag("fire")
+    assert win.run("open", "X1", "480").returncode == 0
+    assert win.window_field("FIRED") == ""
+    assert "DEADMAN [X1] fired" in win.log()  # the earlier window's line is still there
+    r = win.run("close", "X1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "deadman cancelled" in r.stdout, r.stdout
+    assert "had fired" not in r.stdout
 
 
 # --------------------------------------------------------------------------

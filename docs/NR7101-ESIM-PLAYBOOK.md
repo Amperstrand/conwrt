@@ -572,7 +572,7 @@ ssh root@<unit> 'sh -s -- close X1'     < tools/nadanada/wwand-window.sh
   then, is the deadman cancelled — as a process group, and its group proven
   empty.
 - **`status [<tag>]`** reads only: the window file, the modem, the line, who
-  holds the port, whether the deadman is armed.
+  holds the port, and the deadman: `armed`, `fired` or `gone`.
 
 What it refuses, and why each refusal is the safe side:
 
@@ -585,7 +585,7 @@ What it refuses, and why each refusal is the safe side:
 | The holder scan sees no file descriptor at all | Refuses: unknown is never free |
 | The daemon does not let go of the port within 45 s | Starts it again; cancels the deadman only once the daemon holds the port |
 | The line is not back at `close` | Fails, keeps the window file, leaves the deadman armed |
-| The deadman had already fired | Says so: a session that ran under the restarted daemon may have lost replies — check its result before trusting it |
+| The deadman had already fired | Says so, also while its start is still running: a session that ran under the restarted daemon may have lost replies — check its result before trusting it |
 
 What it costs: about 10 s of line down when nothing else happens in between
 (the port is free when `stop` returns; the daemon is READY 5 s after
@@ -622,6 +622,12 @@ Why the deadman is a process group, and other things the unit taught
   pattern does not match its own text.
 - `jsonfilter` takes `@.modems[*].state` and the other wildcard forms on
   this unit; BusyBox `sleep` takes whole seconds only.
+- "Fired" is a fact the deadman writes into the window file when its limit
+  passes, and `close` and `status` read it from there. The first version
+  concluded it from the deadman being gone plus a line in the log, so a
+  close that arrived while the deadman was still running its start was told
+  "cancelled", without the warning. CI taught that one, with a flaky test on
+  a runner slower than the host the suite was written on.
 
 How it was verified. A hardware-free suite (`tests/test_wwand_window.py`)
 runs the real script against a fake unit — stub `ubus`, `jsonfilter`, init
@@ -632,8 +638,11 @@ tests is a real process group on the host. On a unit that runs wwand
 `open`/`close`, and one where the daemon was started by hand before `close`.
 Both were read back independently of the tool's own words: the new daemon
 the sole holder of the AT port, modem READY, context CONNECTED, no process
-of the deadman left, the line passing traffic. The refusal paths and the
-deadman-fires path have the suite for evidence, not the unit.
+of the deadman left, the line passing traffic. A third cycle let the deadman
+fire for real (limit 240 s, nothing inside the window): it started the daemon
+by itself, `status` said `deadman=fired`, and `close` took the path it takes
+when the daemon is already back. Read back the same way. The refusal paths
+have the suite for evidence, not the unit.
 
 Relationship to the gates (#987): `at_owners` answers the same question this
 script asks before it stops anything — who holds the port — and the gates

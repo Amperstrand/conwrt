@@ -47,7 +47,10 @@
 #  - `close` proves the line is back as it was (every modem READY, the same
 #    contexts CONNECTED) and that the daemon, and only the daemon, holds the
 #    port.
-#  - A deadman that has already fired is reported by `close`, never hidden.
+#  - A deadman that has fired is reported by `close` and by `status`, never
+#    hidden: the daemon was started under a session that may still have been
+#    running. "Fired" is a fact the deadman writes into the window file when
+#    its limit passes, not a conclusion drawn from the deadman being gone.
 #
 # Env: NADANADA_AT_DEVICE (the port watched, default /dev/ttyUSB2; must equal
 # the daemon's own at_tty), WWAND_INIT (default /etc/init.d/wwand),
@@ -219,10 +222,13 @@ wait_port_free() { # polls until nothing holds the port and no daemon is left; p
 # gets the same pid.
 arm_deadman() { # seconds tag
   rm -f "$PIDF"
-  WW_LIMIT="$1" WW_TAG="$2" WW_PIDF="$PIDF" WW_LOG="$LOG" WW_INIT="$INIT" \
+  WW_LIMIT="$1" WW_TAG="$2" WW_PIDF="$PIDF" WW_LOG="$LOG" WW_INIT="$INIT" WW_STATE="$STATE" \
   setsid sh -c '
     echo $$ > "$WW_PIDF"
     sleep "$WW_LIMIT"
+    # Fired goes into the window file first, before the log line and the
+    # start: close and status read the fact from there.
+    echo "FIRED=$(date -u +%FT%TZ)" >> "$WW_STATE"
     echo "$(date -u +%FT%TZ) DEADMAN [$WW_TAG] fired after ${WW_LIMIT}s without a close: $WW_INIT start" >> "$WW_LOG"
     "$WW_INIT" start </dev/null >> "$WW_LOG" 2>&1
     rc=$?
@@ -303,9 +309,16 @@ cancel_deadman() { # pid tag. Sets CANCELLED: cancelled, had-fired, gone, foreig
     # That process group is someone else's now: never killed.
     CANCELLED=foreign
   fi
-  if grep -q -F -- "DEADMAN [$2] fired" "$LOG" 2>/dev/null && [ "$CANCELLED" = gone ]; then
-    CANCELLED=had-fired
-  fi
+  # Fired is read from the window file, where the deadman put it when its
+  # limit passed. It is not concluded from the deadman being gone, and not
+  # from a line in the log: a deadman that fired is alive as well while its
+  # start runs, and it fired all the same (a close that arrived in that time
+  # was told "cancelled"); and the log outlives the window, so the line of an
+  # earlier window with the same tag stays in it for good.
+  case "$CANCELLED" in
+    still-there | foreign) ;;
+    *) if [ -n "$(state_get FIRED)" ]; then CANCELLED=had-fired; fi ;;
+  esac
   rm -f "$PIDF"
 }
 
@@ -495,7 +508,14 @@ cmd_status() { # [tag]
   fi
   h="$(holders 2>/dev/null)" || h="$h (the scan is blind)"
   dpids="$(daemon_pids | tr '\n' ' ')"; dpids="${dpids% }"
-  emit STATUS "tag=$tag opened=$(state_get OPENED_AT) limit=$(state_get LIMIT)s returns_in=$(returns_in)s deadman=$(deadman_ours "$(state_get DEADMAN)" "$tag" && echo armed || echo gone) $m port=$AT_DEV holders=[${h:-none}] daemon=[${dpids:-none}]"
+  # armed: asleep, and it starts the daemon when the limit passes. fired: it
+  # has done so, whether or not its start has returned.
+  dl=gone
+  if deadman_ours "$(state_get DEADMAN)" "$tag"; then dl=armed; fi
+  if [ -n "$(state_get FIRED)" ]; then
+    if [ "$dl" = armed ]; then dl=fired,start-running; else dl=fired; fi
+  fi
+  emit STATUS "tag=$tag opened=$(state_get OPENED_AT) limit=$(state_get LIMIT)s returns_in=$(returns_in)s deadman=$dl $m port=$AT_DEV holders=[${h:-none}] daemon=[${dpids:-none}]"
   exit 0
 }
 
