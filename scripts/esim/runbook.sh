@@ -84,7 +84,14 @@ cmd_stage() {
     [ "$missing" = "0" ] || die "$missing unresolved sonames — bundle is not self-contained"
 
     say "version"
-    rsh "$LPAC_BIN version" | tail -1
+    # Capture, then print. `rsh ... | tail -1` would report tail's status, not
+    # rsh's — a dead lpac would look like a successful probe. Same trap as the
+    # download below; both were real bugs.
+    if ! ver=$(rsh "$LPAC_BIN version" 2>&1); then
+        printf '%s\n' "$ver"
+        die "lpac version failed — the bundle is not usable"
+    fi
+    printf '%s\n' "$ver" | tail -1
     say "stage complete"
 }
 
@@ -161,8 +168,25 @@ cmd_download() {
     say "live download (one authorized flow; no capture-then-retry)"
     # Pass the code via a file substitution on the REMOTE side: it contains '$',
     # which an unquoted remote shell would expand into garbage.
-    rsh "cd /tmp && env $REMOTE_ENV $TMO -k 10 300000 -- $LPAC_BIN profile download -a \"\$(cat $CODE_FILE)\"" |
-        tee /tmp/esim-download.log | tail -20
+    #
+    # CAPTURE, THEN PRINT. `rsh ... | tee log | tail -20` reports the status of
+    # `tail`, which is always 0 — so a download that died exited 0 and printed
+    # "result written to ...". On the one operation that consumes a one-time
+    # code, a false success is worse than a crash. Capture the output and the
+    # real exit status first, then print.
+    set +e
+    out=$(rsh "cd /tmp && env $REMOTE_ENV $TMO -k 10 300000 -- $LPAC_BIN profile download -a \"\$(cat $CODE_FILE)\"" 2>&1)
+    rc=$?
+    set -e
+    printf '%s\n' "$out" >/tmp/esim-download.log
+    printf '%s\n' "$out" | tail -20
+
+    if [ "$rc" -ne 0 ]; then
+        say "DOWNLOAD FAILED (rc=$rc). Log: /tmp/esim-download.log"
+        say "This is a spent-or-uncertain code. Do NOT retry blindly: read the"
+        say "first STORE DATA SW pair and reconcile with the provider first."
+        return "$rc"
+    fi
 
     say "result written to /tmp/esim-download.log — read the first STORE DATA SW pair before deciding anything"
 }
