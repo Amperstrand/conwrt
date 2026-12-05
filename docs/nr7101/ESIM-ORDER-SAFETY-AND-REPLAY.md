@@ -39,13 +39,20 @@ danger is the *error path itself*.
    PROVEN live: a refusal run with r484 makes **zero** cancelSession
    exchanges (every pre-gate run sent them); the local `-b` error path
    and the synthetic-BPP load path both fire the gate.
-3. **The capture-only guard** for pre-gate binaries: kill -9 the process
+3. **The capture-only guard** for pre-gate binaries: SIGTERM the process
    after `getBoundProfilePackage` returns and before the load stage — a
-   dead client cannot cancel. (Protects only that window.)
-4. **The `-b` offline replay** (r484): the load stage is debuggable with a
-   captured BPP, no DP, no order — after any failure, replay as often as
-   needed. A synthetic BPP exercises the full load path and reports the
-   card's actual rejection stage (the "unknown,unknown" class is dead).
+   dead client cannot cancel. (Protects only that window. Never `kill -9`:
+   on 2026-11-29 an order on a replicator's unit was lost that way, 29 APDUs
+   into the live load.)
+4. **The `-b` offline run** (r484+): the **transport** to the card is
+   debuggable with no DP and no order. Use synthetic packages, never a
+   capture from an earlier session — a captured package is bound to the card
+   session that fetched it and is refused later by construction. And a
+   synthetic package does not report a rejection stage: one lpac cannot parse
+   prints `initialise_secure_channel,(no_str_available)` and **nothing is
+   sent to the card**; an unsigned one that parses gets `69 85` and prints
+   `unknown,unknown`. The three last lines are tabulated in
+   `OFFLINE-BPP-REPLAY.md` (corrected 2026-12-04).
 
 ## 2. The pinned stack (exact commits and sha256 — verify before trusting)
 
@@ -76,14 +83,18 @@ Full stack table: `docs/nr7101/PINNED-STACK.md`.
 2. **Buy the code** (nadanada.me $0.99/1GB/7d — manual code on the
    confirmation page; or the BetterRoaming top-up if the profile is
    already installed). ACTIVATE WITHIN 6 WEEKS (nadanada rule).
-3. **The live download**: r484 + `LPAC_APDU_AT_TIMEOUT_MS=30000` +
-   BOTH debug envs (`LIBEUICC_DEBUG_APDU` = transport truth;
-   `LPAC_DEBUG_ES10B` = card-behavior truth) + the split transport.
-   If the load fails: the order SURVIVES (the gate) — capture the BPP
-   (kill after `getBoundProfilePackage`), then:
-4. **Replay offline**: `lpac profile download -b captured.json` as often
-   as needed — no DP, no order, no cost. The result object names the
-   card's actual rejection stage (e.g. `initialise_secure_channel`).
+3. **The live download**: `LPAC_APDU_AT_TIMEOUT_MS=30000` + BOTH debug
+   switches inline on the router command line (`LPAC_APDU_DEBUG` =
+   transport truth, per-APDU SW1/SW2; `LPAC_DEBUG_ES10B` = the raw card
+   reply), stderr kept, the relay logging bodies. If the load fails the
+   gate prints `no_cancel_on_error_order_preserved` — but **assume the
+   order spent** once the package was fetched (§1; measured 2026-12-01,
+   conwrt #933). The verdict is the first `[APDU] [RX]` line after an
+   `INS: E2`, and it exists only in that run's log: a live failure leaves
+   nothing that can be replayed afterwards.
+4. **Before buying again**: do not plan to replay a capture into an
+   install — it is bound to the card session that fetched it. `lpac
+   profile download -b` is a transport probe (`OFFLINE-BPP-REPLAY.md`).
 5. **Verify after**: `profile list` (the new profile), enable, attach,
    registration, data round-trip.
 
@@ -92,9 +103,10 @@ Full stack table: `docs/nr7101/PINNED-STACK.md`.
 Upstream (estkme-group/lpac) changes required, each with our evidence trail:
 1. **The no-cancel gate** (fork b8f921b): error paths must never send
    `cancelSession` — only the user's own abort. Evidence: #896.
-2. **`-b FILE` offline replay** (conwrt patches/lpac/0001, ported in
-   b8f921b): the load stage debuggable without an order. Evidence: the
-   synthetic-BPP run reporting `initialise_secure_channel`.
+2. **`-b FILE` offline run** (conwrt patches/lpac/0001, ported in
+   b8f921b): the card transport debuggable without an order. (Its first
+   claimed evidence — a synthetic run printing `initialise_secure_channel` —
+   was the parse-failure artifact; see `OFFLINE-BPP-REPLAY.md`.)
 3. **MSS 120→250** (fork PR #11; estkme #474/#473): the spec's own 255
    boundary; strict cards reject the split initial segment.
 4. **The ES10b error conflation** (#866): map the sentinels to real

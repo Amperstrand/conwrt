@@ -70,7 +70,10 @@ EID-locked) and then fails at `authenticateClient`:
 
 A completely different failure class: **the promotional pool is exhausted
 server-side**. Not a card problem, not a tooling problem, and not something any
-client change can fix.
+client change can fix. Seen 2026-11-21, 2026-11-27 and again 2026-12-04 (the
+same answer through the relay, after the card had accepted the server
+signature at `authenticateServer`): three refusals in two weeks, so it is
+the pool's steady state, not a bad hour.
 
 ## What this means
 
