@@ -71,6 +71,7 @@ DAEMON = 3999001
 DAEMON2 = 3999002
 SESSION = 3999003
 REAL_SLEEP = shutil.which("sleep")
+REAL_SETSID = shutil.which("setsid")
 MARK = "wwand-window-deadman"
 # The script must run under the host's sh (dash) and under BusyBox ash, the
 # shell of the unit. They differ where this script lives: ash expands a
@@ -213,6 +214,20 @@ class Unit:
     def log(self) -> str:
         f = self.state / "wwand-window.log"
         return f.read_text() if f.exists() else ""
+
+
+def _end_deadmen(unit: Unit) -> None:
+    """What the end of a test does about deadmen. The one on record is killed.
+    The stub's sleep ends as well, so that a deadman which starts after this,
+    and is on nobody's record, ends by itself (2026-12-05: one was found 40
+    minutes after its test, still in its sleep)."""
+    (unit.stubs / "fire").touch()
+    pid = unit.deadman_pid()
+    if pid and _is_deadman(pid):
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 @pytest.fixture()
@@ -376,12 +391,7 @@ esac
     yield unit
 
     # A deadman left by a failing test must not outlive it.
-    pid = unit.deadman_pid()
-    if pid and _is_deadman(pid):
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+    _end_deadmen(unit)
 
 
 def _is_deadman(pid: int) -> bool:
@@ -804,6 +814,55 @@ def test_close_reports_a_deadman_whose_start_has_not_returned(win):
         assert not (win.state / "wwand-window.state").exists()
     finally:
         win.unflag("hang")
+
+
+def test_a_deadman_that_starts_after_the_test_ends_by_itself(tmp_path):
+    """`open` gives up waiting for the deadman's pid and exits, but the fork is
+    on its way (#994). One that writes its pid after the teardown is on nobody's
+    record. The teardown ends the stub's sleep for it, so it fires at the fake
+    unit and is gone. Before, it looped to the end of the pytest run.
+    """
+    if REAL_SETSID is None:
+        pytest.skip("the stub needs a real setsid binary")
+    late = tmp_path / "late"
+    late.mkdir()
+    _write_stub(
+        late,
+        "setsid",
+        f"""\
+while [ -f "$STUB_DIR/late" ]; do {REAL_SLEEP} 0.01; done
+exec {REAL_SETSID} "$@"
+""",
+    )
+    (tmp_path / "unit").mkdir()
+    fixture = win.__wrapped__(tmp_path / "unit")
+    unit = next(fixture)
+    pid = 0
+    try:
+        unit.env["PATH"] = f"{late}:{unit.env['PATH']}"
+        unit.flag("late")
+        r = unit.run("open", "X1", "480")
+        assert r.returncode == 1 and "the deadman did not arm" in r.stdout + r.stderr, r.stdout + r.stderr
+        unit.flag("hang")  # the daemon's start will not return: the deadman can be seen there
+        with pytest.raises(StopIteration):
+            next(fixture)  # the teardown of the fixture, with nothing on record
+        assert not unit.armed()
+        unit.unflag("late")
+        assert _wait_until(lambda: (unit.stubs / "started").exists()), "the deadman is still in its sleep: it outlived its test"
+        pid = unit.deadman_pid()
+        assert _is_deadman(pid)  # held inside its start of the daemon
+        unit.unflag("hang")
+        assert _wait_until(lambda: not _is_deadman(pid)), "the deadman did not end"
+        assert "DEADMAN [X1] start rc=" in unit.log()  # it ran to its end
+        assert not unit.armed()
+    finally:
+        unit.unflag("hang")
+        pid = pid or unit.deadman_pid()  # a deadman left by a red run must not outlive it either
+        if pid:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
 
 
 def test_status_says_a_deadman_has_fired(win):
