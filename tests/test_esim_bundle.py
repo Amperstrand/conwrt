@@ -434,8 +434,9 @@ class TestCmdEsimBundle:
         # #966: the driver file is there but is not an ELF shared object (a
         # truncated or empty extraction). On musl the preload of it is skipped
         # with status 0 and no message, so the load test alone calls this a
-        # pass. The object test is what refuses it. ldd's wording is the one
-        # recorded in #966.
+        # pass. The object test is what refuses it. Both lines below are the
+        # ones measured on a unit (musl 1.2.5) for an empty file and for the
+        # installed driver cut to its first 64 bytes.
         art = build_bundle(tmp_path)
 
         def fake_run(argv, **kw):
@@ -446,8 +447,8 @@ class TestCmdEsimBundle:
                     "lpac 2.3.0\nBUNDLE-INSTALLED\n"
                     "DRIVER-OBJ driver_apdu_at_csim.so 0\nDRIVER-RC driver_apdu_at_csim.so 0\n"
                     "DRIVER-OBJ driver_http_curl.so 1\n"
-                    "DRIVER-OBJERR driver_http_curl.so: ldd: cannot load "
-                    "/usr/lib/lpac/driver/driver_http_curl.so: Not a dynamic program\n"
+                    "DRIVER-OBJERR driver_http_curl.so: ldd: /usr/lib/lpac/driver/"
+                    "driver_http_curl.so: Not a valid dynamic program\n"
                     "DRIVER-RC driver_http_curl.so 0\n"),
                 stderr="")
 
@@ -456,7 +457,7 @@ class TestCmdEsimBundle:
         assert rc == 1
         err = capsys.readouterr().err
         assert "driver_http_curl.so does not load" in err
-        assert "Not a dynamic program" in err
+        assert "Not a valid dynamic program" in err
         assert "installed on" not in capsys.readouterr().out
 
     def test_one_line_alone_is_not_a_verdict(self):
