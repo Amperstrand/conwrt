@@ -35,6 +35,7 @@ Pins the classes we hit on 2026-12-05:
 from __future__ import annotations
 
 import ast
+import datetime as dt
 import importlib.machinery
 import importlib.util
 import json
@@ -507,6 +508,25 @@ def test_start_needs_a_zone():
         V.parse_start("2026-12-05T11:05:02")
     with pytest.raises(ValueError, match="not a time I can read"):
         V.parse_start("yesterday")
+
+
+@pytest.mark.parametrize("text, micros", [
+    ("2026-12-05T11:05:02Z", 0),
+    ("2026-12-05T11:05:02.500Z", 500000),
+    ("2026-12-05T11:05:02.123456Z", 123456),
+    ("2026-12-05T11:05:02.5+00:00", 500000),
+    ("2026-12-05T12:05:02.5+01:00", 500000),
+    ("2026-12-05T10:05:02.5-01:00", 500000),
+    ("2026-12-05T11:05:02.5Z", 500000),
+    ("2026-12-05T11:05:02.5z", 500000),
+    ("2026-12-05T11:05:02.123456789Z", 123456),
+])
+def test_start_shapes_the_oldest_supported_python_reads(text, micros):
+    """`--start` in every fraction length a stamp can carry. Python 3.10's
+    fromisoformat takes a fraction of exactly 3 or 6 digits: the first push of
+    this tool refused its own documented example, `02.5Z`, on the 3.10 leg of
+    CI (2026-12-05) while 3.12 was green."""
+    assert V.parse_start(text) == dt.datetime(2026, 12, 5, 11, 5, 2, micros, tzinfo=dt.timezone.utc)
 
 
 # --------------------------------------------------------- the exit status

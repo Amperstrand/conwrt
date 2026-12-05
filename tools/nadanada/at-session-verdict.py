@@ -561,6 +561,10 @@ def parse_start(text: str) -> dt.datetime:
     t = text.strip()
     if t.endswith(("Z", "z")):
         t = t[:-1] + "+00:00"
+    # Python 3.10 reads a fraction of exactly 3 or 6 digits: make it 6 and cut
+    # at microseconds, which is what 3.11+ does by itself.
+    t = re.sub(r"(?<=:\d\d)\.(\d{1,9})(?=$|[+-]\d\d(?::?\d\d){1,2}$)",
+               lambda m: "." + (m.group(1) + "000000")[:6], t)
     try:
         when = dt.datetime.fromisoformat(t)
     except ValueError as e:
