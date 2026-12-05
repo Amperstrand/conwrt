@@ -2983,6 +2983,32 @@ fn mesh11sd_roaming_command(encryption: &str, ssid: &str) -> String {
     )
 }
 
+/// `network.lan.force_link` for a one-armed portal, a BLOCK on purpose:
+/// mesh11sd bounces br-lan on every start and netifd 2026.02.26 (25.12)
+/// then silently drops a static LAN's default route unless the interface
+/// follows its link. A commit is per config: uncommitted network changes
+/// are dropped first (mesh11sd does the same when it starts) and the
+/// commit is gated on a value readback (AGENTS.md). Mirrors
+/// `_LAN_FOLLOWS_LINK_BLOCK` / `_LAN_KEEP_UP_BLOCK` in the Python builder
+/// byte for byte.
+fn mesh11sd_lan_link_block(follow: bool) -> String {
+    if follow {
+        "if [ -n \"$(uci -q get network.lan.gateway)\" ]; then\n\
+         \tuci -q revert network 2>/dev/null || true\n\
+         \tuci set network.lan.force_link='0'\n\
+         \t[ \"$(uci -q get network.lan.force_link)\" = 0 ] && uci commit network\n\
+         fi"
+        .to_string()
+    } else {
+        "if uci -q get network.lan.force_link >/dev/null 2>&1; then\n\
+         \tuci -q revert network 2>/dev/null || true\n\
+         \tuci -q delete network.lan.force_link\n\
+         \tuci commit network\n\
+         fi"
+        .to_string()
+    }
+}
+
 /// The wpad-basic -> full wpad swap for the 2.x apply path. 1.x carried
 /// opkg-era lines in the configure script (no-ops on apk systems); the
 /// Python side now rides packages / packages_remove
@@ -3073,6 +3099,10 @@ pub(super) fn plan_mesh11sd(
             config: "wireless".into(),
         });
     }
+    // Before the daemon restarts: its start reverts uncommitted network changes.
+    ops.push(PlanOp::Shell {
+        command: mesh11sd_lan_link_block(mesh.lan_follows_link == "1"),
+    });
     ops.extend([
         PlanOp::SetUciOptions {
             config: "mesh11sd".into(),

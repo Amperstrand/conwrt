@@ -1,6 +1,7 @@
 """Mesh11sd — automated 802.11s mesh networking via the mesh11sd daemon.
 
-Verified on a WS-AP3915i (OpenWrt 25.12.6, mesh11sd 7.3.1-r1), 2026-12-05:
+Verified on a WS-AP3915i (OpenWrt 25.12.6, netifd 2026.02.26, mesh11sd 7.3.1-r1),
+2026-12-05:
 
 * mesh11sd reads ``mesh11sd.setup`` when it starts, so every option is
   committed BEFORE the daemon is restarted. A restart on its own reverts all
@@ -12,14 +13,17 @@ Verified on a WS-AP3915i (OpenWrt 25.12.6, mesh11sd 7.3.1-r1), 2026-12-05:
   daemon's own configuration: hostapd runs the gates as WPA-PSK FT-PSK;
 * the script exactly as this builder emits it went through conwrt's own
   transport onto the device, and mesh + gates came back by themselves
-  after a reboot (daemon enabled, options committed).
-
-Known limit seen on that unit (OpenWrt 25.12.6): a portal whose only uplink
-is its own LAN (static ``network.lan.gateway``, single-port AP) lost that
-default route in 3 of 5 fresh daemon starts. mesh11sd restarts the LAN
-interface and br-lan flaps right after, and netifd did not always put the
-route back, so mesh clients had no internet until it was re-added by hand.
-No other uplink arrangement was tried.
+  after a reboot (daemon enabled, options committed);
+* a portal whose only uplink is its own LAN (static ``network.lan.gateway``,
+  single-port AP) loses its default route when br-lan is bounced, which
+  mesh11sd does on every start: 5 of 5 daemon restarts and every reboot
+  ended with no route while netifd's status still listed it. Reproduced
+  without mesh11sd: the same ``ip link set br-lan down``, ``address``,
+  ``up`` sequence on that netifd silently removes a static LAN's default
+  route. That is why ``lan_follows_link`` (default on) sets
+  ``network.lan.force_link='0'``: with it the same unit kept its route
+  through 4 daemon restarts, 3 reboots, a br-lan bounce, a port flap and a
+  60 s cable pull (the last restart and reboot through this block itself).
 
 Not verified on hardware: a mesh of two or more nodes, SAE/OWE gates,
 client association and roaming, and the ubus transport (the roaming line
@@ -44,6 +48,7 @@ _CHOICES: dict[str, tuple[str, ...]] = {
     "portal_detect": ("0", "1", "3", "4", "5"),
     "keep_lan_ipv4": ("0", "1"),
     "fast_roaming": ("0", "1"),
+    "lan_follows_link": ("0", "1"),
 }
 _DEFAULTS: dict[str, str] = {
     "mesh_key": "",
@@ -59,6 +64,7 @@ _DEFAULTS: dict[str, str] = {
     "keep_lan_ipv4": "1",
     "country": "",
     "fast_roaming": "0",
+    "lan_follows_link": "1",
 }
 
 # WPA3, WPA2/WPA3-mixed and WPA2 gates: they need a key and can carry 802.11r
@@ -78,7 +84,38 @@ _KV_OPTIONS = (
 
 _COUNTRY_RE = re.compile(r"[A-Z]{2}")
 
-
+# `network.lan.force_link` for a one-armed portal, as a block: the transport
+# runs the whole step verbatim under `set -e`. A commit is per config, so
+# uncommitted network changes are dropped first (mesh11sd does the same when
+# it starts) and the commit is gated on a value readback (AGENTS.md).
+# Mirrored byte-for-byte by
+# crates/conwrt-core/src/plan/planners.rs::plan_mesh11sd.
+_LAN_LINK_NOTE = (
+    "A one-armed portal (static gateway on the LAN) must let the LAN follow its link.",
+    "By default netifd keeps a static LAN up through link loss, and on OpenWrt 25.12",
+    "the default route then does not survive the br-lan bounce mesh11sd does at every start.",
+    "Uncommitted network changes are dropped first, as mesh11sd does when it starts.",
+)
+_LAN_KEEP_UP_NOTE = (
+    "By default netifd keeps a static LAN up through link loss. A one-armed portal (static",
+    "gateway on the LAN) then loses its default route at the br-lan bounce mesh11sd does at",
+    "every start: lan_follows_link=1 avoids that.",
+    _LAN_LINK_NOTE[3],
+)
+_LAN_FOLLOWS_LINK_BLOCK = "\n".join([
+    'if [ -n "$(uci -q get network.lan.gateway)" ]; then',
+    "\tuci -q revert network 2>/dev/null || true",
+    "\tuci set network.lan.force_link='0'",
+    "\t[ \"$(uci -q get network.lan.force_link)\" = 0 ] && uci commit network",
+    "fi",
+])
+_LAN_KEEP_UP_BLOCK = "\n".join([
+    "if uci -q get network.lan.force_link >/dev/null 2>&1; then",
+    "\tuci -q revert network 2>/dev/null || true",
+    "\tuci -q delete network.lan.force_link",
+    "\tuci commit network",
+    "fi",
+])
 def _mobility_domain(ssid: str) -> str:
     """4-hex-digit 802.11r mobility domain derived from the SSID (16-bit fold
     of FNV-1a): every node of one mesh derives the same value with no shared
@@ -151,6 +188,11 @@ def _build_mesh11sd_ops(params: dict[str, Any]) -> list[Op]:
     if r["fast_roaming"] == "1":
         ops.append(ShellCommand(command=_roaming_command(r["encryption"], r["ssid"])))
         ops.append(UciCommit(config="wireless"))
+    # Before the daemon restarts: its start reverts uncommitted network changes.
+    for line in _LAN_LINK_NOTE if r["lan_follows_link"] == "1" else _LAN_KEEP_UP_NOTE:
+        ops.append(Comment(text=line))
+    ops.append(ShellCommand(
+        command=_LAN_FOLLOWS_LINK_BLOCK if r["lan_follows_link"] == "1" else _LAN_KEEP_UP_BLOCK))
     values: dict[str, str] = {"auto_mesh_id": r["mesh_id"]}
     if r["mesh_key"]:
         values["auto_mesh_key"] = r["mesh_key"]
@@ -224,6 +266,12 @@ register(UseCase(
                                         "empty leaves mesh11sd's default 'AD'"),
         "fast_roaming": ParamDef(type=str, default=_DEFAULTS["fast_roaming"], choices=_CHOICES["fast_roaming"],
                                  description="1 = stage 802.11k/v (+802.11r for PSK/SAE gates) on the gate APs"),
+        "lan_follows_link": ParamDef(type=str, default=_DEFAULTS["lan_follows_link"],
+                                    choices=_CHOICES["lan_follows_link"],
+                                    description="1 = when the LAN carries a static gateway (a one-armed portal), set "
+                                                "network.lan.force_link='0' so its default route survives the br-lan "
+                                                "bounce mesh11sd does at every start (uncommitted network changes are "
+                                                "dropped first); 0 = netifd's default"),
     },
     build_configure=lambda p: render_shell(_build_mesh11sd_ops(p)),
     build_configure_ops=_build_mesh11sd_ops,
@@ -232,9 +280,14 @@ register(UseCase(
                   "the emitted script applied through conwrt's transport — mesh on the requested channel, "
                   "gate APs with the configured SSID/encryption and 802.11r/k/v, LAN address kept, "
                   "and mesh + gates back on their own after a reboot. "
+                  "With lan_follows_link on, the one-armed portal kept its default route through "
+                  "4 daemon restarts, 3 reboots, a br-lan bounce, a port flap and a 60 s cable pull "
+                  "(without it: 5 of 5 restarts and every reboot lost the route). "
                   "A multi-node mesh and SAE/OWE gates are not yet hardware-verified.",
     post_install_notes="The daemon reads its options when it starts: this use case commits them and restarts "
-                       "mesh11sd, which reverts any uncommitted change in wireless/dhcp/network. A portal serves "
+                        "mesh11sd, which reverts any uncommitted change in wireless/dhcp/network. "
+                        "A one-armed portal (static gateway on the LAN) needs the LAN to follow its link: "
+                        "lan_follows_link does that (dropping uncommitted network changes first). A portal serves "
                        "DHCP and IPv6 RAs on its LAN side: do not cable that side into a segment with its own "
                        "DHCP/RA authority. Devices shipped with ath10k-ct need the non-ct ath10k driver "
                        "swapped in before the mesh comes up.",

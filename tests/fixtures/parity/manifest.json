@@ -69,6 +69,10 @@
       "use_case": "mesh11sd",
       "expect": "EQUAL"
     },
+    "mesh11sd_lan_keep_up": {
+      "use_case": "mesh11sd",
+      "expect": "EQUAL"
+    },
     "travelmate_default": {
       "use_case": "travelmate",
       "expect": "EQUAL"

@@ -302,6 +302,9 @@ pub fn profile_from_fixture(fixture: &serde_json::Value) -> Result<Profile, Stri
             if let Some(v) = get_str(&params, "fast_roaming") {
                 p.fast_roaming = v;
             }
+            if let Some(v) = get_str(&params, "lan_follows_link") {
+                p.lan_follows_link = v;
+            }
             Ok(Profile::Mesh11sd(p))
         }
         "travelmate" => {

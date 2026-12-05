@@ -44,8 +44,36 @@ HW = {
     "country": "NO",
     "fast_roaming": "1",
 }
+LAN_NOTE = [
+    "# A one-armed portal (static gateway on the LAN) must let the LAN follow its link.",
+    "# By default netifd keeps a static LAN up through link loss, and on OpenWrt 25.12",
+    "# the default route then does not survive the br-lan bounce mesh11sd does at every start.",
+    "# Uncommitted network changes are dropped first, as mesh11sd does when it starts.",
+]
+LAN_KEEP_UP_NOTE = [
+    "# By default netifd keeps a static LAN up through link loss. A one-armed portal (static",
+    "# gateway on the LAN) then loses its default route at the br-lan bounce mesh11sd does at",
+    "# every start: lan_follows_link=1 avoids that.",
+    LAN_NOTE[3],
+]
+LAN_FOLLOWS_LINK_BLOCK = [
+    'if [ -n "$(uci -q get network.lan.gateway)" ]; then',
+    "\tuci -q revert network 2>/dev/null || true",
+    "\tuci set network.lan.force_link='0'",
+    '\t[ "$(uci -q get network.lan.force_link)" = 0 ] && uci commit network',
+    "fi",
+]
+LAN_KEEP_UP_BLOCK = [
+    "if uci -q get network.lan.force_link >/dev/null 2>&1; then",
+    "\tuci -q revert network 2>/dev/null || true",
+    "\tuci -q delete network.lan.force_link",
+    "\tuci commit network",
+    "fi",
+]
 DEFAULT_LINES = [
     "# --- Mesh11sd 802.11s mesh ---",
+    *LAN_NOTE,
+    *LAN_FOLLOWS_LINK_BLOCK,
     "uci set mesh11sd.setup.auto_mesh_id='testmesh'",
     "uci set mesh11sd.setup.auto_mesh_band='2g'",
     "uci set mesh11sd.setup.mesh_gate_base_ssid='MeshNet'",
@@ -144,7 +172,11 @@ def test_roaming_is_staged_and_committed_before_the_daemon_options():
     lines = _lines(HW)
     assert lines[1].startswith("for s in $(")
     assert lines[2] == "uci commit wireless"
-    assert lines[3] == "uci set mesh11sd.setup.auto_mesh_id='benchmesh-t1'"
+    # then the force_link block, before anything the daemon's start reverts
+    assert lines[3:3 + len(LAN_NOTE) + len(LAN_FOLLOWS_LINK_BLOCK)] == LAN_NOTE + LAN_FOLLOWS_LINK_BLOCK
+    assert lines[3 + len(LAN_NOTE) + len(LAN_FOLLOWS_LINK_BLOCK)] == "uci set mesh11sd.setup.auto_mesh_id='benchmesh-t1'"
+    keep_up = _lines({"lan_follows_link": "0"})
+    assert keep_up[1:1 + len(LAN_KEEP_UP_NOTE) + len(LAN_KEEP_UP_BLOCK)] == LAN_KEEP_UP_NOTE + LAN_KEEP_UP_BLOCK
 
 
 @pytest.mark.parametrize("flag", ["0", "1"])
@@ -157,12 +189,14 @@ def test_keep_lan_ipv4_is_always_explicit(flag: str):
     assert lines[KEEP_FLAG_LINE + 1:] == DEFAULT_LINES[KEEP_FLAG_LINE + 1:]
 
 
-def test_use_case_never_touches_network_config():
+def test_use_case_never_touches_the_node_address():
     # The node address is conwrt's lan_ip. Setting it here would move the
-    # management address under the SSH session running this script.
-    for line in _lines(HW) + _lines({}):
-        assert not line.startswith("uci set network.")
-        assert line != "uci commit network"
+    # management address under the SSH session running this script, so the
+    # only network option this use case writes is force_link, in its block.
+    for line in _lines(HW) + _lines({}) + _lines({"lan_follows_link": "0"}):
+        assert "network.lan.ipaddr" not in line
+        if line.strip().startswith("uci ") and "network." in line:
+            assert line in LAN_FOLLOWS_LINK_BLOCK + LAN_KEEP_UP_BLOCK
 
 
 # -- 802.11k/v/r staging loop --------------------------------------------------
@@ -215,20 +249,88 @@ def test_roaming_script_is_one_line_and_valid_shell(encryption: str, shell: tupl
     assert _syntax_ok(shell, script)
 
 
-def test_roaming_script_stays_joined_through_the_real_transport():
-    cmd, payload = test_vpn_provider_transport._captured_payload(_script(HW))
-    assert "sh -s" in cmd
-    # line-contained control flow keeps the && join, and the loop must
-    # arrive intact inside it (a split loop is an ash syntax error)
-    assert payload.count("\n") == 1
-    assert "do &&" not in payload and "then &&" not in payload
-    assert payload.startswith("for s in $(uci -q show wireless 2>/dev/null ")
-    assert " done && uci commit wireless && uci set mesh11sd.setup.auto_mesh_id=" in payload
-    assert payload.rstrip().endswith(
-        "&& /etc/init.d/mesh11sd enable && /etc/init.d/mesh11sd restart "
-        "&& echo 'Mesh11sd configured: mesh_id=benchmesh-t1 ssid=nw-bench-test'")
-    for shell in SHELLS:
-        assert _syntax_ok(shell, payload)
+def test_step_rides_verbatim_under_set_e_through_the_real_transport():
+    # The force_link block is multi-line control flow in either setting, so
+    # the transport sends the whole step verbatim under `set -e` (never
+    # &&-joined: a split block or loop is an ash syntax error).
+    for params in (HW, {}, {"lan_follows_link": "0"}):
+        cmd, payload = test_vpn_provider_transport._captured_payload(_script(params))
+        assert "sh -s" in cmd
+        lines = payload.splitlines()
+        assert lines[0] == "set -e"
+        assert lines[1] == "# --- Mesh11sd 802.11s mesh ---"
+        assert "do &&" not in payload and "then &&" not in payload
+        assert lines[-3:] == ["/etc/init.d/mesh11sd enable", "/etc/init.d/mesh11sd restart",
+                              f"echo 'Mesh11sd configured: mesh_id={params.get('mesh_id', 'testmesh')} "
+                              f"ssid={params.get('ssid', 'MeshNet')}'"]
+        keep_up = params.get("lan_follows_link") == "0"
+        block, note = (LAN_KEEP_UP_BLOCK, LAN_KEEP_UP_NOTE) if keep_up else (LAN_FOLLOWS_LINK_BLOCK, LAN_NOTE)
+        at = lines.index(block[0])
+        assert lines[at - len(note):at] == note
+        assert lines[at:at + len(block)] == block
+        assert lines[at + len(block)] == f"uci set mesh11sd.setup.auto_mesh_id='{params.get('mesh_id', 'testmesh')}'"
+        for shell in SHELLS:
+            assert _syntax_ok(shell, payload)
+    lines = test_vpn_provider_transport._captured_payload(_script(HW))[1].splitlines()
+    assert lines[2].startswith("for s in $(uci -q show wireless 2>/dev/null ")
+    assert lines[3] == "uci commit wireless"
+    assert lines[4:4 + len(LAN_NOTE)] == LAN_NOTE  # after the roaming line and its commit
+
+
+def _run_lan_block(tmp_path: Path, follow: str, gateway: str,
+                   readback: str = "0") -> tuple[int, list[str], str]:
+    """Run one real block under `set -e` with a stub uci, the way the
+    transport delivers it. `uci -q get network.lan.gateway` answers from
+    `gateway`, `uci -q get network.lan.force_link` from `readback` (empty =
+    the option does not exist); every other uci call is logged. Returns
+    (exit status, logged uci calls, stderr)."""
+    log = tmp_path / "uci.log"
+    stub = tmp_path / "uci"
+    stub.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = "-q" ] && shift\n'
+        'case "$1" in\n'
+        '  get) case "$2" in\n'
+        '    network.lan.gateway) [ -n "$STUB_GATEWAY" ] && echo "$STUB_GATEWAY"; exit $? ;;\n'
+        '    *) [ -n "$STUB_READBACK" ] && echo "$STUB_READBACK"; exit $? ;;\n'
+        '  esac ;;\n'
+        '  *) printf \'%s\\n\' "$*" >> "$UCI_LOG" ;;\n'
+        "esac\n"
+    )
+    stub.chmod(0o755)
+    block = "\n".join(LAN_KEEP_UP_BLOCK if follow == "0" else LAN_FOLLOWS_LINK_BLOCK)
+    r = subprocess.run(
+        ["busybox", "sh", "-c", "set -e\n" + block],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "UCI_LOG": str(log),
+             "STUB_GATEWAY": gateway, "STUB_READBACK": readback},
+        capture_output=True, text=True, check=False,
+    )
+    calls = log.read_text().splitlines() if log.exists() else []
+    return r.returncode, calls, r.stderr
+
+
+@pytest.mark.parametrize(
+    "follow, gateway, readback, status, calls",
+    [
+        # the commit takes this option only: staging is dropped first, and
+        # gated on the value readback (AGENTS.md)
+        ("1", "192.0.2.1", "0", 0,
+         ["revert network", "set network.lan.force_link=0", "commit network"]),
+        # no static gateway on the LAN: not a one-armed portal, nothing to do
+        ("1", "", "0", 0, []),
+        # a readback that disagrees: nothing committed, the step fails
+        ("1", "192.0.2.1", "1", 1, ["revert network", "set network.lan.force_link=0"]),
+        # 0 = netifd's default again, so a re-apply can turn the option off
+        ("0", "192.0.2.1", "0", 0,
+         ["revert network", "delete network.lan.force_link", "commit network"]),
+        # ...and touches nothing where the option never was
+        ("0", "192.0.2.1", "", 0, []),
+    ],
+)
+def test_force_link_block_commits_only_its_own_option(
+    tmp_path: Path, follow: str, gateway: str, readback: str, status: int, calls: list[str],
+):
+    assert _run_lan_block(tmp_path, follow, gateway, readback)[:2] == (status, calls)
 
 
 def test_roaming_loop_stages_ap_sections_only(tmp_path: Path):
@@ -345,7 +447,7 @@ def test_mesh_id_is_required():
     [
         ("encryption", "5"), ("mesh_band", "5ghz"), ("auto_config", "3"),
         ("ssid_suffix", "yes"), ("vtun_enable", "2"), ("portal_detect", "2"),
-        ("keep_lan_ipv4", "true"), ("fast_roaming", "on"),
+        ("keep_lan_ipv4", "true"), ("fast_roaming", "on"), ("lan_follows_link", "on"),
     ],
 )
 def test_choices_are_enforced_by_the_builder_and_the_registry(param: str, value: str):

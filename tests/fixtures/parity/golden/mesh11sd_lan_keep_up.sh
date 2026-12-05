@@ -1,0 +1,24 @@
+# --- Mesh11sd 802.11s mesh ---
+# By default netifd keeps a static LAN up through link loss. A one-armed portal (static
+# gateway on the LAN) then loses its default route at the br-lan bounce mesh11sd does at
+# every start: lan_follows_link=1 avoids that.
+# Uncommitted network changes are dropped first, as mesh11sd does when it starts.
+if uci -q get network.lan.force_link >/dev/null 2>&1; then
+	uci -q revert network 2>/dev/null || true
+	uci -q delete network.lan.force_link
+	uci commit network
+fi
+uci set mesh11sd.setup.auto_mesh_id='testmesh'
+uci set mesh11sd.setup.auto_mesh_band='2g'
+uci set mesh11sd.setup.mesh_gate_base_ssid='MeshNet'
+uci set mesh11sd.setup.mesh_gate_encryption='1'
+uci set mesh11sd.setup.mesh_gate_key='meshpass123'
+uci set mesh11sd.setup.auto_config='1'
+uci set mesh11sd.setup.ssid_suffix_enable='0'
+uci set mesh11sd.setup.vtun_enable='0'
+uci set mesh11sd.setup.portal_detect='1'
+uci set mesh11sd.setup.portal_use_default_ipv4='1'
+uci commit mesh11sd
+/etc/init.d/mesh11sd enable
+/etc/init.d/mesh11sd restart
+echo 'Mesh11sd configured: mesh_id=testmesh ssid=MeshNet'

@@ -12,8 +12,12 @@ from profile.ops import render_shell, render_ubus
 def _extract_uci_from_shell(script: str) -> list[tuple]:
     tuples: list[tuple] = []
     for line in script.split("\n"):
-        line = line.strip()
-        if not line or line.startswith("#"):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        # Only a column-0 line is a typed op: an indented `uci set` sits
+        # inside a shell block (a ShellCommand fallback), where it belongs
+        # to the condition around it and is not a UCI op of its own.
+        if line[:1].isspace():
             continue
         m = re.match(r"uci set ([\w-]+)\.([^.]+)\.(\S+?)='([^']*)'", line)
         if m:

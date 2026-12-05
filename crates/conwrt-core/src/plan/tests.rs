@@ -1070,6 +1070,19 @@ fn assert_in_order(haystack: &str, needles: &[&str]) {
     }
 }
 
+/// The exact blocks `_LAN_FOLLOWS_LINK_BLOCK` / `_LAN_KEEP_UP_BLOCK` in
+/// `scripts/use_cases/mesh11sd.py` (tabs included).
+const MESH11SD_LAN_FOLLOWS_LINK_BLOCK: &str = "if [ -n \"$(uci -q get network.lan.gateway)\" ]; then\n\
+ \tuci -q revert network 2>/dev/null || true\n\
+ \tuci set network.lan.force_link='0'\n\
+ \t[ \"$(uci -q get network.lan.force_link)\" = 0 ] && uci commit network\n\
+ fi\n";
+const MESH11SD_LAN_KEEP_UP_BLOCK: &str = "if uci -q get network.lan.force_link >/dev/null 2>&1; then\n\
+ \tuci -q revert network 2>/dev/null || true\n\
+ \tuci -q delete network.lan.force_link\n\
+ \tuci commit network\n\
+ fi\n";
+
 #[test]
 fn mesh11sd_defaults_commit_before_restart_match_python() {
     // The pure-default preset needs a key (encryption=1 is a SAE gate).
@@ -1081,6 +1094,11 @@ fn mesh11sd_defaults_commit_before_restart_match_python() {
     assert_eq!(
         mesh11sd_command_lines(&script),
         [
+            "if [ -n \"$(uci -q get network.lan.gateway)\" ]; then",
+            "uci -q revert network 2>/dev/null || true",
+            "uci set network.lan.force_link='0'",
+            "[ \"$(uci -q get network.lan.force_link)\" = 0 ] && uci commit network",
+            "fi",
             "uci set mesh11sd.setup.auto_mesh_id='testmesh'",
             "uci set mesh11sd.setup.auto_mesh_band='2g'",
             "uci set mesh11sd.setup.mesh_gate_base_ssid='MeshNet'",
@@ -1099,7 +1117,39 @@ fn mesh11sd_defaults_commit_before_restart_match_python() {
     );
     // no roaming by default, and never the node address (conwrt's lan_ip)
     assert!(!script.contains("uci commit wireless"));
-    assert!(!script.contains("uci set network."));
+    assert!(!script.contains("network.lan.ipaddr"));
+}
+
+#[test]
+fn mesh11sd_lan_link_block_mirrors_python_and_precedes_the_daemon_restart() {
+    // The block goes in as one op, tabs and all, after the (optional)
+    // roaming loop and before anything the daemon's start could revert.
+    let render = |fast_roaming: &str, lan_follows_link: &str| {
+        render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
+            mesh_id: "m".into(),
+            key: "meshpass123".into(),
+            fast_roaming: fast_roaming.into(),
+            lan_follows_link: lan_follows_link.into(),
+            ..Mesh11sdProfile::default()
+        })))
+    };
+    let after_commit = |script: &str, block: &str| {
+        // (the Rust renderer puts a blank line after a commit op)
+        assert_in_order(
+            script,
+            &[
+                "uci commit wireless\n",
+                block,
+                "uci set mesh11sd.setup.auto_mesh_id='m'\n",
+                "/etc/init.d/mesh11sd restart\n",
+            ],
+        );
+    };
+    after_commit(&render("1", "1"), MESH11SD_LAN_FOLLOWS_LINK_BLOCK);
+    // 0 = netifd's default again: the option is removed where it exists, so
+    // a re-apply can turn it off.
+    after_commit(&render("1", "0"), MESH11SD_LAN_KEEP_UP_BLOCK);
+    assert!(!render("0", "0").contains("network.lan.gateway"));
 }
 
 #[test]
@@ -1124,6 +1174,7 @@ fn mesh11sd_optional_options_sit_in_the_python_order() {
         &[
             MESH11SD_PSK2_ROAMING_LINE,
             "uci commit wireless\n",
+            MESH11SD_LAN_FOLLOWS_LINK_BLOCK,
             "uci set mesh11sd.setup.auto_mesh_id='benchmesh-t1'\n",
             "uci set mesh11sd.setup.auto_mesh_key='benchmeshkey'\n",
             "uci set mesh11sd.setup.auto_mesh_band='2g'\n",
@@ -1289,6 +1340,7 @@ fn mesh11sd_validate_mirrors_the_python_param_gates() {
         ("portal_detect", "2"),
         ("keep_lan_ipv4", "true"),
         ("fast_roaming", "on"),
+        ("lan_follows_link", "on"),
     ] {
         let mut p = valid.clone();
         match field {
@@ -1300,6 +1352,7 @@ fn mesh11sd_validate_mirrors_the_python_param_gates() {
             "portal_detect" => p.portal_detect = value.into(),
             "keep_lan_ipv4" => p.keep_lan_ipv4 = value.into(),
             "fast_roaming" => p.fast_roaming = value.into(),
+            "lan_follows_link" => p.lan_follows_link = value.into(),
             _ => unreachable!(),
         }
         let msg = gate(p);

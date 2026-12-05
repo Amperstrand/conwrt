@@ -129,6 +129,7 @@ wan_ssh = false
 # country = "NO"              # ISO country for the mesh radios (two capital letters)
 # fast_roaming = "1"          # 1 = stage 802.11k/v (+802.11r on WPA2/WPA3 gates) on the gates
 # auto_config = "1"           # 0=off, 1=mesh11sd configures mesh and gates (default), 2=also commit
+# lan_follows_link = "1"      # 1 = a one-armed portal's LAN follows its link, so it keeps its default route (default)
 #
 # [use_cases.mwan3]
 # primary = "wan"             # primary WAN interface
