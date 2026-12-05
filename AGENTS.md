@@ -1126,8 +1126,11 @@ playbook; these are the cross-cutting ones. Each was paid for.
    relay used the stdio driver and never noticed). Gate on closure at
    both ends of the hand-off — the build script refuses to package
    (`CLOSURE FAIL`), `conwrt esim-bundle --verify-only` refuses to
-   side-load — and on the unit the loader is the arbiter:
-   `LD_PRELOAD=/usr/lib/lpac/driver/driver_http_curl.so /bin/true`.
+   side-load — and on the unit the loader is the arbiter, in two steps:
+   `ldd <driver>` exits 0, then `LD_PRELOAD=<driver> /bin/true` exits 0
+   **and prints nothing**. The preload status alone is not evidence on musl:
+   an entry it cannot load is skipped in silence with status 0, so the
+   preload alone passes a bundle that was never extracted (#966, #981).
 3. **Empty ≠ success — any "it's empty" verdict checks the call's own
    status.** A notification drain was declared complete because the
    follow-up list returned zero items; the list call had actually failed

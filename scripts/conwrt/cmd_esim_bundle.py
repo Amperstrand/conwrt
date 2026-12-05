@@ -21,10 +21,11 @@ this driver closes the UX gap:
           enforced, not assumed: every member must sit under
           /usr/lib/lpac/ or be usr/bin/lpac or usr/bin/curl-ossl.
   2. GENERATE the paste-able side-load commands (scp -O + ssh tar -xzf),
-     or perform the side-load itself (--push IP) and make the UNIT'S OWN
-     loader prove each driver loads (LD_PRELOAD into /bin/true). `lpac
-     version` succeeding is not proof: the drivers are dlopen'ed, and r2
-     prints its version on a clean unit with the curl driver dead.
+     or perform the side-load itself (--push IP) and make the unit prove
+     each driver twice: a loadable object (ldd), then loaded (LD_PRELOAD
+     into /bin/true). `lpac version` succeeding is not proof: the drivers
+     are dlopen'ed, and r2 prints its version on a clean unit with the curl
+     driver dead.
 
 A refusal names the defect and never touches the unit; a failed --push
 names the loader's error and the undo for every path the bundle created.
@@ -357,23 +358,41 @@ _SSH_OPTS = ["-o", "StrictHostKeyChecking=no",
              "-o", "ConnectTimeout=10"]
 
 #: Run on the unit right after extraction. Static closure says every lib is
-#: in the tarball; this says they LOAD on this image. Preloading a driver
-#: into /bin/true makes the dynamic linker relocate it and do nothing else,
-#: so exit 0 with no output means it loads. (r2 on a clean NR7101: exit 127,
-#: "Error relocating driver_http_curl.so: libatomic.so.1: symbol ...".)
+#: in the tarball; this says each driver is a loadable object on this image
+#: (DRIVER-OBJ, via ldd) and that it loads (DRIVER-RC: preloading it into
+#: /bin/true makes the dynamic linker relocate it and do nothing else).
+#: Both lines are needed. On musl a preload that cannot be loaded -- missing,
+#: or not an ELF shared object -- is skipped in silence with status 0, so the
+#: preload alone passes a driver that is not one. ldd refuses it (exit 1) and
+#: names a missing dependency (exit 127). The preload adds the step ldd does
+#: not do, relocation: r2 on a clean NR7101 exited 127 with "Error relocating
+#: driver_http_curl.so: libatomic.so.1: symbol ..." (#966).
 DRIVER_PROBE = (
     "for d in /usr/lib/lpac/driver/*.so; do n=$(basename \"$d\"); "
+    "oerr=$(ldd \"$d\" 2>&1); l=$?; echo \"DRIVER-OBJ $n $l\"; "
+    "[ \"$l\" -ne 0 ] && "
+    "echo \"DRIVER-OBJERR $n: $(printf '%s\\n' \"$oerr\" | head -1)\"; "
     "err=$(LD_PRELOAD=\"$d\" /bin/true 2>&1); echo \"DRIVER-RC $n $?\"; "
     "[ -n \"$err\" ] && echo \"DRIVER-ERR $n: $err\"; done; true")
 
 
 def _driver_verdicts(out: str) -> dict[str, tuple[int, str]]:
-    """Per-driver (exit code, loader message) parsed from the probe output."""
-    verdicts = {m[1]: (int(m[2]), "")
-                for m in re.finditer(r"^DRIVER-RC (\S+) (\d+)$", out, re.M)}
-    for m in re.finditer(r"^DRIVER-ERR (\S+): (.*)$", out, re.M):
-        if m[1] in verdicts:
-            verdicts[m[1]] = (verdicts[m[1]][0], m[2])
+    """Per-driver (exit code, loader message) parsed from the probe output.
+
+    A driver is measured only when both of its lines came back, the object
+    test and the load test. The load test's 0 is not a pass on its own: on
+    musl it is also what a preload that was skipped reports (#966), so a
+    failed object test is the verdict whenever the preload said 0.
+    """
+    obj = {m[1]: int(m[2])
+           for m in re.finditer(r"^DRIVER-OBJ (\S+) (\d+)$", out, re.M)}
+    verdicts = {m[1]: (int(m[2]) if int(m[2]) != 0 else obj[m[1]], "")
+                for m in re.finditer(r"^DRIVER-RC (\S+) (\d+)$", out, re.M)
+                if m[1] in obj}
+    for tag in ("DRIVER-OBJERR", "DRIVER-ERR"):
+        for m in re.finditer(rf"^{tag} (\S+): (.*)$", out, re.M):
+            if m[1] in verdicts and not verdicts[m[1]][1]:
+                verdicts[m[1]] = (verdicts[m[1]][0], m[2])
     return verdicts
 
 
@@ -430,6 +449,7 @@ def cmd_esim_bundle(args: argparse.Namespace) -> int:
         # Static closure passed, so a driver that does not load here means
         # THIS image lacks something the bundle expects. `lpac version`
         # succeeding proves nothing about the drivers: they are dlopen'ed.
+        # One of a driver's two lines is "no verdict", never a pass (#966).
         verdicts = _driver_verdicts(out)
         dead = {d: v for d, v in verdicts.items() if v[0] != 0}
         no_verdict = [d for d in REQUIRED_DRIVERS if d not in verdicts]
@@ -473,9 +493,12 @@ def cmd_esim_bundle(args: argparse.Namespace) -> int:
           f"-o UserKnownHostsFile=/dev/null {art} root@<router-ip>:/tmp/")
     print(f"ssh root@<router-ip> 'tar -xzf /tmp/{os.path.basename(art)} -C / "
           f"&& rm /tmp/{os.path.basename(art)} && lpac version'")
-    print("\n# proof it LOADS on this unit (every driver must print 0 and nothing else):")
+    print("\n# proof it LOADS on this unit: two tests per driver, the object (ldd) then its")
+    print("# dependencies (LD_PRELOAD). Each must print 0 and nothing else. The ldd half is")
+    print("# not optional: on musl a preload that cannot be loaded is skipped with status 0 (#966).")
     print("ssh root@<router-ip> 'for d in /usr/lib/lpac/driver/*.so; do "
-          "LD_PRELOAD=$d /bin/true 2>&1; echo $?; done'")
+          "ldd \"$d\" >/dev/null 2>&1 && LD_PRELOAD=\"$d\" /bin/true 2>&1; "
+          "echo \"$d $?\"; done'")
     print(f"# undo: ssh root@<router-ip> '{manifest['undo']}'")
     print(f"\n# then the known-good env + Gate 0:")
     print(f"ssh root@<router-ip> 'export LPAC_APDU=at_csim "
