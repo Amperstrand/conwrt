@@ -84,7 +84,10 @@ cmd_stage() {
     [ "$missing" = "0" ] || die "$missing unresolved sonames — bundle is not self-contained"
 
     say "version"
-    rsh "$LPAC_BIN version" | tail -1
+    # Capture the real status: piping into tail would report tail's rc, and
+    # `set -eu` then never sees a failed binary. Same class as the download fix.
+    ver=$(rsh "$LPAC_BIN version") || die "lpac version failed (rc $?)"
+    printf '%s\n' "$ver" | tail -1
     say "stage complete"
 }
 
@@ -159,10 +162,29 @@ cmd_download() {
         --g3-state /tmp/g3-state.json || die "pre-flight blocked; not spending the code"
 
     say "live download (one authorized flow; no capture-then-retry)"
+    # Status handling matters more here than anywhere else in this script: a
+    # masked rc makes a spent-and-failed download look identical to a clean
+    # one, and the operator's next decision is whether to buy another code.
+    # `set -eu` cannot see a failure behind a pipe, so capture the real status
+    # from the remote command itself, write full output to the log, and print
+    # only a tail for the human.
+    #
     # Pass the code via a file substitution on the REMOTE side: it contains '$',
     # which an unquoted remote shell would expand into garbage.
-    rsh "cd /tmp && env $REMOTE_ENV $TMO -k 10 300000 -- $LPAC_BIN profile download -a \"\$(cat $CODE_FILE)\"" |
-        tee /tmp/esim-download.log | tail -20
+    set +e
+    rsh "cd /tmp && env $REMOTE_ENV $TMO -k 10 300000 -- $LPAC_BIN profile download -a \"\$(cat $CODE_FILE)\"" \
+        > /tmp/esim-download.log 2>&1
+    dl_rc=$?
+    set -e
+    tail -20 /tmp/esim-download.log
+
+    say "download rc=$dl_rc (full output: /tmp/esim-download.log)"
+    if [ "$dl_rc" -ne 0 ]; then
+        # Do not classify the failure here. The log carries the ES10x SW pairs
+        # and the PIR (with the lpac build that keeps it on error); deciding
+        # whether the code was consumed requires reading them.
+        die "download failed rc=$dl_rc — read the log before reusing or re-buying anything"
+    fi
 
     say "result written to /tmp/esim-download.log — read the first STORE DATA SW pair before deciding anything"
 }
