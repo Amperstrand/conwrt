@@ -11,9 +11,11 @@ Usage::
     esim-preflight.py --host 192.168.1.1 --lpac-root /opt/converge-r3
 
 Exit codes:
-    0  all gates pass — a download is safe to attempt
+    0  reserved; readiness authorization is currently disabled
     1  a blocking gate failed — do not spend a code
     2  the harness could not gather a fact (also treated as blocking)
+
+External G3 records cannot authorize readiness. This CLI currently fails closed.
 
 Every check maps to a mistake that was actually made; see the module docstring
 of ``download_gate`` for the catalogue.
@@ -22,7 +24,6 @@ of ``download_gate`` for the catalogue.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
 import subprocess
@@ -88,45 +89,37 @@ def gather(host: str, lpac_root: str, code_file: str | None) -> dict:
         f"LD_LIBRARY_PATH={lib} LD_PRELOAD={drv} /bin/true >/dev/null 2>&1; "
         f"echo preload_rc=$?; "
         f"echo ---; "
-        f"LD_LIBRARY_PATH={lib} {binp} version 2>&1 | grep -c '\"code\":0' || true; "
+        f"LD_LIBRARY_PATH={lib} {binp} version 2>&1; "
+        f"echo binary_rc=$?; "
         f"echo ---; "
-        f"LD_LIBRARY_PATH={lib} ldd {drv} 2>&1 | grep 'not found' || true",
+        f"LD_LIBRARY_PATH={lib} ldd {drv} 2>&1; echo ldd_rc=$?",
     )
-    out = probe[1]
+    # Never salvage plausible stdout from a failed SSH measurement.
+    out = probe[1] if probe[0] == 0 else ""
+
     def _int(pat: str) -> int | None:
-        m = re.search(pat, out)
-        return int(m.group(1)) if m else None
+        matches = re.findall(pat, out, re.MULTILINE)
+        return int(matches[0]) if len(matches) == 1 else None
 
-    control_rc = _int(r"control_rc=(\d+)")
-    preload_rc = _int(r"preload_rc=(\d+)")
-    # The control must FAIL (non-zero). If it returns 0 the mechanism is blind.
+    control_rc = _int(r"^control_rc=(\d+)$")
+    preload_rc = _int(r"^preload_rc=(\d+)$")
     discriminating = control_rc is not None and control_rc != 0
+    binary_rc = _int(r"^binary_rc=(\d+)$")
+    binary_runs = None if binary_rc is None else binary_rc == 0
+    ldd_rc = _int(r"^ldd_rc=(\d+)$")
+    sonames = [] if ldd_rc == 0 else None
+    if sonames is not None:
+        for line in out.splitlines():
+            if " not found" in line:
+                sonames.append(line.split("=>")[0].strip())
 
-    # binary_runs: the last `---` section before ldd holds the grep -c count.
-    sections = out.split("---")
-    binary_runs: bool | None = None
-    if len(sections) >= 3:
-        try:
-            binary_runs = int(sections[2].strip().splitlines()[0]) > 0
-        except (ValueError, IndexError):
-            binary_runs = None
+    help_rc, help_text = ssh(host, "uqmi --help 2>&1")
+    if help_rc != 0:
+        help_text = ""
 
-    sonames = []
-    for line in out.splitlines():
-        if " not found" in line:
-            sonames.append(line.split("=>")[0].strip())
-
-    # 5. Which card-reset verbs does the installed uqmi actually have?
-    _, help_text = ssh(host, "uqmi 2>&1 | head -200")
-
-    # 4. Card cold reset evidence. The caller may supply a state file written by
-    # a prior g3 run; otherwise the gate reports it as unmeasured (blocking).
-    state = None
-    if code_file and Path(code_file).exists():
-        try:
-            state = json.loads(Path(code_file).read_text())
-        except (OSError, json.JSONDecodeError):
-            state = None
+    # External G3 files are untrusted, reusable and not bound to target/boot/
+    # attempt. Until an owned live measurement path exists they NEVER authorize
+    # readiness, regardless of their contents or claimed timestamps.
 
     return {
         "env": env_present,
@@ -135,9 +128,9 @@ def gather(host: str, lpac_root: str, code_file: str | None) -> dict:
         "preload_is_discriminating": discriminating,
         "binary_runs": binary_runs,
         "uqmi_help": help_text,
-        "sim_state_before": (state or {}).get("before"),
-        "sim_state_powered_off": (state or {}).get("powered_off"),
-        "sim_state_after": (state or {}).get("after"),
+        "sim_state_before": None,
+        "sim_state_powered_off": None,
+        "sim_state_after": None,
     }
 
 
@@ -152,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--g3-state",
         default="/tmp/g3-state.json",
-        help='JSON with {"before","powered_off","after"} SIM states from a g3 run',
+        help="deprecated; external state files are ignored and cannot authorize readiness",
     )
     args = ap.parse_args(argv)
 

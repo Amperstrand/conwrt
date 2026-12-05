@@ -93,17 +93,20 @@ cmd_stage() {
 # does. The proof is the card being observably GONE between off and on.
 cmd_g3() {
     U="uqmi -t 20000 -d /dev/cdc-wdm0"
+    # Exact parsed-state match: a substring test accepts "not ready", and a
+    # failed query must never be read as the card being absent.
+    READY='"card_application_state":"ready"'
     say "g3 baseline"
-    before=$(rsh "$U --uim-get-sim-state" | tr -d '\n')
-    echo "$before" | grep -q ready || die "card not ready at baseline: $before"
+    before=$(rsh "$U --uim-get-sim-state") || die "baseline query failed (rc $?)"
+    printf '%s' "$before" | tr -d ' \n\t' | grep -q "$READY" || die "card not ready at baseline: $before"
 
     say "power off slot 1"
     rsh "$U --uim-power-off --uim-slot=1" >/dev/null || die "power-off rejected"
     sleep "$SETTLE"
 
     say "confirm the card is actually gone"
-    off=$(rsh "$U --uim-get-sim-state" | tr -d '\n')
-    echo "$off" | grep -q ready && die "card still ready while powered off — wrong slot or no-op, not a reset"
+    off=$(rsh "$U --uim-get-sim-state") || die "powered-off query failed (rc $?)"
+    printf '%s' "$off" | tr -d ' \n\t' | grep -q "$READY" && die "card still ready while powered off — wrong slot or no-op, not a reset"
 
     say "power on slot 1"
     rsh "$U --uim-power-on --uim-slot=1" >/dev/null || die "power-on rejected"
@@ -113,18 +116,19 @@ cmd_g3() {
     after=""
     while [ $i -lt 12 ]; do
         sleep 5
-        after=$(rsh "$U --uim-get-sim-state" | tr -d '\n')
-        echo "$after" | grep -q ready && break
+        after=$(rsh "$U --uim-get-sim-state") || after=""
+        printf '%s' "$after" | tr -d ' \n\t' | grep -q "$READY" && break
         i=$((i+1))
     done
-    echo "$after" | grep -q ready || die "card did not return to ready — reboot the router (the modem re-powers the UIM at boot)"
+    printf '%s' "$after" | tr -d ' \n\t' | grep -q "$READY" || die "card did not return to ready — reboot the router (the modem re-powers the UIM at boot)"
 
-    # Persist the observation so the pre-flight gate can verify it rather than
-    # take our word for it.
+    # Advisory record only: the pre-flight gate no longer accepts external
+    # state as authorization. uqmi already prints JSON; compact it so the file
+    # stays parseable (unexpected output simply yields an unusable file).
     printf '{"before":%s,"powered_off":%s,"after":%s}\n' \
-        "$(printf '%s' "$before" | sed 's/.*/"&"/')" \
-        "$(printf '%s' "$off" | sed 's/.*/"&"/')" \
-        "$(printf '%s' "$after" | sed 's/.*/"&"/')" > /tmp/g3-state.json
+        "$(printf '%s' "$before" | tr -d ' \n\t')" \
+        "$(printf '%s' "$off" | tr -d ' \n\t')" \
+        "$(printf '%s' "$after" | tr -d ' \n\t')" > /tmp/g3-state.json
     say "g3 complete — card observed gone then ready"
 }
 

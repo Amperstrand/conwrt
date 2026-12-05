@@ -26,6 +26,7 @@ an undiagnosable run:
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 
 # The only backend a download may use. AT+CGLA mangles a 255-byte STORE DATA
@@ -155,6 +156,8 @@ def check_bundle_loaded(
         return GateResult(
             "bundle", False, f"curl driver failed to preload (rc {driver_preload_rc})"
         )
+    if missing_sonames is None:
+        return GateResult("bundle", False, "dependency closure not measured")
     if missing_sonames:
         return GateResult(
             "bundle",
@@ -175,40 +178,50 @@ def check_cold_reset(
     off and on. Without that observation, "ready" proves nothing: the command
     may have been a no-op on the wrong slot.
 
-    ``state_during_off`` must be an empty result (no ready card reported).
+    Only parsed uqmi objects are accepted: ready application state, then an
+    empty object, then ready again. Callers must also verify query statuses.
+    This pure predicate does not authenticate evidence or authorize an install.
     """
-    if not state_before or not state_after:
+    def parse(value: str | None) -> dict | None:
+        try:
+            parsed = json.loads(value) if isinstance(value, str) else None
+        except (ValueError, TypeError):
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    before, during, after = map(parse, (state_before, state_during_off, state_after))
+    if before is None or after is None:
         return GateResult(
             "cold_reset", False, "SIM state not sampled before and after"
         )
-    if "ready" not in state_before.lower():
+    if before.get("card_application_state") != "ready" or "error" in before:
         return GateResult(
             "cold_reset",
             False,
             f"card not ready at baseline ({state_before.strip()[:60]})",
         )
-    if state_during_off is None:
+    if during is None:
         return GateResult(
             "cold_reset",
             False,
             "card state not sampled while powered off — the power-off is "
             "unproven; reads working does not show the load session is clean",
         )
-    if "ready" in state_during_off.lower():
+    if during != {}:
         return GateResult(
             "cold_reset",
             False,
             "card still reported ready while powered off — wrong slot or a "
             "no-op, not a reset",
         )
-    if "ready" not in state_after.lower():
+    if after.get("card_application_state") != "ready" or "error" in after:
         return GateResult(
             "cold_reset",
             False,
             f"card did not return to ready ({state_after.strip()[:60]})",
         )
     return GateResult(
-        "cold_reset", True, "card observed gone then ready — cold reset proven"
+        "cold_reset", True, "state sequence matches; query provenance must be verified by caller"
     )
 
 
