@@ -11,13 +11,92 @@ reproducible result — pin it before claiming it.
 |---|---|---|
 | OpenWrt (eSIM bench unit) | **25.12.6, r33311-981c978eff**, ramips/mt7621, mipsel_24kc | `/etc/openwrt_release` on the live unit (the eSIM test bed — unit identity in the private inventory) |
 | OpenWrt image (flash target) | 25.12.6 sysupgrade sha256 `4a5cc305…` (the campaign's E2/E4 image) | #841 E2; verified sha at transfer |
-| lpac | **Amperstrand/lpac @ `b8f921b4`** (branch `fix/no-cancel-on-error`, build r484 — no-cancel gate + `-b` replay + MSS 250) — release `v2.3.0-amperstrand-r484` on **Amperstrand/lpac** (the public fork; artifact sha256 `da92ec79…`), non-invasive bundle layout | the live no-cancel proof (zero cancelSession on a refusal); r483 lineage: #856's e2e endgame + #857's on-target proof + the esim-dryrun 7/7 |
-| lpac build toolchain | OpenWrt SDK 25.12.4 ramips/mt7621 (sha-verified per the #859 recipe); musl ABI compatible with 25.12.6 runtime | build-lpac-openwrt-25.12.sh (the fork's `build/openwrt-sdk` branch), clean builds r482–r484 |
-| lpac bundle self-containment | every bundle published before converge **r3** (r483 `91de1216…`, r484 `da92ec79…`, the three 11-02 cuts, converge r1/r2) ships a curl HTTP driver that cannot load on a clean unit — dangling `libcurl.so.4`/`libnghttp2.so.14` symlinks (the five oldest: r483, r484 and the 11-02 cuts) and no `libatomic.so.1` (all of them). Harmless for this stack (driven through the `LPAC_HTTP=stdio` relay, which never loads the curl driver), fatal for on-router direct HTTPS (`No HTTP driver found`, #933). First self-contained bundle: **converge r3**, `lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz`, sha256 `4b88e2d9…` | the closure gate in `build-lpac-openwrt-25.12.sh` (lpac-openwrt) run against each published artifact; live A/B on a clean 25.12.6 unit (as shipped → driver fails to relocate; + `libatomic.so.1` → TLS 200, verification passing) |
+| lpac (what the role installs) | **Amperstrand/lpac @ `a78a498712fa3e16413db0a7afaae5ea06facb75`**, release `v2.3.0-amperstrand-converge-a78a498-r3` on **Amperstrand/lpac** (the public fork) — asset `lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz`, sha256 `4b88e2d9…`; no-cancel gate + `-b` replay + MSS 250, self-contained, non-invasive bundle layout. The four values the `nr7101_esim` role verifies are its defaults (`ansible/roles/nr7101_esim/defaults/main.yml`); the two other bundles of the same line are in "lpac bundles" below | r3's release notes (the closure fix for #933) and the self-containment row below. It replaces `b8f921b4` / `v2.3.0-amperstrand-r484` (`da92ec79…`), an ancestor of the same line whose bundle cannot load its curl driver |
+| lpac build toolchain | OpenWrt SDK 25.12.4 ramips/mt7621 — the script hash-checks the SDK tarball, the `libatomic1` apk and the file inside it before it builds; musl ABI compatible with 25.12.6 runtime | `build-lpac-openwrt-25.12.sh` in **Amperstrand/lpac-openwrt**, `main` at `60de4245eee9b78f4728fa18d037fd377b2894ae` (sha256 `25ff42a2…`). The three published bundles were built with its `5ce81f72ff6f1f5043af90e2ade94fe031ca723a` version (sha256 `5f6a8535…`) |
+| lpac bundle self-containment | every bundle published before converge **r3** (r483 `91de1216…`, r484 `da92ec79…`, the three 11-02 cuts, converge r1/r2) ships a curl HTTP driver that cannot load on a clean unit — dangling `libcurl.so.4`/`libnghttp2.so.14` symlinks (the five oldest: r483, r484 and the 11-02 cuts) and no `libatomic.so.1` (all of them). Harmless for this stack (driven through the `LPAC_HTTP=stdio` relay, which never loads the curl driver), fatal for on-router direct HTTPS (`No HTTP driver found`, #933). First self-contained bundle: **converge r3**, `lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz`, sha256 `4b88e2d9…`; the two bundles published after it are self-contained too | the closure gate in `build-lpac-openwrt-25.12.sh` (lpac-openwrt) run against each published artifact; live A/B on a clean 25.12.6 unit (as shipped → driver fails to relocate; + `libatomic.so.1` → TLS 200, verification passing) |
 | AT-tty resolver | `lpac-at-tty` (conwrt-bench, deployed /usr/bin/lpac-at-tty on the bench shape — the distill into public conwrt is tracked) | the dry-run's shuffle gate |
 | eSIM flow harness | `esim-dryrun.sh` + `esim-http-relay/relay.py` + `lpac-at-tty` (conwrt-bench a151869) | 7/7 gates + the expected-outcome debrief |
 | SM-DP+ TLS trust | the GSMA RSP2 CI bundle (`/root/vpcd-nr7101/ci-bundle.pem` — the relay's `CTX`) | the TLS gate; the default CA store CANNOT verify the SM-DP+ chain (8.1.1's sibling lesson) |
 | 9eSIM card | EID `89086030…62` (the full EID lives in the private inventory), production GSMA CI (euiccCiPKId `81370f51…`) — no free/public code is obtainable for it (EID-locked family + empty pools + SGP.26 PKI mismatch: see FREE-PROFILE-AVAILABILITY.md) | felixfelix-bot #868 |
+
+## lpac bundles: which is which, and which one is pinned (2026-12-05)
+
+Three bundles of the `converge/no-cancel-plus-replay` line are published on
+Amperstrand/lpac. All three are in the non-invasive layout (`usr/bin/lpac`,
+`usr/lib/lpac/…`), 17 files and 3 symlinks each, built with the SDK and the
+script of the toolchain row above:
+
+| Release | Source commit | Asset | Asset sha256 | Status |
+|---|---|---|---|---|
+| `v2.3.0-amperstrand-converge-a78a498-r3` | `a78a498712fa3e16413db0a7afaae5ea06facb75` | `lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz` (2,348,014 B) | `4b88e2d922e0d5551c5902a0a85cc627310bbbaf08ab4f6722bae95a3b4abdba` | **What the role installs.** Its exact tarball has not been rebuilt from source |
+| `v2.3.0-amperstrand-converge-a78a498-r4` | the same commit | `lpac-25.12.4-ramips-mt7621-mipsel-r4.tar.gz` (2,345,908 B) | `8b855f0b348502a1fbd7bcb5830cf06e4ac5fa995662ba346cf1aa502760bc4c` | The content of r3, rebuilt from source: all 20 manifest entries equal. The "latest" release. The role does not install it |
+| `v2.3.0-amperstrand-converge-b3b9789-r1` | `b3b9789fbc3fb96b3979cc437d04d42b7f1d8735` | `lpac-25.12.4-ramips-mt7621-mipsel-b3b9789-r1.tar.gz` (2,345,033 B) | `e3889be8c017a9f7e9e661c1e06d892eb5dca5cd4a024a4aef085bcd71365250` | Pre-release. One file differs from r4: `usr/bin/lpac`, 44,352 B, `1f2a65ae650e78967b249da69e860b7545fd611faf6475d6cc26eb4c66f3e653` — `--help` without a card (#857). Nothing is installed from it |
+
+`usr/bin/lpac` in r3 and r4 is `61d5162e7f6702ff945e6f2fc386299a2a97bd8193be34f1e9cd8376aa068df3`
+(42,160 B).
+
+**What is proven for each** — each release's notes carry the detail:
+
+- r3: the exact tarball, extracted at `/` on a clean 25.12.6 unit. All five
+  drivers relocate, `lpac version` prints `2.3.0.r489.a78a498712fa`, the
+  stdio-bridge invocation reaches the APDU stage with `LPAC_HTTP=curl`, and
+  HTTPS to two hosts returns 200 with verification passing.
+- r4: not installed on a router as this tarball. Its files are r3's, and it
+  was rebuilt to the same bytes on Ubuntu 24.04, Debian 12 and Debian 13.
+- `…-b3b9789-r1`: on a unit without a SIM, as that tarball — per-file hashes
+  after extraction, every driver loaded by the unit's own loader, `lpac
+  version`, 21 of 21 help forms; with the same content on a unit with a live
+  eUICC — `chip info` and `profile list`.
+
+None of the three notes records a download, enable, disable or delete as run.
+Read the notes before relying on a write to a card that they do not list.
+
+**The pins the role enforces** (`ansible/roles/nr7101_esim/defaults/main.yml`):
+
+```yaml
+nr7101_esim_lpac_release: "v2.3.0-amperstrand-converge-a78a498-r3"
+nr7101_esim_lpac_asset: "lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz"
+nr7101_esim_lpac_sha256: "61d5162e7f6702ff945e6f2fc386299a2a97bd8193be34f1e9cd8376aa068df3"
+nr7101_esim_asset_sha256: "4b88e2d922e0d5551c5902a0a85cc627310bbbaf08ab4f6722bae95a3b4abdba"
+```
+
+The role does not download. An operator stages the asset at `/tmp/<asset>` on
+the host; the role checks the tarball's sha256 before the transfer and the
+binary's after extraction, and refuses a staged bundle that is not the pinned
+asset (`nr7101_esim_allow_unpinned_bundle: false`). It installs under
+`/opt/converge-r3`. The role README and `docs/NR7101-ESIM-PLAYBOOK.md` carry
+the same release, asset and tarball sha256.
+
+Before staging anything, two host-side checks:
+
+```sh
+sha256sum lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz   # must print 4b88e2d9… — the role's pin
+conwrt esim-bundle --artifact lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz --verify-only
+```
+
+The second is the dynamic-closure and write-set check: every ELF's needed
+libraries resolve inside the bundle or in the base image, and nothing extracts
+outside `/usr/lib/lpac/`, `usr/bin/lpac` and `usr/bin/curl-ossl`. A sha256
+cannot see that class — every bundle before r3 passed a hash check and could
+not load on a clean unit.
+
+**Moving the role to r4** is three default values — the `…-r4` tag, the
+`…-r4.tar.gz` asset, the `8b855f0b…` tarball sha256 — and the two documents
+that repeat them. The installed files do not change. It still waits for one
+run of the role on a unit with the r4 asset staged, because the values the
+role verifies against change (AGENTS.md, "Test Before You Commit").
+
+**The source line, past the bundles.** The line's tip is
+`b790592f5da428b308058aa032f83799806a0281`: `b3b9789` plus Amperstrand/lpac#17.
+When a STORE DATA fails mid-stream, the response accumulated so far is kept,
+and a complete ProfileInstallationResult in it is reported instead of
+`unknown,unknown` (Amperstrand/lpac#12). That commit is host-tested only —
+unit tests, and the suite under ASan/UBSan. **No bundle exists for it**: no
+unit runs this fix, and none should be said to. Four at-driver fixes sit on
+their own unmerged branches and are in none of the three bundles:
+`536c9906` (`fix/at-csim-close-on-init-failure`), `4122a8a7`
+(`fix/at-csim-uppercase-hex`), `aeb4951` (`fix/at-channel-table-20`),
+`9ec586cb` (`fix/pcsc-uint8-truncation`).
 
 ## The wwand question (resolved 2026-12-01: the fork is upstream — pin upstream)
 
@@ -233,3 +312,8 @@ can (lpac build id, resolver presence, reachability) — extend it when
 you add a component. A green preflight with an unpinned component is
 only evidence for THIS machine, TODAY.
 
+A bundle is "the same" when its content manifest says so, line by line —
+not when its name is one letter on. r4 against r3: 20 of 20 entries equal.
+`…-b3b9789-r1` against r4: 19 equal, `usr/bin/lpac` different. And a source
+commit is not a bundle: the line's tip `b790592f…` has no artifact, so no
+unit can be said to run it.
