@@ -262,7 +262,7 @@
       }
     },
     "uqmi_commands": {
-      "note": "Only works after modem WAN interface is configured (uci set network.wan.proto=qmi). Returns 'Failed to connect to service' on fresh sysupgrade -n.",
+      "note": "Only works after modem WAN interface is configured (uci set network.wan.proto=qmi). Returns 'Failed to connect to service' on fresh sysupgrade -n. ONE reader per QMI device: never run uqmi while a daemon (wwand) holds /dev/cdc-wdm0 - the two take each other's replies, the likely cause of the eUICC wedge on 2026-12-04 (conwrt#970); tools/nadanada/nr7101-esim-gates.sh qmi_owners lists the holders and the gates refuse uqmi when there is one.",
       "device": "/dev/cdc-wdm0",
       "imei": "uqmi -s -d /dev/cdc-wdm0 --get-imei",
       "iccid": "uqmi -s -d /dev/cdc-wdm0 --get-iccid",
