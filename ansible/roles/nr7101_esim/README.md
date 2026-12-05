@@ -65,6 +65,11 @@ Expected tarball sha256: `4b88e2d922e0d5551c5902a0a85cc627310bbbaf08ab4f6722bae9
 Expected binary sha256 after extraction: `61d5162e7f6702ff945e6f2fc386299a2a97bd8193be34f1e9cd8376aa068df3`
 (the role asserts this too — a stale extract once kept a fixed defect alive).
 
+Two other bundles of the same source line are published, and this role
+installs neither: `…-a78a498-r4` (these same files, rebuilt reproducibly)
+and the pre-release `…-b3b9789-r1` (one file different). Which is which,
+with every hash: `docs/nr7101/PINNED-STACK.md`, section "lpac bundles".
+
 ### Why r3
 
 Every bundle published before converge r3 could not load its own curl driver on
