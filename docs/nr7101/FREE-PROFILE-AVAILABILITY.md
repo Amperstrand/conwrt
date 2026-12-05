@@ -58,14 +58,14 @@ is expected here (the session was already dead, so the challenge no longer
 matches) and is **not** evidence of a card fault — but it is exactly the kind of
 secondary error that gets misread as one.
 
-**`rsp-eu.redteamobile.com`** — `5901981126831169` gets *further* (it is not
+**`rsp-eu.redteamobile.com`** — `<id>` gets *further* (it is not
 EID-locked) and then fails at `authenticateClient`:
 
 ```json
 {"functionExecutionStatus":{"status":"Failed","statusCodeData":{
   "subjectCode":"9.4","reasonCode":"10.1",
   "message":"campaign resource pool is empty",
-  "subjectIdentifier":"5901981126831169"}}}
+  "subjectIdentifier":"<id>"}}}
 ```
 
 A completely different failure class: **the promotional pool is exhausted
