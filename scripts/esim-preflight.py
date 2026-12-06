@@ -159,7 +159,9 @@ def gather(host: str, lpac_root: str, code_file: str | None, dp_address: str | N
     # missing — a false FAIL on a capability the unit demonstrably has (the cold
     # reset was proven working on this exact unit). Judge the TEXT, not the rc.
     help_rc, help_text = ssh(host, "uqmi --help 2>&1")
-    if not help_text.strip():
+    # A failed ssh (rc 255) supplies no uqmi output either: what came back is
+    # ssh's own error text, and no fact may be read from it.
+    if help_rc == 255 or not help_text.strip():
         help_text = ""
 
     # External G3 files are untrusted, reusable and not bound to target/boot/
