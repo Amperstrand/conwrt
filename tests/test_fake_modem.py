@@ -51,7 +51,7 @@ SCRIPT = (
 VERDICT = REPO / "tools" / "nadanada" / "at-session-verdict.py"
 AID = "A0000005591010FFFFFFFF8900000100"
 OPEN = 'AT+CSIM=10,"0070000001"'
-CLOSE = 'AT+CSIM=10,"0070800101"'
+CLOSE = 'AT+CSIM=10,"0070800100"'  # what the driver sends: 00 70 80 <channel> 00
 SELECT = f'AT+CSIM=42,"02A4040010{AID}"'  # the shape the unit's driver sent: 42 hex characters
 STAMPED = re.compile(r"^(AT_DEBUG_TX|AT_DEBUG_RX)\((\d+)\.(\d{9})\): (.*)$")
 
@@ -224,6 +224,21 @@ def test_the_card_knows_what_a_session_starts_with(fake):
 def test_the_card_opens_the_next_channel_each_time(fake):
     for n, want in ((1, "01"), (2, "02"), (3, "03"), (4, "01")):
         assert talk(fake, OPEN)[1] == f'+CSIM: 6,"{want}9000"', n
+
+
+def test_the_card_closes_whatever_channel_it_opened(fake):
+    # The driver closes channel N as 007080NN00 (at_etsi_csim.c, manage_close:
+    # 00 70 80 N 00). Channel 1's close used to be the only one answered: a close
+    # of 2 or 3 got 6D00, and the reader called that a channel left open.
+    seen = []
+    for _ in range(3):
+        reply = talk(fake, OPEN)[1]  # '+CSIM: 6,"NN9000": NN is the channel the card opened
+        opened = re.search(r'\+CSIM: 6,"([0-9A-F]{2})9000"', reply)
+        assert opened is not None, reply
+        seen.append(int(opened[1], 16))
+        close = f'AT+CSIM=10,"007080{seen[-1]:02X}00"'
+        assert talk(fake, close) == [close, '+CSIM: 4,"9000"', "OK"], seen[-1]
+    assert len(set(seen)) == 3  # three different channels were opened, and closed
 
 
 def test_anything_else_is_not_an_instruction(fake):
