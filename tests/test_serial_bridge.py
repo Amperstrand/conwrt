@@ -39,6 +39,14 @@ GETTY_DEV = "ttyMSM0"
 UNRELATED_LINE = "::sysinit:/etc/init.d/rcS S boot"
 
 
+def _ignores_sighup(pid: int) -> bool:
+    """From /proc: has `pid` SIGHUP set to ignored? (Bit 0 of SigIgn.)"""
+    for ln in Path(f"/proc/{pid}/status").read_text().splitlines():
+        if ln.startswith("SigIgn:"):
+            return bool(int(ln.split()[1], 16) & 1)
+    raise AssertionError(f"no SigIgn line in /proc/{pid}/status")
+
+
 def _spawn_init_stand_in() -> subprocess.Popen:
     """A process we own standing in for PID 1 (the HUP target of free_tty).
 
@@ -71,7 +79,7 @@ class FakeEnv:
         self.tty.write_bytes(b"")
         # A process we own standing in for PID 1 (HUP target): prove the
         # HUP actually fires without signaling the host's init.
-        self.init_proc = subprocess.Popen(["sleep", "300"])
+        self.init_proc = _spawn_init_stand_in()
         # fake ps: only fixture lines, never the host's real process table
         self.ps = root / "fake-ps.sh"
         lines = ["PID CMD", f"1234 /bin/login ", "1235 grep getty (must be skipped)"]
@@ -214,7 +222,7 @@ class TestFreeTtyInvariants:
         ps = tmp_path / "fake-ps.sh"
         ps.write_text("#!/bin/sh\necho 'PID CMD'\n")
         ps.chmod(0o755)
-        init = subprocess.Popen(["sleep", "300"])
+        init = _spawn_init_stand_in()
         e = _os.environ.copy()
         e.update({"CONWRT_BRIDGE_INITTAB": str(inittab),
                   "CONWRT_BRIDGE_INITTAB_BAK": str(tmp_path / "bak"),
@@ -247,6 +255,23 @@ class TestFreeTtyInvariants:
         fake.run(None)
         # HUP_TARGET (our stand-in init) must have been signaled.
         assert fake.init_proc.poll() is not None, "kill -HUP must reach the init target"
+
+    def test_the_stand_in_does_not_inherit_an_ignored_sighup(self, tmp_path):
+        # nohup starts the whole run with SIGHUP ignored, and an ignored
+        # disposition is inherited across fork and exec (conwrt#991). Staged
+        # here whatever launched pytest, so that the pin holds in a plain run.
+        before = signal.getsignal(signal.SIGHUP)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        try:
+            fake = FakeEnv(tmp_path)
+        finally:
+            signal.signal(signal.SIGHUP, before)
+        try:
+            assert not _ignores_sighup(fake.init_proc.pid)
+            fake.init_proc.send_signal(signal.SIGHUP)
+            assert fake.init_proc.wait(timeout=5) == -signal.SIGHUP
+        finally:
+            fake.teardown()
 
 
 class TestScriptHygiene:
