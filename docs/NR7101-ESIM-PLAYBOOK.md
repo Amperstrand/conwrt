@@ -690,3 +690,60 @@ Relationship to the gates (#987): `at_owners` answers the same question this
 script asks before it stops anything — who holds the port — and the gates
 refuse lpac beside a holder. This script is how the holder is moved out of
 the way for a session, and moved back.
+
+## The unit's read-back as one command (`tools/nadanada/wwand-doctor.sh`, 2026-12-06)
+
+What it is. The read-back list a session ends with — is the daemon back,
+does it hold the port, is the modem READY and registered, is the context
+CONNECTED with an address, a default route and DNS, did a reply get taken,
+is a window left open — as one command. It is read-only by construction:
+without `--probe` it sends nothing through the line and writes nothing
+anywhere. It is not installed on the unit; it is streamed, as the gates are:
+
+```
+ssh root@<unit> 'sh -s -- --now '"$(date +%s)" < tools/nadanada/wwand-doctor.sh
+```
+
+What it prints. One line per finding, `[doctor] PASS|WARN|FAIL|UNKNOWN|NOTE`,
+then a `VERDICT` line. The notes are the facts a reader wants without being
+findings (uptime, the address sitting on the l3 device, the log buffer's
+span, lines in the log that look alarming and are not). The exit code is the
+verdict for a script: `0` normal, `1` something failed, `2` nothing failed
+but something could not be examined, `3` warnings only, `4` usage.
+
+Options:
+
+- `--probe` — opt-in traffic: three pings to a public address through the
+  line's own device and one DNS lookup through the line's own resolver.
+  A ping lost while names resolve is a warning, not a failure: some networks
+  answer no ping. The gateway is not pinged — on the network this unit is on
+  the gateway and the resolver answer no ping while everything else passes
+  (the first `--probe` run said "nothing passes" while a name resolved).
+- `--full` — no mask. For the operator's eyes only.
+- `--now <epoch of the host>` — lets the script judge the unit's clock: the
+  log's stamps are read against it, and a unit that is off by minutes makes
+  a session's evidence hard to line up.
+
+What it never prints. The EID, ICCIDs, the IMEI, a holder's command line
+(a reader's command line can carry an activation code), a line of the log.
+Addresses are masked unless `--full`. The card is reported as a count of
+profiles and the provider of the enabled one.
+
+What it said on the unit (2026-12-05, read-only, no card command): every
+check passed but two warnings — the daemon's own config checker reporting
+two options in its config that it ignores (dead lines: they do nothing,
+and are worth removing in a window). With `--probe`, the resolver answered
+and the public address answered three of three.
+
+How it was verified. `tests/test_wwand_doctor.py` runs the real script
+against a fake unit (stub `ubus`, `jsonfilter` with the semantics read on the
+unit, `logread`, `ip`, `ping`, `nslookup`, a fixed clock, a fake `/proc`),
+streams it exactly as `ssh … 'sh -s'` does, and pins three things on the
+output: the call set without `--probe` is exactly the read calls, nothing
+is written, and the default output names nothing that identifies the unit
+or its card. Thirty-two changes to the script — the mask off, a FAIL that
+exits 0, a window file ignored, a blind scan that passes — each turn at
+least one pin red. On Ubuntu, `busybox sh` runs its own applets for any
+applet name whatever `PATH` says, so the suite runs under `dash` and
+compares the lines that read no applet with what `ash` says; the unit runs
+are the evidence for the rest.
