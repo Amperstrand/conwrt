@@ -20,6 +20,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from esim.download_gate import check_cold_reset, evaluate_download_gate  # noqa: E402
+from esim import reset_collect  # noqa: E402
 from esim.reset_collect import (  # noqa: E402
     ColdResetEvidence,
     _is_gone,
@@ -63,10 +64,22 @@ def _happy() -> FakeUnit:
     )
 
 
-def _run(unit: FakeUnit) -> ColdResetEvidence:
+def _run(unit: FakeUnit, owners: reset_collect.OwnersCheck | None = None) -> ColdResetEvidence:
     return collect_cold_reset(
-        unit, settle_s=0, return_timeout_s=10, poll_s=0, now=lambda: 0.0, sleep=lambda _s: None
+        unit,
+        settle_s=0,
+        return_timeout_s=10,
+        poll_s=0,
+        now=lambda: 0.0,
+        sleep=lambda _s: None,
+        owners=owners,
     )
+
+
+@pytest.fixture(autouse=True)
+def _free_qmi_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests script the card itself; the holder scan has its own tests."""
+    monkeypatch.setattr(reset_collect, "_DEFAULT_OWNERS", lambda: "free\n")
 
 
 # ------------------------------------------------------------------ happy path
@@ -217,3 +230,31 @@ def test_slot_is_passed_in_qmi_namespace() -> None:
     power_calls = [c for c in unit.calls if "power-off" in c or "power-on" in c]
     assert power_calls
     assert all("--uim-slot=1" in c for c in power_calls)
+
+
+# ------------------------------------------------------ one reader per device
+def test_held_qmi_device_is_refused_before_anything_is_sent() -> None:
+    unit = _happy()
+    ev = _run(unit, owners=lambda: "held\nucode (pid 11715)\n")
+    assert ev.error is not None
+    assert "not known to be free" in ev.error
+    assert "ucode (pid 11715)" in ev.steps[0]["value"]
+    assert unit.calls == []
+
+
+def test_unknown_holder_scan_is_not_free() -> None:
+    unit = _happy()
+    ev = _run(unit, owners=lambda: "unknown\ndevice node unreadable\n")
+    assert ev.error is not None
+    assert unit.calls == []
+
+
+def test_without_a_holder_scan_nothing_touches_the_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reset_collect, "_DEFAULT_OWNERS", None)
+    unit = _happy()
+    ev = _run(unit)
+    assert ev.error is not None
+    assert "no holder scan" in ev.error
+    assert unit.calls == []

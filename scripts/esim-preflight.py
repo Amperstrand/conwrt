@@ -59,6 +59,35 @@ def ssh(host: str, script: str, timeout: int = 120) -> tuple[int, str]:
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
+def qmi_owners(host: str, gates: str, timeout: int = 60) -> str:
+    """The gates' `qmi_owners` answer, with the gates script streamed on stdin.
+
+    One reader per QMI control device (conwrt#970): the caller looks for the
+    literal answer "free". Anything that prevents the scan — a missing script,
+    a failed ssh, an empty answer — comes back as something else.
+    """
+    if not Path(gates).is_file():
+        return "unknown\nno gates script"
+    with open(gates, "rb") as script:
+        proc = subprocess.run(
+            [
+                "ssh",
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                f"root@{host}",
+                "sh -s -- qmi_owners",
+            ],
+            stdin=script,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    return proc.stdout or "unknown\nempty answer"
+
+
 def gather(host: str, lpac_root: str, code_file: str | None, dp_address: str | None = None,
            relay_path: str = "/tmp/esim-relay.py") -> dict:
     """Collect every fact the gate needs. Read-only on the device."""
@@ -253,6 +282,13 @@ def main(argv: list[str] | None = None) -> int:
         "card is 2 to AT+QUIMSLOT and 1 here)",
     )
     ap.add_argument(
+        "--gates",
+        default=str(
+            Path(__file__).resolve().parents[2] / "tools" / "nadanada" / "nr7101-esim-gates.sh"
+        ),
+        help="the gates script whose qmi_owners scan decides whether uqmi may run",
+    )
+    ap.add_argument(
         "--dp",
         default=None,
         help="SM-DP+ FQDN from the activation code (e.g. rsp-3104.idemia.io). "
@@ -278,7 +314,10 @@ def main(argv: list[str] | None = None) -> int:
             return ssh(args.host, command)
 
         evidence = collect_cold_reset(
-            runner, wdm=args.wdm, slot=args.sim_slot
+            runner,
+            wdm=args.wdm,
+            slot=args.sim_slot,
+            owners=lambda: qmi_owners(args.host, args.gates),
         )
         if evidence.error:
             print(f"cold-reset collection failed: {evidence.error}", file=sys.stderr)

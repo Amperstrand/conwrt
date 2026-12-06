@@ -50,6 +50,16 @@ class Runner(Protocol):
     def __call__(self, command: str) -> tuple[int, str]: ...
 
 
+# Answers the gates' `qmi_owners`: "free\n", "held\n<holder>...", or
+# "unknown\n<reason>". A cold reset is only attempted on the literal answer
+# "free" — one reader per QMI control device (conwrt#970).
+OwnersCheck = Callable[[], str]
+
+# Used when a caller passes no check. None means no scan is available, which is
+# never "free".
+_DEFAULT_OWNERS: OwnersCheck | None = None
+
+
 @dataclass
 class ColdResetEvidence:
     """The three samples the gate consumes, plus provenance."""
@@ -129,14 +139,30 @@ def collect_cold_reset(
     poll_s: int = 5,
     now: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
+    owners: OwnersCheck | None = None,
 ) -> ColdResetEvidence:
     """Perform and observe a cold reset, returning gate-ready evidence.
 
     Returns evidence with `.error` set (and samples possibly None) on any
     failure. Never raises for an operational failure — the caller wants a
     verdict, not an exception.
+
+    Nothing touches the QMI device until the holder scan answers "free": the
+    check passed as `owners`, else the module's `_DEFAULT_OWNERS`. Without a
+    scan the device counts as not free.
     """
     ev = ColdResetEvidence(collected_at=now())
+
+    # One reader per QMI control device (#970): uqmi and a daemon such as wwand
+    # both open the device directly, and the driver hands each reply to whichever
+    # reader reads first. Held, unknown or missing scan all stop here, before
+    # anything is sent to the unit.
+    check = owners if owners is not None else _DEFAULT_OWNERS
+    answer = (check() if check is not None else "unknown\nno holder scan was provided").strip()
+    ev.steps.append({"step": "qmi_owners", "rc": 0, "value": answer[:160]})
+    if answer.splitlines()[:1] != ["free"]:
+        ev.error = f"uqmi not run — {wdm} is not known to be free: {answer[:120] or 'empty answer'}"
+        return ev
 
     # Bind to this unit's boot, so the samples cannot be replayed later.
     rc, boot = runner("cat /proc/sys/kernel/random/boot_id 2>/dev/null")

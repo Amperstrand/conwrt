@@ -44,6 +44,24 @@ say() { echo "== $*"; }
 
 rsh() { ssh -T -o BatchMode=yes -o ConnectTimeout=10 "root@$HOST" "$@"; }
 
+# One reader per QMI control device (#970): uqmi and a daemon such as wwand both
+# open /dev/cdc-wdm0 directly, and the driver hands each reply to whichever
+# reader reads first — the second reader loses its own replies and takes the
+# daemon's. So uqmi runs only when the gates' holder scan says the device is
+# free. Anything else — held, an unreadable scan, an empty answer, a missing
+# gates script — means no uqmi. The gates script is streamed, never installed.
+GATES="${NADANADA_GATES:-$(dirname "$0")/../../tools/nadanada/nr7101-esim-gates.sh}"
+qmi_free_or_die() {
+    owners="unknown"
+    if [ -f "$GATES" ]; then
+        owners="$(rsh "sh -s -- qmi_owners" < "$GATES" 2>/dev/null || true)"
+    fi
+    [ "$owners" = free ] && return 0
+    say "uqmi not run — $WDM_DEV is not known to be free:"
+    printf '%s\n' "$owners" | sed 's/^/     /'
+    die "one reader per control device: stop the holder first (on a wwand unit the documented re-power is the SIM slot toggle)"
+}
+
 # Env vars do NOT cross ssh. Every lpac invocation must export them inside the
 # remote command line, or the remote lpac silently takes the default (non-CSIM)
 # branch and hangs at the load stage.
@@ -99,7 +117,9 @@ cmd_stage() {
 # Successful reads do NOT show the load session is clean; only a power cycle
 # does. The proof is the card being observably GONE between off and on.
 cmd_g3() {
-    U="uqmi -t 20000 -d /dev/cdc-wdm0"
+    WDM_DEV=/dev/cdc-wdm0
+    U="uqmi -t 20000 -d $WDM_DEV"
+    qmi_free_or_die
     # Exact parsed-state match: a substring test accepts "not ready", and a
     # failed query must never be read as the card being absent.
     READY='"card_application_state":"ready"'
