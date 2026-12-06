@@ -51,6 +51,9 @@
 #    hidden: the daemon was started under a session that may still have been
 #    running. "Fired" is a fact the deadman writes into the window file when
 #    its limit passes, not a conclusion drawn from the deadman being gone.
+#  - A deadman that started after `open` had stopped waiting for its pid is
+#    looked for by its marker and cancelled. `open` fails, the daemon is not
+#    stopped, and nothing is left armed (conwrt#994).
 #
 # Env: NADANADA_AT_DEVICE (the port watched, default /dev/ttyUSB2; must equal
 # the daemon's own at_tty), WWAND_INIT (default /etc/init.d/wwand),
@@ -262,6 +265,32 @@ deadman_ours() { # pid tag
   tr '\0' ' ' < "$REAL_PROC/$dp/cmdline" 2>/dev/null | grep -q -F -- "$MARK $dt "
 }
 
+# The pid of a live deadman armed for $1, found by its marker alone: the
+# second way to learn a deadman's pid, for one that started after
+# arm_deadman had stopped waiting for its pid file. Only a leader of its own
+# process group is read further. A deadman is one (setsid), and what else
+# carries the marker is a fork of its own in flight: until that fork has
+# exec'd its sleep it shows the deadman's command line, and it is not the
+# deadman. (It also keeps the scan short: the command line is read for a few
+# dozen processes, not for all of them.) What is found is asked again, by
+# deadman_ours, before anything is sent to it.
+deadman_by_mark() { # tag
+  t="$1"
+  for f in "$REAL_PROC"/[0-9]*/stat; do
+    p="${f%/stat}"
+    p="${p##*/}"
+    [ -r "$f" ] || continue
+    IFS= read -r l < "$f" 2>/dev/null || continue
+    r="${l##*) }"
+    set -- $r
+    [ "$3" = "$p" ] || continue
+    tr '\0' ' ' < "$REAL_PROC/$p/cmdline" 2>/dev/null | grep -q -F -- "$MARK $t " || continue
+    printf '%s\n' "$p"
+    return 0
+  done
+  return 1
+}
+
 # 0 while a live process is left in process group $1. Zombies do not count:
 # they hold no port and run nothing. The files are read with the shell's own
 # read: one cat per process is a thousand forks on a busy host.
@@ -389,7 +418,28 @@ cmd_open() { # tag seconds
   before="${before% }"
 
   note "tag=$tag: arming the deadman first ($limit s), then stopping the daemon ($before)"
-  arm_deadman "$limit" "$tag" || { fail "the deadman did not arm: the daemon was not stopped"; rm -f "$PIDF"; exit 1; }
+  arm_deadman "$limit" "$tag" || {
+    fail "the deadman did not arm: the daemon was not stopped"
+    # It may have started all the same, and late. A deadman on nobody's
+    # record fires when its limit passes: it starts the daemon under whatever
+    # window is open then, marks that window fired, and takes the pid file of
+    # any window armed meanwhile. So it is looked for by its marker, with a
+    # second wait for a start that is still on its way, and cancelled.
+    late=""
+    i=0
+    while ! late="$(deadman_by_mark "$tag")"; do
+      i=$((i + 1)); [ "$i" -ge 10 ] && break
+      sleep 1
+    done
+    if [ -n "$late" ]; then
+      cancel_deadman "$late" "$tag"
+      fail "a deadman for tag $tag had started after all (process group $late): it is $CANCELLED"
+    else
+      note "no deadman for tag $tag is running. If one starts later still, it is on nobody's record: before the next open, look for '$MARK $tag' in /proc/*/cmdline"
+    fi
+    rm -f "$PIDF"
+    exit 1
+  }
   dp="$(cat "$PIDF" 2>/dev/null)"
   if ! deadman_ours "$dp" "$tag"; then
     fail "pid $dp is not a deadman of its own process group: the daemon was not stopped"

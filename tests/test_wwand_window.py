@@ -40,6 +40,11 @@ Pinned classes:
 9. STREAMED, NOT INSTALLED. The documented way to run the script is
    ``sh -s`` over ssh. A command in it that read stdin would eat the rest of
    the script.
+10. A DEADMAN THAT STARTED LATE IS NOT LEFT ARMED. ``open`` gives up waiting
+   for the deadman's pid file, and the deadman starts after that: on
+   nobody's record, it would fire into whatever window is open then. It is
+   looked for by its marker and cancelled, and only a leader of its own
+   process group counts (conwrt#994).
 
 No router, no network, no card: the script runs under ``sh`` against a fake
 unit built from stub binaries on PATH and a fake /proc. The deadman is real
@@ -157,10 +162,17 @@ class Unit:
     def run_streamed(self, *args: str, timeout: int = 60) -> subprocess.CompletedProcess[str]:
         """The documented form: the script on stdin, as `ssh unit 'sh -s -- …' < script` sends it."""
         cmd = [*self.shell, "-s", "--", *args]
-        return subprocess.run(cmd, env=self.env, input=SCRIPT.read_text(), capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(
+            cmd, env=self.env, input=SCRIPT.read_text(), capture_output=True, text=True, timeout=timeout
+        )
 
-    def set_line(self, name: str, modem: str = "READY", contexts: tuple[tuple[str, str], ...] = (("wwan0", "CONNECTED"),),
-                 tty: str = AT_DEV) -> None:
+    def set_line(
+        self,
+        name: str,
+        modem: str = "READY",
+        contexts: tuple[tuple[str, str], ...] = (("wwan0", "CONNECTED"),),
+        tty: str = AT_DEV,
+    ) -> None:
         """What `ubus call wwand status` answers in the state `name` (up, back)."""
         (self.stubs / f"{name}.modem").write_text(modem + "\n")
         (self.stubs / f"{name}.tty").write_text(tty + "\n")
@@ -208,12 +220,23 @@ class Unit:
         return (self.state / "wwand-window.deadman").exists()
 
     def deadman_pid(self) -> int:
-        text = (self.state / "wwand-window.deadman").read_text().strip() if self.armed() else self.window_field("DEADMAN")
+        text = (
+            (self.state / "wwand-window.deadman").read_text().strip() if self.armed() else self.window_field("DEADMAN")
+        )
         return int(text) if text.isdigit() else 0
 
     def log(self) -> str:
         f = self.state / "wwand-window.log"
         return f.read_text() if f.exists() else ""
+
+
+def _kill_group(pgid: int) -> None:
+    """What the end of a test does about a decoy: its whole session's group,
+    the sleep it waits in included."""
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def _end_deadmen(unit: Unit) -> None:
@@ -427,7 +450,6 @@ def _wait_until(cond, count: int = 500) -> bool:
             return True
         time.sleep(0.01)
     return bool(cond())
-
 
 
 # --------------------------------------------------------------------------
@@ -816,24 +838,105 @@ def test_close_reports_a_deadman_whose_start_has_not_returned(win):
         win.unflag("hang")
 
 
+def _own_tag() -> str:
+    """A tag of this test run's own. `open` looks for a late deadman by its
+    marker in the real /proc, which another run of this file on the same host
+    fills with deadmen of its own. A tag the runs share lets one find, and
+    cancel, the other's (2026-12-06: a leftover of a mutation run was found,
+    and cancelled, by the next run under the same tag)."""
+    return f"T{os.getpid()}"
+
+
+def _late_stubs(dirpath: Path, kind: str) -> None:
+    """Stubs, put first on PATH, that make the deadman late. Each ends without
+    starting anything once the flag `stop` is set, so that a red run leaves
+    nothing behind.
+
+    `after-20-sleeps`: `setsid` starts the deadman only once the script has
+    run twenty sleeps. Nineteen are its wait for the pid file; the twentieth
+    is the first of its second wait. Ordered by cause, so there is no timing
+    to be lucky with. (The `sleep` stub counts the calls and does what the
+    fixture's does; this works under `sh` only, as the fixture's stub does.)
+    `never`: `setsid` waits for `stop`. `after-the-late-flag`: `setsid` starts
+    the deadman when the flag `late` is gone.
+    """
+    stop = '[ -f "$STUB_DIR/stop" ] && exit 0'
+    if kind == "after-20-sleeps":
+        _write_stub(
+            dirpath,
+            "sleep",
+            """\
+n="$(cat "$STUB_DIR/sleeps.n" 2>/dev/null)"
+echo "$(( ${n:-0} + 1 ))" > "$STUB_DIR/sleeps.n"
+exec "$STUB_DIR/sleep" "$@"
+""",
+        )
+        wait_for = f'while n="$(cat "$STUB_DIR/sleeps.n" 2>/dev/null)"; [ "${{n:-0}}" -lt 20 ]; do {stop};'
+    elif kind == "after-the-late-flag":
+        wait_for = f'while [ -f "$STUB_DIR/late" ]; do {stop};'
+    else:
+        wait_for = f"while :; do {stop};"
+    _write_stub(
+        dirpath,
+        "setsid",
+        f"""\
+{wait_for} {REAL_SLEEP} 0.01; done
+[ -f "$STUB_DIR/stop" ] || exec {REAL_SETSID} "$@"
+""",
+    )
+
+
+def _decoy(marker_tag: str, leader: bool) -> subprocess.Popen:
+    """A process that carries a deadman's command line and is not one: a shell
+    waiting inside a sleep, started under the deadman's name, in a session of
+    its own so that the test can end the whole group. `leader`: it leads that
+    group, as a real deadman does. Otherwise a shell without the marker
+    leads, and it is a process of that group: the shape of a deadman's own
+    fork, which shows the deadman's command line until it has exec'd.
+
+    The sleep is never the last command, as in a real deadman: a shell that
+    exec'd it would lose its command line, marker included. The leading
+    shell's command line must not carry the marker whole, so it is split there
+    and joined by the shell it starts.
+    """
+    body = '"sleep 30; :"'
+    if leader:
+        return subprocess.Popen(
+            ["sh", "-c", "sleep 30; :", MARK, marker_tag],
+            start_new_session=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    split = '"wwand-window-dead""man"'
+    return subprocess.Popen(
+        ["sh", "-c", f'sh -c {body} {split} "$1"; :', "sh", marker_tag],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _decoy_with_marker(pgid: int, tag: str) -> list[tuple[int, str]]:
+    """The members of group `pgid` whose command line ends as a deadman's does,
+    armed for `tag`."""
+    return [(pid, cmd) for pid, cmd in _group_members(pgid) if cmd.endswith(f"{MARK} {tag} ")]
+
+
 def test_a_deadman_that_starts_after_the_test_ends_by_itself(tmp_path):
     """`open` gives up waiting for the deadman's pid and exits, but the fork is
     on its way (#994). One that writes its pid after the teardown is on nobody's
     record. The teardown ends the stub's sleep for it, so it fires at the fake
     unit and is gone. Before, it looped to the end of the pytest run.
+
+    It starts after every wait `open` makes, so `open` says there is none
+    running, and says that a late one is on nobody's record.
     """
     if REAL_SETSID is None:
         pytest.skip("the stub needs a real setsid binary")
+    tag = _own_tag()
     late = tmp_path / "late"
     late.mkdir()
-    _write_stub(
-        late,
-        "setsid",
-        f"""\
-while [ -f "$STUB_DIR/late" ]; do {REAL_SLEEP} 0.01; done
-exec {REAL_SETSID} "$@"
-""",
-    )
+    _late_stubs(late, "after-the-late-flag")
     (tmp_path / "unit").mkdir()
     fixture = win.__wrapped__(tmp_path / "unit")
     unit = next(fixture)
@@ -841,28 +944,156 @@ exec {REAL_SETSID} "$@"
     try:
         unit.env["PATH"] = f"{late}:{unit.env['PATH']}"
         unit.flag("late")
-        r = unit.run("open", "X1", "480")
+        r = unit.run("open", tag, "480")
         assert r.returncode == 1 and "the deadman did not arm" in r.stdout + r.stderr, r.stdout + r.stderr
+        assert f"no deadman for tag {tag} is running" in r.stdout, r.stdout
+        assert "on nobody's record" in r.stdout, r.stdout
         unit.flag("hang")  # the daemon's start will not return: the deadman can be seen there
         with pytest.raises(StopIteration):
             next(fixture)  # the teardown of the fixture, with nothing on record
         assert not unit.armed()
         unit.unflag("late")
-        assert _wait_until(lambda: (unit.stubs / "started").exists()), "the deadman is still in its sleep: it outlived its test"
+        assert _wait_until(lambda: (unit.stubs / "started").exists()), (
+            "the deadman is still in its sleep: it outlived its test"
+        )
         pid = unit.deadman_pid()
         assert _is_deadman(pid)  # held inside its start of the daemon
         unit.unflag("hang")
         assert _wait_until(lambda: not _is_deadman(pid)), "the deadman did not end"
-        assert "DEADMAN [X1] start rc=" in unit.log()  # it ran to its end
+        assert f"DEADMAN [{tag}] start rc=" in unit.log()  # it ran to its end
         assert not unit.armed()
     finally:
+        unit.flag("stop")  # ends the stub if it is still waiting: nothing starts after a red run
         unit.unflag("hang")
         pid = pid or unit.deadman_pid()  # a deadman left by a red run must not outlive it either
         if pid:
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except OSError:
-                pass
+            _kill_group(pid)
+
+
+def test_a_deadman_that_started_late_is_found_and_cancelled(tmp_path):
+    """The other half of #994. `open` gives up waiting for the pid file, and
+    the deadman starts after that: armed, and on nobody's record. Left, it
+    fires when its limit passes, starts the daemon under whatever window is
+    open then, and marks that window fired. It is looked for by its marker,
+    with a second wait, and cancelled as a group. The daemon is not stopped.
+    """
+    if REAL_SETSID is None:
+        pytest.skip("the stub needs a real setsid binary")
+    tag = _own_tag()
+    late = tmp_path / "late"
+    late.mkdir()
+    _late_stubs(late, "after-20-sleeps")
+    (tmp_path / "unit").mkdir()
+    fixture = win.__wrapped__(tmp_path / "unit")
+    unit = next(fixture)
+    try:
+        unit.env["PATH"] = f"{late}:{unit.env['PATH']}"
+        r = unit.run("open", tag, "480")
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert "the deadman did not arm: the daemon was not stopped" in r.stdout, r.stdout
+        assert f"a deadman for tag {tag} had started after all (process group " in r.stdout, r.stdout
+        assert "it is cancelled" in r.stdout, r.stdout
+        pid = int(re.search(r"process group (\d+)", r.stdout).group(1))
+        assert _group_members(pid) == []  # the deadman, and its sleep
+        assert not unit.armed()  # the pid file it wrote went with it
+        assert unit.init_calls() == []  # the daemon was not stopped
+        assert unit.window_field("TAG") == ""  # and no window was opened
+        assert "DEADMAN" not in unit.log()  # it never fired
+    finally:
+        unit.flag("stop")
+        pid = unit.deadman_pid()
+        if pid:
+            _kill_group(pid)
+
+
+def test_a_deadman_is_found_by_its_marker_alone(tmp_path):
+    """No pid file, only the marker in the command line: that is what is
+    looked for. The "deadman" here is a shell started under the deadman's
+    name, leading a group of its own as a real one does."""
+    tag = _own_tag()
+    late = tmp_path / "late"
+    late.mkdir()
+    _late_stubs(late, "never")
+    (tmp_path / "unit").mkdir()
+    fixture = win.__wrapped__(tmp_path / "unit")
+    unit = next(fixture)
+    decoy = _decoy(tag, leader=True)
+    try:
+        # Forked is not started: until the exec it shows this process's line.
+        assert _wait_until(lambda: [pid for pid, _ in _decoy_with_marker(decoy.pid, tag)] == [decoy.pid])
+        unit.env["PATH"] = f"{late}:{unit.env['PATH']}"
+        r = unit.run("open", tag, "480")
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert (
+            f"a deadman for tag {tag} had started after all (process group {decoy.pid}): it is cancelled" in r.stdout
+        ), r.stdout
+        assert decoy.wait(timeout=10) == -signal.SIGTERM
+        assert _group_members(decoy.pid) == []  # with the sleep it waited in
+        assert unit.init_calls() == [] and not unit.armed()
+    finally:
+        unit.flag("stop")
+        _kill_group(decoy.pid)
+
+
+def test_a_marker_that_is_not_a_group_leader_is_not_taken_for_the_deadman(tmp_path):
+    """A fork of the deadman shows the deadman's command line until it has
+    exec'd its sleep. Taken for the deadman, that fork's pid would have
+    `open` say it cancelled something while the deadman itself stays armed.
+    Only a leader of its own process group counts; a marker on anything else
+    is nobody's deadman, and is left alone."""
+    tag = _own_tag()
+    late = tmp_path / "late"
+    late.mkdir()
+    _late_stubs(late, "never")
+    (tmp_path / "unit").mkdir()
+    fixture = win.__wrapped__(tmp_path / "unit")
+    unit = next(fixture)
+    holder = _decoy(tag, leader=False)
+    try:
+        found = _wait_until(lambda: len(_decoy_with_marker(holder.pid, tag)) == 1)
+        assert found, "the decoy never showed the deadman's command line"
+        carrier = _decoy_with_marker(holder.pid, tag)[0][0]
+        assert carrier != holder.pid  # of the group, not its leader
+        assert int(_stat_fields(carrier)[2]) == holder.pid and int(_stat_fields(carrier)[3]) == holder.pid
+        unit.env["PATH"] = f"{late}:{unit.env['PATH']}"
+        r = unit.run("open", tag, "480")
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert f"no deadman for tag {tag} is running" in r.stdout, r.stdout
+        assert "had started after all" not in r.stdout, r.stdout
+        assert holder.poll() is None  # nothing was sent to the group
+        assert len(_decoy_with_marker(holder.pid, tag)) == 1
+        assert unit.init_calls() == [] and not unit.armed()
+    finally:
+        unit.flag("stop")
+        _kill_group(holder.pid)
+
+
+def test_a_deadman_of_another_tag_is_not_this_one_s(tmp_path):
+    """The marker names the tag. A deadman left by an earlier `open` that
+    failed under another tag is not found for this one: found, it would be
+    reported as this tag's, and `open` would say it cancelled a deadman that
+    is still there."""
+    tag = _own_tag()
+    other = "Y9"
+    late = tmp_path / "late"
+    late.mkdir()
+    _late_stubs(late, "never")
+    (tmp_path / "unit").mkdir()
+    fixture = win.__wrapped__(tmp_path / "unit")
+    unit = next(fixture)
+    decoy = _decoy(other, leader=True)
+    try:
+        assert _wait_until(lambda: [pid for pid, _ in _decoy_with_marker(decoy.pid, other)] == [decoy.pid])
+        unit.env["PATH"] = f"{late}:{unit.env['PATH']}"
+        r = unit.run("open", tag, "480")
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert f"no deadman for tag {tag} is running" in r.stdout, r.stdout
+        assert "had started after all" not in r.stdout, r.stdout
+        assert decoy.poll() is None
+        assert unit.init_calls() == [] and not unit.armed()
+    finally:
+        unit.flag("stop")
+        _kill_group(decoy.pid)
 
 
 def test_status_says_a_deadman_has_fired(win):
