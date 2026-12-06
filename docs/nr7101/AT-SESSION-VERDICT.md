@@ -233,3 +233,61 @@ the session above whose taken reply is in the daemon's log.
   its answer went elsewhere): check before sending it again.
 - It knows the AT+CSIM shape lpac's driver sends. Another driver's lines are
   not read.
+
+## Reproducing a fault without a unit: the fake modem (2026-12-06)
+
+The shapes above are now options of a fake on a host pty,
+`tools/nadanada/fake_modem.py`, so a fault does not have to be waited for on
+a unit:
+
+- `--no-card`: every command that opens or uses a channel gets
+  `+CME ERROR: 0` — what the bench unit with no SIM seated did (conwrt#967).
+- `--drop MATCH`: no line at all reaches lpac, the echo included — a starved
+  command, as above, and what a reply taken by another reader looks like
+  (conwrt#977).
+- `--delay SEC:MATCH`: the echo at once, the answer after SEC seconds — a
+  late reply (conwrt#994).
+- `--cme-error MATCH[:CODE]`, `--table FILE`: any other answer.
+
+`MATCH` is a substring of the command line (either case), or `#N` for the Nth
+command, numbered as this tool numbers a session: the `#N` of a report can be
+given to the fake as it is. The fake's `--log` is written in the shape this
+tool reads.
+
+With an lpac built from the Amperstrand/lpac fork — it carries the `at_csim`
+driver the unit runs; build it with `-DLPAC_WITH_APDU_AT=ON` — the whole
+chain runs on the host, with no unit and no network:
+
+    fake_modem.py --port /tmp/fake-port --idle 300 --no-card &
+    LPAC_APDU=at_csim LPAC_APDU_AT_DEVICE="$(cat /tmp/fake-port)" \
+      LPAC_APDU_AT_DEBUG=1 lpac chip info > /tmp/trace.txt 2>&1
+    python3 tools/nadanada/at-session-verdict.py --trace /tmp/trace.txt
+
+Read on 2026-12-06 on the host (fork a78a498, the driver's deadline 10 s):
+
+- `--no-card`: the fake answers the MANAGE CHANNEL open with `+CME ERROR: 0`
+  at once, and the driver still runs to its deadline. The report: `MANAGE
+  CHANNEL open -> NO REPLY within 10000 ms`, `lpac saw: +CME ERROR: 0`, exit
+  1. That is #967 on a host, in ten seconds. The fork's stock `at` driver
+  (`AT+CCHO`) does the same; its commands are read, but as `AT command`.
+- `--drop '#4'`: `SELECT ISD-R -> NO REPLY within ... (no line reached
+  lpac)`, exit 1.
+- the card as the fake has it (STORE DATA answered `6D00`): six commands
+  answered, the channel opened and closed, `VERDICT clean`, exit 0 — while
+  lpac itself ends with `es10c_get_eid`. A clean port and a working card are
+  different questions.
+
+Keep `--idle` above the driver's deadline. A starved command is waited for in
+silence, and a fake that has left ends the run at once with `read error or
+connection closed`: another fault than the one under test.
+
+An lpac that is not the fork's is no partner for this. The stock binary on
+this host (v0.0.0-unknown) has an `at` driver with no deadline — after the
+`+CME ERROR` it blocks in `fgets` while the port is open and spins on empty
+debug lines once the port is gone — and its `chip info` frees an uninitialised
+struct after a failed `es10c_get_eid` (SIGSEGV, rc 139). Neither is in the
+fork's current code.
+
+`tests/test_fake_modem.py` pins the fake with a stand-in peer; the two runs
+with the real driver are by hand:
+`LPAC_BIN=<build>/src/lpac python3 -m pytest tests/test_fake_modem.py -k lpac`.
