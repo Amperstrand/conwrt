@@ -191,16 +191,20 @@ def main(argv: list[str]) -> int:
 
     proc = subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, bufsize=1)
+    # All three streams were requested with text=True, so they exist; bind
+    # them for the type checker (Popen types the pipes as Optional).
+    proc_stdin, proc_stdout, proc_stderr = proc.stdin, proc.stdout, proc.stderr
+    assert proc_stdin is not None and proc_stdout is not None and proc_stderr is not None
 
     def drain() -> None:
-        for line in proc.stderr:
+        for line in proc_stderr:
             sys.stderr.write(line)
             sys.stderr.flush()
 
     threading.Thread(target=drain, daemon=True).start()
 
     pinned_hosts: set[str] = set()
-    for line in proc.stdout:
+    for line in proc_stdout:
         line = line.strip()
         if not line:
             continue
@@ -219,8 +223,8 @@ def main(argv: list[str]) -> int:
                 check_pin(host)
                 pinned_hosts.add(host)
             reply = relay_one(req)
-            proc.stdin.write(json.dumps(reply) + "\n")
-            proc.stdin.flush()
+            proc_stdin.write(json.dumps(reply) + "\n")
+            proc_stdin.flush()
         else:
             sys.stdout.write(line + "\n")
             sys.stdout.flush()
