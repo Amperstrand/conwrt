@@ -52,8 +52,9 @@
 #    running. "Fired" is a fact the deadman writes into the window file when
 #    its limit passes, not a conclusion drawn from the deadman being gone.
 #  - A deadman that started after `open` had stopped waiting for its pid is
-#    looked for by its marker and cancelled. `open` fails, the daemon is not
-#    stopped, and nothing is left armed (conwrt#994).
+#    looked for by its marker and cancelled, after a second wait. `open` fails
+#    and the daemon is not stopped. One that starts later than that wait is
+#    still on nobody's record: the last line of `open` says so (conwrt#994).
 #
 # Env: NADANADA_AT_DEVICE (the port watched, default /dev/ttyUSB2; must equal
 # the daemon's own at_tty), WWAND_INIT (default /etc/init.d/wwand),
