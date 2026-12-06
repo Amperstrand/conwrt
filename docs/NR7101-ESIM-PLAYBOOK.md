@@ -103,14 +103,18 @@ cat <&3 & exec cat >&3`) that owns the modem AT tty directly.
   **removal in lpac 3.0** (estkme-group/lpac#479); the maintainers are actively
   hardening `at_csim` (#482, #471, #468). The AT-only static build carries both.
 - **The proof is on `at_csim`**: the production install this playbook documents
-  (7823 B IDEMIA BPP, install `code:0`) ran on it. A replication using `at`
-  for the same install **failed at `loadBoundProfilePackage` with
-  `unknown,unknown`** — the `at` driver sends each 255-byte STORE DATA block as
-  a ~530-character `AT+CGLA` line, and the RG502Q's CGLA path is not the
-  verified carrier for those blocks. **`at` passes reads** (`chip info`,
+  (7823 B IDEMIA BPP, install `code:0`) ran on it. A replication on `at` failed
+  at `loadBoundProfilePackage` with `unknown,unknown`, and until 2026-12-04 this
+  page read that as the `at` driver's ~530-character `AT+CGLA` line failing on
+  the RG502Q. **Withdrawn.** No status word was captured in that run, so its
+  cause is not known (conwrt #919, 2026-12-04). The same unit had already
+  carried a real load 29 APDUs deep on `at`, `9000` on every block, and on the
+  bench unit both drivers read at the same speed (`chip info`: 0.129 s on
+  `at_csim`, 0.119 s on `at`). `at_csim` is the rule for the reason above, not
+  because `at` was shown to fail. **`at` passes reads** (`chip info`,
   `profile list`) — which proves nothing about the load. The long-block
-  behavior of `at` on this modem is unverified; treat it as the legacy/demo
-  fallback only.
+  behavior of `at` on this modem is unverified here; treat it as the
+  legacy/demo fallback only.
 - The public harness (`tools/nadanada/`) already hardcodes `at_csim`.
 
 Why this beats the alternatives:
@@ -193,9 +197,11 @@ unit-level evidence lives in the operator's private bench repo):
    return**: failures BEFORE the BPP fetch leave the code fully usable;
    failures after it should be assumed spent (live evidence both directions).
 3. **The eUICC channel-wedge (SW=6A81)** — leaked logical channels from
-   AT-timeout'd sessions block both the AT and QMI paths and survive warm
-   reboots. Recovery: the SIM slot toggle (slot 2 → 45 s → slot 1; the card
-   cold re-powers and re-registers in ~60 s).
+   sessions that died after their MANAGE CHANNEL open (AT-timeout'd, starved
+   or killed) block both the AT and QMI paths and survive warm reboots.
+   Recovery: close each leaked channel on the basic channel
+   (`AT+CSIM=10,"0070800NN00"`, 2026-12-04) or the SIM slot toggle (slot 2 → 45 s →
+   slot 1; the card cold re-powers and re-registers in ~60 s).
 4. **`lpac notification process` needs `-r` to REMOVE** — without it the PIR
    is delivered (204) but stays on the card's queue forever (upstream design
    that every operator hits).
@@ -340,8 +346,19 @@ order-preserving no-cancel, the `-b` replay, the 9 spec fixes.
 **Prove the bundle is whole before you trust it** — one line, on the router:
 
 ```sh
-LD_PRELOAD=/usr/lib/lpac/driver/driver_http_curl.so /bin/true; echo $?   # 0, no output
+d=/usr/lib/lpac/driver/driver_http_curl.so
+ldd "$d" >/dev/null 2>&1 && LD_PRELOAD="$d" /bin/true; echo $?   # 0, and nothing else printed
 ```
+
+Two tests, in that order, and both halves of the last line are the evidence.
+`ldd` refuses a driver that is not there or is not an ELF shared object (exit
+1), and names a missing dependency. The preload then makes the loader
+relocate the driver, the step that failed on r2: status 127, `Error relocating
+driver_http_curl.so: libatomic.so.1: ...`. The `ldd` half is not optional. On
+musl a preload that cannot be loaded is skipped in silence with status 0
+(measured on 25.12.6, 2026-12-04: #966, #981), so `LD_PRELOAD=... /bin/true`
+on its own prints `0` for a bundle that was never extracted, and for a driver
+file that is not one.
 
 Why this check exists: every bundle published before r3 (r1 and r2 of this
 release, the r483 and r484 releases, the three 11-02 cuts) ships a curl
@@ -384,8 +401,11 @@ ssh root@<router> 'LPAC_APDU=at_csim LPAC_APDU_AT_HEX=UPPER \
 
 - **Settle ≥10 s between lpac invocations** (back-to-back sessions on the
   modem tty flake — the channel-open AT-timeout class, hit repeatedly).
+- **Never run lpac in a loop against the AT port** — on a unit that runs
+  wwand, lpac shares it (§5, "ONE reader per AT port"); a loop is how the
+  bench locked its own card for 15 minutes on 2026-12-04.
 - **A failed cheap read with `SW=6A81` or a silent AT port = the channel
-  wedge** — recover BEFORE proceeding (the ladder, §5).
+  wedge** — recover BEFORE proceeding (the ladder, §5; rung 1 first).
 
 ### 2. The purchase (nadanada, no KYC, Lightning)
 
@@ -403,7 +423,10 @@ chain).
 
 ```sh
 lpac profile download -s <smdp> -m <matching-id> -i <imei>
-# the IMEI is readable via: ubus call wwand status | grep imei
+# the IMEI for -i is read on the router: `ubus call wwand status` on a wwand
+# unit; `uqmi -d /dev/cdc-wdm0 --get-imei` ONLY where nothing else holds the
+# device. The provisioner asks the gates first (qmi_owners) — one reader per
+# QMI control device (#970).
 ```
 
 **THE CONSUMPTION RULE**: with this build, failures before
@@ -423,8 +446,18 @@ reboot                            # the enable leaves the modem's USIM session s
 
 ### 5. The recovery ladder (the wedge classes, proven)
 
-1. `AT+CCHC=<n>` — close an orphaned logical channel (the targeted fix;
-   the signature: `AT+CCHO` → plain ERROR while latched)
+1. **Close the leaked channel on the basic channel** — the targeted fix, and
+   the one that needs no uqmi: `AT+CSIM=10,"0070800NN00"` (MANAGE CHANNEL close,
+   `NN` = the channel id, two hex digits). 2026-12-04: after two leaked
+   channels the lines for `03` and `02` were written to the port, and the
+   next session, seconds later, opened channel 2 where every open had failed
+   with `6A81` for 15 minutes. The card's answers to those lines were not
+   captured (the reader competed for the same port), so the recovery is known
+   by what followed, not by a `9000`. `AT+CCHC=<n>` is the same close in AT
+   form where the modem has it; on this modem `AT+CCHO`/`AT+CCHC` are
+   disabled (2026-10-24). **Close only the ids lpac opened** (they are in
+   that run's `[APDU]` trace): a channel someone else holds is not yours to
+   close.
 2. `wwandctl reattach` — QMI detach/re-attach (no full reset)
 3. Router `reboot` — clears the modem's UIM state, NOT the card's channel state
 4. **The SIM slot toggle** — the full recovery: `uci set
@@ -435,6 +468,77 @@ reboot                            # the enable leaves the modem's USIM session s
 The tooling hygiene that prevents the wedge: never `kill -9` an lpac
 session (SIGTERM first — every SIGKILL mid-session risks an orphan);
 the `tmo` tool (conwrt #913) is the right shape for images without `timeout`.
+
+**ONE reader per QMI control device (#970).** Never run `uqmi` on a unit
+where wwand holds `/dev/cdc-wdm0` — not even a "read-only"
+`--uim-get-sim-state`. The driver hands each reply to whichever reader reads
+first, so the probe both loses its own replies (it prints `Failed to connect
+to service`) and takes the daemon's; on 2026-12-04 three such probes most
+likely cost wwand two UIM channel opens, and the eUICC answered `6A81` to
+every MANAGE CHANNEL until rung 4 cleared it. `sh nr7101-esim-gates.sh
+qmi_owners` lists the holders, and every `uqmi` in the gates goes through that
+check. G3's cold re-power is uqmi too: on a wwand unit the documented re-power
+is rung 4, and the provisioner stops before the paid step
+(`NADANADA_SKIP_REPOWER=1` says the toggle was done).
+
+**ONE reader per AT port (#977).** On a unit that runs wwand, lpac is the
+second reader by design: `ubus call wwand status` reports `at_tty:
+/dev/ttyUSB2`, the port lpac opens, and the daemon polls it every 60 s. A
+session that overlaps a poll gets no echo and no answer for its whole
+deadline (`AT command timeout (30000 ms)`: 2 of 65 back-to-back reads at
+5–6 s spacing on 2026-12-04; the next session is always fine). If the starved
+session had already sent its MANAGE CHANNEL open, **it leaks that channel**
+(rung 1): the next session opens one id higher, so the open had reached the
+card while its reply never reached lpac. Two leaks and every open answers
+`6A81`. On such a unit:
+
+- 10–15 s between sessions, and never lpac in a loop — a retry loop, or a
+  watchdog that restarts it.
+- no third reader either: a second lpac, a raw `AT` probe.
+- after a session that starved or was killed: run one cheap read with
+  `LPAC_APDU_DEBUG=1`. A higher channel id than the session before means a
+  leak; rung 1.
+- to see which reply a starved session lost, and whether the daemon's reader
+  took it: `tools/nadanada/at-session-verdict.py` on the session's output
+  (`LPAC_APDU_AT_DEBUG=1`) and a `logread` capture:
+  [Did this card session lose a reply?](nr7101/AT-SESSION-VERDICT.md)
+  (2026-12-05).
+- for a paid download the session is longer than a read, so the chance of
+  overlapping a poll is about its length in seconds over 60. Stop the daemon
+  for the install window (`/etc/init.d/wwand stop`, start it again after;
+  the relay carries the HTTP, so the unit's own uplink is not needed for the
+  install). That is the logical fix, **not live-verified here** — or do not
+  run the paid step on that unit until it is.
+- the daemon's ubus surface has no pause or lock, and there is no passive
+  way to see a poll from outside (`fdinfo` `pos` does not move for the tty;
+  `logread` has no per-poll line). The race-free path is lpac sending APDUs
+  through wwand (`modem_apdu`), which is not built.
+
+**Correction, 2026-12-05: the window is live-verified, and the race is not the
+poll.** Three statements above are superseded by a day of sessions on a unit
+that runs wwand:
+
+- The daemon's reader is registered for the life of its process and reads
+  whenever data arrives on the port. It is not the 60 s poll. Of eight short
+  read sessions run beside it, four lost at least one reply — "the session's
+  length in seconds over 60" understates it. There is no safe moment, and no
+  spacing between sessions that helps.
+- A taken reply IS visible from outside: the daemon logs what it read
+  (`logread | grep 'urc\[at\]: +CSIM'`). Count those lines before and after a
+  session; a difference of one or more means a reply was taken.
+- The daemon-stop window is live-verified, six times in one day — for a
+  delete, a notification delivery and a full download. Arm the restart first
+  (`setsid sh -c 'sleep 240; /etc/init.d/wwand start' &`, and cancel it by
+  its PID afterwards), `/etc/init.d/wwand stop`; the port is free within 4 s
+  and a card session runs clean in about a second; `/etc/init.d/wwand start`;
+  the line is back within 5 s. The card keeps its state across the stop and
+  start (same profiles, same states, same notification queue).
+
+The gates enforce it now. `sh nr7101-esim-gates.sh at_owners` prints `free`,
+`held` or `unknown` and names the holder; every `lpac` in the gates — and
+`run_all`, before its first card read — stops while the port is held, with no
+override. The provisioner asks the same question before its first card read
+and keeps the answer in its evidence directory (`at-owners.txt`).
 
 ### The line's real capacity (2026-11-30, measured)
 
@@ -449,8 +553,11 @@ MTU 1388 (the QMAP overhead).
 
 ### Where the evidence lives (all public)
 
-- conwrt #919 (the unblock thread), #896 (the cancel-semantics
-  reconciliation), #912 (the wedge classes + the recovery ladder), #866/
+- conwrt #919 (the unblock thread; the 2026-12-04 corrections comment),
+  #896 (the cancel-semantics reconciliation), #912 (the wedge classes + the
+  recovery ladder; its "card/session-state wedge" reading of `6985` is
+  withdrawn, see `nr7101/OFFLINE-BPP-REPLAY.md`), #970 and #977 (one reader
+  per control device: QMI and AT), #866/
   #865/#862 (the lpac bug closures), #921 (the mbedTLS/ECDSA species
   finding), #923 (the ubus IMEI path)
 - The fork's release notes (this build's exact contents)
@@ -476,3 +583,167 @@ modem family (the QMAP/rmnet offload bypasses them; wwand's context monitor
 latches its netdev fallback — see its source comments). Do not build an
 accounting flow on them; the QMAP parent (B′) is the closest-to-modem ledger
 that counts.
+
+## The daemon-stop window as a command (`tools/nadanada/wwand-window.sh`, 2026-12-05)
+
+This supersedes two things in §5: the advice to "stop the daemon for the
+install window … **not live-verified here**", and the hand-run form of the
+recipe (`setsid sh -c 'sleep 240; /etc/init.d/wwand start' &`, cancelled by
+its PID). Both are true as far as they go. The window is live-verified, and
+the script is the same recipe with the parts a hand-run leaves to memory
+made into checks.
+
+Nothing is installed on the unit. The script is streamed, one command per
+ssh call:
+
+```
+ssh root@<unit> 'sh -s -- open X1 480'  < tools/nadanada/wwand-window.sh
+#   the card session, inside the window (a relay on the LAN carries its HTTP)
+ssh root@<unit> 'sh -s -- close X1'     < tools/nadanada/wwand-window.sh
+```
+
+- **`open <tag> <240|480|600>`** arms a deadman first — a process group of
+  its own that runs `/etc/init.d/wwand start` when the limit passes — and
+  stops the daemon only once everything it checks holds: every modem READY,
+  every context CONNECTED, the port it watches being the daemon's own
+  `at_tty`, and the port held by the daemon and nothing else. The cellular
+  line is down from here.
+- **`close <tag>`** starts the daemon and ends only when it has proven three
+  things: every modem READY, the same contexts CONNECTED as before the
+  window, and the port held by the daemon and nothing else. Then, and only
+  then, is the deadman cancelled — as a process group, and its group proven
+  empty.
+- **`status [<tag>]`** reads only: the window file, the modem, the line, who
+  holds the port, and the deadman: `armed`, `fired` or `gone`.
+
+What it refuses, and why each refusal is the safe side:
+
+| Situation | What it does |
+|---|---|
+| A session still holds the port at `close` | Starts nothing, names the holder, leaves the deadman armed: the daemon comes back by itself when the limit passes |
+| A second `open` while a window is open | Refuses |
+| The line is down, or a modem is not READY, at `open` | Refuses: `close` could not prove the line came back |
+| Someone other than the daemon holds the port | Refuses and names it; stops nothing |
+| The holder scan sees no file descriptor at all | Refuses: unknown is never free |
+| The daemon does not let go of the port within 45 s | Starts it again; cancels the deadman only once the daemon holds the port |
+| The line is not back at `close` | Fails, keeps the window file, leaves the deadman armed |
+| The deadman had already fired | Says so, also while its start is still running: a session that ran under the restarted daemon may have lost replies — check its result before trusting it |
+
+What it costs: about 10 s of line down when nothing else happens in between
+(the port is free when `stop` returns; the daemon is READY 5 s after
+`start`, the line a second later — NR7101, 2026-12-05). The card keeps its
+state across the stop and the start. The LAN is not affected, and management
+over it keeps working inside the window. A session that needs the unit's own
+uplink does not fit in the window; one that talks to a relay on the LAN does.
+
+Limits to know. One window at a time. The limit is one of three fixed
+values, so that a typo cannot choose one shorter than the session. The
+window file, the deadman's pid file and the log (`/tmp/wwand-window.*`) live
+in RAM: a reboot clears them, and starts the daemon as it always does. The
+script watches one AT port (`NADANADA_AT_DEVICE`, `/dev/ttyUSB2` by default)
+and refuses when it is not the daemon's `at_tty`: a modem whose port is
+elsewhere needs the variable set.
+
+Why the deadman is a process group, and other things the unit taught
+(the tests pin each):
+
+- On the unit a deadman is two processes, a shell and its `sleep`. Killing
+  the shell by PID, which is all a hand-run recipe does, leaves the sleep.
+- BusyBox's builtin `kill` refuses `--` in `kill -TERM -- -PGID` ("invalid
+  number") and leaves the group alone; dash refuses it too. The form that
+  works on BusyBox ash, dash and bash is `kill -TERM -PGID`.
+- ash runs the last command of a `sh -c` string by exec-ing it. A deadman
+  body that ends in the sleep, or in the init script, stops being a shell,
+  and its command line — the marker that tells it from any later process
+  with the same pid — is gone. The body ends in a builtin.
+- `sh` reads its script from stdin here, so nothing in the script may read
+  stdin: every external command gets `</dev/null`.
+- A scan for `/usr/sbin/wwand` over `/proc/*/cmdline` finds itself under
+  ash: the pattern is on the grep's own command line, and the grep's own
+  entry is among the files it reads. Written `[/]usr/sbin/wwand`, the
+  pattern does not match its own text.
+- `jsonfilter` takes `@.modems[*].state` and the other wildcard forms on
+  this unit; BusyBox `sleep` takes whole seconds only.
+- "Fired" is a fact the deadman writes into the window file when its limit
+  passes, and `close` and `status` read it from there. The first version
+  concluded it from the deadman being gone plus a line in the log, so a
+  close that arrived while the deadman was still running its start was told
+  "cancelled", without the warning. CI taught that one, with a flaky test on
+  a runner slower than the host the suite was written on.
+
+How it was verified. A hardware-free suite (`tests/test_wwand_window.py`)
+runs the real script against a fake unit — stub `ubus`, `jsonfilter`, init
+script and `sleep`, a fake `/proc` — under `sh`, and where the shell matters
+under `busybox sh`, which is the unit's shell family. The deadman in those
+tests is a real process group on the host. On a unit that runs wwand
+(2026-12-05) two cycles ran with no card command inside: a plain
+`open`/`close`, and one where the daemon was started by hand before `close`.
+Both were read back independently of the tool's own words: the new daemon
+the sole holder of the AT port, modem READY, context CONNECTED, no process
+of the deadman left, the line passing traffic. A third cycle let the deadman
+fire for real (limit 240 s, nothing inside the window): it started the daemon
+by itself, `status` said `deadman=fired`, and `close` took the path it takes
+when the daemon is already back. Read back the same way. The refusal paths
+have the suite for evidence, not the unit.
+
+Relationship to the gates (#987): `at_owners` answers the same question this
+script asks before it stops anything — who holds the port — and the gates
+refuse lpac beside a holder. This script is how the holder is moved out of
+the way for a session, and moved back.
+
+## The unit's read-back as one command (`tools/nadanada/wwand-doctor.sh`, 2026-12-06)
+
+What it is. The read-back list a session ends with — is the daemon back,
+does it hold the port, is the modem READY and registered, is the context
+CONNECTED with an address, a default route and DNS, did a reply get taken,
+is a window left open — as one command. It is read-only by construction:
+without `--probe` it sends nothing through the line and writes nothing
+anywhere. It is not installed on the unit; it is streamed, as the gates are:
+
+```
+ssh root@<unit> 'sh -s -- --now '"$(date +%s)" < tools/nadanada/wwand-doctor.sh
+```
+
+What it prints. One line per finding, `[doctor] PASS|WARN|FAIL|UNKNOWN|NOTE`,
+then a `VERDICT` line. The notes are the facts a reader wants without being
+findings (uptime, the address sitting on the l3 device, the log buffer's
+span, lines in the log that look alarming and are not). The exit code is the
+verdict for a script: `0` normal, `1` something failed, `2` nothing failed
+but something could not be examined, `3` warnings only, `4` usage.
+
+Options:
+
+- `--probe` — opt-in traffic: three pings to a public address through the
+  line's own device and one DNS lookup through the line's own resolver.
+  A ping lost while names resolve is a warning, not a failure: some networks
+  answer no ping. The gateway is not pinged — on the network this unit is on
+  the gateway and the resolver answer no ping while everything else passes
+  (the first `--probe` run said "nothing passes" while a name resolved).
+- `--full` — no mask. For the operator's eyes only.
+- `--now <epoch of the host>` — lets the script judge the unit's clock: the
+  log's stamps are read against it, and a unit that is off by minutes makes
+  a session's evidence hard to line up.
+
+What it never prints. The EID, ICCIDs, the IMEI, a holder's command line
+(a reader's command line can carry an activation code), a line of the log.
+Addresses are masked unless `--full`. The card is reported as a count of
+profiles and the provider of the enabled one.
+
+What it said on the unit (2026-12-05, read-only, no card command): every
+check passed but two warnings — the daemon's own config checker reporting
+two options in its config that it ignores (dead lines: they do nothing,
+and are worth removing in a window). With `--probe`, the resolver answered
+and the public address answered three of three.
+
+How it was verified. `tests/test_wwand_doctor.py` runs the real script
+against a fake unit (stub `ubus`, `jsonfilter` with the semantics read on the
+unit, `logread`, `ip`, `ping`, `nslookup`, a fixed clock, a fake `/proc`),
+streams it exactly as `ssh … 'sh -s'` does, and pins three things on the
+output: the call set without `--probe` is exactly the read calls, nothing
+is written, and the default output names nothing that identifies the unit
+or its card. Thirty-two changes to the script — the mask off, a FAIL that
+exits 0, a window file ignored, a blind scan that passes — each turn at
+least one pin red. On Ubuntu, `busybox sh` runs its own applets for any
+applet name whatever `PATH` says, so the suite runs under `dash` and
+compares the lines that read no applet with what `ash` says; the unit runs
+are the evidence for the rest.

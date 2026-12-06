@@ -1,0 +1,32 @@
+---
+# Inventory for the NR7101 eSIM play.
+#
+# NO UNIT IDENTIFIERS BELONG IN THIS FILE. Per conwrt's AGENTS.md, full MACs,
+# serials and bench addresses are operator-private and must never land in this
+# repo. Keep the real values in your own private inventory and point at it with
+# -i, or override ansible_host on the command line.
+#
+#   ansible-playbook -i inventory/nr7101.yml ansible/playbooks/nr7101-esim.yml \
+#     -e ansible_host=192.0.2.10
+#
+# 192.0.2.0/24 is TEST-NET-1 (RFC 5737) — a placeholder that cannot collide with
+# a real network. Replace it in your private inventory, not here.
+
+all:
+  children:
+    nr7101:
+      hosts:
+        nr7101-placeholder:
+          ansible_host: 192.0.2.10
+          ansible_user: root
+          ansible_connection: ssh
+          # OpenWrt's dropbear has no sftp-server, so pipelining/ssh-transfer
+          # mechanisms that assume SFTP are off. The role transfers files with
+          # `scp -O` (the legacy protocol, which dropbear does support) and
+          # passes these common args to it explicitly.
+          # To use a non-22 port or a dedicated key, set ansible_port /
+          # ansible_ssh_private_key_file here; the role forwards both to scp.
+          ansible_ssh_common_args: >-
+            -o StrictHostKeyChecking=accept-new
+            -o UserKnownHostsFile=~/.ssh/known_hosts_nr7101
+            -o ConnectTimeout=10
