@@ -14,15 +14,15 @@ help: ## Show this help
 lint: ## Run ruff, severity-gated shellcheck (when installed), and shell syntax checks
 	@echo "Running ruff..."
 	@ruff check scripts tests
-	@echo "Running shellcheck (severity=error) over scripts/ + recipes/ + tests/smoke.sh..."
+	@echo "Running shellcheck (severity=error) over scripts/ + recipes/ + tests/smoke.sh + tools/nadanada/..."
 	@if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck --severity=error $(SCRIPTS_DIR)/*.sh $(SCRIPTS_DIR)/lib/*.sh $(SCRIPTS_DIR)/conwrt-lite/lib/*.sh recipes/*/*.sh recipes/*/*/*.sh tests/smoke.sh 2>/dev/null \
+		shellcheck --severity=error $(SCRIPTS_DIR)/*.sh $(SCRIPTS_DIR)/lib/*.sh $(SCRIPTS_DIR)/conwrt-lite/lib/*.sh recipes/*/*.sh recipes/*/*/*.sh tests/smoke.sh tools/nadanada/*.sh 2>/dev/null \
 			|| { echo "FAIL: shellcheck findings at severity=error (see above)"; exit 1; }; \
 		echo "  OK: no severity=error findings"; \
 	else \
 		echo "  SKIP: shellcheck not installed (CI installs it; local boxes may not have it)"; \
 	fi
-	@echo "Linting shell scripts..."
+	@echo "Linting shell scripts (scripts/ with bash -n; tools/nadanada/ with the shell each one names)..."
 	@FAIL=0; \
 	for f in $(SCRIPTS_DIR)/*.sh $(SCRIPTS_DIR)/lib/*.sh; do \
 		if [ -f "$$f" ]; then \
@@ -32,6 +32,15 @@ lint: ## Run ruff, severity-gated shellcheck (when installed), and shell syntax 
 			else \
 				echo "  OK: $$f"; \
 			fi; \
+		fi; \
+	done; \
+	for f in tools/nadanada/*.sh; do \
+		case "$$(head -n 1 "$$f")" in *bash*) sh=bash ;; *) sh=sh ;; esac; \
+		if ! "$$sh" -n "$$f"; then \
+			echo "FAIL: $$f ($$sh -n)"; \
+			FAIL=1; \
+		else \
+			echo "  OK: $$f ($$sh -n)"; \
 		fi; \
 	done; \
 	if [ "$$FAIL" -ne 0 ]; then exit 1; fi
