@@ -16,6 +16,10 @@ and pin the restore contract on EVERY exit route:
 Plus the free_tty invariants the 2026-09-23 fix established: the
 column-0 [^#]* match actually comments the getty line, and the inittab
 backup is taken exactly once (idempotent across bridge restarts).
+
+And what the stand-in for PID 1 must be (#991): started with the default
+SIGHUP disposition, whatever this test run inherited, so that the HUP
+free_tty sends always reaches it.
 """
 from __future__ import annotations
 
@@ -33,6 +37,21 @@ from conwrt_serial_bridge import REMOTE_SH  # type: ignore[import-not-found]
 
 GETTY_DEV = "ttyMSM0"
 UNRELATED_LINE = "::sysinit:/etc/init.d/rcS S boot"
+
+
+def _spawn_init_stand_in() -> subprocess.Popen:
+    """A process we own standing in for PID 1 (the HUP target of free_tty).
+
+    Started with the default SIGHUP disposition, whatever this test run
+    inherited. `nohup` starts pytest with SIGHUP ignored; an ignored
+    disposition crosses fork and exec; and a stand-in that ignores SIGHUP
+    survives the `kill -HUP` free_tty sends. That was a red in this file for
+    anyone who ran the suite detached with nohup (conwrt#991).
+    """
+    return subprocess.Popen(
+        ["sleep", "300"],
+        preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_DFL),
+    )
 
 
 class FakeEnv:
