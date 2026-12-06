@@ -96,7 +96,7 @@ higher channel id than the session before means a leak").
 
 | Exit | Meaning |
 |---|---|
-| 0 | Every command of every session was answered, or lpac sent no AT command at all |
+| 0 | Every command of every session was answered, or lpac sent no AT command at all. A command the modem answered with an error is answered: the report names it |
 | 1 | At least one command got no reply. With debug lines: the report names each one. Without: it says how many |
 | 2 | Cannot say. No AT_DEBUG line and no timeout (lpac ran without the debug switch), the input ends inside a command, or there is no lpac session in the input |
 | 3 | Usage or input error: an unknown option, a `--start` without a zone, a file that cannot be read |
@@ -133,13 +133,65 @@ answer, `OK`. So a starved command has **no RX line at all**: the report says
 When lines do reach lpac without ending the command, the loss is of another
 kind, and the report shows what it read:
 
-- `lpac saw: +CME ERROR: 0` — the modem answered with an error the driver
-  does not treat as an end. The command runs to its deadline.
+- `lpac saw: +CME ERROR: 0` — the modem said no. Since 2026-12-06 that is
+  read as an answer, not as a loss: the next section.
 - `[shifted]` — the reply this command "got" was the late answer to an
   earlier one: it arrived before this command's own echo, or with no echo at
   all, or two `+CSIM` lines came for one command. lpac takes the first
   `+CSIM` line it sees, so the result it reports for this command may be
   another command's answer. The flag is raised only on a modem that echoes.
+
+## The modem's final result (2026-12-06)
+
+`+CME ERROR: <n>` and `+CMS ERROR: <n>` are how the modem says no. They are
+final results, as `ERROR` is (ETSI TS 127 007). lpac's AT driver did not
+treat them as an end (Amperstrand/lpac#24): it took the line for data, and
+the command ran to its deadline.
+
+Until 2026-12-06 this tool read that trace as a lost reply: `NO REPLY
+within 10000 ms (1 line reached it, none ended the command)`, exit 1. That
+reading sent people to look for a starved port. Nothing was lost. The
+modem answered, and it said no. The command is now reported as answered
+with a modem error, exit 0.
+
+The same fake-modem run (no card seated, the driver's deadline 10 s)
+through a driver built before the fix, as the tool prints it:
+
+```
+   commands 3: answered 3, timed out 0, with a modem error 1
+     #1       +0.50ms  AT -> OK
+     #2       +0.73ms  AT+CSIM=? -> OK
+     #3      +0.89ms  MANAGE CHANNEL open -> MODEM ERROR +CME ERROR: 0   (the driver read it and waited 10000 ms to its deadline)
+          lpac saw: +CME ERROR: 0
+   channels: opened none, closed none -> unknown: the modem refused an open (+CME ERROR: 0), so lpac never learned its number
+   VERDICT clean: every command was answered, 1 with a modem error (+CME ERROR: 0); channel state: unknown: the modem refused an open (+CME ERROR: 0), so lpac never learned its number
+```
+
+That is what r3 and r4 do. Both were built from a78a498, which is what
+the production unit runs today (the binary says
+`2.3.0.r489.a78a498712fa`). The line's tip before the fix, b790592, carries
+the same AT driver source. From 568ca9e on the driver ends the command on
+the line and prints `AT final result: +CME ERROR: 0`. The report is the
+same without the brackets, and nothing is waited for. Measured on the
+bundles themselves, mipsel under qemu-user against the fake modem: r4 exits
+after 10.02 s, a bundle built from 568ca9e after 0.02 s.
+
+- `MODEM ERROR +CME ERROR: 0` is the line the modem gave, where the answer
+  was to be. What a code means is the modem's to say. `+CME ERROR: 0` on
+  every command that opens or uses a channel is what this modem family does
+  with no card seated.
+- `the driver read it and waited N ms to its deadline` means an older
+  driver. It is the delay the fix takes out, not a fault of the port.
+- Channel state `unknown: the modem refused an open`: no channel number
+  came back, so whether a channel is open is not known. The state was
+  reported as `unknown: an open got no reply`, which is not what happened.
+- `clean` and exit 0 answer this tool's one question: no reply was lost.
+  The session still failed. lpac's own result line (`code -1 (euicc_init)`)
+  and the modem error are the next things to read.
+
+A lost reply and a refused command can share one session. Each is reported
+as what it is, `NO REPLY` for the first and `MODEM ERROR` for the second,
+and the exit is 1 if anything was lost.
 
 ## The daemon's log, and `--start`
 
@@ -196,7 +248,8 @@ a 3 s wait, in a session whose SELECT had starved right before it.
 
 Not counted: five runs of 2026-12-04 on a unit with no card seated. There
 the modem answered the open with `+CME ERROR: 0` and lpac's driver ran on to
-its deadline (conwrt#967). Lines reached lpac; nothing was lost.
+its deadline (conwrt#967). Lines reached lpac; nothing was lost. (Read as
+an answer since 2026-12-06: "The modem's final result", above.)
 
 So seven of the nine losses came in the first 15 ms, among the first four
 commands of the session, and two came later: each the first GET RESPONSE of
@@ -216,7 +269,10 @@ input, the exit statuses, the placement through `--start`, and that the
 output never carries the subcommand's arguments. Eleven deliberate defects
 (one reading changed at a time: the stamp as a decimal fraction, a reply
 looked for two bytes early, an unfinished command read as clean, and so on)
-each turn at least one test red.
+each turn at least one test red. The reading of 2026-12-06 was made the
+same way: its eleven tests are red on the tool as it was (nine fail; two
+pin what must not change), and one existing test changed its reading with
+it, which its PR says.
 
 On the unit's own sessions, read by hand before the tool existed, the tool's
 reading equals the hand's: the healthy `profile list` (10 commands answered,
@@ -266,10 +322,15 @@ chain runs on the host, with no unit and no network:
 Read on 2026-12-06 on the host (fork a78a498, the driver's deadline 10 s):
 
 - `--no-card`: the fake answers the MANAGE CHANNEL open with `+CME ERROR: 0`
-  at once, and the driver still runs to its deadline. The report: `MANAGE
-  CHANNEL open -> NO REPLY within 10000 ms`, `lpac saw: +CME ERROR: 0`, exit
-  1. That is #967 on a host, in ten seconds. The fork's stock `at` driver
-  (`AT+CCHO`) does the same; its commands are read, but as `AT command`.
+  at once. On a driver built before Amperstrand/lpac#24 (a78a498: r3 and
+  r4; b790592: the line's tip before the fix, same driver source) the
+  command still runs to its deadline: ten seconds, and the
+  report is `MANAGE CHANNEL open -> MODEM ERROR +CME ERROR: 0 (the driver
+  read it and waited 10000 ms to its deadline)`, exit 0. Until 2026-12-06
+  that was `NO REPLY within 10000 ms`, exit 1: #967 read as a loss, which
+  it is not. On a driver built from 568ca9e on it ends at once. The fork's
+  stock `at` driver (`AT+CCHO`) behaves the same way; its commands are
+  read, but as `AT command`.
 - `--drop '#4'`: `SELECT ISD-R -> NO REPLY within ... (no line reached
   lpac)`, exit 1.
 - the card as the fake has it (STORE DATA answered `6D00`): six commands
@@ -288,6 +349,9 @@ debug lines once the port is gone — and its `chip info` frees an uninitialised
 struct after a failed `es10c_get_eid` (SIGSEGV, rc 139). Neither is in the
 fork's current code.
 
-`tests/test_fake_modem.py` pins the fake with a stand-in peer; the two runs
-with the real driver are by hand:
+`tests/test_fake_modem.py` pins the fake with a stand-in peer. The runs with
+the real driver need an lpac built from the fork:
 `LPAC_BIN=<build>/src/lpac python3 -m pytest tests/test_fake_modem.py -k lpac`.
+The `+CME ERROR` one holds each generation of driver to its own facts, so
+run it with both builds: before the fix it takes the waited branch, from
+568ca9e on the at-once branch.

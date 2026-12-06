@@ -2,7 +2,8 @@
 """fake_modem.py — a modem's AT port on the host, for the tests a unit cannot sit still for.
 
 Why. The faults this tooling is written around are faults of an AT port: a
-final result the driver does not treat as an end (#967), a reply the modem
+final result that a driver built before Amperstrand/lpac#24 does not treat
+as an end (#967), a reply the modem
 gives to someone else (#977), a reply that comes late or not at all (#994).
 Each was read on a unit, and a unit is a poor harness: it is one specimen,
 it is in production, and a fault has to be waited for. This is the port
