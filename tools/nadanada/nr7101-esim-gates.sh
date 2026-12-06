@@ -259,12 +259,14 @@ gate_transport() {
 # So: assert code:0 (the read worked) and record the profile count separately.
 gate_card_readable() {
   lpac_settle
-  out="$(lpac_stable lpac profile list 2>&1 | tail -1)"
+  out="$(lpac_stable lpac profile list 2>&1 | tail -2)"
   case "$out" in
     *'"code":0'*) : ;;
     *) fail "profile list: $out"; return 1 ;;
   esac
-  n="$(printf '%s' "$out" | grep -o '"iccid"' | grep -c . || true)"
+  # The count is read from the reply's JSON line, wherever it sits among the
+  # two kept: the other is kept for a failure's sake.
+  n="$(printf '%s\n' "$out" | grep '"code":0' | grep -o '"iccid"' | grep -c . || true)"
   pass "profile list code:0, ${n:-0} profile(s) installed"
 }
 
@@ -275,7 +277,7 @@ gate_card_readable() {
 # without it lpac delivers but leaves the entries on the card).
 gate_notifications() {
   lpac_settle
-  out="$(lpac_stable lpac notification list 2>&1 | tail -1)"
+  out="$(lpac_stable lpac notification list 2>&1 | tail -2)"
   case "$out" in
     *'"code":0'*) pass "notification list code:0" ;;
     *) fail "notification list: $out"; return 1 ;;
@@ -418,15 +420,23 @@ at_owners() {
   return 0
 }
 
+# The tail of the last line of both AT refusals. "Stop the holder, armed
+# first" is a recipe whose arming is left to whoever reads it: on a unit that
+# runs wwand one command is that recipe (the playbook: "The daemon-stop window
+# as a command"). It shares that line on purpose — see at_check.
+AT_WINDOW_WAY=' — on a unit that runs wwand that is one command: tools/nadanada/wwand-window.sh (open <tag> 480 before the session, close <tag> after it)'
+
 # 0 when lpac may open the port. Otherwise prints why, under the verdict word
 # $1, and returns 1.
 at_check() {
   holders="$(dev_holders "$APDU_DEV")"; rc=$?
   [ "$rc" -eq 0 ] && [ -z "$holders" ] && return 0
   if [ "$rc" -eq 0 ]; then
-    # The first holder shares the headline's line: callers keep the tail of a
-    # reply (two lines is common), and a refusal that loses its own headline
-    # reads as an unnamed failure. Further holders follow indented.
+    # The first holder shares the headline's line, and the refusal is two
+    # lines and no more: every gate keeps the tail of lpac's reply, two lines,
+    # and a refusal that loses its own headline reads as an unnamed failure
+    # (one that kept one line showed the law with nobody named, 2026-12-06).
+    # Further holders follow indented.
     first="$(printf '%s\n' "$holders" | head -1)"
     rest="$(printf '%s\n' "$holders" | sed 1d)"
     printf '[gate] %s  lpac not run — %s is held by another reader: %s\n' "$1" "$APDU_DEV" "$first"
@@ -434,7 +444,7 @@ at_check() {
   else
     printf '[gate] %s  lpac not run — %s; the state of %s is unknown\n' "$1" "$holders" "$APDU_DEV"
   fi
-  say "one reader per AT port: two readers take each other's replies (conwrt#977). Stop the holder for the session, its restart armed first, and start it again afterwards"
+  say "one reader per AT port: two readers take each other's replies (conwrt#977). Stop the holder for the session, its restart armed first, and start it again afterwards$AT_WINDOW_WAY"
   return 1
 }
 
@@ -450,7 +460,7 @@ gate_at_port() {
     printf '[gate] FAIL  AT port %s is held by another reader:\n' "$APDU_DEV"
     printf '%s\n' "$holders" | sed 's/^/[gate]       /'
     say "one reader per AT port: two readers take each other's replies — 4 of 8 sessions lost one beside a daemon on 2026-12-05 (conwrt#977)"
-    say "stop the holder for the session, its restart armed first, and start it again afterwards"
+    say "stop the holder for the session, its restart armed first, and start it again afterwards$AT_WINDOW_WAY"
     return 1
   fi
   pass "AT port $APDU_DEV is free: every card read below is its only reader"
@@ -664,7 +674,7 @@ uqmi is refused while another process holds WDM_DEV (one reader per control
 device, conwrt#970), and lpac while another process holds APDU_DEV (one reader
 per AT port, conwrt#977). There is no override for either: stop the holder.
 On a wwand unit that means stopping the daemon for the session, with its
-restart armed first.
+restart armed first: tools/nadanada/wwand-window.sh is that as one command.
 
 Env: LPAC_HOME LPAC_BIN APDU_DEV WDM_DEV PROC_ROOT SIM_SLOT REPOWER_SECS
      LPAC_SHA256_EXPECTED TRUE_BIN
