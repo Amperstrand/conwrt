@@ -10,7 +10,8 @@
 #
 # How to run: streamed, never installed. From the host:
 #   ssh root@<unit> 'sh -s -- --now '"$(date +%s)" < tools/nadanada/wwand-doctor.sh
-# With --probe it sends traffic through the line as well (opt-in).
+# With --probe it sends traffic through the line as well (opt-in): three pings
+# to a public address and one DNS lookup.
 #
 # What it never does. No AT command, no uqmi, no lpac, no card command, and it
 # writes nothing on the unit. It asks the daemon for `status` and netifd for
@@ -38,8 +39,9 @@
 # Env: NADANADA_AT_DEVICE (the AT port watched, default /dev/ttyUSB2),
 # WWAND_INIT (default /etc/init.d/wwand), WINDOW_STATE_DIR (default /tmp),
 # DOCTOR_GATES (default /usr/libexec/nr7101-esim-gates.sh),
-# DOCTOR_PROBE_NAME (default example.com), PROC_ROOT (where other processes
-# are looked up; the tests pass a fake tree).
+# DOCTOR_PROBE_NAME (default example.com), DOCTOR_PING_TARGET (default
+# 9.9.9.9), PROC_ROOT (where other processes are looked up; the tests pass a
+# fake tree).
 
 set -u
 
@@ -49,7 +51,7 @@ INIT="${WWAND_INIT:-/etc/init.d/wwand}"
 AT_DEV="${NADANADA_AT_DEVICE:-/dev/ttyUSB2}"
 GATES="${DOCTOR_GATES:-/usr/libexec/nr7101-esim-gates.sh}"
 PROBE_NAME="${DOCTOR_PROBE_NAME:-example.com}"
-MARK="wwand-window-deadman"
+PROBE_TARGET="${DOCTOR_PING_TARGET:-9.9.9.9}"
 STATE="$STATE_DIR/wwand-window.state"
 PIDF="$STATE_DIR/wwand-window.deadman"
 WLOG="$STATE_DIR/wwand-window.log"
@@ -58,6 +60,7 @@ SLOP=2
 PROBE=0
 FULL=0
 NOW=""
+NOW_GIVEN=0
 FAILS=0
 WARNS=0
 UNKNOWNS=0
@@ -68,7 +71,8 @@ DPIDS=""
 usage() {
   cat <<'U'
 usage: wwand-doctor.sh [--probe] [--full] [--now <epoch of the host>]
-  --probe      also send traffic through the line: 3 pings and one DNS lookup
+  --probe      also send traffic through the line: 3 pings to a public address
+               and one DNS lookup through the line's own resolver
   --full       print addresses too (the default prints counts: the output is
                meant to be pasteable)
   --now EPOCH  the host's time when ssh started; the unit's clock is compared
@@ -78,12 +82,14 @@ U
 }
 
 # ------------------------------------------------------------------ output
-# The one way out. Unless --full, a mask runs over every line: addresses,
-# then runs of hex and of digits long enough to be an EID, an IMEI or an ICCID.
+# The one way out. Unless --full, a mask runs over every line: an activation
+# code, an address, then any run of twelve or more hex digits — which is an
+# EID, an IMEI or an ICCID whatever letters it has. (Hex before digits: run
+# the digit rule first and an EID's digit stretch is eaten out of its middle.)
 mask() {
   if [ "$FULL" = 1 ]; then cat; return 0; fi
-  sed -E -e 's/([0-9]{1,3}\.){3}[0-9]{1,3}/<addr>/g' -e 's/[0-9a-fA-F]{12,}/<hex>/g' \
-         -e 's/[0-9]{8,}/<n>/g'
+  sed -E -e 's#LPA:[0-9][^ ]*#<activation-code>#g' -e 's/([0-9]{1,3}\.){3}[0-9]{1,3}/<addr>/g' \
+         -e 's/[0-9a-fA-F]{12,}/<id>/g'
 }
 emit() { # level text
   printf '[doctor] %-7s %s\n' "$1" "$2" | mask
@@ -145,9 +151,12 @@ daemon_pids() {
   return 0
 }
 
-# Every process whose command line says it is a window's deadman.
+# Every process whose command line says it is a window's deadman. The
+# pattern is written out with its first letter in a bracket: the bracket
+# replaces that letter, it does not go before it ("[w]" + the mark would ask
+# for "www"; seen as a deadman that was alive and not found).
 live_deadmen() {
-  grep -l -- "[w]$MARK" "$PROC_ROOT"/[0-9]*/cmdline 2>/dev/null \
+  grep -l -- '[w]wand-window-deadman' "$PROC_ROOT"/[0-9]*/cmdline 2>/dev/null \
     | sed -n 's=^.*/\([0-9][0-9]*\)/cmdline$=\1=p'
   return 0
 }
@@ -230,7 +239,7 @@ check_port() {
     others="$(others_from "$h")"
     if [ -n "$others" ]; then
       bad "port $dev has a reader that is not the daemon: $(echo $others). One reader per AT port — two readers take each other's replies (conwrt#977). Stop that reader; to stop the daemon for a session, use tools/nadanada/wwand-window.sh"
-      note "holders of $dev: $(echo $h | tr '\n' ';')"
+      printf '%s\n' "$h" | while IFS= read -r one; do note "holder of $dev: $one"; done
     elif [ -z "$h" ]; then
       if [ -n "$DPIDS" ]; then
         warn "nobody holds $dev while the daemon is up: it holds no descriptor on the port, so it is not managing this modem"
@@ -266,9 +275,7 @@ check_modems() {
     roam="$(field_of "$q.registration.roaming")"
     rat="$(field_of "$q.rat")"
     dp="$(field_of "$q.datapath")"
-    mcc="$(field_of "$q.registration.plmn.mcc")"; mnc="$(field_of "$q.registration.plmn.mnc")"
     net="$(field_of "$q.registration.plmn.description")"
-    [ -n "$mcc" ] && net="$net $mcc/${mnc:-?}"
     line="modem $m: ${st:-no state}, ${rat:-rat ?}, datapath ${dp:-?}, registration ${reg:-?}${roam:+, roaming $roam}${net:+, network $net}"
     if [ "$st" != READY ]; then bad "$line. A modem that is not READY has no line; the daemon's own recovery climbs for it — if the state stays, power-cycle the modem"
     elif [ "$reg" = 1 ]; then ok "$line"
@@ -289,10 +296,9 @@ check_line() {
     st="$(field_of "$q.state")"
     l3="$(field_of "$q.l3_device")"
     err="$(field_of "$q.last_error")"
-    mtu="$(field_of "$q.ipv4.mtu")"
     fam="ipv4"; [ -n "$(field_of "$q.ipv6")" ] && fam="ipv4+ipv6"
     if [ "$st" = CONNECTED ]; then
-      ok "line: context $if CONNECTED (l3_device ${l3:-?}, $fam${mtu:+, mtu $mtu})"
+      ok "line: context $if CONNECTED (l3_device ${l3:-?}, $fam)"
     else
       bad "line: context $if is ${st:-in an unknown state} (l3_device ${l3:-?})${err:+; last_error: $err}. It comes back by itself once the modem is READY and registered; if it does not: $INIT restart"
     fi
@@ -316,8 +322,9 @@ check_netifd() {
     [ -n "$dev" ] || dev="$if"
     if [ "$up" = true ]; then ok "netifd $if up for $(dur "$(nf '@.uptime')") (proto ${proto:-?}, l3_device $dev)"
     else bad "netifd $if is down (proto ${proto:-?}), and its context is CONNECTED"; fi
+    dp="$(field_of "@.modems[\"$(field_of "@.contexts[\"$if\"].modem")\"].datapath")"
     if [ "$dev" != "$if" ]; then
-      note "the address sits on $dev (l3_device), not on $if: the normal shape of a rmnet datapath, not a fault"
+      note "the address sits on $dev (l3_device), not on $if: the normal shape of a ${dp:-?} datapath, not a fault"
     fi
     # The address itself only under --full (the first one): one line per address.
     addrs="$(ip -4 -o addr show dev "$dev" </dev/null 2>/dev/null | grep ' inet ' | sed -n 's/^.* inet \([^ ]*\) .*$/\1/p')"
@@ -351,11 +358,11 @@ check_health() {
   for m in $NAMES; do
     q="@.modems[\"$m\"]"
     qe="$(field_of "$q.qmi_errors")"; pe="$(field_of "$q.proto_errors")"
-    fr="$(field_of "$q.recovery.fired")"; at="$(field_of "$q.recovery.attempts")"
+    fr="$(field_of "$q.recovery.fired")"
     if [ "${qe:-0}" = 0 ] && [ "${pe:-0}" = 0 ] && [ "${fr:-0}" = 0 ]; then
       ok "modem $m: no protocol error and no recovery since the daemon started"
     else
-      warn "modem $m, since the daemon started: qmi_errors ${qe:-?}, proto_errors ${pe:-?}, recovery fired ${fr:-?} (attempt ${at:-?}). A rung that fired means the modem went away once; count on it happening again"
+      warn "modem $m, since the daemon started: qmi_errors ${qe:-?}, proto_errors ${pe:-?}, recovery fired ${fr:-?}. A rung that fired means the modem went away once; count on it happening again"
     fi
     i=0
     while [ -n "$(field_of "$q.config_warnings[$i].severity")" ]; do
@@ -406,8 +413,8 @@ check_log() {
   taken="$(printf '%s\n' "$txt" | grep -c 'urc\[at\]: +CSIM')"
   if [ "$ll" = debug ]; then
     if [ "$taken" -gt 0 ]; then
-      tfirst="$(printf '%s\n' "$txt" | grep 'urc\[at\]: +CSIM' | head -1 | cut -c4-19)"
-      tlast="$(printf '%s\n' "$txt" | grep 'urc\[at\]: +CSIM' | tail -1 | cut -c4-19)"
+      tfirst="$(printf '%s\n' "$txt" | grep 'urc\[at\]: +CSIM' | head -1 | cut -c5-19)"
+      tlast="$(printf '%s\n' "$txt" | grep 'urc\[at\]: +CSIM' | tail -1 | cut -c5-19)"
       bad "log: $taken repl$([ "$taken" = 1 ] && echo y || echo ies) to an AT+CSIM command taken by the daemon's reader (urc[at]: +CSIM, $tfirst .. $tlast): a second reader was asking the card, and two readers take each other's replies (conwrt#977). Nothing to repair on the unit; the session that saw starved commands was starved by this, and tools/nadanada/at-session-verdict.py says which"
     else
       ok "log: no reply taken by the daemon's reader in the buffer"
@@ -431,7 +438,7 @@ check_log() {
 check_clock() {
   if [ -n "$NOW" ]; then
     off=$(( $(date +%s) - NOW ))
-    if [ "$off" -lt 0 ]; then off=$((0 - off)); how=behind; else how=ahead; fi
+    if [ "$off" -lt 0 ]; then off=$((0 - off)); how="behind"; else how="ahead of"; fi
     if [ "$off" -gt "$SLOP" ]; then
       warn "clock: the unit is ${off}s $how the host (at the moment of the ssh). at-session-verdict.py places a reply by time with ${SLOP}s of slop: read across this offset, it blames the wrong command"
     else
@@ -464,70 +471,81 @@ check_tooling() {
   return 0
 }
 
-# 12. With --probe only: does anything pass? Three pings to the context's
-#     gateway and one DNS lookup through the line's resolver.
+# 12. With --probe only: does anything pass? One DNS lookup through the line's
+#     own resolver, and three pings to a public address through the l3 device.
+#     Not the gateway: on the unit's network the gateway and the resolver
+#     answer no ping while everything else passes (read 2026-12-05), so a
+#     gateway that is silent is not a finding. A ping that is lost while names
+#     resolve is a warning: some networks answer no ping at all.
 check_probe() {
   for if in $IFS_CTX; do
     [ "$(field_of "@.contexts[\"$if\"].state")" = CONNECTED ] || continue
     netifd "$if" || continue
     dev="$(nf '@.l3_device')"
-    gw=""; i=0
-    for m in $(nf '@.route[*].mask'); do
-      if [ "$m" = 0 ]; then gw="$(nf "@.route[$i].nexthop")"; break; fi
-      i=$((i + 1))
-    done
-    if [ -z "$gw" ]; then bad "probe: no gateway for $if in netifd's answer — nothing to ping"; continue; fi
-    got="$(ping -c 3 -W 2 -I "$dev" "$gw" </dev/null 2>/dev/null | grep -c ' bytes from ')"
-    if [ "$got" -eq 3 ]; then ok "probe: 3 of 3 replies from the gateway of $if through $dev"
-    elif [ "$got" -gt 0 ]; then warn "probe: $got of 3 replies from the gateway of $if through $dev"
-    else bad "probe: no reply from the gateway of $if through $dev — the context is up and nothing passes. $INIT restart, then look at the modem"; fi
     dns="$(nf '@["dns-server"][0]')"
     if [ -n "$dns" ] && nslookup "$PROBE_NAME" "$dns" </dev/null >/dev/null 2>&1; then
-      ok "probe: $PROBE_NAME resolves through the line's resolver"
+      dns_ok=1; ok "probe: $PROBE_NAME resolves through the line's resolver"
     else
-      bad "probe: $PROBE_NAME does not resolve through the line's resolver"
+      dns_ok=0; bad "probe: $PROBE_NAME does not resolve through the line's resolver"
+    fi
+    got="$(ping -c 3 -W 2 -I "$dev" "$PROBE_TARGET" </dev/null 2>/dev/null | grep -c ' bytes from ')"
+    if [ "$got" -eq 3 ]; then ok "probe: 3 of 3 replies from $PROBE_TARGET through $dev"
+    elif [ "$dns_ok" = 1 ]; then
+      warn "probe: $got of 3 replies from $PROBE_TARGET through $dev, and names resolve: some networks answer no ping — the line carries traffic (the resolver answered)"
+    else
+      bad "probe: $got of 3 replies from $PROBE_TARGET through $dev and no name resolves — the context is up and next to nothing passes. $INIT restart, then look at the modem"
     fi
   done
   return 0
 }
 
 # -------------------------------------------------------------------- main
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --probe) PROBE=1 ;;
-    --full) FULL=1 ;;
-    --now) shift; [ $# -gt 0 ] || { usage; exit 4; }; NOW="$1" ;;
-    -h|--help) usage; exit 0 ;;
-    *) usage >&2; exit 4 ;;
-  esac
-  shift
-done
-case "$NOW" in ''|*[!0-9]*) echo "wwand-doctor.sh: --now takes the host's epoch seconds" >&2; exit 4 ;; esac
+# -------------------------------------------------------------------- the run
+# Everything that runs sits in one function, called from the last line: a
+# streamed script is read in chunks, and whatever is still unread when a
+# command runs is what a command that reads stdin would eat.
+main() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --probe) PROBE=1 ;;
+      --full) FULL=1 ;;
+      --now) shift; [ $# -gt 0 ] || { usage >&2; exit 4; }; NOW="$1"; NOW_GIVEN=1 ;;
+      -h|--help) usage; exit 0 ;;
+      *) usage >&2; exit 4 ;;
+    esac
+    shift
+  done
+  if [ "$NOW_GIVEN" = 1 ]; then
+    case "$NOW" in ''|*[!0-9]*) echo "wwand-doctor.sh: --now takes the host's epoch seconds" >&2; exit 4 ;; esac
+  fi
 
-up="$(cut -d' ' -f1 "$PROC_ROOT/uptime" 2>/dev/null | cut -d. -f1)"
-board="$(cat /tmp/sysinfo/board_name 2>/dev/null)"
-note "unit: up $(dur "$up")${board:+, board $board}; probe $( [ "$PROBE" = 1 ] && echo on || echo off ); addresses $( [ "$FULL" = 1 ] && echo shown || echo withheld )"
+  up="$(cut -d' ' -f1 "$PROC_ROOT/uptime" 2>/dev/null | cut -d. -f1)"
+  board="$(cat /tmp/sysinfo/board_name 2>/dev/null)"
+  note "unit: up $(dur "$up")${board:+, board $board}; probe $( [ "$PROBE" = 1 ] && echo on || echo off ); addresses $( [ "$FULL" = 1 ] && echo shown || echo withheld )"
 
-check_daemon
-check_window
-check_port
-if [ -n "$JS" ]; then
-  check_modems
-  check_line
-  check_netifd
-  check_health
-  check_card
-else
-  unk "the daemon's status was not read: modem, line, address, route, counters and card are not examined"
-fi
-check_log
-check_clock
-check_tooling
-[ "$PROBE" = 1 ] && check_probe
+  check_daemon
+  check_window
+  check_port
+  if [ -n "$JS" ]; then
+    check_modems
+    check_line
+    check_netifd
+    check_health
+    check_card
+  else
+    unk "the daemon's status was not read: modem, line, address, route, counters and card are not examined"
+  fi
+  check_log
+  check_clock
+  check_tooling
+  [ "$PROBE" = 1 ] && check_probe
 
-if [ "$FAILS" -gt 0 ]; then verdict="not normal: $FAILS failed"; code=1
-elif [ "$UNKNOWNS" -gt 0 ]; then verdict="cannot say: $UNKNOWNS unknown, nothing failed"; code=2
-elif [ "$WARNS" -gt 0 ]; then verdict="healthy with $WARNS warning(s)"; code=3
-else verdict="normal"; code=0; fi
-emit VERDICT "$verdict (failed $FAILS, unknown $UNKNOWNS, warnings $WARNS)"
-exit "$code"
+  if [ "$FAILS" -gt 0 ]; then verdict="not normal: $FAILS failed"; code=1
+  elif [ "$UNKNOWNS" -gt 0 ]; then verdict="cannot say: $UNKNOWNS unknown, nothing failed"; code=2
+  elif [ "$WARNS" -gt 0 ]; then verdict="healthy with $WARNS warning(s)"; code=3
+  else verdict="normal"; code=0; fi
+  emit VERDICT "$verdict (failed $FAILS, unknown $UNKNOWNS, warnings $WARNS)"
+  exit "$code"
+}
+
+main "$@"
