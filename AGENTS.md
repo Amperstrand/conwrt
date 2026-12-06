@@ -892,7 +892,9 @@ merely discourage them:
 4. **Claim before you code.** Branch names carry the owner
    (`<session>/feat-x`), the PR opens (draft) before the work starts, and
    `scripts/dev-session.sh` appends `{session, worktree, ports, areas}` to
-   the gitignored `data/active-sessions.jsonl` ledger. Before starting work
+   the gitignored `data/active-sessions.jsonl` ledger; change a lane's row
+   with `scripts/dev-session.sh note <name> key=value`, never by hand
+   (#988). Before starting work
    in an area, check `gh pr list` and the ledger — overlapping streams are
    a coordination failure even when git itself merges cleanly.
 5. **Expect master to move at machine speed.** Sibling agents merge PRs in
@@ -949,15 +951,18 @@ Worktrees are the unit of cleanup.
 **Rules:**
 
 1. **Retire on merge.** When your PR merges (or the session ends), run
-   `scripts/dev-session.sh stop <name>` — it drops the ledger entry,
-   refuses on leftover pidfiles, reaps `target/`, removes the worktree,
-   deletes the branch if it is merged into `origin/master`, prunes stale
-   registrations, and batch-deletes merged local branches whose remote
-   is gone (unmerged-gone branches are only reported). A merged lane
-   that leaves its worktree behind is debris, not a fallback.
+   `scripts/dev-session.sh stop <name>` — it refuses on leftover pidfiles
+   (a refusal keeps everything, the ledger row included), reaps `target/`,
+   removes the worktree, deletes the branch if it is merged into
+   `origin/master` whatever the hub's HEAD holds (#988), prunes stale
+   registrations, drops the ledger entry, and batch-deletes merged local
+   branches whose remote is gone (unmerged-gone branches are only
+   reported). A merged lane that leaves its worktree behind is debris,
+   not a fallback.
 2. **Idle lanes lose their build cache, not their work.**
    `scripts/dev-session.sh sweep` classifies every worktree: PRUNABLE
-   registrations are pruned, MERGED lanes are retired (worktree + branch),
+   registrations are pruned with their ledger rows, MERGED lanes are
+   retired (worktree + branch),
    and a worktree whose open PR has had **no activity for 4 days**
    (`--days N` to change) has its `target/` reaped — the worktree, branch,
    and uncommitted-safe classification are untouched; a resumed lane pays
@@ -1126,8 +1131,11 @@ playbook; these are the cross-cutting ones. Each was paid for.
    relay used the stdio driver and never noticed). Gate on closure at
    both ends of the hand-off — the build script refuses to package
    (`CLOSURE FAIL`), `conwrt esim-bundle --verify-only` refuses to
-   side-load — and on the unit the loader is the arbiter:
-   `LD_PRELOAD=/usr/lib/lpac/driver/driver_http_curl.so /bin/true`.
+   side-load — and on the unit the loader is the arbiter, in two steps:
+   `ldd <driver>` exits 0, then `LD_PRELOAD=<driver> /bin/true` exits 0
+   **and prints nothing**. The preload status alone is not evidence on musl:
+   an entry it cannot load is skipped in silence with status 0, so the
+   preload alone passes a bundle that was never extracted (#966, #981).
 3. **Empty ≠ success — any "it's empty" verdict checks the call's own
    status.** A notification drain was declared complete because the
    follow-up list returned zero items; the list call had actually failed

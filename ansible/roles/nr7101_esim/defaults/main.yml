@@ -1,0 +1,89 @@
+---
+# NR7101 eSIM — role defaults.
+#
+# Override in inventory/group_vars or at the command line. Every value that
+# could differ between two units is a variable here; nothing that identifies
+# THIS unit lives in the repo (no MACs, no serials, no bench addresses).
+#
+# The artifact is pinned by sha256 and is never built by this role. If you need
+# the binary, fetch the release named below; the role verifies what it finds.
+# Every variable below is read by a task, the playbook or another default —
+# a knob nothing reads is a promise the role does not keep.
+
+# ---- artifact (pinned, verified, never built here) -------------------------
+# Public release from Amperstrand/lpac. The role checks the hash of the whole
+# tarball before the transfer and the hash of the binary after extraction,
+# because a stale extract once caused a fixed defect to be re-reported for a
+# whole session.
+#
+# r3 is the first asset that is self-contained: it ships libatomic.so.1, which
+# its libssl/libcrypto need and which neither the earlier bundles nor the base
+# image provide. The same pins as docs/NR7101-ESIM-PLAYBOOK.md.
+nr7101_esim_lpac_release: "v2.3.0-amperstrand-converge-a78a498-r3"
+nr7101_esim_lpac_asset: "lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz"
+# sha256 of <asset>/usr/bin/lpac (unchanged from the earlier converge bundles)
+nr7101_esim_lpac_sha256: "61d5162e7f6702ff945e6f2fc386299a2a97bd8193be34f1e9cd8376aa068df3"
+# sha256 of the asset tarball itself
+nr7101_esim_asset_sha256: "4b88e2d922e0d5551c5902a0a85cc627310bbbaf08ab4f6722bae95a3b4abdba"
+# A staged bundle that is not the pinned asset is refused. Set to true only to
+# install a different bundle deliberately; the binary gate and the closure gate
+# are then the only checks (a driver swapped inside a re-packed tarball is
+# never hashed anywhere else).
+nr7101_esim_allow_unpinned_bundle: false
+
+# Where the tarball is expected to be staged ON THE HOST (not the router).
+# The role does not download: staging is a deliberate operator step, so a
+# playbook run can never silently install a binary nobody chose.
+nr7101_esim_artifact_path: "/tmp/{{ nr7101_esim_lpac_asset }}"
+
+# Install root on the router. The release layout is root-relative
+# (usr/bin/lpac, usr/lib/lpac/...); the install root takes the place of /usr,
+# so the result is <root>/{bin,lib/lpac}.
+nr7101_esim_install_dir: "/opt/converge-r3"
+nr7101_esim_bin: "{{ nr7101_esim_install_dir }}/bin/lpac"
+
+# Where the bundle is staged ON THE ROUTER (tmpfs — gone after a reboot).
+nr7101_esim_remote_dir: "/tmp"
+
+# Where the gates script is installed on the router.
+nr7101_esim_gates_path: "/usr/libexec/nr7101-esim-gates.sh"
+
+# ---- card / transport ------------------------------------------------------
+# LPAC_DRIVER_HOME (the directory CONTAINING driver/, i.e. <root>/lib/lpac and
+# NOT the install root) is not a variable: the gates script derives it from
+# LPAC_HOME and checks for driver/ before using it. Pointed at the root, lpac
+# answers "No APDU driver found" while the bundle is perfect.
+
+# at_csim (AT+CSIM) is the supported backend. `at` (AT+CGLA) is upstream's
+# "for demo purposes only" backend, slated for removal in 3.0, and turns a
+# 255-byte STORE DATA block into a ~530-char command line — not the proven
+# carrier on this modem family.
+nr7101_esim_apdu: "at_csim"
+nr7101_esim_apdu_hex: "UPPER"
+nr7101_esim_at_device: "/dev/ttyUSB2"
+nr7101_esim_wdm_device: "/dev/cdc-wdm0"
+
+# ---- slot namespaces (the trap this role exists to prevent) ----------------
+# AT numbers the PHYSICAL slot; QMI numbers the LOGICAL one. The same card is
+# "2" to AT+QUIMSLOT and "1" to uqmi --uim-slot. Resetting via the AT number
+# would toggle the OTHER card. Default is the QMI/logical number.
+nr7101_esim_logical_slot: 1
+nr7101_esim_repower_seconds: 20
+
+# ---- HTTP transport --------------------------------------------------------
+# relay  = APDU local on the router, HTTPS relayed to a host (works with no WAN)
+# curl   = on-router HTTPS (needs an uplink, and a complete lib closure)
+# auto   = use curl when the unit has a default route, else relay
+nr7101_esim_http_transport: "auto"
+
+# ---- gate behaviour --------------------------------------------------------
+# The read-only gates always run. The one MUTATING step (cold re-power) is
+# separate and explicit: it is the documented cure for a latched load session,
+# but it is still a card power cycle and nobody should get one by accident.
+nr7101_esim_run_repower: false
+nr7101_esim_expected_board: "zyxel,nr7101"
+
+# ---- expectations ----------------------------------------------------------
+# A fresh eUICC legitimately has zero profiles. This is a variable so a unit
+# that SHOULD already have one can assert it.
+nr7101_esim_min_profiles: 0
