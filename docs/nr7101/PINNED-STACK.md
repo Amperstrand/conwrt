@@ -313,9 +313,11 @@ place.
 
 ## 2026-12-06 — the wwand pin moved: the production unit runs the pre60 line
 
-Owner-directed the same day; applied at 14:26Z and re-checked to T+115 min
-(same daemon pid throughout, no respawn; a 274 KB fetch through the modem
-byte-identical to the host's copy). The tables above are the 2026-12-02
+Owner-directed the same day; applied at 14:26Z and re-checked to T+335 min
+(20:02Z: same daemon pid throughout, no respawn; at T+88 min a 274 KB fetch
+through the modem was byte-identical to the host's copy; DNS answered
+and ICMP lost 0 % in every check that ran them, the last at T+335 min).
+The tables above are the 2026-12-02
 record and stay as written. This section is the state since then, plus the
 parts of a *bump* that the clean-unit procedure above never exercises.
 
@@ -440,7 +442,8 @@ so add that check before the next bump (#1012).
   `connect failed (-68)` is the eIM living on a network the unit
   has no address on — the old daemon failed the same way at 13:55Z, an
   hour before the bump. The daemon survives the failed polls; nothing
-  about them is a regression.
+  about them is a regression. Through T+335 min the cadence held at one
+  failed run an hour (eight in a row).
 - **The old daemon faults at exit.** Every `wwand restart` or `stop`
   observed since at least 2026-12-05 logs one kernel line, `sending SIGSEGV
   to ucode for invalid read access` with the program counter in
