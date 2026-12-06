@@ -834,7 +834,8 @@ pub struct Mesh11sdProfile {
     pub ssid_suffix: String,
     /// `1` = mesh11sd VTunnel guest network.
     pub vtun_enable: String,
-    /// `0`=force portal on this node, `1`=auto detect upstream.
+    /// `0`=force portal on this node, `1`=auto detect upstream (a unit with
+    /// no wan gets a wan that never comes up, so it can be a peer).
     pub portal_detect: String,
     /// `1` = the portal keeps `network.lan.ipaddr` as configured; `0` =
     /// mesh11sd replaces it with an address hashed from mesh_id.

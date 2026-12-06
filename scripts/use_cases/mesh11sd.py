@@ -23,7 +23,15 @@ Verified on a WS-AP3915i (OpenWrt 25.12.6, netifd 2026.02.26, mesh11sd 7.3.1-r1)
   route. That is why ``lan_follows_link`` (default on) sets
   ``network.lan.force_link='0'``: with it the same unit kept its route
   through 4 daemon restarts, 3 reboots, a br-lan bounce, a port flap and a
-  60 s cable pull (the last restart and reboot through this block itself).
+  60 s cable pull (the last restart and reboot through this block itself);
+* a second node in auto-detect mode (``portal_detect=1``) on a unit with no
+  ``network.wan`` at all (the same single-port AP) came up as a portal, not a
+  peer (2026-12-06): mesh11sd probes ``network.wan.device`` for an upstream
+  gateway neighbour, and with no wan the name is empty, so the probe matched
+  every neighbour on every interface — here the management session — and the
+  node declared itself a portal (its own DHCP/RA server inside the first
+  portal's LAN, the daemon exiting and respawning about once a minute). The
+  ``network.wan`` placeholder below keeps that probe quiet.
 
 Not verified on hardware: a mesh of two or more nodes, SAE/OWE gates,
 client association and roaming, and the ubus transport (the roaming line
@@ -116,6 +124,38 @@ _LAN_KEEP_UP_BLOCK = "\n".join([
     "\tuci commit network",
     "fi",
 ])
+
+# `network.wan` for a node in auto-detect mode that has none, as a block with
+# the same discipline as the force_link block. mesh11sd 7.3.1 (get_portal_state)
+# decides portal or peer by looking for a gateway neighbour on
+# `network.wan.device`. With no wan the name is empty and the probe matches
+# every neighbour on every interface (`ip link show` with no argument lists
+# them all, `grep ""` matches every line), so the node takes its own
+# management station for an upstream gateway and comes up as a second portal.
+# Seen on a WS-AP3915i (one Ethernet port, 2026-12-06): its own DHCP/RA server
+# inside the first portal's LAN, and the daemon exiting and respawning. A wan
+# that never comes up keeps the probe quiet; the daemon then looks for the
+# portal over the mesh. Only ever added: a unit with a wan section keeps it.
+# Mirrored byte-for-byte by
+# crates/conwrt-core/src/plan/planners.rs::mesh11sd_wan_probe_block.
+_WAN_PROBE_DEVICE = "stub-wan"
+_WAN_PROBE_NOTE = (
+    "mesh11sd's portal auto-detection looks for a gateway neighbour on network.wan.device.",
+    "With no wan the name is empty and the probe matches every neighbour on every interface,",
+    "so the node takes its own management station for an upstream gateway and becomes a",
+    "second portal. A wan that never comes up keeps the probe quiet.",
+    "Uncommitted network changes are dropped first; an existing wan section is left alone.",
+)
+_WAN_PROBE_BLOCK = "\n".join([
+    "if ! uci -q get network.wan >/dev/null 2>&1; then",
+    "\tuci -q revert network 2>/dev/null || true",
+    "\tuci set network.wan=interface",
+    f"\tuci set network.wan.device='{_WAN_PROBE_DEVICE}'",
+    "\tuci set network.wan.proto='none'",
+    "\tuci set network.wan.auto='0'",
+    f'\t[ "$(uci -q get network.wan.device)" = {_WAN_PROBE_DEVICE} ] && uci commit network',
+    "fi",
+])
 def _mobility_domain(ssid: str) -> str:
     """4-hex-digit 802.11r mobility domain derived from the SSID (16-bit fold
     of FNV-1a): every node of one mesh derives the same value with no shared
@@ -193,6 +233,11 @@ def _build_mesh11sd_ops(params: dict[str, Any]) -> list[Op]:
         ops.append(Comment(text=line))
     ops.append(ShellCommand(
         command=_LAN_FOLLOWS_LINK_BLOCK if r["lan_follows_link"] == "1" else _LAN_KEEP_UP_BLOCK))
+    if r["portal_detect"] == "1":
+        # Auto-detect probes network.wan.device: a unit with no wan needs one to be a peer.
+        for line in _WAN_PROBE_NOTE:
+            ops.append(Comment(text=line))
+        ops.append(ShellCommand(command=_WAN_PROBE_BLOCK))
     values: dict[str, str] = {"auto_mesh_id": r["mesh_id"]}
     if r["mesh_key"]:
         values["auto_mesh_key"] = r["mesh_key"]
@@ -257,7 +302,8 @@ register(UseCase(
         "vtun_enable": ParamDef(type=str, default=_DEFAULTS["vtun_enable"], choices=_CHOICES["vtun_enable"],
                                 description="1 = mesh11sd VTunnel guest network (extra 'VTunnel' SSIDs)"),
         "portal_detect": ParamDef(type=str, default=_DEFAULTS["portal_detect"], choices=_CHOICES["portal_detect"],
-                                  description="0=force portal on this node, 1=auto detect upstream, 3=CPE, 4=MBP, 5=TPN"),
+                                  description="0=force portal on this node, 1=auto detect upstream (a unit with no wan "
+                                              "gets a wan that never comes up, so it can be a peer), 3=CPE, 4=MBP, 5=TPN"),
         "keep_lan_ipv4": ParamDef(type=str, default=_DEFAULTS["keep_lan_ipv4"], choices=_CHOICES["keep_lan_ipv4"],
                                   description="1 = the portal keeps network.lan.ipaddr as configured (conwrt's lan_ip); "
                                               "0 = mesh11sd replaces it with an address hashed from mesh_id"),
@@ -287,7 +333,10 @@ register(UseCase(
     post_install_notes="The daemon reads its options when it starts: this use case commits them and restarts "
                         "mesh11sd, which reverts any uncommitted change in wireless/dhcp/network. "
                         "A one-armed portal (static gateway on the LAN) needs the LAN to follow its link: "
-                        "lan_follows_link does that (dropping uncommitted network changes first). A portal serves "
+                        "lan_follows_link does that (dropping uncommitted network changes first). A node in "
+                        "auto-detect mode on a unit without a wan gets a placeholder wan that never comes up: "
+                        "auto-detect probes the wan device for an upstream gateway, and with no wan to probe "
+                        "mesh11sd takes any neighbour for one and makes the node a second portal. A portal serves "
                        "DHCP and IPv6 RAs on its LAN side: do not cable that side into a segment with its own "
                        "DHCP/RA authority. Devices shipped with ath10k-ct need the non-ct ath10k driver "
                        "swapped in before the mesh comes up.",

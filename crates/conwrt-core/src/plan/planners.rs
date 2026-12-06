@@ -3009,6 +3009,27 @@ fn mesh11sd_lan_link_block(follow: bool) -> String {
     }
 }
 
+/// `network.wan` for a node in auto-detect mode that has none. mesh11sd 7.3.1
+/// (`get_portal_state`) decides portal or peer by looking for a gateway
+/// neighbour on `network.wan.device`. With no wan the name is empty and the
+/// probe matches every neighbour on every interface (`ip link show` with no
+/// argument lists them all, `grep ""` matches every line), so a wan-less node
+/// takes its own management station for an upstream gateway and comes up as a
+/// second portal. A wan that never comes up keeps the probe quiet. Only ever
+/// added: a unit with a wan section keeps it. Mirrors `_WAN_PROBE_BLOCK` in
+/// the Python builder byte for byte.
+fn mesh11sd_wan_probe_block() -> String {
+    "if ! uci -q get network.wan >/dev/null 2>&1; then\n\
+     \tuci -q revert network 2>/dev/null || true\n\
+     \tuci set network.wan=interface\n\
+     \tuci set network.wan.device='stub-wan'\n\
+     \tuci set network.wan.proto='none'\n\
+     \tuci set network.wan.auto='0'\n\
+     \t[ \"$(uci -q get network.wan.device)\" = stub-wan ] && uci commit network\n\
+     fi"
+    .to_string()
+}
+
 /// The wpad-basic -> full wpad swap for the 2.x apply path. 1.x carried
 /// opkg-era lines in the configure script (no-ops on apk systems); the
 /// Python side now rides packages / packages_remove
@@ -3103,6 +3124,12 @@ pub(super) fn plan_mesh11sd(
     ops.push(PlanOp::Shell {
         command: mesh11sd_lan_link_block(mesh.lan_follows_link == "1"),
     });
+    if mesh.portal_detect == "1" {
+        // Auto-detect probes network.wan.device: a unit with no wan needs one to be a peer.
+        ops.push(PlanOp::Shell {
+            command: mesh11sd_wan_probe_block(),
+        });
+    }
     ops.extend([
         PlanOp::SetUciOptions {
             config: "mesh11sd".into(),

@@ -70,10 +70,39 @@ LAN_KEEP_UP_BLOCK = [
     "\tuci commit network",
     "fi",
 ]
+# Auto-detect mode probes network.wan.device for an upstream gateway; with no
+# wan the probe matches every neighbour, so a wan-less node becomes a portal.
+WAN_PROBE_NOTE = [
+    "# mesh11sd's portal auto-detection looks for a gateway neighbour on network.wan.device.",
+    "# With no wan the name is empty and the probe matches every neighbour on every interface,",
+    "# so the node takes its own management station for an upstream gateway and becomes a",
+    "# second portal. A wan that never comes up keeps the probe quiet.",
+    "# Uncommitted network changes are dropped first; an existing wan section is left alone.",
+]
+WAN_PROBE_BLOCK = [
+    "if ! uci -q get network.wan >/dev/null 2>&1; then",
+    "\tuci -q revert network 2>/dev/null || true",
+    "\tuci set network.wan=interface",
+    "\tuci set network.wan.device='stub-wan'",
+    "\tuci set network.wan.proto='none'",
+    "\tuci set network.wan.auto='0'",
+    '\t[ "$(uci -q get network.wan.device)" = stub-wan ] && uci commit network',
+    "fi",
+]
+WAN_CALLS = [
+    "revert network",
+    "set network.wan=interface",
+    "set network.wan.device=stub-wan",
+    "set network.wan.proto=none",
+    "set network.wan.auto=0",
+    "commit network",
+]
 DEFAULT_LINES = [
     "# --- Mesh11sd 802.11s mesh ---",
     *LAN_NOTE,
     *LAN_FOLLOWS_LINK_BLOCK,
+    *WAN_PROBE_NOTE,
+    *WAN_PROBE_BLOCK,
     "uci set mesh11sd.setup.auto_mesh_id='testmesh'",
     "uci set mesh11sd.setup.auto_mesh_band='2g'",
     "uci set mesh11sd.setup.mesh_gate_base_ssid='MeshNet'",
@@ -192,11 +221,13 @@ def test_keep_lan_ipv4_is_always_explicit(flag: str):
 def test_use_case_never_touches_the_node_address():
     # The node address is conwrt's lan_ip. Setting it here would move the
     # management address under the SSH session running this script, so the
-    # only network option this use case writes is force_link, in its block.
+    # only network options this use case writes are force_link and the wan
+    # placeholder, each in its own block.
     for line in _lines(HW) + _lines({}) + _lines({"lan_follows_link": "0"}):
         assert "network.lan.ipaddr" not in line
+        assert "network.lan.gateway=" not in line and "network.lan.proto" not in line
         if line.strip().startswith("uci ") and "network." in line:
-            assert line in LAN_FOLLOWS_LINK_BLOCK + LAN_KEEP_UP_BLOCK
+            assert line in LAN_FOLLOWS_LINK_BLOCK + LAN_KEEP_UP_BLOCK + WAN_PROBE_BLOCK
 
 
 # -- 802.11k/v/r staging loop --------------------------------------------------
@@ -268,7 +299,13 @@ def test_step_rides_verbatim_under_set_e_through_the_real_transport():
         at = lines.index(block[0])
         assert lines[at - len(note):at] == note
         assert lines[at:at + len(block)] == block
-        assert lines[at + len(block)] == f"uci set mesh11sd.setup.auto_mesh_id='{params.get('mesh_id', 'testmesh')}'"
+        after = at + len(block)
+        if params.get("portal_detect", "1") == "1":
+            assert lines[after:after + len(WAN_PROBE_NOTE) + len(WAN_PROBE_BLOCK)] == WAN_PROBE_NOTE + WAN_PROBE_BLOCK
+            after += len(WAN_PROBE_NOTE) + len(WAN_PROBE_BLOCK)
+        else:
+            assert not any("network.wan" in line for line in lines)
+        assert lines[after] == f"uci set mesh11sd.setup.auto_mesh_id='{params.get('mesh_id', 'testmesh')}'"
         for shell in SHELLS:
             assert _syntax_ok(shell, payload)
     lines = test_vpn_provider_transport._captured_payload(_script(HW))[1].splitlines()
@@ -331,6 +368,84 @@ def test_force_link_block_commits_only_its_own_option(
     tmp_path: Path, follow: str, gateway: str, readback: str, status: int, calls: list[str],
 ):
     assert _run_lan_block(tmp_path, follow, gateway, readback)[:2] == (status, calls)
+
+
+def _run_wan_probe_block(tmp_path: Path, wan: str, readback: str) -> tuple[int, list[str], str]:
+    """Run the wan placeholder block under `set -e` with a stub uci, the way
+    the transport delivers it. `uci -q get network.wan` answers from `wan`
+    (empty = the unit has no wan section) and `uci -q get network.wan.device`
+    from `readback`; every other uci call is logged."""
+    log = tmp_path / "uci.log"
+    stub = tmp_path / "uci"
+    stub.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = "-q" ] && shift\n'
+        'case "$1" in\n'
+        '  get) case "$2" in\n'
+        '    network.wan) [ -n "$STUB_WAN" ] && echo "$STUB_WAN"; exit $? ;;\n'
+        '    network.wan.device) [ -n "$STUB_READBACK" ] && echo "$STUB_READBACK"; exit $? ;;\n'
+        '  esac ;;\n'
+        '  *) printf \'%s\\n\' "$*" >> "$UCI_LOG" ;;\n'
+        "esac\n"
+    )
+    stub.chmod(0o755)
+    r = subprocess.run(
+        ["busybox", "sh", "-c", "set -e\n" + "\n".join(WAN_PROBE_BLOCK)],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "UCI_LOG": str(log),
+             "STUB_WAN": wan, "STUB_READBACK": readback},
+        capture_output=True, text=True, check=False,
+    )
+    calls = log.read_text().splitlines() if log.exists() else []
+    return r.returncode, calls, r.stderr
+
+
+@pytest.mark.parametrize(
+    "wan, readback, status, calls",
+    [
+        # a unit with no wan: the placeholder is added, committed only once
+        # the device name reads back (AGENTS.md)
+        ("", "stub-wan", 0, WAN_CALLS),
+        # a unit with a wan keeps it, whatever it is: nothing staged
+        ("interface", "stub-wan", 0, []),
+        # a readback that disagrees: nothing committed, the step fails
+        ("", "eth0.2", 1, WAN_CALLS[:-1]),
+    ],
+)
+def test_wan_probe_block_adds_a_quiet_wan_only_where_there_is_none(
+    tmp_path: Path, wan: str, readback: str, status: int, calls: list[str],
+):
+    assert _run_wan_probe_block(tmp_path, wan, readback)[:2] == (status, calls)
+
+
+def test_wan_probe_block_never_comes_up():
+    # netifd leaves auto=0 alone: no device claim, so no error for the missing
+    # device and no traffic on any port. proto=none asks for no address.
+    block = "\n".join(WAN_PROBE_BLOCK)
+    assert "uci set network.wan.proto='none'" in block
+    assert "uci set network.wan.auto='0'" in block
+    assert not any("dhcp" in line or "ifname" in line or "bridge" in line for line in WAN_PROBE_BLOCK)
+
+
+def test_wan_probe_device_cannot_match_a_real_device():
+    # The daemon greps `ip neigh` lines for the device name, a substring
+    # match: a placeholder that is a substring of a real device ("lan" is
+    # inside "br-lan") would match that device's neighbours all over again.
+    for real in ("lo", "eth0", "eth1", "lan", "wan", "br-lan", "br-wan", "eth0.2", "wan.7",
+                 "phy0-ap0", "phy1-ap1", "m-11s-r0p0", "m-11s-r1p1", "wlan0", "wlan0-1"):
+        assert mesh11sd._WAN_PROBE_DEVICE not in real, real
+
+
+@pytest.mark.parametrize("portal_detect", ["0", "3", "4", "5"])
+def test_wan_probe_block_rides_in_auto_detect_mode_only(portal_detect: str):
+    lines = _lines({"portal_detect": portal_detect})
+    assert not any("network.wan" in line for line in lines)
+    assert f"uci set mesh11sd.setup.portal_detect='{portal_detect}'" in lines
+    # auto mode: right after the force_link block, before anything the daemon's start reverts
+    lines = _lines({})
+    at = lines.index(WAN_PROBE_BLOCK[0])
+    assert lines[at - len(WAN_PROBE_NOTE) - 1] == LAN_FOLLOWS_LINK_BLOCK[-1]
+    assert lines[at - len(WAN_PROBE_NOTE):at] == WAN_PROBE_NOTE
+    assert lines[at + len(WAN_PROBE_BLOCK)] == "uci set mesh11sd.setup.auto_mesh_id='testmesh'"
 
 
 def test_roaming_loop_stages_ap_sections_only(tmp_path: Path):

@@ -1082,6 +1082,16 @@ const MESH11SD_LAN_KEEP_UP_BLOCK: &str = "if uci -q get network.lan.force_link >
  \tuci -q delete network.lan.force_link\n\
  \tuci commit network\n\
  fi\n";
+/// The exact block `_WAN_PROBE_BLOCK` in `scripts/use_cases/mesh11sd.py`
+/// (tabs included).
+const MESH11SD_WAN_PROBE_BLOCK: &str = "if ! uci -q get network.wan >/dev/null 2>&1; then\n\
+ \tuci -q revert network 2>/dev/null || true\n\
+ \tuci set network.wan=interface\n\
+ \tuci set network.wan.device='stub-wan'\n\
+ \tuci set network.wan.proto='none'\n\
+ \tuci set network.wan.auto='0'\n\
+ \t[ \"$(uci -q get network.wan.device)\" = stub-wan ] && uci commit network\n\
+ fi\n";
 
 #[test]
 fn mesh11sd_defaults_commit_before_restart_match_python() {
@@ -1098,6 +1108,14 @@ fn mesh11sd_defaults_commit_before_restart_match_python() {
             "uci -q revert network 2>/dev/null || true",
             "uci set network.lan.force_link='0'",
             "[ \"$(uci -q get network.lan.force_link)\" = 0 ] && uci commit network",
+            "fi",
+            "if ! uci -q get network.wan >/dev/null 2>&1; then",
+            "uci -q revert network 2>/dev/null || true",
+            "uci set network.wan=interface",
+            "uci set network.wan.device='stub-wan'",
+            "uci set network.wan.proto='none'",
+            "uci set network.wan.auto='0'",
+            "[ \"$(uci -q get network.wan.device)\" = stub-wan ] && uci commit network",
             "fi",
             "uci set mesh11sd.setup.auto_mesh_id='testmesh'",
             "uci set mesh11sd.setup.auto_mesh_band='2g'",
@@ -1150,6 +1168,34 @@ fn mesh11sd_lan_link_block_mirrors_python_and_precedes_the_daemon_restart() {
     // a re-apply can turn it off.
     after_commit(&render("1", "0"), MESH11SD_LAN_KEEP_UP_BLOCK);
     assert!(!render("0", "0").contains("network.lan.gateway"));
+}
+
+#[test]
+fn mesh11sd_wan_probe_block_mirrors_python_and_rides_in_auto_detect_mode_only() {
+    let render = |portal_detect: &str| {
+        render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
+            mesh_id: "m".into(),
+            key: "meshpass123".into(),
+            portal_detect: portal_detect.into(),
+            ..Mesh11sdProfile::default()
+        })))
+    };
+    // After the force_link block (nothing it committed is reverted), before
+    // anything the daemon's start could revert.
+    assert_in_order(
+        &render("1"),
+        &[
+            MESH11SD_LAN_FOLLOWS_LINK_BLOCK,
+            MESH11SD_WAN_PROBE_BLOCK,
+            "uci set mesh11sd.setup.auto_mesh_id='m'\n",
+            "/etc/init.d/mesh11sd restart\n",
+        ],
+    );
+    // Forced portal, CPE, MBP, TPN: the unit's network config is left alone.
+    for other in ["0", "3", "4", "5"] {
+        let script = render(other);
+        assert!(!script.contains("network.wan"), "portal_detect={other}");
+    }
 }
 
 #[test]
