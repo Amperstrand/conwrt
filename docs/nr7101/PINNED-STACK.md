@@ -420,7 +420,7 @@ is not what runs — but the orphan backends are why the banner reads
 `backends: qmi, mbim, ncm` with only `wwand-qmi` installed, and the rsim
 plugin is November code inside a pre60 daemon. `apk info -W <file>` names
 the owner or says there is none; the 12-02 audit hashed package files only,
-so add that check before the next bump.
+so add that check before the next bump (#1012).
 
 **What the first hour showed.**
 
@@ -440,8 +440,8 @@ so add that check before the next bump.
   own restart. It happens after shutdown, the new process is unaffected,
   and it predates the bump. Not reproduced in standalone ucode (pending
   timers, handles, 112K objects of churn, a published ubus object with a
-  request in flight): a reproducer is the open item, and what an upstream
-  report would need first.
+  request in flight): a reproducer is the open item (#1011), and what an
+  upstream report would need first.
 - **Config warnings:** the modem section carries `startup_delay` and `apn`;
   pre60's parser reports both as `unknown option … (ignored)` at start.
   Neither is a modem option in the pre35 source either, so the bump dropped
