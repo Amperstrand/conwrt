@@ -154,7 +154,11 @@ fi
     )
 
     # stub ldd: closure status (and exit status) from files
-    _write_stub(respond, "ldd", 'cat "$STUB_DIR/ldd.out" 2>/dev/null\n[ -f "$STUB_DIR/ldd.rc" ] && exit "$(cat "$STUB_DIR/ldd.rc")"\nexit 0\n')
+    _write_stub(
+        respond,
+        "ldd",
+        'cat "$STUB_DIR/ldd.out" 2>/dev/null\n[ -f "$STUB_DIR/ldd.rc" ] && exit "$(cat "$STUB_DIR/ldd.rc")"\nexit 0\n',
+    )
 
     # stub for the loader probe's helper binary: records what it was asked to
     # preload, then answers from files
@@ -234,9 +238,7 @@ def _need_loadable_driver(env):
 
 
 def run_gate(env, *args, timeout=30):
-    return subprocess.run(
-        ["sh", str(GATES), *args], env=env, capture_output=True, text=True, timeout=timeout
-    )
+    return subprocess.run(["sh", str(GATES), *args], env=env, capture_output=True, text=True, timeout=timeout)
 
 
 # --------------------------------------------------------------------------
@@ -256,7 +258,7 @@ def test_provisioner_accepts_an_empty_euicc():
         "so every run on a fresh eUICC aborts before spending the code"
     )
     # The correct assertion is that the READ succeeded.
-    assert 'grep -qE \'"code":[[:space:]]*0\'' in text, "code:0 is the property that proves the transport"
+    assert "grep -qE '\"code\":[[:space:]]*0'" in text, "code:0 is the property that proves the transport"
     # and the profile count must be recorded separately, not used as a gate
     assert "BEFORE_PROFILES" in text
 
@@ -280,6 +282,22 @@ def test_gate_card_readable_passes_with_a_profile(gate_env):
     r = run_gate(env, "gate_card_readable")
     assert r.returncode == 0
     assert "1 profile(s)" in r.stdout
+
+
+def test_the_profile_count_comes_from_the_JSON_line_wherever_it_sits(gate_env):
+    """Two lines of the reply are kept, for a refusal's headline. A line the
+    driver prints after the JSON used to be the one line the gate read: a FAIL
+    on a healthy card. Now it is the second line kept, and the count is read
+    from the JSON line, not from the last one."""
+    env, set_out, _ = gate_env
+    set_out(
+        "profile.out",
+        '{"type":"lpa","payload":{"code":0,"message":"success","data":[{"iccid":"89000000000000000001"},'
+        '{"iccid":"89000000000000000002"}]}}\n[lpac] driver closed\n',
+    )
+    r = run_gate(env, "gate_card_readable")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "2 profile(s)" in r.stdout, r.stdout
 
 
 def test_gate_card_readable_fails_on_a_real_transport_error(gate_env):
@@ -362,8 +380,7 @@ def test_gate_closure_fails_on_musl_ldd(gate_env):
     env, set_out, _ = gate_env
     set_out(
         "ldd.out",
-        "Error loading shared library libatomic.so.1: No such file or directory "
-        "(needed by driver_http_curl.so)\n",
+        "Error loading shared library libatomic.so.1: No such file or directory (needed by driver_http_curl.so)\n",
     )
     set_out("ldd.rc", "127")
     r = run_gate(env, "gate_closure")
@@ -398,7 +415,9 @@ def test_read_gates_retry_once_on_the_contention_signature(gate_env):
     set_out("chip.out", '{"type":"lpa","payload":{"code":0,"message":"success","data":{"eidValue":"0"}}}\n')
     r = run_gate(env, "gate_transport")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert stub_file("chip.flaked").exists(), "the flaky reply was never consumed: the read did not go through lpac_stable"
+    assert stub_file("chip.flaked").exists(), (
+        "the flaky reply was never consumed: the read did not go through lpac_stable"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -634,9 +653,7 @@ def test_slot_identity_is_refused_while_another_process_holds_the_device(gate_en
     assert r.returncode != 0
     assert "uqmi not run" in r.stdout and "held by another reader" in r.stdout
     assert "4242 uqmi" in r.stdout, "the refusal must name the holder"
-    assert "did not answer the ISD-R AID" not in r.stdout, (
-        "a refusal must not read as a dead slot"
-    )
+    assert "did not answer the ISD-R AID" not in r.stdout, "a refusal must not read as a dead slot"
     assert not _uqmi_ran(gate_env), "uqmi ran on a device another process holds"
 
 
@@ -795,6 +812,64 @@ def test_a_previous_lpac_left_on_the_port_is_a_holder(gate_env):
     r = run_gate(env, "gate_at_port")
     assert r.returncode != 0
     assert "5150 lpac" in r.stdout
+
+
+def test_both_AT_refusals_name_the_window_command(gate_env):
+    """ "Stop the holder, its restart armed first" is a recipe whose arming is
+    left to whoever reads it. On a unit that runs wwand one command is that
+    recipe: wwand-window.sh (open before the session, close after it). Both
+    refusals name it, the gate's and the lpac wrapper's guard (2026-12-06)."""
+    env, _, _ = gate_env
+    _hold_at(gate_env)
+    r = run_gate(env, "gate_at_port")
+    assert r.returncode != 0
+    assert "wwand-window.sh" in r.stdout and "open <tag> 480" in r.stdout, r.stdout
+    assert "close <tag>" in r.stdout
+    r = run_gate(env, "gate_transport")
+    assert r.returncode != 0
+    assert "wwand-window.sh" in r.stdout, r.stdout
+
+
+def test_no_gate_cuts_the_AT_refusal_down_to_its_last_line(gate_env):
+    """The refusal is two lines: who holds the port, then what to do about it.
+
+    Every gate keeps the tail of lpac's reply. Two gates kept one line, which
+    showed the law and lost the holder: "the AT port is held" with nobody named
+    reads as no answer. Found 2026-12-06, when the way forward was added to the
+    law's line and would have pushed the headline out of a third gate."""
+    env, _, _ = gate_env
+    _hold_at(gate_env)
+    for gate in ("gate_transport", "gate_card_readable", "gate_notifications"):
+        r = run_gate(env, gate)
+        assert r.returncode != 0, gate
+        assert "held by another reader: 1708 ucode" in r.stdout, (gate, r.stdout)
+        assert "wwand-window.sh" in r.stdout, (gate, r.stdout)
+
+
+def test_the_AT_refusal_is_two_lines_and_no_more(gate_env):
+    """The window command shares the law's line: a line more is a line the
+    gates' tail does not keep, and the headline goes first."""
+    env, _, _ = gate_env
+    _hold_at(gate_env)
+    r = run_gate(env, "gate_transport")
+    refusal = r.stdout[r.stdout.index("lpac not run") :]
+    assert len(refusal.strip().splitlines()) == 2, r.stdout
+
+
+def test_a_free_port_is_not_sold_a_window(gate_env):
+    """The way is said with a refusal only: a PASS has nothing to sell."""
+    env, _, _ = gate_env
+    r = run_gate(env, "gate_at_port")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "wwand-window.sh" not in r.stdout
+
+
+def test_every_gate_keeps_two_lines_of_a_refusal():
+    """The class behind the test above: a gate to come keeps two lines as well."""
+    text = GATES.read_text()
+    kept = re.findall(r"lpac_stable lpac [a-z ]+ 2>&1 \| tail -(\d+)", text)
+    assert len(kept) >= 3, kept
+    assert all(int(n) >= 2 for n in kept), kept
 
 
 def test_gate_at_port_passes_with_the_port_free(gate_env):
@@ -1042,8 +1117,7 @@ exit 0
 
 OK_PROFILE_LIST = '{"type":"lpa","payload":{"code":0,"message":"success","data":[]}}'
 OK_NOTIFICATIONS = (
-    '{"type":"lpa","payload":{"code":0,"message":"success",'
-    '"data":[{"seqNumber":1,"iccid":"89000000000000000001"}]}}'
+    '{"type":"lpa","payload":{"code":0,"message":"success","data":[{"seqNumber":1,"iccid":"89000000000000000001"}]}}'
 )
 PROOF_LINE = "[gate] PASS  card ready again after 1s\n"
 
@@ -1123,11 +1197,7 @@ def test_provisioner_refuses_a_failed_repower_before_the_paid_step(provisioner):
 # That is the point: on a unit where another reader holds the QMI device the
 # provisioner must not ask.
 # --------------------------------------------------------------------------
-HELD = (
-    "held\n"
-    "1708 ucode (ucode /usr/sbin/wwand )\n"
-    "wwand (ubus object registered — it opens /dev/cdc-wdm0 itself)\n"
-)
+HELD = "held\n1708 ucode (ucode /usr/sbin/wwand )\nwwand (ubus object registered — it opens /dev/cdc-wdm0 itself)\n"
 
 
 def _ssh_calls(run) -> str:
@@ -1228,9 +1298,7 @@ def test_provisioner_refuses_to_spend_while_the_AT_port_is_held(provisioner):
     assert r.returncode != 0
     assert "ABORT" in out and "AT port" in out
     assert "1708 ucode" in out, "the refusal must name the holder"
-    assert not (provisioner.shim_dir / "relay.args").exists(), (
-        "a card read ran on a port another process holds"
-    )
+    assert not (provisioner.shim_dir / "relay.args").exists(), "a card read ran on a port another process holds"
     assert "--get-imei" not in _ssh_calls(provisioner)
     assert (provisioner.evidence_dir / "at-owners.txt").read_text().splitlines()[0] == "held"
 
@@ -1274,10 +1342,7 @@ def test_provisioner_asks_who_holds_the_AT_port_and_goes_on_when_it_is_free(prov
 # --------------------------------------------------------------------------
 EMPTY_QUEUE = '{"type":"lpa","payload":{"code":0,"message":"success","data":[]}}'
 INSTALLED = '{"type":"lpa","payload":{"code":0,"message":"success","data":[{"iccid":"89000000000000000001"}]}}'
-AT_TIMEOUT = (
-    '{"type":"lpa","payload":{"code":-1,"message":"euicc_init",'
-    '"data":"AT command timeout (30000 ms)"}}'
-)
+AT_TIMEOUT = '{"type":"lpa","payload":{"code":-1,"message":"euicc_init","data":"AT command timeout (30000 ms)"}}'
 
 
 def _reaches_the_paid_step(provisioner, notifications):
