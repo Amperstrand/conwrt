@@ -31,11 +31,34 @@ Verified on a WS-AP3915i (OpenWrt 25.12.6, netifd 2026.02.26, mesh11sd 7.3.1-r1)
   every neighbour on every interface — here the management session — and the
   node declared itself a portal (its own DHCP/RA server inside the first
   portal's LAN, the daemon exiting and respawning about once a minute). The
-  ``network.wan`` placeholder below keeps that probe quiet.
+  ``network.wan`` placeholder below keeps that probe quiet;
+* with that placeholder the auto-detect node detected correctly and peered
+  with the first unit (2026-12-06, two WS-AP3915i, mesh11sd 7.3.1-r1): the
+  802.11s link came up, a DHCP client behind the peer was served by the
+  portal through the mesh with internet reachable, and the peer came back on
+  its own after a reboot — but only with a one-line patch on the peer's
+  daemon, see the next point. A client (NR7101, 2.4 GHz, wpad-basic:
+  802.11k/v, no 802.11r) kept one DHCP lease across three forced moves
+  between the two units, 1.3 to 2.7 s of interruption each and none of it
+  lost inside the mesh;
+* mesh11sd 7.3.1 decides whether a mesh id can work unpatched: it derives
+  the ULA base from the hashed mesh id and then greps the kernel's address
+  list for that text uncompressed. When the hash has a leading zero at the
+  start of its second or third group (about one mesh id in eight: the
+  kernel prints ``fd01:3d3f:fa8:…`` where the daemon looks for
+  ``fd01:3d3f:0fa8``), the daemon never finds its own address, never pings
+  the portal and never becomes a peer, and its watchdog reboots the node
+  about every ten minutes with the node's DHCP server live for part of each
+  cycle. Nothing here detects or avoids that yet: the bench peer runs the
+  daemon patched (``grep -E`` with the leading zero optional in
+  ``update_known_portals_from_ras``);
+* every boot of an auto-detect node serves DHCP for tens of seconds before
+  it finds the portal and demotes itself.
 
-Not verified on hardware: a mesh of two or more nodes, SAE/OWE gates,
-client association and roaming, and the ubus transport (the roaming line
-is shell-only).
+Not verified on hardware: SAE/OWE gates, a 5 GHz client, a phone or any
+client with 802.11r, unforced (steered) roaming — the test client answered
+802.11v BSS-transition requests but did not follow them — an unpatched
+two-node mesh, and the ubus transport (the roaming line is shell-only).
 """
 from __future__ import annotations
 
@@ -322,14 +345,18 @@ register(UseCase(
     build_configure=lambda p: render_shell(_build_mesh11sd_ops(p)),
     build_configure_ops=_build_mesh11sd_ops,
     test_status="tested",
-    tested_notes="ops verified on a WS-AP3915i (OpenWrt 25.12.6, mesh11sd 7.3.1-r1, single node): "
+    tested_notes="ops verified on two WS-AP3915i (OpenWrt 25.12.6, mesh11sd 7.3.1-r1): "
                   "the emitted script applied through conwrt's transport — mesh on the requested channel, "
                   "gate APs with the configured SSID/encryption and 802.11r/k/v, LAN address kept, "
                   "and mesh + gates back on their own after a reboot. "
                   "With lan_follows_link on, the one-armed portal kept its default route through "
                   "4 daemon restarts, 3 reboots, a br-lan bounce, a port flap and a 60 s cable pull "
                   "(without it: 5 of 5 restarts and every reboot lost the route). "
-                  "A multi-node mesh and SAE/OWE gates are not yet hardware-verified.",
+                  "A second unit in auto-detect mode peered with it (client served by the portal "
+                  "through the mesh, three forced client moves at 1.3-2.7 s each, peer back after a "
+                  "reboot), but only with the peer's mesh11sd 7.3.1 patched for a leading-zero ULA "
+                  "base in this mesh id (see the module docstring). SAE/OWE gates, 5 GHz clients, "
+                  "802.11r clients and steered roaming are not yet hardware-verified.",
     post_install_notes="The daemon reads its options when it starts: this use case commits them and restarts "
                         "mesh11sd, which reverts any uncommitted change in wireless/dhcp/network. "
                         "A one-armed portal (static gateway on the LAN) needs the LAN to follow its link: "
