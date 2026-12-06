@@ -313,7 +313,7 @@ place.
 
 ## 2026-12-06 — the wwand pin moved: the production unit runs the pre60 line
 
-Owner-directed the same day; applied at 14:26Z and re-checked to T+88 min
+Owner-directed the same day; applied at 14:26Z and re-checked to T+115 min
 (same daemon pid throughout, no respawn; a 274 KB fetch through the modem
 byte-identical to the host's copy). The tables above are the 2026-12-02
 record and stay as written. This section is the state since then, plus the
@@ -346,6 +346,15 @@ on their own: a plugin's throw no longer ends the daemon (`f63ef05`), spawn
 children get SIGPIPE back (`344388d`), a partial upgrade is named as such
 (`08e11b0`). The rest is MBIM, MHI and PCIe work, LuCI role plumbing and
 docs.
+
+**The host suite, before and after.** Run on the host, the source suites of
+both lines end with one red suite: `test_fcc_fibocom: 16 checks, 4
+failures` (pre35: 70 suites, 8390 checks, 69 green; pre60: 72 suites,
+8662 checks, 71 green). It is the host, not the line: the suite reads the
+machine's own SMBIOS table and its checks assume one without a type-133
+entry (`tests/test_fcc_fibocom.uc:48`); a host that has one — this one
+does — fails four checks on both lines. Compare the *set* of red suites
+before and after a bump, not the exit code: it is non-zero on both.
 
 **Three things a bump has that a clean install does not.**
 
