@@ -296,7 +296,8 @@ def _terminate(signum: int, frame: object) -> None:
     raise SystemExit(128 + signum)
 
 
-def wait_fresh_arming(proc, deadline: float, expect_mac: str | None = None) -> bool:
+def wait_fresh_arming(proc, deadline: float, expect_mac: str | None = None,
+                      accept_armed: bool = False) -> bool:
     """True when the bay shows link drop -> link up -> live ARP answer.
 
     With *expect_mac* (full address or OUI prefix) the answer must come from
@@ -310,11 +311,18 @@ def wait_fresh_arming(proc, deadline: float, expect_mac: str | None = None) -> b
     first one, each heartbeat reading only "waiting for power-cycle").
     That state is named as such while it lasts and again when the window
     ends.
+
+    *accept_armed* is the operator's override for exactly that state: the
+    POST goes to the arming that is already answering, as soon as it does,
+    and the console says so. It needs *expect_mac* — without a link cycle
+    the recovery server's MAC is the only thing telling it from a booted
+    OS at the recovery IP — so one without the other arms nothing.
     """
     saw_drop_at: float | None = None
     heartbeat = time.monotonic()
     stale_note, stale_seen = float("-inf"), False
     reported = False
+    override = accept_armed and expect_mac is not None
 
     def window_ended() -> bool:
         if stale_seen:
@@ -343,6 +351,10 @@ def wait_fresh_arming(proc, deadline: float, expect_mac: str | None = None) -> b
                 return True
         elif carrier == 1 and from_recovery_server:
             stale_seen = True
+            if override:
+                print(f"[watch] OPERATOR OVERRIDE (--accept-armed): no link drop seen, using the "
+                      f"arming that is already answering ({neigh})")
+                return True
             if now - stale_note > 60:
                 print(f"[watch] the recovery server is ALREADY answering ({neigh[:60]}) but no "
                       "link drop was seen just before it: this watcher cannot date that arming "
@@ -461,7 +473,19 @@ def main(argv: list[str] | None = None) -> int:
                     help="MAC (or OUI prefix) the recovery server must answer with — "
                          "the model's recovery_mac_prefix; another MAC at the recovery "
                          "IP is a booted OS and never arms the POST")
+    p.add_argument("--accept-armed", action="store_true",
+                   help="OPERATOR OVERRIDE (needs --recovery-mac): the unit is in recovery "
+                        "right now but this watcher cannot see the link drop that dates "
+                        "it — it was armed before the watch started (bench 2026-12-07: "
+                        "two windows expired on a unit already answering). The POST then "
+                        "goes to the arming that is already answering, as soon as it "
+                        "answers ARP with the recovery MAC. The operator owns the claim "
+                        "that nothing was sent to the unit before")
     args = p.parse_args(argv)
+    if args.accept_armed and not args.recovery_mac:
+        p.error("--accept-armed needs --recovery-mac: without a link cycle the recovery "
+                "server's MAC is the only thing telling it from a booted OS at the "
+                "recovery IP")
     signal.signal(signal.SIGTERM, _terminate)
     direct = args.direct_iface
     trunk = bool(args.carrier_switch or args.carrier_port)
@@ -494,6 +518,9 @@ def main(argv: list[str] | None = None) -> int:
           "whenever ready (how it enters recovery is the model's recipe, not this tool's)")
     if args.recovery_mac:
         print(f"[watch] arming counts only when the recovery IP answers with {args.recovery_mac}")
+    if args.accept_armed:
+        print("[watch] --accept-armed: OPERATOR OVERRIDE — the link cycle is not required; "
+              "the first live ARP answer from the recovery server arms the POST")
 
     capture = nullcontext() if args.no_pcap else \
         BayPcap(args.switch, args.key, args.svi, args.pcap_dir, direct_iface=direct)
@@ -512,8 +539,12 @@ def main(argv: list[str] | None = None) -> int:
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
         try:
             if not wait_fresh_arming(proc, time.monotonic() + args.watch_timeout,
-                                     args.recovery_mac):
-                print("[verdict] WINDOW TIMEOUT — no fresh arming seen; rerun after a power-cycle")
+                                     args.recovery_mac, args.accept_armed):
+                if args.accept_armed:
+                    print(f"[verdict] WINDOW TIMEOUT — the recovery IP never answered with "
+                          f"{args.recovery_mac}; rerun after a power-cycle")
+                else:
+                    print("[verdict] WINDOW TIMEOUT — no fresh arming seen; rerun after a power-cycle")
                 return 2
             endpoint = (f"http://{args.recovery_ip}/upload" if direct
                         else f"http://127.0.0.1:{args.local_port}/upload")

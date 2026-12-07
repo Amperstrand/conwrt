@@ -133,6 +133,51 @@ def test_stale_notice_also_covers_a_cycle_that_answered_too_late(capsys, monkeyp
     assert "fresh arming detected" not in out
 
 
+def test_accept_armed_uses_the_answering_server_and_says_so(capsys):
+    """The operator's override for a unit armed before the watch started:
+    the arming that is already answering is used, and the console says who
+    decided that."""
+    lines = _lines(*([f"POLL C=1 N={REACHABLE}"] * 5))
+    assert recover_bay.wait_fresh_arming(lines, time.monotonic() + 60, SOFT_MAC, accept_armed=True)
+    out = capsys.readouterr().out
+    assert "OPERATOR OVERRIDE (--accept-armed)" in out
+    assert "no link drop seen" in out
+    assert "fresh arming detected" not in out
+
+
+def test_accept_armed_needs_the_recovery_servers_own_mac(capsys):
+    """Without a link cycle the MAC is the only thing telling the recovery
+    server from a booted OS at the same IP: the override never fires on
+    another MAC, nor without an expected one."""
+    lines = _lines(*([f"POLL C=1 N={STOCK_OS}"] * 3))
+    assert not recover_bay.wait_fresh_arming(lines, time.monotonic() + 60, SOFT_MAC, accept_armed=True)
+    assert not recover_bay.wait_fresh_arming(_lines(*([f"POLL C=1 N={REACHABLE}"] * 3)),
+                                             time.monotonic() + 60, None, accept_armed=True)
+    assert "OPERATOR OVERRIDE" not in capsys.readouterr().out
+
+
+def test_accept_armed_needs_a_readable_link(capsys):
+    lines = _lines(f"POLL C=? N={REACHABLE}")
+    assert not recover_bay.wait_fresh_arming(lines, time.monotonic() + 60, SOFT_MAC, accept_armed=True)
+    assert "OPERATOR OVERRIDE" not in capsys.readouterr().out
+
+
+def test_accept_armed_leaves_a_dated_cycle_alone(capsys):
+    """A cycle the watcher did see is still reported as what it is."""
+    lines = _lines("POLL C=0 N=none", f"POLL C=1 N={REACHABLE}")
+    assert recover_bay.wait_fresh_arming(lines, time.monotonic() + 60, SOFT_MAC, accept_armed=True)
+    out = capsys.readouterr().out
+    assert "fresh arming detected" in out
+    assert "OPERATOR OVERRIDE" not in out
+
+
+def test_accept_armed_without_recovery_mac_is_a_usage_error(capsys):
+    with pytest.raises(SystemExit) as e:
+        recover_bay.main(["--image", "x.bin", "--direct-iface", "eth0.1006", "--accept-armed"])
+    assert e.value.code == 2
+    assert "--accept-armed needs --recovery-mac" in capsys.readouterr().err
+
+
 def test_sigterm_unwinds_instead_of_orphaning_the_pcap():
     with pytest.raises(SystemExit) as info:
         recover_bay._terminate(15, None)
