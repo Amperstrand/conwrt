@@ -249,6 +249,55 @@ def check_gate_verb_exists(help_text: str, verb: str) -> GateResult:
     )
 
 
+def check_http_path(
+    relay_declared: bool,
+    dp_reachable: bool | None,
+    router_has_wan: bool | None,
+) -> GateResult:
+    """The download needs a working HTTP path to the SM-DP+; nothing else.
+
+    This gate exists because the absence of that path cost two live attempts and
+    reported as "es9p_initiate_authentication: HTTP transport failed" — which
+    reads like a network fault but was an architecture mistake: the router has no
+    WAN until a profile is installed, so the HTTPS leg MUST happen off-box via a
+    relay. A gate that looks for a relay *on the router* can never pass on a unit
+    that has no WAN, so the shape checked here is deliberately the real one:
+
+        lpac on the router  --stdio-->  relay on the host  --TLS-->  SM-DP+
+
+    Either a router-side WAN (a unit that already has data) OR a declared
+    host-side relay with a proven reachable DP satisfies this. Both are evidence
+    about the path, not about the card, so neither can authorize an install on
+    its own — but a download cannot work without one of them.
+    """
+    if router_has_wan:
+        return GateResult("http_path", True, "router has its own WAN route")
+
+    if not relay_declared:
+        return GateResult(
+            "http_path",
+            False,
+            "no HTTP path: router has no WAN and no host-side relay is declared "
+            "(LPAC_HTTP=stdio + relay). A download here fails at "
+            "es9p_initiate_authentication",
+        )
+
+    if dp_reachable is None:
+        return GateResult(
+            "http_path", False, "relay declared but the SM-DP+ was never probed"
+        )
+    if not dp_reachable:
+        return GateResult(
+            "http_path",
+            False,
+            "relay declared but the SM-DP+ did not answer — transport is broken, "
+            "so this is not a card or credential problem",
+        )
+    return GateResult(
+        "http_path", True, "host-side relay active and the SM-DP+ answered"
+    )
+
+
 def evaluate_download_gate(
     *,
     env: dict[str, str],
@@ -261,6 +310,9 @@ def evaluate_download_gate(
     sim_state_after: str | None,
     uqmi_help: str,
     evidence_blockers: list[str] | None = None,
+    relay_declared: bool = False,
+    dp_reachable: bool | None = None,
+    router_has_wan: bool | None = None,
 ) -> GateReport:
     """Full pre-flight for a paid download. Callers must call ``require()``."""
     report = GateReport()
@@ -278,6 +330,9 @@ def evaluate_download_gate(
         report.results.append(check_gate_verb_exists(uqmi_help, verb))
     report.results.append(
         check_cold_reset(sim_state_before, sim_state_powered_off, sim_state_after)
+    )
+    report.results.append(
+        check_http_path(relay_declared, dp_reachable, router_has_wan)
     )
     # Evidence that could not be BOUND to this unit/boot/attempt is a blocker in
     # its own right, even when the payloads look right.

@@ -58,9 +58,13 @@ def collect(monkeypatch, tmp_path):
     # uqmi help, unit identity, boot id.
     resolve = [(0, ""), (1, ""), (0, "/usr/bin/esim-lpac")]
 
-    def run(probe=(0, PROBE), help_result=(0, HELP), identity=ident, boot_id=boot):
-        replies = iter(resolve + [probe, help_result, identity, boot_id])
+    def run(probe=(0, PROBE), help_result=(0, HELP), identity=ident, boot_id=boot,
+            wan=(1, "")):
+        # wan defaults to "no default route": the router has no WAN until a
+        # profile is installed, so that is the honest default for this fixture.
+        replies = iter(resolve + [probe, help_result, wan, identity, boot_id])
         monkeypatch.setattr(preflight, "ssh", lambda *a, **kw: next(replies))
+        monkeypatch.setattr(preflight, "probe_dp", lambda host: True)
         return preflight.gather("target.invalid", "/opt/lpac", str(state))
     return run
 
@@ -113,13 +117,36 @@ def test_evidence_from_another_unit_blocks(collect, tmp_path, monkeypatch):
     )
     path = tmp_path / "other.json"
     path.write_text(json.dumps(other))
-    facts = collect()
-    replies = iter([(0, ""), (1, ""), (0, "/usr/bin/esim-lpac"), (0, PROBE), (0, HELP),
-                    (0, "zyxel,nr7101\nd4:1a:d1:d2:1a:78"), (0, BOOT_ID)])
-    monkeypatch.setattr(preflight, "ssh", lambda *a, **kw: next(replies))
+    # Dispatch on the command rather than on call order: the number of path
+    # probes depends on which layout exists, so an ordered stub silently
+    # desynchronises and the test then fails for the wrong reason.
+    def fake_ssh(_host, cmd, *a, **kw):
+        cmd = str(cmd)
+        if "board_name" in cmd:
+            return 0, "zyxel,nr7101\nd4:1a:d1:d2:1a:78"
+        if "boot_id" in cmd:
+            return 0, BOOT_ID
+        if "^default" in cmd or "default" in cmd:
+            return 1, "0"
+        if "driver_http_curl" in cmd and "-e " in cmd:
+            return 1, ""
+        if "lpac version" in cmd:
+            return 0, PROBE.split("binary_rc=")[0] + "binary_rc=0"
+        if "ldd" in cmd:
+            return 0, "ldd_rc=0"
+        if "uqmi --help" in cmd:
+            return 0, HELP
+        if "control.so" in cmd:
+            return 0, PROBE
+        if "for f in" in cmd:
+            return 0, "/usr/bin/esim-lpac"
+        return 0, ""
+
+    monkeypatch.setattr(preflight, "ssh", fake_ssh)
+    monkeypatch.setattr(preflight, "probe_dp", lambda h: True)
     facts = preflight.gather("target.invalid", "/opt/lpac", str(path))
     assert facts["sim_state_before"] is None
-    assert any("different unit" in b for b in facts["evidence_blockers"])
+    assert any("different unit" in b for b in facts["evidence_blockers"]), facts["evidence_blockers"]
 
 
 def test_failed_identity_read_blocks_evidence(collect, monkeypatch):
@@ -162,3 +189,29 @@ def test_transport_error_cannot_satisfy_a_verb_check(collect):
     assert facts["uqmi_help"] == ""
     report = evaluate_download_gate(**facts)
     assert "verb:--uim-power-off" in {r.name for r in report.blockers}
+
+
+def test_missing_evidence_cannot_pass_while_reporting_it_missing(tmp_path, monkeypatch):
+    """A fail-open introduced by the reporting path itself.
+
+    The CLI printed the evidence blockers by POPPING them off the facts dict, so
+    the gate then received an empty list and PASSED — while the same run printed
+    "no cold-reset evidence". Reporting must never consume the verdict.
+    """
+    for key, value in {"LPAC_APDU": "at_csim", "LPAC_APDU_AT_HEX": "UPPER",
+                       "LPAC_APDU_DEBUG": "1", "LPAC_DEBUG_ES10B": "1"}.items():
+        monkeypatch.setenv(key, value)
+
+    replies = iter([(0, ""), (1, ""), (0, "/usr/bin/esim-lpac"), (0, PROBE), (0, HELP),
+                    (1, ""), (0, "zyxel,nr7101\nd4:1a:d1:d2:1a:78"), (0, BOOT_ID)])
+    monkeypatch.setattr(preflight, "ssh", lambda *a, **kw: next(replies))
+    monkeypatch.setattr(preflight, "probe_dp", lambda h: True)
+    monkeypatch.setattr(preflight, "probe_dp", lambda h: True)
+
+    facts = preflight.gather("target.invalid", "/opt/lpac",
+                             str(tmp_path / "absent.json"))
+    # The blockers must survive being reported.
+    assert facts["evidence_blockers"], "blockers were consumed by reporting"
+    report = evaluate_download_gate(**facts)
+    assert not report.ok
+    assert "cold_reset_evidence" in {r.name for r in report.blockers}

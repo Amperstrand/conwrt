@@ -14,7 +14,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from esim.download_gate import (  # noqa: E402
+from esim.download_gate import (
+    check_http_path,  # noqa: E402
     DownloadNotReady,
     GateReport,
     check_backend,
@@ -215,6 +216,13 @@ def test_full_gate_passes_on_the_verified_configuration() -> None:
         sim_state_powered_off="{}",
         sim_state_after='{"card_application_state": "ready"}',
         uqmi_help=UQMI_HELP,
+        # A download cannot happen without an HTTP path. This test used to omit
+        # it and still assert success — which is exactly the blind spot that let
+        # two live attempts die at es9p_initiate_authentication. Declaring the
+        # path here is now part of "the verified configuration".
+        relay_declared=True,
+        dp_reachable=True,
+        router_has_wan=False,
     )
     assert report.ok is True
     assert report.blockers == []
@@ -323,3 +331,70 @@ def test_discriminating_preload_still_blocks_a_failed_load():
     )
     assert not result.ok
     assert "failed to preload" in result.detail
+
+
+# --- http path gate -------------------------------------------------------
+# Two live attempts failed at es9p_initiate_authentication with "HTTP transport
+# failed". That read like a network fault and was actually an architecture
+# mistake: no relay existed, and the router has no WAN until a profile is
+# installed. The gate below is the one that would have caught it.
+
+
+def test_no_wan_and_no_relay_blocks_with_the_real_cause():
+    result = check_http_path(relay_declared=False, dp_reachable=None,
+                             router_has_wan=False)
+    assert not result.ok
+    assert "es9p_initiate_authentication" in result.detail
+
+
+def test_relay_declared_but_dp_unreachable_blocks():
+    """Proves transport, not credentials — the distinction that matters."""
+    result = check_http_path(relay_declared=True, dp_reachable=False,
+                             router_has_wan=False)
+    assert not result.ok
+    assert "not a card or credential problem" in result.detail
+
+
+def test_relay_declared_but_never_probed_blocks():
+    result = check_http_path(relay_declared=True, dp_reachable=None,
+                             router_has_wan=False)
+    assert not result.ok
+    assert "never probed" in result.detail
+
+
+def test_relay_and_reachable_dp_passes():
+    result = check_http_path(relay_declared=True, dp_reachable=True,
+                             router_has_wan=False)
+    assert result.ok, result.detail
+
+
+def test_router_with_own_wan_passes_without_relay():
+    """A unit that already has data does not need a relay."""
+    result = check_http_path(relay_declared=False, dp_reachable=None,
+                             router_has_wan=True)
+    assert result.ok, result.detail
+
+
+def test_unmeasured_wan_and_no_relay_blocks():
+    """Unknown is not a pass — the gate must not assume a WAN exists."""
+    result = check_http_path(relay_declared=False, dp_reachable=None,
+                             router_has_wan=None)
+    assert not result.ok
+
+
+def test_http_failure_is_named_in_the_full_report():
+    """The historical failure shape must surface as http_path, not as mystery."""
+    report = evaluate_download_gate(
+        env=GOOD_ENV,
+        driver_preload_rc=0,
+        missing_sonames=[],
+        binary_runs=True,
+        sim_state_before='{"card_application_state": "ready"}',
+        sim_state_powered_off="{}",
+        sim_state_after='{"card_application_state": "ready"}',
+        uqmi_help=UQMI_HELP,
+        relay_declared=False,
+        dp_reachable=None,
+        router_has_wan=False,
+    )
+    assert "http_path" in {b.name for b in report.blockers}

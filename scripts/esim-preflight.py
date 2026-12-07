@@ -28,7 +28,10 @@ import json
 import os
 import re
 import subprocess
+import ssl
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -124,7 +127,44 @@ def find_lpac_binary(host: str, lpac_root: str) -> str:
     return found or f"{lpac_root}/bin/lpac"
 
 
-def gather(host: str, lpac_root: str, evidence_path: str | None) -> dict:
+def ssl_context() -> ssl.SSLContext:
+    """System roots plus the GSMA private CI bundle.
+
+    Production SM-DP+ endpoints chain to GSMA's private roots, which are in no
+    public trust store. Probing with a bare system context would report the DP
+    unreachable on a perfectly good path — the same false negative that made
+    lpac print "HTTP transport failed".
+    """
+    bundle = os.environ.get(
+        "GSMA_CA_BUNDLE",
+        str(Path(__file__).resolve().parents[1] / "tools/nadanada/gsma-ci-bundle.pem"),
+    )
+    ctx = ssl.create_default_context(cafile=bundle if Path(bundle).is_file() else None)
+    return ctx
+
+
+def probe_dp(dp_host: str) -> bool:
+    """Is the SM-DP+ answering HTTP at all?
+
+    Any HTTP status counts — a 403/405 is proof that TLS, DNS and routing work,
+    which is the only question this answers. Only a transport failure (no
+    response) means the path is broken. Distinguishing those is the whole point:
+    "HTTP transport failed" from lpac must never again be confused with the DP
+    refusing a credential.
+    """
+    try:
+        with urllib.request.urlopen(
+            f"https://{dp_host}/", timeout=25, context=ssl_context()
+        ) as resp:
+            return 200 <= resp.status < 500
+    except urllib.error.HTTPError:
+        return True          # a real status: transport is fine
+    except Exception:        # noqa: BLE001 - any failure to reach means unreachable
+        return False
+
+
+def gather(host: str, lpac_root: str, evidence_path: str | None,
+           dp_host: str = 'rsp-3104.idemia.io') -> dict:
     """Collect every fact the gate needs. Read-only on the device."""
     env_present: dict[str, str] = {}
 
@@ -203,6 +243,17 @@ def gather(host: str, lpac_root: str, evidence_path: str | None) -> dict:
     # authorizes nothing.
     evidence = read_bound_evidence(host, evidence_path)
 
+    # The HTTP path is measured, never assumed. Two failures were spent on
+    # "HTTP transport failed" being read as a network fault when the real cause
+    # was that no relay existed at all — the router has no WAN until a profile
+    # is installed, so the TLS leg must happen on the host.
+    wan_rc, wan_out = ssh(host, "ip route | grep -c '^default' || true")
+    router_has_wan = wan_rc == 0 and wan_out.strip() not in ("", "0")
+    relay_declared = bool(
+        os.environ.get("LPAC_RELAY") or os.environ.get("LPAC_HTTP") == "stdio"
+    )
+    dp_reachable = probe_dp(dp_host) if relay_declared else None
+
     return {
         "env": env_present,
         "driver_preload_rc": preload_rc,
@@ -214,6 +265,9 @@ def gather(host: str, lpac_root: str, evidence_path: str | None) -> dict:
         "sim_state_powered_off": evidence.get("powered_off"),
         "sim_state_after": evidence.get("after"),
         "evidence_blockers": evidence.get("blockers", []),
+        "relay_declared": relay_declared,
+        "dp_reachable": dp_reachable,
+        "router_has_wan": router_has_wan,
     }
 
 
@@ -273,14 +327,22 @@ def main(argv: list[str] | None = None) -> int:
         help="bundle root (containing lib/lpac and bin/lpac)",
     )
     ap.add_argument(
+        "--dp",
+        default="rsp-3104.idemia.io",
+        help="SM-DP+ host used for the HTTP reachability probe",
+    )
+    ap.add_argument(
         "--evidence",
         default="/tmp/g3-evidence.json",
         help="cold-reset record produced by esim-collect-reset.py (bound to unit/boot/attempt)",
     )
     args = ap.parse_args(argv)
 
-    facts = gather(args.host, args.lpac_root, args.evidence)
-    for blocker in facts.pop("evidence_blockers", []):
+    facts = gather(args.host, args.lpac_root, args.evidence, args.dp)
+    # Read, do NOT remove: popping the blockers here made the gate see an empty
+    # list and pass while simultaneously printing "no cold-reset evidence" — a
+    # fail-open introduced by the reporting code itself.
+    for blocker in facts.get("evidence_blockers") or []:
         print(f"  evidence: {blocker}", file=sys.stderr)
     report = evaluate_download_gate(**facts)
 
