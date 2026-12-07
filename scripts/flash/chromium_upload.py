@@ -97,12 +97,14 @@ def build_local_form(endpoint: str, field: str = "firmware") -> str:
 # The device responds with "Upgrade successfully!" only when it can — most
 # POSTs end mid-navigation because flashing starts immediately. A hung
 # navigation is therefore NOT proof of acceptance: an idle-dead recovery
-# server (window > ~5-8 min since arming) ACCEPTS THE TCP CONNECTION and
-# never responds, which looks identical from the browser side (seen live
-# 2026-10-19: two "page is navigating" verdicts while the recovery server
-# stayed ARP-present — the POSTs never consumed). The only in-band proof
-# is a real response body; everything else is PENDING until the caller
-# verifies the recovery server VANISHED (ARP for the recovery IP).
+# server ACCEPTS THE TCP CONNECTION and never responds, which looks
+# identical from the browser side (seen live 2026-10-19: two "page is
+# navigating" verdicts while the recovery server stayed ARP-present — the
+# POSTs never consumed). It is a class, not a clock: on 2026-12-07 an
+# arming more than 2 h old consumed the POST normally, so age alone never
+# decides it. The only in-band proof is a real response body; everything
+# else is PENDING until the caller verifies the recovery server VANISHED
+# (ARP for the recovery IP).
 _ACCEPTED_MARKERS = (
     "upgrade successfully",
 )
