@@ -538,15 +538,25 @@ gate_slot_identity() {
         --uim-channel-id=1 >/dev/null 2>&1 || true
   out="$(uqmi -t 10000 -d "$WDM_DEV" --uim-channel-open "$ISDR_AID" \
         --uim-slot="$SIM_SLOT" 2>&1)"
+  # The answer with every space, tab and newline removed. uqmi prints JSON in
+  # the layout its libc likes: one line on the bench unit, four with a tab
+  # before each key on the production unit (2026-12-07), where a real 9000
+  # read as a FAIL while only spaces were removed.
+  flat="$(printf '%s' "$out" | tr -d ' \t\n')"
+  ch="$(printf '%s' "$out" | sed -n 's/.*"channel_id": *\([0-9]*\).*/\1/p' | head -1)"
+  # Close what this gate opened BEFORE any verdict, pass or fail. The ISD-R
+  # applet takes one logical channel: one left open makes every later
+  # session's SELECT of the applet answer 6999, until the channel is closed
+  # (2026-12-07: a false FAIL here did exactly that, repaired with this same
+  # close by id).
+  [ -n "$ch" ] && uqmi -t 8000 -d "$WDM_DEV" --uim-channel-close \
+        --uim-slot="$SIM_SLOT" --uim-channel-id="$ch" >/dev/null 2>&1 || true
   # 9000 is BOTH bytes: sw1 144 and sw2 0. Matching sw1 alone let a
   # 61xx / 63Cx status through as a proven eUICC.
-  case "$(printf '%s' "$out" | tr -d ' ')" in
+  case "$flat" in
     *'"sw1":144,"sw2":0'*) : ;;
     *) fail "logical slot $SIM_SLOT did not answer the ISD-R AID with 9000: $out"; return 1 ;;
   esac
-  ch="$(printf '%s' "$out" | sed -n 's/.*"channel_id": *\([0-9]*\).*/\1/p')"
-  [ -n "$ch" ] && uqmi -t 8000 -d "$WDM_DEV" --uim-channel-close \
-        --uim-slot="$SIM_SLOT" --uim-channel-id="$ch" >/dev/null 2>&1 || true
   pass "logical slot $SIM_SLOT is the eUICC (ISD-R SELECT 9000)"
 }
 

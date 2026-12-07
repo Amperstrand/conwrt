@@ -521,6 +521,38 @@ def test_slot_identity_refuses_a_slot_that_is_not_a_euicc(gate_env):
     assert "did not answer the ISD-R AID" in r.stdout
 
 
+def test_slot_identity_reads_the_answer_in_the_units_own_layout(gate_env):
+    """uqmi prints JSON in more than one layout (2026-12-07, production unit).
+
+    The gate removed spaces only, so the same 9000 that passes on one line
+    read as a FAIL when it came on four with a tab before each key. Every
+    earlier test fed the one-line layout, so none could see it.
+    """
+    env, set_out, _ = gate_env
+    set_out("open.out", '{\n\t"channel_id": 2,\n\t"sw1": 144,\n\t"sw2": 0\n}\n')
+    r = run_gate(env, "gate_slot_identity")
+    assert r.returncode == 0, r.stdout
+    assert "ISD-R SELECT 9000" in r.stdout
+
+
+def test_slot_identity_closes_its_channel_before_it_fails(gate_env):
+    """A FAIL must not leave the channel the gate has just opened behind.
+
+    The ISD-R applet takes one logical channel. One left open makes every
+    later session's SELECT of the applet answer 6999 until it is closed
+    (2026-12-07: seven minutes of that on the production unit, after a
+    false FAIL). Channel 2, because the gate closes channel 1 by design
+    before it opens anything.
+    """
+    env, set_out, stub_file = gate_env
+    set_out("open.out", '{"channel_id": 2, "sw1": 144, "sw2": 100}\n')
+    r = run_gate(env, "gate_slot_identity")
+    assert r.returncode != 0
+    assert "did not answer the ISD-R AID" in r.stdout
+    calls = stub_file("uqmi.calls").read_text()
+    assert "--uim-channel-close" in calls and "--uim-channel-id=2" in calls, calls
+
+
 def test_transport_gate_rejects_the_demo_driver(gate_env):
     """``at`` is upstream's demo backend and slated for removal."""
     env, set_out, _ = gate_env
