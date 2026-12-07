@@ -17,13 +17,28 @@ Sequence: watch (until fresh arming, --watch-timeout) -> fire (local-form
 Chromium POST via an ssh -L tunnel) -> gate (recovery ARP must vanish within
 --gate-timeout) -> optional door watch (--door-ip, e.g. 192.168.1.1 for
 lan_ip_mode=keep images; prints the door MAC so bay<->unit identity resolves).
+
+Three transports: switch mode (ssh tunnel + SVI aliases, the default), direct
+mode (``--direct-iface``: a cable between the host NIC and the unit, carrier
+read from the host's own interface) and trunk mode (``--direct-iface`` plus
+``--carrier-switch``/``--carrier-port``: the host sits on the switch trunk
+with one VLAN subinterface per bay and the unit hangs off a bay port, so the
+carrier is read from the SWITCH PORT while ARP and the upload stay on the
+local subinterface). Direct mode refuses to run unless the recovery IP and
+the door IP both egress the direct interface: a stale sibling subinterface
+holding the same subnet makes the kernel discard valid replies "from the
+wrong wire" while everything looks configured.
 """
 from __future__ import annotations
 
 import argparse
+import ipaddress
+import queue
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Callable, Iterator
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -31,6 +46,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from flash.chromium_upload import upload
 
 FRESH_STATES = ("REACHABLE", "DELAY", "PROBE")
+UNKNOWN = -1
+DOOR_SUBNET = ipaddress.ip_network("192.168.1.0/24")
+DOOR_ALIAS = "192.168.1.2"
 
 
 class BayPcap:
@@ -117,13 +135,139 @@ def poller_cmd(svi: str, port: str, recovery_ip: str) -> str:
 
 
 def parse_poll(line: str) -> tuple[int, str]:
-    carrier, neigh = 0, "none"
+    """Carrier (``UNKNOWN`` when the line carries none) and neigh state.
+
+    Only a literal ``0`` is a link drop: ``wait_fresh_arming`` arms a cycle
+    on it, so a garbled or missing reading must never be able to fake one.
+    """
+    carrier, neigh = UNKNOWN, "none"
     if "POLL C=" in line:
         rest = line.split("POLL C=", 1)[1]
-        carrier = int(rest[0]) if rest[:1].isdigit() else 0
+        carrier = int(rest[0]) if rest[:1].isdigit() else UNKNOWN
         if " N=" in rest:
             neigh = rest.split(" N=", 1)[1].strip()
     return carrier, neigh
+
+
+def route_egress(ip: str) -> str:
+    """Interface the kernel would send *ip* out (``?`` when unroutable)."""
+    out = subprocess.run(["ip", "route", "get", ip], capture_output=True,
+                         text=True, check=False).stdout
+    return out.split(" dev ", 1)[1].split()[0] if " dev " in out else "?"
+
+
+def _sh(cmd: str) -> None:
+    subprocess.run(["sh", "-c", cmd], capture_output=True, check=False)
+
+
+def door_egress(door_ip: str, iface: str) -> str:
+    """Egress device for the door IP as ``watch_door`` will see it.
+
+    The door watch adds ``DOOR_ALIAS`` to the interface for the default
+    door subnet, so the check runs with that alias in place; an interface
+    found without the alias is left without it.
+    """
+    owns_alias = DOOR_ALIAS in subprocess.run(
+        ["ip", "-4", "addr", "show", "dev", iface], capture_output=True,
+        text=True, check=False).stdout
+    temporary = not owns_alias and ipaddress.ip_address(door_ip) in DOOR_SUBNET
+    if temporary:
+        _sh(f"ip addr add {DOOR_ALIAS}/24 dev {iface}")
+    try:
+        return route_egress(door_ip)
+    finally:
+        if temporary:
+            _sh(f"ip addr del {DOOR_ALIAS}/24 dev {iface}")
+
+
+def local_neigh(iface: str, ip: str) -> str:
+    """Resolve *ip* on *iface* (one ping) and return its neighbor entry."""
+    return subprocess.run(
+        ["sh", "-c", f"ping -c1 -W1 {ip} >/dev/null 2>&1; "
+                     f"ip neigh show {ip} dev {iface} 2>/dev/null | head -1"],
+        capture_output=True, text=True, check=False).stdout.strip()
+
+
+class TrunkCarrierPoller:
+    """POLL-line source for a unit that hangs off a switch port.
+
+    Direct mode reads the carrier from the host's own interface, which only
+    works with a cable between the host and the unit. On a bench the host
+    sits on the switch trunk and the unit hangs off a bay port, so the host's
+    carrier never moves: the link state is read from the SWITCH PORT over one
+    persistent ssh stream while the recovery IP is resolved on the local
+    subinterface, which is L2-adjacent to the unit through the switch.
+
+    A silent or garbled stream reads as carrier ``UNKNOWN``, never as a link
+    drop: only the switch reporting ``0`` may arm a cycle.
+    """
+
+    STREAM_SILENCE = 5.0
+
+    def __init__(self, iface: str, recovery_ip: str, switch: str, port: str,
+                 key: str | None = None, interval: float = 1.0,
+                 carrier_lines: Callable[[], Iterator[str]] | None = None) -> None:
+        self.iface, self.recovery_ip = iface, recovery_ip
+        self.switch, self.port = switch, port
+        self.key = str(Path.home() / ".ssh/id_ed25519") if key is None else key
+        self.interval = interval
+        self._carrier_lines = carrier_lines or self._ssh_carrier_lines
+        self._values: queue.Queue[str] = queue.Queue()
+        self._stop = threading.Event()
+        self._procs: list[subprocess.Popen] = []
+        self._thread = threading.Thread(target=self._pump, daemon=True)
+        self._thread.start()
+
+    def _ssh_carrier_lines(self) -> Iterator[str]:
+        remote = (f"while :; do cat /sys/class/net/{self.port}/carrier 2>/dev/null "
+                  f"|| echo 0; sleep {self.interval:g}; done")
+        proc = subprocess.Popen(["ssh", *ssh_opts(self.key), self.switch, remote],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True)
+        self._procs.append(proc)
+        yield from proc.stdout
+
+    def _pump(self) -> None:
+        """Feed carrier readings to the queue; a dropped stream is restarted."""
+        backoff = 1.0
+        while not self._stop.is_set():
+            seen = 0
+            try:
+                for line in self._carrier_lines():
+                    seen += 1
+                    self._values.put(line.strip())
+            except (OSError, ValueError):
+                pass
+            if seen:
+                backoff = 1.0
+            if self._stop.wait(backoff):
+                return
+            backoff = min(backoff * 2, 10.0)
+
+    def lines(self) -> Iterator[str]:
+        carrier, seen = UNKNOWN, time.monotonic()
+        while True:
+            try:
+                while True:
+                    value = self._values.get_nowait()
+                    seen = time.monotonic()
+                    carrier = int(value) if value in ("0", "1") else UNKNOWN
+            except queue.Empty:
+                pass
+            if time.monotonic() - seen > self.STREAM_SILENCE:
+                carrier = UNKNOWN
+            neigh = local_neigh(self.iface, self.recovery_ip) or "none"
+            yield f"POLL C={carrier} N={neigh}\n"
+
+    @property
+    def stdout(self) -> Iterator[str]:
+        return self.lines()
+
+    def terminate(self) -> None:
+        self._stop.set()
+        for proc in self._procs:
+            if proc.poll() is None:
+                proc.terminate()
 
 
 def wait_fresh_arming(proc, deadline: float) -> bool:
@@ -142,7 +286,8 @@ def wait_fresh_arming(proc, deadline: float) -> bool:
             print(f"[watch] fresh arming detected: link cycle + live ARP ({neigh})")
             return True
         if now - heartbeat > 10:
-            print(f"[watch] waiting for power-cycle (carrier={carrier}, "
+            shown = "unknown" if carrier == UNKNOWN else carrier
+            print(f"[watch] waiting for power-cycle (carrier={shown}, "
                   f"neigh={neigh[:60] or 'none'})")
             heartbeat = now
     return False
@@ -172,13 +317,18 @@ def watch_door(switch: str, key: str, svi: str, door_ip: str, timeout: float,
         def ssh_or_local(cmd: str) -> str:
             return subprocess.run(["sh", "-c", cmd], capture_output=True,
                                   text=True, check=False).stdout.strip()
-        ssh_or_local(f"ip addr add 192.168.1.2/24 dev {iface} 2>/dev/null; true")
+        ssh_or_local(f"ip addr add {DOOR_ALIAS}/24 dev {iface} 2>/dev/null; true")
+        dev = route_egress(door_ip)
+        if dev != iface:
+            print(f"[door] WARNING: {door_ip} routes via {dev}, not {iface} — this watch "
+                  f"is BLIND (route shadow); never read its silence as a no-boot")
     else:
         def ssh_or_local(cmd: str) -> str:
             return ssh_run(switch, key, cmd)
         ssh_or_local("ip addr del 192.168.1.254/24 dev switch.1 2>/dev/null; true")
-        ssh_or_local(f"ip addr add 192.168.1.2/24 dev {svi} 2>/dev/null; true")
+        ssh_or_local(f"ip addr add {DOOR_ALIAS}/24 dev {svi} 2>/dev/null; true")
     deadline = time.monotonic() + timeout
+    started = heartbeat = time.monotonic()
     mac = None
     try:
         while time.monotonic() < deadline:
@@ -189,12 +339,17 @@ def watch_door(switch: str, key: str, svi: str, door_ip: str, timeout: float,
                 mac = out.split("lladdr")[1].split()[0] if "lladdr" in out else "?"
                 print(f"[door] UP: {out}")
                 break
+            if time.monotonic() - heartbeat > 60:
+                print(f"[door] still waiting ({int(time.monotonic() - started)}s of "
+                      f"{int(timeout)}s) — hands off the unit: a red LED for minutes "
+                      f"is the backup copy, not a failure")
+                heartbeat = time.monotonic()
             time.sleep(5)
     finally:
         if direct_iface:
-            ssh_or_local(f"ip addr del 192.168.1.2/24 dev {iface} 2>/dev/null; true")
+            ssh_or_local(f"ip addr del {DOOR_ALIAS}/24 dev {iface} 2>/dev/null; true")
         else:
-            ssh_or_local(f"ip addr del 192.168.1.2/24 dev {svi} 2>/dev/null; true")
+            ssh_or_local(f"ip addr del {DOOR_ALIAS}/24 dev {svi} 2>/dev/null; true")
             ssh_or_local("ip addr add 192.168.1.254/24 dev switch.1 2>/dev/null; true")
     return mac
 
@@ -226,14 +381,37 @@ def main(argv: list[str] | None = None) -> int:
                         "(recovery subnet pre-configured, e.g. 192.168.0.10/24). "
                         "No switch, no tunnel, no SVI aliases — the historically "
                         "clean path. Overrides --switch/--svi/--port transport.")
+    p.add_argument("--carrier-switch", default=None,
+                   help="trunk mode (needs --direct-iface): SWITCH the unit's bay "
+                        "port belongs to, e.g. root@192.168.12.2 — the link state is "
+                        "read from --carrier-port while ARP and the upload stay on "
+                        "--direct-iface")
+    p.add_argument("--carrier-port", default=None,
+                   help="trunk mode: switch port the unit is cabled to, e.g. lan6")
     args = p.parse_args(argv)
     direct = args.direct_iface
+    trunk = bool(args.carrier_switch or args.carrier_port)
+    if (trunk and not (direct and args.carrier_switch and args.carrier_port)) \
+            or (not direct and (args.svi is None or args.port is None)):
+        p.error("trunk mode needs --direct-iface, --carrier-switch and --carrier-port "
+                "together; switch mode needs --svi and --port")
 
     if direct:
         have = subprocess.run(["sh", "-c", f"ip -4 addr show dev {direct} | grep -c 'inet '"],
                               capture_output=True, text=True).stdout.strip()
-        print(f"[setup] direct mode on {direct} (IPv4 addrs: {have}); "
-              f"endpoint http://{args.recovery_ip}/upload")
+        for label, ip, dev in (
+                ("recovery IP", args.recovery_ip, route_egress(args.recovery_ip)),
+                ("door IP", args.door_ip, door_egress(args.door_ip, direct))):
+            if dev != direct:
+                print(f"[verdict] REFUSED — {label} {ip} routes via {dev}, not {direct}: "
+                      f"a sibling interface shadows the subnet and would eat the "
+                      f"replies (ip route get {ip}; 2026-10-19 host-side failure class 1)")
+                return 5
+        print(f"[setup] direct mode on {direct} (IPv4 addrs: {have}; recovery + door "
+              f"IPs egress it); endpoint http://{args.recovery_ip}/upload")
+        if trunk:
+            print(f"[setup] trunk mode: carrier from {args.carrier_switch} port "
+                  f"{args.carrier_port}")
     else:
         ensure_tunnel(args.switch, args.key, args.local_port, args.recovery_ip)
         arm_alias(args.switch, args.key, args.svi, args.client_ip, present=True)
@@ -244,7 +422,11 @@ def main(argv: list[str] | None = None) -> int:
         BayPcap(args.switch, args.key, args.svi, args.pcap_dir, direct_iface=direct)
     with capture:
         poll_cmd = poller_cmd(direct or args.svi, direct or args.port, args.recovery_ip)
-        if direct:
+        if trunk:
+            poller = TrunkCarrierPoller(direct, args.recovery_ip, args.carrier_switch,
+                                        args.carrier_port, args.key)
+            proc = poller
+        elif direct:
             proc = subprocess.Popen(["sh", "-c", poll_cmd],
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     text=True, bufsize=1)
