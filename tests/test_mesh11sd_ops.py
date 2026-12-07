@@ -7,7 +7,9 @@ between the op builder and the registry entry.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib
+import re
 import shlex
 import subprocess
 import sys
@@ -97,8 +99,14 @@ WAN_CALLS = [
     "set network.wan.auto=0",
     "commit network",
 ]
+# mesh11sd 7.3.1 misses its own ULA when the kernel suppresses a leading zero
+# in it; the known build gets a one-line fix, first thing in the script.
+FIX_NOTE = ["# " + line for line in mesh11sd._DAEMON_ULA_FIX_NOTE]
+FIX_BLOCK = mesh11sd._daemon_ula_fix_block().splitlines()
+HEAD = FIX_NOTE + FIX_BLOCK
 DEFAULT_LINES = [
     "# --- Mesh11sd 802.11s mesh ---",
+    *HEAD,
     *LAN_NOTE,
     *LAN_FOLLOWS_LINK_BLOCK,
     *WAN_PROBE_NOTE,
@@ -161,7 +169,7 @@ def _script(params: dict[str, Any]) -> str:
 
 
 def _roaming_line(params: dict[str, Any]) -> str:
-    return _lines({"fast_roaming": "1", **params})[1]
+    return _lines({"fast_roaming": "1", **params})[1 + len(HEAD)]
 
 
 def _syntax_ok(shell: tuple[str, ...], script: str) -> bool:
@@ -199,13 +207,14 @@ def test_option_order_is_commit_then_restart():
 
 def test_roaming_is_staged_and_committed_before_the_daemon_options():
     lines = _lines(HW)
-    assert lines[1].startswith("for s in $(")
-    assert lines[2] == "uci commit wireless"
+    o = 1 + len(HEAD)  # after the header and the daemon fix
+    assert lines[o].startswith("for s in $(")
+    assert lines[o + 1] == "uci commit wireless"
     # then the force_link block, before anything the daemon's start reverts
-    assert lines[3:3 + len(LAN_NOTE) + len(LAN_FOLLOWS_LINK_BLOCK)] == LAN_NOTE + LAN_FOLLOWS_LINK_BLOCK
-    assert lines[3 + len(LAN_NOTE) + len(LAN_FOLLOWS_LINK_BLOCK)] == "uci set mesh11sd.setup.auto_mesh_id='benchmesh-t1'"
+    assert lines[o + 2:o + 2 + len(LAN_NOTE) + len(LAN_FOLLOWS_LINK_BLOCK)] == LAN_NOTE + LAN_FOLLOWS_LINK_BLOCK
+    assert lines[o + 2 + len(LAN_NOTE) + len(LAN_FOLLOWS_LINK_BLOCK)] == "uci set mesh11sd.setup.auto_mesh_id='benchmesh-t1'"
     keep_up = _lines({"lan_follows_link": "0"})
-    assert keep_up[1:1 + len(LAN_KEEP_UP_NOTE) + len(LAN_KEEP_UP_BLOCK)] == LAN_KEEP_UP_NOTE + LAN_KEEP_UP_BLOCK
+    assert keep_up[o:o + len(LAN_KEEP_UP_NOTE) + len(LAN_KEEP_UP_BLOCK)] == LAN_KEEP_UP_NOTE + LAN_KEEP_UP_BLOCK
 
 
 @pytest.mark.parametrize("flag", ["0", "1"])
@@ -290,6 +299,7 @@ def test_step_rides_verbatim_under_set_e_through_the_real_transport():
         lines = payload.splitlines()
         assert lines[0] == "set -e"
         assert lines[1] == "# --- Mesh11sd 802.11s mesh ---"
+        assert lines[2:2 + len(HEAD)] == HEAD  # the daemon fix rides verbatim, first
         assert "do &&" not in payload and "then &&" not in payload
         assert lines[-3:] == ["/etc/init.d/mesh11sd enable", "/etc/init.d/mesh11sd restart",
                               f"echo 'Mesh11sd configured: mesh_id={params.get('mesh_id', 'testmesh')} "
@@ -309,9 +319,10 @@ def test_step_rides_verbatim_under_set_e_through_the_real_transport():
         for shell in SHELLS:
             assert _syntax_ok(shell, payload)
     lines = test_vpn_provider_transport._captured_payload(_script(HW))[1].splitlines()
-    assert lines[2].startswith("for s in $(uci -q show wireless 2>/dev/null ")
-    assert lines[3] == "uci commit wireless"
-    assert lines[4:4 + len(LAN_NOTE)] == LAN_NOTE  # after the roaming line and its commit
+    o = 2 + len(HEAD)
+    assert lines[o].startswith("for s in $(uci -q show wireless 2>/dev/null ")
+    assert lines[o + 1] == "uci commit wireless"
+    assert lines[o + 2:o + 2 + len(LAN_NOTE)] == LAN_NOTE  # after the roaming line and its commit
 
 
 def _run_lan_block(tmp_path: Path, follow: str, gateway: str,
@@ -492,7 +503,7 @@ def test_first_boot_defaults_block_parses_with_the_roaming_loop():
         mode="asu_build",
     )
     script = plan.asu_defaults_script()
-    assert "(\n# --- Mesh11sd 802.11s mesh ---\nfor s in $(" in script
+    assert "(\n# --- Mesh11sd 802.11s mesh ---\n" + "\n".join(HEAD) + "\nfor s in $(" in script
     assert "done\nuci commit wireless\n" in script
     for shell in SHELLS:
         assert _syntax_ok(shell, script)
@@ -563,6 +574,7 @@ def test_mesh_id_is_required():
         ("encryption", "5"), ("mesh_band", "5ghz"), ("auto_config", "3"),
         ("ssid_suffix", "yes"), ("vtun_enable", "2"), ("portal_detect", "2"),
         ("keep_lan_ipv4", "true"), ("fast_roaming", "on"), ("lan_follows_link", "on"),
+        ("daemon_ula_fix", "on"), ("daemon_ula_fix", "yes"),
     ],
 )
 def test_choices_are_enforced_by_the_builder_and_the_registry(param: str, value: str):
@@ -585,7 +597,8 @@ def test_quoted_values_reach_the_device_verbatim():
     assert shlex.split(set_line) == ["uci", "set", f"mesh11sd.setup.mesh_gate_base_ssid={ssid}"]
     assert shlex.split(lines[-1]) == ["echo", f"Mesh11sd configured: mesh_id=testmesh ssid={ssid}"]
     # the roaming line carries the SSID only as a hash, never as text
-    assert "John" not in lines[1] and "mobility_domain=" in lines[1]
+    roaming = _roaming_line({"encryption": "3", "ssid": ssid})
+    assert "John" not in roaming and "mobility_domain=" in roaming
     for shell in SHELLS:
         assert _syntax_ok(shell, script)
 
@@ -623,3 +636,117 @@ def test_registry_metadata():
     assert UC.test_status == "tested"
     assert UC.requires_capabilities == ["wifi"]
     assert "DHCP" in UC.post_install_notes
+
+
+# -- daemon_ula_fix --------------------------------------------------------------
+
+
+# A stand-in for /usr/sbin/mesh11sd: the line the fix edits, verbatim from the
+# 7.3.1 file (line 5625), between two other `$ula_base` matches it must leave
+# alone, and the text it must become, verbatim from the bench's patch.
+ULA_OLD = 'grep "$ula_base"| awk'
+ULA_NEW = 'grep -E "$(echo "$ula_base" | sed -E \'s/:0([0-9a-f]{3})/:0?\\1/g\')" | awk'
+ULA_LINE = '\tlocal ula_list=$(echo "$ip_addrs" | grep "$node_id" | ' + ULA_OLD + ' \'{printf "%s ", $2}\')'
+DAEMON = (
+    "#!/bin/sh\n"
+    "update_known_portals_from_ras() {\n" + ULA_LINE + "\n"
+    '\tcase "$addr" in *"inet6 $ula_base:"*) echo keep ;; esac\n'
+    "}\n"
+    'ula_base="fd$first:$second:$third"\n'
+)
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _daemon_fix_world(tmp_path: Path, monkeypatch, daemon_text, *, reproduce: bool = True):
+    """Point the fix block at a stand-in daemon and its two hashes: the known
+    build hashes to the stand-in, the known patched build to the stand-in with
+    the one line replaced (or to nothing, when `reproduce` is false)."""
+    sbin = tmp_path / "usr" / "sbin"
+    sbin.mkdir(parents=True)
+    daemon = sbin / "mesh11sd"
+    if daemon_text is not None:
+        daemon.write_text(daemon_text)
+        daemon.chmod(0o755)
+    backup = tmp_path / "etc-mesh11sd" / "mesh11sd.orig-7.3.1"
+    monkeypatch.setattr(mesh11sd, "_DAEMON_PATH", str(daemon))
+    monkeypatch.setattr(mesh11sd, "_DAEMON_BACKUP_DIR", str(backup.parent))
+    monkeypatch.setattr(mesh11sd, "_DAEMON_ORIG_SHA256", _sha(DAEMON))
+    monkeypatch.setattr(mesh11sd, "_DAEMON_FIXED_SHA256",
+                        _sha(DAEMON.replace(ULA_OLD, ULA_NEW)) if reproduce else "0" * 64)
+    return daemon, backup
+
+
+def _run_daemon_fix() -> subprocess.CompletedProcess:
+    # the way the transport delivers the step: under `set -e`, with the rest
+    # of the configure script still to come
+    script = "set -e\n" + mesh11sd._daemon_ula_fix_block() + "\necho NEXT-STEP\n"
+    return subprocess.run(["busybox", "sh", "-c", script], env={"PATH": "/usr/bin:/bin"},
+                          capture_output=True, text=True, check=False)
+
+
+def test_daemon_fix_installs_the_one_line_and_keeps_the_original(tmp_path: Path, monkeypatch):
+    daemon, backup = _daemon_fix_world(tmp_path, monkeypatch, DAEMON)
+    r = _run_daemon_fix()
+    assert r.returncode == 0, r.stderr
+    assert "fix installed; original kept at" in r.stdout and "NEXT-STEP" in r.stdout
+    assert daemon.read_text() == DAEMON.replace(ULA_OLD, ULA_NEW)  # that one line, nothing else
+    assert oct(daemon.stat().st_mode & 0o777) == "0o755"
+    assert backup.read_text() == DAEMON and oct(backup.stat().st_mode & 0o777) == "0o755"
+    assert not (daemon.parent / "mesh11sd.new").exists()
+
+
+def test_daemon_fix_is_idempotent(tmp_path: Path, monkeypatch):
+    daemon, _ = _daemon_fix_world(tmp_path, monkeypatch, DAEMON)
+    assert _run_daemon_fix().returncode == 0
+    first = daemon.read_text()
+    r = _run_daemon_fix()
+    assert "already installed" in r.stdout and "NEXT-STEP" in r.stdout
+    assert daemon.read_text() == first
+
+
+def test_daemon_fix_leaves_any_other_build_alone(tmp_path: Path, monkeypatch):
+    other = DAEMON + "# a later build\n"
+    daemon, backup = _daemon_fix_world(tmp_path, monkeypatch, other)
+    r = _run_daemon_fix()
+    assert r.returncode == 0 and "unknown build" in r.stdout and "NEXT-STEP" in r.stdout
+    assert daemon.read_text() == other
+    assert not backup.exists()
+
+
+def test_daemon_fix_never_replaces_a_file_it_cannot_reproduce(tmp_path: Path, monkeypatch):
+    # A sed that does not turn the known build into the known patched build
+    # (another BusyBox, a different file) must not leave a third state behind —
+    # and must not stop the mesh configuration that follows.
+    daemon, _ = _daemon_fix_world(tmp_path, monkeypatch, DAEMON, reproduce=False)
+    r = _run_daemon_fix()
+    assert r.returncode == 0 and "NEXT-STEP" in r.stdout
+    assert "did not reproduce the known patched file" in r.stderr
+    assert daemon.read_text() == DAEMON
+    assert not (daemon.parent / "mesh11sd.new").exists()
+
+
+def test_daemon_fix_without_the_daemon_installed(tmp_path: Path, monkeypatch):
+    _daemon_fix_world(tmp_path, monkeypatch, None)
+    r = _run_daemon_fix()
+    assert r.returncode == 0 and "not found" in r.stdout and "NEXT-STEP" in r.stdout
+
+
+def test_daemon_fix_names_two_different_builds():
+    for value in (mesh11sd._DAEMON_ORIG_SHA256, mesh11sd._DAEMON_FIXED_SHA256):
+        assert re.fullmatch(r"[0-9a-f]{64}", value)
+    assert mesh11sd._DAEMON_ORIG_SHA256 != mesh11sd._DAEMON_FIXED_SHA256
+    # sha256, the one hash BusyBox ships everywhere (AGENTS.md: not md5sum)
+    assert "md5sum" not in "\n".join(FIX_BLOCK) and "sha256sum" in "\n".join(FIX_BLOCK)
+
+
+@pytest.mark.parametrize("flag, present", [("1", True), ("0", False)])
+def test_daemon_fix_rides_first_and_before_the_restart(flag: str, present: bool):
+    lines = _lines({"daemon_ula_fix": flag, "fast_roaming": "1"})
+    assert any(line == "f=/usr/sbin/mesh11sd" for line in lines) is present
+    assert any("ula_base" in line for line in lines) is present
+    if present:
+        assert lines[1:1 + len(HEAD)] == HEAD
+        assert lines.index("/etc/init.d/mesh11sd restart") > lines.index(FIX_BLOCK[-1])

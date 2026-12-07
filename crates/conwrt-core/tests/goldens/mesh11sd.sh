@@ -1,5 +1,32 @@
 # golden: conwrt 1.x output of scripts/use_cases/mesh11sd.py build_configure (mesh_id=testmesh, key=meshpass123) — regenerate with the command in tests/use_case_goldens.rs
 # --- Mesh11sd 802.11s mesh ---
+# mesh11sd 7.3.1 misses its own ULA when the kernel suppresses a leading zero
+# (about one mesh id in eight) and the node never becomes a peer: with daemon_ula_fix=1
+# the known 7.3.1 build gets the one-line fix, verified by sha256 before it replaces the
+# daemon, original kept next to the config; any other build is reported and left alone.
+f=/usr/sbin/mesh11sd
+have=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)
+if [ ! -f "/usr/sbin/mesh11sd" ]; then
+	echo "mesh11sd: /usr/sbin/mesh11sd not found: leading-zero ULA fix not applied (is mesh11sd installed?)"
+elif [ "$have" = 23480375ad3b0578ccb30d17985c1565e60d26d8f8b4cf46952e96a2914d15d2 ]; then
+	mkdir -p /etc/mesh11sd
+	[ -f /etc/mesh11sd/mesh11sd.orig-7.3.1 ] || cp -p "$f" /etc/mesh11sd/mesh11sd.orig-7.3.1
+	sed -e 's@grep "\$ula_base"| awk@grep -E "$(echo "$ula_base" | sed -E '"'"'s/:0([0-9a-f]{3})/:0?\\1/g'"'"')" | awk@' "$f" > "$f.new"
+	sh -n "$f.new"
+	now=$(sha256sum < "$f.new" | cut -d' ' -f1)
+	if [ "$now" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then
+		chmod 0755 "$f.new"
+		mv "$f.new" "$f"
+		echo "mesh11sd 7.3.1: leading-zero ULA fix installed; original kept at /etc/mesh11sd/mesh11sd.orig-7.3.1"
+	else
+		rm -f "$f.new"
+		echo "mesh11sd 7.3.1: the fix did not reproduce the known patched file ($now): daemon left untouched; a mesh id whose ULA base has a leading zero will not peer" >&2
+	fi
+elif [ "$have" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then
+	echo "mesh11sd 7.3.1: leading-zero ULA fix already installed"
+else
+	echo "mesh11sd: unknown build ($have): leading-zero ULA fix not applied"
+fi
 # A one-armed portal (static gateway on the LAN) must let the LAN follow its link.
 # By default netifd keeps a static LAN up through link loss, and on OpenWrt 25.12
 # the default route then does not survive the br-lan bounce mesh11sd does at every start.

@@ -849,6 +849,10 @@ pub struct Mesh11sdProfile {
     /// set `network.lan.force_link='0'` so its default route survives the
     /// br-lan bounce mesh11sd does at every start.
     pub lan_follows_link: String,
+    /// `1` = when `/usr/sbin/mesh11sd` is exactly the known mesh11sd 7.3.1
+    /// build, install the one-line fix for its leading-zero ULA match
+    /// (sha256-gated, original kept); any other build is left alone.
+    pub daemon_ula_fix: String,
 }
 
 impl Default for Mesh11sdProfile {
@@ -869,6 +873,7 @@ impl Default for Mesh11sdProfile {
             country: String::new(),
             fast_roaming: "0".into(),
             lan_follows_link: "1".into(),
+            daemon_ula_fix: "1".into(),
         }
     }
 }
@@ -903,6 +908,7 @@ impl Mesh11sdProfile {
             ("keep_lan_ipv4", &self.keep_lan_ipv4, &["0", "1"][..]),
             ("fast_roaming", &self.fast_roaming, &["0", "1"][..]),
             ("lan_follows_link", &self.lan_follows_link, &["0", "1"][..]),
+            ("daemon_ula_fix", &self.daemon_ula_fix, &["0", "1"][..]),
         ] {
             if !choices.contains(&value.as_str()) {
                 return Err(Unsupported::InvalidParams(format!(

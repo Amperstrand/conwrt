@@ -1104,6 +1104,30 @@ fn mesh11sd_defaults_commit_before_restart_match_python() {
     assert_eq!(
         mesh11sd_command_lines(&script),
         [
+            // the daemon fix first (daemon_ula_fix is on by default)
+            "f=/usr/sbin/mesh11sd",
+            "have=$(sha256sum \"$f\" 2>/dev/null | cut -d' ' -f1)",
+            "if [ ! -f \"/usr/sbin/mesh11sd\" ]; then",
+            "echo \"mesh11sd: /usr/sbin/mesh11sd not found: leading-zero ULA fix not applied (is mesh11sd installed?)\"",
+            "elif [ \"$have\" = 23480375ad3b0578ccb30d17985c1565e60d26d8f8b4cf46952e96a2914d15d2 ]; then",
+            "mkdir -p /etc/mesh11sd",
+            "[ -f /etc/mesh11sd/mesh11sd.orig-7.3.1 ] || cp -p \"$f\" /etc/mesh11sd/mesh11sd.orig-7.3.1",
+            "sed -e 's@grep \"\\$ula_base\"| awk@grep -E \"$(echo \"$ula_base\" | sed -E '\"'\"'s/:0([0-9a-f]{3})/:0?\\\\1/g'\"'\"')\" | awk@' \"$f\" > \"$f.new\"",
+            "sh -n \"$f.new\"",
+            "now=$(sha256sum < \"$f.new\" | cut -d' ' -f1)",
+            "if [ \"$now\" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then",
+            "chmod 0755 \"$f.new\"",
+            "mv \"$f.new\" \"$f\"",
+            "echo \"mesh11sd 7.3.1: leading-zero ULA fix installed; original kept at /etc/mesh11sd/mesh11sd.orig-7.3.1\"",
+            "else",
+            "rm -f \"$f.new\"",
+            "echo \"mesh11sd 7.3.1: the fix did not reproduce the known patched file ($now): daemon left untouched; a mesh id whose ULA base has a leading zero will not peer\" >&2",
+            "fi",
+            "elif [ \"$have\" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then",
+            "echo \"mesh11sd 7.3.1: leading-zero ULA fix already installed\"",
+            "else",
+            "echo \"mesh11sd: unknown build ($have): leading-zero ULA fix not applied\"",
+            "fi",
             "if [ -n \"$(uci -q get network.lan.gateway)\" ]; then",
             "uci -q revert network 2>/dev/null || true",
             "uci set network.lan.force_link='0'",
@@ -1168,6 +1192,43 @@ fn mesh11sd_lan_link_block_mirrors_python_and_precedes_the_daemon_restart() {
     // a re-apply can turn it off.
     after_commit(&render("1", "0"), MESH11SD_LAN_KEEP_UP_BLOCK);
     assert!(!render("0", "0").contains("network.lan.gateway"));
+}
+
+#[test]
+fn mesh11sd_daemon_ula_fix_block_mirrors_python_and_rides_first() {
+    // One op, first thing after the header and before the daemon restart
+    // (the restart starts the fixed file); 0 = the daemon is never touched.
+    let render = |daemon_ula_fix: &str| {
+        render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
+            mesh_id: "m".into(),
+            key: "meshpass123".into(),
+            fast_roaming: "1".into(),
+            daemon_ula_fix: daemon_ula_fix.into(),
+            ..Mesh11sdProfile::default()
+        })))
+    };
+    let script = render("1");
+    assert_in_order(
+        &script,
+        &[
+            "f=/usr/sbin/mesh11sd\n",
+            "have=$(sha256sum \"$f\" 2>/dev/null | cut -d' ' -f1)\n",
+            "for s in $(uci -q show wireless",
+            "uci set mesh11sd.setup.auto_mesh_id='m'\n",
+            "/etc/init.d/mesh11sd restart\n",
+        ],
+    );
+    // the two builds the block keys on, and the fix line it installs
+    for text in [
+        "23480375ad3b0578ccb30d17985c1565e60d26d8f8b4cf46952e96a2914d15d2",
+        "d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e",
+        "/etc/mesh11sd/mesh11sd.orig-7.3.1",
+        r#"'s/:0([0-9a-f]{3})/:0?\\1/g'"#,
+    ] {
+        assert!(script.contains(text), "missing {text:?} in\n{script}");
+    }
+    let off = render("0");
+    assert!(!off.contains("/usr/sbin/mesh11sd") && !off.contains("ula_base"));
 }
 
 #[test]
@@ -1387,6 +1448,7 @@ fn mesh11sd_validate_mirrors_the_python_param_gates() {
         ("keep_lan_ipv4", "true"),
         ("fast_roaming", "on"),
         ("lan_follows_link", "on"),
+        ("daemon_ula_fix", "on"),
     ] {
         let mut p = valid.clone();
         match field {
@@ -1399,6 +1461,7 @@ fn mesh11sd_validate_mirrors_the_python_param_gates() {
             "keep_lan_ipv4" => p.keep_lan_ipv4 = value.into(),
             "fast_roaming" => p.fast_roaming = value.into(),
             "lan_follows_link" => p.lan_follows_link = value.into(),
+            "daemon_ula_fix" => p.daemon_ula_fix = value.into(),
             _ => unreachable!(),
         }
         let msg = gate(p);

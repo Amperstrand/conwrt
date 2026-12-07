@@ -3030,6 +3030,43 @@ fn mesh11sd_wan_probe_block() -> String {
     .to_string()
 }
 
+/// The one-line fix for mesh11sd 7.3.1's leading-zero ULA match, as a
+/// block. The daemon derives the ULA base from the hashed mesh id and
+/// greps the kernel's address list for that text uncompressed; `ip -6 addr`
+/// suppresses a leading zero, so for about one mesh id in eight the daemon
+/// never finds its own address and never becomes a peer (its watchdog then
+/// reboots the node about every ten minutes). Guarded by the daemon file's
+/// sha256, so only that exact build is touched; the transformed file must
+/// hash to the known patched build before it replaces the daemon, and the
+/// original is kept next to the config. Mirrors `_daemon_ula_fix_block` in
+/// the Python builder byte for byte.
+fn mesh11sd_daemon_ula_fix_block() -> String {
+    r#"f=/usr/sbin/mesh11sd
+have=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)
+if [ ! -f "/usr/sbin/mesh11sd" ]; then
+	echo "mesh11sd: /usr/sbin/mesh11sd not found: leading-zero ULA fix not applied (is mesh11sd installed?)"
+elif [ "$have" = 23480375ad3b0578ccb30d17985c1565e60d26d8f8b4cf46952e96a2914d15d2 ]; then
+	mkdir -p /etc/mesh11sd
+	[ -f /etc/mesh11sd/mesh11sd.orig-7.3.1 ] || cp -p "$f" /etc/mesh11sd/mesh11sd.orig-7.3.1
+	sed -e 's@grep "\$ula_base"| awk@grep -E "$(echo "$ula_base" | sed -E '"'"'s/:0([0-9a-f]{3})/:0?\\1/g'"'"')" | awk@' "$f" > "$f.new"
+	sh -n "$f.new"
+	now=$(sha256sum < "$f.new" | cut -d' ' -f1)
+	if [ "$now" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then
+		chmod 0755 "$f.new"
+		mv "$f.new" "$f"
+		echo "mesh11sd 7.3.1: leading-zero ULA fix installed; original kept at /etc/mesh11sd/mesh11sd.orig-7.3.1"
+	else
+		rm -f "$f.new"
+		echo "mesh11sd 7.3.1: the fix did not reproduce the known patched file ($now): daemon left untouched; a mesh id whose ULA base has a leading zero will not peer" >&2
+	fi
+elif [ "$have" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then
+	echo "mesh11sd 7.3.1: leading-zero ULA fix already installed"
+else
+	echo "mesh11sd: unknown build ($have): leading-zero ULA fix not applied"
+fi"#
+        .to_string()
+}
+
 /// The wpad-basic -> full wpad swap for the 2.x apply path. 1.x carried
 /// opkg-era lines in the configure script (no-ops on apk systems); the
 /// Python side now rides packages / packages_remove
@@ -3111,6 +3148,12 @@ pub(super) fn plan_mesh11sd(
         "vxlan",
     ] {
         ops.push(PlanOp::EnsurePackage { name: name.into() });
+    }
+    // Before the daemon restarts at the end: that restart starts the fixed file.
+    if mesh.daemon_ula_fix == "1" {
+        ops.push(PlanOp::Shell {
+            command: mesh11sd_daemon_ula_fix_block(),
+        });
     }
     if mesh.fast_roaming == "1" {
         ops.push(PlanOp::Shell {

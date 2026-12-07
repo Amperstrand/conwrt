@@ -49,16 +49,25 @@ Verified on a WS-AP3915i (OpenWrt 25.12.6, netifd 2026.02.26, mesh11sd 7.3.1-r1)
   ``fd01:3d3f:0fa8``), the daemon never finds its own address, never pings
   the portal and never becomes a peer, and its watchdog reboots the node
   about every ten minutes with the node's DHCP server live for part of each
-  cycle. Nothing here detects or avoids that yet: the bench peer runs the
-  daemon patched (``grep -E`` with the leading zero optional in
-  ``update_known_portals_from_ras``);
+  cycle. ``daemon_ula_fix`` (default on) installs the fix the bench peer ran
+  (``grep -E`` with the leading zero optional in
+  ``update_known_portals_from_ras``): only on a daemon file that hashes to
+  the known 7.3.1 build, and only when the edited file hashes to the known
+  patched build; the original is kept next to the config. The block ran
+  against BusyBox 1.36.1 on the 7.3.1 file of a 25.12.6 image and produced a
+  file byte-identical to the bench's patch. The daemon's other
+  ``$ula_base`` text matches are untouched: none was seen to fail on the
+  bench;
 * every boot of an auto-detect node serves DHCP for tens of seconds before
   it finds the portal and demotes itself.
 
 Not verified on hardware: SAE/OWE gates, a 5 GHz client, a phone or any
 client with 802.11r, unforced (steered) roaming — the test client answered
 802.11v BSS-transition requests but did not follow them — an unpatched
-two-node mesh, and the ubus transport (the roaming line is shell-only).
+two-node mesh, the daemon fix block itself through conwrt's transport (the
+bench peer was patched from a pre-patched copy), and the ubus transport
+(shell lines — roaming, the LAN/wan blocks, the daemon fix — are skipped
+under ubus).
 """
 from __future__ import annotations
 
@@ -80,6 +89,7 @@ _CHOICES: dict[str, tuple[str, ...]] = {
     "keep_lan_ipv4": ("0", "1"),
     "fast_roaming": ("0", "1"),
     "lan_follows_link": ("0", "1"),
+    "daemon_ula_fix": ("0", "1"),
 }
 _DEFAULTS: dict[str, str] = {
     "mesh_key": "",
@@ -96,6 +106,7 @@ _DEFAULTS: dict[str, str] = {
     "country": "",
     "fast_roaming": "0",
     "lan_follows_link": "1",
+    "daemon_ula_fix": "1",
 }
 
 # WPA3, WPA2/WPA3-mixed and WPA2 gates: they need a key and can carry 802.11r
@@ -179,6 +190,76 @@ _WAN_PROBE_BLOCK = "\n".join([
     f'\t[ "$(uci -q get network.wan.device)" = {_WAN_PROBE_DEVICE} ] && uci commit network',
     "fi",
 ])
+# The daemon fix, as a block: mesh11sd 7.3.1-r1 (OpenWrt 25.12.6) derives
+# the ULA base from the hashed mesh id and then greps the kernel's address
+# list for that text uncompressed. `ip -6 addr` prints a leading zero
+# suppressed (`fd01:3d3f:fa8:...`), so for about one mesh id in eight (a
+# leading zero at the start of the base's second or third group) the daemon
+# never finds its own address, never reaches the portal and never becomes a
+# peer, and its watchdog reboots the node about every ten minutes. The fix
+# is the one line the bench ran on a two-node mesh (2026-12-06): the grep
+# takes the leading zero as optional. Guarded by the file's sha256, so only
+# that exact build is touched; anything else is reported and left alone.
+# The transformed file must hash to the known patched build before it
+# replaces the daemon (so the edit cannot half-apply), and the original is
+# kept next to the config. Verified against BusyBox 1.36.1 sh/sed/sha256sum
+# on the extracted 7.3.1 file: the result is byte-identical to the
+# patch(1) output of the bench's diff. Mirrored byte-for-byte by
+# crates/conwrt-core/src/plan/planners.rs::mesh11sd_daemon_ula_fix_block.
+_DAEMON_PATH = "/usr/sbin/mesh11sd"
+_DAEMON_BACKUP_DIR = "/etc/mesh11sd"
+_DAEMON_BACKUP = "mesh11sd.orig-7.3.1"
+_DAEMON_ORIG_SHA256 = "23480375ad3b0578ccb30d17985c1565e60d26d8f8b4cf46952e96a2914d15d2"
+_DAEMON_FIXED_SHA256 = "d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e"
+# A single quote inside a single-quoted shell word: close, quote, reopen.
+_SHELL_Q = "'\"'\"'"
+_DAEMON_SED = (
+    "sed -e 's@grep \"\\$ula_base\"| awk@grep -E \"$(echo \"$ula_base\" | sed -E "
+    + _SHELL_Q + "s/:0([0-9a-f]{3})/:0?\\\\1/g" + _SHELL_Q
+    + ")\" | awk@'"
+)
+
+
+_DAEMON_ULA_FIX_NOTE = (
+    "mesh11sd 7.3.1 misses its own ULA when the kernel suppresses a leading zero",
+    "(about one mesh id in eight) and the node never becomes a peer: with daemon_ula_fix=1",
+    "the known 7.3.1 build gets the one-line fix, verified by sha256 before it replaces the",
+    "daemon, original kept next to the config; any other build is reported and left alone.",
+)
+
+
+def _daemon_ula_fix_block() -> str:
+    """Patch exactly the known mesh11sd 7.3.1 build, or say why it was left."""
+    orig, fixed = _DAEMON_ORIG_SHA256, _DAEMON_FIXED_SHA256
+    backup = f"{_DAEMON_BACKUP_DIR}/{_DAEMON_BACKUP}"
+    return "\n".join([
+        f"f={_DAEMON_PATH}",
+        "have=$(sha256sum \"$f\" 2>/dev/null | cut -d' ' -f1)",
+        f'if [ ! -f "{_DAEMON_PATH}" ]; then',
+        f'\techo "mesh11sd: {_DAEMON_PATH} not found: leading-zero ULA fix not applied (is mesh11sd installed?)"',
+        f'elif [ "$have" = {orig} ]; then',
+        f"\tmkdir -p {_DAEMON_BACKUP_DIR}",
+        f'\t[ -f {backup} ] || cp -p "$f" {backup}',
+        f'\t{_DAEMON_SED} "$f" > "$f.new"',
+        '\tsh -n "$f.new"',
+        "\tnow=$(sha256sum < \"$f.new\" | cut -d' ' -f1)",
+        f'\tif [ "$now" = {fixed} ]; then',
+        '\t\tchmod 0755 "$f.new"',
+        '\t\tmv "$f.new" "$f"',
+        f'\t\techo "mesh11sd 7.3.1: leading-zero ULA fix installed; original kept at {backup}"',
+        "\telse",
+        '\t\trm -f "$f.new"',
+        '\t\techo "mesh11sd 7.3.1: the fix did not reproduce the known patched file ($now): '
+        'daemon left untouched; a mesh id whose ULA base has a leading zero will not peer" >&2',
+        "\tfi",
+        f'elif [ "$have" = {fixed} ]; then',
+        '\techo "mesh11sd 7.3.1: leading-zero ULA fix already installed"',
+        "else",
+        '\techo "mesh11sd: unknown build ($have): leading-zero ULA fix not applied"',
+        "fi",
+    ])
+
+
 def _mobility_domain(ssid: str) -> str:
     """4-hex-digit 802.11r mobility domain derived from the SSID (16-bit fold
     of FNV-1a): every node of one mesh derives the same value with no shared
@@ -248,6 +329,11 @@ def _resolve_params(params: dict[str, Any]) -> dict[str, str]:
 def _build_mesh11sd_ops(params: dict[str, Any]) -> list[Op]:
     r = _resolve_params(params)
     ops: list[Op] = [Comment(text="--- Mesh11sd 802.11s mesh ---")]
+    if r["daemon_ula_fix"] == "1":
+        # Before the daemon restarts at the end: that restart starts the fixed file.
+        for line in _DAEMON_ULA_FIX_NOTE:
+            ops.append(Comment(text=line))
+        ops.append(ShellCommand(command=_daemon_ula_fix_block()))
     if r["fast_roaming"] == "1":
         ops.append(ShellCommand(command=_roaming_command(r["encryption"], r["ssid"])))
         ops.append(UciCommit(config="wireless"))
@@ -341,6 +427,13 @@ register(UseCase(
                                                 "network.lan.force_link='0' so its default route survives the br-lan "
                                                 "bounce mesh11sd does at every start (uncommitted network changes are "
                                                 "dropped first); 0 = netifd's default"),
+        "daemon_ula_fix": ParamDef(type=str, default=_DEFAULTS["daemon_ula_fix"],
+                                   choices=_CHOICES["daemon_ula_fix"],
+                                   description="1 = when /usr/sbin/mesh11sd is exactly the known mesh11sd 7.3.1 build, "
+                                               "install the one-line fix for its leading-zero ULA match (without it about "
+                                               "one mesh id in eight never peers and the node reboots every ~10 min); "
+                                               "the result is verified by sha256 before it replaces the daemon and the "
+                                               "original is kept; any other build is left alone; 0 = never touch the daemon"),
     },
     build_configure=lambda p: render_shell(_build_mesh11sd_ops(p)),
     build_configure_ops=_build_mesh11sd_ops,
@@ -354,8 +447,9 @@ register(UseCase(
                   "(without it: 5 of 5 restarts and every reboot lost the route). "
                   "A second unit in auto-detect mode peered with it (client served by the portal "
                   "through the mesh, three forced client moves at 1.3-2.7 s each, peer back after a "
-                  "reboot), but only with the peer's mesh11sd 7.3.1 patched for a leading-zero ULA "
-                  "base in this mesh id (see the module docstring). SAE/OWE gates, 5 GHz clients, "
+                  "reboot); that peer ran mesh11sd 7.3.1 patched for a leading-zero ULA base in "
+                  "this mesh id, the fix daemon_ula_fix now installs (see the module docstring). "
+                  "SAE/OWE gates, 5 GHz clients, "
                   "802.11r clients and steered roaming are not yet hardware-verified.",
     post_install_notes="The daemon reads its options when it starts: this use case commits them and restarts "
                         "mesh11sd, which reverts any uncommitted change in wireless/dhcp/network. "
@@ -363,7 +457,10 @@ register(UseCase(
                         "lan_follows_link does that (dropping uncommitted network changes first). A node in "
                         "auto-detect mode on a unit without a wan gets a placeholder wan that never comes up: "
                         "auto-detect probes the wan device for an upstream gateway, and with no wan to probe "
-                        "mesh11sd takes any neighbour for one and makes the node a second portal. A portal serves "
+                        "mesh11sd takes any neighbour for one and makes the node a second portal. A mesh id "
+                        "whose hashed ULA base has a leading zero (about one in eight) only peers on a patched "
+                        "mesh11sd 7.3.1: daemon_ula_fix installs that fix on exactly that build and keeps the "
+                        "original; any other build is reported and left alone. A portal serves "
                        "DHCP and IPv6 RAs on its LAN side: do not cable that side into a segment with its own "
                        "DHCP/RA authority. Devices shipped with ath10k-ct need the non-ct ath10k driver "
                        "swapped in before the mesh comes up.",
