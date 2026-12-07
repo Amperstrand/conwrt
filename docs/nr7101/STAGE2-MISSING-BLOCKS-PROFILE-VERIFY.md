@@ -1,7 +1,7 @@
 # Stage 2 was never run on this unit — so a profile could not be verified here
 
 Field record, 2026-11-27. Read-only inventory of the same NR7101 (MAC
-`d4:1a:d1:d2:1a:78`, OpenWrt 25.12.4) that reached Gate 0.
+`d4:1a:d1:xx:xx:xx`, OpenWrt 25.12.4) that reached Gate 0.
 
 ## Measured state
 

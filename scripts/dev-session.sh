@@ -13,8 +13,16 @@
 #   scripts/dev-session.sh stop <name>                # reap target/, remove worktree,
 #                                                     # drop merged branch, prune,
 #                                                     # delete merged [gone]-remote
-#                                                     # branches
+#                                                     # branches. A stop that refuses
+#                                                     # (pidfiles left, or git keeping
+#                                                     # the worktree) keeps the row.
+#                                                     # The lane is where its ledger
+#                                                     # row says, else ../conwrt-<name>.
 #   scripts/dev-session.sh list
+#   scripts/dev-session.sh note <name> key=value [key=value ...]
+#                                                     # update that lane's ledger row;
+#                                                     # an empty value removes the key.
+#                                                     # Not by hand (#988).
 #   scripts/dev-session.sh sweep [--apply] [--days N] [name ...]
 #                                                     # classify every worktree:
 #                                                     # retire merged, reap idle
@@ -57,20 +65,38 @@ ledger_add() { # name worktree ports
     echo "ledger: $LEDGER"
 }
 
-ledger_drop() { # -F pattern (exact fixed string, e.g. '"worktree":"/p/conwrt-esp32",')
-    [ -f "$LEDGER" ] || return 0
+# Every rewrite but `start`'s append goes through dev_session_ledger.py, which
+# matches a row by its content. Up to #988 the match was a fixed string in the
+# compact form `start` writes: a row that came back from a hand edit is spaced,
+# was never dropped, and the next lane read a session that no longer existed.
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ledger_rewrite() { # arguments for dev_session_ledger.py
+    [ -f "$LEDGER" ] || [ "$1" = note ] || return 0 # no ledger: nothing to drop
+    mkdir -p "$REPO_ROOT/data"
     (
       flock 9
-      grep -v -F "$1" "$LEDGER" > "$LEDGER.tmp" || true
-      mv "$LEDGER.tmp" "$LEDGER"
+      python3 "$HERE/dev_session_ledger.py" "$@"
     ) 9>"$(ledger_lock)"
 }
 
+# The session name of a lane, for its pid dir (/tmp/opencode/conwrt-<session>):
+# the row says where there is one, else the directory's name (conwrt-<name>).
+# By the directory's name alone a lane claimed under another name has no pid
+# dir as far as the sweep is concerned (#999).
+lane_session() { # worktree
+    local found rc=0
+    found="$(ledger_rewrite get "$LEDGER" worktree "$1" session 2>/dev/null)" || rc=$?
+    if [ "$rc" = 0 ] && [ -n "$found" ]; then echo "$found"; else echo "${1##*/}" | sed 's/^conwrt-//'; fi
+}
+
 ledger_drop_worktree() {
-    # Drop the canonical form and the pre-#213 legacy form
+    # The canonical form and the pre-#213 legacy form
     # ($REPO_ROOT/../conwrt-<name>) recorded by older `start` runs.
-    ledger_drop "\"worktree\":\"$1\","
-    ledger_drop "\"worktree\":\"$REPO_ROOT/../$(basename "$1")\","
+    local legacy
+    legacy="$REPO_ROOT/../$(basename "$1")"
+    ledger_rewrite drop "$LEDGER" worktree "$1" >/dev/null \
+        && ledger_rewrite drop "$LEDGER" worktree "$legacy" >/dev/null \
+        || echo "WARNING: the ledger row for $1 was not dropped (is python3 there?)" >&2
 }
 
 # Structural target isolation (AGENTS.md multi-agent rules): a host-global
@@ -125,10 +151,34 @@ EOF
     ;;
   stop)
     name="${1:?usage: dev-session.sh stop <name>}"
+    # The row is the claim, and it says where the lane is. A lane made by hand
+    # (`git worktree add ../conwrt-pgrp …`) does not sit at conwrt-<name>: up to
+    # #999 this looked there only, said "worktree already gone", and dropped
+    # the row: an orphan worktree announced as stopped. Where there is no row,
+    # or the row names no place, the default path stands, as before. Two rows
+    # for one name are not the tool's to untangle: it stops and touches nothing.
     worktree="$(dirname "$REPO_ROOT")/conwrt-$name"
+    claimed_rc=0
+    claimed="$(ledger_rewrite get "$LEDGER" session "$name" worktree)" || claimed_rc=$?
+    case "$claimed_rc:$claimed" in
+      0:?*) worktree="$claimed" ;;
+      0:|3:) ;;
+      *) echo "ERROR: session '$name' not stopped: the ledger does not say where its lane is (one row expected)" >&2
+         exit 1 ;;
+    esac
+    # Run from inside the lane it stops (the invocation AGENTS.md documents):
+    # the removal takes scripts/dev_session_ledger.py with it, and the row is
+    # dropped after the removal (#999). The helper is kept outside the lane.
+    helper_src="$HERE/dev_session_ledger.py"
+    if [ "$(cd "$HERE/.." 2>/dev/null && pwd -P)" = "$(cd "$worktree" 2>/dev/null && pwd -P)" ]; then
+        HERE="$(mktemp -d)"
+        cp "$helper_src" "$HERE/"
+        trap 'rm -rf "$HERE"' EXIT
+    fi
     branch="$(git -C "$REPO_ROOT" worktree list --porcelain \
         | awk -v wt="$worktree" '$1=="worktree"{p=substr($0,10)} $1=="branch" && p==wt{print substr($2,12); exit}')"
-    ledger_drop "\"session\":\"$name\","
+    # The ledger row is the claim on the lane: it goes last, and only once the
+    # lane is gone. A stop that refuses leaves it (#988: it used to go first).
     pids="$(pid_dir "$name")"
     if compgen -G "$pids/*.pid" >/dev/null; then
         echo "WARNING: leftover pidfiles in $pids — verify and kill before removing:"
@@ -151,14 +201,24 @@ EOF
     if [ "$registered" = yes ]; then
         rm -rf "$worktree/target" 2>/dev/null || true
     fi
-    git -C "$REPO_ROOT" worktree remove "$worktree" 2>/dev/null \
-        && echo "worktree removed" \
-        || echo "worktree kept (unmerged work or missing)"
+    gone=no
+    if [ ! -d "$worktree" ]; then
+        echo "worktree already gone"
+        gone=yes
+    elif git -C "$REPO_ROOT" worktree remove "$worktree" 2>/dev/null; then
+        echo "worktree removed"
+        gone=yes
+    else
+        echo "worktree kept (git refused: uncommitted work in it)"
+    fi
+    # `git branch -d` asks whether the branch is in the hub's HEAD, which is
+    # never advanced on purpose, unless the branch's own upstream still exists
+    # to vouch for it (#988). The test that matters is the one in the `if`.
     if [ -n "$branch" ] \
         && git -C "$REPO_ROOT" merge-base --is-ancestor "$branch" origin/master 2>/dev/null; then
-        git -C "$REPO_ROOT" branch -d "$branch" 2>/dev/null \
+        git -C "$REPO_ROOT" branch -D "$branch" 2>/dev/null \
             && echo "branch $branch deleted (merged into origin/master)" \
-            || echo "branch $branch kept (delete manually if done)"
+            || echo "branch $branch kept (git refused: checked out somewhere?)"
     elif [ -n "$branch" ]; then
         echo "branch $branch kept (not merged into origin/master)"
     fi
@@ -171,17 +231,39 @@ EOF
         | awk '$2 == "[gone]" {print $1}' \
         | while IFS= read -r br; do
             if git -C "$REPO_ROOT" merge-base --is-ancestor "$br" origin/master 2>/dev/null; then
-                git -C "$REPO_ROOT" branch -d "$br" >/dev/null 2>&1 \
+                git -C "$REPO_ROOT" branch -D "$br" >/dev/null 2>&1 \
                     && echo "branch $br deleted (merged, remote gone)" \
-                    || echo "branch $br kept (delete refused — checked out here? remove manually)"
+                    || echo "branch $br kept (git refused: checked out somewhere?)"
             else
                 echo "branch $br kept (remote gone, not merged into origin/master)"
             fi
           done
+    if [ "$gone" = no ]; then
+        echo "session '$name' NOT stopped: its worktree and its ledger row are kept" >&2
+        exit 1
+    fi
+    if dropped="$(ledger_rewrite drop "$LEDGER" session "$name")"; then
+        case "$dropped" in
+          1) echo "ledger: 1 row dropped for '$name'" ;;
+          0) echo "ledger: no row for '$name' was there" ;;
+          *) echo "ledger: $dropped rows dropped for '$name'" ;;
+        esac
+    else
+        echo "ERROR: the worktree is gone, but the ledger row for '$name' was not dropped: remove it by hand" >&2
+        exit 1
+    fi
     echo "session '$name' stopped"
     ;;
   list)
     [ -f "$LEDGER" ] && cat "$LEDGER" || echo "(no active sessions)"
+    ;;
+  note)
+    # The one way to change a lane's row. A hand edit is how the rows left
+    # the form the tool used to match (#988).
+    name="${1:?usage: dev-session.sh note <name> key=value [key=value ...]}"
+    shift
+    [ $# -gt 0 ] || { echo "usage: dev-session.sh note <name> key=value [key=value ...]" >&2; exit 2; }
+    ledger_rewrite note "$LEDGER" "$name" "$@"
     ;;
   sweep)
     # Worktree reaper (AGENTS.md "Worktree lifecycle and disk reaping"):
@@ -235,8 +317,11 @@ for pr in json.load(sys.stdin):
         mb=0
         [ -d "$wt" ] && mb=$(du -sm "$wt/target" 2>/dev/null | cut -f1 || echo 0)
         if [ ! -d "$wt" ]; then
-            state=PRUNABLE; action="prune registration"
-            [ "$apply" = 1 ] && git -C "$REPO_ROOT" worktree prune
+            state=PRUNABLE; action="prune registration, drop the ledger row"
+            if [ "$apply" = 1 ]; then
+                git -C "$REPO_ROOT" worktree prune
+                ledger_drop_worktree "$wt"
+            fi
         elif [ -z "$branch" ]; then
             state=DETACHED; action="report only"
         elif [ "$wt" = "$hub" ]; then
@@ -259,7 +344,7 @@ for pr in json.load(sys.stdin):
             fi
             if [ "$remote_merged" = no ]; then
                 action="report only (remote branch ahead of merged local tip)"
-            elif compgen -G "$(pid_dir "${name#conwrt-}")/*.pid" >/dev/null; then
+            elif compgen -G "$(pid_dir "$(lane_session "$wt")")/*.pid" >/dev/null; then
                 action="PROTECTED (leftover pidfiles — run stop)"
             else
                 action="retire (remove worktree + branch)"
@@ -270,11 +355,18 @@ for pr in json.load(sys.stdin):
                     # No --force: git re-checks cleanliness atomically at
                     # removal time, so files created after our status check
                     # abort the retirement instead of being deleted.
-                    if git -C "$REPO_ROOT" worktree remove "$wt" 2>/dev/null \
-                        && git -C "$REPO_ROOT" branch -d "$branch" 2>/dev/null; then
-                        action="RETIRED"; retired=1
+                    if git -C "$REPO_ROOT" worktree remove "$wt" 2>/dev/null; then
+                        retired=1
+                        # The worktree and the branch are two outcomes (#988):
+                        # `-d` asks the hub's HEAD, which is never advanced; the
+                        # ancestry check above is the test that matters.
+                        if git -C "$REPO_ROOT" branch -D "$branch" 2>/dev/null; then
+                            action="RETIRED (worktree removed, branch deleted)"
+                        else
+                            action="RETIRED (worktree removed; branch kept: git refused)"
+                        fi
                     else
-                        action="retire FAILED (manual review)"
+                        action="retire FAILED (worktree kept: manual review)"
                     fi
                 elif [ "$apply" = 1 ]; then
                     action="skip (current worktree)"
@@ -320,5 +412,5 @@ for pr in json.load(sys.stdin):
     fi
     ;;
   *)
-    sed -n '2,12p' "${BASH_SOURCE[0]}"; exit 1 ;;
+    sed -n '/^# Usage:/,/^set -euo pipefail/p' "${BASH_SOURCE[0]}" | sed '$d'; exit 1 ;;
 esac

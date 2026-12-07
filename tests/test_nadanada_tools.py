@@ -20,8 +20,11 @@ Pins the classes we actually hit on 2026-11-29:
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -428,3 +431,181 @@ class TestConsumptionRuleWording:
         assert "getBoundProfilePackage" in doc
         assert "assume spent" in doc
         assert "#933" in doc  # the probe that disproved the broad claim
+
+
+class TestOfflineReplayWording:
+    """What the docs say ``profile download -b`` reports must match lpac.
+
+    Until 2026-12-04 two documents said a synthetic package "reports the
+    card's actual rejection stage" and that a malformed input proves the run
+    "reaches the card". Both read one artifact: a file lpac cannot parse
+    leaves the zero-initialised result in place, and ``0`` is
+    ``INITIALISE_SECURE_CHANNEL`` with reason ``0`` (no name) — while
+    nothing is sent to the card. A week of such runs was read as a card
+    latch on the strength of it (conwrt #912, #919; measured on an ECP eUICC).
+
+    Source-text pins, like the consumption rule above.
+    """
+
+    REPLAY = REPO_ROOT / "docs" / "nr7101" / "OFFLINE-BPP-REPLAY.md"
+    ORDER = REPO_ROOT / "docs" / "nr7101" / "ESIM-ORDER-SAFETY-AND-REPLAY.md"
+    PLAYBOOK = REPO_ROOT / "docs" / "nr7101" / "NADANADA-NR7101-PLAYBOOK.md"
+
+    # whitespace-normalised, so re-wrapping a paragraph does not dodge the pin
+    STALE = {
+        REPLAY: [
+            "It reaches the card.** Verified with a deliberately malformed input",
+            "Debug the load offline with `-b`.",
+            "kill -9 $P",
+        ],
+        ORDER: [
+            "replay as often as needed",
+            "reports the card's actual rejection stage",
+            "names the card's actual rejection stage",
+            "the order SURVIVES (the gate)",
+            "kill -9 the process after `getBoundProfilePackage` returns",
+        ],
+        PLAYBOOK: [
+            "A single `authenticateClient` with that matching ID fetches no BPP",
+            "| the MSS bug |",
+            "orphaned APDU channel",
+            "a latched load session survives reads",
+        ],
+    }
+    REQUIRED = {
+        REPLAY: [
+            "nothing was sent to the card",
+            "**direct child** of `BF36`",
+            "A captured package is bound to one card session",
+            "Correction (2026-12-04)",
+        ],
+        ORDER: ["assume the order spent", "Never `kill -9`"],
+        PLAYBOOK: ["stops before `getBoundProfilePackage`", "is NOT that check"],
+    }
+
+    # sha256 of the four probe files as they ran on the card (2026-12-04):
+    # garbage, zeros184, plausible184, plausible400
+    MEASURED = {
+        "garbage.b64": "cbef43dab9356b53457ad3b403ba45a26fe64351dcc392948c523d8931c5c347",
+        "zeros184.b64": "572bf9ed5e55b061a3b9666a398475de79ae518aa3507130be1314264bbf8867",
+        "plausible184.b64": "2c3a82ac1dc236e0148b407c37380bdfadcfd133dad3ae5eb3c1d8e7596f99f1",
+        "plausible400.b64": "d9bf60a7b5e56fd02a84c9e8bab95ed959243d8794241d00a9e1469d86d3bc81",
+    }
+
+    @staticmethod
+    def _norm(path):
+        return " ".join(path.read_text().split())
+
+    @pytest.mark.parametrize("path", [REPLAY, ORDER, PLAYBOOK], ids=lambda p: p.name)
+    def test_stale_readings_are_gone(self, path):
+        text = self._norm(path)
+        for stale in self.STALE[path]:
+            assert stale not in text, f"{path.name} still says {stale!r}"
+
+    @pytest.mark.parametrize("path", [REPLAY, ORDER, PLAYBOOK], ids=lambda p: p.name)
+    def test_corrected_readings_are_present(self, path):
+        text = self._norm(path)
+        for phrase in self.REQUIRED[path]:
+            assert phrase in text, f"{path.name} lost {phrase!r}"
+
+    def test_probe_generator_matches_the_files_that_ran_on_the_card(self, tmp_path):
+        """The snippet in the doc must stay runnable and reproduce the exact
+        inputs behind the result table — not a near copy of them."""
+        doc = self.REPLAY.read_text()
+        blocks = re.findall(r"```sh\n(.*?)\n```", doc, flags=re.S)
+        scripts = [b for b in blocks if "import base64" in b and "def tlv" in b]
+        assert len(scripts) == 1, "exactly one probe generator in the doc"
+        heredoc = re.search(r"<<'PY'\n(.*?)\nPY(?:\n|$)", scripts[0], flags=re.S)
+        assert heredoc, "the generator is a <<'PY' heredoc"
+        body = heredoc.group(1) + "\n"
+        cwd = Path.cwd()
+        try:
+            os.chdir(tmp_path)
+            exec(compile(body, str(self.REPLAY), "exec"), {"__name__": "__main__"})
+        finally:
+            os.chdir(cwd)
+        produced = sorted(p.name for p in tmp_path.iterdir())
+        assert produced == sorted(self.MEASURED)
+        for name, digest in self.MEASURED.items():
+            assert hashlib.sha256((tmp_path / name).read_bytes()).hexdigest() == digest, name
+
+
+class TestAtPortWording:
+    """What the docs say about the AT port on a wwand unit must match what
+    was measured on 2026-12-04 (conwrt #977).
+
+    lpac and wwand share ``/dev/ttyUSB2``. A session that overlaps a daemon
+    poll starves for its whole 30 s deadline and, if it had already sent its
+    MANAGE CHANNEL open, leaks that channel; two leaks and every open answers
+    ``6A81``. Until that evening rung 1 of the recovery ladder was
+    ``AT+CCHC``, which this modem does not have, and the ``at`` driver was
+    named as the cause of a replication's failed load with no status word
+    captured.
+
+    Source-text pins, whitespace-normalised, like the classes above.
+    """
+
+    PLAYBOOK = REPO_ROOT / "docs" / "NR7101-ESIM-PLAYBOOK.md"
+    NADANADA = REPO_ROOT / "docs" / "nr7101" / "NADANADA-NR7101-PLAYBOOK.md"
+    REPLAY = REPO_ROOT / "docs" / "nr7101" / "OFFLINE-BPP-REPLAY.md"
+    MEASUREMENTS = REPO_ROOT / "docs" / "nr7101" / "ESIM-TRANSPORT-MEASUREMENTS.md"
+
+    CLOSE = '`AT+CSIM=10,"0070800NN00"`'
+
+    STALE = {
+        PLAYBOOK: [
+            "A replication using `at` for the same install",
+            "the RG502Q's CGLA path is not the verified carrier for those blocks",
+            "1. `AT+CCHC=<n>` — close an orphaned logical channel",
+            "Recovery: the SIM slot toggle (slot 2",
+        ],
+        REPLAY: ["# 0. one owner of the modem, ports free"],
+    }
+    REQUIRED = {
+        PLAYBOOK: [
+            CLOSE,
+            "ONE reader per AT port (#977)",
+            "it leaks that channel",
+            "Close only the ids lpac opened",
+            "not live-verified here",
+            "**Withdrawn.**",
+        ],
+        NADANADA: [
+            CLOSE,
+            "`6A81` at every MANAGE CHANNEL open",
+            "leaked logical channels",
+            "never in a loop",
+        ],
+        REPLAY: ["no lpac, no uqmi, no other AT reader", "leaks that channel"],
+        MEASUREMENTS: ["Second cause, same state", CLOSE, "0.129 s", "0.119 s"],
+    }
+
+    @staticmethod
+    def _norm(path):
+        return " ".join(path.read_text().split())
+
+    @pytest.mark.parametrize("path", sorted(STALE), ids=lambda p: p.name)
+    def test_stale_readings_are_gone(self, path):
+        text = self._norm(path)
+        for stale in self.STALE[path]:
+            assert stale not in text, f"{path.name} still says {stale!r}"
+
+    @pytest.mark.parametrize("path", sorted(REQUIRED), ids=lambda p: p.name)
+    def test_measured_readings_are_present(self, path):
+        text = self._norm(path)
+        for phrase in self.REQUIRED[path]:
+            assert phrase in text, f"{path.name} lost {phrase!r}"
+
+    def test_the_close_line_is_a_manage_channel_close(self):
+        """``0070800NN00``: CLA 00, INS 70 (MANAGE CHANNEL), P1 80 (close), P2
+        the channel, Lc 00 — the line that ran on the card for channels 3 and
+        2. Pinned so the repair cannot drift into an open (P1 00) or another
+        channel's close."""
+        for channel in (2, 3):
+            apdu = bytes.fromhex(f"007080{channel:02d}00")
+            assert len(apdu) == 5
+            assert apdu[:3] == b"\x00\x70\x80"
+            assert apdu[3] == channel
+            assert apdu[4:] == b"\x00"
+        for path in (self.PLAYBOOK, self.NADANADA, self.MEASUREMENTS, self.REPLAY):
+            assert self.CLOSE in self._norm(path), path.name
