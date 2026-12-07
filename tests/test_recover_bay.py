@@ -55,6 +55,124 @@ def test_fresh_arming_on_drop_then_live_arp(capsys):
     assert "fresh arming detected" in capsys.readouterr().out
 
 
+SOFT_MAC = "3e:85:be:87:55:42"
+STOCK_OS = "192.168.0.1 dev eth0.1006 lladdr 02:11:22:33:44:55 REACHABLE"
+
+
+@pytest.mark.parametrize("expect", [SOFT_MAC, "3e:85:be", "3E:85:BE:87:55:42"])
+def test_expected_mac_accepts_the_recovery_server(expect):
+    lines = _lines("POLL C=0 N=none", f"POLL C=1 N={REACHABLE}")
+    assert recover_bay.wait_fresh_arming(lines, time.monotonic() + 60, expect)
+
+
+def test_expected_mac_refuses_a_booted_os_at_the_recovery_ip(capsys):
+    """Stock firmware also lives at 192.168.0.1: a plain power-cycle that
+    boots it must never arm the POST."""
+    lines = _lines("POLL C=0 N=none", f"POLL C=1 N={STOCK_OS}", f"POLL C=1 N={STOCK_OS}")
+    assert not recover_bay.wait_fresh_arming(lines, time.monotonic() + 60, SOFT_MAC)
+    out = capsys.readouterr().out
+    assert "NOT arming" in out
+    assert "fresh arming detected" not in out
+
+
+def test_expected_mac_report_resets_on_the_next_cycle(capsys):
+    lines = _lines("POLL C=0 N=none", f"POLL C=1 N={STOCK_OS}", "POLL C=0 N=none", f"POLL C=1 N={STOCK_OS}")
+    assert not recover_bay.wait_fresh_arming(lines, time.monotonic() + 60, SOFT_MAC)
+    assert capsys.readouterr().out.count("NOT arming") == 2
+
+
+def test_sigterm_unwinds_instead_of_orphaning_the_pcap():
+    with pytest.raises(SystemExit) as info:
+        recover_bay._terminate(15, None)
+    assert info.value.code == 143
+
+
+FAKES = {
+    # every external the watcher touches, replaced: nothing leaves the test
+    "ssh": 'import time\nwhile True:\n    print("1", flush=True)\n    time.sleep(1)\n',
+    "tcpdump": "import time\ntime.sleep(300)\n",
+    "ping": "import sys\nsys.exit(0)\n",
+    "ip": (
+        "import sys\n"
+        "a = sys.argv[1:]\n"
+        "if a[:2] == ['route', 'get']:\n"
+        "    print(f'{a[2]} dev eth9 src 192.168.0.10')\n"
+        "elif 'neigh' in a:\n"
+        "    print('192.168.0.1 dev eth9 lladdr 3e:85:be:87:55:42 STALE')\n"
+        "elif 'addr' in a:\n"
+        "    print('    inet 192.168.0.10/24 scope global eth9')\n"
+    ),
+}
+
+
+def _wait_for(pred, timeout=20.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def test_sigterm_reaps_the_capture_and_stream_children(tmp_path):
+    """Stopping an armed watcher must take its tcpdump and ssh with it.
+
+    2026-12-07: an armed watcher was stopped to re-arm it and left the
+    capture process behind, writing into a pipe nobody read.
+    """
+    import os
+    import signal
+    import sys
+    from pathlib import Path
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    for name, body in FAKES.items():
+        tool = fake_bin / name
+        tool.write_text(f"#!/usr/bin/env python3\n{body}")
+        tool.chmod(0o755)
+    repo = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"}
+    watcher = subprocess.Popen(
+        [
+            sys.executable,
+            "-u",
+            str(repo / "scripts" / "flash" / "recover_bay.py"),
+            "--image",
+            str(tmp_path / "image.bin"),
+            "--direct-iface",
+            "eth9",
+            "--carrier-switch",
+            "root@switch",
+            "--carrier-port",
+            "lan6",
+            "--door-ip",
+            "192.168.106.62",
+            "--watch-timeout",
+            "120",
+            "--pcap-dir",
+            str(tmp_path / "pcap"),
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    marker = f"{fake_bin}/"
+    try:
+        assert _wait_for(
+            lambda: subprocess.run(["pgrep", "-f", f"{marker}tcpdump"], capture_output=True).returncode == 0
+        ), "capture child never started"
+    finally:
+        watcher.send_signal(signal.SIGTERM)
+        out = watcher.communicate(timeout=30)[0]
+    assert watcher.returncode == 143, out
+    assert "[pcap] saved" in out
+    assert _wait_for(lambda: subprocess.run(["pgrep", "-f", marker], capture_output=True).returncode != 0), (
+        "a child of the stopped watcher is still running"
+    )
+
+
 def test_trunk_poller_pairs_switch_carrier_with_local_neigh(monkeypatch):
     monkeypatch.setattr(recover_bay, "local_neigh", lambda iface, ip: REACHABLE)
     poller = _poller()

@@ -28,12 +28,18 @@ local subinterface). Direct mode refuses to run unless the recovery IP and
 the door IP both egress the direct interface: a stale sibling subinterface
 holding the same subnet makes the kernel discard valid replies "from the
 wrong wire" while everything looks configured.
+
+``--recovery-mac`` (the model's recovery MAC or its OUI prefix) makes the
+arming check stricter: a live ARP answer from any other MAC is a booted OS
+that happens to hold the recovery IP (stock D-Link firmware defaults to
+192.168.0.1 too) and never arms the POST.
 """
 from __future__ import annotations
 
 import argparse
 import ipaddress
 import queue
+import signal
 import subprocess
 import sys
 import threading
@@ -270,21 +276,38 @@ class TrunkCarrierPoller:
                 proc.terminate()
 
 
-def wait_fresh_arming(proc, deadline: float) -> bool:
-    """True when the bay shows link drop -> link up -> live ARP answer."""
+def _terminate(signum: int, frame: object) -> None:
+    """Turn SIGTERM into an unwind so the pcap and ssh children are reaped."""
+    raise SystemExit(128 + signum)
+
+
+def wait_fresh_arming(proc, deadline: float, expect_mac: str | None = None) -> bool:
+    """True when the bay shows link drop -> link up -> live ARP answer.
+
+    With *expect_mac* (full address or OUI prefix) the answer must come from
+    the recovery server itself; another MAC at the recovery IP is a booted
+    OS and is reported, never armed.
+    """
     saw_drop_at: float | None = None
     heartbeat = time.monotonic()
+    reported = False
     for raw in proc.stdout:
         if time.monotonic() > deadline:
             return False
         carrier, neigh = parse_poll(raw)
         now = time.monotonic()
         if carrier == 0:
-            saw_drop_at = now
+            saw_drop_at, reported = now, False
         elif carrier == 1 and saw_drop_at and (now - saw_drop_at) < 240 \
                 and any(s in neigh for s in FRESH_STATES):
-            print(f"[watch] fresh arming detected: link cycle + live ARP ({neigh})")
-            return True
+            if expect_mac and expect_mac.lower() not in neigh.lower():
+                if not reported:
+                    print(f"[watch] {neigh[:60]} — not the recovery server (expected "
+                          f"{expect_mac}): a booted OS holds the recovery IP, NOT arming")
+                    reported = True
+            else:
+                print(f"[watch] fresh arming detected: link cycle + live ARP ({neigh})")
+                return True
         if now - heartbeat > 10:
             shown = "unknown" if carrier == UNKNOWN else carrier
             print(f"[watch] waiting for power-cycle (carrier={shown}, "
@@ -387,8 +410,13 @@ def main(argv: list[str] | None = None) -> int:
                         "read from --carrier-port while ARP and the upload stay on "
                         "--direct-iface")
     p.add_argument("--carrier-port", default=None,
-                   help="trunk mode: switch port the unit is cabled to, e.g. lan6")
+                    help="trunk mode: switch port the unit is cabled to, e.g. lan6")
+    p.add_argument("--recovery-mac", default=None,
+                    help="MAC (or OUI prefix) the recovery server must answer with — "
+                         "the model's recovery_mac_prefix; another MAC at the recovery "
+                         "IP is a booted OS and never arms the POST")
     args = p.parse_args(argv)
+    signal.signal(signal.SIGTERM, _terminate)
     direct = args.direct_iface
     trunk = bool(args.carrier_switch or args.carrier_port)
     if (trunk and not (direct and args.carrier_switch and args.carrier_port)) \
@@ -435,7 +463,8 @@ def main(argv: list[str] | None = None) -> int:
                 ["ssh", *ssh_opts(args.key), args.switch, poll_cmd],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
         try:
-            if not wait_fresh_arming(proc, time.monotonic() + args.watch_timeout):
+            if not wait_fresh_arming(proc, time.monotonic() + args.watch_timeout,
+                                     args.recovery_mac):
                 print("[verdict] WINDOW TIMEOUT — no fresh arming seen; rerun after a power-cycle")
                 return 2
             endpoint = (f"http://{args.recovery_ip}/upload" if direct
