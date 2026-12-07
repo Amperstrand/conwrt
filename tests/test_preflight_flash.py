@@ -233,6 +233,118 @@ class TestFailureClasses:
         assert any("WAIVED" in r["detail"] for r in mod.RESULTS)
 
 
+def _http_cfg(tmp_path, payload):
+    """A U-Boot recovery-page campaign: the unit serves, the host uploads."""
+    cfg = _base_cfg(tmp_path, payload)
+    cfg.update({"transport": "http-recovery", "server_ip": "192.168.0.1",
+                "device_mac": "02:00:00:00:00:01", "fence": {"port": 69, "rrq_probe": True}})
+    return cfg
+
+
+def _http_green(canned, cfg):
+    nic, rip, dip, srv = cfg["nic"], cfg["recovery_ip"], cfg["device_ip"], cfg["server_ip"]
+    canned[f"ip link show {nic}"] = f"2: {nic}: <BROADCAST> state UP mode DEFAULT"
+    canned["ip -4 addr show"] = f"2: {nic}: <BROADCAST>\n    inet {rip}/24 scope global {nic}\n"
+    canned[f"ip route get {dip}"] = f"{dip} dev {nic} src 192.168.106.10"
+    canned[f"ip route get {srv}"] = f"{srv} dev {nic} src {rip}"
+    canned["ss -tn state established state syn-sent"] = ""
+    # insertion order matters to the substring stub: the verbose key first
+    canned["ufw status verbose"] = ("Status: active\n"
+                                    "Default: deny (incoming), allow (outgoing), disabled (routed)")
+    canned["ufw status"] = "Status: active"
+    canned["ip neigh"] = ""
+
+
+class TestHttpRecovery:
+    """`transport: http-recovery`: the host is the client of a one-request
+    U-Boot server. The fence checks are replaced by the failure classes this
+    shape actually has (burned window, outbound policy, sibling route)."""
+
+    def test_green_skips_fence_and_never_probes_rrq(self, pf, tmp_path):
+        mod, canned = pf
+        cfg = _http_cfg(tmp_path, tmp_path / "t.bin")
+        _http_green(canned, cfg)
+        rc = mod.run(cfg, None)
+        assert rc == 0
+        statuses = {r["check"]: r["status"] for r in mod.RESULTS}
+        assert statuses["fence :69 listener present"] == "SKIP"
+        assert statuses["recovery server routed via campaign NIC"] == "PASS"
+        assert statuses["no open HTTP connection to the recovery server"] == "PASS"
+        assert statuses["firewall allows the client's outbound TCP"] == "PASS"
+        # rrq_probe is set in the config, but an HTTP campaign must never
+        # send a TFTP probe at the unit
+        assert not any("RRQ" in name for name in statuses)
+
+    def test_open_connection_means_spent_window(self, pf, tmp_path):
+        mod, canned = pf
+        cfg = _http_cfg(tmp_path, tmp_path / "t.bin")
+        _http_green(canned, cfg)
+        canned["ss -tn state established state syn-sent"] = (
+            "ESTAB 0 0 192.168.0.10:52314 192.168.0.1:80 users:((\"chrome\",pid=99,fd=3))")
+        rc = mod.run(cfg, None)
+        assert rc == 2
+        fail = next(r for r in mod.RESULTS
+                    if r["check"] == "no open HTTP connection to the recovery server")
+        assert fail["status"] == "FAIL"
+        assert "window is spent" in fail["detail"]
+
+    def test_outgoing_denied_fails(self, pf, tmp_path):
+        mod, canned = pf
+        cfg = _http_cfg(tmp_path, tmp_path / "t.bin")
+        _http_green(canned, cfg)
+        canned["ufw status verbose"] = ("Status: active\n"
+                                        "Default: deny (incoming), deny (outgoing), disabled (routed)")
+        rc = mod.run(cfg, None)
+        assert rc == 2
+        fail = next(r for r in mod.RESULTS
+                    if r["check"] == "firewall allows the client's outbound TCP")
+        assert fail["status"] == "FAIL"
+
+    def test_ufw_inactive_needs_no_inbound_rule(self, pf, tmp_path):
+        mod, canned = pf
+        cfg = _http_cfg(tmp_path, tmp_path / "t.bin")
+        _http_green(canned, cfg)
+        canned.pop("ufw status verbose")
+        canned["ufw status"] = "Status: inactive"
+        rc = mod.run(cfg, None)
+        assert rc == 0
+        assert any(r["check"] == "firewall allows the client's outbound TCP"
+                   and "inactive" in r["detail"] for r in mod.RESULTS)
+
+    def test_server_routed_via_sibling_iface_fails(self, pf, tmp_path):
+        mod, canned = pf
+        cfg = _http_cfg(tmp_path, tmp_path / "t.bin")
+        _http_green(canned, cfg)
+        canned[f"ip route get {cfg['server_ip']}"] = "192.168.0.1 dev en10 src 192.168.0.99"
+        rc = mod.run(cfg, None)
+        assert rc == 2
+        fail = next(r for r in mod.RESULTS
+                    if r["check"] == "recovery server routed via campaign NIC")
+        assert fail["status"] == "FAIL"
+        assert "en10" in fail["detail"]
+
+    def test_unknown_transport_fails_closed(self, pf, tmp_path):
+        mod, canned = pf
+        cfg = _base_cfg(tmp_path, tmp_path / "t.bin")
+        cfg["transport"] = "carrier-pigeon"
+        rc = mod.run(cfg, None)
+        assert rc == 2
+        assert mod.RESULTS[0]["check"] == "transport"
+        assert mod.RESULTS[0]["status"] == "FAIL"
+
+    def test_fence_shape_is_unchanged_by_default(self, pf, tmp_path):
+        """No `transport` key = the original tftp-fence checks, verbatim."""
+        mod, canned = pf
+        cfg = _base_cfg(tmp_path, tmp_path / "t.bin")
+        _green_sh(canned, cfg)
+        rc = mod.run(cfg, None)
+        assert rc == 0
+        statuses = {r["check"]: r["status"] for r in mod.RESULTS}
+        assert statuses["fence :69 listener present"] == "PASS"
+        assert "recovery server routed via campaign NIC" not in statuses
+        assert "no open HTTP connection to the recovery server" not in statuses
+
+
 class TestJsonMode:
     def test_json_cli_emits_checks_and_rc(self, pf, tmp_path):
         """The --json contract: quiet run, JSON with rc + every check."""
