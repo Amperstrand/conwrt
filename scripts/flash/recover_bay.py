@@ -302,19 +302,37 @@ def wait_fresh_arming(proc, deadline: float, expect_mac: str | None = None) -> b
     With *expect_mac* (full address or OUI prefix) the answer must come from
     the recovery server itself; another MAC at the recovery IP is a booted
     OS and is reported, never armed.
+
+    A recovery server that is already answering when the watch starts is
+    NOT an arming: this watcher did not see the unit enter recovery, so it
+    cannot tell a fresh power-cycle from one that sat there for an hour
+    (bench, 2026-12-07: two windows expired on a unit armed before the
+    first one, each heartbeat reading only "waiting for power-cycle").
+    That state is named as such while it lasts and again when the window
+    ends.
     """
     saw_drop_at: float | None = None
     heartbeat = time.monotonic()
+    stale_note, stale_seen = float("-inf"), False
     reported = False
+
+    def window_ended() -> bool:
+        if stale_seen:
+            print("[watch] window ended with the recovery server answering and no arming "
+                  "this watcher can date — power-cycle the unit into recovery and rerun")
+        return False
+
     for raw in proc.stdout:
         if time.monotonic() > deadline:
-            return False
+            return window_ended()
         carrier, neigh = parse_poll(raw)
         now = time.monotonic()
+        cycle_pending = saw_drop_at is not None and (now - saw_drop_at) < 240
+        from_recovery_server = any(s in neigh for s in FRESH_STATES) and (
+            not expect_mac or expect_mac.lower() in neigh.lower())
         if carrier == 0:
-            saw_drop_at, reported = now, False
-        elif carrier == 1 and saw_drop_at and (now - saw_drop_at) < 240 \
-                and any(s in neigh for s in FRESH_STATES):
+            saw_drop_at, reported, stale_seen = now, False, False
+        elif carrier == 1 and cycle_pending and any(s in neigh for s in FRESH_STATES):
             if expect_mac and expect_mac.lower() not in neigh.lower():
                 if not reported:
                     print(f"[watch] {neigh[:60]} — not the recovery server (expected "
@@ -323,12 +341,19 @@ def wait_fresh_arming(proc, deadline: float, expect_mac: str | None = None) -> b
             else:
                 print(f"[watch] fresh arming detected: link cycle + live ARP ({neigh})")
                 return True
+        elif carrier == 1 and from_recovery_server:
+            stale_seen = True
+            if now - stale_note > 60:
+                print(f"[watch] the recovery server is ALREADY answering ({neigh[:60]}) but no "
+                      "link drop was seen just before it: this watcher cannot date that arming "
+                      "and does NOT use it — power-cycle the unit into recovery again")
+                stale_note = now
         if now - heartbeat > 10:
             shown = "unknown" if carrier == UNKNOWN else carrier
             print(f"[watch] waiting for power-cycle (carrier={shown}, "
                   f"neigh={neigh[:60] or 'none'})")
             heartbeat = now
-    return False
+    return window_ended()
 
 
 def wait_consumption(proc, gate_timeout: float) -> bool:

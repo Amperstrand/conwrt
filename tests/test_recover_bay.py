@@ -81,6 +81,58 @@ def test_expected_mac_report_resets_on_the_next_cycle(capsys):
     assert capsys.readouterr().out.count("NOT arming") == 2
 
 
+def test_already_answering_server_is_named_and_not_used(capsys):
+    """Bench 2026-12-07: a unit armed before the watcher started answered ARP
+    for over an hour while two windows expired, each heartbeat reading only
+    "waiting for power-cycle". The operator needs to be told that THIS
+    arming will never be used."""
+    lines = _lines(*([f"POLL C=1 N={REACHABLE}"] * 5))
+    assert not recover_bay.wait_fresh_arming(lines, time.monotonic() + 60, SOFT_MAC)
+    out = capsys.readouterr().out
+    assert "ALREADY answering" in out
+    assert "does NOT use it" in out
+    assert "window ended with the recovery server answering" in out
+    assert "fresh arming detected" not in out
+
+
+def test_fresh_cycle_after_a_stale_start_still_arms(capsys):
+    lines = _lines(
+        f"POLL C=1 N={REACHABLE}", f"POLL C=1 N={REACHABLE}", "POLL C=0 N=none", f"POLL C=1 N={REACHABLE}"
+    )
+    assert recover_bay.wait_fresh_arming(lines, time.monotonic() + 60, SOFT_MAC)
+    out = capsys.readouterr().out
+    assert "fresh arming detected" in out
+    assert "ALREADY answering" in out
+    assert "window ended" not in out
+
+
+def test_no_stale_notice_for_a_booted_os_at_the_recovery_ip(capsys):
+    lines = _lines(*([f"POLL C=1 N={STOCK_OS}"] * 3))
+    assert not recover_bay.wait_fresh_arming(lines, time.monotonic() + 60, SOFT_MAC)
+    out = capsys.readouterr().out
+    assert "ALREADY answering" not in out
+    assert "window ended with the recovery server answering" not in out
+
+
+def test_stale_notice_is_printed_once_per_minute(capsys):
+    lines = _lines(*([f"POLL C=1 N={REACHABLE}"] * 50))
+    assert not recover_bay.wait_fresh_arming(lines, time.monotonic() + 60, SOFT_MAC)
+    assert capsys.readouterr().out.count("ALREADY answering") == 1
+
+
+def test_stale_notice_also_covers_a_cycle_that_answered_too_late(capsys, monkeypatch):
+    """A link drop was seen, but the recovery server only answered after the
+    240 s dating window: same refusal, same explanation."""
+    # one stamp before the loop, then two per line (deadline check, "now")
+    stamps = iter([0.0, 1.0, 1.0, 2.0, 3.0, 300.0, 301.0])
+    monkeypatch.setattr(recover_bay.time, "monotonic", lambda: next(stamps, 1e9))
+    lines = _lines("POLL C=0 N=none", "POLL C=1 N=192.168.0.1 dev eth0.1006 INCOMPLETE", f"POLL C=1 N={REACHABLE}")
+    assert not recover_bay.wait_fresh_arming(lines, 1000.0, SOFT_MAC)
+    out = capsys.readouterr().out
+    assert "ALREADY answering" in out
+    assert "fresh arming detected" not in out
+
+
 def test_sigterm_unwinds_instead_of_orphaning_the_pcap():
     with pytest.raises(SystemExit) as info:
         recover_bay._terminate(15, None)
