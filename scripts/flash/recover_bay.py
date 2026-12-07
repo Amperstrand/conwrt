@@ -130,12 +130,18 @@ def arm_alias(switch: str, key: str, svi: str, client_ip: str, present: bool) ->
 
 
 def poller_cmd(svi: str, port: str, recovery_ip: str) -> str:
+    """Local/ssh poll loop for direct and switch mode.
+
+    A carrier that cannot be read (interface gone, switch rebooting) is
+    reported as ``?``, not as a link drop: only the kernel saying ``0`` may
+    arm a cycle.
+    """
     return (
         f"while true; do "
-        f"C=$(cat /sys/class/net/{port}/carrier 2>/dev/null || echo 0); "
+        f"C=$(cat /sys/class/net/{port}/carrier 2>/dev/null || echo '?'); "
         f"ping -c1 -W1 {recovery_ip} >/dev/null 2>&1; "
         f"N=$(ip neigh show {recovery_ip} dev {svi} 2>/dev/null | head -1); "
-        f"echo \"POLL C=$C N=${{N:-none}}\"; "
+        f"echo \"POLL C=${{C:-?}} N=${{N:-none}}\"; "
         f"sleep 1; done"
     )
 
@@ -166,17 +172,20 @@ def _sh(cmd: str) -> None:
     subprocess.run(["sh", "-c", cmd], capture_output=True, check=False)
 
 
+def holds_alias(iface: str) -> bool:
+    return DOOR_ALIAS in subprocess.run(
+        ["ip", "-4", "addr", "show", "dev", iface], capture_output=True,
+        text=True, check=False).stdout
+
+
 def door_egress(door_ip: str, iface: str) -> str:
     """Egress device for the door IP as ``watch_door`` will see it.
 
-    The door watch adds ``DOOR_ALIAS`` to the interface for the default
+    The door watch borrows ``DOOR_ALIAS`` on the interface for the default
     door subnet, so the check runs with that alias in place; an interface
     found without the alias is left without it.
     """
-    owns_alias = DOOR_ALIAS in subprocess.run(
-        ["ip", "-4", "addr", "show", "dev", iface], capture_output=True,
-        text=True, check=False).stdout
-    temporary = not owns_alias and ipaddress.ip_address(door_ip) in DOOR_SUBNET
+    temporary = not holds_alias(iface) and ipaddress.ip_address(door_ip) in DOOR_SUBNET
     if temporary:
         _sh(f"ip addr add {DOOR_ALIAS}/24 dev {iface}")
     try:
@@ -224,10 +233,14 @@ class TrunkCarrierPoller:
         self._thread = threading.Thread(target=self._pump, daemon=True)
         self._thread.start()
 
+    def _remote_cmd(self) -> str:
+        # an unreadable carrier is reported as `?` (UNKNOWN): a switch that
+        # reboots or renames the port must not read as a link drop
+        return (f"while :; do c=$(cat /sys/class/net/{self.port}/carrier 2>/dev/null) "
+                f"|| c=; echo \"${{c:-?}}\"; sleep {self.interval:g}; done")
+
     def _ssh_carrier_lines(self) -> Iterator[str]:
-        remote = (f"while :; do cat /sys/class/net/{self.port}/carrier 2>/dev/null "
-                  f"|| echo 0; sleep {self.interval:g}; done")
-        proc = subprocess.Popen(["ssh", *ssh_opts(self.key), self.switch, remote],
+        proc = subprocess.Popen(["ssh", *ssh_opts(self.key), self.switch, self._remote_cmd()],
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True)
         self._procs.append(proc)
@@ -336,11 +349,16 @@ def watch_door(switch: str, key: str, svi: str, door_ip: str, timeout: float,
     iface = direct_iface or svi
     print(f"[door] watching {door_ip} on {iface} for up to {int(timeout / 60)} min "
           f"(dual-image boot: expect two reboots)")
+    borrowed = False
     if direct_iface:
         def ssh_or_local(cmd: str) -> str:
             return subprocess.run(["sh", "-c", cmd], capture_output=True,
                                   text=True, check=False).stdout.strip()
-        ssh_or_local(f"ip addr add {DOOR_ALIAS}/24 dev {iface} 2>/dev/null; true")
+        # the alias exists for the default door subnet only, and is borrowed
+        # (never taken from an interface that already holds it)
+        borrowed = not holds_alias(iface) and ipaddress.ip_address(door_ip) in DOOR_SUBNET
+        if borrowed:
+            ssh_or_local(f"ip addr add {DOOR_ALIAS}/24 dev {iface} 2>/dev/null; true")
         dev = route_egress(door_ip)
         if dev != iface:
             print(f"[door] WARNING: {door_ip} routes via {dev}, not {iface} — this watch "
@@ -370,7 +388,8 @@ def watch_door(switch: str, key: str, svi: str, door_ip: str, timeout: float,
             time.sleep(5)
     finally:
         if direct_iface:
-            ssh_or_local(f"ip addr del {DOOR_ALIAS}/24 dev {iface} 2>/dev/null; true")
+            if borrowed:
+                ssh_or_local(f"ip addr del {DOOR_ALIAS}/24 dev {iface} 2>/dev/null; true")
         else:
             ssh_or_local(f"ip addr del {DOOR_ALIAS}/24 dev {svi} 2>/dev/null; true")
             ssh_or_local("ip addr add 192.168.1.254/24 dev switch.1 2>/dev/null; true")
@@ -444,23 +463,25 @@ def main(argv: list[str] | None = None) -> int:
         ensure_tunnel(args.switch, args.key, args.local_port, args.recovery_ip)
         arm_alias(args.switch, args.key, args.svi, args.client_ip, present=True)
         print(f"[setup] tunnel :{args.local_port} + alias {args.client_ip} on {args.svi}")
-    print("[watch] power-cycle the unit whenever ready (plain cycle; no button)")
+    print("[watch] waiting for a fresh arming — power-cycle the unit into recovery "
+          "whenever ready (how it enters recovery is the model's recipe, not this tool's)")
+    if args.recovery_mac:
+        print(f"[watch] arming counts only when the recovery IP answers with {args.recovery_mac}")
 
     capture = nullcontext() if args.no_pcap else \
         BayPcap(args.switch, args.key, args.svi, args.pcap_dir, direct_iface=direct)
     with capture:
-        poll_cmd = poller_cmd(direct or args.svi, direct or args.port, args.recovery_ip)
         if trunk:
-            poller = TrunkCarrierPoller(direct, args.recovery_ip, args.carrier_switch,
-                                        args.carrier_port, args.key)
-            proc = poller
+            proc = TrunkCarrierPoller(direct, args.recovery_ip, args.carrier_switch,
+                                      args.carrier_port, args.key)
         elif direct:
-            proc = subprocess.Popen(["sh", "-c", poll_cmd],
+            proc = subprocess.Popen(["sh", "-c", poller_cmd(direct, direct, args.recovery_ip)],
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                     text=True, bufsize=1)
         else:
             proc = subprocess.Popen(
-                ["ssh", *ssh_opts(args.key), args.switch, poll_cmd],
+                ["ssh", *ssh_opts(args.key), args.switch,
+                 poller_cmd(args.svi, args.port, args.recovery_ip)],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
         try:
             if not wait_fresh_arming(proc, time.monotonic() + args.watch_timeout,

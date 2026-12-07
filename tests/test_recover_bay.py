@@ -306,3 +306,98 @@ def test_trunk_flags_go_together_and_switch_mode_needs_its_bay(argv):
     with pytest.raises(SystemExit) as e:
         recover_bay.main(argv)
     assert e.value.code == 2
+
+
+def _one_line_of(shell_cmd: str) -> str:
+    proc = subprocess.Popen(["sh", "-c", shell_cmd], stdout=subprocess.PIPE, text=True)
+    try:
+        return proc.stdout.readline().strip()
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_local_poll_loop_reports_a_missing_interface_as_unknown():
+    """An interface that cannot be read is not a link drop: only the kernel
+    saying 0 may arm a cycle (loopback address, nothing leaves the host)."""
+    line = _one_line_of(recover_bay.poller_cmd("lo", "doesnotexist0", "127.0.0.1"))
+    assert line == "POLL C=? N=none"
+
+
+def test_switch_port_stream_reports_a_missing_port_as_unknown():
+    poller = recover_bay.TrunkCarrierPoller("eth0.1006", "192.168.0.1", "root@switch", "doesnotexist0", interval=0.1)
+    try:
+        assert _one_line_of(poller._remote_cmd()) == "?"
+    finally:
+        poller.terminate()
+
+
+def test_trunk_poller_passes_an_unreadable_carrier_through_as_unknown(monkeypatch):
+    monkeypatch.setattr(recover_bay, "local_neigh", lambda iface, ip: REACHABLE)
+    poller = _poller()
+    try:
+        poller._values.put("?")
+        assert recover_bay.parse_poll(next(poller.stdout)) == (recover_bay.UNKNOWN, REACHABLE)
+    finally:
+        poller.terminate()
+
+
+def _door_world(monkeypatch, *, holds_alias: bool):
+    """Fake the `ip`/`sh` world of watch_door; returns the alias add/del log."""
+    log: list = []
+    polls = {"n": 0}
+
+    def run(cmd, **kw):
+        text = " ".join(cmd)
+        if "addr show" in text:
+            out = "    inet 192.168.1.2/24 scope global eth0.1006\n" if holds_alias else ""
+        elif "addr add" in text or "addr del" in text:
+            log.append(text)
+            out = ""
+        elif "route get" in text:
+            out = f"{cmd[3]} dev eth0.1006 uid 0\n"
+        elif "ip neigh show" in text:
+            polls["n"] += 1
+            door = text.split("ip neigh show ", 1)[1].split()[0]
+            up = polls["n"] >= 2
+            out = f"{door} dev eth0.1006 lladdr 02:11:22:33:44:55 REACHABLE\n" if up else ""
+        else:
+            out = ""
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(recover_bay.subprocess, "run", run)
+    monkeypatch.setattr(recover_bay.time, "sleep", lambda s: None)
+    return log
+
+
+def test_door_watch_borrows_the_alias_only_for_the_default_door_subnet(monkeypatch):
+    log = _door_world(monkeypatch, holds_alias=False)
+    mac = recover_bay.watch_door("", "", "", "192.168.106.62", 30, direct_iface="eth0.1006")
+    assert mac == "02:11:22:33:44:55"
+    assert log == [], "a door on its own subnet needs no 192.168.1.2 alias on the interface"
+
+
+def test_door_watch_adds_and_removes_the_alias_it_borrows(monkeypatch):
+    log = _door_world(monkeypatch, holds_alias=False)
+    recover_bay.watch_door("", "", "", "192.168.1.1", 30, direct_iface="eth0.1006")
+    assert [text.split()[3:6] for text in log] == [["addr", "add", "192.168.1.2/24"], ["addr", "del", "192.168.1.2/24"]]
+
+
+def test_door_watch_leaves_an_alias_it_did_not_add(monkeypatch):
+    log = _door_world(monkeypatch, holds_alias=True)
+    recover_bay.watch_door("", "", "", "192.168.1.1", 30, direct_iface="eth0.1006")
+    assert log == []
+
+
+def test_door_watch_warns_when_the_door_is_on_another_interface(monkeypatch, capsys):
+    def run(cmd, **kw):
+        text = " ".join(cmd)
+        out = "192.168.106.62 dev wlo1 uid 0\n" if "route get" in text else ""
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(recover_bay.subprocess, "run", run)
+    monkeypatch.setattr(recover_bay.time, "sleep", lambda s: None)
+    ticks = iter(range(0, 10000, 15))  # a clock that outruns the 30 s watch in three calls
+    monkeypatch.setattr(recover_bay.time, "monotonic", lambda: float(next(ticks)))
+    assert recover_bay.watch_door("", "", "", "192.168.106.62", 30, direct_iface="eth0.1006") is None
+    assert "BLIND" in capsys.readouterr().out
