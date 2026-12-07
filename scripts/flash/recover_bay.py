@@ -244,7 +244,9 @@ class TrunkCarrierPoller:
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True)
         self._procs.append(proc)
-        yield from proc.stdout
+        out = proc.stdout
+        assert out is not None  # stdout=PIPE
+        yield from out
 
     def _pump(self) -> None:
         """Feed carrier readings to the queue; a dropped stream is restarted."""
