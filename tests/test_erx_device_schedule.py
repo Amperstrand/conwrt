@@ -1,0 +1,723 @@
+"""erx_device_schedule: hours rendered for the ROUTER's clock, and an apply path
+that cannot leave the house ERX on a broken ruleset.
+
+No test touches the wire. The router is a stateful stand-in for the exact command
+strings the tool sends (tests/conftest.py additionally stubs real ssh with exit 255).
+MACs and names below are invented examples, never bench units.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+
+import erx_device_schedule as sched
+
+MAC = "02:00:00:aa:bb:01"
+MAC2 = "02:00:00:aa:bb:02"
+TZ = "Europe/Oslo"
+UTC = timezone.utc
+WINTER = datetime(2026, 12, 7, 20, 0, tzinfo=UTC)  # Monday 21:00 CET, the minute a 21:00 window opens
+SUMMER = datetime(2026, 7, 1, 19, 0, tzinfo=UTC)  # Wednesday 21:00 CEST
+
+F, FLAG, PREV, CHAIN = sched.FILE, sched.DEADMAN_FLAG, sched.DEADMAN_PREV, sched.CHAIN
+READ = f"test -e {F} && cat {F} || echo {sched.ABSENT}"
+WRITE = f"cat > {F}.new && mv {F}.new {F}"
+REMOVE = f"rm -f {F}"
+ARM = f"if touch {FLAG}; then setsid sh -c '"
+DISARM = f"rm -f {FLAG}"
+UNSET = object()
+
+
+def block(name="kid-pc", mac=MAC, start="21:00", stop="00:00", days=()):
+    return sched.make_block(name, mac, start, stop, days)
+
+
+def include(blocks, at=WINTER, offset="+0000", tz=TZ):
+    text = sched.render(list(blocks), tz_name=tz, router_offset=offset, wan="eth0", now=at, rendered_at=at)
+    assert text is not None
+    return text
+
+
+def on_disk(fake):
+    assert fake.file is not None, "no include on disk"
+    return fake.file
+
+
+def out_rules(text):
+    return [line.strip() for line in text.splitlines() if "oifname" in line]
+
+
+def rules(text):
+    """(to-wan lines, from-wan lines), stripped."""
+    lines = [line.strip() for line in text.splitlines()]
+    return [line for line in lines if "oifname" in line], [line for line in lines if "iifname" in line]
+
+
+def args(*argv):
+    return sched.build_parser().parse_args(list(argv))
+
+
+class FakeRouter:
+    """A stateful stand-in for the ERX. `file` is the include on disk, `live` the
+    one in the running ruleset; the two only converge through a successful reload."""
+
+    def __init__(self, *, file=None, live=UNSET, offset="+0000", wan="eth0", static=None, leases=None):
+        self.file = file
+        self.live = file if live is UNSET else live
+        self.offset = offset
+        self.wan = wan
+        self.static = static or {}
+        self.leases = leases or {}
+        self.dns = True
+        self.local = True
+        self.rate = 5  # other devices' new-flow packets per sample; None = counter unreadable
+        self.accept = 1000
+        self.tmp_free = 6144
+        self.flag = False  # the deadman flag file
+        self.loop = False  # the deadman loop process
+        self.exit_after = 0  # alive polls before the loop notices its flag has gone
+        self.stubborn = False  # a loop that will not exit when its flag goes
+        self.fw4_check_fails = False
+        self.reload_fails = False
+        self.reject_nft = False
+        self.arm_fails = False
+        self.drop_rules = False  # reload "succeeds" but the rules never appear
+        self.prev = None
+        self.reloads = 0
+        self.calls: list[str] = []
+        self.standalone = None
+        self.loop_text = ""
+        self.on_reload = None  # callable(self), right after a successful reload
+        self.hook = None  # callable(cmd, stdin) -> (rc, out) | None; may raise
+
+    def run(self, cmd, stdin=None):
+        self.calls.append(cmd)
+        if self.hook:
+            hit = self.hook(cmd, stdin)
+            if hit is not None:
+                return hit
+        if cmd == "date +%z":
+            return 0, self.offset + "\n"
+        if cmd == "df -k /tmp | tail -1 | awk '{print $4}'":
+            return 0, f"{self.tmp_free}\n"
+        if cmd == "uci -q get network.wan.device":
+            return 0, self.wan + "\n"
+        if cmd.startswith("uci -q get dhcp.") and cmd.endswith(".mac"):
+            name = cmd[len("uci -q get dhcp.") : -len(".mac")]
+            return (0, self.static[name] + "\n") if name in self.static else (1, "")
+        if cmd.startswith("grep -i -m1 ' "):
+            name = cmd.split("'")[1].strip()
+            return (0, self.leases[name] + "\n") if name in self.leases else (1, "")
+        if cmd == READ:
+            return 0, (sched.ABSENT + "\n" if self.file is None else self.file)
+        if cmd == "nft -c -f -":
+            self.standalone = stdin
+            return (1, "Error: syntax error, unexpected\n") if self.reject_nft else (0, "")
+        if cmd == WRITE:
+            self.file = stdin
+            return 0, ""
+        if cmd == REMOVE:
+            self.file = None
+            return 0, ""
+        if cmd == f"test -e {F} && cp {F} {PREV} || rm -f {PREV}":
+            self.prev = self.file
+            return 0, ""
+        if cmd == f"test -e {PREV}":
+            return (0, "") if self.prev is not None else (1, "")
+        if cmd == "fw4 check":
+            return (1, "Error: ruleset invalid\n") if self.fw4_check_fails else (0, "Ruleset passes nftables check.\n")
+        if cmd.startswith(ARM):
+            self.loop_text = cmd
+            if self.arm_fails:  # the flag could not be created: no loop either
+                return 1, f"touch: {FLAG}: No space left on device\n"
+            self.flag = self.loop = True
+            return 0, ""
+        if cmd == "fw4 reload":
+            self.reloads += 1
+            if self.reload_fails:
+                return 1, "fw4: some error\n"
+            self.live = self.file
+            if self.on_reload:
+                self.on_reload(self)
+            return 0, ""
+        if cmd == f"nft list chain inet fw4 {CHAIN}":
+            if self.live is None:
+                return 1, "Error: No such file or directory\n"
+            lines = self.live.splitlines(keepends=True)
+            if self.drop_rules:
+                lines = [line for line in lines if sched.MARK not in line]
+            return 0, "".join(lines)
+        if cmd == f"nft list chain inet fw4 {sched.ACCEPT_CHAIN}":
+            if self.rate is None:
+                return 1, "Error: No such file or directory\n"
+            self.accept += self.rate
+            return 0, (
+                '\t\tct state invalid counter packets 3 bytes 120 drop comment "!fw4: Prevent NAT leakage"\n'
+                f'\t\toifname "{self.wan}" counter packets {self.accept} bytes {self.accept * 40} '
+                f'accept comment "!fw4: {sched.ACCEPT_RULE}"\n'
+            )
+        if cmd == "nslookup openwrt.org 127.0.0.1 >/dev/null 2>&1":
+            return (0, "") if self.dns else (1, "")
+        if cmd == f"test -e {FLAG} || {sched.DEADMAN_ALIVE}":
+            return (0, "") if self.flag or self.loop else (1, "")
+        if cmd in (sched.DEADMAN_ALIVE, f"sleep 1; {sched.DEADMAN_ALIVE}"):
+            alive = self.loop and (self.flag or self.stubborn)
+            if self.loop and not self.flag and not self.stubborn:  # the loop sees its flag has gone
+                if self.exit_after > 0:
+                    self.exit_after -= 1
+                    alive = True  # ... but not instantly
+                else:
+                    self.loop = False
+            return (0, "") if alive else (1, "")
+        if cmd == DISARM:
+            self.flag = False
+            return 0, ""
+        if cmd == f"rm -f {PREV}":
+            self.prev = None
+            return 0, ""
+        raise AssertionError(f"the tool sent a command the fake router does not model: {cmd!r}")
+
+
+@pytest.fixture
+def fake(monkeypatch):
+    f = FakeRouter()
+    f.rt = sched.Router(run=f.run, sleep=lambda s: None)
+    monkeypatch.setattr(sched, "local_internet", lambda: f.local)
+    monkeypatch.setattr(sched, "local_zone_name", lambda: TZ)  # a CI runner is not in Oslo
+    monkeypatch.setattr(sched, "utcnow", lambda: WINTER)
+    return f
+
+
+def quiet(*_):
+    pass
+
+
+# --------------------------------------------------------------------------- rendering
+
+
+class TestRender:
+    def test_a_daily_window_is_rendered_in_router_clock_time(self):
+        [out_], [in_] = rules(include([block()]))
+        assert 'ether saddr ' + MAC + ' meta hour "20:00:00"-"22:59:59"' in out_
+        assert out_.endswith('counter reject comment "!sched: kid-pc to-wan"')
+        assert 'iifname "eth0" ether daddr ' + MAC + ' meta hour "20:00:00"-"22:59:59"' in in_
+        assert in_.endswith('counter drop comment "!sched: kid-pc from-wan"')
+        text = include([block()])
+        assert "meta day" not in text  # every day: no weekday match at all
+        assert f"{sched.RENDERED_FOR}+0000" in text
+
+    def test_the_same_window_moves_an_hour_with_dst(self):
+        summer = out_rules(include([block()], at=SUMMER))[0]
+        assert 'meta hour "19:00:00"-"21:59:59"' in summer
+
+    def test_a_router_that_keeps_the_schedule_zone_needs_no_shift(self):
+        assert 'meta hour "21:00:00"-"23:59:59"' in out_rules(include([block()], offset="+0100"))[0]
+
+    def test_another_router_offset_shifts_the_hours(self):
+        assert 'meta hour "15:00:00"-"17:59:59"' in out_rules(include([block()], offset="-0500"))[0]
+
+    def test_weekdays_use_full_day_names(self):
+        [out_], [in_] = rules(include([block(days="mon-fri")]))
+        for line in (out_, in_):
+            assert "meta day { Monday, Tuesday, Wednesday, Thursday, Friday } meta hour" in line
+
+    def test_an_overnight_window_splits_at_router_midnight_and_shifts_the_weekdays(self):
+        rules = out_rules(include([block(start="22:30", stop="06:30", days="mon-fri")]))
+        assert len(rules) == 2
+        assert "meta day { Tuesday, Wednesday, Thursday, Friday, Saturday } meta hour \"00:00:00\"-\"05:29:59\"" in rules[0]
+        assert "meta day { Monday, Tuesday, Wednesday, Thursday, Friday } meta hour \"21:30:00\"-\"23:59:59\"" in rules[1]
+
+    def test_an_overnight_window_on_every_day_needs_no_weekday_match(self):
+        rules = out_rules(include([block(start="23:00", stop="02:00")]))
+        assert [r.split('meta hour ')[1].split(" counter")[0] for r in rules] == ['"00:00:00"-"00:59:59"', '"22:00:00"-"23:59:59"']
+        assert all("meta day" not in r for r in rules)
+
+    def test_a_window_landing_on_another_router_clock_weekday_shifts_the_day_set(self):
+        # Monday 07:00 in Tokyo is Sunday 22:00 on a UTC clock
+        rules = out_rules(include([block(start="07:00", stop="08:00", days="mon-fri")], tz="Asia/Tokyo"))
+        assert "meta day { Monday, Tuesday, Wednesday, Thursday, Sunday } meta hour \"22:00:00\"-\"22:59:59\"" in rules[0]
+
+    def test_hours_follow_the_zone_offset_of_each_weekdays_next_occurrence(self):
+        monday = [block(days="mon")]
+        sat_before = datetime(2027, 3, 20, 12, tzinfo=UTC)  # next Monday is the 22nd: still CET
+        sat_after = datetime(2027, 3, 27, 12, tzinfo=UTC)  # next Monday is the 29th: already CEST
+        assert '"20:00:00"-"22:59:59"' in out_rules(include(monday, at=sat_before))[0]
+        assert '"19:00:00"-"21:59:59"' in out_rules(include(monday, at=sat_after))[0]
+
+    def test_no_devices_means_no_include(self):
+        assert sched.render([], tz_name=TZ, router_offset="+0000", wan="eth0", now=WINTER) is None
+
+    def test_devices_are_sorted_by_name_and_the_spec_round_trips(self):
+        text = include([block("tablet", MAC2), block()])
+        assert text.index('"!sched: kid-pc to-wan"') < text.index('"!sched: tablet to-wan"')
+        assert sched.blocks_from_file(text) == [block(), block("tablet", MAC2)]
+        assert sched.parse_spec(text)["tz"] == TZ and sched.parse_spec(text)["wan"] == "eth0"
+
+    def test_rule_lines_are_the_rules_and_nothing_else(self):
+        text = include([block()])
+        assert sched.rule_lines(text) == out_rules(text) + [l.strip() for l in text.splitlines() if "iifname" in l]
+        assert sched.rule_count(text) == 2 and sched.rule_lines(None) == []
+
+    def test_a_file_without_the_spec_header_is_not_ours_to_touch(self):
+        with pytest.raises(sched.ScheduleError, match="not managed by this tool"):
+            sched.parse_spec("chain device_schedule_pre_forward {\n}\n")
+
+    def test_is_blocked_covers_the_whole_window_and_nothing_more(self):
+        b = block()
+        inside = [datetime(2026, 12, 7, 20, 0, tzinfo=UTC), datetime(2026, 12, 7, 21, 59, 59, tzinfo=UTC)]
+        outside = [datetime(2026, 12, 7, 19, 59, 59, tzinfo=UTC), datetime(2026, 12, 7, 23, 0, tzinfo=UTC)]  # 20:59:59 and 00:00 CET
+        assert all(sched.is_blocked(b, TZ, t) for t in inside)
+        assert not any(sched.is_blocked(b, TZ, t) for t in outside)
+
+    def test_is_blocked_follows_the_window_not_the_calendar_day(self):
+        b = block(start="22:30", stop="06:30", days="mon-fri")
+        tuesday_05_cet = datetime(2026, 12, 8, 4, 0, tzinfo=UTC)  # inside Monday's window
+        saturday_05_cet = datetime(2026, 12, 12, 4, 0, tzinfo=UTC)  # still inside Friday night's window
+        sunday_05_cet = datetime(2026, 12, 13, 4, 0, tzinfo=UTC)  # would be Saturday night's: not scheduled
+        assert sched.is_blocked(b, TZ, tuesday_05_cet)
+        assert sched.is_blocked(b, TZ, saturday_05_cet)
+        assert not sched.is_blocked(b, TZ, sunday_05_cet)
+
+    def test_next_offset_change_is_the_dst_switch(self):
+        assert sched.next_offset_change(TZ, WINTER).strftime("%Y-%m-%d %H:%M") in ("2027-03-28 01:00", "2027-03-28 01:01")
+        assert sched.next_offset_change(TZ, SUMMER).strftime("%Y-%m-%d %H:%M") in ("2026-10-25 01:00", "2026-10-25 01:01")
+        assert sched.next_offset_change("UTC", WINTER) is None
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            dict(mac="02:00:00:aa"),  # not a MAC
+            dict(name="kid pc; reboot"),  # shell / nft metacharacters
+            dict(start="9pm"),
+            dict(stop="25:00"),
+            dict(name='"quoted"'),
+        ],
+    )
+    def test_bad_blocks_are_rejected(self, fields):
+        base = dict(name="kid-pc", mac=MAC, start="21:00", stop="00:00")
+        with pytest.raises(sched.ScheduleError):
+            sched.make_block(fields.get("name", "kid-pc"), fields.get("mac", MAC), fields.get("start", "21:00"), fields.get("stop", "00:00"), "all")
+
+    def test_bad_zone_offset_or_wan_is_rejected_before_rendering(self):
+        with pytest.raises(sched.ScheduleError):
+            include([block()], tz="Mars/Olympus")
+        with pytest.raises(sched.ScheduleError):
+            include([block()], offset="UTC")
+        with pytest.raises(sched.ScheduleError):
+            sched.render([block()], tz_name=TZ, router_offset="+0000", wan='eth0"; reboot', now=WINTER)
+        with pytest.raises(sched.ScheduleError):
+            sched.parse_days("mon-funday")
+        with pytest.raises(sched.ScheduleError):
+            sched.split_block("21:00")
+
+    def test_day_and_mac_spellings(self):
+        assert sched.parse_days("all") == sched.parse_days("") == sched.parse_days("*") == ()
+        assert sched.parse_days("mon-fri") == ("mon", "tue", "wed", "thu", "fri")
+        assert sched.parse_days("fri,mon,wed") == ("mon", "wed", "fri")
+        assert sched.normalize_mac("02-00-00-AA-BB-01\n") == MAC
+        assert sched.normalize_mac("0200.00aa.bb01 kid-pc") == MAC
+        assert sched.normalize_mac("02:00:00:aa") is None and sched.normalize_mac("") is None
+
+    def test_midnight_to_midnight_is_the_whole_day(self):
+        whole = out_rules(include([block(start="00:00", stop="00:00")], offset="+0100"))
+        assert whole == ['oifname "eth0" ether saddr ' + MAC + ' meta hour "00:00:00"-"23:59:59" counter reject comment "!sched: kid-pc to-wan"']
+        # on a UTC clock the same Oslo day runs 23:00 to 23:00
+        utc_day = [r.split('meta hour ')[1].split(" counter")[0] for r in out_rules(include([block(start="00:00", stop="00:00")]))]
+        assert utc_day == ['"00:00:00"-"22:59:59"', '"23:00:00"-"23:59:59"']
+
+
+# --------------------------------------------------------------------------- apply
+
+
+class TestApply:
+    def test_the_write_goes_check_write_check_deadman_reload_verify_disarm(self, fake):
+        text = include([block()])
+        sched.apply(fake.rt, text, log=quiet)
+        c = fake.calls
+        order = [
+            c.index("nslookup openwrt.org 127.0.0.1 >/dev/null 2>&1"),  # the baseline
+            c.index("nft -c -f -"),
+            c.index(WRITE),
+            c.index("fw4 check"),
+            next(i for i, cmd in enumerate(c) if cmd.startswith(ARM)),
+            c.index(f"sleep 1; {sched.DEADMAN_ALIVE}"),  # armed only once the loop is seen running
+            c.index("fw4 reload"),
+            c.index(DISARM),
+        ]
+        assert order == sorted(order)
+        assert c.count("nslookup openwrt.org 127.0.0.1 >/dev/null 2>&1") == 2  # baseline + after
+        assert fake.standalone.startswith("table inet device_schedule_check {\n") and f"chain {CHAIN}" in fake.standalone
+        assert fake.file == text == fake.live and fake.reloads == 1 and not fake.flag and not fake.loop
+
+    def test_an_identical_include_is_not_reloaded(self, fake):
+        text = include([block()])
+        fake.file = fake.live = text
+        sched.apply(fake.rt, text, log=quiet)
+        assert fake.reloads == 0 and WRITE not in fake.calls and "fw4 check" not in fake.calls
+
+    def test_removing_the_last_device_removes_the_include_and_the_chain(self, fake):
+        fake.file = fake.live = include([block()])
+        sched.apply(fake.rt, None, log=quiet)
+        assert fake.file is None and fake.live is None and fake.reloads == 1
+        assert f"cp {PREV} {F};" in fake.loop_text  # its undo is putting the old include back
+
+    def test_a_fresh_installs_deadman_undoes_by_removing_the_file(self, fake):
+        sched.apply(fake.rt, include([block()]), log=quiet)
+        assert f"rm -f {F};" in fake.loop_text and f"cp {PREV}" not in fake.loop_text
+        assert f"test -e {PREV}" in fake.calls  # and the backup step confirmed there is nothing to restore
+
+    def test_the_deadman_puts_the_previous_include_back_and_reboots_only_if_that_fails(self, fake):
+        old = include([block("tablet", MAC2)])
+        fake.file = fake.live = old
+        sched.apply(fake.rt, include([block()]), log=quiet)
+        loop = fake.loop_text.split("setsid sh -c '", 1)[1].rsplit("' >/dev/null", 1)[0]
+        assert f"cp {PREV} {F}; logger -t device-schedule" in loop
+        assert loop.endswith("fw4 reload || reboot; " + f"rm -f {FLAG} {PREV}")
+        assert "'" not in loop  # it is single-quoted on the router: a quote inside would break out of it
+
+    def test_the_deadman_command_is_one_single_quoted_loop_that_cleans_up_after_itself(self):
+        cmd = sched.deadman_command("true")
+        loop = cmd.split("setsid sh -c '", 1)[1].rsplit("' >/dev/null", 1)[0]
+        assert "'" not in loop  # a quote inside would break out of the single-quoted script
+        assert loop.startswith(sched.DEADMAN_MARK + "; ")  # recognised by its command line, no pidfile
+        assert f"[ -e {FLAG} ] || exit 0" in loop and loop.endswith("fw4 reload || reboot; " + f"rm -f {FLAG} {PREV}")
+        assert cmd == f"if touch {FLAG}; then setsid sh -c '{loop}' >/dev/null 2>&1 & fi"  # no flag, no loop
+        assert not PREV.startswith("/tmp")  # the undo copy must not depend on a tmpfs having room
+
+    def test_the_liveness_probe_matches_the_loop_and_never_the_probing_shell(self):
+        pattern = sched.DEADMAN_ALIVE.split("'")[1]
+        loop_cmdline = "sh -c " + sched.deadman_command("true").split("sh -c '", 1)[1].rsplit("' >/dev/null", 1)[0]
+        assert re.search(pattern, loop_cmdline)
+        assert not re.search(pattern, sched.DEADMAN_ALIVE)  # the [1] stops it matching its own command line
+
+    def test_an_armed_deadman_blocks_a_second_run(self, fake):
+        fake.flag = True
+        with pytest.raises(sched.ScheduleError, match="deadman is armed"):
+            sched.apply(fake.rt, include([block()]), log=quiet)
+        assert WRITE not in fake.calls and fake.reloads == 0
+
+    def test_an_include_nftables_rejects_is_never_written(self, fake):
+        fake.reject_nft = True
+        with pytest.raises(sched.ScheduleError, match="nftables rejects the rendered include"):
+            sched.apply(fake.rt, include([block()]), log=quiet)
+        assert WRITE not in fake.calls and fake.reloads == 0
+
+    def test_fw4_check_rejection_restores_the_disk_and_never_reloads(self, fake):
+        old = include([block("tablet", MAC2)])
+        fake.file = fake.live = old
+        fake.fw4_check_fails = True
+        with pytest.raises(sched.ScheduleError, match="rejected the new ruleset"):
+            sched.apply(fake.rt, include([block()]), log=quiet)
+        assert fake.file == old and fake.reloads == 0 and not fake.flag
+        assert fake.calls.count(WRITE) == 2  # written, then put back
+
+    def test_a_deadman_that_cannot_arm_leaves_the_disk_as_it_was(self, fake):
+        old = include([block("tablet", MAC2)])
+        fake.file = fake.live = old
+        fake.arm_fails = True
+        with pytest.raises(sched.ScheduleError, match="did not arm.*No space left on device.*previous include restored"):
+            sched.apply(fake.rt, include([block()]), log=quiet)
+        assert fake.file == old and fake.reloads == 0 and not fake.flag
+
+    def test_a_full_tmp_is_refused_before_anything_is_touched(self, fake):
+        fake.tmp_free = 4  # measured on a long-lived ERX on 2026-12-07, 121 MB tmpfs
+        with pytest.raises(sched.ScheduleError, match="has 4 KB free"):
+            sched.apply(fake.rt, include([block()]), log=quiet)
+        assert WRITE not in fake.calls and fake.reloads == 0 and not fake.flag
+        probe = "df -k /tmp | tail -1 | awk '{print $4}'"
+        assert probe in fake.calls and not any("nft -c" in cmd or "nslookup" in cmd for cmd in fake.calls)
+
+    def test_the_backup_lives_on_the_overlay_and_is_dropped_after_success(self, fake):
+        sched.apply(fake.rt, include([block()]), log=quiet)
+        assert fake.prev is None and f"rm -f {PREV}" in fake.calls
+
+    def test_a_loop_that_takes_a_moment_to_notice_its_flag_is_waited_for(self, fake):
+        fake.exit_after = 2
+        sched.apply(fake.rt, include([block()]), log=quiet)
+        assert not fake.loop and not fake.flag and fake.reloads == 1
+
+    def test_a_running_loop_blocks_a_second_run_even_without_its_flag(self, fake):
+        fake.loop = True
+        with pytest.raises(sched.ScheduleError, match="deadman is armed"):
+            sched.apply(fake.rt, include([block()]), log=quiet)
+        assert WRITE not in fake.calls and fake.reloads == 0
+
+    def test_a_failed_reload_restores_the_disk_and_disarms(self, fake):
+        old = include([block("tablet", MAC2)])
+        fake.file = fake.live = old
+        fake.reload_fails = True
+        with pytest.raises(sched.ScheduleError, match="fw4 reload failed.*previous include restored"):
+            sched.apply(fake.rt, include([block()]), log=quiet)
+        assert fake.file == old and fake.reloads == 1 and not fake.flag and not fake.loop
+
+    def test_rules_that_did_not_land_trigger_a_revert(self, fake):
+        old = include([block("tablet", MAC2)])
+        fake.file = fake.live = old
+        fake.drop_rules = True
+        with pytest.raises(sched.ScheduleError, match="holds 0 schedule rules, expected 2.*previous include restored"):
+            sched.apply(fake.rt, include([block()]), log=quiet)
+        assert fake.reloads == 2 and fake.file == old and not fake.flag
+
+    @pytest.mark.parametrize(
+        "breakage, complaint",
+        [
+            (lambda f: setattr(f, "dns", False), "router DNS stopped answering"),
+            (lambda f: setattr(f, "rate", 0), "no new WAN flows"),
+            (lambda f: setattr(f, "local", False), "this host lost its internet"),
+        ],
+    )
+    def test_a_regression_after_the_reload_reverts_to_the_previous_ruleset(self, fake, breakage, complaint):
+        old = include([block("tablet", MAC2)])
+        fake.file = fake.live = old
+        fake.on_reload = breakage
+        with pytest.raises(sched.ScheduleError, match=complaint):
+            sched.apply(fake.rt, include([block()]), log=quiet)
+        assert fake.reloads == 2 and fake.file == old and fake.live == old and not fake.flag
+
+    def test_a_service_already_down_before_the_change_is_not_blamed_on_it(self, fake):
+        fake.dns = fake.local = False
+        fake.rate = 0
+        text = include([block()])
+        out = []
+        sched.apply(fake.rt, text, log=out.append)
+        assert fake.reloads == 1 and fake.file == text == fake.live
+        assert sum(line.startswith("note:") for line in out) == 3
+
+    def test_the_router_vanishing_mid_revert_leaves_the_deadman_as_the_backstop(self, fake):
+        old = include([block("tablet", MAC2)])
+        fake.file = fake.live = old
+        fake.on_reload = lambda f: setattr(f, "dns", False)  # the new ruleset breaks DNS
+
+        def hook(cmd, stdin):
+            if cmd == "fw4 reload" and fake.reloads == 1:  # the revert reload never gets through
+                raise sched.RouterUnreachable("ssh died")
+
+        fake.hook = hook
+        with pytest.raises(sched.ScheduleError, match=r"DNS stopped answering.*REVERT FAILED.*deadman restores"):
+            sched.apply(fake.rt, include([block()]), log=quiet)
+        assert fake.reloads == 1 and fake.flag and fake.loop  # left armed on purpose
+
+    def test_a_deadman_that_refuses_to_disarm_is_reported_not_hidden(self, fake):
+        fake.stubborn = True
+        text = include([block()])
+        with pytest.raises(sched.ScheduleError, match="deadman still running"):
+            sched.apply(fake.rt, text, log=quiet)
+        assert fake.reloads == 1 and fake.file == text  # applied, but the revert is coming
+
+
+# --------------------------------------------------------------------------- sync
+
+
+class TestSync:
+    def test_in_sync_touches_nothing_and_says_so(self, fake):
+        text = include([block()])
+        fake.file = fake.live = text
+        out = []
+        assert sched.cmd_sync(args("sync"), fake.rt, log=out.append) == 0
+        assert fake.reloads == 0 and WRITE not in fake.calls
+        assert "in sync" in "\n".join(out) and "+0000" in "\n".join(out)
+
+    def test_a_dst_change_rerenders_the_hours(self, fake, monkeypatch):
+        text = include([block()])
+        fake.file = fake.live = text
+        monkeypatch.setattr(sched, "utcnow", lambda: SUMMER)
+        assert sched.cmd_sync(args("sync"), fake.rt, log=quiet) == 0
+        assert fake.reloads == 1 and '"19:00:00"-"21:59:59"' in fake.file and fake.live == fake.file
+        assert not fake.flag
+
+    def test_a_router_clock_change_rerenders_the_hours(self, fake):
+        text = include([block()])
+        fake.file = fake.live = text
+        fake.offset = "+0100"
+        sched.cmd_sync(args("sync"), fake.rt, log=quiet)
+        assert fake.reloads == 1 and '"21:00:00"-"23:59:59"' in on_disk(fake)
+
+    def test_a_hand_applied_layout_with_the_same_rules_is_in_sync(self, fake):
+        body = "chain " + include([block()]).split("chain ", 1)[1]
+        spec = '# spec-v1: {"tz":"Europe/Oslo","rendered_for_offset":"+0000","wan":"eth0",' '"devices":[{"name":"kid-pc","mac":"' + MAC + '","start":"21:00","stop":"00:00","days":[]}]}'
+        fake.file = fake.live = "# written by hand\n" + spec + "\n\n" + body
+        assert sched.cmd_sync(args("sync"), fake.rt, log=quiet) == 0
+        assert fake.reloads == 0 and WRITE not in fake.calls
+
+    def test_no_include_is_a_noop_not_an_error(self, fake):
+        assert sched.cmd_sync(args("sync"), fake.rt, log=quiet) == 0
+        assert fake.reloads == 0
+
+    def test_a_file_that_is_not_ours_is_refused(self, fake):
+        fake.file = fake.live = "chain device_schedule_pre_forward {\n}\n"
+        with pytest.raises(sched.ScheduleError, match="not managed by this tool"):
+            sched.cmd_sync(args("sync"), fake.rt, log=quiet)
+        assert fake.reloads == 0
+
+    def test_dry_run_shows_the_stale_render_without_writing(self, fake, monkeypatch):
+        fake.file = fake.live = include([block()])
+        monkeypatch.setattr(sched, "utcnow", lambda: SUMMER)
+        out = []
+        sched.cmd_sync(args("sync", "--dry-run"), fake.rt, log=out.append)
+        assert fake.reloads == 0 and WRITE not in fake.calls
+        assert '"19:00:00"-"21:59:59"' in "\n".join(out)
+
+
+# --------------------------------------------------------------------------- set / clear
+
+
+class TestSetClear:
+    def test_set_resolves_the_mac_from_the_static_lease_and_writes_the_include(self, fake):
+        fake.static["kid-pc"] = "02-00-00-AA-BB-01"  # any punctuation; normalized
+        assert sched.cmd_set(args("set", "--device", "kid-pc"), fake.rt, log=quiet) == 0
+        assert on_disk(fake).count(f"ether saddr {MAC} ") == 1 and '"!sched: kid-pc to-wan"' in on_disk(fake)
+        assert sched.blocks_from_file(fake.file) == [block()]
+        assert "grep -i -m1" not in "\n".join(fake.calls)  # the lease file is only a fallback
+        assert fake.reloads == 1 and not fake.flag
+
+    def test_set_falls_back_to_an_active_lease(self, fake):
+        fake.leases["kid-pc"] = MAC
+        sched.cmd_set(args("set", "--device", "kid-pc"), fake.rt, log=quiet)
+        assert any(cmd.startswith("grep -i -m1 ' kid-pc '") for cmd in fake.calls)
+        assert on_disk(fake).count(f"ether saddr {MAC} ") == 1
+
+    def test_set_fails_closed_for_an_unknown_device(self, fake):
+        with pytest.raises(sched.ScheduleError, match="no MAC for 'kid-pc'"):
+            sched.cmd_set(args("set", "--device", "kid-pc"), fake.rt, log=quiet)
+        assert WRITE not in fake.calls and fake.reloads == 0 and fake.file is None
+
+    def test_set_refuses_this_hosts_own_mac(self, fake, monkeypatch):
+        monkeypatch.setattr(sched, "local_macs", lambda: {MAC})
+        with pytest.raises(sched.ScheduleError, match="refusing to cut its own uplink"):
+            sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC), fake.rt, log=quiet)
+        assert fake.reloads == 0 and fake.file is None
+
+    def test_set_dry_run_changes_nothing(self, fake):
+        out = []
+        sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC, "--dry-run"), fake.rt, log=out.append)
+        assert fake.reloads == 0 and fake.file is None and not fake.calls.count("fw4 check")
+        text = "\n".join(out)
+        assert "nothing written, nothing reloaded" in text and "20:00:00-22:59:59 on every day" in text
+        assert "BLOCKED NOW" in text  # pinned "now" is the Monday the window opens
+
+    def test_set_keeps_the_devices_already_scheduled(self, fake):
+        tablet = block("tablet", MAC2)
+        fake.file = fake.live = include([tablet])
+        sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC), fake.rt, log=quiet)
+        assert sched.blocks_from_file(fake.file) == [block(), tablet]
+
+    def test_set_again_keeps_the_stored_window_and_days(self, fake):
+        fake.file = fake.live = include([block(start="22:00", stop="23:00", days="mon-fri")])
+        sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC), fake.rt, log=quiet)
+        assert sched.blocks_from_file(fake.file) == [block(start="22:00", stop="23:00", days="mon-fri")]
+
+    def test_set_replaces_the_entry_that_already_owns_the_mac(self, fake):
+        fake.file = fake.live = include([block("old-name", MAC)])
+        sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC, "--days", "mon-fri"), fake.rt, log=quiet)
+        assert sched.blocks_from_file(fake.file) == [block(days="mon-fri")]
+
+    def test_set_uses_the_router_offset_for_the_hours(self, fake):
+        fake.offset = "+0100"
+        sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC), fake.rt, log=quiet)
+        assert '"21:00:00"-"23:59:59"' in on_disk(fake)
+
+    def test_clear_all_removes_the_include(self, fake):
+        fake.file = fake.live = include([block()])
+        sched.cmd_clear(args("clear", "--all"), fake.rt, log=quiet)
+        assert fake.file is None and fake.live is None and fake.reloads == 1
+
+    def test_clear_one_device_keeps_the_rest(self, fake):
+        fake.file = fake.live = include([block(), block("tablet", MAC2)])
+        sched.cmd_clear(args("clear", "--device", "kid-pc"), fake.rt, log=quiet)
+        assert sched.blocks_from_file(fake.file) == [block("tablet", MAC2)]
+        assert f"ether saddr {MAC} " not in on_disk(fake)
+
+    def test_clear_an_unknown_device_is_an_error_and_nothing_is_reloaded(self, fake):
+        fake.file = fake.live = include([block()])
+        with pytest.raises(sched.ScheduleError, match="no device 'nobody'"):
+            sched.cmd_clear(args("clear", "--device", "nobody"), fake.rt, log=quiet)
+        assert fake.reloads == 0
+        with pytest.raises(sched.ScheduleError, match="--device NAME or --all"):
+            sched.cmd_clear(args("clear"), fake.rt, log=quiet)
+
+    def test_clear_with_nothing_scheduled_is_a_noop(self, fake):
+        assert sched.cmd_clear(args("clear", "--all"), fake.rt, log=quiet) == 0
+        assert fake.reloads == 0
+
+
+# --------------------------------------------------------------------------- status / timer / cli
+
+
+class TestStatusTimerCli:
+    def test_status_reports_live_counters_and_exits_0_when_in_sync(self, fake):
+        listed = include([block()]).replace("counter reject", "counter packets 12 bytes 840 reject")
+        listed = listed.replace("counter drop", "counter packets 3 bytes 180 drop")
+        fake.file, fake.live = include([block()]), listed  # on disk: bare `counter`; listed: values
+        out = []
+        assert sched.cmd_status(args("status"), fake.rt, log=out.append) == 0
+        text = "\n".join(out)
+        assert "IN SYNC" in text and "kid-pc to-wan 12 packet(s)" in text and "kid-pc from-wan 3 packet(s)" in text
+        assert "BLOCKED NOW" in text and "2027-03-28T01:0" in text and "timer" in text
+
+    def test_status_exits_1_when_the_render_is_stale(self, fake, monkeypatch):
+        fake.file = fake.live = include([block()])
+        monkeypatch.setattr(sched, "utcnow", lambda: SUMMER)
+        out = []
+        assert sched.cmd_status(args("status"), fake.rt, log=out.append) == 1
+        assert "STALE" in "\n".join(out)
+
+    def test_status_with_no_include(self, fake):
+        out = []
+        assert sched.cmd_status(args("status"), fake.rt, log=out.append) == 0
+        assert "no schedule include installed" in "\n".join(out)
+
+    def test_render_subcommand_needs_no_router(self, capsys):
+        assert sched.main(["render", "--mac", MAC, "--device", "kid-pc", "--at", "2026-07-01T12:00:00+02:00", "--tz", TZ]) == 0
+        assert '"19:00:00"-"21:59:59"' in capsys.readouterr().out
+
+    def test_timer_runs_a_daily_catch_up_sync(self):
+        service, timer = sched.timer_units("/repo/scripts/erx_device_schedule.py", "/usr/bin/python3", sched.ERX)
+        assert f'ExecStart="/usr/bin/python3" "/repo/scripts/erx_device_schedule.py" sync --router {sched.ERX}' in service
+        assert "Type=oneshot" in service
+        assert "OnCalendar=*-*-* 04:17:00" in timer and "Persistent=true" in timer
+
+    def test_install_timer_writes_the_units_and_enables_them(self, tmp_path):
+        ran = []
+
+        def run(cmd, **_):
+            ran.append(cmd)
+            return SimpleNamespace(returncode=0, stderr="")
+
+        sched.install_timer(run, str(tmp_path), script="/repo/scripts/erx_device_schedule.py", euid=0)
+        assert (tmp_path / f"{sched.TIMER}.service").exists() and (tmp_path / f"{sched.TIMER}.timer").exists()
+        assert ran == [["systemctl", "daemon-reload"], ["systemctl", "enable", "--now", f"{sched.TIMER}.timer"]]
+
+    def test_install_timer_requires_root(self, tmp_path):
+        with pytest.raises(sched.ScheduleError, match="needs root"):
+            sched.install_timer(euid=1000, unit_dir=str(tmp_path))
+
+    def test_main_fails_closed_when_the_router_cannot_be_reached(self, monkeypatch, capsys):
+        unreachable = subprocess.CompletedProcess([], 255, "", "ssh: connect to host example.invalid port 22: No route to host")
+        monkeypatch.setattr(sched.subprocess, "run", lambda *a, **k: unreachable)
+        assert sched.main(["status", "--router", "root@example.invalid"]) == 1
+        assert "FAIL: ssh root@example.invalid failed: ssh: connect to host" in capsys.readouterr().err
+
+    def test_real_ssh_is_batchmode_with_stdin_closed(self, monkeypatch):
+        seen = {}
+
+        def run(argv, **kw):
+            seen.update(argv=argv, kw=kw)
+            return subprocess.CompletedProcess(argv, 0, "+0000\n", "")
+
+        monkeypatch.setattr(sched.subprocess, "run", run)
+        assert sched.Router().offset() == "+0000"
+        assert seen["argv"] == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", sched.ERX, "date +%z"]
+        assert seen["kw"]["input"] == ""  # no remote command can hang on this terminal's stdin
+
+    def test_an_ssh_timeout_is_router_unreachable(self, monkeypatch):
+        def boom(*_, **__):
+            raise subprocess.TimeoutExpired(cmd="ssh", timeout=60)
+
+        monkeypatch.setattr(sched.subprocess, "run", boom)
+        with pytest.raises(sched.RouterUnreachable):
+            sched.Router().sh("date +%z")
