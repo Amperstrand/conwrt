@@ -21,6 +21,7 @@ BANDS = ["2.4ghz", "5ghz"]
 # placeholder "test" to clear their _resolve_params gates (e.g. a
 # numeric port). Keyed by use-case name, merged over the placeholder.
 VALID_PLACEHOLDER_PARAMS: dict[str, dict] = {
+    "mesh11sd": {"key": "testpass123"},
     "mptcp-bonding": {"server_port": "16384"},
     "vpn-surfshark": {"upstream_gateway": "192.168.1.1"},
     "vpn-ivpn": {"upstream_gateway": "192.168.1.1"},

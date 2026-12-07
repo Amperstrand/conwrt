@@ -1031,39 +1031,495 @@ fn adguard_default_and_custom_render_match_1x_shape() {
     assert!(custom.contains("web UI at 192.168.1.1:8080"));
 }
 
+/// Command stream of a rendered plan: what the Python side and the goldens
+/// compare (comments, blanks, the 2.x preamble and the package-install
+/// lines dropped).
+fn mesh11sd_command_lines(script: &str) -> Vec<&str> {
+    script
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.starts_with('#')
+                && *l != "set -e"
+                && !l.starts_with("if command -v apk ")
+                && !l.starts_with("&& apk add ")
+        })
+        .collect()
+}
+
+/// The exact line `_roaming_command` in `scripts/use_cases/mesh11sd.py`
+/// renders for a PSK2 gate on SSID `nw-bench-test`.
+const MESH11SD_PSK2_ROAMING_LINE: &str = "for s in $(uci -q show wireless 2>/dev/null \
+| sed -n 's/^wireless\\.\\([^.]*\\)=wifi-iface$/\\1/p'); do \
+[ \"$(uci -q get wireless.$s.mode)\" = ap ] || continue; \
+uci set wireless.$s.ieee80211k='1'; uci set wireless.$s.rrm_neighbor_report='1'; \
+uci set wireless.$s.rrm_beacon_report='1'; uci set wireless.$s.ieee80211v='1'; \
+uci set wireless.$s.bss_transition='1'; uci set wireless.$s.ieee80211r='1'; \
+uci set wireless.$s.mobility_domain='2401'; uci set wireless.$s.ft_over_ds='1'; \
+uci set wireless.$s.ft_psk_generate_local='1'; done";
+
+/// Positions of `needles` in `haystack`, strictly increasing.
+fn assert_in_order(haystack: &str, needles: &[&str]) {
+    let mut at = 0;
+    for needle in needles {
+        match haystack[at..].find(needle) {
+            Some(i) => at += i + needle.len(),
+            None => panic!("{needle:?} not found after offset {at}"),
+        }
+    }
+}
+
+/// The exact blocks `_LAN_FOLLOWS_LINK_BLOCK` / `_LAN_KEEP_UP_BLOCK` in
+/// `scripts/use_cases/mesh11sd.py` (tabs included).
+const MESH11SD_LAN_FOLLOWS_LINK_BLOCK: &str = "if [ -n \"$(uci -q get network.lan.gateway)\" ]; then\n\
+ \tuci -q revert network 2>/dev/null || true\n\
+ \tuci set network.lan.force_link='0'\n\
+ \t[ \"$(uci -q get network.lan.force_link)\" = 0 ] && uci commit network\n\
+ fi\n";
+const MESH11SD_LAN_KEEP_UP_BLOCK: &str = "if uci -q get network.lan.force_link >/dev/null 2>&1; then\n\
+ \tuci -q revert network 2>/dev/null || true\n\
+ \tuci -q delete network.lan.force_link\n\
+ \tuci commit network\n\
+ fi\n";
+/// The exact block `_WAN_PROBE_BLOCK` in `scripts/use_cases/mesh11sd.py`
+/// (tabs included).
+const MESH11SD_WAN_PROBE_BLOCK: &str = "if ! uci -q get network.wan >/dev/null 2>&1; then\n\
+ \tuci -q revert network 2>/dev/null || true\n\
+ \tuci set network.wan=interface\n\
+ \tuci set network.wan.device='stub-wan'\n\
+ \tuci set network.wan.proto='none'\n\
+ \tuci set network.wan.auto='0'\n\
+ \t[ \"$(uci -q get network.wan.device)\" = stub-wan ] && uci commit network\n\
+ fi\n";
+
 #[test]
-fn mesh11sd_key_branch_order_and_required_gate_match_1x() {
-    let no_key = render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
+fn mesh11sd_defaults_commit_before_restart_match_python() {
+    // The pure-default preset needs a key (encryption=1 is a SAE gate).
+    let script = render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
         mesh_id: "testmesh".into(),
+        key: "meshpass123".into(),
         ..Mesh11sdProfile::default()
     })));
-    assert!(no_key.contains("uci set mesh11sd.setup.auto_mesh_id='testmesh'"));
-    assert!(no_key.contains("uci set mesh11sd.setup.mesh_gate_base_ssid='MeshNet'"));
-    assert!(no_key.contains("uci set mesh11sd.setup.mesh_gate_encryption='1'"));
-    assert!(no_key.contains("uci set mesh11sd.setup.auto_config='0'"));
-    assert!(!no_key.contains("mesh_gate_key"));
-    assert!(no_key.contains("uci commit mesh11sd"));
-    assert!(no_key.contains("service mesh11sd restart 2>/dev/null || true"));
-    assert!(no_key.contains("echo \"Mesh11sd configured: mesh_id=testmesh ssid=MeshNet\""));
+    assert_eq!(
+        mesh11sd_command_lines(&script),
+        [
+            // the daemon fix first (daemon_ula_fix is on by default)
+            "f=/usr/sbin/mesh11sd",
+            "have=$(sha256sum \"$f\" 2>/dev/null | cut -d' ' -f1)",
+            "if [ ! -f \"/usr/sbin/mesh11sd\" ]; then",
+            "echo \"mesh11sd: /usr/sbin/mesh11sd not found: leading-zero ULA fix not applied (is mesh11sd installed?)\"",
+            "elif [ \"$have\" = 23480375ad3b0578ccb30d17985c1565e60d26d8f8b4cf46952e96a2914d15d2 ]; then",
+            "mkdir -p /etc/mesh11sd",
+            "[ -f /etc/mesh11sd/mesh11sd.orig-7.3.1 ] || cp -p \"$f\" /etc/mesh11sd/mesh11sd.orig-7.3.1",
+            "sed -e 's@grep \"\\$ula_base\"| awk@grep -E \"$(echo \"$ula_base\" | sed -E '\"'\"'s/:0([0-9a-f]{3})/:0?\\\\1/g'\"'\"')\" | awk@' \"$f\" > \"$f.new\"",
+            "sh -n \"$f.new\"",
+            "now=$(sha256sum < \"$f.new\" | cut -d' ' -f1)",
+            "if [ \"$now\" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then",
+            "chmod 0755 \"$f.new\"",
+            "mv \"$f.new\" \"$f\"",
+            "echo \"mesh11sd 7.3.1: leading-zero ULA fix installed; original kept at /etc/mesh11sd/mesh11sd.orig-7.3.1\"",
+            "else",
+            "rm -f \"$f.new\"",
+            "echo \"mesh11sd 7.3.1: the fix did not reproduce the known patched file ($now): daemon left untouched; a mesh id whose ULA base has a leading zero will not peer\" >&2",
+            "fi",
+            "elif [ \"$have\" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then",
+            "echo \"mesh11sd 7.3.1: leading-zero ULA fix already installed\"",
+            "else",
+            "echo \"mesh11sd: unknown build ($have): leading-zero ULA fix not applied\"",
+            "fi",
+            "if [ -n \"$(uci -q get network.lan.gateway)\" ]; then",
+            "uci -q revert network 2>/dev/null || true",
+            "uci set network.lan.force_link='0'",
+            "[ \"$(uci -q get network.lan.force_link)\" = 0 ] && uci commit network",
+            "fi",
+            "if ! uci -q get network.wan >/dev/null 2>&1; then",
+            "uci -q revert network 2>/dev/null || true",
+            "uci set network.wan=interface",
+            "uci set network.wan.device='stub-wan'",
+            "uci set network.wan.proto='none'",
+            "uci set network.wan.auto='0'",
+            "[ \"$(uci -q get network.wan.device)\" = stub-wan ] && uci commit network",
+            "fi",
+            "uci set mesh11sd.setup.auto_mesh_id='testmesh'",
+            "uci set mesh11sd.setup.auto_mesh_band='2g'",
+            "uci set mesh11sd.setup.mesh_gate_base_ssid='MeshNet'",
+            "uci set mesh11sd.setup.mesh_gate_encryption='1'",
+            "uci set mesh11sd.setup.mesh_gate_key='meshpass123'",
+            "uci set mesh11sd.setup.auto_config='1'",
+            "uci set mesh11sd.setup.ssid_suffix_enable='0'",
+            "uci set mesh11sd.setup.vtun_enable='0'",
+            "uci set mesh11sd.setup.portal_detect='1'",
+            "uci set mesh11sd.setup.portal_use_default_ipv4='1'",
+            "uci commit mesh11sd",
+            "/etc/init.d/mesh11sd enable",
+            "/etc/init.d/mesh11sd restart",
+            "echo 'Mesh11sd configured: mesh_id=testmesh ssid=MeshNet'",
+        ]
+    );
+    // no roaming by default, and never the node address (conwrt's lan_ip)
+    assert!(!script.contains("uci commit wireless"));
+    assert!(!script.contains("network.lan.ipaddr"));
+}
 
-    let with_key = render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
-        mesh_id: "m2".into(),
-        ssid: "Backhaul".into(),
+#[test]
+fn mesh11sd_lan_link_block_mirrors_python_and_precedes_the_daemon_restart() {
+    // The block goes in as one op, tabs and all, after the (optional)
+    // roaming loop and before anything the daemon's start could revert.
+    let render = |fast_roaming: &str, lan_follows_link: &str| {
+        render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
+            mesh_id: "m".into(),
+            key: "meshpass123".into(),
+            fast_roaming: fast_roaming.into(),
+            lan_follows_link: lan_follows_link.into(),
+            ..Mesh11sdProfile::default()
+        })))
+    };
+    let after_commit = |script: &str, block: &str| {
+        // (the Rust renderer puts a blank line after a commit op)
+        assert_in_order(
+            script,
+            &[
+                "uci commit wireless\n",
+                block,
+                "uci set mesh11sd.setup.auto_mesh_id='m'\n",
+                "/etc/init.d/mesh11sd restart\n",
+            ],
+        );
+    };
+    after_commit(&render("1", "1"), MESH11SD_LAN_FOLLOWS_LINK_BLOCK);
+    // 0 = netifd's default again: the option is removed where it exists, so
+    // a re-apply can turn it off.
+    after_commit(&render("1", "0"), MESH11SD_LAN_KEEP_UP_BLOCK);
+    assert!(!render("0", "0").contains("network.lan.gateway"));
+}
+
+#[test]
+fn mesh11sd_daemon_ula_fix_block_mirrors_python_and_rides_first() {
+    // One op, first thing after the header and before the daemon restart
+    // (the restart starts the fixed file); 0 = the daemon is never touched.
+    let render = |daemon_ula_fix: &str| {
+        render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
+            mesh_id: "m".into(),
+            key: "meshpass123".into(),
+            fast_roaming: "1".into(),
+            daemon_ula_fix: daemon_ula_fix.into(),
+            ..Mesh11sdProfile::default()
+        })))
+    };
+    let script = render("1");
+    assert_in_order(
+        &script,
+        &[
+            "f=/usr/sbin/mesh11sd\n",
+            "have=$(sha256sum \"$f\" 2>/dev/null | cut -d' ' -f1)\n",
+            "for s in $(uci -q show wireless",
+            "uci set mesh11sd.setup.auto_mesh_id='m'\n",
+            "/etc/init.d/mesh11sd restart\n",
+        ],
+    );
+    // the two builds the block keys on, and the fix line it installs
+    for text in [
+        "23480375ad3b0578ccb30d17985c1565e60d26d8f8b4cf46952e96a2914d15d2",
+        "d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e",
+        "/etc/mesh11sd/mesh11sd.orig-7.3.1",
+        r#"'s/:0([0-9a-f]{3})/:0?\\1/g'"#,
+    ] {
+        assert!(script.contains(text), "missing {text:?} in\n{script}");
+    }
+    let off = render("0");
+    assert!(!off.contains("/usr/sbin/mesh11sd") && !off.contains("ula_base"));
+}
+
+#[test]
+fn mesh11sd_wan_probe_block_mirrors_python_and_rides_in_auto_detect_mode_only() {
+    let render = |portal_detect: &str| {
+        render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
+            mesh_id: "m".into(),
+            key: "meshpass123".into(),
+            portal_detect: portal_detect.into(),
+            ..Mesh11sdProfile::default()
+        })))
+    };
+    // After the force_link block (nothing it committed is reverted), before
+    // anything the daemon's start could revert.
+    assert_in_order(
+        &render("1"),
+        &[
+            MESH11SD_LAN_FOLLOWS_LINK_BLOCK,
+            MESH11SD_WAN_PROBE_BLOCK,
+            "uci set mesh11sd.setup.auto_mesh_id='m'\n",
+            "/etc/init.d/mesh11sd restart\n",
+        ],
+    );
+    // Forced portal, CPE, MBP, TPN: the unit's network config is left alone.
+    for other in ["0", "3", "4", "5"] {
+        let script = render(other);
+        assert!(!script.contains("network.wan"), "portal_detect={other}");
+    }
+}
+
+#[test]
+fn mesh11sd_optional_options_sit_in_the_python_order() {
+    // The configuration the WS-AP3915i bench runs used (single node,
+    // forced portal, 802.11k/v/r on PSK2 gates).
+    let script = render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
+        mesh_id: "benchmesh-t1".into(),
+        mesh_key: "benchmeshkey".into(),
+        ssid: "nw-bench-test".into(),
         encryption: "3".into(),
-        key: "mesh pass".into(),
-        auto_config: "2".into(),
+        key: "benchpass123".into(),
+        mesh_band: "2g".into(),
+        portal_channel: "11".into(),
+        portal_detect: "0".into(),
+        country: "NO".into(),
+        fast_roaming: "1".into(),
+        ..Mesh11sdProfile::default()
     })));
-    // 1.x dict insertion order: key BETWEEN encryption and auto_config
-    let enc = with_key.find("mesh_gate_encryption='3'").expect("enc");
-    let key = with_key.find("mesh_gate_key='mesh pass'").expect("key");
-    let auto = with_key.find("auto_config='2'").expect("auto");
-    assert!(enc < key && key < auto, "1.x option order must hold");
+    assert_in_order(
+        &script,
+        &[
+            MESH11SD_PSK2_ROAMING_LINE,
+            "uci commit wireless\n",
+            MESH11SD_LAN_FOLLOWS_LINK_BLOCK,
+            "uci set mesh11sd.setup.auto_mesh_id='benchmesh-t1'\n",
+            "uci set mesh11sd.setup.auto_mesh_key='benchmeshkey'\n",
+            "uci set mesh11sd.setup.auto_mesh_band='2g'\n",
+            "uci set mesh11sd.setup.portal_channel='11'\n",
+            "uci set mesh11sd.setup.mesh_gate_base_ssid='nw-bench-test'\n",
+            "uci set mesh11sd.setup.mesh_gate_encryption='3'\n",
+            "uci set mesh11sd.setup.mesh_gate_key='benchpass123'\n",
+            "uci set mesh11sd.setup.auto_config='1'\n",
+            "uci set mesh11sd.setup.ssid_suffix_enable='0'\n",
+            "uci set mesh11sd.setup.vtun_enable='0'\n",
+            "uci set mesh11sd.setup.portal_detect='0'\n",
+            "uci set mesh11sd.setup.country='NO'\n",
+            "uci set mesh11sd.setup.portal_use_default_ipv4='1'\n",
+            "uci commit mesh11sd\n",
+            "/etc/init.d/mesh11sd enable\n",
+            "/etc/init.d/mesh11sd restart\n",
+            "echo 'Mesh11sd configured: mesh_id=benchmesh-t1 ssid=nw-bench-test'\n",
+        ],
+    );
+    // the loop rides as ONE line (a split loop is invalid shell)
+    assert_eq!(
+        script
+            .lines()
+            .filter(|l| l.starts_with("for s in $("))
+            .count(),
+        1
+    );
+    // keep_lan_ipv4=0 is emitted in place, so a re-apply can turn it off
+    let off = render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
+        mesh_id: "m".into(),
+        key: "meshpass123".into(),
+        keep_lan_ipv4: "0".into(),
+        ..Mesh11sdProfile::default()
+    })));
+    assert!(off.contains("uci set mesh11sd.setup.portal_use_default_ipv4='0'\n"));
+}
 
-    // required-param gate
-    assert!(matches!(
-        Mesh11sdProfile::default().validate(),
-        Err(Unsupported::InvalidParams(_))
-    ));
+#[test]
+fn mesh11sd_ft_options_follow_the_gate_encryption() {
+    let roam = |encryption: &str| {
+        let encryption = encryption.to_string();
+        render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
+            mesh_id: "m".into(),
+            key: "meshpass123".into(),
+            encryption,
+            fast_roaming: "1".into(),
+            ..Mesh11sdProfile::default()
+        })))
+    };
+    for sae in ["1", "2"] {
+        // SAE and mixed gates leave the key-holder keys to netifd (25.12
+        // derives r0kh/r1kh from the key; ft_psk_generate_local would
+        // break FT-SAE).
+        let script = roam(sae);
+        assert!(script.contains("uci set wireless.$s.ieee80211r='1'; "));
+        assert!(script.contains("uci set wireless.$s.mobility_domain='71e4'; "));
+        assert!(script.contains("uci set wireless.$s.ft_over_ds='1'; "));
+        assert!(!script.contains("ft_psk_generate_local"));
+    }
+    for open in ["0", "4"] {
+        // open and OWE gates: 802.11k/v only
+        let script = roam(open);
+        assert!(script.contains("uci set wireless.$s.bss_transition='1'; "));
+        assert!(!script.contains("ieee80211r"));
+        assert!(!script.contains("mobility_domain"));
+    }
+}
+
+#[test]
+fn mesh11sd_mobility_domain_is_the_python_16_bit_fnv_fold() {
+    // vectors shared with tests/test_mesh11sd_ops.py
+    for (ssid, expected) in [
+        ("a", "cd20"),
+        ("b", "cae9"),
+        ("MeshNet", "71e4"),
+        ("nw-bench-test", "2401"),
+        ("", "1cd9"),
+    ] {
+        assert_eq!(mesh11sd_mobility_domain(ssid), expected, "{ssid:?}");
+    }
+    // ...and the planner renders it into the staging loop
+    let script = render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
+        mesh_id: "m".into(),
+        key: "meshpass123".into(),
+        ssid: "BenchMesh".into(),
+        fast_roaming: "1".into(),
+        ..Mesh11sdProfile::default()
+    })));
+    assert!(script.contains("uci set wireless.$s.mobility_domain='8fb2'; "));
+}
+
+#[test]
+fn mesh11sd_validate_mirrors_the_python_param_gates() {
+    let valid = Mesh11sdProfile {
+        mesh_id: "m".into(),
+        key: "meshpass123".into(),
+        ..Mesh11sdProfile::default()
+    };
+    assert!(valid.validate().is_ok());
+    let gate = |profile: Mesh11sdProfile| match profile.validate() {
+        Err(Unsupported::InvalidParams(msg)) => msg,
+        other => panic!("expected InvalidParams, got {other:?}: {profile:?}"),
+    };
+    // mesh_id is the required param
+    assert!(
+        Mesh11sdProfile::default()
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("mesh_id is required")
+    );
+    // key: 8-63 characters for the encrypted gates, free for open/OWE
+    for encryption in ["1", "2", "3"] {
+        for key in [String::new(), "short".to_string(), "x".repeat(64)] {
+            let mut p = valid.clone();
+            p.encryption = encryption.into();
+            p.key = key;
+            assert!(gate(p).contains("key must be 8-63 characters"));
+        }
+    }
+    for encryption in ["0", "4"] {
+        let mut p = valid.clone();
+        p.encryption = encryption.into();
+        p.key = String::new();
+        assert!(p.validate().is_ok());
+    }
+    // ssid: 1-30 bytes, 1-22 with the per-gate suffix
+    for (suffix, ssid) in [
+        ("0", String::new()),
+        ("0", "A".repeat(31)),
+        ("1", "A".repeat(23)),
+    ] {
+        let mut p = valid.clone();
+        p.ssid_suffix = suffix.into();
+        p.ssid = ssid;
+        assert!(gate(p).contains("ssid must be"));
+    }
+    for (suffix, len) in [("0", 30), ("1", 22)] {
+        let mut p = valid.clone();
+        p.ssid_suffix = suffix.into();
+        p.ssid = "A".repeat(len);
+        assert!(p.validate().is_ok());
+    }
+    // country: two capital letters
+    for country in ["no", "NOR", "N1"] {
+        let mut p = valid.clone();
+        p.country = country.into();
+        assert!(gate(p).contains("country must be two capital letters"));
+    }
+    // portal_channel: auto, default or 1-13
+    for channel in ["0", "14", "abc", "01"] {
+        let mut p = valid.clone();
+        p.portal_channel = channel.into();
+        assert!(gate(p).contains("portal_channel must be auto, default or 1-13"));
+    }
+    // the ParamDef choices (Python `require_choice`)
+    for (field, value) in [
+        ("encryption", "5"),
+        ("mesh_band", "5ghz"),
+        ("auto_config", "3"),
+        ("ssid_suffix", "yes"),
+        ("vtun_enable", "2"),
+        ("portal_detect", "2"),
+        ("keep_lan_ipv4", "true"),
+        ("fast_roaming", "on"),
+        ("lan_follows_link", "on"),
+        ("daemon_ula_fix", "on"),
+    ] {
+        let mut p = valid.clone();
+        match field {
+            "encryption" => p.encryption = value.into(),
+            "mesh_band" => p.mesh_band = value.into(),
+            "auto_config" => p.auto_config = value.into(),
+            "ssid_suffix" => p.ssid_suffix = value.into(),
+            "vtun_enable" => p.vtun_enable = value.into(),
+            "portal_detect" => p.portal_detect = value.into(),
+            "keep_lan_ipv4" => p.keep_lan_ipv4 = value.into(),
+            "fast_roaming" => p.fast_roaming = value.into(),
+            "lan_follows_link" => p.lan_follows_link = value.into(),
+            "daemon_ula_fix" => p.daemon_ula_fix = value.into(),
+            _ => unreachable!(),
+        }
+        let msg = gate(p);
+        assert!(
+            msg.contains(field) && msg.contains("must be one of"),
+            "{msg}"
+        );
+    }
+}
+
+#[test]
+fn mesh11sd_wpad_swap_is_apk_aware_and_runs_before_the_install() {
+    // 2.x-only line (the Python side rides packages / packages_remove):
+    // it must equal the apk branch of `opkg_install_script` in
+    // scripts/profile/render.py — add FIRST, remove only on a real
+    // conflict that names the package being dropped — and sit before
+    // `EnsurePackage wpad-mbedtls`, because apk refuses to select a
+    // package that conflicts with an installed one and the `set -e`
+    // preamble would abort before reaching the swap.
+    let script = render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
+        mesh_id: "m".into(),
+        key: "meshpass123".into(),
+        ..Mesh11sdProfile::default()
+    })));
+    let swaps: Vec<&str> = script
+        .lines()
+        .filter(|l| l.contains("wpad-basic-mbedtls"))
+        .collect();
+    assert_eq!(swaps.len(), 1, "exactly one swap line");
+    assert_eq!(
+        swaps[0],
+        "if command -v apk >/dev/null 2>&1; then \
+         { _cw_out=$(apk add wpad-mbedtls 2>&1) && printf '%s\\n' \"$_cw_out\" \
+         || { _cw_out=$(apk update 2>&1 && apk add wpad-mbedtls 2>&1) && printf '%s\\n' \"$_cw_out\"; } \
+         || { _cw_hit=; for _cw_r in wpad-basic-mbedtls; do case \"$_cw_out\" in *\"$_cw_r\"*) _cw_hit=1;; esac; done; \
+         case \"$_cw_out\" in *conflicts*|*breaks*|*\"trying to overwrite\"*) \
+         [ -n \"$_cw_hit\" ] && apk del wpad-basic-mbedtls && apk add wpad-mbedtls;; \
+         *) printf '%s\\n' \"$_cw_out\" >&2; false;; esac; }; }; \
+         else opkg remove wpad-basic-mbedtls wpad-basic-wolfssl wpad-basic-openssl wpad-basic 2>/dev/null || true; fi"
+    );
+    assert_in_order(
+        &script,
+        &[
+            "if command -v apk >/dev/null 2>&1; then { _cw_out=$(apk add wpad-mbedtls",
+            "# install package mesh11sd",
+            "# install package wpad-mbedtls",
+            "# install package ip-full",
+            "# install package kmod-nft-bridge",
+            "# install package vxlan",
+            "uci set mesh11sd.setup.auto_mesh_id='m'",
+        ],
+    );
+    // excluded from the command stream like the EnsurePackage lines
+    assert!(
+        !mesh11sd_command_lines(&script)
+            .iter()
+            .any(|l| l.contains("apk"))
+    );
 }
 
 #[test]
