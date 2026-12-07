@@ -245,7 +245,7 @@ def _http_green(canned, cfg):
     nic, rip, dip, srv = cfg["nic"], cfg["recovery_ip"], cfg["device_ip"], cfg["server_ip"]
     canned[f"ip link show {nic}"] = f"2: {nic}: <BROADCAST> state UP mode DEFAULT"
     canned["ip -4 addr show"] = f"2: {nic}: <BROADCAST>\n    inet {rip}/24 scope global {nic}\n"
-    canned[f"ip route get {dip}"] = f"{dip} dev {nic} src 192.168.106.10"
+    canned[f"ip route get {dip}"] = f"{dip} dev {nic} src 192.168.0.10"
     canned[f"ip route get {srv}"] = f"{srv} dev {nic} src {rip}"
     canned["ss -tn state established state syn-sent"] = ""
     # insertion order matters to the substring stub: the verbose key first

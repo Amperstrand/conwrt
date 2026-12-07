@@ -464,7 +464,7 @@ def main(argv: list[str] | None = None) -> int:
                         "clean path. Overrides --switch/--svi/--port transport.")
     p.add_argument("--carrier-switch", default=None,
                    help="trunk mode (needs --direct-iface): SWITCH the unit's bay "
-                        "port belongs to, e.g. root@192.168.12.2 — the link state is "
+                        "port belongs to, e.g. root@<bench-switch> — the link state is "
                         "read from --carrier-port while ARP and the upload stay on "
                         "--direct-iface")
     p.add_argument("--carrier-port", default=None,

@@ -244,7 +244,7 @@ def test_sigterm_reaps_the_capture_and_stream_children(tmp_path):
             "--carrier-port",
             "lan6",
             "--door-ip",
-            "192.168.106.62",
+            "192.0.2.62",
             "--watch-timeout",
             "120",
             "--pcap-dir",
@@ -329,7 +329,7 @@ def _fake_ip(monkeypatch, stdout_for):
     "out, dev",
     [
         ("192.168.0.1 dev enp2s0.1006 src 192.168.0.10 uid 0\ncache\n", "enp2s0.1006"),
-        ("192.168.0.1 via 192.168.13.1 dev wlo1 src 192.168.13.208 uid 0\ncache\n", "wlo1"),
+        ("192.168.0.1 via 192.0.2.1 dev wlo1 src 192.0.2.208 uid 0\ncache\n", "wlo1"),
         ("RTNETLINK answers: Network is unreachable\n", "?"),
     ],
 )
@@ -469,7 +469,7 @@ def _door_world(monkeypatch, *, holds_alias: bool):
 
 def test_door_watch_borrows_the_alias_only_for_the_default_door_subnet(monkeypatch):
     log = _door_world(monkeypatch, holds_alias=False)
-    mac = recover_bay.watch_door("", "", "", "192.168.106.62", 30, direct_iface="eth0.1006")
+    mac = recover_bay.watch_door("", "", "", "192.0.2.62", 30, direct_iface="eth0.1006")
     assert mac == "02:11:22:33:44:55"
     assert log == [], "a door on its own subnet needs no 192.168.1.2 alias on the interface"
 
@@ -489,12 +489,12 @@ def test_door_watch_leaves_an_alias_it_did_not_add(monkeypatch):
 def test_door_watch_warns_when_the_door_is_on_another_interface(monkeypatch, capsys):
     def run(cmd, **kw):
         text = " ".join(cmd)
-        out = "192.168.106.62 dev wlo1 uid 0\n" if "route get" in text else ""
+        out = "192.0.2.62 dev wlo1 uid 0\n" if "route get" in text else ""
         return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
 
     monkeypatch.setattr(recover_bay.subprocess, "run", run)
     monkeypatch.setattr(recover_bay.time, "sleep", lambda s: None)
     ticks = iter(range(0, 10000, 15))  # a clock that outruns the 30 s watch in three calls
     monkeypatch.setattr(recover_bay.time, "monotonic", lambda: float(next(ticks)))
-    assert recover_bay.watch_door("", "", "", "192.168.106.62", 30, direct_iface="eth0.1006") is None
+    assert recover_bay.watch_door("", "", "", "192.0.2.62", 30, direct_iface="eth0.1006") is None
     assert "BLIND" in capsys.readouterr().out
