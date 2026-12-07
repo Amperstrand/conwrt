@@ -25,8 +25,10 @@ Rules (each has a pin in tests/test_fake_modem.py):
    answered, so the harness serves either. `ATE0` turns the echo off,
    as a modem's does; `--no-echo` starts that way.
 2. THE CARD IS A TABLE. MANAGE CHANNEL open (0070000001) answers with the
-   channel and 9000; MANAGE CHANNEL close (007080010X) with 9000; SELECT ISD-R
-   with 9000; anything else with 6D00 — or with what --table says.
+   channel and 9000; MANAGE CHANNEL close (007080NN00, whatever the channel
+   number) with 9000; SELECT ISD-R with 9000; anything else with 6D00 — or
+   with what --table says. What a real card says to a close of a channel it
+   never opened is not modelled: the fake says 9000.
 3. A FAULT IS AN OPTION. --no-card: every command that opens a channel or
    talks through one gets `+CME ERROR: 0`, as the bench unit with no SIM
    seated did (#967). --cme-error MATCH[:CODE]: the matching command gets
@@ -79,7 +81,7 @@ def card_answer(apdu: str, state: dict) -> str:
     if a.startswith("00700000"):  # MANAGE CHANNEL open
         state["channel"] = state.get("channel", 0) % 3 + 1
         return f"{state['channel']:02X}9000"
-    if a.startswith("00708001"):  # MANAGE CHANNEL close
+    if a.startswith("007080"):  # MANAGE CHANNEL close, whatever the channel number
         return "9000"
     if len(a) >= 8 and a[2:4] == "A4" and ISDR_AID in a:  # SELECT ISD-R
         return "9000"
