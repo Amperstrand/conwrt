@@ -62,7 +62,10 @@ serial path exists: AGENTS.md "Serial-First Recovery Principle".
    universal — on 2026-12-07 an arming more than 2 h old consumed the POST
    (`bench_observations.recovery_flash_2026_12_07`). An old arming is therefore
    no reason to power-cycle: flash what is answering, and re-arm only when the
-   server is gone or the POST does not consume.
+   server is gone or the POST does not consume. The idle-dead class itself was
+   seen live on 2026-10-19: two "page is navigating" verdicts while the
+   recovery server stayed ARP-present — the POSTs never consumed
+   (`scripts/flash/chromium_upload.py`, PENDING until the server vanishes).
 8. **Both jacks are first-class in recovery, one after boot**: recovery answers
    on either port; booted OpenWrt only speaks on the port labeled "ethernet"
    (LAN). (`bench_observations.ports`; PR #222, open)
@@ -277,6 +280,37 @@ correction: it requires a RUNNING OpenWrt shell (sysupgrade + echo/base64
 transfer), so it is a post-flash reflash helper, not a rescue for the
 never-boots red-LED state. The honest never-boots ladder is §9.
 Serial procedure: `docs/serial-console.md`, prompts `serial-01`…`serial-06`.
+
+## 7a. Bench record 2026-12-07 — one unit, 25.12.6, conwrt recover-bay
+
+The full record lives here, not in the model file: `models/*.json` ships in
+the router ipk and the package has a size gate (`tests/test_build_ipk.py`).
+The model keeps a pointer (`bench_observations.recovery_flash_2026_12_07`).
+
+1. **An old arming is still an arming.** The recovery server had been
+   answering ARP for more than 2 h with the link never dropping, and the
+   POST consumed it (Chromium local form, the first and only request). The
+   2026-09-27 "exits recovery after 5–8 min" and 2026-10-19 idle-dead
+   classes did not occur. An old arming is no reason to power-cycle: re-arm
+   cold only when the server stops answering or the POST does not consume.
+2. **Timing on a slow upload.** 14.8 MB took ~34 s (the uIP stack acks one
+   1460-byte segment at a time); the 200, the upgrading page and the FIN
+   followed the last byte immediately; the link dropped ~30 s later; the
+   management door answered ~114 s after the POST.
+3. **No restore copy.** The backup kernel partition kept its own (different)
+   hash through the next two reboots, and every boot reached the door in
+   57–80 s. Both rootfs slots carried complete UBI images, which fits the
+   copy being a REPAIR for a backup slot that fails verification
+   (`recovery_boot_nondeterminism_2026_10_19`), not an unconditional sync.
+   The verify condition is not pinned from source: keep the 25-min quiet
+   phase, and read a fast boot as a bonus.
+4. **Random CPU-port MACs on 25.12.6.** DSA CPU ports eth0/eth1 get a
+   RANDOM MAC on every boot; only the DSA user ports are stable
+   ("ethernet" = label LAN MAC, "internet" = LAN+3). Identify a specimen by
+   the user-port MAC, never by eth0.
+5. **First boot on 25.12.6.** UBIFS overlay mounts clean, mt7915 DBDC radios
+   come up, and mesh11sd 7.3.1 peers over 802.11s (SAE, 5 GHz / 80 MHz)
+   about 3 min after the daemon starts (the start is slow on this SoC).
 
 ## 8. NEEDS-BENCH-VERIFY register
 
