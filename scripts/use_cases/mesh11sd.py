@@ -55,19 +55,22 @@ Verified on a WS-AP3915i (OpenWrt 25.12.6, netifd 2026.02.26, mesh11sd 7.3.1-r1)
   the known 7.3.1 build, and only when the edited file hashes to the known
   patched build; the original is kept next to the config. The block ran
   against BusyBox 1.36.1 on the 7.3.1 file of a 25.12.6 image and produced a
-  file byte-identical to the bench's patch. The daemon's other
-  ``$ula_base`` text matches are untouched: none was seen to fail on the
-  bench;
+  file byte-identical to the bench's patch, and on hardware through
+  ``conwrt configure`` on a second peer in a leading-zero mesh (2026-12-07:
+  patched hash, the node peers after a reboot and stays up). The daemon's
+  other ``$ula_base`` text matches are untouched. One of them does miss on
+  a leading-zero base: the "Part 2" presence check retries its
+  deterministic ULA every loop and logs one ``Failed to add ULA address``
+  error per loop — the address is present and nothing depends on that
+  check (#1032);
 * every boot of an auto-detect node serves DHCP for tens of seconds before
   it finds the portal and demotes itself.
 
 Not verified on hardware: SAE/OWE gates, a 5 GHz client, a phone or any
 client with 802.11r, unforced (steered) roaming — the test client answered
 802.11v BSS-transition requests but did not follow them — an unpatched
-two-node mesh, the daemon fix block itself through conwrt's transport (the
-bench peer was patched from a pre-patched copy), and the ubus transport
-(shell lines — roaming, the LAN/wan blocks, the daemon fix — are skipped
-under ubus).
+two-node mesh, and the ubus transport (shell lines — roaming, the LAN/wan
+blocks, the daemon fix — are skipped under ubus).
 """
 from __future__ import annotations
 
