@@ -52,6 +52,8 @@ def quiet_matchers(monkeypatch):
     monkeypatch.setattr(ad, "classify_http_response", lambda b, h: "unknown")
     monkeypatch.setattr(ad, "classify_web_ui", lambda pd: "unknown")
     monkeypatch.setattr(ad, "assess_readiness", lambda r: "unknown")
+    # the last MAC rung reads the host's live ARP table (#1024)
+    monkeypatch.setattr(ad, "_arp_lookup", lambda ip: "")
 
 
 class TestMacResolutionPrecedence:
