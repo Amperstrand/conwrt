@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -36,6 +37,13 @@ from esim.download_gate import (  # noqa: E402
     CARD_RESET_VERBS,
     DownloadNotReady,
     evaluate_download_gate,
+)
+
+
+# The GSMA CI bundle ships with the relay in the repo. Used for the host-side
+# reachability probe so the TLS verdict matches what lpac's relay will see.
+CA_PATH = str(
+    Path(__file__).resolve().parents[1] / "tools" / "nadanada" / "gsma-ci-bundle.pem"
 )
 
 
@@ -202,11 +210,30 @@ def gather(host: str, lpac_root: str, code_file: str | None, dp_address: str | N
     # had no WAN and the relay spoke the wrong protocol. Both looked like server
     # faults. Probe through the SAME path lpac will use, and treat "any HTTP
     # status came back" as reachable — a 403 from a production DP is normal.
+    # WHERE THE RELAY LIVES. The reference implementation is HOST-side: it runs
+    # lpac on the router (over ssh, LPAC_HTTP=stdio) and serves the SM-DP+
+    # requests from the operator's machine, which has the WAN. Looking for a
+    # relay FILE ON THE ROUTER made this gate fail on a setup that demonstrably
+    # works — measured: initiateAuthentication 200 and authenticateClient 200
+    # through the host-side relay while the gate still said "no relay".
+    #
+    # So: check the host first, fall back to the router, and probe from
+    # whichever side holds the relay.
+    relay_side = "host"
     relay_present = os.path.exists(RELAY_PATH)
+    if not relay_present:
+        # Tolerate a relay that lives on the unit (the older model).
+        on_router = ssh(host, f"test -f {shlex.quote(RELAY_PATH)} && echo yes || echo no")
+        if on_router[1].strip().endswith("yes"):
+            relay_side, relay_present = "router", True
+
     relay_protocol_ok = False
     if relay_present:
         try:
-            src = open(RELAY_PATH, encoding="utf-8", errors="replace").read()
+            if relay_side == "host":
+                src = open(RELAY_PATH, encoding="utf-8", errors="replace").read()
+            else:
+                src = ssh(host, f"cat {shlex.quote(RELAY_PATH)} 2>/dev/null")[1]
             # The real protocol uses these exact keys. A relay built on base64
             # or different names parses fine and then never replies.
             relay_protocol_ok = ('"type"' in src and '"http"' in src
@@ -217,17 +244,30 @@ def gather(host: str, lpac_root: str, code_file: str | None, dp_address: str | N
     dp_probe_rc: int | None = None
     dp_probe_detail = ""
     if relay_present and relay_protocol_ok and dp_address:
-        # A bare GET with no body is enough to prove the path: any status means
-        # the TLS chain and the relay round-trip worked.
-        cmd = f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 https://{dp_address}/"
-        rc, out = ssh(host, cmd)
+        # Probe from the side that will make the request, so the measurement
+        # reflects the real path rather than a proxy for it.
+        cmd = (
+            f"curl -s -o /dev/null -w '%{{http_code}}' --max-time 20 "
+            f"--cacert {shlex.quote(CA_PATH)} https://{dp_address}/"
+        )
+        if relay_side == "host":
+            import subprocess as _sp
+            try:
+                pr = _sp.run(cmd, shell=True, capture_output=True, text=True, timeout=40)
+                rc, out = pr.returncode, (pr.stdout or "") + (pr.stderr or "")
+            except _sp.TimeoutExpired:
+                rc, out = 124, "timeout"
+        else:
+            rc, out = ssh(host, cmd)
         out = out.strip()
         if rc == 0 and out.isdigit():
+            # Any HTTP status proves TLS + routing. 403/405 from a production DP
+            # is the normal answer to a bare GET.
             dp_probe_rc = 0
-            dp_probe_detail = f"HTTP {out}"
+            dp_probe_detail = f"HTTP {out} via {relay_side}"
         else:
             dp_probe_rc = rc if rc != 0 else 1
-            dp_probe_detail = out[:60] or "no HTTP status"
+            dp_probe_detail = (out[:60] or "no HTTP status") + f" via {relay_side}"
     elif not dp_address:
         dp_probe_detail = "no SM-DP+ address supplied (--dp)"
 
@@ -245,6 +285,7 @@ def gather(host: str, lpac_root: str, code_file: str | None, dp_address: str | N
         "relay_protocol_ok": relay_protocol_ok,
         "dp_probe_rc": dp_probe_rc,
         "dp_probe_detail": dp_probe_detail,
+        "relay_side": relay_side,
     }
 
 

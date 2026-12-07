@@ -275,6 +275,8 @@ def check_smdp_reachable(
     relay_protocol_ok: bool,
     dp_probe_rc: int | None,
     dp_probe_detail: str = "",
+    *,
+    relay_side: str = "host",
 ) -> GateResult:
     """The SM-DP+ must be reachable by the path lpac will actually use.
 
@@ -288,8 +290,21 @@ def check_smdp_reachable(
     This gate is checked BEFORE the cold reset and long before the download. A
     transport that cannot answer must block here, not at the DP.
 
+    WHERE THE RELAY RUNS — this is the part I got wrong first.
+    The reference implementation (tools/nadanada/esim-http-relay/relay.py) is
+    HOST-side: it runs lpac ON the router over ssh with `LPAC_HTTP=stdio` and
+    serves the HTTP requests from the operator's machine, which has the WAN.
+    A gate that looks for a relay FILE ON THE ROUTER therefore fails on a
+    perfectly working setup — measured: the host-side relay completed
+    initiateAuthentication -> 200 and authenticateClient -> 200 while this gate
+    still reported "no HTTP relay in the path".
+
+    So the relay is a *side* (host or router), and the probe must be run from
+    the side that will actually make the request.
+
     Three things must hold, and each was wrong at some point:
-      * a relay exists in the path (the router cannot do it alone without WAN);
+      * a relay exists in the path, on the side that has the WAN (normally the
+        host: the router cannot do it alone without an installed profile);
       * the relay speaks lpac's real stdio protocol, `{"type":"http",
         "payload":{"url","tx","headers"}}` -> `{"rcode","rx"}` — a relay with
         base64 keys and different field names parses but never replies, and
@@ -299,11 +314,13 @@ def check_smdp_reachable(
         (including 403) proves reachability; a transport exception does not.
     """
     if not relay_present:
+        where = "on the router" if relay_side == "router" else "on the host"
         return GateResult(
             "smdp",
             False,
-            "no HTTP relay in the path — a unit with no installed profile has "
-            "no WAN, so on-router HTTPS to an SM-DP+ cannot work",
+            f"no HTTP relay {where} — a unit with no installed profile has no "
+            "WAN, so the request has to be relayed from a machine that does; "
+            "the reference relay runs on the host and drives lpac over ssh",
         )
     if not relay_protocol_ok:
         return GateResult(
@@ -330,7 +347,10 @@ def check_smdp_reachable(
             " — a TLS/CA/timeout error is not reachability",
         )
     return GateResult(
-        "smdp", True, f"DP answered through the relay path{': ' + dp_probe_detail if dp_probe_detail else ''}"
+        "smdp",
+        True,
+        f"DP answered through the {relay_side}-side relay path"
+        f"{': ' + dp_probe_detail if dp_probe_detail else ''}",
     )
 
 
@@ -349,6 +369,7 @@ def evaluate_download_gate(
     relay_protocol_ok: bool,
     dp_probe_rc: int | None,
     dp_probe_detail: str = "",
+    relay_side: str = "host",
 ) -> GateReport:
     """Full pre-flight for a paid download. Callers must call ``require()``."""
     report = GateReport()
@@ -365,7 +386,10 @@ def evaluate_download_gate(
     # Reachability comes before the card work: if the path to the DP cannot
     # answer, nothing later matters and no code should be touched.
     report.results.append(
-        check_smdp_reachable(relay_present, relay_protocol_ok, dp_probe_rc, dp_probe_detail)
+        check_smdp_reachable(
+            relay_present, relay_protocol_ok, dp_probe_rc, dp_probe_detail,
+            relay_side=relay_side,
+        )
     )
     for verb in CARD_RESET_VERBS:
         report.results.append(check_gate_verb_exists(uqmi_help, verb))
