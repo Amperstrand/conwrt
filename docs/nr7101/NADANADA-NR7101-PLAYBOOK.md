@@ -141,6 +141,12 @@ SUCCESS, not a misroute. Record the ICCID (top-ups), the purchase date
 
 ## Where the deep evidence lives
 
+- **Read `ESIM-FIELD-NOTES-SECOND-UNIT.md` before spending a code.** It is the
+  account of the same procedure on a *different* unit, where the install worked
+  and the data path did not: a missing `wwand` (so `wwandctl status` in §5 has
+  nothing to talk to), the relay protocol written from the spec instead of from
+  `tools/nadanada/esim-http-relay/relay.py` (cost two codes), the GSMA CA bundle,
+  and the layout/`uqmi --help` traps that make a healthy unit report as broken.
 - `tools/nadanada/` — the three tools + the GSMA RSP2 Root CI1 bundle
 - `tests/test_nadanada_tools.py` — the hardware-free regression tests
   (the parsing/verdict/quota logic; placeholder data only)
