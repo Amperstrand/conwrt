@@ -55,6 +55,135 @@
   ansible.builtin.debug:
     msg: "nr7101_ecm on {{ ecm_board.stdout | trim }} — {{ ecm_release.stdout | trim }}"
 
+- name: Push the AT query helper to the unit
+  # Run from the CONTROLLER with scp -O, which the repo's AGENTS.md mandates
+  # because dropbear has no sftp-server. Done as a delegated local task so the
+  # file content never passes through a Jinja string, which silently produced a
+  # zero-byte file when attempted inline.
+  ansible.builtin.shell: |
+    set -e
+    src="{{ playbook_dir }}/../../tools/nadanada/at-query.sh"
+    want="$(sha256sum "$src" | cut -d' ' -f1)"
+    have="$(ssh -o BatchMode=yes root@{{ ansible_host | default('127.0.0.1') }} \
+      'sha256sum /usr/libexec/nr7101-at-query.sh 2>/dev/null | cut -d" " -f1' || true)"
+    if [ "$want" = "$have" ]; then
+      echo "unchanged"
+      exit 0
+    fi
+    scp -O -q -o BatchMode=yes -o ConnectTimeout=10 "$src" \
+      root@{{ ansible_host | default('127.0.0.1') }}:/usr/libexec/nr7101-at-query.sh
+    ssh -o BatchMode=yes root@{{ ansible_host | default('127.0.0.1') }} \
+      'chmod 755 /usr/libexec/nr7101-at-query.sh; test -s /usr/libexec/nr7101-at-query.sh && echo installed'
+  delegate_to: localhost
+  register: ecm_helper
+  changed_when: "'installed' in ecm_helper.stdout"
+  failed_when: ecm_helper.rc != 0
+
+- name: Read the modem's USB composition over AT
+  # The composition is a MODEM setting (AT+QCFG="usbnet"), not a sysfs knob.
+  # There is no usbnet file anywhere in sysfs on kernel 6.12 — searching for
+  # one and concluding "the knob does not exist" is only half the story: the
+  # modem can still be told to present ECM or QMI. usbnet=0 means no usb0 will
+  # EVER appear, with no error anywhere, which is the silent failure this
+  # reads for.
+  #
+  # Retried, because the AT port returns ERROR non-deterministically while a
+  # data session is live — the first read on a busy port often fails. A single
+  # attempt made this gate flaky, which is worse than not having it.
+  ansible.builtin.raw: |
+    for attempt in 1 2 3 4; do
+      for dev in {{ nr7101_ecm_at_devices | join(' ') }}; do
+        [ -c "$dev" ] || continue
+        out="$(/usr/libexec/nr7101-at-query.sh "$dev" 'AT+QCFG="usbnet"' 2>/dev/null)"
+        val="$(printf '%s' "$out" | sed -n 's/.*+QCFG: *"usbnet",\([0-9]*\).*/\1/p' | head -1)"
+        if [ -n "$val" ]; then echo "dev=$dev usbnet=$val"; exit 0; fi
+      done
+      sleep 2
+    done
+    echo "unreadable"
+  register: ecm_composition
+  changed_when: false
+  failed_when: false
+
+- name: Report the composition
+  ansible.builtin.debug:
+    msg: "{{ ecm_composition.stdout }}"
+
+- name: Is the ECM netdev already present?
+  ansible.builtin.raw: |
+    [ -e /sys/class/net/{{ nr7101_ecm_netdev }} ] && echo 1 || echo 0
+  register: ecm_netdev_present
+  changed_when: false
+
+- name: Refuse to proceed when the modem is in a QMI-only composition
+  # usbnet=0 produces no usb0 at all and reports nothing. Rather than silently
+  # writing UCI for an interface that cannot exist, stop and say what to do.
+  #
+  # BUT: an unreadable AT port is not evidence of the wrong composition. While a
+  # data session is live the port answers ERROR intermittently. If usb0 is
+  # already present and the composition could not be read, the unit is plainly
+  # in ECM — refusing here would fail a working box, which is the exact mistake
+  # an earlier profile gate made.
+  ansible.builtin.assert:
+    that:
+      - ecm_composition.stdout is search('usbnet=1') or
+        (ecm_composition.stdout is search('unreadable') and ecm_netdev_present.stdout | trim != '0')
+    fail_msg: |
+      The modem reports {{ ecm_composition.stdout }} and {{ nr7101_ecm_netdev }}
+      does not exist — so this unit is not in the ECM composition, and no usb0
+      will appear. Nothing reports an error in that state.
+
+      To switch it (re-enumerates the modem, drops the WAN link for ~30s):
+        AT+QCFG="usbnet",1        # select ECM
+        AT+CGDCONT=1,"IPV4V6","{{ nr7101_ecm_apn }}"   # APN to modem NVM
+        AT+CFUN=1,1               # re-enumerate
+
+      Set nr7101_ecm_set_composition=true to have this role do those three
+      steps. They are opt-in because the reset is the disruptive part.
+    quiet: true
+  when: not (nr7101_ecm_set_composition | default(false) | bool)
+
+- name: Note when the composition could not be read but the netdev is present
+  ansible.builtin.debug:
+    msg: >-
+      Composition unreadable on a live unit (AT port busy), but
+      {{ nr7101_ecm_netdev }} exists — treating the unit as ECM. This is not a
+      composition verification; the data-path assertions below are the evidence.
+  when:
+    - ecm_composition.stdout is search('unreadable')
+    - ecm_netdev_present.stdout | trim != '0'
+
+- name: Switch the modem to the ECM composition (opt-in, disruptive)
+  # Writes the APN to modem NVM BEFORE the reset, while the AT port still
+  # exists — that is the difference between one re-enumeration and two.
+  ansible.builtin.raw: |
+    set -e
+    dev=""
+    for d in {{ nr7101_ecm_at_devices | join(' ') }}; do
+      [ -c "$d" ] && { dev="$d"; break; }
+    done
+    [ -n "$dev" ] || { echo "NO AT PORT"; exit 1; }
+    (printf 'AT+QCFG="usbnet",1\r'; sleep 1) > "$dev"
+    (printf 'AT+CGDCONT=1,"IPV4V6","{{ nr7101_ecm_apn }}"\r'; sleep 1) > "$dev"
+    (printf 'AT+CFUN=1,1\r'; sleep 1) > "$dev"
+    echo "reset-requested"
+  register: ecm_set_comp
+  changed_when: "'reset-requested' in ecm_set_comp.stdout"
+  failed_when: ecm_set_comp.rc != 0
+  when: nr7101_ecm_set_composition | default(false) | bool
+
+- name: Wait for the modem to come back and present the ECM netdev
+  ansible.builtin.raw: |
+    for i in $(seq 1 30); do
+      [ -e /sys/class/net/{{ nr7101_ecm_netdev }} ] && { echo "present"; exit 0; }
+      sleep 2
+    done
+    echo "absent"; exit 1
+  register: ecm_reattach
+  changed_when: false
+  failed_when: ecm_reattach.rc != 0
+  when: nr7101_ecm_set_composition | default(false) | bool
+
 - name: Ensure the ECM kernel module is installed
   # apk on OpenWrt 25.12+, opkg on older releases. No signature bypass: both
   # package managers verify, and a missing package fails loudly.
