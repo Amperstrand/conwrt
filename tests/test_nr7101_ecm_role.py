@@ -11,6 +11,7 @@ unit, so a broken task file fails in CI rather than on the bench.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -26,6 +27,19 @@ PLAYBOOK = REPO / "ansible" / "playbooks" / "nr7101-ecm.yml"
 SCRIPT = REPO / "tools" / "nadanada" / "nr7101-ecm.sh"
 
 ANSIBLE = shutil.which("ansible-playbook")
+
+
+def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """os.environ flattened to str->str.
+
+    subprocess wants Mapping[str, str]; os.environ is typed
+    Mapping[str, str | None] because on some platforms a value can be unset.
+    Dropping the Nones keeps pyright honest and changes nothing at runtime.
+    """
+    env = {k: v for k, v in os.environ.items() if v is not None}
+    if extra:
+        env.update(extra)
+    return env
 
 
 @pytest.fixture(scope="module")
@@ -195,6 +209,7 @@ def test_script_reads_only_defaults_the_role_declares(tasks, defaults):
 @pytest.mark.skipif(ANSIBLE is None, reason="ansible-playbook not installed")
 @pytest.mark.skipif(shutil.which("busybox") is None, reason="busybox not installed")
 def test_playbook_syntax_checks(tmp_path):
+    assert ANSIBLE is not None, "guarded by skipif; tells pyright the same"
     r = subprocess.run(
         [ANSIBLE, "-i", str(REPO / "ansible/inventory/nr7101.yml"),
          str(PLAYBOOK), "--syntax-check"],
@@ -206,6 +221,7 @@ def test_playbook_syntax_checks(tmp_path):
 @pytest.mark.skipif(ANSIBLE is None, reason="ansible-playbook not installed")
 def test_role_refuses_a_unit_that_is_not_an_nr7101(tmp_path):
     """The board gate is the first thing that runs, and it must actually fail."""
+    assert ANSIBLE is not None, "guarded by skipif; tells pyright the same"
     inv = tmp_path / "inv.yml"
     inv.write_text(
         "all:\n  children:\n    nr7101:\n      hosts:\n"
@@ -216,7 +232,7 @@ def test_role_refuses_a_unit_that_is_not_an_nr7101(tmp_path):
         [ANSIBLE, "-i", str(inv), str(PLAYBOOK),
          "-e", "ansible_python_interpreter=/usr/bin/python3"],
         capture_output=True, text=True, timeout=180,
-        env={**__import__("os").environ, "ANSIBLE_HOST_KEY_CHECKING": "false"},
+        env=_clean_env({"ANSIBLE_HOST_KEY_CHECKING": "false"}),
     )
     # On a non-NR7101 host the board gate fails: that is the point. What must
     # NOT happen is the role proceeding to write anything.
