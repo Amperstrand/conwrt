@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 import subprocess
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -33,7 +34,7 @@ DISARM = f"rm -f {FLAG}"
 UNSET = object()
 
 
-def block(name="kid-pc", mac=MAC, start="21:00", stop="00:00", days=(), **fields):  # fields: paused, allow_until
+def block(name="kid-pc", mac=MAC, start="21:00", stop="00:00", days=(), **fields):  # fields: paused, allow_until, more
     return sched.make_block(name, mac, start, stop, days, **fields)
 
 
@@ -664,8 +665,14 @@ class TestSetClear:
         with pytest.raises(sched.ScheduleError, match="router clock"):
             fake.rt.clock()
 
-    @pytest.mark.parametrize("argv, env", ((["--router", "root@192.0.2.1", "--wan", "wwan0", "status"], None), (["status"], "wwan0")))
-    def test_the_cli_takes_the_wan_from_the_option_or_the_environment(self, monkeypatch, argv, env):
+    @pytest.mark.parametrize(
+        "argv, env, addr",
+        (
+            (["--router", "root@192.0.2.1", "--wan", "wwan0", "status"], {}, "root@192.0.2.1"),
+            (["status"], {"ERX_SSH": "root@192.0.2.2", "ERX_WAN": "wwan0"}, "root@192.0.2.2"),
+        ),
+    )
+    def test_the_cli_takes_router_and_wan_from_options_or_the_environment(self, monkeypatch, argv, env, addr):
         seen = {}
         real = sched.Router
 
@@ -674,12 +681,29 @@ class TestSetClear:
             return real(addr, run=lambda cmd, stdin=None: (1, ""), sleep=lambda s: None, wan=wan)
 
         monkeypatch.setattr(sched, "Router", make)
+        monkeypatch.delenv("ERX_SSH", raising=False)
         monkeypatch.delenv("ERX_WAN", raising=False)
-        if env:
-            monkeypatch.setenv("ERX_WAN", env)
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
         assert sched.main(argv) == 1  # nothing reachable: an error, never "nothing to do"
-        assert seen == {"addr": "root@192.0.2.1" if argv[0] == "--router" else sched.ERX, "wan": "wwan0"}
-        assert "--wan" in sched.build_parser().format_help()
+        assert seen == {"addr": addr, "wan": "wwan0"}
+
+    def test_no_router_is_contacted_without_an_address_and_none_is_baked_in(self, monkeypatch, capsys):
+        monkeypatch.delenv("ERX_SSH", raising=False)
+        monkeypatch.setattr(sched, "Router", lambda *a, **k: pytest.fail("no router must be contacted"))
+        assert sched.main(["status"]) == 1
+        assert "--router root@<address>, or ERX_SSH" in capsys.readouterr().err
+        assert sched.main(["render", "--mac", MAC]) == 0  # the one offline subcommand
+        source = Path(sched.__file__).read_text()
+        assert "ERX_SSH" in source and not re.search(r"root@\d+\.\d+\.\d+\.\d+", source), "an address in the repo"
+
+    def test_a_malformed_router_address_is_refused(self):
+        with pytest.raises(sched.ScheduleError, match="bad router address"):
+            sched.resolve_router("root@a b;reboot")
+
+    def test_the_timer_needs_the_router_address_it_bakes_in(self, tmp_path):
+        with pytest.raises(sched.ScheduleError, match="give --router"):
+            sched.install_timer(lambda *a, **k: None, str(tmp_path), euid=0)
 
     def test_clear_with_nothing_scheduled_is_a_noop(self, fake):
         assert sched.cmd_clear(args("clear", "--all"), fake.rt, log=quiet) == 0
@@ -886,6 +910,104 @@ class TestExtend:
         assert "allow_until" not in block().to_dict() and sched.bonus_until(block(), WINTER) is None
 
 
+class TestWindows:
+    """School nights against weekend nights: several windows, each with its own days."""
+    SCHOOL = (("21:00", "00:00", "mon-thu"), ("23:00", "01:00", "fri,sat,sun"))
+
+    @classmethod
+    def school(cls, **fields):
+        return block(days=cls.SCHOOL[0][2], more=cls.SCHOOL[1:], **fields)
+
+    @classmethod
+    def two(cls, fake):
+        fake.file = fake.live = include([cls.school()])
+        fake.static = {"kid-pc": MAC}
+        return sched.blocks_from_file(on_disk(fake))[0]
+
+    def test_two_windows_render_two_sets_of_rules(self, fake):
+        self.two(fake)
+        out_, _ = rules(on_disk(fake))
+        assert len(out_) == 2
+        assert "meta day { Monday, Tuesday, Wednesday, Thursday } meta hour" in out_[0]
+        assert 'meta hour "20:00:00"-"22:59:59"' in out_[0]
+        assert "meta day { Friday, Saturday, Sunday } meta hour" in out_[1]
+
+    def test_the_second_window_is_three_evenings_and_needs_no_split_on_a_utc_router(self):
+        weekend = self.school().windows[1]  # 23:00-01:00 Oslo on fri, sat, sun
+        found = sched.ranges(weekend, tz_name=TZ, router_offset="+0000", now=WINTER)
+        assert found == {("22:00:00", "23:59:59"): {4, 5, 6}}  # 23:00-01:00 CET is 22:00-00:00 UTC: ends at router midnight
+
+    def test_on_a_router_that_keeps_the_zone_clock_the_weekend_window_splits(self):
+        weekend = self.school().windows[1]
+        found = sched.ranges(weekend, tz_name=TZ, router_offset="+0100", now=WINTER)
+        assert found == {("23:00:00", "23:59:59"): {4, 5, 6}, ("00:00:00", "00:59:59"): {5, 6, 0}}  # ends sat, sun, mon mornings
+
+    @pytest.mark.parametrize(
+        "instant, blocked, why",
+        (
+            (datetime(2026, 12, 7, 23, 30, tzinfo=UTC), False, "Tue 00:30 Oslo: the school night ended at 00:00"),
+            (datetime(2026, 12, 6, 23, 30, tzinfo=UTC), True, "Mon 00:30 Oslo: the weekend window runs to 01:00"),
+            (datetime(2026, 12, 8, 22, 30, tzinfo=UTC), True, "Tue 23:30 Oslo: the school-night window"),
+            (datetime(2026, 12, 10, 19, 30, tzinfo=UTC), False, "Thu 20:30 Oslo: before the school-night window"),
+            (datetime(2026, 12, 11, 23, 30, tzinfo=UTC), True, "Sat 00:30 Oslo: the weekend window"),
+        ),
+    )
+    def test_is_blocked_looks_at_every_window(self, instant, blocked, why):
+        assert sched.is_blocked(self.school(), TZ, instant) is blocked, why
+
+    def test_set_pairs_each_block_with_its_days_by_position(self, fake):
+        self.two(fake)  # replaced wholesale by what the command line says
+        seen = []
+        sched.cmd_set(
+            args("set", "--device", "kid-pc", "--block", "20:30-21:30", "--days", "mon,tue", "--block", "22:00-23:00"), fake.rt, seen.append
+        )
+        [after] = sched.blocks_from_file(on_disk(fake))
+        assert [(w.start, w.stop, w.days) for w in after.windows] == [("20:30", "21:30", ("mon", "tue")), ("22:00", "23:00", ())]
+        assert any("2 windows" in x for x in seen) and any("20:30-21:30 mon,tue, router clock +0000: 19:30:00-20:29:59 on Mon,Tue" in x for x in seen)
+        assert fake.reloads == 1
+
+    def test_a_set_without_window_options_keeps_every_window(self, fake):
+        self.two(fake)
+        sched.cmd_set(args("set", "--device", "kid-pc"), fake.rt, quiet)
+        [after] = sched.blocks_from_file(on_disk(fake))
+        assert len(after.windows) == 2 and fake.reloads == 0  # identical include: not even reloaded
+
+    def test_days_alone_redates_the_first_window_and_drops_the_rest(self, fake):
+        self.two(fake)
+        sched.cmd_set(args("set", "--device", "kid-pc", "--days", "mon-fri"), fake.rt, quiet)
+        [after] = sched.blocks_from_file(on_disk(fake))
+        assert [(w.start, w.stop, w.days) for w in after.windows] == [("21:00", "00:00", ("mon", "tue", "wed", "thu", "fri"))]
+
+    def test_one_window_serialises_exactly_as_before(self):
+        assert "more" not in block().to_dict()
+        assert block().describe(TZ) == f"kid-pc ({MAC}): no internet 21:00-00:00 Europe/Oslo, every day"
+
+    def test_the_spec_round_trips_and_a_bad_extra_window_is_named(self):
+        kid = block(more=(("22:30", "06:30", "sat,sun"),))
+        again = sched.blocks_from_file(include([kid]))[0]
+        assert again.windows == kid.windows and again.windows[1].days == ("sat", "sun")
+        with pytest.raises(sched.ScheduleError, match="kid-pc: window 2 stop"):
+            block(more=(("22:30", "nope", "sat"),))
+
+    def test_pause_and_bonus_apply_to_the_whole_device(self):
+        kid = self.school(paused=True, allow_until="2026-12-07T20:15:00+00:00")
+        lines = [ln.split("comment")[1].strip() for ln in sched.rule_lines(include([kid]))]
+        assert [ln.split('"!sched: kid-pc ')[1].rstrip('"') for ln in lines] == [
+            "paused to-wan", "paused from-wan", "bonus to-wan", "bonus from-wan", "to-wan", "from-wan", "to-wan", "from-wan"
+        ]
+
+    def test_status_lists_the_extra_window(self, fake):
+        self.two(fake)
+        seen = []
+        assert sched.cmd_status(args("status"), fake.rt, seen.append) == 0
+        assert any("also 23:00-01:00 fri,sat,sun" in x for x in seen)
+
+    def test_the_set_help_says_how_repeated_options_pair(self, capsys):
+        with pytest.raises(SystemExit):
+            sched.build_parser().parse_args(["set", "--help"])
+        assert "Nth --days belongs to the Nth --block" in " ".join(capsys.readouterr().out.split())  # help text is reflowed
+
+
 class TestStatusTimerCli:
     def test_status_reports_live_counters_and_exits_0_when_in_sync(self, fake):
         listed = include([block()]).replace("counter reject", "counter packets 12 bytes 840 reject")
@@ -914,8 +1036,8 @@ class TestStatusTimerCli:
         assert '"19:00:00"-"21:59:59"' in capsys.readouterr().out
 
     def test_timer_runs_a_daily_catch_up_sync(self):
-        service, timer = sched.timer_units("/repo/scripts/erx_device_schedule.py", "/usr/bin/python3", sched.ERX)
-        assert f'ExecStart="/usr/bin/python3" "/repo/scripts/erx_device_schedule.py" sync --router {sched.ERX}' in service
+        service, timer = sched.timer_units("/repo/scripts/erx_device_schedule.py", "/usr/bin/python3", "root@192.0.2.1")
+        assert f'ExecStart="/usr/bin/python3" "/repo/scripts/erx_device_schedule.py" sync --router root@192.0.2.1' in service
         assert "Type=oneshot" in service
         assert "OnCalendar=*-*-* 04:17:00" in timer and "Persistent=true" in timer
 
@@ -926,7 +1048,7 @@ class TestStatusTimerCli:
             ran.append(cmd)
             return SimpleNamespace(returncode=0, stderr="")
 
-        sched.install_timer(run, str(tmp_path), script="/repo/scripts/erx_device_schedule.py", euid=0)
+        sched.install_timer(run, str(tmp_path), script="/repo/scripts/erx_device_schedule.py", router="root@192.0.2.1", euid=0)
         assert (tmp_path / f"{sched.TIMER}.service").exists() and (tmp_path / f"{sched.TIMER}.timer").exists()
         assert ran == [["systemctl", "daemon-reload"], ["systemctl", "enable", "--now", f"{sched.TIMER}.timer"]]
 
@@ -948,8 +1070,8 @@ class TestStatusTimerCli:
             return subprocess.CompletedProcess(argv, 0, "+0000\n", "")
 
         monkeypatch.setattr(sched.subprocess, "run", run)
-        assert sched.Router().offset() == "+0000"
-        assert seen["argv"] == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", sched.ERX, "date +%z"]
+        assert sched.Router("root@192.0.2.1").offset() == "+0000"
+        assert seen["argv"] == ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "root@192.0.2.1", "date +%z"]
         assert seen["kw"]["input"] == ""  # no remote command can hang on this terminal's stdin
 
     def test_an_ssh_timeout_is_router_unreachable(self, monkeypatch):

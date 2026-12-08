@@ -9,10 +9,16 @@ WHAT
     interface is rejected — IPv4 and IPv6 alike, because the match is on the MAC.
     LAN and lab traffic are untouched.
 
-      erx_device_schedule.py set --device t7a --block 21:00-00:00 --days mon-fri
+    The router is named by --router or $ERX_SSH; nothing about any one network is
+    in this file.
+
+      erx_device_schedule.py set --device kid-pc --block 21:00-00:00 --days mon-thu
+      erx_device_schedule.py set --device kid-pc --block 21:00-00:00 --days mon-thu --block 23:00-01:00 --days fri-sun
       erx_device_schedule.py status
       erx_device_schedule.py sync             # re-render after a DST change (daily timer)
-      erx_device_schedule.py clear --device t7a
+      erx_device_schedule.py extend --device kid-pc --minutes 15   # bonus time: allowed until then, tonight only
+      erx_device_schedule.py pause --device kid-pc                # no internet now, until `resume`
+      erx_device_schedule.py clear --device kid-pc
       erx_device_schedule.py render --mac <mac> --block 21:00-00:00   # offline, no router
 
 WHY NOT A LUCI TRAFFIC RULE WITH "TIME RESTRICTIONS"
@@ -87,7 +93,7 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-ERX = "root@192.168.13.1"
+ROUTER_ENV = "ERX_SSH"  # the router's ssh target: the operator's environment, not this file
 FILE = "/etc/nftables.d/90-device-schedule.nft"
 CHAIN = "device_schedule_pre_forward"
 MARK = "!sched:"
@@ -123,6 +129,16 @@ class RouterUnreachable(ScheduleError):
 
 
 # --------------------------------------------------------------------------- pure helpers
+
+
+def resolve_router(given: str | None) -> str:
+    """--router, else $ERX_SSH. There is no built-in default: addresses are the operator's, not the repo's."""
+    router = given or os.environ.get(ROUTER_ENV)
+    if not router:
+        raise ScheduleError(f"no router given: --router root@<address>, or {ROUTER_ENV} in the environment")
+    if not re.fullmatch(r"[A-Za-z0-9_.@:\[\]-]+", router):
+        raise ScheduleError(f"bad router address {router!r}")
+    return router
 
 
 def normalize_mac(text: str) -> str | None:
@@ -286,12 +302,38 @@ def next_offset_change(tz_name: str, now: datetime) -> datetime | None:
 
 
 @dataclass(frozen=True)
-class Block:
-    """One device: no internet from `start` until `stop` on the given weekdays.
+class Window:
+    """No internet from `start` until `stop` on the given weekdays.
 
     `stop` is exclusive. A stop that is not later than the start (00:00 is the
     usual case) ends the window on the following day.
     """
+
+    start: str
+    stop: str
+    days: tuple[str, ...] = ()  # () = every day
+
+    @property
+    def start_min(self) -> int:
+        hour, _, minute = self.start.partition(":")
+        return int(hour) * 60 + int(minute)
+
+    @property
+    def stop_min(self) -> int:
+        hour, _, minute = self.stop.partition(":")
+        return int(hour) * 60 + int(minute)
+
+    def to_dict(self) -> dict:
+        return {"start": self.start, "stop": self.stop, "days": list(self.days)}
+
+    def text(self) -> str:
+        return f"{self.start}-{self.stop} {','.join(self.days) if self.days else 'every day'}"
+
+
+@dataclass(frozen=True)
+class Block:
+    """One device and its windows. The first is `start`/`stop`/`days` (so an entry
+    with one window reads exactly as it always did); any others are in `more`."""
 
     name: str
     mac: str
@@ -300,6 +342,11 @@ class Block:
     days: tuple[str, ...] = ()  # () = every day
     paused: bool = False  # no internet now, whatever the clock says, until `resume`
     allow_until: str | None = None  # ISO instant (UTC) a bonus runs until: internet allowed even inside a window
+    more: tuple[Window, ...] = ()  # further windows, e.g. later nights at the weekend
+
+    @property
+    def windows(self) -> tuple[Window, ...]:
+        return (Window(self.start, self.stop, self.days), *self.more)
 
     @property
     def start_min(self) -> int:
@@ -317,10 +364,14 @@ class Block:
             d["paused"] = True  # only when set: an ordinary entry reads exactly as it did before pauses existed
         if self.allow_until:
             d["allow_until"] = self.allow_until
+        if self.more:
+            d["more"] = [w.to_dict() for w in self.more]
         return d
 
     def describe(self, tz_name: str) -> str:
         days = ",".join(self.days) if self.days else "every day"
+        if self.more:
+            return f"{self.name} ({self.mac}): {1 + len(self.more)} windows ({tz_name})"
         return f"{self.name} ({self.mac}): no internet {self.start}-{self.stop} {tz_name}, {days}"
 
 
@@ -333,6 +384,7 @@ def make_block(
     *,
     paused: bool = False,
     allow_until: str | None = None,
+    more: tuple[tuple[str, str, str | tuple[str, ...]], ...] = (),
 ) -> Block:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", name):
         raise ScheduleError(f"bad device name {name!r} (letters, digits, _ . - only)")
@@ -341,6 +393,7 @@ def make_block(
         raise ScheduleError(f"bad MAC {mac!r} for {name}")
     if allow_until:
         parse_instant(allow_until, f"{name}: allow_until")
+    extra = tuple(make_window(start_, stop_, days_, f"{name}: window {i + 2}") for i, (start_, stop_, days_) in enumerate(more))
     return Block(
         name=name,
         mac=normalized,
@@ -349,6 +402,15 @@ def make_block(
         days=parse_days(days) if isinstance(days, str) else tuple(d for d in WEEKDAYS if d in days),
         paused=bool(paused),
         allow_until=allow_until,
+        more=extra,
+    )
+
+
+def make_window(start: str, stop: str, days: str | tuple[str, ...], what: str = "window") -> Window:
+    return Window(
+        start=parse_hm(start, f"{what} start").strftime("%H:%M"),
+        stop=parse_hm(stop, f"{what} stop").strftime("%H:%M"),
+        days=parse_days(days) if isinstance(days, str) else tuple(d for d in WEEKDAYS if d in days),
     )
 
 
@@ -364,7 +426,7 @@ def _window(block: Block, day0: date, zone: ZoneInfo) -> tuple[datetime, datetim
     return start, end
 
 
-def ranges(block: Block, *, tz_name: str, router_offset: str, now: datetime) -> dict[tuple[str, str], set[int]]:
+def ranges(window: Window, *, tz_name: str, router_offset: str, now: datetime, name: str = "device") -> dict[tuple[str, str], set[int]]:
     """Map (first second, last second) strings in ROUTER-clock time -> weekdays (0 = Monday).
 
     Each weekday's window is resolved to its next real occurrence in the schedule
@@ -375,9 +437,9 @@ def ranges(block: Block, *, tz_name: str, router_offset: str, now: datetime) -> 
     router_tz = timezone(parse_offset(router_offset))
     today = now.astimezone(zone).date()
     groups: dict[tuple[str, str], set[int]] = {}
-    for weekday in block.days or WEEKDAYS:
+    for weekday in window.days or WEEKDAYS:
         day0 = today + timedelta(days=(WEEKDAYS.index(weekday) - today.weekday()) % 7)
-        start, end = _window(block, day0, zone)
+        start, end = _window(window, day0, zone)
         if end <= start:  # a window swallowed whole by a spring-forward gap: skip that day
             continue
         cur = start.astimezone(router_tz)
@@ -388,7 +450,7 @@ def ranges(block: Block, *, tz_name: str, router_offset: str, now: datetime) -> 
             groups.setdefault((_hm(cur), _hm(seg_end - timedelta(seconds=1))), set()).add(cur.weekday())
             cur = seg_end
     if not groups:
-        raise ScheduleError(f"{block.name}: the window {block.start}-{block.stop} is empty")
+        raise ScheduleError(f"{name}: the window {window.start}-{window.stop} is empty")
     return groups
 
 
@@ -405,12 +467,13 @@ def is_blocked(block: Block, tz_name: str, instant: datetime) -> bool:
         return True
     zone = load_zone(tz_name)
     today = instant.astimezone(zone).date()
-    for day0 in (today, today - timedelta(days=1)):
-        if block.days and WEEKDAYS[day0.weekday()] not in block.days:
-            continue
-        start, end = _window(block, day0, zone)
-        if start <= instant < end:
-            return True
+    for window in block.windows:
+        for day0 in (today, today - timedelta(days=1)):
+            if window.days and WEEKDAYS[day0.weekday()] not in window.days:
+                continue
+            start, end = _window(window, day0, zone)
+            if start <= instant < end:
+                return True
     return False
 
 
@@ -442,14 +505,15 @@ def render(
             span = f'meta time "{BONUS_START}"-"{bonus.astimezone(router_tz).strftime("%Y-%m-%d %H:%M:%S")}"'
             rules.append(f'\toifname "{wan}" ether saddr {block.mac} {span} counter accept comment "{MARK} {block.name} bonus to-wan"')
             rules.append(f'\tiifname "{wan}" ether daddr {block.mac} {span} counter accept comment "{MARK} {block.name} bonus from-wan"')
-        found = ranges(block, tz_name=tz_name, router_offset=router_offset, now=now)
-        for (first, last), weekdays in sorted(found.items()):
-            day = ""
-            if len(weekdays) < 7:
-                day = " meta day { " + ", ".join(NFT_DAYS[i] for i in sorted(weekdays)) + " }"
-            hour = f' meta hour "{first}"-"{last}"'
-            rules.append(f'\toifname "{wan}" ether saddr {block.mac}{day}{hour} counter reject comment "{MARK} {block.name} to-wan"')
-            rules.append(f'\tiifname "{wan}" ether daddr {block.mac}{day}{hour} counter drop comment "{MARK} {block.name} from-wan"')
+        for window in block.windows:
+            found = ranges(window, tz_name=tz_name, router_offset=router_offset, now=now, name=block.name)
+            for (first, last), weekdays in sorted(found.items()):
+                day = ""
+                if len(weekdays) < 7:
+                    day = " meta day { " + ", ".join(NFT_DAYS[i] for i in sorted(weekdays)) + " }"
+                hour = f' meta hour "{first}"-"{last}"'
+                rules.append(f'\toifname "{wan}" ether saddr {block.mac}{day}{hour} counter reject comment "{MARK} {block.name} to-wan"')
+                rules.append(f'\tiifname "{wan}" ether daddr {block.mac}{day}{hour} counter drop comment "{MARK} {block.name} from-wan"')
     spec = {"tz": tz_name, "wan": wan, "devices": [b.to_dict() for b in blocks]}
     head = [
         "# device-schedule: managed by conwrt scripts/erx_device_schedule.py - DO NOT EDIT BY HAND.",
@@ -507,6 +571,7 @@ def blocks_from_file(text: str) -> list[Block]:
                     tuple(dev.get("days") or ()),
                     paused=dev.get("paused"),
                     allow_until=dev.get("allow_until"),
+                    more=tuple((m["start"], m["stop"], tuple(m.get("days") or ())) for m in dev.get("more") or ()),
                 )
             )
         except KeyError as exc:
@@ -545,8 +610,8 @@ class Router:
     """The remote command surface, one method per command, so tests can stand in
     for the router without any network (`run` is injectable: run(cmd, stdin) -> (rc, out))."""
 
-    def __init__(self, addr: str = ERX, run=None, sleep=time.sleep, wan: str | None = None) -> None:
-        self.addr = addr
+    def __init__(self, addr: str = "", run=None, sleep=time.sleep, wan: str | None = None) -> None:
+        self.addr = addr  # "" for the stand-ins in tests
         self.run = run or self._ssh
         self.sleep = sleep
         self.wan = wan  # --wan: the interface internet leaves by, when network.wan.device is not it
@@ -842,6 +907,31 @@ def _context(rt: Router, text: str | None, tz_arg: str | None) -> tuple[str, str
     return tz_name, rt.wan_device()
 
 
+def _windows_from_args(args, old: Block | None) -> tuple[Window, ...]:
+    """The device's windows after this `set`: what the command line says, in full.
+
+    No window options at all keeps the entry's windows as they are. Anything else
+    replaces them: each `--block` is one window, and the Nth `--days` belongs to
+    the Nth `--block`. `--days` on its own re-dates the first window and drops the rest.
+    """
+    specs: list[str] = list(getattr(args, "block", None) or [])
+    days: list[str] = list(getattr(args, "days", None) or [])
+    if not specs:
+        first_days = days[0] if days else None
+        if old is None:
+            start, stop = split_block(DEFAULT_BLOCK)
+            return (make_window(start, stop, first_days or "all", "window 1"),)
+        first = old.windows[0]
+        if first_days is None:
+            return old.windows
+        return (Window(first.start, first.stop, parse_days(first_days)),)
+    out = []
+    for i, spec in enumerate(specs):
+        start, stop = split_block(spec)
+        out.append(make_window(start, stop, days[i] if i < len(days) else "all", f"window {i + 1}"))
+    return tuple(out)
+
+
 def cmd_set(args, rt: Router, log=print) -> int:
     now = utcnow()
     text = rt.read_file()
@@ -858,17 +948,26 @@ def cmd_set(args, rt: Router, log=print) -> int:
     if mac in local_macs():
         raise ScheduleError(f"{mac} belongs to the machine this tool runs on — refusing to cut its own uplink")
     old = next((b for b in existing if b.name == name or b.mac == mac), None)
-    start, stop = split_block(args.block or (f"{old.start}-{old.stop}" if old else DEFAULT_BLOCK))
+    windows = _windows_from_args(args, old)
     # the pause and the bonus belong to the device, not to its hours: a new window does not lift them
     block = make_block(
-        name, mac, start, stop, args.days or (old.days if old else ()), paused=old.paused if old else False, allow_until=old.allow_until if old else None
+        name,
+        mac,
+        windows[0].start,
+        windows[0].stop,
+        windows[0].days,
+        paused=old.paused if old else False,
+        allow_until=old.allow_until if old else None,
+        more=tuple((w.start, w.stop, w.days) for w in windows[1:]),
     )
     others = [b for b in existing if b is not old and b.name != name and b.mac != mac]
     offset = rt.offset()
     new = render(others + [block], tz_name=tz_name, router_offset=offset, wan=wan, now=now)
-    found = ranges(block, tz_name=tz_name, router_offset=offset, now=now)
     log(block.describe(tz_name))
-    log(f"  router clock {offset}: {describe_ranges(found)}")
+    for window in block.windows:
+        found = ranges(window, tz_name=tz_name, router_offset=offset, now=now, name=block.name)
+        label = "router clock" if len(block.windows) == 1 else f"{window.text()}, router clock"
+        log(f"  {label} {offset}: {describe_ranges(found)}")
     log(f"  {now_line(block, tz_name, now)}")
     if old and old.name != name:
         log(f"  replaces the entry formerly listed as {old.name}")
@@ -1034,6 +1133,8 @@ def cmd_status(args, rt: Router, log=print) -> int:
         log(f"  {block.name}: its bonus ran out — the rule is inert; `sync` tidies the file")
     for block in blocks:
         log(f"  {block.describe(tz_name)}")
+        for window in block.windows[1:]:
+            log(f"     also {window.text()}")
         log(f"     {now_line(block, tz_name, now)}")
         for packets, label in live:
             if label.startswith(block.name + " "):
@@ -1089,9 +1190,13 @@ def timer_units(script: str, python: str, router: str) -> tuple[str, str]:
     return service, timer
 
 
-def install_timer(run=subprocess.run, unit_dir: str = UNIT_DIR, *, script: str | None = None, router: str = ERX, euid: int | None = None) -> None:
+def install_timer(
+    run=subprocess.run, unit_dir: str = UNIT_DIR, *, script: str | None = None, router: str | None = None, euid: int | None = None
+) -> None:
     if (os.geteuid() if euid is None else euid) != 0:
         raise ScheduleError("install-timer needs root (writes to /etc/systemd/system)")
+    if not router:
+        raise ScheduleError("install-timer bakes the router's address into the unit: give --router")
     script = script or str(Path(__file__).resolve())
     service, timer = timer_units(script, sys.executable, router)
     Path(unit_dir).mkdir(parents=True, exist_ok=True)
@@ -1117,11 +1222,11 @@ def uninstall_timer(run=subprocess.run, unit_dir: str = UNIT_DIR, *, euid: int |
 
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--router", default=argparse.SUPPRESS, help=f"ssh target of the router (default {ERX})")
+    common.add_argument("--router", default=argparse.SUPPRESS, help="ssh target of the router (default: $ERX_SSH)")
     p = argparse.ArgumentParser(
         prog="erx_device_schedule", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    p.add_argument("--router", default=os.environ.get("ERX_SSH", ERX), help=f"ssh target of the router (default {ERX})")
+    p.add_argument("--router", default=os.environ.get(ROUTER_ENV), help="ssh target of the router (default: $ERX_SSH)")
     p.add_argument(
         "--wan",
         default=os.environ.get("ERX_WAN"),
@@ -1138,8 +1243,12 @@ def build_parser() -> argparse.ArgumentParser:
     s = add("set", "block a device's internet on a schedule", common, one)
     s.add_argument("--device", help="DHCP hostname (static lease dhcp.<name>, else an active lease)")
     s.add_argument("--mac", help="explicit MAC, for a device with no lease")
-    s.add_argument("--block", help=f"HH:MM-HH:MM wall clock, stop exclusive; 00:00 = end of day (default {DEFAULT_BLOCK})")
-    s.add_argument("--days", help="all (default) | mon-fri | mon,tue,...")
+    s.add_argument(
+        "--block",
+        action="append",
+        help=f"HH:MM-HH:MM wall clock, stop exclusive; 00:00 = end of day (default {DEFAULT_BLOCK}); repeat for more windows",
+    )
+    s.add_argument("--days", action="append", help="all (default) | mon-fri | mon,tue,... ; the Nth --days belongs to the Nth --block")
     s.add_argument("--tz", help="IANA zone the hours are given in (default: the spec's, else this host's)")
 
     c = add("clear", "remove a device (or all) from the schedule", common, one)
@@ -1180,8 +1289,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    rt = Router(args.router, wan=args.wan or None)
+    if args.cmd == "render":
+        return cmd_render(args)  # offline: needs no router
     try:
+        rt = Router(resolve_router(args.router), wan=args.wan or None)
         if args.cmd == "set":
             return cmd_set(args, rt)
         if args.cmd == "clear":
@@ -1196,8 +1307,6 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_sync(args, rt)
         if args.cmd == "status":
             return cmd_status(args, rt)
-        if args.cmd == "render":
-            return cmd_render(args)
         if args.cmd == "install-timer":
             install_timer(router=args.router)
             print(f"installed {TIMER}.timer (daily sync against {args.router})")
