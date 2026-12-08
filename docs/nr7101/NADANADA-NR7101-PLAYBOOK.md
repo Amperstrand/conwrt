@@ -17,9 +17,9 @@
 | Thing | Pin / where |
 |---|---|
 | lpac on the unit | the Amperstrand fork build (see `PINNED-STACK.md`; the MSS fix is MANDATORY — upstream's MSS 120 splits the initial SBPP segment and dies at `loadBoundProfilePackage` with `unknown,unknown`) |
-| The relay | `tools/nadanada/esim-http-relay/relay.py` (split transport: `LPAC_APDU=at_csim` on-router, `LPAC_HTTP=stdio` relayed to your host; SPKI-pinned TLS via the bundled GSMA RSP2 Root CI1) |
+| The relay | `tools/nadanada/esim-http-relay/relay.py` (split transport: `LPAC_APDU=at_csim` on-router, `LPAC_HTTP=stdio` relayed to your host; TLS verified against the bundled GSMA RSP2 Root CI1 — chain and host name, no SPKI pin. 2026-12-07 wording: it said "SPKI-pinned") |
 | The purchase tool | `tools/nadanada/nadanada-buy.py` (nadanada's public API: creates the checkout, renders the Lightning QR, polls, extracts the code) |
-| The provisioner | `tools/nadanada/nadanada-provision-lpac.sh` (phases 0-8, every artifact captured; phase 4b is the mandatory G3 cold re-power) |
+| The provisioner | `tools/nadanada/nadanada-provision-lpac.sh` (phases 0-8, every artifact captured; phase 4b is the mandatory G3 cold re-power. On a unit that runs wwand the cold re-power is the operator's slot toggle and the provisioner runs with `NADANADA_SKIP_REPOWER=1`, which it records as "the load session is NOT proven clean". Its `run.log` is stamped in the host's LOCAL time, not UTC) |
 | The pre-flight gates | `tools/nadanada/nr7101-esim-gates.sh` (runs on the router: artifact, closure, transport, card, notifications, IMEI, slot identity, and the opt-in `--repower` cold re-power) |
 | A bounding runner | never `kill -9` an lpac mid-transaction (a live load was lost that way on 2026-11-29: 29 APDUs in, order spent); the provisioner runs detached with its own discipline |
 
@@ -55,9 +55,27 @@ The purchase facts that shape your timing:
   `Executed-Success` answer = still open at that moment. Plain
   `lpac profile download` is NOT that check: if the order is alive it
   fetches the package and runs the load — that is the paid attempt, under
-  whatever invocation you used. The relay needs a stop-before-`getBoundProfilePackage`
-  mode to make the check free (conwrt #919); until it has one, the run is
-  free only on an order already believed spent.
+  whatever invocation you used. The relay has the stop:
+  `NADANADA_RELAY_STOP_BEFORE=getBoundProfilePackage` (conwrt `7503480d`),
+  and the relay's exit status is always 0, so read its lines:
+
+  ```sh
+  NADANADA_RELAY_STOP_BEFORE=getBoundProfilePackage \
+  LPAC_HTTP_DEBUG=1 \
+  python3 tools/nadanada/esim-http-relay/relay.py -- profile download \
+      -s <smdp> -m <matching-id> -i <imei>
+  # alive:  [relay] …/authenticateClient -> 200 (1382B)
+  #         [relay] …/getBoundProfilePackage -> not sent: stopped before getBoundProfilePackage
+  # The relay prints status lines, not bodies; with LPAC_HTTP_DEBUG=1 lpac
+  # prints the authenticateClient answer, and its functionExecutionStatus is
+  # the verdict: Executed-Success = still open, 8.2.6/3.8 = spent.
+  ```
+
+  *Correction 2026-12-07: this bullet said the relay needed such a mode and
+  that the run was free only on an order already believed spent. The mode has
+  existed since `7503480d`; nothing under `docs/` named the variable. It ran
+  against an accepted order that day — authenticateClient 200, nothing
+  fetched — and on 2026-12-05 against accepted and refused orders alike.*
 
 ## 2. Prove the transport with a cheap read (before spending the code)
 
@@ -132,9 +150,11 @@ SUCCESS, not a misroute. Record the ICCID (top-ups), the purchase date
 | `69 85` on the first STORE DATA of a `-b` run | a healthy card refusing content it cannot validate | nothing to cure: a stored or synthetic package is refused by construction (`OFFLINE-BPP-REPLAY.md`). On a live run it is a real refusal — keep the trace |
 | `euicc_init` AT-timeout on the download, cheap read OK | port contention | the provisioner retries once after the settle delay. A session that starved after its channel open leaked it: see the `6A81` row |
 | `6A81` at every MANAGE CHANNEL open, so every read fails at `euicc_init` | leaked logical channels: sessions died after their open (starved or killed) | close each leaked channel on the basic channel: `AT+CSIM=10,"0070800NN00"`, `NN` = the channel id lpac opened (rung 1 of the playbook ladder). No slot toggle, no uqmi. Then a cheap read |
-| `AT command timeout (30000 ms)` on an occasional read, on a unit that runs wwand | the session overlapped the daemon's poll on the shared AT port (2 of 65 reads at 5–6 s spacing) | wait 15 s, run once more, never in a loop. A paid download on such a unit needs the daemon stopped for the window (#977) |
+| ISD-R SELECT answers `6999` on a fresh session (`euicc_init`), while the MANAGE CHANNEL open still succeeds, one id higher than the session before | ONE leaked logical channel — the applet takes one (2026-12-07: `gate_slot_identity` had opened a channel through QMI-UIM and returned on a false FAIL without closing it) | close that channel through the door that opened it: `uqmi -t 8000 -d /dev/cdc-wdm0 --uim-channel-close --uim-slot=1 --uim-channel-id=<id>`, in a window on a unit that runs wwand; then a cheap read must be back on the old id with code 0 |
+| `AT command timeout (30000 ms)` on an occasional read, on a unit that runs wwand | the session overlapped the daemon's poll on the shared AT port (2 of 65 reads at 5–6 s spacing) | wait 15 s, run once more, never in a loop. A paid download on such a unit needs the daemon stopped for the window (#977) — a command since 2026-12-05: `tools/nadanada/wwand-window.sh open <tag> <limit>` before, `close <tag>` after (live 2026-12-05 and 2026-12-07) |
 | relay transport check fails | argv/TLS/AT-port | fix before spending the code — the check exists for this |
 | cold re-power (`gate_cold_repower`, provisioner phase 4b) fails | the card did not disappear on power-off, or did not come back | do NOT spend the code — the card's load state is unknown; the gate prints the manual `--uim-power-on` command if it had to leave the slot off |
+| phase 4b fails in `gate_slot_identity` with "did not answer the ISD-R AID with 9000", quoting an answer whose sw1 is 144 and sw2 is 0 | uqmi printed the 9000 on several lines and the gate matched the one-line layout (2026-12-07, production unit; fixed in conwrt #1021). That FAIL left the gate's channel open: the next reads fail as in the `6999` row | on the gates before #1021: run the provisioner with `NADANADA_SKIP_REPOWER=1` after the operator's slot toggle, and if it did fail there, close the channel first. On a unit that runs wwand the cold re-power is uqmi and must not run beside the daemon at all |
 | enable succeeds, "no service" | the stale-USIM gotcha | reboot the router |
 | `illegal coding` on enable | the keyword form | positional ICCID |
 | textual "FAILED" but the install landed | the false-positive grep class | Gate-0 ICCID diff is the verdict, not text |
