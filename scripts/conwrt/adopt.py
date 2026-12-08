@@ -12,7 +12,9 @@ failure, DO NOT proceed on a failed gate):
 1. alive     — the derived fe80:: answers (ping via the on-link switch)
 2. shell     — the door runs a command and reports a board string
 3. rogue     — dhcp.lan.ignore=1, ra=disabled, dhcpv6=disabled, each
-               READ BACK (rogue-DHCP discipline)
+               READ BACK; then committed, dnsmasq/odhcpd restarted, and read
+               back again (a staged value never reaches the servers, and an
+               uncommitted one is re-armed by the next reboot)
 4. mgmt-ip   — network.lan.ipaddr staged in CIDR form (<ip>/24, never a
                bare netmask — migrates to /32 across release upgrades),
                READ BACK before commit
@@ -104,20 +106,45 @@ def gate_shell(door: Door) -> GateReport:
     return GateReport("shell", True, out.split(",")[0][:80])
 
 
+# The rogue gate's two commands; `--dry-run` prints them verbatim.
+_ROGUE_STAGE = (
+    "uci revert dhcp 2>/dev/null; "
+    "uci set dhcp.lan.ignore='1'; uci set dhcp.lan.ra='disabled'; "
+    "uci set dhcp.lan.dhcpv6='disabled'; "
+    "echo ---READBACK---; "
+    "uci get dhcp.lan.ignore; uci get dhcp.lan.ra; uci get dhcp.lan.dhcpv6"
+)
+# The number of the three keys still staged is read back first: after the
+# commit it must be 0, so the three values after it are what the file holds.
+_ROGUE_COMMIT = (
+    "uci commit dhcp && echo COMMITTED; "
+    "/etc/init.d/dnsmasq restart 2>/dev/null || true; "
+    "/etc/init.d/odhcpd restart 2>/dev/null || true; "
+    "echo ---READBACK---; "
+    "uci changes dhcp | grep -c -E 'dhcp\\.lan\\.(ignore|ra|dhcpv6)='; "
+    "uci get dhcp.lan.ignore; uci get dhcp.lan.ra; uci get dhcp.lan.dhcpv6"
+)
+_ROGUE_WANT = ["1", "disabled", "disabled"]
+
+
 def gate_rogue(door: Door) -> GateReport:
-    """Quiet the rogue DHCP/RA — every value READ BACK."""
-    staged = (
-        "uci set dhcp.lan.ignore='1'; uci set dhcp.lan.ra='disabled'; "
-        "uci set dhcp.lan.dhcpv6='disabled'; "
-        "echo ---READBACK---; "
-        "uci get dhcp.lan.ignore; uci get dhcp.lan.ra; uci get dhcp.lan.dhcpv6"
-    )
-    out = _readback(door, staged)
+    """Quiet the rogue DHCP/RA: stage and READ BACK, then commit, restart the
+    servers and read back again.
+
+    A staged value reaches neither dnsmasq nor odhcpd, and an uncommitted one
+    is re-armed by the next reboot: the commit and the restart ARE the gate.
+    """
+    out = _readback(door, _ROGUE_STAGE)
     got = out.split("---READBACK---")[-1].split()
-    want = ["1", "disabled", "disabled"]
-    if got != want:
-        raise AdoptError(f"rogue: readback {got} != {want} (raw: {out[-200:]})")
-    return GateReport("rogue", True, "dhcp ignored, ra/dhcpv6 disabled (read back)")
+    if got != _ROGUE_WANT:
+        raise AdoptError(f"rogue: readback {got} != {_ROGUE_WANT} (raw: {out[-200:]})")
+    out = _readback(door, _ROGUE_COMMIT)
+    got = out.split("---READBACK---")[-1].split()
+    want = ["0", *_ROGUE_WANT]
+    if "COMMITTED" not in out or got != want:
+        raise AdoptError(f"rogue: readback after commit {got} != {want} (raw: {out[-200:]})")
+    return GateReport(
+        "rogue", True, "dhcp ignored, ra/dhcpv6 disabled (read back, committed, servers restarted)")
 
 
 def gate_mgmt_ip(door: Door, plan: AdoptPlan) -> GateReport:
@@ -204,9 +231,8 @@ def _dry_run_ladder(plan: AdoptPlan) -> list[str]:
     return [
         f"# gate alive: ping {derive_linklocal(plan.mac)} from {plan.via_switch}",
         "uname -a",
-        "uci set dhcp.lan.ignore='1'; uci set dhcp.lan.ra='disabled'; "
-        "uci set dhcp.lan.dhcpv6='disabled'; uci get dhcp.lan.ignore; "
-        "uci get dhcp.lan.ra; uci get dhcp.lan.dhcpv6",
+        _ROGUE_STAGE,
+        _ROGUE_COMMIT,
         "uci revert network; uci set network.lan.proto='static'; "
         f"uci add_list network.lan.ipaddr='{plan.mgmt_ip}'; uci get network.lan.ipaddr; "
         "uci commit network",

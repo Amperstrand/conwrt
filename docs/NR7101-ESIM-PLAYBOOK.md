@@ -334,12 +334,17 @@ bench-gap audit.
 ## Reading order for a newcomer
 
 1. This playbook.
-2. Amperstrand/ifd-modemifd `README.md` — v4.0 evidence table + "Modem
+2. **`docs/nr7101/REPLICATOR-NOTES.md`** — the field notes from an install done
+   on a *different* unit by someone who had not done one before. Read this
+   second: it collects the wrong turns (relay side, gate traps, the unexplained
+   `6985`) that the playbook, written from the successful path, does not make
+   visible.
+3. Amperstrand/ifd-modemifd `README.md` — v4.0 evidence table + "Modem
    findings baked into the driver" (basic-channel A4/B0 filter, CSIM pacing,
    CGLA swallow — these will save you days).
-3. Amperstrand/silentlink-lib `README.md` + `PROJECT_WRITEUP.md`.
-4. conwrt `docs/NR7101-FLEET.md` + `recipes/zyxel/nr7101/notes.md`.
-5. ccid-firmware-rs `AGENTS.md` — the card-safety doctrine, before any
+4. Amperstrand/silentlink-lib `README.md` + `PROJECT_WRITEUP.md`.
+5. conwrt `docs/NR7101-FLEET.md` + `recipes/zyxel/nr7101/notes.md`.
+6. ccid-firmware-rs `AGENTS.md` — the card-safety doctrine, before any
    hardware session.
 
 ## The current-flow runbook (2026-11-30 — everything needed, public-only)

@@ -36,7 +36,7 @@
 //! print(r["ssh-hardening"].build_configure({}))
 //! print(r["travelmate"].build_configure({}))
 //! print(r["adguard"].build_configure({}))
-//! print(r["mesh11sd"].build_configure({"mesh_id": "testmesh"}))
+//! print(r["mesh11sd"].build_configure({"mesh_id": "testmesh", "key": "meshpass123"}))
 //! print(r["rescue-watchdog"].build_configure({"target": "192.168.105.10"}))
 //! print(r["mwan3"].build_configure({}))
 //! print(r["pbr"].build_configure({}))
@@ -407,9 +407,13 @@ fn adguard_matches_1x_golden() {
 
 #[test]
 fn mesh11sd_matches_1x_golden() {
+    // The pure-default preset needs a key: encryption=1 is a SAE gate
+    // (mesh11sd drops keys under 8 characters, leaving a gate that
+    // cannot come up).
     assert_plan_matches_golden(
         Profile::Mesh11sd(Mesh11sdProfile {
             mesh_id: "testmesh".into(),
+            key: "meshpass123".into(),
             ..Mesh11sdProfile::default()
         }),
         include_str!("goldens/mesh11sd.sh"),

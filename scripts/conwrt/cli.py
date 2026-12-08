@@ -394,6 +394,9 @@ def _build_parser() -> argparse.ArgumentParser:
     discover_parser.add_argument("--json", default="", help="write ladder+results as JSON")
     discover_parser.set_defaults(func=discover_mod.cmd_discover)
 
+    from conwrt import seat as seat_mod
+    seat_mod.add_parser(subparsers)
+
     from conwrt import initramfs_bake as bake_mod
     bake_parser = subparsers.add_parser(
         "initramfs-bake", help="emit the profile-baked overlay for a zycast stage-1 boot (#784)")

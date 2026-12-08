@@ -2932,48 +2932,248 @@ pub(super) fn plan_adguard(model: &DeviceModel, ag: &AdguardProfile) -> Result<P
     })
 }
 
+/// 802.11r mobility domain derived from the SSID — the 16-bit fold of
+/// FNV-1a that `_mobility_domain` in `scripts/use_cases/mesh11sd.py`
+/// computes: every node of one mesh derives the same value with no shared
+/// secret and no hash dependency (parity: byte-for-byte, `{:04x}`).
+pub(super) fn mesh11sd_mobility_domain(ssid: &str) -> String {
+    let mut h: u32 = 0x811C_9DC5;
+    for byte in ssid.bytes() {
+        h = (h ^ u32::from(byte)).wrapping_mul(0x0100_0193);
+    }
+    format!("{:04x}", (h ^ (h >> 16)) & 0xFFFF)
+}
+
+/// 802.11k/v (+r) staged on every AP interface — the sections mesh11sd
+/// turns into mesh gates. ONE line on purpose: the transport joins
+/// line-contained control flow with ` && `, and a split loop is invalid
+/// shell (mirrors `_roaming_command` in the Python builder byte for
+/// byte). `ft_psk_generate_local=1` for PSK gates only: every PSK BSS
+/// derives the same PMK, so each gate can generate the key-holder keys
+/// itself (netifd's own default for PSK). An SAE handshake yields a
+/// per-BSS PMK, so SAE and mixed gates leave the option to netifd (25.12
+/// derives r0kh/r1kh from the key instead).
+fn mesh11sd_roaming_command(encryption: &str, ssid: &str) -> String {
+    let mut sets = String::new();
+    for option in [
+        "ieee80211k",
+        "rrm_neighbor_report",
+        "rrm_beacon_report",
+        "ieee80211v",
+        "bss_transition",
+    ] {
+        sets.push_str("uci set wireless.$s.");
+        sets.push_str(option);
+        sets.push_str("='1'; ");
+    }
+    if matches!(encryption, "1" | "2" | "3") {
+        sets.push_str("uci set wireless.$s.ieee80211r='1'; ");
+        sets.push_str("uci set wireless.$s.mobility_domain='");
+        sets.push_str(&mesh11sd_mobility_domain(ssid));
+        sets.push_str("'; ");
+        sets.push_str("uci set wireless.$s.ft_over_ds='1'; ");
+        if encryption == "3" {
+            sets.push_str("uci set wireless.$s.ft_psk_generate_local='1'; ");
+        }
+    }
+    format!(
+        "for s in $(uci -q show wireless 2>/dev/null \
+         | sed -n 's/^wireless\\.\\([^.]*\\)=wifi-iface$/\\1/p'); do \
+         [ \"$(uci -q get wireless.$s.mode)\" = ap ] || continue; {sets}done"
+    )
+}
+
+/// `network.lan.force_link` for a one-armed portal, a BLOCK on purpose:
+/// mesh11sd bounces br-lan on every start and netifd 2026.02.26 (25.12)
+/// then silently drops a static LAN's default route unless the interface
+/// follows its link. A commit is per config: uncommitted network changes
+/// are dropped first (mesh11sd does the same when it starts) and the
+/// commit is gated on a value readback (AGENTS.md). Mirrors
+/// `_LAN_FOLLOWS_LINK_BLOCK` / `_LAN_KEEP_UP_BLOCK` in the Python builder
+/// byte for byte.
+fn mesh11sd_lan_link_block(follow: bool) -> String {
+    if follow {
+        "if [ -n \"$(uci -q get network.lan.gateway)\" ]; then\n\
+         \tuci -q revert network 2>/dev/null || true\n\
+         \tuci set network.lan.force_link='0'\n\
+         \t[ \"$(uci -q get network.lan.force_link)\" = 0 ] && uci commit network\n\
+         fi"
+        .to_string()
+    } else {
+        "if uci -q get network.lan.force_link >/dev/null 2>&1; then\n\
+         \tuci -q revert network 2>/dev/null || true\n\
+         \tuci -q delete network.lan.force_link\n\
+         \tuci commit network\n\
+         fi"
+        .to_string()
+    }
+}
+
+/// `network.wan` for a node in auto-detect mode that has none. mesh11sd 7.3.1
+/// (`get_portal_state`) decides portal or peer by looking for a gateway
+/// neighbour on `network.wan.device`. With no wan the name is empty and the
+/// probe matches every neighbour on every interface (`ip link show` with no
+/// argument lists them all, `grep ""` matches every line), so a wan-less node
+/// takes its own management station for an upstream gateway and comes up as a
+/// second portal. A wan that never comes up keeps the probe quiet. Only ever
+/// added: a unit with a wan section keeps it. Mirrors `_WAN_PROBE_BLOCK` in
+/// the Python builder byte for byte.
+fn mesh11sd_wan_probe_block() -> String {
+    "if ! uci -q get network.wan >/dev/null 2>&1; then\n\
+     \tuci -q revert network 2>/dev/null || true\n\
+     \tuci set network.wan=interface\n\
+     \tuci set network.wan.device='stub-wan'\n\
+     \tuci set network.wan.proto='none'\n\
+     \tuci set network.wan.auto='0'\n\
+     \t[ \"$(uci -q get network.wan.device)\" = stub-wan ] && uci commit network\n\
+     fi"
+    .to_string()
+}
+
+/// The one-line fix for mesh11sd 7.3.1's leading-zero ULA match, as a
+/// block. The daemon derives the ULA base from the hashed mesh id and
+/// greps the kernel's address list for that text uncompressed; `ip -6 addr`
+/// suppresses a leading zero, so for about one mesh id in eight the daemon
+/// never finds its own address and never becomes a peer (its watchdog then
+/// reboots the node about every ten minutes). Guarded by the daemon file's
+/// sha256, so only that exact build is touched; the transformed file must
+/// hash to the known patched build before it replaces the daemon, and the
+/// original is kept next to the config. Mirrors `_daemon_ula_fix_block` in
+/// the Python builder byte for byte.
+fn mesh11sd_daemon_ula_fix_block() -> String {
+    r#"f=/usr/sbin/mesh11sd
+have=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)
+if [ ! -f "/usr/sbin/mesh11sd" ]; then
+	echo "mesh11sd: /usr/sbin/mesh11sd not found: leading-zero ULA fix not applied (is mesh11sd installed?)"
+elif [ "$have" = 23480375ad3b0578ccb30d17985c1565e60d26d8f8b4cf46952e96a2914d15d2 ]; then
+	mkdir -p /etc/mesh11sd
+	[ -f /etc/mesh11sd/mesh11sd.orig-7.3.1 ] || cp -p "$f" /etc/mesh11sd/mesh11sd.orig-7.3.1
+	sed -e 's@grep "\$ula_base"| awk@grep -E "$(echo "$ula_base" | sed -E '"'"'s/:0([0-9a-f]{3})/:0?\\1/g'"'"')" | awk@' "$f" > "$f.new"
+	sh -n "$f.new"
+	now=$(sha256sum < "$f.new" | cut -d' ' -f1)
+	if [ "$now" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then
+		chmod 0755 "$f.new"
+		mv "$f.new" "$f"
+		echo "mesh11sd 7.3.1: leading-zero ULA fix installed; original kept at /etc/mesh11sd/mesh11sd.orig-7.3.1"
+	else
+		rm -f "$f.new"
+		echo "mesh11sd 7.3.1: the fix did not reproduce the known patched file ($now): daemon left untouched; a mesh id whose ULA base has a leading zero will not peer" >&2
+	fi
+elif [ "$have" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then
+	echo "mesh11sd 7.3.1: leading-zero ULA fix already installed"
+else
+	echo "mesh11sd: unknown build ($have): leading-zero ULA fix not applied"
+fi"#
+        .to_string()
+}
+
+/// The wpad-basic -> full wpad swap for the 2.x apply path. 1.x carried
+/// opkg-era lines in the configure script (no-ops on apk systems); the
+/// Python side now rides packages / packages_remove
+/// (`opkg_install_script` in `scripts/profile/render.py`, whose apk
+/// branch this mirrors). `apk add` runs FIRST so an offline device keeps
+/// its working wpad; the removal runs only when the real `apk add`
+/// failure names the package we were told to drop AND is a conflict
+/// (`conflicts` / `breaks`, or apk v3's `trying to overwrite`), which is
+/// how wpad-basic-mbedtls -> wpad-mbedtls fails on 25.12.6. Every other
+/// failure is re-printed and fails the script. The opkg branch keeps the
+/// 1.x order (remove, then `EnsurePackage` installs full wpad). ONE line
+/// starting with `if command -v apk ` so the golden and parity
+/// comparators drop it like the `EnsurePackage` lines; pinned by unit
+/// test instead.
+fn mesh11sd_wpad_swap() -> String {
+    let install = "wpad-mbedtls";
+    let remove = "wpad-basic-mbedtls";
+    format!(
+        "if command -v apk >/dev/null 2>&1; then \
+         {{ _cw_out=$(apk add {install} 2>&1) && printf '%s\\n' \"$_cw_out\" \
+         || {{ _cw_out=$(apk update 2>&1 && apk add {install} 2>&1) && printf '%s\\n' \"$_cw_out\"; }} \
+         || {{ _cw_hit=; for _cw_r in {remove}; do case \"$_cw_out\" in *\"$_cw_r\"*) _cw_hit=1;; esac; done; \
+         case \"$_cw_out\" in *conflicts*|*breaks*|*\"trying to overwrite\"*) \
+         [ -n \"$_cw_hit\" ] && apk del {remove} && apk add {install};; \
+         *) printf '%s\\n' \"$_cw_out\" >&2; false;; esac; }}; }}; \
+         else opkg remove wpad-basic-mbedtls wpad-basic-wolfssl wpad-basic-openssl wpad-basic 2>/dev/null || true; fi"
+    )
+}
+
 pub(super) fn plan_mesh11sd(
     model: &DeviceModel,
     mesh: &Mesh11sdProfile,
 ) -> Result<Plan, Unsupported> {
     mesh.validate()?;
-    let literal = |v: String| UciValue::Literal(v);
-    let mut setup_options = vec![
-        ("auto_mesh_id".into(), literal(mesh.mesh_id.clone())),
-        ("mesh_gate_base_ssid".into(), literal(mesh.ssid.clone())),
-        (
-            "mesh_gate_encryption".into(),
-            literal(mesh.encryption.clone()),
-        ),
-    ];
-    if !mesh.key.is_empty() {
-        setup_options.push(("mesh_gate_key".into(), literal(mesh.key.clone())));
+    let literal = |v: &str| UciValue::Literal(v.to_string());
+    // Option order matters for byte parity (the Python dict insertion
+    // order); mesh11sd reads them all at daemon start.
+    let mut setup_options: Vec<(String, UciValue)> =
+        vec![("auto_mesh_id".into(), literal(&mesh.mesh_id))];
+    if !mesh.mesh_key.is_empty() {
+        setup_options.push(("auto_mesh_key".into(), literal(&mesh.mesh_key)));
     }
-    setup_options.push(("auto_config".into(), literal(mesh.auto_config.clone())));
-    let ops = vec![
-        PlanOp::EnsurePackage {
-            name: "mesh11sd".into(),
-        },
-        PlanOp::EnsurePackage {
-            name: "ip-full".into(),
-        },
-        PlanOp::EnsurePackage {
-            name: "kmod-nft-bridge".into(),
-        },
-        PlanOp::EnsurePackage {
-            name: "vxlan".into(),
-        },
-        PlanOp::Shell {
-            command: "opkg remove wpad-basic-mbedtls wpad-basic-wolfssl wpad-basic-openssl \
-                      wpad-basic 2>/dev/null || true"
-                .into(),
-        },
-        PlanOp::Shell {
-            command: "opkg install wpad-mbedtls 2>/dev/null || true".into(),
-        },
-        PlanOp::Shell {
-            command: "service wpad restart 2>/dev/null || true".into(),
-        },
+    setup_options.push(("auto_mesh_band".into(), literal(&mesh.mesh_band)));
+    if !mesh.portal_channel.is_empty() {
+        setup_options.push(("portal_channel".into(), literal(&mesh.portal_channel)));
+    }
+    setup_options.push(("mesh_gate_base_ssid".into(), literal(&mesh.ssid)));
+    setup_options.push(("mesh_gate_encryption".into(), literal(&mesh.encryption)));
+    if !mesh.key.is_empty() {
+        setup_options.push(("mesh_gate_key".into(), literal(&mesh.key)));
+    }
+    for (option, value) in [
+        ("auto_config", &mesh.auto_config),
+        ("ssid_suffix_enable", &mesh.ssid_suffix),
+        ("vtun_enable", &mesh.vtun_enable),
+        ("portal_detect", &mesh.portal_detect),
+    ] {
+        setup_options.push((option.into(), literal(value)));
+    }
+    if !mesh.country.is_empty() {
+        setup_options.push(("country".into(), literal(&mesh.country)));
+    }
+    setup_options.push((
+        "portal_use_default_ipv4".into(),
+        literal(&mesh.keep_lan_ipv4),
+    ));
+
+    // The swap must precede `EnsurePackage wpad-mbedtls`: apk refuses to
+    // select a package that conflicts with an installed one, and under
+    // the 2.x `set -e` preamble that abort would never reach the swap.
+    let mut ops: Vec<PlanOp> = vec![PlanOp::Shell {
+        command: mesh11sd_wpad_swap(),
+    }];
+    for name in [
+        "mesh11sd",
+        "wpad-mbedtls",
+        "ip-full",
+        "kmod-nft-bridge",
+        "vxlan",
+    ] {
+        ops.push(PlanOp::EnsurePackage { name: name.into() });
+    }
+    // Before the daemon restarts at the end: that restart starts the fixed file.
+    if mesh.daemon_ula_fix == "1" {
+        ops.push(PlanOp::Shell {
+            command: mesh11sd_daemon_ula_fix_block(),
+        });
+    }
+    if mesh.fast_roaming == "1" {
+        ops.push(PlanOp::Shell {
+            command: mesh11sd_roaming_command(&mesh.encryption, &mesh.ssid),
+        });
+        ops.push(PlanOp::CommitUci {
+            config: "wireless".into(),
+        });
+    }
+    // Before the daemon restarts: its start reverts uncommitted network changes.
+    ops.push(PlanOp::Shell {
+        command: mesh11sd_lan_link_block(mesh.lan_follows_link == "1"),
+    });
+    if mesh.portal_detect == "1" {
+        // Auto-detect probes network.wan.device: a unit with no wan needs one to be a peer.
+        ops.push(PlanOp::Shell {
+            command: mesh11sd_wan_probe_block(),
+        });
+    }
+    ops.extend([
         PlanOp::SetUciOptions {
             config: "mesh11sd".into(),
             section: "setup".into(),
@@ -2982,16 +3182,24 @@ pub(super) fn plan_mesh11sd(
         PlanOp::CommitUci {
             config: "mesh11sd".into(),
         },
-        PlanOp::Shell {
-            command: "service mesh11sd restart 2>/dev/null || true".into(),
+        PlanOp::Service {
+            name: "mesh11sd".into(),
+            action: ServiceAction::Enable,
+        },
+        PlanOp::Service {
+            name: "mesh11sd".into(),
+            action: ServiceAction::Restart,
         },
         PlanOp::Shell {
             command: format!(
-                "echo \"Mesh11sd configured: mesh_id={} ssid={}\"",
-                mesh.mesh_id, mesh.ssid
+                "echo {}",
+                shell_quote(&format!(
+                    "Mesh11sd configured: mesh_id={} ssid={}",
+                    mesh.mesh_id, mesh.ssid
+                ))
             ),
         },
-    ];
+    ]);
     let verification = vec![VerificationCheck {
         description: "mesh id persisted".into(),
         command: "uci -q get mesh11sd.setup.auto_mesh_id".into(),

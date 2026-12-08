@@ -17,8 +17,12 @@ detection-and-recovery playbook's decision ladder:
   dhcp-client    DHCPDISCOVER/REQUEST FROM the device (distinct from
                  offers TO it — a rogue-DHCP check on shared segments)
   static-ARP     who-has <gw> tell <src> leaks: the device holds a
-   leak          static v4 config and is fishing for its gateway — the
-                 leaked source IP names the subnet to alias-probe
+    leak          static v4 config and is fishing for its gateway — the
+                  leaked source IP names the subnet to alias-probe
+  address-claim  who-has <addr> tell <addr>: the device ANNOUNCES an
+                  address it picked itself (RFC 5227) — a vendor fallback
+                  IP, live now, unlike a leak; DHCP option 12 names the
+                  device (needs -v for the continuation lines)
   vendor         UDP beacons on vendor fallback ports (4919-class),
   fallback       vendor-default IP chatter
 
@@ -56,6 +60,8 @@ class BootVerdict:
     kernel_evidence: list[str] = field(default_factory=list)
     dhcp_client: bool = False
     arp_leak_candidates: list[str] = field(default_factory=list)
+    announced_ips: list[str] = field(default_factory=list)
+    dhcp_hostnames: list[str] = field(default_factory=list)
     vendor_fallback_ports: list[int] = field(default_factory=list)
     source_macs: list[str] = field(default_factory=list)
     next_action: str = ""
@@ -102,12 +108,31 @@ def parse_line(line: str, beacon_ports: tuple[int, ...] = DEFAULT_BEACON_PORTS,
     return Observation("other", src_mac, src_ip, line.strip())
 
 
+def group_packets(lines: list[str]) -> list[str]:
+    """Join `tcpdump -v` continuation lines onto their packet's header line.
+
+    Verbose decoding puts the decoded options on indented lines under the
+    timestamped header (a DHCP hostname, the ARP target in brackets). Parsed
+    one line at a time those read as anonymous frames with no MAC, and the
+    option is lost — the 2026-12-05 seat capture had the stock unit's
+    hostname on exactly such a line."""
+    packets: list[str] = []
+    for line in lines:
+        if not line.strip():
+            continue
+        if line[:1].isspace() and packets:
+            packets[-1] += "\n" + line
+        else:
+            packets.append(line)
+    return packets
+
+
 def classify(lines: list[str], *,
-             beacon_ports: tuple[int, ...] = DEFAULT_BEACON_PORTS,
-             exclude_macs: tuple[str, ...] = ()) -> BootVerdict:
+              beacon_ports: tuple[int, ...] = DEFAULT_BEACON_PORTS,
+              exclude_macs: tuple[str, ...] = ()) -> BootVerdict:
     """Classify a capture window; verdict includes the next action."""
     v = BootVerdict()
-    obs = [o for o in (parse_line(l, beacon_ports, exclude_macs) for l in lines) if o]
+    obs = [o for o in (parse_line(p, beacon_ports, exclude_macs) for p in group_packets(lines)) if o]
     v.frames = len(obs)
     for o in obs:
         if o.src_mac and o.src_mac not in v.source_macs:
@@ -117,14 +142,32 @@ def classify(lines: list[str], *,
             v.kernel_evidence.append(o.kind)
         elif o.kind == "dhcp_client":
             v.dhcp_client = True
+            # option 12 shows up only under tcpdump -v; carry it when present
+            m = re.search(r'Hostname \(12\), length \d+: "([^"]+)"', o.detail)
+            if m and m.group(1) not in v.dhcp_hostnames:
+                v.dhcp_hostnames.append(m.group(1))
         elif o.kind == "arp_who_has":
-            # "who-has <gw> tell <src>": the leaked TELL address is the
-            # device's static v4 — name it for the alias-probe ladder
-            m = re.search(r"who-has (\S+) tell (\S+)", o.detail)
-            if m and m.group(2) not in ("0.0.0.0",):
-                cand = f"{m.group(2)} (gateway {m.group(1)})"
-                if cand not in v.arp_leak_candidates:
-                    v.arp_leak_candidates.append(cand)
+            # "who-has <target> tell <src>": the leaked TELL address is the
+            # device's static v4 — name it for the alias-probe ladder. The
+            # broadcast may be spelled out (verbose tcpdump), so the target
+            # is whatever precedes " tell". A probe says "tell 0.0.0.0" and
+            # names nothing; target == teller is RFC 5227's announce: the
+            # device is CLAIMING that address (a vendor fallback IP shows
+            # up this way — stock WiNG announces 192.168.1.20 once its DHCP
+            # tries time out), which is a live address, not a leak. The
+            # address classes stop at the comma tcpdump appends ("tell
+            # 192.168.1.20, length 46") — `\S+` would carry it along.
+            m = re.search(
+                r"who-has (\d+(?:\.\d+){3})(?: \(ff:ff:ff:ff:ff:ff\))? tell (\d+(?:\.\d+){3})",
+                o.detail)
+            if m and m.group(2) != "0.0.0.0":
+                if m.group(1) == m.group(2):
+                    if m.group(1) not in v.announced_ips:
+                        v.announced_ips.append(m.group(1))
+                else:
+                    cand = f"{m.group(2)} (gateway {m.group(1)})"
+                    if cand not in v.arp_leak_candidates:
+                        v.arp_leak_candidates.append(cand)
         elif o.kind == "udp_beacon":
             m = re.search(r"\.(\d+)\s*>", o.detail)
             if m and int(m.group(1)) not in v.vendor_fallback_ports:
@@ -146,6 +189,15 @@ def classify(lines: list[str], *,
             f"kernel is up (v6 first-frames seen): dial the v6 door — "
             f"conwrt v6door --mac {mac} --via <on-link-host> --vlan <n> "
             f"--cmd 'uname -a' (link-local survives every v4 failure mode)"
+        )
+    elif v.announced_ips:
+        v.next_action = "alias-probe"
+        names = f" (DHCP hostname {v.dhcp_hostnames[0]})" if v.dhcp_hostnames else ""
+        v.next_action_reason = (
+            f"address claim: the device announced {v.announced_ips[0]} by ARP{names} — "
+            f"it is live at that address now; alias-probe the segment and "
+            f"banner-grab it (a DHCP client that announces an address is on "
+            f"a vendor fallback IP: expect stock firmware, not OpenWrt)"
         )
     elif v.arp_leak_candidates:
         v.next_action = "alias-probe"
@@ -177,13 +229,55 @@ def classify(lines: list[str], *,
     return v
 
 
-def _capture_live(iface: str, seconds: int) -> list[str]:
+# how long tcpdump gets to flush and exit after our SIGINT before it is killed
+CAPTURE_DRAIN_S = 10
+
+
+class CaptureError(RuntimeError):
+    """tcpdump could not prove it was listening.
+
+    Raised instead of returning an empty capture: a capture that never
+    started must not read as "silent segment" (AGENTS rule 11)."""
+
+
+def _capture_live(iface: str, seconds: int, max_packets: int = 500) -> list[str]:
+    """Time-bounded live capture: `tcpdump -ne` lines, at most `seconds` long.
+
+    tcpdump has no duration option, so the bound is ours. SIGINT after
+    `seconds` is exactly what Ctrl-C does — tcpdump flushes and exits — and
+    `-l` keeps the lines flowing while it runs, so a capture that has to be
+    killed still leaves what it saw.
+
+    The old form (`-G seconds -W 1` with no `-w`) never stopped: `-G` only
+    rotates a file that is being written, so on a quiet segment — the normal
+    case for a dark unit — the capture ran at the 500-packet cap until the
+    subprocess timeout killed it, and `conwrt listen` died with a traceback
+    instead of a verdict (2026-12-05, two seats on the bench switch).
+    """
+    import signal
     import subprocess
-    proc = subprocess.run(
-        ["tcpdump", "-ne", "-i", iface, "-c", "500", "-G", str(seconds), "-W", "1"],
-        capture_output=True, text=True, timeout=seconds + 30,
-    )
-    return proc.stdout.splitlines()
+    cmd = ["tcpdump", "-ne", "-l", "-i", iface, "-c", str(max_packets)]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    stopped = False
+    try:
+        out, err = proc.communicate(timeout=seconds)
+    except subprocess.TimeoutExpired:
+        stopped = True
+        proc.send_signal(signal.SIGINT)
+        try:
+            out, err = proc.communicate(timeout=CAPTURE_DRAIN_S)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, err = proc.communicate()
+    out, err = out or "", err or ""
+    if "listening on" not in err:
+        raise CaptureError(err.strip() or f"tcpdump exited {proc.returncode} without listening on {iface}")
+    if not stopped and proc.returncode != 0:
+        # it ended before the window and we did not stop it: name the
+        # status, plus whatever it said beyond its listening banner
+        said = "\n".join(l for l in err.strip().splitlines() if "listening on" not in l).strip()
+        raise CaptureError(f"tcpdump exited {proc.returncode} on its own" + (f": {said}" if said else ""))
+    return out.splitlines()
 
 
 def cmd_listen(args: argparse.Namespace) -> int:
@@ -193,7 +287,11 @@ def cmd_listen(args: argparse.Namespace) -> int:
         lines = open(args.pcap_text, encoding="utf-8", errors="replace").read().splitlines()
     elif args.iface:
         print(f"listening on {args.iface} for {args.seconds}s...", file=sys.stderr)
-        lines = _capture_live(args.iface, args.seconds)
+        try:
+            lines = _capture_live(args.iface, args.seconds)
+        except CaptureError as exc:
+            print(f"capture failed: {exc}", file=sys.stderr)
+            return 2
     else:
         lines = sys.stdin.read().splitlines()
     verdict = classify(lines, beacon_ports=beacons, exclude_macs=excludes)
@@ -206,8 +304,12 @@ def _render(v: BootVerdict) -> str:
            f"dhcp_client={v.dhcp_client}"]
     if v.kernel_evidence:
         out.append(f"  kernel evidence: {', '.join(v.kernel_evidence)}")
+    if v.announced_ips:
+        out.append(f"  announced addresses: {', '.join(v.announced_ips)}")
     if v.arp_leak_candidates:
         out.append(f"  arp leaks: {'; '.join(v.arp_leak_candidates)}")
+    if v.dhcp_hostnames:
+        out.append(f"  DHCP hostnames: {', '.join(v.dhcp_hostnames)}")
     if v.vendor_fallback_ports:
         out.append(f"  vendor beacons: {v.vendor_fallback_ports}")
     if v.source_macs:
