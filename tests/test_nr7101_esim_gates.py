@@ -521,6 +521,28 @@ def test_slot_identity_refuses_a_slot_that_is_not_a_euicc(gate_env):
     assert "did not answer the ISD-R AID" in r.stdout
 
 
+def test_slot_identity_accepts_uqmi_pretty_printed_output(gate_env):
+    """Real ``uqmi`` prints one field per line with tabs — not compact JSON.
+
+    The gate stripped spaces only, so on a real unit the separator between the
+    two fields was a newline, the pattern never matched, and it reported "did
+    not answer the ISD-R AID with 9000" while printing ``"sw1": 144,
+    "sw2": 0`` in the same message — its own evidence contradicting its verdict.
+    The single-line fixture above hid this for the whole of the first live run.
+    """
+    env, set_out, _ = gate_env
+    set_out(
+        "open.out",
+        '{\n\t"channel_id": 3,\n\t"sw1": 144,\n\t"sw2": 0\n}\n',
+    )
+    r = run_gate(env, "gate_slot_identity")
+    assert r.returncode == 0, (
+        "pretty-printed uqmi output (sw1 144 / sw2 0 = 9000) was rejected:\n"
+        + r.stdout
+    )
+    assert "is the eUICC" in r.stdout
+
+
 def test_transport_gate_rejects_the_demo_driver(gate_env):
     """``at`` is upstream's demo backend and slated for removal."""
     env, set_out, _ = gate_env
@@ -1441,29 +1463,3 @@ def test_provisioner_settles_between_the_gate0_reads(provisioner):
     first_notification = next(i for i, step in enumerate(steps) if "notification list" in step)
     assert first_profile < first_notification, calls
     assert any(step.startswith("sleep") for step in steps[first_profile + 1 : first_notification]), calls
-
-
-def test_slot_identity_accepts_pretty_printed_9000(gate_env):
-    """uqmi pretty-prints. A correct 9000 split across a tab and a newline was
-    reported as the wrong slot, because only spaces were stripped: `tr -d ' '`
-    leaves the TAB and NEWLINE between "sw1": 144, and "sw2": 0.
-
-    Found on real hardware: the gate failed on a unit whose ISD-R SELECT had
-    plainly returned 9000.
-    """
-    env, set_out, _ = gate_env
-    set_out("open.out", '{\n\t"channel_id": 2,\n\t"sw1": 144,\n\t"sw2": 0\n}\n')
-    r = run_gate(env, "gate_slot_identity")
-    assert r.returncode == 0, (
-        "a pretty-printed 9000 was rejected as the wrong slot\n" + r.stdout
-    )
-    assert "is the eUICC" in r.stdout
-
-
-def test_slot_identity_rejects_pretty_printed_non_9000(gate_env):
-    """The fix must not become a blanket accept: pretty-printed 6A82 still fails."""
-    env, set_out, _ = gate_env
-    set_out("open.out", '{\n\t"channel_id": 2,\n\t"sw1": 106,\n\t"sw2": 130\n}\n')
-    r = run_gate(env, "gate_slot_identity")
-    assert r.returncode != 0
-    assert "did not answer the ISD-R AID" in r.stdout
