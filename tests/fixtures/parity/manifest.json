@@ -330,6 +330,20 @@
       "gap_reasons": [
         "no Rust Profile arm: intentionally plan-side-only — string firstboot builder (configure_via=ssh), Rust support lives in conwrt-maas workflows, not plan profiles (#768 verification)"
       ]
+    },
+    "usteer_default": {
+      "use_case": "usteer",
+      "expect": "GAP",
+      "gap_reasons": [
+        "no Rust Profile arm: Python-only spike of the 802.11k/v steering preset — ubus readback gates (hostapd.* method census, usteer local_info/get_config) are shell-only ops; Rust planner to follow once the preset is hardware-validated"
+      ]
+    },
+    "usteer_local": {
+      "use_case": "usteer",
+      "expect": "GAP",
+      "gap_reasons": [
+        "no Rust Profile arm: Python-only spike of the 802.11k/v steering preset — ubus readback gates (hostapd.* method census, usteer local_info/get_config) are shell-only ops; Rust planner to follow once the preset is hardware-validated"
+      ]
     }
   },
   "pending_migration": [
