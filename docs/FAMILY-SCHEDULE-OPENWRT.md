@@ -130,17 +130,28 @@ table bridge device_schedule {
 ```
 
 *Measured* 2026-12-08 — in network-namespace sandboxes on a Linux 7.0 host with
-nftables 1.0.9, and read-only on the mesh portal (IPQ4019 AP, OpenWrt 25.12.6,
-kernel 6.12.112, nftables 1.1.6, which already runs a `table bridge mesh11s`):
+nftables 1.0.9, and live on the bench mesh portal (IPQ4019 AP, OpenWrt 25.12.6,
+kernel 6.12.112, nftables 1.1.6), with the tool itself and a test station on the
+wired side of its bridge (23 of 23 checks):
 
 - A bridge `forward` rule on `ether saddr` / `ether daddr` **cuts a running flow
-  at once, in both directions**, with no conntrack involved; `meta hour`,
-  `meta day` and `meta time` match there as they do in the inet family.
+  at once**: a ping that had 15 replies before the change got none after it. The
+  frames need no conntrack; `meta hour`, `meta day` and `meta time` match there as
+  they do in the inet family.
+- Only frames the box itself **forwards** are seen. The portal's own ssh kept
+  answering, and other devices' traffic to the same mesh peer passed untouched. And
+  a test station on the portal's *wired* port could still reach the gateway while
+  its mesh traffic was cut: both sit on the same access switch, so those frames
+  never enter the AP. A station that hangs off the box (WiFi, a mesh peer) has no
+  such side path.
 - firewall4 includes `/etc/nftables.d/*.nft` **inside** `table inet fw4`, so a
   bridge table cannot ride in that directory. The ruleset lives in its own file
   (`/etc/device-schedule-bridge.nft`), is loaded with `nft -f` (all or nothing),
   and `/etc/init.d/device-schedule` loads it again at boot. It survives a firewall
-  reload: fw4's render begins with `flush table inet fw4`, not `flush ruleset`.
+  reload: fw4's render begins with `flush table inet fw4`, not `flush ruleset` —
+  `fw4 reload` on the portal left the rules in place and blocking. (The loader was
+  run by hand under `rc.common` on the portal; a real reboot was not part of the
+  test.)
 - **`drop`, not `reject`.** The host kernel refused a bridge-family `reject` at
   load time ("Could not process rule: Operation not supported") although `nft -c`
   had accepted it: the check runs in userspace and never asks the kernel. A

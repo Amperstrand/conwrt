@@ -1397,6 +1397,8 @@ def cmd_status(args, rt: Router, log=print) -> int:
                 log(f"     {label:10s} {packets} packet(s) hit since the last reload")
     if Path(f"{UNIT_DIR}/{TIMER}.timer").exists():
         log(f"DST re-render timer ({TIMER}.timer): installed")
+    elif change is None:
+        log(f"DST re-render timer ({TIMER}.timer): NOT installed, and not needed yet: {tz_name} keeps this offset for a year")
     else:
         log(f"DST re-render timer ({TIMER}.timer): NOT installed — the hours go stale after {change_text} (`install-timer`)")
     return 1 if stale else 0

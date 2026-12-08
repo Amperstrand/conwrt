@@ -1339,6 +1339,12 @@ class TestBridgeModes:
         assert 'meta hour "21:00:00"-"23:59:59"' in ap.blive and ap.bfile == ap.blive
         assert BLOAD in ap.calls and "fw4 reload" not in ap.calls
 
+    def test_a_zone_that_keeps_its_offset_needs_no_rerender_timer(self, ap):
+        ap.bfile = ap.blive = bridge([block()], tz="UTC")
+        out = []
+        assert sched.cmd_status(args("status"), ap.rt, log=out.append) == 0
+        assert f"DST re-render timer ({sched.TIMER}.timer): NOT installed, and not needed yet: UTC keeps this offset for a year" in out
+
     def test_two_schedules_on_one_device_are_refused(self, fake):
         fake.file = fake.live = include([block()])
         fake.bfile = fake.blive = bridge([block()])
