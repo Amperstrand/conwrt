@@ -136,6 +136,33 @@ exits 1 on no matches, so a *clean* closure reports failure. Same class of bug
 as `cmd | tail` swallowing an exit code. Compare the number, don't trust the
 status.
 
+**`uqmi` pretty-prints its JSON — do not strip spaces only.** The slot gate
+matched `"sw1":144,"sw2":0` against output with spaces removed, but real `uqmi`
+puts a **newline and tab** between the fields. It therefore printed
+`"sw1": 144, "sw2": 0` (which *is* 9000) and reported "did not answer the
+ISD-R AID with 9000" in the same breath — the message contradicted itself and
+looked like a wedged card. Strip all whitespace (`tr -d ' \t\r\n'`), and if you
+write a fixture, make it pretty-printed; a compact single-line fixture hides
+this class of bug completely.
+
+**A refused authentication can leave the logical channel open.** After several
+runs that ended in `Refused` or a killed client, the card answered `SW=6999` on
+channel open while `card_application_state` still read `ready` — a state that
+looks like a hardware fault and is a stale session. Recovery, proven:
+
+```sh
+uqmi -d /dev/cdc-wdm0 --uim-power-off --uim-slot=1
+sleep 3
+uqmi -d /dev/cdc-wdm0 --uim-power-on  --uim-slot=1
+```
+
+The profile survives this (verified: `profile list` still showed the profile
+`enabled` afterwards). Do not conclude the card is damaged, and do not reinstall
+anything before trying this.
+
+**`installedApplication` in `chip info` is not the profile count.** It reported
+`0` on a card with one `enabled` profile. Use `profile list` for that question.
+
 **`uqmi --help` exits 1 on stock BusyBox while printing full usage.** Discarding
 output on a non-zero rc made the preflight report `--uim-power-off` as absent on
 a unit whose cold reset demonstrably works. Judge the text, not the rc.

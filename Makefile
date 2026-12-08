@@ -2,50 +2,7 @@ SHELL := /bin/bash
 SCRIPTS_DIR := scripts
 SCHEMAS_DIR := schemas
 
-.PHONY: help esim-check esim-install esim-repower lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check
-
-# --- eSIM ---
-# --- Ansible-driven eSIM workflows (NR7101) --------------------------------
-#
-# These wrap the playbooks in ansible/ so the eSIM work is reproducible from a
-# clean checkout, on someone else's unit, without reading a chat log.
-#
-# Design rules, each because the alternative cost something real:
-#
-#  * HOST is explicit and has no default. The inventory ships a TEST-NET-1
-#    placeholder (RFC 5737) that cannot reach anything, so an unset HOST fails
-#    at connect instead of quietly touching the wrong box.
-#  * `esim-check` is read-only (`--check`) and is the only target safe to run
-#    unattended.
-#  * NO target spends an activation code. The paid download stays manual on
-#    purpose: a code is single-use, and a make target is too easy to re-run by
-#    accident. See docs/nr7101/REPLICATOR-NOTES.md.
-#
-# Usage:
-#   make esim-check   HOST=192.0.2.10
-#   make esim-install HOST=192.0.2.10
-#   make esim-repower HOST=192.0.2.10
-
-ANSIBLE ?= ansible-playbook
-ESIM_INV ?= ansible/inventory/nr7101.yml
-ESIM_PLAY ?= ansible/playbooks/nr7101-esim.yml
-
-# Fail loudly rather than guess a target. HOST has no default on purpose: the
-# inventory placeholder is TEST-NET-1 and must never be treated as real.
-ESIM_HOST_ARG = $(if $(HOST),-e ansible_host=$(HOST),$(error HOST is required, e.g. make esim-check HOST=192.0.2.10))
-
-esim-check: ## eSIM read-only gates on the unit (HOST=). Writes nothing.
-	@echo "== eSIM read-only gates against $(HOST) =="
-	$(ANSIBLE) -i $(ESIM_INV) $(ESIM_PLAY) $(ESIM_HOST_ARG) --check
-
-esim-install: ## Install the pinned lpac bundle + gates on the unit (HOST=). No card writes.
-	@echo "== eSIM bundle install against $(HOST) =="
-	$(ANSIBLE) -i $(ESIM_INV) $(ESIM_PLAY) $(ESIM_HOST_ARG)
-
-esim-repower: ## Card cold re-power via QMI (HOST=). The documented cure for a stale card session.
-	@echo "== eSIM cold re-power against $(HOST) =="
-	$(ANSIBLE) -i $(ESIM_INV) $(ESIM_PLAY) $(ESIM_HOST_ARG) \
-		-e nr7101_esim_run_repower=true
+.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests
 
 help: ## Show this help
 	@echo "Usage: make [target] [ARGS='...']"
@@ -272,6 +229,102 @@ parity-check: ## #118: Python(jsonschema) and Rust(types) must agree on corpus +
 
 rust-test: ## Run Rust workspace tests only
 	cargo test --workspace
+
+##
+## NR7101 eSIM (Ansible) — see ansible/roles/nr7101_esim/README.md
+##
+## Every target below wraps ansible/playbooks/nr7101-esim.yml; none of them
+## reimplements a gate. HOST= is the only required variable and has no default,
+## because a default address is a default unit — the wrong one on a bench with
+## several identical boxes. Inventory lives at ansible/inventory/nr7101.yml and
+## carries no unit identifiers (AGENTS.md: MACs, serials and bench addresses are
+## operator-private).
+##
+## Free vs paid: nothing here purchases or holds an activation code, and the
+## paid download is not reachable from any target. `esim-gates` and
+## `esim-cold-reset` cost nothing and are the two steps to run before spending
+## one.
+
+ESIM_PLAYBOOK := ansible/playbooks/nr7101-esim.yml
+ESIM_INVENTORY := ansible/inventory/nr7101.yml
+ESIM_RUN = ansible-playbook -i $(ESIM_INVENTORY) $(ESIM_PLAYBOOK) $(if $(HOST),-e ansible_host=$(HOST),) $(if $(LIMIT),--limit $(LIMIT),) $(ARGS)
+
+esim-check: ## NR7101: prove the Ansible role is wired (syntax + inventory, no network)
+	@ansible-playbook -i $(ESIM_INVENTORY) $(ESIM_PLAYBOOK) --syntax-check
+	@echo "OK: playbook and role parse; nothing was contacted."
+## Usage: make esim-check
+
+esim-gates: ## NR7101: run every read gate on the unit (FREE — no card mutation, no code spent)
+	@test -n "$(HOST)" || { echo "Usage: make esim-gates HOST=<unit-ip>"; echo "Refusing to guess a default: a default address is a default unit."; exit 1; }
+	@echo "NOTE: installs the pinned bundle + gates script if absent (writes to the unit)."
+	@echo "      For a pure dry run that writes nothing: make esim-gates-dry-run HOST=$(HOST)"
+	@$(ESIM_RUN)
+## Usage: make esim-gates HOST=192.0.2.10
+
+esim-gates-dry-run: ## NR7101: read gates only, writes nothing (--check; needs the bundle already installed)
+	@test -n "$(HOST)" || { echo "Usage: make esim-gates-dry-run HOST=<unit-ip>"; exit 1; }
+	@echo "NOTE: --check writes nothing, so it cannot install the bundle. On a unit with"
+	@echo "      nothing installed the play says so and stops — that is the correct answer."
+	@$(ESIM_RUN) --check
+## Usage: make esim-gates-dry-run HOST=192.0.2.10
+
+esim-cold-reset: ## NR7101: gates INCLUDING the cold re-power (FREE — REQUIRED before any paid download)
+	@test -n "$(HOST)" || { echo "Usage: make esim-cold-reset HOST=<unit-ip>"; exit 1; }
+	@echo "NOTE: this re-powers the eUICC. It is a card-power event, not a profile"
+	@echo "      operation — no activation code is involved — but do not remove the card."
+	@$(ESIM_RUN) -e nr7101_esim_run_repower=true
+## Usage: make esim-cold-reset HOST=192.0.2.10
+
+esim-preflight: ## NR7101: the free SM-DP+ reachability + transport preflight (scripts/esim-preflight.py)
+	@test -n "$(HOST)" || { echo "Usage: make esim-preflight HOST=<unit-ip> [DP=rsp-3104.idemia.io]"; exit 1; }
+	@echo "NOTE: --collect-cold-reset re-powers the card. Pass COLLECT_COLD_RESET=0 to skip."
+	@python3 scripts/esim-preflight.py --host "$(HOST)" \
+		$(if $(DP),--dp $(DP),) \
+		--gates tools/nadanada/nr7101-esim-gates.sh \
+		--relay-path "$$PWD/tools/nadanada/esim-http-relay/relay.py" \
+		$(if $(filter 0,$(COLLECT_COLD_RESET)),,--collect-cold-reset)
+## Usage: make esim-preflight HOST=192.0.2.10 DP=rsp-3104.idemia.io
+
+esim-dp-reach: ## NR7101: prove the SM-DP+ answers from THIS host (FREE — any HTTP status passes)
+	@test -n "$(DP)" || { echo "Usage: make esim-dp-reach DP=rsp-3104.idemia.io [CA=tools/nadanada/gsma-ci-bundle.pem]"; exit 1; }
+	@printf 'DP %s -> HTTP ' "$(DP)"; \
+	code=$$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
+		--cacert "$(or $(CA),tools/nadanada/gsma-ci-bundle.pem)" "https://$(DP)/" 2>/dev/null); \
+	echo "$$code"; \
+	if [ "$$code" = "000" ]; then \
+		echo "FAIL: no HTTP status. TLS, CA chain or routing is wrong — a code would be wasted."; exit 1; \
+	fi; \
+	echo "PASS: any HTTP status proves TLS + routing. 403/405 from a production DP is normal."
+## Usage: make esim-dp-reach DP=rsp-3104.idemia.io
+
+esim-relay: ## NR7101: run lpac on the unit THROUGH the host-side relay (ARGS='chip info')
+	@test -n "$(HOST)" || { echo "Usage: make esim-relay HOST=<unit-ip> ARGS='chip info'"; exit 1; }
+	@echo "NOTE: the relay is HOST-side by design — a unit with no profile has no WAN,"
+	@echo "      so the SM-DP+ request must come from a machine that has one."
+	@NADANADA_ROUTER=root@$(HOST) \
+		NADANADA_CA_BUNDLE=tools/nadanada/gsma-ci-bundle.pem \
+		python3 tools/nadanada/esim-http-relay/relay.py -- $(ARGS)
+## Usage: make esim-relay HOST=192.0.2.10 ARGS='profile list'
+
+esim-bogus-proof: ## NR7101: prove the pre-BPP protocol end-to-end with a BOGUS id (FREE, expected to be Refused)
+	@test -n "$(HOST)" || { echo "Usage: make esim-bogus-proof HOST=<unit-ip>"; exit 1; }
+	@echo "This spends NOTHING: the matching ID is fabricated, so the DP refuses it."
+	@echo "Success is 'Refused' at the end. 'HTTP transport failed' means STOP."
+	@NADANADA_ROUTER=root@$(HOST) \
+		NADANADA_CA_BUNDLE=tools/nadanada/gsma-ci-bundle.pem \
+		python3 tools/nadanada/esim-http-relay/relay.py -- \
+		profile download -a 'LPA:1$$rsp-3104.idemia.io$$BOGUS-BOGUS-BOGUS-BOGUS'
+## Usage: make esim-bogus-proof HOST=192.0.2.10
+## The matching ID must stay bogus: the DP address is fixed and not a knob, so
+## this target cannot be pointed at a real code by accident. A real code passed
+## here would be consumed at the load stage.
+## Quoting is load-bearing: `$$` becomes a literal `$` for make, and the shell
+## single quotes stop it expanding that away to nothing. With double quotes the
+## activation code silently loses its `$` separators and lpac reports
+## activation_code "invalid" — a green-looking run that proved nothing.
+
+esim-tests: ## NR7101: the hardware-free test suites for the gates and the role
+	@python3 -m pytest tests/test_nr7101_esim_gates.py tests/test_nr7101_ansible_role.py -q
 
 ipk: ## Build conwrt ipk for OpenWrt
 	@$(SCRIPTS_DIR)/build_ipk.sh --output dist $(ARGS)
