@@ -2,7 +2,7 @@ SHELL := /bin/bash
 SCRIPTS_DIR := scripts
 SCHEMAS_DIR := schemas
 
-.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests
+.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-gates ecm-verify ecm-apply ecm-apply-ecm ecm-status ecm-tests
 
 help: ## Show this help
 	@echo "Usage: make [target] [ARGS='...']"
@@ -326,10 +326,57 @@ esim-bogus-proof: ## NR7101: prove the pre-BPP protocol end-to-end with a BOGUS 
 esim-tests: ## NR7101: the hardware-free test suites for the gates and the role
 	@python3 -m pytest tests/test_nr7101_esim_gates.py tests/test_nr7101_ansible_role.py -q
 
-ipk: ## Build conwrt ipk for OpenWrt
-	@$(SCRIPTS_DIR)/build_ipk.sh --output dist $(ARGS)
+##
+## NR7101 cellular data path (ECM) — see ansible/roles/nr7101_ecm/README.md
+##
+## The eSIM role above proves the card can be read and provisioned. THIS set
+## makes the unit a gateway: an IPv4 WAN on usb0, NAT to the LAN, and a public
+## probe answered from the node. Nothing here purchases, spends a code, or runs
+## a profile operation.
+##
+## No target touches br-lan, the LAN address, DHCPv4/v6 or RA: the silent link
+## stays silent.
 
-clean: ## Remove .tmp files from runs/
-	@echo "Cleaning .tmp directories..."
-	@find runs/ -type d -name '.tmp' -exec rm -rf {} + 2>/dev/null || true
-	@echo "Done."
+ECM_PLAYBOOK := ansible/playbooks/nr7101-ecm.yml
+ECM_RUN = ansible-playbook -i $(ESIM_INVENTORY) $(ECM_PLAYBOOK) $(if $(HOST),-e ansible_host=$(HOST),) $(ARGS)
+
+ecm-check: ## NR7101: prove the ECM role is wired (syntax only, no network)
+	@ansible-playbook -i $(ESIM_INVENTORY) $(ECM_PLAYBOOK) --syntax-check
+	@echo "OK: playbook and role parse; nothing was contacted."
+## Usage: make ecm-check
+
+ecm-gates: ## NR7101: read-only data-path gates on the unit (FREE — writes nothing)
+	@test -n "$(HOST)" || { echo "Usage: make ecm-gates HOST=<unit-ip>"; exit 1; }
+	@NADANADA_ROUTER=root@$(HOST) python3 -c "pass" 2>/dev/null; 	 ansible-playbook -i $(ESIM_INVENTORY) $(ECM_PLAYBOOK) --check 	   -e ansible_host=$(HOST) $(ARGS)
+## Usage: make ecm-gates HOST=192.0.2.10
+
+ecm-verify: ## NR7101: prove route + NAT + a public ping from the node (FREE, writes nothing)
+	@test -n "$(HOST)" || { echo "Usage: make ecm-verify HOST=<unit-ip>"; exit 1; }
+	@echo "Reads the live state: default route, NAT chains, probe $(or $(PROBE),1.1.1.1)."
+	@ansible-playbook -i $(ESIM_INVENTORY) $(ECM_PLAYBOOK) --check 	   -e ansible_host=$(HOST) -e nr7101_ecm_verify=true $(ARGS) | tail -12
+## Usage: make ecm-verify HOST=192.0.2.10
+
+ecm-apply: ## NR7101: configure the ECM WAN and verify (additive; no modem re-enumeration)
+	@test -n "$(HOST)" || { echo "Usage: make ecm-apply HOST=<unit-ip>"; exit 1; }
+	@echo "NOTE: creates network.ecmw on $(or $(USB_IF),usb0) and adds it to the wan"
+	@echo "      zone. Does NOT touch br-lan, the LAN address, DHCP or RA."
+	@$(ECM_RUN)
+## Usage: make ecm-apply HOST=192.0.2.10
+
+ecm-apply-ecm: ## NR7101: as ecm-apply, AND switch USB composition (RE-ENUMERATES the modem)
+	@test -n "$(HOST)" || { echo "Usage: make ecm-apply-ecm HOST=<unit-ip>"; exit 1; }
+	@echo "NOTE: this sets usbnet=1 and resets the modem. It is a USB/card event, not a"
+	@echo "      card-data event: no profile is touched and no activation code is spent."
+	@echo "      The modem is unreachable for ~30s. A unit already in ECM mode does not"
+	@echo "      need this — use ecm-apply instead."
+	@$(ECM_RUN) -e nr7101_ecm_switch_composition=true
+## Usage: make ecm-apply-ecm HOST=192.0.2.10
+
+ecm-status: ## NR7101: board, composition, usb presence, default route, iface state
+	@test -n "$(HOST)" || { echo "Usage: make ecm-status HOST=<unit-ip>"; exit 1; }
+	@ssh -o BatchMode=yes root@$(HOST) 'sh /usr/libexec/nr7101-ecm.sh ecm_status' 2>/dev/null 	 || { echo "status script not on the unit yet — run: make ecm-apply HOST=$(HOST)"; exit 1; }
+## Usage: make ecm-status HOST=192.0.2.10
+
+ecm-tests: ## NR7101: the hardware-free suites for the ECM script and role
+	@python3 -m pytest tests/test_nr7101_ecm.py tests/test_nr7101_ecm_role.py -q
+

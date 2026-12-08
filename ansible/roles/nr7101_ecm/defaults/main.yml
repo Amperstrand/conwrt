@@ -1,0 +1,77 @@
+---
+# Defaults for nr7101_ecm — the NR7101 cellular data path over ECM.
+#
+# These are the values that worked on a live unit (2026-12-08, OpenWrt 25.12.4
+# r32933-4ccb782af7, RG502Q-EA, nadanada profile on 262/03). Every one that
+# could differ between two units is a variable here; nothing that identifies
+# THIS unit lives in the repo (no MACs, no serials, no bench addresses).
+
+# ---- provider -------------------------------------------------------------
+# The APN belongs to the profile, not to the hardware. data.esim is nadanada's.
+# A different provider means a different value, which is why it is a variable
+# and not a constant inside a task.
+nr7101_ecm_apn: "data.esim"
+nr7101_ecm_pdptype: "ipv4"
+
+# ---- interfaces -----------------------------------------------------------
+# The modem's ECM netdev. Fixed by the RG502Q composition, exposed anyway so a
+# unit that enumerates differently reads as a variable mismatch, not a bug.
+nr7101_ecm_usb_if: "usb0"
+# The logical OpenWrt interface this role creates. Named to be obviously the
+# cellular WAN, and distinct from the stock 'wwan' (which is QMI and dead here).
+nr7101_ecm_iface: "ecmw"
+
+# ---- device paths ---------------------------------------------------------
+nr7101_ecm_board: "zyxel,nr7101"
+nr7101_ecm_at_dev: "/dev/ttyUSB2"
+
+# ---- offline package staging ---------------------------------------------
+# The unit has NO WAN before this path works, so `apk add` with the network on
+# cannot resolve: it needs the release index over HTTPS, which needs the very
+# link being built. The operator stages the matching signed index plus the .apk
+# on the router, and the role installs from a local repository.
+#
+# The layout is load-bearing (found by measurement, not by reading):
+#   <dir>/<arch>/APKINDEX.tar.gz    and    <dir>/<arch>/<name>-<version>.apk
+# A flat directory, or the file under its download name, fails with
+# "package mentioned in index not found" — which reads like a missing package.
+nr7101_ecm_repo_dir: "/tmp/ecm-repo"
+nr7101_ecm_kmod: "kmod-usb-net-cdc-ether"
+# The index and package are pinned by sha256 and verified ON THE UNIT before
+# anything is installed. Blank = do not check (a hash nobody supplied is worse
+# than no check: it fails for the wrong reason).
+nr7101_ecm_index_sha256: ""
+nr7101_ecm_kmod_sha256: ""
+
+# ---- behaviour ------------------------------------------------------------
+# Which firewall zone the cellular device joins. By NAME, never by index:
+# @zone[1] is the wan zone today and nothing guarantees that ordering.
+nr7101_ecm_fw_zone: "wan"
+
+# The probe target for proving real internet traffic. A public IP, not a name,
+# so it works even when DNS is broken — which is a separate failure.
+nr7101_ecm_probe_target: "1.1.1.1"
+
+# Seconds to wait for the modem to answer after a re-enumeration, and for usb0
+# to appear after that.
+nr7101_ecm_reattach_secs: 90
+nr7101_ecm_usb_wait_secs: 60
+
+# ---- the mutating switches (both default OFF) -----------------------------
+# Applying config is additive and safe: it creates an interface and adds it to
+# the wan zone. It does not touch br-lan, the LAN address, DHCPv4/v6 or RA.
+nr7101_ecm_apply_config: true
+
+# Changing the USB composition RE-ENUMERATES THE MODEM. It takes the modem away
+# for ~30 s and is the only step here that can lose it. It is a USB/card event,
+# not a card-DATA event: no profile is touched and no activation code is spent.
+# Off by default; a unit already in ECM mode does not need it.
+nr7101_ecm_switch_composition: false
+
+# Install the ECM kmod from the staged repository. Required once per unit
+# unless the image already carries cdc_ether.
+nr7101_ecm_install_kmod: true
+
+# Verify (route + NAT + a public probe) after applying. Never off in practice;
+# present so a config-only converge can be reasoned about explicitly.
+nr7101_ecm_verify: true

@@ -1,0 +1,275 @@
+---
+# nr7101_ecm — the NR7101 cellular data path over ECM (usbnet=1).
+#
+# WHAT THIS DOES
+# Brings up a working cellular WAN on an NR7101 whose eSIM already holds an
+# enabled profile, and PROVES it: default route via usb0, live NAT covering the
+# device, and a public ping answered from the node itself.
+#
+# THE MODEL: this role owns no gate logic. Every sequence lives in
+# tools/nadanada/nr7101-ecm.sh, which has hardware-free tests
+# (tests/test_nr7101_ecm.py). This file transfers that script, runs it, and
+# asserts on its exit status. Two copies of a gate is how they drift, and the
+# copy in a role has no test.
+#
+# WHAT IT DELIBERATELY DOES NOT TOUCH
+# br-lan, the LAN address, DHCPv4/DHCPv6, RA. The silent link is the point of
+# this unit; a data path that starts competing for clients is worse than no data
+# path. Additive only: a new logical interface, and one zone membership.
+#
+# NO ACTIVATION CODE, NO PROFILE OPERATION, NO PURCHASE. This is transport.
+
+- name: Gate — the unit is the species this role supports
+  ansible.builtin.raw: cat /tmp/sysinfo/board_name
+  register: _ecm_board
+  changed_when: false
+  check_mode: false
+  failed_when: >-
+    (_ecm_board.stdout | trim) != nr7101_ecm_board
+  ignore_errors: false
+
+- name: Record the firmware the role runs against (provenance for the evidence)
+  ansible.builtin.raw: . /etc/openwrt_release; echo "$DISTRIB_DESCRIPTION"
+  register: _ecm_rel
+  changed_when: false
+  check_mode: false
+
+- name: Report the runtime identity
+  ansible.builtin.debug:
+    msg: "nr7101_ecm on {{ _ecm_board.stdout | trim }}, {{ _ecm_rel.stdout | trim }}"
+
+# ---------------------------------------------------------------------------
+# Stage the gate script. `raw` with a large payload as stdin hangs (a
+# line-oriented channel has no framing for arbitrary bytes), and
+# ansible.builtin.copy fails because dropbear ships no sftp-server. A host-side
+# `scp -O` is the shape that works: -O forces the legacy protocol dropbear does
+# support.
+# ---------------------------------------------------------------------------
+- name: Deliver the gate script to the unit
+  ansible.builtin.command:
+    argv:
+      - scp
+      - -O
+      - -q
+      - "{{ playbook_dir }}/../../tools/nadanada/nr7101-ecm.sh"
+      - "{{ ansible_user | default('root') }}@{{ ansible_host }}:/usr/libexec/nr7101-ecm.sh"
+  delegate_to: localhost
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: The transferred script parses on the unit (a mangled transfer fails here, not mid-run)
+  ansible.builtin.raw: sh -n /usr/libexec/nr7101-ecm.sh && echo PARSE_OK
+  register: _ecm_parse
+  changed_when: false
+  check_mode: false
+  failed_when: "'PARSE_OK' not in _ecm_parse.stdout"
+  when: not ansible_check_mode
+
+# ---------------------------------------------------------------------------
+# Read-only gates. Every one of these is a condition that silently blocks the
+# bring-up, checked before anything is written.
+# ---------------------------------------------------------------------------
+- name: Gate — board, clean UCI, and an enabled eSIM profile
+  ansible.builtin.raw: >-
+    sh /usr/libexec/nr7101-ecm.sh ecm_gates
+  register: _ecm_gates
+  changed_when: false
+  check_mode: false
+  failed_when: _ecm_gates.rc != 0
+  when: not ansible_check_mode
+
+- name: Report the gate verdict
+  ansible.builtin.debug:
+    msg: "{{ _ecm_gates.stdout_lines | default([]) }}"
+  when: not ansible_check_mode
+
+# ---------------------------------------------------------------------------
+# Optional, and off by default: the kmod. Separate from the config work because
+# it needs staged packages and a unit with no WAN cannot fetch them.
+#
+# Verify the staged files ON THE UNIT before installing: a sha256 on the
+# controller says nothing about what arrived, and a truncated .apk can still
+# unpack.
+# ---------------------------------------------------------------------------
+# The module is normally already installed after the first converge, and an
+# installed module needs no staging. Requiring a staged .apk on every run turns
+# an idempotent role into one that fails on the second run — which is exactly
+# what happened here. So: ask the unit whether cdc_ether is loaded, and only
+# demand staging when it is not.
+- name: Is the ECM module already loaded?
+  ansible.builtin.raw: lsmod | grep -q '^cdc_ether' && echo LOADED || echo MISSING
+  register: _ecm_kmod_loaded
+  changed_when: false
+  check_mode: false
+  when:
+    - nr7101_ecm_install_kmod | bool
+
+- name: Check the staged repository is present (only when the module is missing)
+  ansible.builtin.raw: >-
+    ls -1 {{ nr7101_ecm_repo_dir }}/$(apk --print-arch)/ 2>/dev/null | tr '\n' ' '
+  register: _ecm_staged
+  changed_when: false
+  check_mode: false
+  when:
+    - nr7101_ecm_install_kmod | bool
+    - "'LOADED' not in _ecm_kmod_loaded.stdout"
+    - not ansible_check_mode
+
+- name: Refuse a staged repository that cannot satisfy the layout apk v3 needs
+  ansible.builtin.assert:
+    that:
+      - "'APKINDEX.tar.gz' in _ecm_staged.stdout"
+      - "'.apk' in _ecm_staged.stdout"
+    fail_msg: >-
+      The staged repository at {{ nr7101_ecm_repo_dir }}/<arch>/ is missing
+      APKINDEX.tar.gz or a .apk. apk v3 wants <dir>/<arch>/APKINDEX.tar.gz and
+      <dir>/<arch>/<name>-<version>.apk — a flat directory fails with "package
+      mentioned in index not found", which reads like a missing package.
+    quiet: true
+  when:
+    - nr7101_ecm_install_kmod | bool
+    - "'LOADED' not in _ecm_kmod_loaded.stdout"
+    - not ansible_check_mode
+
+- name: Verify the staged package hashes on the unit (when pinned)
+  ansible.builtin.raw: |
+    set -e
+    cd {{ nr7101_ecm_repo_dir }}/$(apk --print-arch)
+    {% if nr7101_ecm_index_sha256 %}
+    echo "{{ nr7101_ecm_index_sha256 }}  APKINDEX.tar.gz" | sha256sum -c -
+    {% endif %}
+    {% if nr7101_ecm_kmod_sha256 %}
+    echo "{{ nr7101_ecm_kmod_sha256 }}  {{ nr7101_ecm_kmod }}-"*.apk | sha256sum -c -
+    {% endif %}
+    echo HASH_OK
+  register: _ecm_hash
+  changed_when: false
+  check_mode: false
+  failed_when: "'HASH_OK' not in _ecm_hash.stdout"
+  when:
+    - nr7101_ecm_install_kmod | bool
+    - "'LOADED' not in _ecm_kmod_loaded.stdout"
+    - (nr7101_ecm_index_sha256 | length > 0) or (nr7101_ecm_kmod_sha256 | length > 0)
+    - not ansible_check_mode
+
+- name: Install the ECM kernel module from the staged repository
+  ansible.builtin.raw: >-
+    ECM_REPO_DIR={{ nr7101_ecm_repo_dir }} ECM_KMOD={{ nr7101_ecm_kmod }}
+    sh /usr/libexec/nr7101-ecm.sh ecm_install_kmod
+  register: _ecm_kmod
+  changed_when: "'PASS' in _ecm_kmod.stdout"
+  failed_when: _ecm_kmod.rc != 0
+  when:
+    - nr7101_ecm_install_kmod | bool
+    - "'LOADED' not in _ecm_kmod_loaded.stdout"
+    - not ansible_check_mode
+
+# ---------------------------------------------------------------------------
+# Configuration. Guarded so --check never writes; the read gates above still
+# run under --check because they are check_mode: false.
+# ---------------------------------------------------------------------------
+- name: Configure the cellular WAN interface (readback-verified)
+  ansible.builtin.raw: >-
+    IFACE={{ nr7101_ecm_iface }} USB_IF={{ nr7101_ecm_usb_if }}
+    ECM_REPO_DIR={{ nr7101_ecm_repo_dir }} ECM_KMOD={{ nr7101_ecm_kmod }}
+    FW_ZONE_NAME={{ nr7101_ecm_fw_zone }}
+    sh /usr/libexec/nr7101-ecm.sh ecm_config_uci
+  register: _ecm_uci
+  changed_when: "'PASS ' in _ecm_uci.stdout"
+  failed_when: _ecm_uci.rc != 0
+  when:
+    - nr7101_ecm_apply_config | bool
+    - not ansible_check_mode
+
+- name: Commit the network configuration
+  ansible.builtin.raw: uci commit network && echo COMMITTED
+  register: _ecm_commit_net
+  # A commit with nothing to commit is not a change.
+  changed_when: "'PASS ' in _ecm_uci.stdout"
+  failed_when: "'COMMITTED' not in _ecm_commit_net.stdout"
+  when:
+    - nr7101_ecm_apply_config | bool
+    - not ansible_check_mode
+
+- name: Add the device to the wan firewall zone, by NAME
+  ansible.builtin.raw: >-
+    IFACE={{ nr7101_ecm_iface }}
+    FW_ZONE_NAME={{ nr7101_ecm_fw_zone }}
+    sh /usr/libexec/nr7101-ecm.sh ecm_config_firewall
+  register: _ecm_fw
+  changed_when: "'PASS ' in _ecm_fw.stdout"
+  failed_when: _ecm_fw.rc != 0
+  when:
+    - nr7101_ecm_apply_config | bool
+    - not ansible_check_mode
+
+- name: Commit the firewall configuration
+  ansible.builtin.raw: uci commit firewall && echo COMMITTED
+  register: _ecm_commit_fw
+  changed_when: "'PASS ' in _ecm_fw.stdout"
+  failed_when: "'COMMITTED' not in _ecm_commit_fw.stdout"
+  when:
+    - nr7101_ecm_apply_config | bool
+    - not ansible_check_mode
+
+# ---------------------------------------------------------------------------
+# The modem re-enumeration. Opt-in (defaults: false) because it is the only
+# step that can take the modem away; a unit already in ECM mode never needs it.
+# ---------------------------------------------------------------------------
+- name: Switch the USB composition to ECM and re-enumerate the modem
+  ansible.builtin.raw: >-
+    AT_DEV={{ nr7101_ecm_at_dev }} APN={{ nr7101_ecm_apn }}
+    USB_IF={{ nr7101_ecm_usb_if }}
+    REATTACH_SECS={{ nr7101_ecm_reattach_secs }}
+    USB_WAIT_SECS={{ nr7101_ecm_usb_wait_secs }}
+    sh /usr/libexec/nr7101-ecm.sh ecm_composition_set 1
+  register: _ecm_comp
+  changed_when: "'PASS ' in _ecm_comp.stdout"
+  failed_when: _ecm_comp.rc != 0
+  when:
+    - nr7101_ecm_switch_composition | bool
+    - not ansible_check_mode
+
+- name: Bring the interface up and make sure the route actually landed
+  ansible.builtin.raw: >-
+    IFACE={{ nr7101_ecm_iface }} USB_IF={{ nr7101_ecm_usb_if }}
+    sh /usr/libexec/nr7101-ecm.sh ecm_bringup
+  register: _ecm_up
+  changed_when: "'PASS ' in _ecm_up.stdout"
+  failed_when: _ecm_up.rc != 0
+  when:
+    - nr7101_ecm_apply_config | bool
+    - not ansible_check_mode
+
+# ---------------------------------------------------------------------------
+# Verification — read from the node, never from the task that made the change.
+# The PLAY RECAP is the role reporting on itself; this is the evidence.
+# ---------------------------------------------------------------------------
+- name: Verify — default route, live NAT, and a public probe from the node
+  ansible.builtin.raw: >-
+    USB_IF={{ nr7101_ecm_usb_if }} PROBE_TARGET={{ nr7101_ecm_probe_target }}
+    sh /usr/libexec/nr7101-ecm.sh ecm_verify
+  register: _ecm_verify
+  changed_when: false
+  check_mode: false
+  failed_when: _ecm_verify.rc != 0
+  when:
+    - nr7101_ecm_verify | bool
+    - not ansible_check_mode
+
+- name: Report the evidence read from the node
+  ansible.builtin.debug:
+    msg: "{{ _ecm_verify.stdout_lines | default([]) }}"
+  when:
+    - nr7101_ecm_verify | bool
+    - not ansible_check_mode
+
+- name: What --check could not verify
+  ansible.builtin.debug:
+    msg:
+      - "--check ran the read-only gates against the live unit and wrote nothing."
+      - "It cannot preview the mutators: the interface creation, the zone"
+      - "membership, the kmod install and the modem re-enumeration all need"
+      - "to actually run. On a bare unit this reports the absence correctly"
+      - "and stops, which is the right answer."
+  when: ansible_check_mode

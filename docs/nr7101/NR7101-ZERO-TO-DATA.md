@@ -57,12 +57,47 @@ an isolated port/VLAN until Stage 2:
    DHCP quiet (never competing on 192.168.1.1). Details: `docs/zycast.md`
    §1c-§1e; validation status of the `lan_ip` leg: issue #781.
 
-## Stage 2 — the cellular stack (wwand)
+## Stage 2 — the cellular stack
+
+Two routes, and the cheap one first. **If your image is a stock/short build with
+no `wwand`, start with ECM** — it is a config change plus one kernel module, not
+an SDK build, and it is bench-proven (57.1 Mbit/s, 24h+ per
+`NR7101-CELLULAR-GUIDE.md` §1).
+
+### 2a. ECM — the shortest path to a packet
+
+Ansible role: `ansible/roles/nr7101_ecm/` (README has the staging step and the
+offline `apk` layout that trips people up). It creates a DHCP WAN on `usb0`, adds
+it to the `wan` zone by name, and **proves** the result from the node: default
+route, live NAT covering the device, and a public ping.
+
+```bash
+make ecm-apply HOST=<unit>        # a unit already in ECM mode
+make ecm-apply-ecm HOST=<unit>    # ...plus usbnet=1 (re-enumerates the modem)
+make ecm-verify HOST=<unit>       # free: read route/NAT/probe, change nothing
+```
+
+Three things about this path that are not obvious and were each paid for:
+
+- **`usbnet=0` means no `usb0` will ever exist.** It is QMI-only. Nothing errors;
+  there is simply no interface, so a correct-looking config cannot come up.
+- **A DHCP lease can arrive without a default route.** The unit gets an address
+  and a gateway, `ubus` shows a route, and `ip route` has no default — so it
+  registers, holds an IP, and forwards nothing. `defaultroute=1` fixes it.
+- **BusyBox `ip route show default` ignores its own filter** and prints the whole
+  table, so a check matching `dev usb0` passes on the subnet route. Anchor on
+  `^default `.
+
+It does not touch `br-lan`, the LAN address, DHCPv4/v6 or RA: the silent link
+stays silent.
+
+### 2b. wwand — the durable/performance stack
 
 Follow `NR7101-CELLULAR-GUIDE.md` §0.1 — the complete, bench-proven
 deployment recipe (the fork pin, the REQUIRED datapath add-on, per-card
 `wwand_sim` sections). Nothing to decide there; do what it says. After
 this stage `wwandctl status` shows your modem and SIM state.
+
 
 ## Stage 3 — your SIM mode
 

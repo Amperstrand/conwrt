@@ -1,0 +1,44 @@
+---
+# NR7101 cellular data path over ECM — bring-up and proof.
+#
+# This playbook is the whole on-ramp from "the eSIM holds an enabled profile"
+# to "the unit is a working IPv4 gateway with NAT", plus the evidence that it
+# actually works. It does not purchase, does not hold activation codes, and
+# does not run any profile operation.
+#
+# Everything it checks is a mistake this path actually made on live hardware:
+# a composition of `usbnet=0` that meant no usb0 could ever exist; a DHCP lease
+# that arrived without a default route; and a committed firewall zone change
+# that did not reach the live ruleset until a reload.
+#
+# Usage — prove the unit can carry traffic, changing nothing:
+#   ansible-playbook -i ansible/inventory/nr7101.yml \
+#     ansible/playbooks/nr7101-ecm.yml --check -e ansible_host=<unit>
+#
+# Usage — apply the configuration and verify:
+#   ansible-playbook -i ansible/inventory/nr7101.yml \
+#     ansible/playbooks/nr7101-ecm.yml -e ansible_host=<unit>
+#
+# Usage — a unit still in QMI-only mode, which needs one re-enumeration:
+#   ansible-playbook -i ansible/inventory/nr7101.yml \
+#     ansible/playbooks/nr7101-ecm.yml -e ansible_host=<unit> \
+#     -e nr7101_ecm_switch_composition=true
+#
+# The role is resolved relative to this file (ansible/playbooks/ ->
+# ansible/roles/), so no ansible.cfg or ANSIBLE_ROLES_PATH is needed.
+
+- name: NR7101 cellular data path over ECM
+  hosts: nr7101
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+
+  tasks:
+    # The role lives in ansible/roles/, this file in ansible/playbooks/, and
+    # the repo has no ansible.cfg. A bare name resolves only through
+    # ANSIBLE_ROLES_PATH, so `roles: [nr7101_ecm]` fails with "the role
+    # 'nr7101_ecm' was not found" — the same trap nr7101-esim.yml records.
+    # The path is relative to this file.
+    - name: Apply the ECM data-path role
+      ansible.builtin.include_role:
+        name: "{{ playbook_dir }}/../roles/nr7101_ecm"
