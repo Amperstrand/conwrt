@@ -184,6 +184,12 @@ purchased profile:
 | Optional direct path | conwrt-bench `tools/build-openssl-libcurl-mipsel.sh` | hardware-proven | an OpenSSL-backed `libcurl.so.4` (deployed via `LD_LIBRARY_PATH`, reversible) re-opens on-router verified TLS to production SM-DP+ |
 | Purchase tooling | conwrt-bench `tools/nadanada-buy.py` | live (Lightning, 43 s to paid) | the vendor's public OpenAPI → checkout → bolt11 QR → poll → activation code |
 
+> *2026-12-07: the relay, the CA bundle and the purchase tool named above are
+> public in conwrt since 2026-12-01 (`93e514e2`) — `tools/nadanada/esim-http-relay/relay.py`,
+> `tools/nadanada/gsma-ci-bundle.pem`, `tools/nadanada/nadanada-buy.py` — with the
+> gates and the provisioner beside them. The conwrt-bench paths are where they
+> were run that night.*
+
 Species-level operational rules from that campaign (all live-paid-for;
 unit-level evidence lives in the operator's private bench repo):
 
@@ -199,8 +205,16 @@ unit-level evidence lives in the operator's private bench repo):
 3. **The eUICC channel-wedge (SW=6A81)** — leaked logical channels from
    sessions that died after their MANAGE CHANNEL open (AT-timeout'd, starved
    or killed) block both the AT and QMI paths and survive warm reboots.
+   Two leaks and every open answers `6A81`; **one leak is quieter** — the
+   open still succeeds, one id higher, and the ISD-R SELECT on the new
+   channel answers `6999`, because the applet takes one channel
+   (2026-12-07, AT path).
    Recovery: close each leaked channel on the basic channel
-   (`AT+CSIM=10,"0070800NN00"`, 2026-12-04) or the SIM slot toggle (slot 2 → 45 s →
+   (`AT+CSIM=10,"0070800NN00"`, 2026-12-04); for a channel that QMI-UIM
+   opened, through the same door —
+   `uqmi --uim-channel-close --uim-slot=<slot> --uim-channel-id=<id>`
+   (2026-12-07; on a wwand unit only inside a window); or the SIM slot
+   toggle (slot 2 → 45 s →
    slot 1; the card cold re-powers and re-registers in ~60 s).
 4. **`lpac notification process` needs `-r` to REMOVE** — without it the PIR
    is delivered (204) but stays on the card's queue forever (upstream design
@@ -217,6 +231,17 @@ loop secure-channel-class commands, one-shot provisioning discipline,
 sacrificial SIM for anything soak/fault-injection shaped.
 
 ## Reproduction runbook
+
+> *2026-12-07: this runbook is the record of the first install. Its pcscd +
+> ifd-modemifd + `ssh://` steps (2, 3, 4 and 6) are the 24.10-era path; on
+> 25.12.x use what the rest of this playbook does — lpac on the unit with
+> `at_csim`, one command at a time through
+> `tools/nadanada/esim-http-relay/relay.py` or the whole download through
+> `tools/nadanada/nadanada-provision-lpac.sh`
+> (`docs/nr7101/NADANADA-NR7101-PLAYBOOK.md`), and on a unit that runs
+> wwand a `tools/nadanada/wwand-window.sh` window around every card
+> session. Those tools did delete → notice → download end to end on
+> 2026-12-07, on a free profile.*
 
 1. **OpenWrt on the NR7101** — use conwrt's own flow:
    `recipes/zyxel/nr7101/` + `docs/NR7101-FLEET.md` (flash, network, modem
@@ -309,12 +334,17 @@ bench-gap audit.
 ## Reading order for a newcomer
 
 1. This playbook.
-2. Amperstrand/ifd-modemifd `README.md` — v4.0 evidence table + "Modem
+2. **`docs/nr7101/REPLICATOR-NOTES.md`** — the field notes from an install done
+   on a *different* unit by someone who had not done one before. Read this
+   second: it collects the wrong turns (relay side, gate traps, the unexplained
+   `6985`) that the playbook, written from the successful path, does not make
+   visible.
+3. Amperstrand/ifd-modemifd `README.md` — v4.0 evidence table + "Modem
    findings baked into the driver" (basic-channel A4/B0 filter, CSIM pacing,
    CGLA swallow — these will save you days).
-3. Amperstrand/silentlink-lib `README.md` + `PROJECT_WRITEUP.md`.
-4. conwrt `docs/NR7101-FLEET.md` + `recipes/zyxel/nr7101/notes.md`.
-5. ccid-firmware-rs `AGENTS.md` — the card-safety doctrine, before any
+4. Amperstrand/silentlink-lib `README.md` + `PROJECT_WRITEUP.md`.
+5. conwrt `docs/NR7101-FLEET.md` + `recipes/zyxel/nr7101/notes.md`.
+6. ccid-firmware-rs `AGENTS.md` — the card-safety doctrine, before any
    hardware session.
 
 ## The current-flow runbook (2026-11-30 — everything needed, public-only)
@@ -417,9 +447,10 @@ POST /esim/purchase → bolt11 → pay → POST /esim/complete.
 ### 3. The download (the split transport)
 
 APDU on-router + HTTP relayed to an interneted host (`LPAC_HTTP=stdio`);
-the host relay does TLS against the GSMA RSP2 Root CI1 (pin the SPKI or
-use the CA bundle — the default system store CANNOT verify the SM-DP+
-chain).
+the host relay does TLS against the GSMA RSP2 Root CI1 — `relay.py` verifies
+the chain and the host name against the bundled `tools/nadanada/gsma-ci-bundle.pem`
+and pins no SPKI (2026-12-07 wording) — and the default system store CANNOT
+verify the SM-DP+ chain.
 
 ```sh
 lpac profile download -s <smdp> -m <matching-id> -i <imei>
@@ -455,9 +486,19 @@ reboot                            # the enable leaves the modem's USIM session s
    captured (the reader competed for the same port), so the recovery is known
    by what followed, not by a `9000`. `AT+CCHC=<n>` is the same close in AT
    form where the modem has it; on this modem `AT+CCHO`/`AT+CCHC` are
-   disabled (2026-10-24). **Close only the ids lpac opened** (they are in
-   that run's `[APDU]` trace): a channel someone else holds is not yours to
-   close.
+    disabled (2026-10-24). **Close only the ids lpac opened** (they are in
+    that run's `[APDU]` trace): a channel someone else holds is not yours to
+    close.
+   The same rung for a channel that QMI-UIM opened, through the door that
+   opened it (2026-12-07): `uqmi -t 8000 -d /dev/cdc-wdm0
+   --uim-channel-close --uim-slot=1 --uim-channel-id=2`, on a wwand unit
+   only inside a window. The gate `gate_slot_identity` had opened channel 2
+   and returned on a false FAIL without closing it; every session after was
+   given channel 3 and its ISD-R SELECT answered `6999`. The close returned
+   0, and the next session was back on channel 2 with code 0. **One leak is
+   quieter than two**: the open still succeeds, one id higher; the `6999` on
+   the SELECT is its signature. (conwrt #1021 makes the gate close its
+   channel on every path.)
 2. `wwandctl reattach` — QMI detach/re-attach (no full reset)
 3. Router `reboot` — clears the modem's UIM state, NOT the card's channel state
 4. **The SIM slot toggle** — the full recovery: `uci set

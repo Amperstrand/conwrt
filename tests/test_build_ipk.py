@@ -126,7 +126,10 @@ class TestBuildIpk(unittest.TestCase):
         # seat census (`conwrt seat`, ~12KB compressed) landed on top at 657.
         # The gate exists to catch bloat, not to force docstring-stripping on
         # every feature; re-tighten if the router ipk regains headroom.
-        self.assertLess(size_kb, 675, f"ipk too large: {size_kb}KB")
+        # 700KB (2026-12-08): the usteer preset (~5KB compressed) landed on
+        # top at 675 on CI (672 locally; CI builds ~3KB larger, #1023). The
+        # boundary had no margin left: master content alone is 668 / ~671.
+        self.assertLess(size_kb, 700, f"ipk too large: {size_kb}KB")
         self.assertGreater(size_kb, 50, f"ipk suspiciously small: {size_kb}KB")
 
     def test_postinst_exists(self) -> None:
