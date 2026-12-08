@@ -468,10 +468,18 @@ class Router:
     """The remote command surface, one method per command, so tests can stand in
     for the router without any network (`run` is injectable: run(cmd, stdin) -> (rc, out))."""
 
-    def __init__(self, addr: str = ERX, run=None, sleep=time.sleep) -> None:
+    def __init__(self, addr: str = ERX, run=None, sleep=time.sleep, wan: str | None = None) -> None:
         self.addr = addr
         self.run = run or self._ssh
         self.sleep = sleep
+        self.wan = wan  # --wan: the interface internet leaves by, when network.wan.device is not it
+
+    def clock(self) -> int:
+        """The router's idea of now, in seconds since the epoch (for absolute-time rules)."""
+        rc, out = self.sh("date +%s")
+        if rc or not re.fullmatch(r"\d+", out.strip()):
+            raise ScheduleError(f"cannot read the router clock: {out.strip()!r}")
+        return int(out.strip())
 
     def _ssh(self, cmd: str, stdin: str | None) -> tuple[int, str]:
         try:
@@ -500,9 +508,15 @@ class Router:
         return out.strip()
 
     def wan_device(self) -> str:
+        if self.wan:
+            return self.wan
         rc, out = self.sh("uci -q get network.wan.device")
         if rc or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", out.strip()):
-            raise ScheduleError(f"cannot resolve network.wan.device on the router: {out.strip()!r}")
+            raise ScheduleError(
+                "cannot resolve network.wan.device on the router"
+                f" ({out.strip() or 'not set'!r}): an AP or mesh node has no WAN interface, and on a router with a"
+                " differently named uplink the rules would never match — give --wan IFNAME"
+            )
         return out.strip()
 
     def mac_for(self, name: str) -> str | None:
@@ -942,6 +956,11 @@ def build_parser() -> argparse.ArgumentParser:
         prog="erx_device_schedule", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     p.add_argument("--router", default=os.environ.get("ERX_SSH", ERX), help=f"ssh target of the router (default {ERX})")
+    p.add_argument(
+        "--wan",
+        default=os.environ.get("ERX_WAN"),
+        help="the WAN interface the rules match on (default: the router's network.wan.device)",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def add(name: str, help_: str, *parents: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -982,7 +1001,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    rt = Router(args.router)
+    rt = Router(args.router, wan=args.wan or None)
     try:
         if args.cmd == "set":
             return cmd_set(args, rt)

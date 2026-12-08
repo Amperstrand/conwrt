@@ -640,6 +640,44 @@ class TestSetClear:
         with pytest.raises(sched.ScheduleError, match="--device NAME or --all"):
             sched.cmd_clear(args("clear"), fake.rt, log=quiet)
 
+    def test_wan_override_skips_the_routers_own_setting(self, fake):
+        f = FakeRouter(wan="")
+        f.rt = sched.Router(run=f.run, sleep=lambda s: None, wan="wwan0")
+        assert f.rt.wan_device() == "wwan0"
+        assert not any("network.wan.device" in c for c in f.calls)
+
+    def test_a_router_without_a_wan_interface_is_told_what_to_do(self):
+        f = FakeRouter(wan="")
+        rt = sched.Router(run=f.run, sleep=lambda s: None)
+        with pytest.raises(sched.ScheduleError, match=r"network\.wan\.device.*--wan IFNAME"):
+            rt.wan_device()
+
+    def test_the_clock_is_read_in_seconds_since_the_epoch(self, fake):
+        fake.hook = lambda cmd, stdin: (0, "1796517000\n") if cmd == "date +%s" else None
+        assert fake.rt.clock() == 1796517000
+
+    def test_an_unreadable_clock_is_an_error(self, fake):
+        fake.hook = lambda cmd, stdin: (0, "Mon Dec  8 05:10:00 UTC 2026\n") if cmd == "date +%s" else None
+        with pytest.raises(sched.ScheduleError, match="router clock"):
+            fake.rt.clock()
+
+    @pytest.mark.parametrize("argv, env", ((["--router", "root@192.0.2.1", "--wan", "wwan0", "status"], None), (["status"], "wwan0")))
+    def test_the_cli_takes_the_wan_from_the_option_or_the_environment(self, monkeypatch, argv, env):
+        seen = {}
+        real = sched.Router
+
+        def make(addr, run=None, sleep=None, wan=None):  # a router where every command fails
+            seen.update(addr=addr, wan=wan)
+            return real(addr, run=lambda cmd, stdin=None: (1, ""), sleep=lambda s: None, wan=wan)
+
+        monkeypatch.setattr(sched, "Router", make)
+        monkeypatch.delenv("ERX_WAN", raising=False)
+        if env:
+            monkeypatch.setenv("ERX_WAN", env)
+        assert sched.main(argv) == 1  # nothing reachable: an error, never "nothing to do"
+        assert seen == {"addr": "root@192.0.2.1" if argv[0] == "--router" else sched.ERX, "wan": "wwan0"}
+        assert "--wan" in sched.build_parser().format_help()
+
     def test_clear_with_nothing_scheduled_is_a_noop(self, fake):
         assert sched.cmd_clear(args("clear", "--all"), fake.rt, log=quiet) == 0
         assert fake.reloads == 0
