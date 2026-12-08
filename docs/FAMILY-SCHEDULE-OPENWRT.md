@@ -114,39 +114,57 @@ fixed in firewall4/ucode in 2022 (forum 123964, openwrt/openwrt#9923).
 | gateway (WAN + LAN) | forwarded by the router | `inet` family, `forward` hook (priority below fw4's) |
 | dumb AP / mesh node (one arm, a bridge) | switched by the bridge between ports | **`bridge` family**, `forward` hook; the `inet` forward hook sees none of it |
 
-The bridge family is not new: it is how you filter on a Linux bridge. What
-matters for a schedule is that it also takes time matches. *Measured* 2026-12-08
-(IPQ4019 AP, OpenWrt 25.12.6, kernel 6.12.112, nftables 1.1.6): `nft -c` accepts
-this (the example client's address is cut down to its OUI here):
+The tool has a mode for each: `--mode router|bridge`, default auto (where a
+schedule already exists; else router when the box has a WAN interface, bridge when
+it has none). Bridge mode writes a whole ruleset instead of a firewall4 include:
 
 ```
+destroy table bridge device_schedule
 table bridge device_schedule {
   chain device_schedule_bridge_forward {
     type filter hook forward priority -1; policy accept;
-    ether saddr 02:00:00:xx:xx:xx meta day { Monday, Friday } meta hour "20:00:00"-"22:59:59" counter drop
-    ether daddr 02:00:00:xx:xx:xx counter drop
+    ether saddr 02:00:00:xx:xx:xx meta hour "20:00:00"-"22:59:59" counter drop comment "!sched: kid-pc to-wan"
+    ether daddr 02:00:00:xx:xx:xx meta hour "20:00:00"-"22:59:59" counter drop comment "!sched: kid-pc from-wan"
   }
 }
 ```
 
-Three consequences for an AP:
+*Measured* 2026-12-08 — in network-namespace sandboxes on a Linux 7.0 host with
+nftables 1.0.9, and read-only on the mesh portal (IPQ4019 AP, OpenWrt 25.12.6,
+kernel 6.12.112, nftables 1.1.6, which already runs a `table bridge mesh11s`):
 
+- A bridge `forward` rule on `ether saddr` / `ether daddr` **cuts a running flow
+  at once, in both directions**, with no conntrack involved; `meta hour`,
+  `meta day` and `meta time` match there as they do in the inet family.
 - firewall4 includes `/etc/nftables.d/*.nft` **inside** `table inet fw4`, so a
-  bridge table cannot ride in that directory. It needs its own file, loaded with
-  `nft -f`, and something that loads it again at boot (an init script). A
-  firewall4 reload does not flush other tables, so it survives LuCI changes.
-- `reject` exists in the bridge family too (`nft -c` accepts it), but it is a
-  separate kernel module on the device and `nft -c` only checks in userspace:
-  a load test with a throwaway table is what proves it. Without it the rule is
-  a silent `drop`, and a blocked client sees timeouts instead of "no route".
-- The bridge `forward` hook only sees frames passed between ports. Frames to or
-  from the AP's own address take the bridge `input`/`output` paths instead, so
-  these rules cannot cut the AP's own management access.
+  bridge table cannot ride in that directory. The ruleset lives in its own file
+  (`/etc/device-schedule-bridge.nft`), is loaded with `nft -f` (all or nothing),
+  and `/etc/init.d/device-schedule` loads it again at boot. It survives a firewall
+  reload: fw4's render begins with `flush table inet fw4`, not `flush ruleset`.
+- **`drop`, not `reject`.** The host kernel refused a bridge-family `reject` at
+  load time ("Could not process rule: Operation not supported") although `nft -c`
+  had accepted it: the check runs in userspace and never asks the kernel. A
+  blocked client therefore sees timeouts, not "no route".
+- For the same reason the tool **proves the kernel first**: a throwaway bridge
+  table is loaded and removed before anything is written, and on a box without
+  bridge-family nftables (`kmod-nft-bridge`) it refuses with nothing changed.
+- **No deadman on the bridge path.** The bridge `forward` hook only sees frames
+  passed between ports; frames to or from the AP's own address take the bridge
+  `input`/`output` paths, so these rules cannot cut the AP's own management
+  access, and a failed `nft -f` changes nothing. Router mode keeps its deadman: a
+  bad include there is loaded by the same `fw4 reload` that owns the house's DNS.
+- At boot an AP's clock may still be wrong (the init script runs before
+  `sysntpd`). A bonus rule is absolute `meta time`, so it stays inert until the
+  clock is right; `meta hour` on a box that keeps the schedule zone can be an
+  hour off until `sync` runs.
 
 ## What this tool does with it
 
-- Gateway mode (the only mode until the bridge path is proven on the mesh): the
-  `-1` base chain, cut-established, hours in router clock, daily `sync`.
+- Router mode: the `-1` base chain inside `table inet fw4`, cut-established,
+  hours in router clock, daily `sync`.
+- Bridge mode (a dumb AP or a mesh node): the same hours and the same
+  `pause` / `extend` on `ether saddr` / `ether daddr`, in a bridge table of
+  the tool's own.
 - `pause` / `resume`: no internet right now, whatever the clock says.
 - `extend`: "fifteen more minutes" as an absolute `meta time` accept placed ahead
   of the drops; expires by itself and is dropped from the spec by the next `sync`.

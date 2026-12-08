@@ -8,6 +8,7 @@ MACs and names below are invented examples, never bench units.
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from datetime import datetime, timedelta, timezone
@@ -32,6 +33,19 @@ REMOVE = f"rm -f {F}"
 ARM = f"if touch {FLAG}; then setsid sh -c '"
 DISARM = f"rm -f {FLAG}"
 UNSET = object()
+# bridge mode: a whole ruleset in its own file, loaded by the tool, a throwaway table to prove the kernel takes it
+B, BCHAIN, BTABLE, PROBE = sched.BRIDGE_FILE, sched.BRIDGE_CHAIN, sched.BRIDGE_TABLE, sched.BRIDGE_PROBE_TABLE
+BREAD = f"test -e {B} && cat {B} || echo {sched.ABSENT}"
+BWRITE = f"cat > {B}.new && mv {B}.new {B}"
+BREMOVE = f"rm -f {B}"
+BLOAD = f"nft -f {B}"
+BUNLOAD = f"nft delete table bridge {BTABLE}"
+BLIST = f"nft list chain bridge {BTABLE} {BCHAIN}"
+PROBE_LOAD = f"table bridge {PROBE} {{\n\tchain probe {{\n\t\ttype filter hook forward priority -1; policy accept;\n\t}}\n}}\n"
+PROBE_DEL = f"nft delete table bridge {PROBE}"
+INIT, INIT_TEST = sched.INIT_SCRIPT, f"test -e {sched.INIT_SCRIPT}"
+INIT_WRITE = f"cat > {sched.INIT_SCRIPT} && chmod +x {sched.INIT_SCRIPT}"
+INIT_ENABLE, INIT_REMOVE = f"{sched.INIT_SCRIPT} enable", f"{sched.INIT_SCRIPT} disable; rm -f {sched.INIT_SCRIPT}"
 
 
 def block(name="kid-pc", mac=MAC, start="21:00", stop="00:00", days=(), **fields):  # fields: paused, allow_until, more
@@ -91,6 +105,14 @@ class FakeRouter:
         self.drop_rules = False  # reload "succeeds" but the rules never appear
         self.prev = None
         self.reloads = 0
+        # bridge mode
+        self.bfile = None  # the bridge ruleset on disk
+        self.blive = None  # ... and in the running ruleset
+        self.bridge_ok = True  # the kernel loads bridge-family rules at all
+        self.bload_fail = 0  # number of loads left to fail
+        self.bdrop = False  # the load "succeeds" but the rules never appear
+        self.init = False  # the boot-time loader script exists
+        self.init_text = None
         self.calls: list[str] = []
         self.standalone = None
         self.loop_text = ""
@@ -117,6 +139,45 @@ class FakeRouter:
         if cmd.startswith("grep -i -m1 ' "):
             name = cmd.split("'")[1].strip()
             return (0, self.leases[name] + "\n") if name in self.leases else (1, "")
+        if cmd == BREAD:
+            return 0, (sched.ABSENT + "\n" if self.bfile is None else self.bfile)
+        if cmd == BWRITE:
+            self.bfile = stdin
+            return 0, ""
+        if cmd == BREMOVE:
+            self.bfile = None
+            return 0, ""
+        if cmd == "nft -f -" and stdin == PROBE_LOAD:
+            return (0, "") if self.bridge_ok else (1, "/tmp/x.nft:1:1-14: Error: Could not process rule: Operation not supported\n")
+        if cmd == PROBE_DEL:
+            return 0, ""
+        if cmd == BLOAD:
+            self.reloads += 1
+            if self.bload_fail:
+                self.bload_fail -= 1
+                return 1, "/etc/device-schedule-bridge.nft:9:3-40: Error: Could not process rule: No such file or directory\n"
+            self.blive = self.bfile
+            return 0, ""
+        if cmd == BUNLOAD:
+            self.blive = None
+            return 0, ""
+        if cmd == BLIST:
+            if self.blive is None:
+                return 1, "Error: No such file or directory\n"
+            lines = self.blive.splitlines(keepends=True)
+            if self.bdrop:
+                lines = [line for line in lines if sched.MARK not in line]
+            return 0, "".join(lines)
+        if cmd == INIT_TEST:
+            return (0, "") if self.init else (1, "")
+        if cmd == INIT_WRITE:
+            self.init, self.init_text = True, stdin
+            return 0, ""
+        if cmd == INIT_ENABLE:
+            return 0, ""
+        if cmd == INIT_REMOVE:
+            self.init, self.init_text = False, None
+            return 0, ""
         if cmd == READ:
             return 0, (sched.ABSENT + "\n" if self.file is None else self.file)
         if cmd == "nft -c -f -":
@@ -1029,7 +1090,8 @@ class TestStatusTimerCli:
     def test_status_with_no_include(self, fake):
         out = []
         assert sched.cmd_status(args("status"), fake.rt, log=out.append) == 0
-        assert "no schedule include installed" in "\n".join(out)
+        assert "no schedule installed" in "\n".join(out)
+        assert "both absent" in "\n".join(out)
 
     def test_render_subcommand_needs_no_router(self, capsys):
         assert sched.main(["render", "--mac", MAC, "--device", "kid-pc", "--at", "2026-07-01T12:00:00+02:00", "--tz", TZ]) == 0
@@ -1081,3 +1143,243 @@ class TestStatusTimerCli:
         monkeypatch.setattr(sched.subprocess, "run", boom)
         with pytest.raises(sched.RouterUnreachable):
             sched.Router().sh("date +%z")
+
+
+
+# --------------------------------------------------------------------------- bridge mode
+
+
+def bridge(blocks, at=WINTER, offset="+0000", tz=TZ):
+    text = sched.render(list(blocks), tz_name=tz, router_offset=offset, wan=None, now=at, rendered_at=at, mode="bridge")
+    assert text is not None
+    return text
+
+
+def brules(text):
+    return [line.strip() for line in text.splitlines() if sched.MARK in line and not line.lstrip().startswith("#")]
+
+
+@pytest.fixture
+def ap(fake):
+    """A mesh node: no WAN interface of its own, only a bridge."""
+    fake.wan = ""
+    return fake
+
+
+class TestBridgeRender:
+    def test_the_ruleset_is_a_whole_table_in_the_bridge_family(self):
+        text = bridge([block()])
+        assert text.index(f"destroy table bridge {BTABLE}") < text.index(f"table bridge {BTABLE} {{")
+        assert f"\tchain {BCHAIN} {{\n\t\ttype filter hook forward priority -1; policy accept;\n\n" in text
+        assert text.endswith("\t}\n}\n")
+        to, back = brules(text)
+        assert to == f'ether saddr {MAC} meta hour "20:00:00"-"22:59:59" counter drop comment "!sched: kid-pc to-wan"'
+        assert back == f'ether daddr {MAC} meta hour "20:00:00"-"22:59:59" counter drop comment "!sched: kid-pc from-wan"'
+        assert "oifname" not in text and "iifname" not in text and "reject" not in text
+        spec = next(line for line in text.splitlines() if line.startswith(sched.SPEC_PREFIX))
+        spec = json.loads(spec[len(sched.SPEC_PREFIX) :])
+        assert spec["mode"] == "bridge" and "wan" not in spec and spec["tz"] == TZ
+        assert [b.name for b in sched.blocks_from_file(text)] == ["kid-pc"]  # the spec round-trips
+        assert f"{sched.RENDERED_FOR}+0000" in text
+
+    def test_hours_are_router_clock_time_exactly_as_in_router_mode(self):
+        [to], [router_to] = brules(bridge([block()], offset="-0500"))[:1], rules(include([block()], offset="-0500"))[0]
+        assert to.split(" meta ")[1] == router_to.split(" meta ")[1].replace("counter reject", "counter drop")
+        assert 'meta hour "15:00:00"-"17:59:59"' in to
+
+    def test_weekdays_pause_and_bonus_render_like_router_mode_on_the_mac(self):
+        text = bridge([block(days=("mon", "fri"), allow_until="2026-12-07T21:30:00+00:00", paused=True)])
+        to = [line for line in brules(text) if " saddr " in line]
+        assert to == [
+            f'ether saddr {MAC} counter drop comment "!sched: kid-pc paused to-wan"',
+            f'ether saddr {MAC} meta time "2000-01-01 00:00:00"-"2026-12-07 21:30:00" counter accept comment "!sched: kid-pc bonus to-wan"',
+            f'ether saddr {MAC} meta day {{ Monday, Friday }} meta hour "20:00:00"-"22:59:59" counter drop comment "!sched: kid-pc to-wan"',
+        ]
+
+    def test_router_mode_still_needs_a_wan_interface_and_an_unknown_mode_is_refused(self):
+        with pytest.raises(sched.ScheduleError, match="bad WAN interface name"):
+            sched.render([block()], tz_name=TZ, router_offset="+0000", wan=None, now=WINTER, mode="router")
+        with pytest.raises(sched.ScheduleError, match="unknown mode"):
+            sched.render([block()], tz_name=TZ, router_offset="+0000", wan=None, now=WINTER, mode="mesh")
+
+    def test_the_boot_loader_is_valid_shell_and_loads_exactly_our_file(self):
+        assert subprocess.run(["sh", "-n"], input=sched.INIT_TEXT, text=True, capture_output=True).returncode == 0
+        assert "START=21" in sched.INIT_TEXT and f"nft -f {B}" in sched.INIT_TEXT
+        assert f"[ -e {B} ] || return 0" in sched.INIT_TEXT  # no file: nothing to load, no error at boot
+
+
+class TestBridgeApply:
+    def test_a_new_schedule_is_proved_written_loaded_and_made_to_survive_a_reboot(self, ap):
+        out = []
+        cmd = sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC, "--block", "21:00-00:00"), ap.rt, log=out.append)
+        assert cmd == 0
+        assert ap.bfile is not None and ap.blive == ap.bfile and ap.file is None
+        assert ap.init and ap.init_text == sched.INIT_TEXT
+        steps = [c for c in ap.calls if c in ("nft -f -", PROBE_DEL, BWRITE, INIT_WRITE, INIT_ENABLE, BLOAD)]
+        assert steps == ["nft -f -", PROBE_DEL, BWRITE, INIT_WRITE, INIT_ENABLE, BLOAD]
+        assert ap.standalone is not None and ap.standalone == ap.bfile  # the whole file was syntax-checked as loaded
+        assert not any(c.startswith(ARM) for c in ap.calls) and "fw4 reload" not in ap.calls  # no deadman on this path
+        text = "\n".join(out)
+        assert f"mode bridge: {B}" in text and "2 schedule rule(s) live in device_schedule_bridge_forward" in text
+
+    def test_nothing_is_written_when_the_kernel_refuses_bridge_rules(self, ap):
+        ap.bridge_ok = False
+        with pytest.raises(sched.ScheduleError, match="kernel does not load nftables bridge-family rules.*Operation not supported.*kmod-nft-bridge"):
+            sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC), ap.rt, log=quiet)
+        assert ap.bfile is None and ap.blive is None and not ap.init
+        assert BWRITE not in ap.calls and BLOAD not in ap.calls
+        assert PROBE_DEL not in ap.calls  # the probe never loaded, so there is nothing to delete
+
+    def test_a_syntax_error_is_caught_before_the_kernel_is_tried(self, ap):
+        ap.reject_nft = True
+        with pytest.raises(sched.ScheduleError, match="rejects the rendered bridge ruleset"):
+            sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC), ap.rt, log=quiet)
+        assert "nft -f -" not in ap.calls and ap.bfile is None
+
+    def test_a_failed_load_puts_the_previous_ruleset_back(self, ap):
+        before = bridge([block()])
+        ap.bfile = ap.blive = before
+        ap.bload_fail = 1
+        with pytest.raises(sched.ScheduleError, match="did not load.*No such file or directory — previous ruleset restored"):
+            sched.cmd_pause(args("pause", "--device", "kid-pc"), ap.rt, log=quiet)
+        assert ap.bfile == before and ap.blive == before
+        assert ap.calls.count(BLOAD) == 2  # the one that failed, and the one that put the old ruleset back
+
+    def test_rules_that_do_not_appear_after_a_good_load_fail_the_verification(self, ap):
+        before = bridge([block()])
+        ap.bfile = ap.blive = before
+        ap.bdrop = True
+        with pytest.raises(sched.ScheduleError, match="verification failed: chain device_schedule_bridge_forward holds 0 schedule rules"):
+            sched.cmd_pause(args("pause", "--device", "kid-pc"), ap.rt, log=quiet)
+        assert ap.bfile == before
+
+    def test_a_revert_that_cannot_write_names_the_way_out(self, ap):
+        ap.bfile = ap.blive = bridge([block()])
+        writes = []
+
+        def one_write_only(cmd, stdin):  # the new ruleset lands on disk, putting the old one back does not
+            if cmd == BWRITE:
+                writes.append(cmd)
+                return (1, "cat: write error: No space left on device\n") if len(writes) > 1 else None
+            return None
+
+        ap.hook = one_write_only
+        ap.bdrop = True
+        with pytest.raises(sched.ScheduleError, match=f"REVERT FAILED.*{sched.DROP_NOW}") as caught:
+            sched.cmd_pause(args("pause", "--device", "kid-pc"), ap.rt, log=quiet)
+        assert "device_schedule_bridge_forward holds 0" in str(caught.value)
+
+    def test_clear_all_removes_the_table_the_file_and_the_boot_loader(self, ap):
+        ap.bfile = ap.blive = bridge([block()])
+        ap.init = True
+        out = []
+        assert sched.cmd_clear(args("clear", "--all"), ap.rt, log=out.append) == 0
+        assert ap.bfile is None and ap.blive is None and not ap.init
+        assert "nft -f -" not in ap.calls  # nothing is loaded, so there is nothing to prove
+        assert "bridge ruleset removed" in "\n".join(out)
+
+    def test_clearing_one_device_keeps_the_rest(self, ap):
+        ap.bfile = ap.blive = bridge([block(), block("other-pc", MAC2, "22:00", "23:00")])
+        assert sched.cmd_clear(args("clear", "--device", "other-pc"), ap.rt, log=quiet) == 0
+        assert ap.blive == bridge([block()]) and ap.init
+
+    def test_dry_run_touches_nothing(self, ap):
+        out = []
+        assert sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC, "--dry-run"), ap.rt, log=out.append) == 0
+        assert ap.bfile is None and "nft -f -" not in ap.calls and not ap.init
+        assert f"destroy table bridge {BTABLE}" in "\n".join(out)
+
+
+class TestBridgeModes:
+    def test_a_device_with_a_wan_interface_is_a_router(self, fake):
+        out = []
+        sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC, "--dry-run"), fake.rt, log=out.append)
+        assert f"mode router: {F}, WAN interface eth0" in "\n".join(out)
+
+    def test_a_device_without_one_goes_to_the_bridge(self, ap):
+        out = []
+        sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC, "--dry-run"), ap.rt, log=out.append)
+        assert f"mode bridge: {B}" in "\n".join(out)
+
+    def test_mode_says_which_and_router_mode_still_needs_a_wan_interface(self, fake, ap):
+        out = []
+        sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC, "--mode", "bridge", "--dry-run"), fake.rt, log=out.append)
+        assert f"mode bridge: {B}" in "\n".join(out)
+        with pytest.raises(sched.ScheduleError, match="network.wan.device.*give --wan IFNAME"):
+            sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC, "--mode", "router", "--dry-run"), ap.rt, log=quiet)
+        assert ap.bfile is None and ap.file is None
+
+    def test_every_later_command_finds_the_bridge_schedule(self, ap):
+        ap.bfile = ap.blive = bridge([block()])
+        out = []
+        assert sched.cmd_extend(args("extend", "--device", "kid-pc", "--minutes", "15"), ap.rt, log=out.append) == 0
+        assert any("bonus to-wan" in line for line in ap.blive.splitlines())
+        assert sched.cmd_sync(args("sync"), ap.rt, log=out.append) == 0
+        assert "in sync" in "\n".join(out)
+        assert sched.cmd_pause(args("pause", "--device", "kid-pc"), ap.rt, log=out.append) == 0
+        assert "PAUSED" in "\n".join(out) and "paused to-wan" in ap.blive
+        assert sched.cmd_status(args("status"), ap.rt, log=out.append) == 0
+        text = "\n".join(out)
+        assert f"mode bridge: {B}" in text and "IN SYNC" in text
+        assert not any(c.startswith(ARM) for c in ap.calls) and "fw4 reload" not in ap.calls
+        assert f"nft list chain bridge {BTABLE} {BCHAIN}" in ap.calls
+
+    def test_status_reads_the_counters_of_the_bridge_chain(self, ap):
+        ap.bfile = ap.blive = bridge([block()])
+        ap.hook = lambda cmd, stdin: (0, '\t\tether saddr 02:00:00:aa:bb:01 meta hour "20:00:00"-"22:59:59" counter packets 7 bytes 294 drop comment "!sched: kid-pc to-wan"\n') if cmd == BLIST else None
+        out = []
+        assert sched.cmd_status(args("status"), ap.rt, log=out.append) == 0
+        assert "     kid-pc to-wan 7 packet(s) hit since the last reload" in out
+
+    def test_a_sync_after_the_clock_moved_reloads_through_the_bridge_path(self, ap):
+        ap.bfile = ap.blive = bridge([block()])
+        ap.offset = "+0100"  # the node now keeps the schedule zone: every window moved an hour
+        out = []
+        assert sched.cmd_sync(args("sync"), ap.rt, log=out.append) == 0
+        assert 'meta hour "21:00:00"-"23:59:59"' in ap.blive and ap.bfile == ap.blive
+        assert BLOAD in ap.calls and "fw4 reload" not in ap.calls
+
+    def test_two_schedules_on_one_device_are_refused(self, fake):
+        fake.file = fake.live = include([block()])
+        fake.bfile = fake.blive = bridge([block()])
+        for argv in (("status",), ("sync",), ("pause", "--device", "kid-pc"), ("clear", "--all"), ("set", "--device", "kid-pc", "--mac", MAC)):
+            with pytest.raises(sched.ScheduleError, match="two schedules"):
+                run(argv, fake)
+
+    def test_set_does_not_add_a_device_to_the_other_modes_schedule(self, ap):
+        ap.bfile = ap.blive = bridge([block()])
+        with pytest.raises(sched.ScheduleError, match="bridge-mode schedule already exists.*clear --all --mode bridge"):
+            sched.cmd_set(args("--wan", "eth0", "set", "--device", "x", "--mac", MAC2, "--mode", "router"), ap.rt, log=quiet)
+        assert ap.file is None
+
+    def test_an_explicit_mode_works_on_one_of_two_schedules(self, fake):
+        fake.file = fake.live = include([block()])
+        fake.bfile = fake.blive = bridge([block()])
+        out = []
+        assert sched.cmd_status(args("status", "--mode", "bridge"), fake.rt, log=out.append) == 0
+        assert f"mode bridge: {B}" in "\n".join(out)
+        assert sched.cmd_clear(args("clear", "--all", "--mode", "bridge"), fake.rt, log=out.append) == 0
+        assert fake.bfile is None and fake.blive is None and fake.file is not None and fake.live is not None
+        assert "router-mode schedule also exists" in "\n".join(out)
+
+    def test_render_cli(self):
+        out = []
+        assert sched.cmd_render(args("render", "--mac", MAC, "--mode", "bridge"), log=out.append) == 0
+        assert f"table bridge {BTABLE}" in "\n".join(out) and "oifname" not in "\n".join(out)
+        out = []
+        sched.cmd_render(args("render", "--mac", MAC), log=out.append)
+        assert "chain device_schedule_pre_forward {" in "\n".join(out)
+
+
+def run(argv, fake):
+    """One dispatch, as main() does it."""
+    a = args(*argv)
+    return {
+        "set": sched.cmd_set,
+        "clear": sched.cmd_clear,
+        "sync": sched.cmd_sync,
+        "pause": sched.cmd_pause,
+        "resume": sched.cmd_resume,
+        "extend": sched.cmd_extend,
+        "status": sched.cmd_status,
+    }[a.cmd](a, fake.rt, log=quiet)

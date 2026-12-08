@@ -12,6 +12,16 @@ WHAT
     The router is named by --router or $ERX_SSH; nothing about any one network is
     in this file.
 
+    On a box that only bridges (a dumb AP, a mesh node) there is no WAN interface
+    and the frames it passes never reach the inet forward hook. There the same
+    rules go into a table of their own in the nftables bridge family, matched on
+    `ether saddr` / `ether daddr` and dropped: /etc/device-schedule-bridge.nft,
+    loaded with `nft -f`, and /etc/init.d/device-schedule loads it at boot.
+    `--mode` picks (default auto: where a schedule already is, else router when
+    the box has a WAN interface and bridge when it has none).
+
+      erx_device_schedule.py --router root@<ap> set --device kid-pc --block 21:00-00:00
+
       erx_device_schedule.py set --device kid-pc --block 21:00-00:00 --days mon-thu
       erx_device_schedule.py set --device kid-pc --block 21:00-00:00 --days mon-thu --block 23:00-01:00 --days fri-sun
       erx_device_schedule.py status
@@ -67,6 +77,11 @@ single DNS / DHCP / forwarding point)
       from a command that ran.
     - It refuses to schedule the MAC of the machine it runs on (that would cut
       this host's own uplink) and never touches the DHCP config.
+    - Bridge mode needs no deadman: the bridge forward hook never sees the box's
+      own traffic (management cannot be cut) and `nft -f` is all or nothing. What
+      it does need is proof that the KERNEL takes bridge-family rules — `nft -c`
+      passes on a kernel that then refuses the load — so a throwaway table is
+      loaded and removed before anything is written.
 
 LIMITS
     - The hours are only as current as the last render. Without the timer they
@@ -116,6 +131,26 @@ DEFAULT_BLOCK = "21:00-00:00"
 MAX_BONUS_MINUTES = 720  # "a few more minutes": beyond half a day is a schedule change, not a bonus
 MAX_CLOCK_SKEW = 120  # seconds the router's clock may differ from this host's for an absolute bonus time
 BONUS_START = "2000-01-01 00:00:00"  # a bonus rule covers "from the beginning of time until allow_until"
+MODES = ("router", "bridge")
+WAN_RE = r"[A-Za-z0-9_.-]{1,15}"
+# ---- bridge mode: a device that only bridges (a dumb AP, a mesh node) has no WAN interface; its
+# forwarded frames are switched between bridge ports and never reach the inet forward hook.
+BRIDGE_FILE = "/etc/device-schedule-bridge.nft"  # a whole ruleset of its own: fw4 includes only inet-family fragments
+BRIDGE_TABLE = "device_schedule"
+BRIDGE_CHAIN = "device_schedule_bridge_forward"
+BRIDGE_PROBE_TABLE = "device_schedule_probe"  # a throwaway table: proves the kernel loads bridge-family rules
+INIT_SCRIPT = "/etc/init.d/device-schedule"  # the boot-time loader; firewall4 never sees the bridge file
+INIT_TEXT = """\
+#!/bin/sh /etc/rc.common
+# device-schedule: loads the bridge-family ruleset kept in /etc/device-schedule-bridge.nft.
+# Managed by conwrt scripts/erx_device_schedule.py - DO NOT EDIT BY HAND.
+START=21
+
+start() {
+	[ -e /etc/device-schedule-bridge.nft ] || return 0
+	nft -f /etc/device-schedule-bridge.nft
+}
+"""
 
 LIVE_RULE = re.compile(r"counter packets (\d+) bytes (\d+).*comment \"" + re.escape(MARK) + r' ([^"]+)"')
 
@@ -485,26 +520,36 @@ def render(
     wan: str,
     now: datetime,
     rendered_at: datetime | None = None,
+    mode: str = "router",
 ) -> str | None:
-    """The include file for `blocks`, or None when nothing is scheduled."""
+    """The schedule for `blocks` — an fw4 include in router mode, a whole ruleset in bridge mode —
+    or None when nothing is scheduled."""
     load_zone(tz_name)
     parse_offset(router_offset)
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", wan):
+    if mode not in MODES:
+        raise ScheduleError(f"unknown mode {mode!r}: one of {', '.join(MODES)}")
+    if mode == "router" and not (wan and re.fullmatch(WAN_RE, wan)):
         raise ScheduleError(f"bad WAN interface name {wan!r}")
     blocks = sorted(blocks, key=lambda b: b.name.lower())
     if not blocks:
         return None
+    if mode == "bridge":
+        # Everything the device bridges for this device, both ways. `drop`, not `reject`: the bridge
+        # family's reject is not in every kernel, while `nft -c` accepts it all the same.
+        tab, to, back, cut = "\t\t", "ether saddr", "ether daddr", "drop"
+    else:
+        tab, to, back, cut = "\t", f'oifname "{wan}" ether saddr', f'iifname "{wan}" ether daddr', "reject"
     rules: list[str] = []
     for block in blocks:
         if block.paused:  # first in the chain: a pause wins over any bonus time and over the clock
-            rules.append(f'\toifname "{wan}" ether saddr {block.mac} counter reject comment "{MARK} {block.name} paused to-wan"')
-            rules.append(f'\tiifname "{wan}" ether daddr {block.mac} counter drop comment "{MARK} {block.name} paused from-wan"')
+            rules.append(f'{tab}{to} {block.mac} counter {cut} comment "{MARK} {block.name} paused to-wan"')
+            rules.append(f'{tab}{back} {block.mac} counter drop comment "{MARK} {block.name} paused from-wan"')
         bonus = bonus_until(block, now)
         if bonus:  # then the bonus: an accept here ends the chain, so the window drops below never run
             router_tz = timezone(parse_offset(router_offset))
             span = f'meta time "{BONUS_START}"-"{bonus.astimezone(router_tz).strftime("%Y-%m-%d %H:%M:%S")}"'
-            rules.append(f'\toifname "{wan}" ether saddr {block.mac} {span} counter accept comment "{MARK} {block.name} bonus to-wan"')
-            rules.append(f'\tiifname "{wan}" ether daddr {block.mac} {span} counter accept comment "{MARK} {block.name} bonus from-wan"')
+            rules.append(f'{tab}{to} {block.mac} {span} counter accept comment "{MARK} {block.name} bonus to-wan"')
+            rules.append(f'{tab}{back} {block.mac} {span} counter accept comment "{MARK} {block.name} bonus from-wan"')
         for window in block.windows:
             found = ranges(window, tz_name=tz_name, router_offset=router_offset, now=now, name=block.name)
             for (first, last), weekdays in sorted(found.items()):
@@ -512,9 +557,13 @@ def render(
                 if len(weekdays) < 7:
                     day = " meta day { " + ", ".join(NFT_DAYS[i] for i in sorted(weekdays)) + " }"
                 hour = f' meta hour "{first}"-"{last}"'
-                rules.append(f'\toifname "{wan}" ether saddr {block.mac}{day}{hour} counter reject comment "{MARK} {block.name} to-wan"')
-                rules.append(f'\tiifname "{wan}" ether daddr {block.mac}{day}{hour} counter drop comment "{MARK} {block.name} from-wan"')
-    spec = {"tz": tz_name, "wan": wan, "devices": [b.to_dict() for b in blocks]}
+                rules.append(f'{tab}{to} {block.mac}{day}{hour} counter {cut} comment "{MARK} {block.name} to-wan"')
+                rules.append(f'{tab}{back} {block.mac}{day}{hour} counter drop comment "{MARK} {block.name} from-wan"')
+    spec = {"tz": tz_name, "devices": [b.to_dict() for b in blocks]}
+    if mode == "bridge":
+        spec["mode"] = mode
+    else:
+        spec["wan"] = wan
     head = [
         "# device-schedule: managed by conwrt scripts/erx_device_schedule.py - DO NOT EDIT BY HAND.",
         SPEC_PREFIX + json.dumps(spec, separators=(",", ":")),
@@ -523,13 +572,31 @@ def render(
         "#",
         *(f"# {b.describe(tz_name)}" for b in blocks),
         "#",
-        "# A raw include, not a LuCI traffic rule: this chain runs BEFORE fw4's",
-        "# `ct state established -> accept` shortcut, so an already-open flow is cut too.",
-        "# The hours are router-clock time; re-render after a DST change with",
-        "# `erx_device_schedule.py sync`.",
-        "",
     ]
-    body = f"chain {CHAIN} {{\n\ttype filter hook forward priority -1; policy accept;\n\n" + "\n".join(rules) + "\n}\n"
+    tail = ["# The hours are router-clock time; re-render after a DST change with", "# `erx_device_schedule.py sync`.", ""]
+    if mode == "bridge":
+        head += [
+            "# A table of its own in the bridge family, for a device that only bridges (a dumb AP, a",
+            "# mesh node): the frames it passes between ports never reach the inet forward hook, and",
+            "# its own traffic never crosses this one. It is loaded by /etc/init.d/device-schedule at",
+            "# boot and by `erx_device_schedule.py sync`; firewall4 flushes only `table inet fw4`, so",
+            "# a firewall reload leaves it in place. A drop cuts an already-open flow on its next frame.",
+            *tail,
+        ]
+        body = (
+            f"destroy table bridge {BRIDGE_TABLE}\n"
+            f"table bridge {BRIDGE_TABLE} {{\n"
+            f"\tchain {BRIDGE_CHAIN} {{\n\t\ttype filter hook forward priority -1; policy accept;\n\n"
+            + "".join(line + "\n" for line in rules)
+            + "\t}\n}\n"
+        )
+    else:
+        head += [
+            "# A raw include, not a LuCI traffic rule: this chain runs BEFORE fw4's",
+            "# `ct state established -> accept` shortcut, so an already-open flow is cut too.",
+            *tail,
+        ]
+        body = f"chain {CHAIN} {{\n\ttype filter hook forward priority -1; policy accept;\n\n" + "\n".join(rules) + "\n}\n"
     return "\n".join(head) + body
 
 
@@ -672,15 +739,19 @@ class Router:
             mac = normalize_mac(out) if rc == 0 else None
         return mac
 
-    def read_file(self) -> str | None:
-        rc, out = self.sh(f"test -e {FILE} && cat {FILE} || echo {ABSENT}")
+    def read_file(self, path: str = FILE) -> str | None:
+        rc, out = self.sh(f"test -e {path} && cat {path} || echo {ABSENT}")
         if rc or not out.strip():
-            raise ScheduleError(f"cannot read {FILE} on the router (rc={rc})")
+            raise ScheduleError(f"cannot read {path} on the router (rc={rc})")
         return None if out.strip() == ABSENT else out
 
     def chain(self, name: str) -> str:
         rc, out = self.sh(f"nft list chain inet fw4 {name}")
         return out if rc == 0 else ""
+
+    def schedule_chain(self, mode: str) -> str:
+        """The listing of the chain the schedule lives in, empty when there is none."""
+        return self.chain(CHAIN) if mode == "router" else self.bridge_chain()
 
     def deadman_armed(self) -> bool:
         rc, _ = self.sh(f"test -e {DEADMAN_FLAG} || {DEADMAN_ALIVE}")
@@ -700,16 +771,16 @@ class Router:
         if rc:
             raise ScheduleError(f"nftables rejects the rendered include: {out.strip()[:300]}")
 
-    def write_file(self, text: str) -> None:
+    def write_file(self, text: str, path: str = FILE) -> None:
         # ".new" never matches fw4's *.nft glob, so the include appears in one piece
-        rc, out = self.sh(f"cat > {FILE}.new && mv {FILE}.new {FILE}", stdin=text)
+        rc, out = self.sh(f"cat > {path}.new && mv {path}.new {path}", stdin=text)
         if rc:
-            raise ScheduleError(f"cannot write {FILE}: {out.strip()[:200]}")
+            raise ScheduleError(f"cannot write {path}: {out.strip()[:200]}")
 
-    def remove_file(self) -> None:
-        rc, out = self.sh(f"rm -f {FILE}")
+    def remove_file(self, path: str = FILE) -> None:
+        rc, out = self.sh(f"rm -f {path}")
         if rc:
-            raise ScheduleError(f"cannot remove {FILE}: {out.strip()[:200]}")
+            raise ScheduleError(f"cannot remove {path}: {out.strip()[:200]}")
 
     def backup(self, exists: bool) -> None:
         self.sh(f"test -e {FILE} && cp {FILE} {DEADMAN_PREV} || rm -f {DEADMAN_PREV}")
@@ -723,6 +794,55 @@ class Router:
 
     def reload(self) -> tuple[int, str]:
         return self.sh("fw4 reload")
+
+    # ---- bridge mode
+    def bridge_chain(self) -> str:
+        rc, out = self.sh(f"nft list chain bridge {BRIDGE_TABLE} {BRIDGE_CHAIN}")
+        return out if rc == 0 else ""
+
+    def check_bridge(self, text: str) -> None:
+        """`nft -c` the whole ruleset file as it will be loaded."""
+        rc, out = self.sh("nft -c -f -", stdin=text)
+        if rc:
+            raise ScheduleError(f"nftables rejects the rendered bridge ruleset: {out.strip()[:300]}")
+
+    def bridge_probe(self) -> None:
+        """Prove that the KERNEL loads bridge-family rules: a throwaway table, then gone again.
+
+        `nft -c` only checks syntax. A kernel without bridge-family nftables passes the check and
+        refuses the load ("Operation not supported"), so that is what has to be tried.
+        """
+        text = f"table bridge {BRIDGE_PROBE_TABLE} {{\n\tchain probe {{\n\t\ttype filter hook forward priority -1; policy accept;\n\t}}\n}}\n"
+        rc, out = self.sh("nft -f -", stdin=text)
+        if rc:
+            raise ScheduleError(
+                "this device's kernel does not load nftables bridge-family rules "
+                f"({out.strip()[:160] or 'no output'}): is kmod-nft-bridge installed? — nothing was changed"
+            )
+        self.sh(f"nft delete table bridge {BRIDGE_PROBE_TABLE}")
+
+    def bridge_load(self) -> tuple[int, str]:
+        """All or nothing: on failure the running ruleset is exactly what it was."""
+        return self.sh(f"nft -f {BRIDGE_FILE}")
+
+    def bridge_unload(self) -> None:
+        self.sh(f"nft delete table bridge {BRIDGE_TABLE}")
+
+    def init_present(self) -> bool:
+        rc, _ = self.sh(f"test -e {INIT_SCRIPT}")
+        return rc == 0
+
+    def install_init(self) -> None:
+        """The boot-time loader, written and enabled: without it the schedule ends at the next reboot."""
+        rc, out = self.sh(f"cat > {INIT_SCRIPT} && chmod +x {INIT_SCRIPT}", stdin=INIT_TEXT)
+        if rc:
+            raise ScheduleError(f"cannot write {INIT_SCRIPT}: {out.strip()[:200]}")
+        rc, out = self.sh(f"{INIT_SCRIPT} enable")
+        if rc:
+            raise ScheduleError(f"cannot enable {INIT_SCRIPT}: {out.strip()[:200]}")
+
+    def remove_init(self) -> None:
+        self.sh(f"{INIT_SCRIPT} disable; rm -f {INIT_SCRIPT}")
 
     # ---- deadman
     def arm_deadman(self, restore: str) -> None:
@@ -764,9 +884,15 @@ def _accept_packets(rt: Router) -> int | None:
     return None
 
 
-def health(rt: Router, sample: float = 2.0) -> Health:
-    """Router + this-host health. `forward` is the growth of fw4's accept-wan counter over `sample` seconds."""
-    rules = sum(1 for line in rt.chain(CHAIN).splitlines() if f'"{MARK}' in line)
+def health(rt: Router, sample: float = 2.0, mode: str = "router") -> Health:
+    """Router + this-host health. `forward` is the growth of fw4's accept-wan counter over `sample` seconds.
+
+    A bridge-mode device only switches frames: its own DNS and other devices' WAN flows are not
+    its to answer for, so only the rules and this host's internet are judged there.
+    """
+    rules = sum(1 for line in rt.schedule_chain(mode).splitlines() if f'"{MARK}' in line)
+    if mode == "bridge":
+        return Health(rules=rules, dns=True, forward=None, local=local_internet())
     rc, _ = rt.sh("nslookup openwrt.org 127.0.0.1 >/dev/null 2>&1")
     before = _accept_packets(rt)
     rt.sleep(sample)
@@ -779,11 +905,11 @@ def health(rt: Router, sample: float = 2.0) -> Health:
     )
 
 
-def regressions(before: Health, after: Health, want_rules: int) -> list[str]:
+def regressions(before: Health, after: Health, want_rules: int, mode: str = "router") -> list[str]:
     """What got worse. A service already down BEFORE the change is not blamed on it."""
     bad = []
     if after.rules != want_rules:
-        bad.append(f"chain {CHAIN} holds {after.rules} schedule rules, expected {want_rules}")
+        bad.append(f"chain {CHAIN if mode == 'router' else BRIDGE_CHAIN} holds {after.rules} schedule rules, expected {want_rules}")
     if before.dns and not after.dns:
         bad.append("router DNS stopped answering after the reload")
     if before.local and not after.local:
@@ -793,13 +919,13 @@ def regressions(before: Health, after: Health, want_rules: int) -> list[str]:
     return bad
 
 
-def _notes(h: Health) -> list[str]:
+def _notes(h: Health, mode: str = "router") -> list[str]:
     notes = []
     if not h.dns:
         notes.append("router DNS is already failing — not judged")
     if not h.local:
         notes.append("this host has no internet via the router — not judged")
-    if not h.forward:
+    if mode == "router" and not h.forward:
         notes.append("no WAN traffic from other devices sampled — not judged")
     return notes
 
@@ -891,20 +1017,132 @@ def apply(rt: Router, new: str | None, log=print) -> None:
     log(f"applied: {what}; verified against the pre-change baseline")
 
 
+DROP_NOW = f"nft delete table bridge {BRIDGE_TABLE}"  # drops every bridge-mode rule at once, whatever is on disk
+
+
+def apply_bridge(rt: Router, new: str | None, log=print) -> None:
+    """Install the bridge ruleset `new` on the device, or remove it (None).
+
+    No deadman on this path. Nothing here can take the device's management away — the bridge
+    forward hook never sees the device's own traffic — and `nft -f` is all or nothing, so a load
+    that fails leaves the running ruleset as it was. The one thing `nft -c` cannot tell — whether
+    the KERNEL takes bridge-family rules at all — is proven with a throwaway table first.
+    """
+    prev = rt.read_file(BRIDGE_FILE)
+    if prev == new:
+        log("no change: the device already carries exactly this ruleset")
+        return
+    had_init = rt.init_present()
+    before = health(rt, mode="bridge")
+    if new is not None:
+        rt.check_bridge(new)
+        rt.bridge_probe()
+
+    def put_back() -> None:
+        if prev is None:
+            rt.remove_file(BRIDGE_FILE)
+            rt.bridge_unload()
+        else:
+            rt.write_file(prev, BRIDGE_FILE)
+            rc, out = rt.bridge_load()
+            if rc:
+                raise ScheduleError(f"revert load failed: {out.strip()[:200]}")
+
+    try:
+        if new is None:
+            rt.remove_file(BRIDGE_FILE)
+            rt.bridge_unload()
+        else:
+            rt.write_file(new, BRIDGE_FILE)
+            rt.install_init()  # before the load: a schedule that would not survive a reboot is not installed
+            rc, out = rt.bridge_load()
+            if rc:
+                raise ScheduleError(f"the bridge ruleset did not load: {out.strip()[:300]}")
+        after = health(rt, mode="bridge")
+        bad = regressions(before, after, rule_count(new), "bridge")
+        if bad:
+            raise ScheduleError("post-load verification failed: " + "; ".join(bad))
+    except Exception as exc:
+        try:
+            put_back()
+            if prev is None and not had_init:
+                rt.remove_init()
+        except Exception as revert_exc:
+            raise ScheduleError(
+                f"{exc} — REVERT FAILED ({revert_exc}): to drop the new rules now run `{DROP_NOW}` on the device"
+            ) from exc
+        raise ScheduleError(f"{exc} — previous ruleset restored") from exc
+    if new is None:
+        if had_init:
+            rt.remove_init()
+        log(f"applied: bridge ruleset removed (table {BRIDGE_TABLE} gone); verified against the pre-change baseline")
+        return
+    for note in _notes(after, "bridge"):
+        log(f"note: {note}")
+    log(f"applied: {rule_count(new)} schedule rule(s) live in {BRIDGE_CHAIN}; verified against the pre-change baseline")
+
+
+def _apply(rt: Router, new: str | None, log=print, mode: str = "router") -> None:
+    if mode == "bridge":
+        apply_bridge(rt, new, log)
+    else:
+        apply(rt, new, log)
+
+
 # --------------------------------------------------------------------------- commands
 
 
-def _fresh(rt: Router, blocks: list[Block], tz_name: str) -> str | None:
+def _chosen(mode: str | None) -> str | None:
+    """--mode as given: None for auto (the default)."""
+    return None if mode in (None, "auto") else mode
+
+
+def _other(mode: str) -> str:
+    return "bridge" if mode == "router" else "router"
+
+
+def _fresh(rt: Router, blocks: list[Block], tz_name: str, mode: str = "router") -> str | None:
     """Re-render for the router's offset as it is right now, without bonuses that have run out."""
     now = utcnow()
-    return render(expire_bonuses(blocks, now), tz_name=tz_name, router_offset=rt.offset(), wan=rt.wan_device(), now=now, rendered_at=now)
+    wan = rt.wan_device() if mode == "router" else None
+    return render(expire_bonuses(blocks, now), tz_name=tz_name, router_offset=rt.offset(), wan=wan, now=now, rendered_at=now, mode=mode)
 
 
-def _context(rt: Router, text: str | None, tz_arg: str | None) -> tuple[str, str]:
-    """(zone, WAN device): --tz, else the spec's zone, else this host's; the router's wan device."""
+def _context(rt: Router, text: str | None, tz_arg: str | None, mode: str = "router") -> tuple[str, str | None]:
+    """(zone, WAN device): --tz, else the spec's zone, else this host's; the WAN device, router mode only."""
     tz_name = tz_arg or (str(parse_spec(text)["tz"]) if text is not None else local_zone_name())
     load_zone(tz_name)
-    return tz_name, rt.wan_device()
+    return tz_name, rt.wan_device() if mode == "router" else None
+
+
+def _schedule(rt: Router, given: str | None) -> tuple[str, str | None, str | None]:
+    """(mode, that mode's file on the device, the other mode's file).
+
+    Without --mode the schedule is wherever one file exists. A device that carries both is
+    refused: the two never see each other's devices.
+    """
+    texts = {"router": rt.read_file(FILE), "bridge": rt.read_file(BRIDGE_FILE)}
+    if given:
+        return given, texts[given], texts[_other(given)]
+    if texts["router"] is not None and texts["bridge"] is not None:
+        raise ScheduleError(
+            f"this device carries two schedules, {FILE} (router mode) and {BRIDGE_FILE} (bridge mode): "
+            "keep it to one — `clear --all --mode router` or `clear --all --mode bridge` removes one"
+        )
+    mode = "bridge" if texts["bridge"] is not None else "router"
+    return mode, texts[mode], None
+
+
+def _fresh_mode(rt: Router, given: str | None) -> str:
+    """The mode for a device that has no schedule yet: --mode, else — a device with a WAN
+    interface routes, and one without only bridges."""
+    if given:
+        return given
+    try:
+        rt.wan_device()
+    except ScheduleError:
+        return "bridge"
+    return "router"
 
 
 def _windows_from_args(args, old: Block | None) -> tuple[Window, ...]:
@@ -934,8 +1172,16 @@ def _windows_from_args(args, old: Block | None) -> tuple[Window, ...]:
 
 def cmd_set(args, rt: Router, log=print) -> int:
     now = utcnow()
-    text = rt.read_file()
-    tz_name, wan = _context(rt, text, args.tz)
+    mode, text, other = _schedule(rt, _chosen(args.mode))
+    if other is not None:
+        that = _other(mode)
+        raise ScheduleError(
+            f"a {that}-mode schedule already exists on this device, and one device keeps one mode: "
+            f"`clear --all --mode {that}` first, or drop --mode"
+        )
+    if text is None:
+        mode = _fresh_mode(rt, _chosen(args.mode))
+    tz_name, wan = _context(rt, text, args.tz, mode)
     existing = blocks_from_file(text) if text is not None else []
     mac = normalize_mac(args.mac) if args.mac else None
     name = args.device or (f"device-{mac.replace(':', '')[-4:]}" if mac else "")
@@ -962,26 +1208,31 @@ def cmd_set(args, rt: Router, log=print) -> int:
     )
     others = [b for b in existing if b is not old and b.name != name and b.mac != mac]
     offset = rt.offset()
-    new = render(others + [block], tz_name=tz_name, router_offset=offset, wan=wan, now=now)
+    new = render(others + [block], tz_name=tz_name, router_offset=offset, wan=wan, now=now, mode=mode)
     log(block.describe(tz_name))
     for window in block.windows:
         found = ranges(window, tz_name=tz_name, router_offset=offset, now=now, name=block.name)
         label = "router clock" if len(block.windows) == 1 else f"{window.text()}, router clock"
         log(f"  {label} {offset}: {describe_ranges(found)}")
     log(f"  {now_line(block, tz_name, now)}")
+    log(f"  mode {mode}: {_path(mode)}" + ("" if mode == "bridge" else f", WAN interface {wan}"))
     if old and old.name != name:
         log(f"  replaces the entry formerly listed as {old.name}")
     if args.dry_run:
-        log("--- include that would be written ---")
+        log("--- file that would be written ---")
         log(new or "(none)")
         log("--- end (dry run: nothing written, nothing reloaded) ---")
         return 0
-    apply(rt, new, log=log)
+    _apply(rt, new, log, mode)
     return 0
 
 
+def _path(mode: str) -> str:
+    return BRIDGE_FILE if mode == "bridge" else FILE
+
+
 def cmd_clear(args, rt: Router, log=print) -> int:
-    text = rt.read_file()
+    mode, text, other = _schedule(rt, _chosen(args.mode))
     if text is None:
         log("nothing is scheduled")
         return 0
@@ -995,21 +1246,24 @@ def cmd_clear(args, rt: Router, log=print) -> int:
             raise ScheduleError(f"no device {args.device!r} in the schedule (have: {names})")
     else:
         raise ScheduleError("clear needs --device NAME or --all")
-    new = _fresh(rt, remaining, _context(rt, text, None)[0])
+    new = _fresh(rt, remaining, _context(rt, text, None, mode)[0], mode)
     log(f"removing {args.device or 'every device'}; {len(remaining)} remain")
+    if other is not None:
+        log(f"note: a {_other(mode)}-mode schedule also exists on this device; it is left alone")
     if args.dry_run:
-        log("--- include that would be written ---")
+        log("--- file that would be written ---")
         log(new or "(file would be removed)")
         return 0
-    apply(rt, new, log=log)
+    _apply(rt, new, log, mode)
     return 0
 
 
+
 def _set_paused(args, rt: Router, log, *, paused: bool) -> int:
-    text = rt.read_file()
+    mode, text, _ = _schedule(rt, _chosen(args.mode))
     if text is None:
         raise ScheduleError("nothing is scheduled — `set --device NAME` first")
-    tz_name, wan = _context(rt, text, None)
+    tz_name, wan = _context(rt, text, None, mode)
     blocks = blocks_from_file(text)
     hit = next((b for b in blocks if b.name == args.device), None)
     if hit is None:
@@ -1023,14 +1277,14 @@ def _set_paused(args, rt: Router, log, *, paused: bool) -> int:
         return 0
     changed = [replace(b, paused=paused) if b is hit else b for b in blocks]
     now = utcnow()
-    new = render(changed, tz_name=tz_name, router_offset=rt.offset(), wan=wan, now=now, rendered_at=now)
+    new = render(changed, tz_name=tz_name, router_offset=rt.offset(), wan=wan, now=now, rendered_at=now, mode=mode)
     log(f"{hit.name}: " + ("PAUSED — no internet until `resume`" if paused else "back on its schedule"))
     if args.dry_run:
-        log("--- include that would be written ---")
+        log("--- file that would be written ---")
         log(new or "(none)")
         log("--- end (dry run: nothing written, nothing reloaded) ---")
         return 0
-    apply(rt, new, log=log)
+    _apply(rt, new, log=log, mode=mode)
     return 0
 
 
@@ -1044,10 +1298,10 @@ def cmd_resume(args, rt: Router, log=print) -> int:
 
 def cmd_extend(args, rt: Router, log=print) -> int:
     """Bonus time: internet allowed until an absolute instant, even inside a window."""
-    text = rt.read_file()
+    mode, text, _ = _schedule(rt, _chosen(args.mode))
     if text is None:
         raise ScheduleError("nothing is scheduled — `set --device NAME` first")
-    tz_name, wan = _context(rt, text, args.tz)
+    tz_name, wan = _context(rt, text, args.tz, mode)
     blocks = blocks_from_file(text)
     hit = next((b for b in blocks if b.name == args.device), None)
     if hit is None:
@@ -1075,27 +1329,27 @@ def cmd_extend(args, rt: Router, log=print) -> int:
             raise ScheduleError(f"--minutes must be 1..{MAX_BONUS_MINUTES}, got {args.minutes}")
         until = now + timedelta(minutes=args.minutes)
     changed = [replace(hit, allow_until=until.isoformat(timespec="seconds")) if b is hit else b for b in blocks]
-    new = render(changed, tz_name=tz_name, router_offset=rt.offset(), wan=wan, now=now, rendered_at=now)
+    new = render(changed, tz_name=tz_name, router_offset=rt.offset(), wan=wan, now=now, rendered_at=now, mode=mode)
     shown = until.astimezone(zone).strftime("%H:%M")
     log(f"{hit.name}: bonus until {shown} {tz_name}")
     log(f"  {now_line(changed[blocks.index(hit)], tz_name, now)}")
     if args.dry_run:
-        log("--- include that would be written ---")
+        log("--- file that would be written ---")
         log(new or "(none)")
         log("--- end (dry run: nothing written, nothing reloaded) ---")
         return 0
-    apply(rt, new, log=log)
+    _apply(rt, new, log=log, mode=mode)
     return 0
 
 
 def cmd_sync(args, rt: Router, log=print) -> int:
     """Re-render when the router's offset against the schedule zone has moved (DST)."""
-    text = rt.read_file()
+    mode, text, _ = _schedule(rt, _chosen(args.mode))
     if text is None:
-        log("device-schedule: no include on the router — nothing to sync")
+        log("device-schedule: no schedule on the router — nothing to sync")
         return 0
     tz_name = str(parse_spec(text)["tz"])
-    fresh = _fresh(rt, blocks_from_file(text), tz_name)
+    fresh = _fresh(rt, blocks_from_file(text), tz_name, mode)
     if fresh is not None and rule_lines(fresh) == rule_lines(text):
         offset = rt.offset()
         zone_now = utcnow().astimezone(load_zone(tz_name)).strftime("%z")
@@ -1105,7 +1359,7 @@ def cmd_sync(args, rt: Router, log=print) -> int:
     if args.dry_run:
         log(fresh or "(file would be removed)")
         return 0
-    apply(rt, fresh, log=log)
+    _apply(rt, fresh, log=log, mode=mode)
     return 0
 
 
@@ -1113,17 +1367,19 @@ def cmd_status(args, rt: Router, log=print) -> int:
     now = utcnow()
     offset = rt.offset()
     log(f"router {rt.addr}: clock offset {offset} (nftables parses `meta hour` in this clock)")
-    text = rt.read_file()
+    mode, text, other = _schedule(rt, _chosen(args.mode))
     if text is None:
-        log(f"no schedule include installed ({FILE} absent)")
+        log(f"no schedule installed ({FILE} for router mode, {BRIDGE_FILE} for bridge mode: both absent)")
         return 0
     tz_name = str(parse_spec(text)["tz"])
     blocks = blocks_from_file(text)
-    fresh = render(expire_bonuses(blocks, now), tz_name=tz_name, router_offset=offset, wan=rt.wan_device(), now=now, rendered_at=now)
+    wan = rt.wan_device() if mode == "router" else None
+    fresh = render(expire_bonuses(blocks, now), tz_name=tz_name, router_offset=offset, wan=wan, now=now, rendered_at=now, mode=mode)
     stale = fresh is None or rule_lines(fresh) != rule_lines(text)
     spent = [b for b in blocks if b.allow_until and not bonus_until(b, now)]
-    live = [(int(m[1]), m[3]) for m in LIVE_RULE.finditer(rt.chain(CHAIN))]
-    log(f"include {FILE}: {len(blocks)} device(s); rendered for router offset {rendered_for(text)}")
+    chain = rt.schedule_chain(mode)
+    live = [(int(m[1]), m[3]) for m in LIVE_RULE.finditer(chain)]
+    log(f"mode {mode}: {_path(mode)}; {len(blocks)} device(s); rendered for router offset {rendered_for(text)}")
     zone_now = now.astimezone(load_zone(tz_name)).strftime("%z")
     change = next_offset_change(tz_name, now)
     change_text = change.isoformat(timespec="minutes") if change else "not within a year"
@@ -1147,13 +1403,14 @@ def cmd_status(args, rt: Router, log=print) -> int:
 
 
 def cmd_render(args, log=print) -> int:
-    """Offline: print the include for one device, no router contact."""
+    """Offline: print the schedule for one device, no router contact."""
     at = datetime.fromisoformat(args.at) if args.at else utcnow()
     start, stop = split_block(args.block)
     mac = normalize_mac(args.mac)
     name = args.device or f"device-{mac.replace(':', '')[-4:] if mac else 'xxxx'}"
     block = make_block(name, args.mac, start, stop, args.days)
-    log(render([block], tz_name=args.tz, router_offset=args.router_offset, wan=args.wan, now=at, rendered_at=at) or "(nothing)")
+    wan = args.wan if args.mode == "router" else None
+    log(render([block], tz_name=args.tz, router_offset=args.router_offset, wan=wan, now=at, rendered_at=at, mode=args.mode) or "(nothing)")
     return 0
 
 
@@ -1223,6 +1480,12 @@ def uninstall_timer(run=subprocess.run, unit_dir: str = UNIT_DIR, *, euid: int |
 def build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--router", default=argparse.SUPPRESS, help="ssh target of the router (default: $ERX_SSH)")
+    common.add_argument(
+        "--mode",
+        default=argparse.SUPPRESS,
+        choices=("auto", *MODES),
+        help="where the rules hook: router (the inet forward path, default for a device with a WAN interface) or bridge (a dumb AP, a mesh node)",
+    )
     p = argparse.ArgumentParser(
         prog="erx_device_schedule", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -1230,7 +1493,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--wan",
         default=os.environ.get("ERX_WAN"),
-        help="the WAN interface the rules match on (default: the router's network.wan.device)",
+        help="the WAN interface the rules match on in router mode (default: the router's network.wan.device)",
+    )
+    p.add_argument(
+        "--mode",
+        default="auto",
+        choices=("auto", *MODES),
+        help="where the rules hook: router (inet forward, for a device with a WAN interface) or bridge (a dumb AP, a mesh node); "
+        "auto = where a schedule already exists, else router when the device has a WAN interface and bridge when it has none",
     )
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -1280,6 +1550,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--tz", default=local_zone_name())
     r.add_argument("--router-offset", default="+0000", help="the router clock's offset (default +0000: the ERX runs UTC)")
     r.add_argument("--wan", default="eth0")
+    r.add_argument("--mode", default="router", choices=MODES, help="router: an fw4 include; bridge: a whole bridge-family ruleset")
     r.add_argument("--at", help="ISO instant to render for (DST demos, tests)")
 
     t = add("install-timer", "systemd timer on THIS host running `sync` daily (needs root)", common)
