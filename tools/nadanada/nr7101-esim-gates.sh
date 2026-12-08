@@ -540,7 +540,14 @@ gate_slot_identity() {
         --uim-slot="$SIM_SLOT" 2>&1)"
   # 9000 is BOTH bytes: sw1 144 and sw2 0. Matching sw1 alone let a
   # 61xx / 63Cx status through as a proven eUICC.
-  case "$(printf '%s' "$out" | tr -d ' ')" in
+  #
+  # `uqmi` pretty-prints its JSON across lines with tabs and embedded \r\n, so
+  # the separator between the two fields is a newline, not just a space. The
+  # first version of this stripped spaces only and therefore never matched its
+  # own output: it printed `"sw1": 144, "sw2": 0` (which IS 9000) and then
+  # reported "did not answer the ISD-R AID with 9000" in the same breath. Strip
+  # ALL whitespace, including newlines and CRs, before matching.
+  case "$(printf '%s' "$out" | tr -d ' \t\r\n')" in
     *'"sw1":144,"sw2":0'*) : ;;
     *) fail "logical slot $SIM_SLOT did not answer the ISD-R AID with 9000: $out"; return 1 ;;
   esac
