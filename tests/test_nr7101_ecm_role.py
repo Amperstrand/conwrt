@@ -180,3 +180,66 @@ def test_ecm_targets_never_touch_the_card():
     text = block.group(0)
     for forbidden in ("profile download", "profile enable", "activation"):
         assert forbidden not in text
+
+
+# --- the node-side evidence must be specific -------------------------------
+
+def test_default_route_assertion_requires_the_cellular_netdev():
+    """`default via <anything>` is not proof the unit routes through cellular.
+
+    A bench uplink on br-lan, or a stale route, satisfies a bare
+    'default via' check on a unit that carries no cellular traffic at all.
+    """
+    body = read(TASKS)
+    block = body.split("Assert the node actually has an address")[1].split("\n\n- name:")[0]
+    assert "dev ' ~ nr7101_ecm_netdev" in block, (
+        "the route assertion does not require the default route to be via the "
+        "cellular netdev"
+    )
+
+
+def test_route_read_is_anchored_because_busybox_ignores_the_filter():
+    """`ip route show default` returns EVERY route on BusyBox.
+
+    So a check that greps the output for the netdev passes on the subnet route,
+    which exists as soon as the lease lands. The read must anchor on '^default '.
+    """
+    body = read(TASKS)
+    assert "grep '^default '" in body, "the route read is not anchored"
+    # Scope this to COMMAND lines: the comment above the task names the broken
+    # form deliberately, and a file-wide search would fail the fix for
+    # explaining itself.
+    commands = [
+        ln.strip() for ln in body.splitlines()
+        if ln.strip().startswith("ip route")
+    ]
+    assert commands, "no ip route command found"
+    for ln in commands:
+        assert "show default" not in ln, (
+            f"BusyBox ip ignores the selector; do not rely on it: {ln}"
+        )
+
+
+def test_live_nat_is_asserted_including_the_forward_chain():
+    """A masquerade rule alone passes a unit that refuses the traffic.
+
+    Measured: `uci commit firewall` succeeded, the masquerade rule was present,
+    accept_to_wan still named only "wan", and every client got
+    "Destination Net Unreachable". The forward chain is what decides.
+    """
+    body = read(TASKS)
+    block = body.split("Assert the live firewall")[1].split("\n\n- name:")[0]
+    assert "masquerade" in block
+    assert "accept_to_wan" in body, "the forward chain is never inspected"
+    assert "nr7101_ecm_netdev" in block, (
+        "the NAT assertion does not name the netdev it requires"
+    )
+
+
+def test_nat_assertion_reads_live_rules_not_uci():
+    """uci is the intent; nft is the behaviour. Asserting on uci passes a stale
+    ruleset, which is the exact failure observed."""
+    body = read(TASKS)
+    block = body.split("Read the address, the default route and the live NAT")[1].split("\n\n- name:")[0]
+    assert "nft list chain" in block
+    assert "uci get firewall" not in block
