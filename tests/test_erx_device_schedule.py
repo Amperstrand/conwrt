@@ -33,8 +33,8 @@ DISARM = f"rm -f {FLAG}"
 UNSET = object()
 
 
-def block(name="kid-pc", mac=MAC, start="21:00", stop="00:00", days=()):
-    return sched.make_block(name, mac, start, stop, days)
+def block(name="kid-pc", mac=MAC, start="21:00", stop="00:00", days=(), **fields):  # fields: paused, allow_until
+    return sched.make_block(name, mac, start, stop, days, **fields)
 
 
 def include(blocks, at=WINTER, offset="+0000", tz=TZ):
@@ -78,6 +78,7 @@ class FakeRouter:
         self.rate = 5  # other devices' new-flow packets per sample; None = counter unreadable
         self.accept = 1000
         self.tmp_free = 6144
+        self.clock_skew = 0  # seconds the router's clock runs ahead of "now"
         self.flag = False  # the deadman flag file
         self.loop = False  # the deadman loop process
         self.exit_after = 0  # alive polls before the loop notices its flag has gone
@@ -103,6 +104,8 @@ class FakeRouter:
                 return hit
         if cmd == "date +%z":
             return 0, self.offset + "\n"
+        if cmd == "date +%s":
+            return 0, f"{int(sched.utcnow().timestamp()) + self.clock_skew}\n"
         if cmd == "df -k /tmp | tail -1 | awk '{print $4}'":
             return 0, f"{self.tmp_free}\n"
         if cmd == "uci -q get network.wan.device":
@@ -772,6 +775,115 @@ class TestPauseResume:
         seen = []
         assert sched.cmd_status(args("status"), fake.rt, seen.append) == 0
         assert any("PAUSED" in line for line in seen)
+
+
+class TestExtend:
+    """WINTER is Monday 21:00 Oslo: the minute a 21:00 window opens."""
+
+    @staticmethod
+    def scheduled(fake, **fields):
+        fake.file = fake.live = include([block(**fields)])
+        fake.static = {"kid-pc": MAC}
+        return fake
+
+    def test_a_bonus_renders_an_absolute_accept_ahead_of_the_window_drops(self, fake):
+        self.scheduled(fake)
+        seen = []
+        assert sched.cmd_extend(args("extend", "--device", "kid-pc", "--minutes", "15"), fake.rt, seen.append) == 0
+        out_, in_ = rules(on_disk(fake))
+        assert out_[0].endswith(f'ether saddr {MAC} meta time "2000-01-01 00:00:00"-"2026-12-07 20:15:00" counter accept comment "!sched: kid-pc bonus to-wan"')
+        assert in_[0].endswith('counter accept comment "!sched: kid-pc bonus from-wan"')
+        assert 'meta hour "20:00:00"-"22:59:59"' in out_[1]  # the window rules stay, below the bonus
+        assert fake.reloads == 1 and not fake.flag
+        assert any("bonus until 21:15 Europe/Oslo" in x for x in seen) and any("BLOCKED NOW (bonus until 21:15)" in x for x in seen)
+
+    def test_the_bonus_end_is_written_in_router_clock_time(self, fake):
+        self.scheduled(fake)
+        fake.offset = "+0100"
+        sched.cmd_extend(args("extend", "--device", "kid-pc", "--minutes", "15"), fake.rt, quiet)
+        assert '"2026-12-07 21:15:00"' in rules(on_disk(fake))[0][0]
+
+    def test_a_pause_outranks_the_bonus(self, fake):
+        self.scheduled(fake, paused=True, allow_until="2026-12-07T20:15:00+00:00")
+        lines = sched.rule_lines(on_disk(fake))
+        assert "paused to-wan" in lines[0] and "bonus to-wan" in lines[2]
+
+    def test_a_bonus_is_a_promise_until_an_instant_only(self, fake, monkeypatch):
+        self.scheduled(fake, allow_until="2026-12-07T20:15:00+00:00")
+        late = WINTER + timedelta(minutes=16)
+        monkeypatch.setattr(sched, "utcnow", lambda: late)
+        assert not any("bonus" in ln for ln in sched.rule_lines(include([block(allow_until="2026-12-07T20:15:00+00:00")], at=late)))
+        seen = []
+        assert sched.cmd_status(args("status"), fake.rt, seen.append) == 1  # the file still carries the spent rule
+        assert any("bonus ran out" in x for x in seen)
+        assert sched.cmd_sync(args("sync"), fake.rt, quiet) == 0
+        assert "bonus" not in on_disk(fake) and "allow_until" not in on_disk(fake)
+        assert sched.cmd_status(args("status"), fake.rt, quiet) == 0
+
+    def test_until_is_read_in_the_schedule_zone_and_must_be_in_the_future(self, fake):
+        self.scheduled(fake)
+        sched.cmd_extend(args("extend", "--device", "kid-pc", "--until", "21:30"), fake.rt, quiet)
+        assert '"2026-12-07 20:30:00"' in rules(on_disk(fake))[0][0]  # 21:30 Oslo is 20:30 on a UTC router
+        assert fake.reloads == 1
+        with pytest.raises(sched.ScheduleError, match="already past"):
+            sched.cmd_extend(args("extend", "--device", "kid-pc", "--until", "20:30"), fake.rt, quiet)
+        assert fake.reloads == 1
+
+    @pytest.mark.parametrize("minutes", (0, -5, 721, 100000))
+    def test_minutes_are_bounded(self, fake, minutes):
+        self.scheduled(fake)
+        with pytest.raises(sched.ScheduleError, match="1..720"):
+            sched.cmd_extend(args("extend", "--device", "kid-pc", "--minutes", str(minutes)), fake.rt, quiet)
+        assert fake.reloads == 0
+
+    def test_a_router_clock_that_disagrees_refuses_the_bonus(self, fake):
+        self.scheduled(fake)
+        before = on_disk(fake)
+        fake.clock_skew = 3600
+        with pytest.raises(sched.ScheduleError, match=r"clock is \+3600 s"):
+            sched.cmd_extend(args("extend", "--device", "kid-pc", "--minutes", "15"), fake.rt, quiet)
+        fake.clock_skew = 60
+        assert sched.cmd_extend(args("extend", "--device", "kid-pc", "--minutes", "15"), fake.rt, quiet) == 0
+        assert on_disk(fake) != before and fake.reloads == 1
+
+    def test_extend_refuses_a_paused_device_an_unknown_one_and_this_hosts_mac(self, fake, monkeypatch):
+        self.scheduled(fake, paused=True)
+        with pytest.raises(sched.ScheduleError, match="is paused"):
+            sched.cmd_extend(args("extend", "--device", "kid-pc", "--minutes", "15"), fake.rt, quiet)
+        with pytest.raises(sched.ScheduleError, match="no device 'x'"):
+            sched.cmd_extend(args("extend", "--device", "x", "--minutes", "15"), fake.rt, quiet)
+        fake.file = fake.live = include([block()])
+        monkeypatch.setattr(sched, "local_macs", lambda: {MAC})
+        with pytest.raises(sched.ScheduleError, match="own uplink"):
+            sched.cmd_extend(args("extend", "--device", "kid-pc", "--minutes", "15"), fake.rt, quiet)
+        assert fake.reloads == 0
+
+    def test_extend_needs_a_schedule_and_dry_run_writes_nothing(self, fake):
+        with pytest.raises(sched.ScheduleError, match="nothing is scheduled"):
+            sched.cmd_extend(args("extend", "--device", "kid-pc", "--minutes", "15"), fake.rt, quiet)
+        self.scheduled(fake)
+        before = on_disk(fake)
+        assert sched.cmd_extend(args("extend", "--device", "kid-pc", "--minutes", "15", "--dry-run"), fake.rt, quiet) == 0
+        assert on_disk(fake) == before and fake.reloads == 0
+
+    def test_a_new_window_neither_lifts_a_pause_nor_a_bonus(self, fake):
+        self.scheduled(fake, paused=True, allow_until="2026-12-07T20:15:00+00:00")
+        sched.cmd_set(args("set", "--device", "kid-pc", "--block", "22:00-23:00"), fake.rt, quiet)
+        [after] = sched.blocks_from_file(on_disk(fake))
+        assert (after.start, after.stop, after.paused, after.allow_until) == ("22:00", "23:00", True, "2026-12-07T20:15:00+00:00")
+
+    def test_a_corrupt_bonus_in_the_spec_is_refused_with_the_device_named(self):
+        text = include([block()])
+        broken = text.replace('"days":[]', '"days":[],"allow_until":"yesterday"')
+        with pytest.raises(sched.ScheduleError, match="allow_until"):
+            sched.blocks_from_file(broken)
+
+    def test_a_bonus_without_an_offset_is_refused(self):
+        with pytest.raises(sched.ScheduleError, match="does not say its offset"):
+            block(allow_until="2026-12-07T20:15:00")
+
+    def test_an_ordinary_entry_serialises_without_a_bonus_key(self):
+        assert "allow_until" not in block().to_dict() and sched.bonus_until(block(), WINTER) is None
 
 
 class TestStatusTimerCli:

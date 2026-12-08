@@ -107,6 +107,9 @@ ACCEPT_RULE = "accept wan IPv4/IPv6 traffic"
 TIMER = "erx-device-schedule-sync"
 UNIT_DIR = "/etc/systemd/system"
 DEFAULT_BLOCK = "21:00-00:00"
+MAX_BONUS_MINUTES = 720  # "a few more minutes": beyond half a day is a schedule change, not a bonus
+MAX_CLOCK_SKEW = 120  # seconds the router's clock may differ from this host's for an absolute bonus time
+BONUS_START = "2000-01-01 00:00:00"  # a bonus rule covers "from the beginning of time until allow_until"
 
 LIVE_RULE = re.compile(r"counter packets (\d+) bytes (\d+).*comment \"" + re.escape(MARK) + r' ([^"]+)"')
 
@@ -179,6 +182,39 @@ def parse_offset(text: str) -> timedelta:
         raise ScheduleError(f"bad clock offset {text!r} (expected +HHMM)")
     sign = -1 if m[1] == "-" else 1
     return sign * timedelta(hours=int(m[2]), minutes=int(m[3]))
+
+
+def parse_instant(text: str, what: str) -> datetime:
+    """An ISO instant that says which offset it is in ('2026-12-07T20:15:00+00:00')."""
+    try:
+        instant = datetime.fromisoformat(text)
+    except (TypeError, ValueError) as exc:
+        raise ScheduleError(f"{what} is not an ISO instant: {text!r}") from exc
+    if instant.utcoffset() is None:
+        raise ScheduleError(f"{what} does not say its offset: {text!r}")
+    return instant
+
+
+def bonus_until(block: Block, now: datetime) -> datetime | None:
+    """The instant a still-running bonus ends, or None."""
+    if not block.allow_until:
+        return None
+    until = parse_instant(block.allow_until, f"{block.name}: allow_until")
+    return until if until > now else None
+
+
+def expire_bonuses(blocks: list[Block], now: datetime) -> list[Block]:
+    """The same devices with bonuses that have run out taken out of the spec."""
+    return [replace(b, allow_until=None) if b.allow_until and not bonus_until(b, now) else b for b in blocks]
+
+
+def now_line(block: Block, tz_name: str, now: datetime) -> str:
+    """What the clock means for this device right now."""
+    if block.paused:
+        return "PAUSED: no internet until `resume`"
+    bonus = bonus_until(block, now)
+    bonus_text = f" (bonus until {bonus.astimezone(load_zone(tz_name)).strftime('%H:%M')})" if bonus else ""
+    return ("BLOCKED NOW" if is_blocked(block, tz_name, now) else "allowed now") + bonus_text
 
 
 def load_zone(name: str) -> ZoneInfo:
@@ -263,6 +299,7 @@ class Block:
     stop: str
     days: tuple[str, ...] = ()  # () = every day
     paused: bool = False  # no internet now, whatever the clock says, until `resume`
+    allow_until: str | None = None  # ISO instant (UTC) a bonus runs until: internet allowed even inside a window
 
     @property
     def start_min(self) -> int:
@@ -278,6 +315,8 @@ class Block:
         d = {"name": self.name, "mac": self.mac, "start": self.start, "stop": self.stop, "days": list(self.days)}
         if self.paused:
             d["paused"] = True  # only when set: an ordinary entry reads exactly as it did before pauses existed
+        if self.allow_until:
+            d["allow_until"] = self.allow_until
         return d
 
     def describe(self, tz_name: str) -> str:
@@ -286,13 +325,22 @@ class Block:
 
 
 def make_block(
-    name: str, mac: str | None, start: str, stop: str, days: str | tuple[str, ...], *, paused: bool = False
+    name: str,
+    mac: str | None,
+    start: str,
+    stop: str,
+    days: str | tuple[str, ...],
+    *,
+    paused: bool = False,
+    allow_until: str | None = None,
 ) -> Block:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", name):
         raise ScheduleError(f"bad device name {name!r} (letters, digits, _ . - only)")
     normalized = normalize_mac(mac or "")
     if not normalized:
         raise ScheduleError(f"bad MAC {mac!r} for {name}")
+    if allow_until:
+        parse_instant(allow_until, f"{name}: allow_until")
     return Block(
         name=name,
         mac=normalized,
@@ -300,6 +348,7 @@ def make_block(
         stop=parse_hm(stop, "stop").strftime("%H:%M"),
         days=parse_days(days) if isinstance(days, str) else tuple(d for d in WEEKDAYS if d in days),
         paused=bool(paused),
+        allow_until=allow_until,
     )
 
 
@@ -387,6 +436,12 @@ def render(
         if block.paused:  # first in the chain: a pause wins over any bonus time and over the clock
             rules.append(f'\toifname "{wan}" ether saddr {block.mac} counter reject comment "{MARK} {block.name} paused to-wan"')
             rules.append(f'\tiifname "{wan}" ether daddr {block.mac} counter drop comment "{MARK} {block.name} paused from-wan"')
+        bonus = bonus_until(block, now)
+        if bonus:  # then the bonus: an accept here ends the chain, so the window drops below never run
+            router_tz = timezone(parse_offset(router_offset))
+            span = f'meta time "{BONUS_START}"-"{bonus.astimezone(router_tz).strftime("%Y-%m-%d %H:%M:%S")}"'
+            rules.append(f'\toifname "{wan}" ether saddr {block.mac} {span} counter accept comment "{MARK} {block.name} bonus to-wan"')
+            rules.append(f'\tiifname "{wan}" ether daddr {block.mac} {span} counter accept comment "{MARK} {block.name} bonus from-wan"')
         found = ranges(block, tz_name=tz_name, router_offset=router_offset, now=now)
         for (first, last), weekdays in sorted(found.items()):
             day = ""
@@ -445,7 +500,13 @@ def blocks_from_file(text: str) -> list[Block]:
         try:
             blocks.append(
                 make_block(
-                    dev["name"], dev.get("mac"), dev["start"], dev["stop"], tuple(dev.get("days") or ()), paused=dev.get("paused")
+                    dev["name"],
+                    dev.get("mac"),
+                    dev["start"],
+                    dev["stop"],
+                    tuple(dev.get("days") or ()),
+                    paused=dev.get("paused"),
+                    allow_until=dev.get("allow_until"),
                 )
             )
         except KeyError as exc:
@@ -769,9 +830,9 @@ def apply(rt: Router, new: str | None, log=print) -> None:
 
 
 def _fresh(rt: Router, blocks: list[Block], tz_name: str) -> str | None:
-    """Re-render existing blocks for the router's offset as it is right now."""
+    """Re-render for the router's offset as it is right now, without bonuses that have run out."""
     now = utcnow()
-    return render(blocks, tz_name=tz_name, router_offset=rt.offset(), wan=rt.wan_device(), now=now, rendered_at=now)
+    return render(expire_bonuses(blocks, now), tz_name=tz_name, router_offset=rt.offset(), wan=rt.wan_device(), now=now, rendered_at=now)
 
 
 def _context(rt: Router, text: str | None, tz_arg: str | None) -> tuple[str, str]:
@@ -798,14 +859,17 @@ def cmd_set(args, rt: Router, log=print) -> int:
         raise ScheduleError(f"{mac} belongs to the machine this tool runs on — refusing to cut its own uplink")
     old = next((b for b in existing if b.name == name or b.mac == mac), None)
     start, stop = split_block(args.block or (f"{old.start}-{old.stop}" if old else DEFAULT_BLOCK))
-    block = make_block(name, mac, start, stop, args.days or (old.days if old else ()))
+    # the pause and the bonus belong to the device, not to its hours: a new window does not lift them
+    block = make_block(
+        name, mac, start, stop, args.days or (old.days if old else ()), paused=old.paused if old else False, allow_until=old.allow_until if old else None
+    )
     others = [b for b in existing if b is not old and b.name != name and b.mac != mac]
     offset = rt.offset()
     new = render(others + [block], tz_name=tz_name, router_offset=offset, wan=wan, now=now)
     found = ranges(block, tz_name=tz_name, router_offset=offset, now=now)
     log(block.describe(tz_name))
     log(f"  router clock {offset}: {describe_ranges(found)}")
-    log(f"  {'BLOCKED NOW' if is_blocked(block, tz_name, now) else 'allowed now'}")
+    log(f"  {now_line(block, tz_name, now)}")
     if old and old.name != name:
         log(f"  replaces the entry formerly listed as {old.name}")
     if args.dry_run:
@@ -879,6 +943,52 @@ def cmd_resume(args, rt: Router, log=print) -> int:
     return _set_paused(args, rt, log, paused=False)
 
 
+def cmd_extend(args, rt: Router, log=print) -> int:
+    """Bonus time: internet allowed until an absolute instant, even inside a window."""
+    text = rt.read_file()
+    if text is None:
+        raise ScheduleError("nothing is scheduled — `set --device NAME` first")
+    tz_name, wan = _context(rt, text, args.tz)
+    blocks = blocks_from_file(text)
+    hit = next((b for b in blocks if b.name == args.device), None)
+    if hit is None:
+        names = ", ".join(b.name for b in blocks) or "none"
+        raise ScheduleError(f"no device {args.device!r} in the schedule (have: {names})")
+    if hit.mac in local_macs():
+        raise ScheduleError(f"{hit.mac} belongs to the machine this tool runs on — refusing to cut its own uplink")
+    if hit.paused:
+        raise ScheduleError(f"{hit.name} is paused, so a bonus would do nothing — `resume` it first")
+    now = utcnow()
+    # The rule is absolute time on the router; it is only right if the router agrees on what time it is.
+    skew = rt.clock() - int(now.timestamp())
+    if abs(skew) > MAX_CLOCK_SKEW:
+        raise ScheduleError(
+            f"the router's clock is {skew:+d} s from this host's: a bonus would start or end at the wrong moment. "
+            "Fix the router's clock and retry — nothing was changed."
+        )
+    zone = load_zone(tz_name)
+    if args.until:
+        until = datetime.combine(now.astimezone(zone).date(), parse_hm(args.until, "--until"), tzinfo=zone)
+        if until <= now:
+            raise ScheduleError(f"--until {args.until} is already past (it is {now.astimezone(zone).strftime('%H:%M')} {tz_name})")
+    else:
+        if not 1 <= args.minutes <= MAX_BONUS_MINUTES:
+            raise ScheduleError(f"--minutes must be 1..{MAX_BONUS_MINUTES}, got {args.minutes}")
+        until = now + timedelta(minutes=args.minutes)
+    changed = [replace(hit, allow_until=until.isoformat(timespec="seconds")) if b is hit else b for b in blocks]
+    new = render(changed, tz_name=tz_name, router_offset=rt.offset(), wan=wan, now=now, rendered_at=now)
+    shown = until.astimezone(zone).strftime("%H:%M")
+    log(f"{hit.name}: bonus until {shown} {tz_name}")
+    log(f"  {now_line(changed[blocks.index(hit)], tz_name, now)}")
+    if args.dry_run:
+        log("--- include that would be written ---")
+        log(new or "(none)")
+        log("--- end (dry run: nothing written, nothing reloaded) ---")
+        return 0
+    apply(rt, new, log=log)
+    return 0
+
+
 def cmd_sync(args, rt: Router, log=print) -> int:
     """Re-render when the router's offset against the schedule zone has moved (DST)."""
     text = rt.read_file()
@@ -892,7 +1002,7 @@ def cmd_sync(args, rt: Router, log=print) -> int:
         zone_now = utcnow().astimezone(load_zone(tz_name)).strftime("%z")
         log(f"device-schedule: in sync (router clock {offset}, {tz_name} {zone_now})")
         return 0
-    log("device-schedule: render is stale (clock offset moved) — re-rendering")
+    log("device-schedule: render is stale (clock offset moved, or a bonus ran out) — re-rendering")
     if args.dry_run:
         log(fresh or "(file would be removed)")
         return 0
@@ -910,8 +1020,9 @@ def cmd_status(args, rt: Router, log=print) -> int:
         return 0
     tz_name = str(parse_spec(text)["tz"])
     blocks = blocks_from_file(text)
-    fresh = render(blocks, tz_name=tz_name, router_offset=offset, wan=rt.wan_device(), now=now, rendered_at=now)
+    fresh = render(expire_bonuses(blocks, now), tz_name=tz_name, router_offset=offset, wan=rt.wan_device(), now=now, rendered_at=now)
     stale = fresh is None or rule_lines(fresh) != rule_lines(text)
+    spent = [b for b in blocks if b.allow_until and not bonus_until(b, now)]
     live = [(int(m[1]), m[3]) for m in LIVE_RULE.finditer(rt.chain(CHAIN))]
     log(f"include {FILE}: {len(blocks)} device(s); rendered for router offset {rendered_for(text)}")
     zone_now = now.astimezone(load_zone(tz_name)).strftime("%z")
@@ -919,12 +1030,11 @@ def cmd_status(args, rt: Router, log=print) -> int:
     change_text = change.isoformat(timespec="minutes") if change else "not within a year"
     log(f"zone {tz_name}: {zone_now} now; next offset change {change_text}")
     log("state: " + ("STALE — the clock offset moved, run `sync`" if stale else "IN SYNC"))
+    for block in spent:
+        log(f"  {block.name}: its bonus ran out — the rule is inert; `sync` tidies the file")
     for block in blocks:
         log(f"  {block.describe(tz_name)}")
-        if block.paused:
-            log("     PAUSED: no internet until `resume`")
-        else:
-            log(f"     {'BLOCKED NOW' if is_blocked(block, tz_name, now) else 'allowed now'}")
+        log(f"     {now_line(block, tz_name, now)}")
         for packets, label in live:
             if label.startswith(block.name + " "):
                 log(f"     {label:10s} {packets} packet(s) hit since the last reload")
@@ -1038,6 +1148,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     y = add("sync", "re-render if the router's clock offset moved (DST); run daily", common, one)
 
+    x = add("extend", "bonus time: internet allowed until an instant, even inside a window", common, one)
+    x.add_argument("--device", required=True, help="the name it is scheduled under")
+    x.add_argument("--minutes", type=int, help=f"from now (1..{MAX_BONUS_MINUTES})")
+    x.add_argument("--until", help="a wall-clock time HH:MM in the schedule zone, today")
+    x.add_argument("--tz", help="IANA zone the hours are given in (default: the spec's, else this host's)")
+
     for name, help_ in (
         ("pause", "no internet for a device right now, whatever the clock says"),
         ("resume", "lift a pause: the device's schedule applies again"),
@@ -1070,6 +1186,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_set(args, rt)
         if args.cmd == "clear":
             return cmd_clear(args, rt)
+        if args.cmd == "extend":
+            return cmd_extend(args, rt)
         if args.cmd == "pause":
             return cmd_pause(args, rt)
         if args.cmd == "resume":
