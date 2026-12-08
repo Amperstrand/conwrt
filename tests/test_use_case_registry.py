@@ -36,6 +36,7 @@ EXPECTED: dict[str, tuple[str, str]] = {
     "nodns": ("ssh", "auto"),
     "openclash": ("ssh", "auto"),
     "pbr": ("both", "auto"),
+    "port-forward": ("ssh", "auto"),
     "rescue-watchdog": ("both", "auto"),
     "sqm": ("both", "auto"),
     "ssh-hardening": ("both", "auto"),

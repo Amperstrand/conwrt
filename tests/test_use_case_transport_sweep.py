@@ -64,6 +64,7 @@ REQUIRED_PARAMS = {
         "password": "sspass",
         "upstream_gateway": "192.168.1.1",
     },
+    "port-forward": {"public_port": 8080, "target_ip": "192.168.1.10"},
 }
 
 PRESETS = sorted(registry())
