@@ -540,13 +540,30 @@ gate_slot_identity() {
         --uim-slot="$SIM_SLOT" 2>&1)"
   # 9000 is BOTH bytes: sw1 144 and sw2 0. Matching sw1 alone let a
   # 61xx / 63Cx status through as a proven eUICC.
-  case "$(printf '%s' "$out" | tr -d ' ')" in
-    *'"sw1":144,"sw2":0'*) : ;;
-    *) fail "logical slot $SIM_SLOT did not answer the ISD-R AID with 9000: $out"; return 1 ;;
-  esac
+  #
+  # `tr -d ' '` was not enough: uqmi pretty-prints, so the bytes are separated by
+  # a TAB and a NEWLINE, and the compact pattern below never matched a perfectly
+  # good 9000. That reported a healthy eUICC as the wrong slot.
+  #
+  # Use OCTAL escapes, not the [:space:] class: busybox `tr` does not support
+  # character classes and silently treats "[:space:]" as the literal letters
+  # s,p,a,c,e — which corrupts the JSON instead of compacting it. Verified on
+  # the unit: printf '{"sw1": 1}' | tr -d '[:space:]' emitted '{"w1" 1}'.
+  # Read the channel id BEFORE judging the status, and close it on BOTH paths.
+  # Returning on the failure branch used to leak the channel this gate had just
+  # opened; the next gate then got 6A81 on MANAGE CHANNEL open and reported a
+  # channel-pool exhaustion that this gate had caused. A diagnostic must not
+  # damage the thing it is diagnosing.
   ch="$(printf '%s' "$out" | sed -n 's/.*"channel_id": *\([0-9]*\).*/\1/p')"
-  [ -n "$ch" ] && uqmi -t 8000 -d "$WDM_DEV" --uim-channel-close \
-        --uim-slot="$SIM_SLOT" --uim-channel-id="$ch" >/dev/null 2>&1 || true
+  close_ch() {
+    [ -n "$ch" ] && uqmi -t 8000 -d "$WDM_DEV" --uim-channel-close \
+          --uim-slot="$SIM_SLOT" --uim-channel-id="$ch" >/dev/null 2>&1 || true
+  }
+  case "$(printf '%s' "$out" | tr -d ' \011\012\015')" in
+    *'"sw1":144,"sw2":0'*) : ;;
+    *) close_ch; fail "logical slot $SIM_SLOT did not answer the ISD-R AID with 9000: $out"; return 1 ;;
+  esac
+  close_ch
   pass "logical slot $SIM_SLOT is the eUICC (ISD-R SELECT 9000)"
 }
 
