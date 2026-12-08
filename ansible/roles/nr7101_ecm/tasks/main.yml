@@ -308,25 +308,60 @@
     sleep 15
   changed_when: false
 
-- name: Read the address and route back from the node
+# Anchor the route read on `^default ` rather than asking `ip route show
+# default`: BusyBox's ip IGNORES the filter and prints the whole table. That
+# makes "does the output mention the netdev" pass on the SUBNET route
+# (192.168.x.0/24 dev usb0 scope link), which is present the moment the lease
+# lands — with or without a default route. Measured on kernel 6.12 /
+# BusyBox 1.37: `ip route show default` returns every route.
+- name: Read the address, the default route and the live NAT chains from the node
   ansible.builtin.raw: |
+    echo '---addr---'
     ip -4 addr show {{ nr7101_ecm_netdev }} | grep 'inet ' || true
-    ip route | grep '^default' || true
+    echo '---default---'
+    ip route | grep '^default ' || true
+    echo '---srcnat---'
+    nft list chain inet fw4 srcnat_wan 2>/dev/null || true
+    echo '---forward---'
+    nft list chain inet fw4 accept_to_wan 2>/dev/null || true
   register: ecm_addr
   changed_when: false
 
-- name: Assert the node actually has an address and a default route
-  # The play's own "changed" is not evidence. These two lines are.
+- name: Assert the node actually has an address and a default route THROUGH the cellular netdev
+  # The play's own "changed" is not evidence. These lines are.
   ansible.builtin.assert:
     that:
       - ecm_addr.stdout is search('inet ')
-      - ecm_addr.stdout is search('default via')
+      # Two things, not one. "default via <something>" passes when an unrelated
+      # link owns the default (a bench uplink on br-lan, a stale wwan route),
+      # which is a unit that does not route through cellular at all.
+      - ecm_addr.stdout is search('(?m)^default .*dev ' ~ nr7101_ecm_netdev)
     fail_msg: |
-      The node has no address or no default route through the cellular netdev.
-      Observed: {{ ecm_addr.stdout }}
+      The node has no address, or no default route through {{ nr7101_ecm_netdev }}.
+      Observed:
+      {{ ecm_addr.stdout }}
       This is exactly the failure the QMI path produced: an address that never
       carried traffic. Do not treat this unit as working.
     quiet: true
+
+- name: Assert the live firewall actually forwards and masquerades the cellular netdev
+  # A committed zone change does NOT reach the running ruleset until a reload.
+  # Measured on the unit: `uci commit firewall` succeeded, the masquerade rule
+  # was present, the forward chain still named only "wan", and every client got
+  # "Destination Net Unreachable". Checking only for a masquerade rule passes
+  # that state — the forward chain is the one that decides.
+  ansible.builtin.assert:
+    that:
+      - ecm_addr.stdout is search('masquerade')
+      - ecm_addr.stdout is search('"wan", "' ~ nr7101_ecm_netdev ~ '"')
+    fail_msg: |
+      The live NAT rules do not cover {{ nr7101_ecm_netdev }}.
+      A masquerade rule alone is not enough: if the forward chain does not name
+      the device, the unit is refusing the traffic. Reload the firewall
+      ("fw4 reload") or re-converge — the zone membership is committed but the
+      running ruleset is stale.
+      Observed:
+      {{ ecm_addr.stdout }}
 
 - name: Prove traffic leaves the unit through the cellular path
   ansible.builtin.raw: |
