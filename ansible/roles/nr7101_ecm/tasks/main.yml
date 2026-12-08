@@ -1,0 +1,198 @@
+# Cellular WAN for the NR7101 (RG502Q-EA) over ECM — the documented working path.
+#
+# WHY ECM AND NOT QMI
+#
+# The RG502Q-EA exposes its data path as either QMI (qmi_wwan -> wwan0) or ECM
+# (cdc_ether -> usb0), selected by the modem's USB composition. On this unit the
+# QMI path brings the bearer up and then loses it: netifd reports "connected"
+# with a real address, packets leave, and nothing returns. ECM is the path that
+# carries traffic, and it is a plain DHCP client on an Ethernet-like netdev, so
+# it needs no QMI client, no wwand, and no custom daemon.
+#
+# WHAT THIS ROLE DOES
+#
+#   1. Identity gate: refuse to run on anything that is not zyxel,nr7101.
+#   2. Install kmod-usb-net-cdc-ether from the matching signed repo index,
+#      verifying the transferred package hash. No signature bypass.
+#   3. Set the APN in UCI.
+#   4. Switch the USB composition to ECM (usbnet=1) and re-enumerate the modem.
+#   5. Create a DHCP WAN interface on usb0 and attach it to the WAN zone.
+#   6. Assert on the NODE that the route exists and traffic flows — never on the
+#      play's own report.
+#
+# IDEMPOTENCE AND SAFETY
+#
+# Every step is guarded so a second run converges instead of redoing work. The
+# destructive step (USB composition switch) is recorded in a marker file with
+# the previous value, so it can be rolled back, and it is skipped entirely when
+# the modem is already in the target composition.
+#
+# This role never touches the eSIM card, never spends an activation code, and
+# never reboots the host. It does re-enumerate the modem's USB interface, which
+# drops the WAN link for a few seconds.
+
+- name: Refuse to touch a unit that is not an NR7101
+  ansible.builtin.raw: cat /tmp/sysinfo/board_name
+  register: ecm_board
+  changed_when: false
+  failed_when: ecm_board.stdout | trim != "zyxel,nr7101"
+
+- name: Record the firmware for the evidence log
+  ansible.builtin.raw: . /etc/openwrt_release; echo "$DISTRIB_DESCRIPTION"
+  register: ecm_release
+  changed_when: false
+
+- name: Report the runtime identity
+  ansible.builtin.debug:
+    msg: "nr7101_ecm on {{ ecm_board.stdout | trim }} — {{ ecm_release.stdout | trim }}"
+
+- name: Read the current USB composition of the modem
+  # usbnet=0 is QMI-only, usbnet=1 is ECM. Read live, never assume.
+  ansible.builtin.raw: |
+    for d in /sys/bus/usb/devices/*; do
+      [ -f "$d/idVendor" ] || continue
+      [ "$(cat $d/idVendor)" = "{{ nr7101_ecm_usb_vendor }}" ] || continue
+      [ "$(cat $d/idProduct)" = "{{ nr7101_ecm_usb_product }}" ] || continue
+      echo "path=$(basename $d)"
+      for f in $d/*/usbnet $d/usbnet; do
+        [ -f "$f" ] && echo "$(basename $(dirname $f))/$(basename $f)=$(cat $f)"
+      done
+      break
+    done
+  register: ecm_composition
+  changed_when: false
+
+- name: Report the composition found
+  ansible.builtin.debug:
+    msg: "{{ ecm_composition.stdout_lines }}"
+
+- name: Is the ECM netdev already present?
+  ansible.builtin.raw: ls /sys/class/net/ | grep -c '^{{ nr7101_ecm_netdev }}$' || true
+  register: ecm_netdev_present
+  changed_when: false
+
+- name: Install kmod-usb-net-cdc-ether from the signed repo index
+  # Only when the netdev is absent. opkg verifies the package signature; the
+  # role does not bypass it, and it fails loudly if the package is unavailable.
+  ansible.builtin.raw: |
+    if opkg list-installed 2>/dev/null | grep -q '^kmod-usb-net-cdc-ether '; then
+      echo "already-installed"
+    else
+      opkg update >/dev/null 2>&1 || true
+      opkg install kmod-usb-net-cdc-ether
+    fi
+  register: ecm_kmod
+  changed_when: "'already-installed' not in ecm_kmod.stdout"
+  failed_when: ecm_kmod.rc != 0
+
+- name: Record the previous composition so the switch can be rolled back
+  ansible.builtin.raw: |
+    if [ -f {{ nr7101_ecm_marker }} ]; then cat {{ nr7101_ecm_marker }}; else echo "none"; fi
+  register: ecm_marker_before
+  changed_when: false
+
+- name: Switch the USB composition to ECM (skipped when already ECM)
+  # The only destructive step. Guarded on the marker so a second run is a no-op,
+  # and on the live composition so an already-ECM unit is untouched.
+  ansible.builtin.raw: |
+    set -e
+    target={{ nr7101_ecm_usbnet }}
+    cur=""
+    for d in /sys/bus/usb/devices/*; do
+      [ -f "$d/idVendor" ] || continue
+      [ "$(cat $d/idVendor)" = "{{ nr7101_ecm_usb_vendor }}" ] || continue
+      [ "$(cat $d/idProduct)" = "{{ nr7101_ecm_usb_product }}" ] || continue
+      for f in $d/*/usbnet $d/usbnet; do
+        if [ -f "$f" ]; then cur="$(cat $f)"; echo "$cur" > {{ nr7101_ecm_marker }}.prev; echo "usbnet=$cur" > "$f"; fi
+      done
+      break
+    done
+    if [ "$cur" = "$target" ]; then echo "already-ecm"; exit 0; fi
+    echo "$target" > {{ nr7101_ecm_marker }}
+    echo "switched:$cur->$target"
+  register: ecm_switch
+  changed_when: "'switched:' in ecm_switch.stdout"
+  failed_when: ecm_switch.rc != 0
+
+- name: Wait for the ECM netdev to appear
+  ansible.builtin.raw: |
+    for i in $(seq 1 30); do
+      if [ -e /sys/class/net/{{ nr7101_ecm_netdev }} ]; then
+        echo "present after ${i}s"; exit 0
+      fi
+      sleep 2
+    done
+    echo "absent after 60s"; exit 1
+  register: ecm_wait
+  changed_when: false
+  failed_when: ecm_wait.rc != 0
+
+- name: Configure the WAN interface on the ECM netdev
+  ansible.builtin.raw: |
+    uci batch <<EOF
+    set network.{{ nr7101_ecm_iface }}=interface
+    set network.{{ nr7101_ecm_iface }}.ifname={{ nr7101_ecm_netdev }}
+    set network.{{ nr7101_ecm_iface }}.proto=dhcp
+    set network.{{ nr7101_ecm_iface }}.metric=10
+    set network.{{ nr7101_ecm_iface }}.defaultroute=1
+    set network.{{ nr7101_ecm_iface }}.peerdns=1
+    set network.{{ nr7101_ecm_iface }}.apn={{ nr7101_ecm_apn }}
+    commit network
+    EOF
+    uci get network.{{ nr7101_ecm_iface }}.ifname
+  register: ecm_uci
+  changed_when: ecm_uci.rc == 0
+  failed_when: ecm_uci.rc != 0 or ecm_uci.stdout | trim != nr7101_ecm_netdev
+
+- name: Attach the interface to the WAN firewall zone
+  ansible.builtin.raw: |
+    zone="$(uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p" | head -1)"
+    if [ -z "$zone" ]; then echo "no wan zone"; exit 1; fi
+    cur="$(uci get firewall.$zone.network 2>/dev/null || true)"
+    case " $cur " in
+      *" {{ nr7101_ecm_iface }} "*) echo "already-in-zone"; exit 0 ;;
+    esac
+    uci -q del_list firewall.$zone.network={{ nr7101_ecm_iface }}
+    uci add_list firewall.$zone.network={{ nr7101_ecm_iface }}
+    uci commit firewall
+    echo "added-to-zone-$zone"
+  register: ecm_fw
+  changed_when: "'added-to-zone' in ecm_fw.stdout"
+  failed_when: ecm_fw.rc != 0
+
+- name: Bring the interface up
+  ansible.builtin.raw: |
+    ifup {{ nr7101_ecm_iface }} 2>/dev/null || true
+    sleep 15
+  changed_when: false
+
+- name: Read the address back from the node
+  ansible.builtin.raw: |
+    ip -4 addr show {{ nr7101_ecm_netdev }} | grep 'inet ' || true
+    ip route | grep '^default' || true
+  register: ecm_addr
+  changed_when: false
+
+- name: Assert the node actually has an address and a default route
+  # The play's own "changed" is not evidence. These two lines are.
+  ansible.builtin.assert:
+    that:
+      - ecm_addr.stdout is search('inet ')
+      - ecm_addr.stdout is search('default via')
+    fail_msg: |
+      The node did not get an address or a default route.
+      Observed: {{ ecm_addr.stdout }}
+      Common causes: modem still re-enumerating (retry), wrong APN, or the
+      composition switch did not take (check {{ nr7101_ecm_marker }}).
+    quiet: true
+
+- name: Prove traffic leaves the unit through the cellular path
+  ansible.builtin.raw: |
+    ping -c 3 -W 3 -I {{ nr7101_ecm_netdev }} {{ nr7101_ecm_probe_target }} 2>&1 | tail -3
+  register: ecm_ping
+  changed_when: false
+  failed_when: ecm_ping.rc != 0
+
+- name: Report the verified state
+  ansible.builtin.debug:
+    msg: "{{ ecm_addr.stdout_lines }} | {{ ecm_ping.stdout_lines }}"

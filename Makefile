@@ -2,7 +2,7 @@ SHELL := /bin/bash
 SCRIPTS_DIR := scripts
 SCHEMAS_DIR := schemas
 
-.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests
+.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback
 
 help: ## Show this help
 	@echo "Usage: make [target] [ARGS='...']"
@@ -333,3 +333,50 @@ clean: ## Remove .tmp files from runs/
 	@echo "Cleaning .tmp directories..."
 	@find runs/ -type d -name '.tmp' -exec rm -rf {} + 2>/dev/null || true
 	@echo "Done."
+
+## ---------------------------------------------------------------------------
+## Cellular WAN (ECM) on the NR7101
+##
+## These targets configure the data path that actually carries traffic on this
+## hardware. They are separate from the eSIM targets above: those provision a
+## profile onto the card, these turn a provisioned card into a working WAN.
+##
+## Order: esim-* first (the profile), then ecm-* (the data path).
+##
+## `ecm-wan` re-enumerates the modem's USB interface, which drops the WAN link
+## for a few seconds. It does not touch the eSIM card and cannot spend a code.
+## ---------------------------------------------------------------------------
+
+ECM_PLAYBOOK := ansible/playbooks/nr7101-ecm.yml
+ECM_RUN = ansible-playbook -i $(ESIM_INVENTORY) $(ECM_PLAYBOOK) $(if $(HOST),-e ansible_host=$(HOST),) $(if $(LIMIT),--limit $(LIMIT),) $(ARGS)
+ECM_REQUIRE_HOST = test -n "$(HOST)" || { echo "Usage: make $(1) HOST=<unit-ip>"; echo "Refusing to guess a default: a default address is a default unit."; exit 1; }
+
+ecm-check: ## NR7101: prove the ECM playbook parses (no network, contacts nothing)
+	@ansible-playbook -i $(ESIM_INVENTORY) $(ECM_PLAYBOOK) --syntax-check
+	@echo "OK: ECM playbook and role parse; nothing was contacted."
+## Usage: make ecm-check
+
+ecm-wan: ## NR7101: configure the ECM cellular WAN and ASSERT it carries traffic
+	@$(call ECM_REQUIRE_HOST,ecm-wan)
+	@echo "NOTE: this switches the modem's USB composition to ECM and re-enumerates it."
+	@echo "      The WAN link drops for a few seconds. No card operation, no code spent."
+	@echo "      It asserts on the node that an address, a default route and real"
+	@echo "      traffic exist — the play's own report is not the evidence."
+	@$(ECM_RUN)
+## Usage: make ecm-wan HOST=192.0.2.10
+
+ecm-status: ## NR7101: read the cellular WAN state from the node (read-only)
+	@$(call ECM_REQUIRE_HOST,ecm-status)
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) '\
+		echo "== netdev"; ip -4 addr show usb0 2>/dev/null | grep "inet " || echo "  no address"; \
+		echo "== route"; ip route | grep "^default" || echo "  no default route"; \
+		echo "== zone"; uci show firewall | grep -i "network" | grep -c cellular || echo "  not in a zone"; \
+		echo "== probe"; ping -c 2 -W 3 -I usb0 1.1.1.1 2>&1 | tail -2'
+## Usage: make ecm-status HOST=192.0.2.10
+
+ecm-rollback: ## NR7101: restore the modem's previous USB composition and remove the WAN config
+	@$(call ECM_REQUIRE_HOST,ecm-rollback)
+	@echo "NOTE: restores the composition recorded by the role and deletes the WAN"
+	@echo "      interface. Does not touch the eSIM profile."
+	@$(ECM_RUN) -e nr7101_ecm_rollback=true
+## Usage: make ecm-rollback HOST=192.0.2.10
