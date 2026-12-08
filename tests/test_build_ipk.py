@@ -106,7 +106,12 @@ class TestBuildIpk(unittest.TestCase):
         ipk_path = _build_ipk(self.output_dir)
         _extract_ipk(ipk_path, self.extract_dir)
         share = os.path.join(self.extract_dir, "data", "usr", "share", "conwrt")
-        for skip in ("validate_models.py", "generate_matrix.py", "dlink_sge_sign.py"):
+        for skip in (
+            "validate_models.py",
+            "generate_matrix.py",
+            "dlink_sge_sign.py",
+            "erx_device_schedule.py",  # host-only: drives the router over ssh (2026-12-07, it also broke the size gate)
+        ):
             self.assertFalse(
                 os.path.exists(os.path.join(share, skip)),
                 f"Dev script should be excluded: {skip}",
