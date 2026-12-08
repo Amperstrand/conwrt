@@ -51,6 +51,10 @@ def _resolve_params(params: dict[str, Any]) -> dict[str, Any]:
     domain = _token(str(params["domain"]), "domain")
     if not domain:
         raise ValueError("domain is required")
+    ip_version = str(params.get("ip_version", "ipv4")).lower()
+    if ip_version not in ("ipv4", "ipv6"):
+        raise ValueError(f"ip_version must be ipv4 or ipv6: {ip_version!r}")
+    ip_network = _token(str(params.get("ip_network", "")), "ip_network")
     r: dict[str, Any] = {
         "provider": provider,
         "domain": domain,
@@ -58,6 +62,8 @@ def _resolve_params(params: dict[str, Any]) -> dict[str, Any]:
         "password": _secret(str(params["password"]), "password"),
         "check_interval": int(params.get("check_interval", 300)),
         "force_interval": int(params.get("force_interval", 2592000)),
+        "ip_version": ip_version,
+        "ip_network": ip_network,
     }
     if provider == "custom":
         url = str(params["update_url"])
@@ -93,6 +99,16 @@ def _build_ddns_ops(params: dict[str, Any]) -> list[Op]:
         values["update_url"] = r["update_url"]
     else:
         values["service_name"] = _PROVIDERS[r["provider"]]
+    if r["ip_version"] == "ipv6":
+        # ddns-scripts: force_ipversion=2 selects the AAAA path; wan6 carries
+        # the routed prefix/address the provider should publish.
+        values["force_ipversion"] = "2"
+        values["ip_source"] = "network"
+        values["ip_network"] = r["ip_network"] or "wan6"
+    elif r["ip_network"]:
+        # Direct/public IPv4 on a non-default interface (e.g. a second WAN).
+        values["ip_source"] = "network"
+        values["ip_network"] = r["ip_network"]
     ops.append(UciSet(config="ddns", section="myddns", values=values))
     ops.append(UciCommit(config="ddns"))
     ops.append(ServiceAction(name="ddns", action="enable"))
@@ -125,6 +141,12 @@ register(UseCase(
                                    description="IP check interval, seconds"),
         "force_interval": ParamDef(type=int, default=2592000, min_value=30,
                                    description="forced update interval, seconds"),
+        "ip_version": ParamDef(type=str, default="ipv4",
+                               choices=("ipv4", "ipv6"),
+                               description="Publish an A (ipv4) or AAAA (ipv6) record"),
+        "ip_network": ParamDef(type=str, default="",
+                               description="Interface/netifd network holding the address "
+                                           "(empty: wan for IPv4, wan6 for IPv6)"),
     },
     build_configure_ops=_build_ddns_ops,
     test_status="untested",

@@ -28,6 +28,14 @@ VALID_PLACEHOLDER_PARAMS: dict[str, dict] = {
     "vpn-mullvad": {"upstream_gateway": "192.168.1.1"},
     "vpn-node": {"nsec": "0123456789abcdef"},
     "port-forward": {"public_port": 8080, "target_ip": "192.168.1.10"},
+    "paid-ingress": {
+        "public_port": 8080,
+        "target_ip": "192.168.1.10",
+        "ddns_domain": "home.example.org",
+        "ddns_password": "tok123",
+        "control_plane_url": "https://ingress.example",
+        "lease_id": "lease-abc123",
+    },
 }
 
 
