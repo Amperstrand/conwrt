@@ -686,6 +686,94 @@ class TestSetClear:
 # --------------------------------------------------------------------------- status / timer / cli
 
 
+class TestPauseResume:
+    NOON = datetime(2026, 12, 7, 11, 0, tzinfo=UTC)  # Monday noon Oslo: outside a 21:00 window
+
+    @staticmethod
+    def scheduled(fake, paused=False):
+        fake.file = fake.live = include([block()], at=TestPauseResume.NOON)
+        fake.static = {"kid-pc": MAC}
+        return fake
+
+    def test_pause_blocks_outside_the_window_until_resumed(self, fake, monkeypatch):
+        monkeypatch.setattr(sched, "utcnow", lambda: self.NOON)
+        self.scheduled(fake)
+        assert not sched.is_blocked(sched.blocks_from_file(on_disk(fake))[0], TZ, self.NOON)
+        assert sched.cmd_pause(args("pause", "--device", "kid-pc"), fake.rt, quiet) == 0
+        out_, in_ = rules(on_disk(fake))
+        assert out_[0] == f'oifname "eth0" ether saddr {MAC} counter reject comment "!sched: kid-pc paused to-wan"'
+        assert in_[0] == f'iifname "eth0" ether daddr {MAC} counter drop comment "!sched: kid-pc paused from-wan"'
+        assert "meta hour" not in out_[0]  # not a time rule: it matches now
+        assert "paused from-wan" in on_disk(fake) and "kid-pc to-wan" in on_disk(fake)  # the window rules stay
+        assert sched.is_blocked(sched.blocks_from_file(on_disk(fake))[0], TZ, self.NOON)
+        assert fake.reloads == 1 and not fake.flag
+        assert sched.cmd_resume(args("resume", "--device", "kid-pc"), fake.rt, quiet) == 0
+        assert "paused" not in on_disk(fake)
+        assert not sched.is_blocked(sched.blocks_from_file(on_disk(fake))[0], TZ, self.NOON)
+        assert fake.reloads == 2
+
+    def test_pause_rules_come_first_in_the_chain(self, fake, monkeypatch):
+        monkeypatch.setattr(sched, "utcnow", lambda: self.NOON)
+        self.scheduled(fake)
+        sched.cmd_pause(args("pause", "--device", "kid-pc"), fake.rt, quiet)
+        lines = [ln.strip() for ln in on_disk(fake).splitlines() if sched.MARK in ln and not ln.lstrip().startswith("#")]
+        assert [ln.split("comment")[1].strip() for ln in lines[:2]] == ['"!sched: kid-pc paused to-wan"', '"!sched: kid-pc paused from-wan"']
+        assert all("counter reject" in ln or "counter drop" in ln for ln in lines)
+
+    def test_pause_is_not_reapplied_and_never_reloads(self, fake, monkeypatch):
+        monkeypatch.setattr(sched, "utcnow", lambda: self.NOON)
+        self.scheduled(fake)
+        sched.cmd_pause(args("pause", "--device", "kid-pc"), fake.rt, quiet)
+        assert fake.reloads == 1
+        seen = []
+        assert sched.cmd_pause(args("pause", "--device", "kid-pc"), fake.rt, seen.append) == 0
+        assert fake.reloads == 1 and any("already paused" in str(x) for x in seen)
+        assert sched.cmd_resume(args("resume", "--device", "kid-pc"), fake.rt, quiet) == 0
+        assert sched.cmd_resume(args("resume", "--device", "kid-pc"), fake.rt, seen.append) == 0
+        assert fake.reloads == 2 and any("already on its schedule" in str(x) for x in seen)
+
+    def test_pause_refuses_this_hosts_own_mac(self, fake, monkeypatch):
+        monkeypatch.setattr(sched, "utcnow", lambda: self.NOON)
+        self.scheduled(fake)
+        monkeypatch.setattr(sched, "local_macs", lambda: {MAC})
+        with pytest.raises(sched.ScheduleError, match="cut its own uplink"):
+            sched.cmd_pause(args("pause", "--device", "kid-pc"), fake.rt, quiet)
+        assert fake.reloads == 0
+
+    def test_pause_of_an_unknown_device_or_nothing_scheduled_fails_closed(self, fake):
+        with pytest.raises(sched.ScheduleError, match="nothing is scheduled"):
+            sched.cmd_pause(args("pause", "--device", "kid-pc"), fake.rt, quiet)
+        self.scheduled(fake)
+        with pytest.raises(sched.ScheduleError, match="no device 'teen-phone'"):
+            sched.cmd_pause(args("pause", "--device", "teen-phone"), fake.rt, quiet)
+        assert fake.reloads == 0
+
+    def test_pause_dry_run_writes_nothing(self, fake, monkeypatch):
+        monkeypatch.setattr(sched, "utcnow", lambda: self.NOON)
+        self.scheduled(fake)
+        before = on_disk(fake)
+        assert sched.cmd_pause(args("pause", "--device", "kid-pc", "--dry-run"), fake.rt, quiet) == 0
+        assert on_disk(fake) == before and fake.reloads == 0
+
+    def test_pause_survives_a_reboot_of_the_tool_in_the_spec(self, fake, monkeypatch):
+        monkeypatch.setattr(sched, "utcnow", lambda: self.NOON)
+        self.scheduled(fake)
+        sched.cmd_pause(args("pause", "--device", "kid-pc"), fake.rt, quiet)
+        again = sched.blocks_from_file(on_disk(fake))[0]
+        assert again.paused and again.to_dict()["paused"] is True
+
+    def test_an_ordinary_entry_still_serialises_without_a_pause_key(self):
+        assert "paused" not in block().to_dict()
+
+    def test_status_says_paused(self, fake, monkeypatch):
+        monkeypatch.setattr(sched, "utcnow", lambda: self.NOON)
+        self.scheduled(fake)
+        sched.cmd_pause(args("pause", "--device", "kid-pc"), fake.rt, quiet)
+        seen = []
+        assert sched.cmd_status(args("status"), fake.rt, seen.append) == 0
+        assert any("PAUSED" in line for line in seen)
+
+
 class TestStatusTimerCli:
     def test_status_reports_live_counters_and_exits_0_when_in_sync(self, fake):
         listed = include([block()]).replace("counter reject", "counter packets 12 bytes 840 reject")

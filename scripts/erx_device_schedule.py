@@ -75,6 +75,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from dataclasses import dataclass, replace
 import os
 import re
 import socket
@@ -82,7 +83,6 @@ import subprocess
 import sys
 import textwrap
 import time
-from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -262,6 +262,7 @@ class Block:
     start: str
     stop: str
     days: tuple[str, ...] = ()  # () = every day
+    paused: bool = False  # no internet now, whatever the clock says, until `resume`
 
     @property
     def start_min(self) -> int:
@@ -274,14 +275,19 @@ class Block:
         return int(hour) * 60 + int(minute)
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "mac": self.mac, "start": self.start, "stop": self.stop, "days": list(self.days)}
+        d = {"name": self.name, "mac": self.mac, "start": self.start, "stop": self.stop, "days": list(self.days)}
+        if self.paused:
+            d["paused"] = True  # only when set: an ordinary entry reads exactly as it did before pauses existed
+        return d
 
     def describe(self, tz_name: str) -> str:
         days = ",".join(self.days) if self.days else "every day"
         return f"{self.name} ({self.mac}): no internet {self.start}-{self.stop} {tz_name}, {days}"
 
 
-def make_block(name: str, mac: str | None, start: str, stop: str, days: str | tuple[str, ...]) -> Block:
+def make_block(
+    name: str, mac: str | None, start: str, stop: str, days: str | tuple[str, ...], *, paused: bool = False
+) -> Block:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", name):
         raise ScheduleError(f"bad device name {name!r} (letters, digits, _ . - only)")
     normalized = normalize_mac(mac or "")
@@ -293,6 +299,7 @@ def make_block(name: str, mac: str | None, start: str, stop: str, days: str | tu
         start=parse_hm(start, "start").strftime("%H:%M"),
         stop=parse_hm(stop, "stop").strftime("%H:%M"),
         days=parse_days(days) if isinstance(days, str) else tuple(d for d in WEEKDAYS if d in days),
+        paused=bool(paused),
     )
 
 
@@ -345,6 +352,8 @@ def describe_ranges(groups: dict[tuple[str, str], set[int]]) -> str:
 
 def is_blocked(block: Block, tz_name: str, instant: datetime) -> bool:
     """Is `instant` inside one of the block's windows (today's or yesterday's start)?"""
+    if block.paused:
+        return True
     zone = load_zone(tz_name)
     today = instant.astimezone(zone).date()
     for day0 in (today, today - timedelta(days=1)):
@@ -375,6 +384,9 @@ def render(
         return None
     rules: list[str] = []
     for block in blocks:
+        if block.paused:  # first in the chain: a pause wins over any bonus time and over the clock
+            rules.append(f'\toifname "{wan}" ether saddr {block.mac} counter reject comment "{MARK} {block.name} paused to-wan"')
+            rules.append(f'\tiifname "{wan}" ether daddr {block.mac} counter drop comment "{MARK} {block.name} paused from-wan"')
         found = ranges(block, tz_name=tz_name, router_offset=router_offset, now=now)
         for (first, last), weekdays in sorted(found.items()):
             day = ""
@@ -431,7 +443,11 @@ def blocks_from_file(text: str) -> list[Block]:
     blocks = []
     for dev in spec["devices"]:
         try:
-            blocks.append(make_block(dev["name"], dev.get("mac"), dev["start"], dev["stop"], tuple(dev.get("days") or ())))
+            blocks.append(
+                make_block(
+                    dev["name"], dev.get("mac"), dev["start"], dev["stop"], tuple(dev.get("days") or ()), paused=dev.get("paused")
+                )
+            )
         except KeyError as exc:
             raise ScheduleError(f"{FILE}: device entry lacks {exc}") from exc
     return blocks
@@ -826,6 +842,43 @@ def cmd_clear(args, rt: Router, log=print) -> int:
     return 0
 
 
+def _set_paused(args, rt: Router, log, *, paused: bool) -> int:
+    text = rt.read_file()
+    if text is None:
+        raise ScheduleError("nothing is scheduled — `set --device NAME` first")
+    tz_name, wan = _context(rt, text, None)
+    blocks = blocks_from_file(text)
+    hit = next((b for b in blocks if b.name == args.device), None)
+    if hit is None:
+        names = ", ".join(b.name for b in blocks) or "none"
+        raise ScheduleError(f"no device {args.device!r} in the schedule (have: {names})")
+    if hit.mac in local_macs():
+        raise ScheduleError(f"{hit.mac} belongs to the machine this tool runs on — refusing to cut its own uplink")
+    word = "pause" if paused else "resume"
+    if hit.paused == paused:
+        log(f"{hit.name} is already {'paused' if paused else 'on its schedule'}: nothing to do")
+        return 0
+    changed = [replace(b, paused=paused) if b is hit else b for b in blocks]
+    now = utcnow()
+    new = render(changed, tz_name=tz_name, router_offset=rt.offset(), wan=wan, now=now, rendered_at=now)
+    log(f"{hit.name}: " + ("PAUSED — no internet until `resume`" if paused else "back on its schedule"))
+    if args.dry_run:
+        log("--- include that would be written ---")
+        log(new or "(none)")
+        log("--- end (dry run: nothing written, nothing reloaded) ---")
+        return 0
+    apply(rt, new, log=log)
+    return 0
+
+
+def cmd_pause(args, rt: Router, log=print) -> int:
+    return _set_paused(args, rt, log, paused=True)
+
+
+def cmd_resume(args, rt: Router, log=print) -> int:
+    return _set_paused(args, rt, log, paused=False)
+
+
 def cmd_sync(args, rt: Router, log=print) -> int:
     """Re-render when the router's offset against the schedule zone has moved (DST)."""
     text = rt.read_file()
@@ -868,7 +921,10 @@ def cmd_status(args, rt: Router, log=print) -> int:
     log("state: " + ("STALE — the clock offset moved, run `sync`" if stale else "IN SYNC"))
     for block in blocks:
         log(f"  {block.describe(tz_name)}")
-        log(f"     {'BLOCKED NOW' if is_blocked(block, tz_name, now) else 'allowed now'}")
+        if block.paused:
+            log("     PAUSED: no internet until `resume`")
+        else:
+            log(f"     {'BLOCKED NOW' if is_blocked(block, tz_name, now) else 'allowed now'}")
         for packets, label in live:
             if label.startswith(block.name + " "):
                 log(f"     {label:10s} {packets} packet(s) hit since the last reload")
@@ -982,6 +1038,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     y = add("sync", "re-render if the router's clock offset moved (DST); run daily", common, one)
 
+    for name, help_ in (
+        ("pause", "no internet for a device right now, whatever the clock says"),
+        ("resume", "lift a pause: the device's schedule applies again"),
+    ):
+        x = add(name, help_, common, one)
+        x.add_argument("--device", required=True, help="the name it is scheduled under")
+
     add("status", "spec, live rules + counters, sync state", common)
 
     r = add("render", "print the include for one device; no router contact")
@@ -1007,6 +1070,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_set(args, rt)
         if args.cmd == "clear":
             return cmd_clear(args, rt)
+        if args.cmd == "pause":
+            return cmd_pause(args, rt)
+        if args.cmd == "resume":
+            return cmd_resume(args, rt)
         if args.cmd == "sync":
             return cmd_sync(args, rt)
         if args.cmd == "status":
