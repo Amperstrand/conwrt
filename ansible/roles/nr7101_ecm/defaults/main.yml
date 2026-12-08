@@ -16,13 +16,11 @@ nr7101_ecm_netdev: "usb0"
 # UCI section name for the WAN interface.
 nr7101_ecm_iface: "cellular"
 
-# RG502Q-EA USB IDs. Quectel's vendor ID with the product this unit reports.
+# RG502Q-EA USB IDs. Recorded for provenance: the role reads the binding from
+# the netdev, not from these. Kept so the intent is documented and a future
+# unit that presents different IDs is easy to spot.
 nr7101_ecm_usb_vendor: "2c7c"
 nr7101_ecm_usb_product: "0800"
-
-# usbnet=1 selects ECM. Recorded here so the intent is explicit and the
-# rollback has a value to restore.
-nr7101_ecm_usbnet: 1
 
 # Marker recording the switch, so a re-run is a no-op and a rollback has the
 # previous value. Left on the unit deliberately: it is the audit trail.

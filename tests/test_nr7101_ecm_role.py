@@ -58,16 +58,20 @@ def test_role_refuses_other_hardware():
 # --- the destructive step -------------------------------------------------
 
 
-def test_composition_switch_records_the_previous_value():
-    """Rollback needs a real value to restore, so the switch must save one."""
-    body = read(TASKS)
-    assert ".prev" in body, "the previous composition must be recorded for rollback"
+def test_role_does_not_write_a_usbnet_knob():
+    """There is NO usbnet sysfs knob on OpenWrt 25.12 / kernel 6.12.
 
-
-def test_composition_switch_is_skipped_when_already_ecm():
-    """A second run must converge, not re-enumerate the modem again."""
+    An earlier version of the role wrote `echo 1 > .../usbnet` to "switch to
+    ECM". That file does not exist on this kernel, so the step could never
+    work — and it failed on a unit whose ECM path was already up and passing
+    traffic. Measured live, then removed.
+    """
     body = read(TASKS)
-    assert "already-ecm" in body
+    # The word may appear in the explanatory comment; a WRITE must not.
+    assert not re.search(r">\s*\S*usbnet", body), (
+        "the role still writes a usbnet sysfs knob that does not exist on 6.12"
+    )
+    assert not re.search(r"^\s*echo .*usbnet", body, re.M)
 
 
 def test_rollback_refuses_without_a_recorded_value():
@@ -97,10 +101,15 @@ def test_role_proves_traffic_not_just_an_address():
     assert "-I {{ nr7101_ecm_netdev }}" in body
 
 
-def test_role_reads_composition_live_rather_than_assuming():
+def test_role_reads_the_driver_from_the_netdev():
+    """`driver/module` is a symlink on kernel 6.12, not a file, so probing it
+    returned empty and reported "not presenting ECM" on a working unit. The
+    authoritative source is /sys/class/net/<dev>/device/driver."""
     body = read(TASKS)
-    assert "idVendor" in body
-    assert "idProduct" in body
+    assert "device/driver" in body
+    assert "idVendor" not in body, (
+        "driver/module probing was replaced; do not reintroduce it"
+    )
 
 
 # --- defaults -------------------------------------------------------------
@@ -125,6 +134,28 @@ def test_netdev_default_is_ecm_not_qmi():
 def test_make_target_exists(target):
     body = read(MAKEFILE)
     assert re.search(rf"^{target}:", body, re.M), f"{target} not defined"
+
+
+def test_package_manager_handles_apk_and_opkg():
+    """OpenWrt 25.12 has apk, not opkg. Assuming opkg died rc=127 on a unit
+    where the package was already installed."""
+    body = read(TASKS)
+    assert "apk" in body
+    assert "opkg" in body
+
+
+def test_role_asserts_the_ecm_driver_is_bound():
+    """The composition is a property of the binding, so it must be asserted."""
+    body = read(TASKS)
+    assert "cdc_ether" in body
+
+
+def test_uci_task_compares_before_writing():
+    """`uci set` always looks like a change. Without a value comparison, a
+    converged unit reports changed on every run and real drift hides."""
+    body = read(TASKS)
+    assert "changed=0" in body
+    assert "changed=1" in body
 
 
 def test_mutating_targets_require_host_explicitly():
