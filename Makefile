@@ -2,7 +2,50 @@ SHELL := /bin/bash
 SCRIPTS_DIR := scripts
 SCHEMAS_DIR := schemas
 
-.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check
+.PHONY: help esim-check esim-install esim-repower lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check
+
+# --- eSIM ---
+# --- Ansible-driven eSIM workflows (NR7101) --------------------------------
+#
+# These wrap the playbooks in ansible/ so the eSIM work is reproducible from a
+# clean checkout, on someone else's unit, without reading a chat log.
+#
+# Design rules, each because the alternative cost something real:
+#
+#  * HOST is explicit and has no default. The inventory ships a TEST-NET-1
+#    placeholder (RFC 5737) that cannot reach anything, so an unset HOST fails
+#    at connect instead of quietly touching the wrong box.
+#  * `esim-check` is read-only (`--check`) and is the only target safe to run
+#    unattended.
+#  * NO target spends an activation code. The paid download stays manual on
+#    purpose: a code is single-use, and a make target is too easy to re-run by
+#    accident. See docs/nr7101/REPLICATOR-NOTES.md.
+#
+# Usage:
+#   make esim-check   HOST=192.0.2.10
+#   make esim-install HOST=192.0.2.10
+#   make esim-repower HOST=192.0.2.10
+
+ANSIBLE ?= ansible-playbook
+ESIM_INV ?= ansible/inventory/nr7101.yml
+ESIM_PLAY ?= ansible/playbooks/nr7101-esim.yml
+
+# Fail loudly rather than guess a target. HOST has no default on purpose: the
+# inventory placeholder is TEST-NET-1 and must never be treated as real.
+ESIM_HOST_ARG = $(if $(HOST),-e ansible_host=$(HOST),$(error HOST is required, e.g. make esim-check HOST=192.0.2.10))
+
+esim-check: ## eSIM read-only gates on the unit (HOST=). Writes nothing.
+	@echo "== eSIM read-only gates against $(HOST) =="
+	$(ANSIBLE) -i $(ESIM_INV) $(ESIM_PLAY) $(ESIM_HOST_ARG) --check
+
+esim-install: ## Install the pinned lpac bundle + gates on the unit (HOST=). No card writes.
+	@echo "== eSIM bundle install against $(HOST) =="
+	$(ANSIBLE) -i $(ESIM_INV) $(ESIM_PLAY) $(ESIM_HOST_ARG)
+
+esim-repower: ## Card cold re-power via QMI (HOST=). The documented cure for a stale card session.
+	@echo "== eSIM cold re-power against $(HOST) =="
+	$(ANSIBLE) -i $(ESIM_INV) $(ESIM_PLAY) $(ESIM_HOST_ARG) \
+		-e nr7101_esim_run_repower=true
 
 help: ## Show this help
 	@echo "Usage: make [target] [ARGS='...']"
