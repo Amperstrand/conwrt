@@ -543,6 +543,25 @@ def test_slot_identity_accepts_uqmi_pretty_printed_output(gate_env):
     assert "is the eUICC" in r.stdout
 
 
+def test_slot_identity_closes_its_channel_before_it_fails(gate_env):
+    """A FAIL must not leave the channel the gate has just opened behind.
+
+    The ISD-R applet takes one logical channel. One left open makes every
+    later session's SELECT of the applet answer 6999 until it is closed
+    (2026-12-07: seven minutes of that on the production unit, after a
+    false FAIL). Channel 2, because the gate closes channel 1 by design
+    before it opens anything.
+    """
+    env, set_out, stub_file = gate_env
+    set_out("open.out", '{"channel_id": 2, "sw1": 144, "sw2": 100}\n')
+    r = run_gate(env, "gate_slot_identity")
+    assert r.returncode != 0
+    assert "did not answer the ISD-R AID" in r.stdout
+    calls = stub_file("uqmi.calls").read_text()
+    assert "--uim-channel-close" in calls and "--uim-channel-id=2" in calls, calls
+
+
+
 def test_transport_gate_rejects_the_demo_driver(gate_env):
     """``at`` is upstream's demo backend and slated for removal."""
     env, set_out, _ = gate_env
