@@ -117,13 +117,14 @@ fixed in firewall4/ucode in 2022 (forum 123964, openwrt/openwrt#9923).
 The bridge family is not new: it is how you filter on a Linux bridge. What
 matters for a schedule is that it also takes time matches. *Measured* 2026-12-08
 (IPQ4019 AP, OpenWrt 25.12.6, kernel 6.12.112, nftables 1.1.6): `nft -c` accepts
+this (the example client's address is cut down to its OUI here):
 
 ```
 table bridge device_schedule {
   chain device_schedule_bridge_forward {
     type filter hook forward priority -1; policy accept;
-    ether saddr 02:00:00:aa:bb:cc meta day { Monday, Friday } meta hour "20:00:00"-"22:59:59" counter drop
-    ether daddr 02:00:00:aa:bb:cc counter drop
+    ether saddr 02:00:00:xx:xx:xx meta day { Monday, Friday } meta hour "20:00:00"-"22:59:59" counter drop
+    ether daddr 02:00:00:xx:xx:xx counter drop
   }
 }
 ```
