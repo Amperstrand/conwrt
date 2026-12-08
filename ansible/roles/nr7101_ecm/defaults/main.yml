@@ -29,3 +29,15 @@ nr7101_ecm_marker: "/etc/nr7101-ecm.composition"
 # Probe target for proving traffic. A public IP, not a name, so a DNS
 # misconfiguration cannot be mistaken for a dead data path.
 nr7101_ecm_probe_target: "1.1.1.1"
+
+# AT ports to try when reading/setting the modem's composition. Order matters
+# on this unit: ttyUSB2 does not answer, ttyUSB1 and ttyUSB3 do.
+nr7101_ecm_at_devices:
+  - /dev/ttyUSB3
+  - /dev/ttyUSB2
+  - /dev/ttyUSB1
+
+# Opt-in: switch the modem to the ECM composition (AT+QCFG="usbnet",1) and
+# re-enumerate it. Off by default because the reset drops the WAN link for
+# ~30s. When the modem is already usbnet=1 this is a no-op.
+nr7101_ecm_set_composition: false
