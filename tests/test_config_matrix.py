@@ -27,6 +27,7 @@ VALID_PLACEHOLDER_PARAMS: dict[str, dict] = {
     "vpn-ivpn": {"upstream_gateway": "192.168.1.1"},
     "vpn-mullvad": {"upstream_gateway": "192.168.1.1"},
     "vpn-node": {"nsec": "0123456789abcdef"},
+    "port-forward": {"public_port": 8080, "target_ip": "192.168.1.10"},
 }
 
 
