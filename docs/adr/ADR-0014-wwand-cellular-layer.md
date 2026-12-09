@@ -1,4 +1,4 @@
-# ADR 0012: wwand is the NR7101 cellular layer — upstream, not the fork
+# ADR 0014: wwand is the NR7101 cellular layer — upstream, not the fork
 
 Status: accepted
 Date: 2026-12-09

@@ -1,6 +1,6 @@
 # Roadmap — NR7101 cellular and multi-WAN
 
-Status: active · Decisions: [ADR 0012](../adr/ADR-0012-wwand-cellular-layer.md)
+Status: active · Decisions: [ADR 0014](../adr/ADR-0014-wwand-cellular-layer.md)
 Cellular reference: [NR7101-CELLULAR-GUIDE](NR7101-CELLULAR-GUIDE.md) ·
 Pins: [PINNED-STACK](PINNED-STACK.md)
 
@@ -21,7 +21,7 @@ N0 decision ──► N1 adopt wwand ──► N2 eSIM via wwand ──► N3 me
 
 ## N0 — Decide the cellular layer ✅ COMPLETE (2026-12-09)
 
-ADR 0012 accepted: **wwand, upstream, pinned by artifact.** The hand-rolled
+ADR 0014 accepted: **wwand, upstream, pinned by artifact.** The hand-rolled
 ECM role (conwrt#1052) stays as the documented fallback, not the future.
 
 **Exit:** ADR merged; the guide's "wwand from our fork" contradiction
@@ -43,7 +43,7 @@ Install from the pinned feed and bring up a cellular data session.
   unit has ~4.3 MB free at overlay 70%; wwand needs ~2 MB.
 - Install `wwand` + `wwand-qmi` + (or `wwand-ncm`) + `ucode`. **Prefer the
   `stable` channel** (`1.9.0-r1`) unless a specific `main` fix is required —
-  see ADR 0012 Q1.
+  see ADR 0014 Q1.
 - Bring up a context with APN `data.esim` (in modem NVM as PDP context 1).
 - Keep the ECM role installed and documented as the way back.
 
