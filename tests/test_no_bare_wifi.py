@@ -17,15 +17,20 @@ wifi-scripts 1.0-r1, netifd 2026.02.26 and mesh11sd 7.3.1; conwrt-bench
 
 So device scripts use ``wifi reload``. These tests scan the shell text the
 planners emit - Python constants, Rust string literals and the packaged shell
-files - and fail on a bare ``wifi`` / ``wifi up`` in command position. Each
-scan also counts the ``wifi reload`` lines it saw, so "no offender" is never
-the result of a scan that read nothing.
+files - and fail on a bare ``wifi`` / ``wifi up`` in command position: at the
+start of a line, or behind a shell operator or an opening parenthesis. A plain
+string is a hit only when it reads as shell (a "uci ", "ubus " or similar
+marker in the same string), because ``"wifi"`` is also a capability token; a
+Rust ``command: "wifi"`` literal is a hit anywhere. Each scan also counts the
+``wifi reload`` lines it saw, so "no offender" is never the result of a scan
+that read nothing.
 """
 from __future__ import annotations
 
 import ast
 import os
 import re
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -37,9 +42,7 @@ RUST_ROOTS = ("apps", "crates", "providers")
 BARE = {"wifi", "wifi up"}
 SHELL_MARKERS = ("uci ", "ubus ", "/etc/init.d/", ">/dev/null", "ip link", "ip addr", "nft ", "opkg ", "apk ")
 
-# command position: start of a line, or behind a shell operator / an opening parenthesis
 COMMAND = re.compile(r"(?:(?<=^)|(?<=[;&|(]))\s*(?:wifi|wifi up)(?=\s*(?:$|[;&|)]|>\S))", re.MULTILINE)
-# a command literal that is nothing but `wifi`: unambiguous even where "wifi" is also a capability token
 RUST_COMMAND_FIELD = re.compile(r"command:\s*\"(?:wifi|wifi up)\"")
 SAFE = re.compile(r"\bwifi reload\b")
 RUST_RAW = re.compile(r'b?r(#*)"')
@@ -74,7 +77,14 @@ def _docstrings(tree: ast.AST) -> set[int]:
 
 def _python_strings(path: Path) -> Iterator[tuple[int, str, bool]]:
     """(line, text, is a command) for every string constant that is not a docstring."""
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except SyntaxError as error:
+        version = f"{sys.version_info.major}.{sys.version_info.minor}"
+        raise AssertionError(
+            f"{_rel(path)} does not parse on Python {version} (line {error.lineno}: {error.msg}); "
+            "the scan cannot read it - fix the file, or add its directory to SKIP_DIRS on purpose"
+        ) from error
     docs = _docstrings(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docs:
@@ -230,6 +240,14 @@ def test_detector_flags_a_bare_wifi(text):
 )
 def test_detector_ignores_other_uses(text):
     assert not COMMAND.search(text)
+
+
+def test_python_scan_names_a_file_it_cannot_parse(tmp_path, monkeypatch):
+    broken = tmp_path / "broken.py"
+    broken.write_text('SCRIPT = "uci commit wireless; wifi"\ndef broken(:\n')
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    with pytest.raises(AssertionError, match=r"broken\.py does not parse on Python \d+\.\d+ \(line 2"):
+        _scan_python(broken, [], [])
 
 
 def test_python_planners_emit_no_bare_wifi():
