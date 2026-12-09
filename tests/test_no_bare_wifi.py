@@ -175,7 +175,7 @@ def _scan_rust(path: Path, offenders: list[str], safe: list[str]) -> None:
 
 def _is_rust_source(path: Path) -> bool:
     parts = path.relative_to(ROOT).parts
-    return path.suffix == ".rs" and parts and parts[0] in RUST_ROOTS and "src" in parts
+    return path.suffix == ".rs" and parts[0] in RUST_ROOTS and "src" in parts
 
 
 def _is_shell_file(path: Path) -> bool:
