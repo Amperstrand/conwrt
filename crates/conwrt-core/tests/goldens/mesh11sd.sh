@@ -87,6 +87,22 @@ if ! uci -q get network.wan >/dev/null 2>&1; then
 	uci set network.wan.auto='0'
 	[ "$(uci -q get network.wan.device)" = stub-wan ] && uci commit network
 fi
+# The mesh and gate wifi interfaces join the lan bridge at run time. A bridge with no
+# configured ports is deleted when the last of them is torn down, and after a `wifi` reload
+# the interfaces come back on random subsets of it, or not at all: bridge_empty keeps it.
+# Only the bridge network.lan uses is touched, and only when it has no ports.
+# Uncommitted network changes are dropped first, as mesh11sd does when it starts.
+dev=$(uci -q get network.lan.device || true)
+if [ -n "$dev" ]; then
+	uci -q revert network 2>/dev/null || true
+	for s in $(uci -q show network 2>/dev/null | sed -n 's/^network\.\([^.]*\)\.type=.bridge.$/\1/p'); do
+		[ "$(uci -q get network.$s.name)" = "$dev" ] || continue
+		[ -z "$(uci -q get network.$s.ports)" ] || continue
+		[ "$(uci -q get network.$s.bridge_empty)" = 1 ] && continue
+		uci set network.$s.bridge_empty='1'
+		[ "$(uci -q get network.$s.bridge_empty)" = 1 ] && uci commit network && echo "mesh11sd: bridge_empty='1' set on the lan bridge ($dev): a bridge with no ports stays in place when the wifi interfaces are torn down"
+	done
+fi
 uci set mesh11sd.setup.auto_mesh_id='testmesh'
 uci set mesh11sd.setup.auto_mesh_band='2g'
 uci set mesh11sd.setup.mesh_gate_base_ssid='MeshNet'

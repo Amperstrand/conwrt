@@ -3030,6 +3030,28 @@ fn mesh11sd_wan_probe_block() -> String {
     .to_string()
 }
 
+/// `bridge_empty` on the bridge the mesh and gate interfaces join, when it
+/// has no configured ports: netifd deletes such a bridge when the last wifi
+/// interface leaves it, and after a `wifi` reload the interfaces come back
+/// on random subsets of it, or not at all. Only the bridge `network.lan`
+/// uses is touched. The section is looked up after the revert: an anonymous
+/// index (`@device[0]`) counts the staged sections too. Mirrors
+/// `_LAN_BRIDGE_BLOCK` in the Python builder byte for byte.
+fn mesh11sd_lan_bridge_block() -> String {
+    "dev=$(uci -q get network.lan.device || true)\n\
+ if [ -n \"$dev\" ]; then\n\
+ \tuci -q revert network 2>/dev/null || true\n\
+ \tfor s in $(uci -q show network 2>/dev/null | sed -n 's/^network\\.\\([^.]*\\)\\.type=.bridge.$/\\1/p'); do\n\
+ \t\t[ \"$(uci -q get network.$s.name)\" = \"$dev\" ] || continue\n\
+ \t\t[ -z \"$(uci -q get network.$s.ports)\" ] || continue\n\
+ \t\t[ \"$(uci -q get network.$s.bridge_empty)\" = 1 ] && continue\n\
+ \t\tuci set network.$s.bridge_empty='1'\n\
+ \t\t[ \"$(uci -q get network.$s.bridge_empty)\" = 1 ] && uci commit network && echo \"mesh11sd: bridge_empty='1' set on the lan bridge ($dev): a bridge with no ports stays in place when the wifi interfaces are torn down\"\n\
+ \tdone\n\
+fi"
+    .to_string()
+}
+
 /// The one-line fix for mesh11sd 7.3.1's leading-zero ULA match, as a
 /// block. The daemon derives the ULA base from the hashed mesh id and
 /// greps the kernel's address list for that text uncompressed; `ip -6 addr`
@@ -3218,6 +3240,11 @@ pub(super) fn plan_mesh11sd(
         // Auto-detect probes network.wan.device: a unit with no wan needs one to be a peer.
         ops.push(PlanOp::Shell {
             command: mesh11sd_wan_probe_block(),
+        });
+    }
+    if mesh.keep_lan_bridge == "1" {
+        ops.push(PlanOp::Shell {
+            command: mesh11sd_lan_bridge_block(),
         });
     }
     ops.extend([

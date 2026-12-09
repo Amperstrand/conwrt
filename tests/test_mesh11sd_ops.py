@@ -99,6 +99,30 @@ WAN_CALLS = [
     "set network.wan.auto=0",
     "commit network",
 ]
+# A bridge with no ports is deleted when the last wifi interface leaves it:
+# the block sets bridge_empty on the bridge network.lan uses.
+LAN_BRIDGE_NOTE = [
+    "# The mesh and gate wifi interfaces join the lan bridge at run time. A bridge with no",
+    "# configured ports is deleted when the last of them is torn down, and after a `wifi` reload",
+    "# the interfaces come back on random subsets of it, or not at all: bridge_empty keeps it.",
+    "# Only the bridge network.lan uses is touched, and only when it has no ports.",
+    "# Uncommitted network changes are dropped first, as mesh11sd does when it starts.",
+]
+LAN_BRIDGE_BLOCK = [
+    "dev=$(uci -q get network.lan.device || true)",
+    'if [ -n "$dev" ]; then',
+    "\tuci -q revert network 2>/dev/null || true",
+    "\tfor s in $(uci -q show network 2>/dev/null | sed -n 's/^network\\.\\([^.]*\\)\\.type=.bridge.$/\\1/p'); do",
+    '\t\t[ "$(uci -q get network.$s.name)" = "$dev" ] || continue',
+    '\t\t[ -z "$(uci -q get network.$s.ports)" ] || continue',
+    '\t\t[ "$(uci -q get network.$s.bridge_empty)" = 1 ] && continue',
+    "\t\tuci set network.$s.bridge_empty='1'",
+    '\t\t[ "$(uci -q get network.$s.bridge_empty)" = 1 ] && uci commit network '
+    '&& echo "mesh11sd: bridge_empty=\'1\' set on the lan bridge ($dev): a bridge with no ports '
+    'stays in place when the wifi interfaces are torn down"',
+    "\tdone",
+    "fi",
+]
 # mesh11sd 7.3.1 misses its own ULA when the kernel suppresses a leading zero
 # in it; the known build gets a one-line fix, first thing in the script.
 FIX_NOTE = ["# " + line for line in mesh11sd._DAEMON_ULA_FIX_NOTE]
@@ -115,6 +139,8 @@ DEFAULT_LINES = [
     *LAN_FOLLOWS_LINK_BLOCK,
     *WAN_PROBE_NOTE,
     *WAN_PROBE_BLOCK,
+    *LAN_BRIDGE_NOTE,
+    *LAN_BRIDGE_BLOCK,
     "uci set mesh11sd.setup.auto_mesh_id='testmesh'",
     "uci set mesh11sd.setup.auto_mesh_band='2g'",
     "uci set mesh11sd.setup.mesh_gate_base_ssid='MeshNet'",
@@ -214,9 +240,12 @@ def test_roaming_is_staged_and_committed_before_the_daemon_options():
     o = 1 + len(HEAD)  # after the header and the daemon fix
     assert lines[o].startswith("for s in $(")
     assert lines[o + 1] == "uci commit wireless"
-    # then the force_link block, before anything the daemon's start reverts
-    assert lines[o + 2:o + 2 + len(LAN_NOTE) + len(LAN_FOLLOWS_LINK_BLOCK)] == LAN_NOTE + LAN_FOLLOWS_LINK_BLOCK
-    assert lines[o + 2 + len(LAN_NOTE) + len(LAN_FOLLOWS_LINK_BLOCK)] == "uci set mesh11sd.setup.auto_mesh_id='benchmesh-t1'"
+    # then the force_link block and the lan bridge, before anything the daemon's start reverts
+    at = o + 2
+    assert lines[at:at + len(LAN_NOTE) + len(LAN_FOLLOWS_LINK_BLOCK)] == LAN_NOTE + LAN_FOLLOWS_LINK_BLOCK
+    at += len(LAN_NOTE) + len(LAN_FOLLOWS_LINK_BLOCK)
+    assert lines[at:at + len(LAN_BRIDGE_NOTE) + len(LAN_BRIDGE_BLOCK)] == LAN_BRIDGE_NOTE + LAN_BRIDGE_BLOCK
+    assert lines[at + len(LAN_BRIDGE_NOTE) + len(LAN_BRIDGE_BLOCK)] == "uci set mesh11sd.setup.auto_mesh_id='benchmesh-t1'"
     keep_up = _lines({"lan_follows_link": "0"})
     assert keep_up[o:o + len(LAN_KEEP_UP_NOTE) + len(LAN_KEEP_UP_BLOCK)] == LAN_KEEP_UP_NOTE + LAN_KEEP_UP_BLOCK
 
@@ -234,13 +263,13 @@ def test_keep_lan_ipv4_is_always_explicit(flag: str):
 def test_use_case_never_touches_the_node_address():
     # The node address is conwrt's lan_ip. Setting it here would move the
     # management address under the SSH session running this script, so the
-    # only network options this use case writes are force_link and the wan
-    # placeholder, each in its own block.
+    # only network options this use case writes are force_link, the wan
+    # placeholder and bridge_empty, each in its own block.
     for line in _lines(HW) + _lines({}) + _lines({"lan_follows_link": "0"}):
         assert "network.lan.ipaddr" not in line
         assert "network.lan.gateway=" not in line and "network.lan.proto" not in line
         if line.strip().startswith("uci ") and "network." in line:
-            assert line in LAN_FOLLOWS_LINK_BLOCK + LAN_KEEP_UP_BLOCK + WAN_PROBE_BLOCK
+            assert line in LAN_FOLLOWS_LINK_BLOCK + LAN_KEEP_UP_BLOCK + WAN_PROBE_BLOCK + LAN_BRIDGE_BLOCK
 
 
 # -- 802.11k/v/r staging loop --------------------------------------------------
@@ -297,7 +326,7 @@ def test_step_rides_verbatim_under_set_e_through_the_real_transport():
     # The force_link block is multi-line control flow in either setting, so
     # the transport sends the whole step verbatim under `set -e` (never
     # &&-joined: a split block or loop is an ash syntax error).
-    for params in (HW, {}, {"lan_follows_link": "0"}):
+    for params in (HW, {}, {"lan_follows_link": "0"}, {"keep_lan_bridge": "0"}):
         cmd, payload = test_vpn_provider_transport._captured_payload(_script(params))
         assert "sh -s" in cmd
         lines = payload.splitlines()
@@ -319,6 +348,11 @@ def test_step_rides_verbatim_under_set_e_through_the_real_transport():
             after += len(WAN_PROBE_NOTE) + len(WAN_PROBE_BLOCK)
         else:
             assert not any("network.wan" in line for line in lines)
+        if params.get("keep_lan_bridge", "1") == "1":
+            assert lines[after:after + len(LAN_BRIDGE_NOTE) + len(LAN_BRIDGE_BLOCK)] == LAN_BRIDGE_NOTE + LAN_BRIDGE_BLOCK
+            after += len(LAN_BRIDGE_NOTE) + len(LAN_BRIDGE_BLOCK)
+        else:
+            assert not any("bridge_empty" in line for line in lines)
         assert lines[after] == f"uci set mesh11sd.setup.auto_mesh_id='{params.get('mesh_id', 'testmesh')}'"
         for shell in SHELLS:
             assert _syntax_ok(shell, payload)
@@ -460,7 +494,167 @@ def test_wan_probe_block_rides_in_auto_detect_mode_only(portal_detect: str):
     at = lines.index(WAN_PROBE_BLOCK[0])
     assert lines[at - len(WAN_PROBE_NOTE) - 1] == LAN_FOLLOWS_LINK_BLOCK[-1]
     assert lines[at - len(WAN_PROBE_NOTE):at] == WAN_PROBE_NOTE
-    assert lines[at + len(WAN_PROBE_BLOCK)] == "uci set mesh11sd.setup.auto_mesh_id='testmesh'"
+    assert lines[at + len(WAN_PROBE_BLOCK):at + len(WAN_PROBE_BLOCK) + len(LAN_BRIDGE_NOTE) + len(LAN_BRIDGE_BLOCK)] \
+        == LAN_BRIDGE_NOTE + LAN_BRIDGE_BLOCK
+
+
+# -- keep_lan_bridge --------------------------------------------------------------
+
+
+def _run_lan_bridge_block(tmp_path: Path, *, lan_device: str, before: list[str], after: list[str],
+                          committed: dict[str, str], staged: dict[str, str] | None = None,
+                          refuse: bool = False) -> tuple[int, list[str], str]:
+    """Run the bridge block under `set -e` with a stub uci, the way the
+    transport delivers it. `uci -q get network.lan.device` answers from
+    `lan_device`; `uci -q show network` lists the bridge sections of the
+    merged view (`before`) until `revert network`, then those of the
+    committed file (`after`); `uci -q get` answers the staged value over
+    the committed one; a set lands in the staging area unless `refuse`.
+    Returns (exit status, logged uci calls, stdout)."""
+    log = tmp_path / "uci.log"
+    stub = tmp_path / "uci"
+    stub.write_text(r'''#!/bin/sh
+[ "$1" = "-q" ] && shift
+lookup() { awk -v k="$1=" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' "$2"; }
+case "$1" in
+  get)
+    v=$(lookup "$2" "$STUB_STATE/staged")
+    [ -n "$v" ] || v=$(lookup "$2" "$STUB_STATE/committed")
+    if [ "$2" = network.lan.device ]; then v=$STUB_LAN_DEVICE; fi
+    [ -n "$v" ] && echo "$v"
+    ;;
+  show)
+    printf '%s\n' "$*" >> "$UCI_LOG"
+    if [ -f "$STUB_STATE/reverted" ]; then cat "$STUB_STATE/show-after"; else cat "$STUB_STATE/show-before"; fi
+    ;;
+  revert)
+    printf '%s\n' "$*" >> "$UCI_LOG"
+    : > "$STUB_STATE/staged"
+    touch "$STUB_STATE/reverted"
+    ;;
+  *)
+    printf '%s\n' "$*" >> "$UCI_LOG"
+    if [ "$1" = set ] && [ -z "${STUB_REFUSE:-}" ]; then
+      printf '%s\n' "$2" >> "$STUB_STATE/staged"
+    fi
+    ;;
+esac
+''')
+    stub.chmod(0o755)
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "show-before").write_text("".join(line + "\n" for line in before))
+    (state / "show-after").write_text("".join(line + "\n" for line in after))
+    (state / "committed").write_text("".join(f"{k}={v}\n" for k, v in committed.items()))
+    (state / "staged").write_text("".join(f"{k}={v}\n" for k, v in (staged or {}).items()))
+    r = subprocess.run(
+        ["busybox", "sh", "-c", "set -e\n" + "\n".join(LAN_BRIDGE_BLOCK)],
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin", "UCI_LOG": str(log), "STUB_STATE": str(state),
+             "STUB_LAN_DEVICE": lan_device, "STUB_REFUSE": "1" if refuse else ""},
+        capture_output=True, text=True, check=False,
+    )
+    calls = log.read_text().splitlines() if log.exists() else []
+    return r.returncode, calls, r.stdout
+
+
+BRIDGE = "network.@device[0].type='bridge'"
+BRIDGE_CALLS = [
+    "revert network",
+    "show network",
+    "set network.@device[0].bridge_empty=1",
+    "commit network",
+]
+SET_MESSAGE = "mesh11sd: bridge_empty='1' set on the lan bridge (br-lan): a bridge with no ports stays " \
+              "in place when the wifi interfaces are torn down\n"
+
+
+def test_lan_bridge_block_sets_bridge_empty_on_a_port_less_bridge(tmp_path: Path):
+    # the lan bridge is a `config device` with no ports, next to one with
+    # ports: only the first is touched, committed once the value reads back
+    status, calls, out = _run_lan_bridge_block(
+        tmp_path, lan_device="br-lan", before=[BRIDGE, "network.brmgmt.type='bridge'"],
+        after=[BRIDGE, "network.brmgmt.type='bridge'"],
+        committed={"network.@device[0].name": "br-lan", "network.brmgmt.name": "br-mgmt",
+                   "network.brmgmt.ports": "eth0 ethernet"})
+    assert (status, calls, out) == (0, BRIDGE_CALLS, SET_MESSAGE)
+
+
+@pytest.mark.parametrize(
+    "lan_device, sections, committed",
+    [
+        # a bridge with ports keeps netifd's default
+        ("br-lan", [BRIDGE], {"network.@device[0].name": "br-lan", "network.@device[0].ports": "eth0"}),
+        # already set: nothing staged, nothing committed
+        ("br-lan", [BRIDGE], {"network.@device[0].name": "br-lan", "network.@device[0].bridge_empty": "1"}),
+        # no device section for the lan device (an implicit bridge): left alone
+        ("br-lan", ["network.brmgmt.type='bridge'"], {"network.brmgmt.name": "br-mgmt"}),
+        # a port-less bridge the lan does not use is not ours to touch
+        ("br-lan", [BRIDGE], {"network.@device[0].name": "br-guest"}),
+    ],
+)
+def test_lan_bridge_block_leaves_every_other_bridge_alone(
+    tmp_path: Path, lan_device: str, sections: list[str], committed: dict[str, str],
+):
+    assert _run_lan_bridge_block(tmp_path, lan_device=lan_device, before=sections, after=sections,
+                                 committed=committed) == (0, ["revert network", "show network"], "")
+
+
+def test_lan_bridge_block_reads_the_lan_device_before_it_touches_anything(tmp_path: Path):
+    # no device on the lan interface: not even the staging area is dropped
+    assert _run_lan_bridge_block(tmp_path, lan_device="", before=[BRIDGE], after=[BRIDGE],
+                                 committed={"network.@device[0].name": "br-lan"}) == (0, [], "")
+
+
+def test_lan_bridge_block_finds_the_section_in_the_committed_file(tmp_path: Path):
+    # A staged deletion moved the lan bridge up to @device[0] in the merged
+    # view. The section is looked up only after the revert, by its committed
+    # index; a lookup before it would have written @device[0] -- the bridge
+    # with the ports.
+    status, calls, out = _run_lan_bridge_block(
+        tmp_path, lan_device="br-lan",
+        before=[BRIDGE],
+        after=[BRIDGE, "network.@device[1].type='bridge'"],
+        committed={"network.@device[0].name": "br-mgmt", "network.@device[0].ports": "eth0",
+                   "network.@device[1].name": "br-lan"},
+        staged={"network.@device[0].name": "br-lan"},
+    )
+    assert (status, calls, out) == (
+        0, [*BRIDGE_CALLS[:2], "set network.@device[1].bridge_empty=1", "commit network"], SET_MESSAGE)
+
+
+def test_lan_bridge_block_finds_a_named_section(tmp_path: Path):
+    status, calls, out = _run_lan_bridge_block(
+        tmp_path, lan_device="br-lan", before=["network.lanbr.type='bridge'"],
+        after=["network.lanbr.type='bridge'"], committed={"network.lanbr.name": "br-lan"})
+    assert (status, calls, out) == (
+        0, [*BRIDGE_CALLS[:2], "set network.lanbr.bridge_empty=1", "commit network"], SET_MESSAGE)
+
+
+def test_lan_bridge_block_does_not_mistake_a_staged_value_for_done(tmp_path: Path):
+    # bridge_empty left staged by an aborted run is not in the file: it is
+    # dropped with the rest and set again, for good this time
+    assert _run_lan_bridge_block(
+        tmp_path, lan_device="br-lan", before=[BRIDGE], after=[BRIDGE],
+        committed={"network.@device[0].name": "br-lan"},
+        staged={"network.@device[0].bridge_empty": "1"})[:2] == (0, BRIDGE_CALLS)
+
+
+def test_lan_bridge_block_commits_nothing_on_a_readback_that_disagrees(tmp_path: Path):
+    assert _run_lan_bridge_block(
+        tmp_path, lan_device="br-lan", before=[BRIDGE], after=[BRIDGE],
+        committed={"network.@device[0].name": "br-lan"}, refuse=True)[:2] == (1, BRIDGE_CALLS[:-1])
+
+
+@pytest.mark.parametrize("portal_detect", ["0", "1"])
+def test_lan_bridge_block_rides_before_the_daemon_options(portal_detect: str):
+    lines = _lines({"portal_detect": portal_detect})
+    at = lines.index(LAN_BRIDGE_BLOCK[0])
+    assert lines[at - len(LAN_BRIDGE_NOTE):at] == LAN_BRIDGE_NOTE
+    last_before = (WAN_PROBE_BLOCK if portal_detect == "1" else LAN_FOLLOWS_LINK_BLOCK)[-1]
+    assert lines[at - len(LAN_BRIDGE_NOTE) - 1] == last_before
+    assert lines[at + len(LAN_BRIDGE_BLOCK)] == "uci set mesh11sd.setup.auto_mesh_id='testmesh'"
+    if portal_detect == "0":
+        assert not any("network.wan" in line for line in lines)
 
 
 def test_roaming_loop_stages_ap_sections_only(tmp_path: Path):
@@ -580,6 +774,7 @@ def test_mesh_id_is_required():
         ("keep_lan_ipv4", "true"), ("fast_roaming", "on"), ("lan_follows_link", "on"),
         ("daemon_ula_fix", "on"), ("daemon_ula_fix", "yes"),
         ("daemon_stall_fix", "on"), ("daemon_stall_fix", "yes"),
+        ("keep_lan_bridge", "on"), ("keep_lan_bridge", "yes"),
     ],
 )
 def test_choices_are_enforced_by_the_builder_and_the_registry(param: str, value: str):

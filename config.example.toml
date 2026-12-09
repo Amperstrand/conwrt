@@ -134,6 +134,8 @@ wan_ssh = false
 #                             #     one mesh id in eight never peers and the node reboots every ~10 min (default)
 # daemon_stall_fix = "1"    # 1 = install the stall-rule fix when mesh11sd is exactly the 7.3.1 build with the ULA fix:
 #                             #     without it a mesh vif replaced by `wifi` reads as a stalled radio and the node reboots (default)
+# keep_lan_bridge = "1"     # 1 = set bridge_empty on the bridge the LAN uses when it has no ports: without it a `wifi`
+#                             #     reload leaves the mesh and gate interfaces unbridged (default)
 #
 # [use_cases.mwan3]
 # primary = "wan"             # primary WAN interface

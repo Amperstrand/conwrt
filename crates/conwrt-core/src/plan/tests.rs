@@ -1092,6 +1092,19 @@ const MESH11SD_WAN_PROBE_BLOCK: &str = "if ! uci -q get network.wan >/dev/null 2
  \tuci set network.wan.auto='0'\n\
  \t[ \"$(uci -q get network.wan.device)\" = stub-wan ] && uci commit network\n\
  fi\n";
+/// The exact block `_LAN_BRIDGE_BLOCK` in `scripts/use_cases/mesh11sd.py`
+/// (tabs included).
+const MESH11SD_LAN_BRIDGE_BLOCK: &str = "dev=$(uci -q get network.lan.device || true)\n\
+ if [ -n \"$dev\" ]; then\n\
+ \tuci -q revert network 2>/dev/null || true\n\
+ \tfor s in $(uci -q show network 2>/dev/null | sed -n 's/^network\\.\\([^.]*\\)\\.type=.bridge.$/\\1/p'); do\n\
+ \t\t[ \"$(uci -q get network.$s.name)\" = \"$dev\" ] || continue\n\
+ \t\t[ -z \"$(uci -q get network.$s.ports)\" ] || continue\n\
+ \t\t[ \"$(uci -q get network.$s.bridge_empty)\" = 1 ] && continue\n\
+ \t\tuci set network.$s.bridge_empty='1'\n\
+ \t\t[ \"$(uci -q get network.$s.bridge_empty)\" = 1 ] && uci commit network && echo \"mesh11sd: bridge_empty='1' set on the lan bridge ($dev): a bridge with no ports stays in place when the wifi interfaces are torn down\"\n\
+ \tdone\n\
+fi\n";
 
 #[test]
 fn mesh11sd_defaults_commit_before_restart_match_python() {
@@ -1174,6 +1187,17 @@ fn mesh11sd_defaults_commit_before_restart_match_python() {
             "uci set network.wan.proto='none'",
             "uci set network.wan.auto='0'",
             "[ \"$(uci -q get network.wan.device)\" = stub-wan ] && uci commit network",
+            "fi",
+            "dev=$(uci -q get network.lan.device || true)",
+            "if [ -n \"$dev\" ]; then",
+            "uci -q revert network 2>/dev/null || true",
+            "for s in $(uci -q show network 2>/dev/null | sed -n 's/^network\\.\\([^.]*\\)\\.type=.bridge.$/\\1/p'); do",
+            "[ \"$(uci -q get network.$s.name)\" = \"$dev\" ] || continue",
+            "[ -z \"$(uci -q get network.$s.ports)\" ] || continue",
+            "[ \"$(uci -q get network.$s.bridge_empty)\" = 1 ] && continue",
+            "uci set network.$s.bridge_empty='1'",
+            "[ \"$(uci -q get network.$s.bridge_empty)\" = 1 ] && uci commit network && echo \"mesh11sd: bridge_empty='1' set on the lan bridge ($dev): a bridge with no ports stays in place when the wifi interfaces are torn down\"",
+            "done",
             "fi",
             "uci set mesh11sd.setup.auto_mesh_id='testmesh'",
             "uci set mesh11sd.setup.auto_mesh_band='2g'",
@@ -1295,6 +1319,38 @@ fn mesh11sd_wan_probe_block_mirrors_python_and_rides_in_auto_detect_mode_only() 
 }
 
 #[test]
+fn mesh11sd_lan_bridge_block_mirrors_python_and_rides_before_the_daemon_restart() {
+    let render = |keep_lan_bridge: &str, portal_detect: &str| {
+        render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
+            mesh_id: "m".into(),
+            key: "meshpass123".into(),
+            keep_lan_bridge: keep_lan_bridge.into(),
+            portal_detect: portal_detect.into(),
+            ..Mesh11sdProfile::default()
+        })))
+    };
+    // After the force_link block and the wan placeholder, before anything
+    // the daemon's start could revert.
+    for (portal_detect, before) in [
+        ("1", MESH11SD_WAN_PROBE_BLOCK),
+        ("0", MESH11SD_LAN_FOLLOWS_LINK_BLOCK),
+    ] {
+        assert_in_order(
+            &render("1", portal_detect),
+            &[
+                before,
+                MESH11SD_LAN_BRIDGE_BLOCK,
+                "uci set mesh11sd.setup.auto_mesh_id='m'\n",
+                "/etc/init.d/mesh11sd restart\n",
+            ],
+        );
+    }
+    // 0 = netifd's default: no network option is written for it
+    let off = render("0", "1");
+    assert!(!off.contains("bridge_empty") && off.contains(MESH11SD_WAN_PROBE_BLOCK));
+}
+
+#[test]
 fn mesh11sd_optional_options_sit_in_the_python_order() {
     // The configuration the WS-AP3915i bench runs used (single node,
     // forced portal, 802.11k/v/r on PSK2 gates).
@@ -1317,6 +1373,7 @@ fn mesh11sd_optional_options_sit_in_the_python_order() {
             MESH11SD_PSK2_ROAMING_LINE,
             "uci commit wireless\n",
             MESH11SD_LAN_FOLLOWS_LINK_BLOCK,
+            MESH11SD_LAN_BRIDGE_BLOCK,
             "uci set mesh11sd.setup.auto_mesh_id='benchmesh-t1'\n",
             "uci set mesh11sd.setup.auto_mesh_key='benchmeshkey'\n",
             "uci set mesh11sd.setup.auto_mesh_band='2g'\n",
@@ -1485,6 +1542,7 @@ fn mesh11sd_validate_mirrors_the_python_param_gates() {
         ("lan_follows_link", "on"),
         ("daemon_ula_fix", "on"),
         ("daemon_stall_fix", "on"),
+        ("keep_lan_bridge", "on"),
     ] {
         let mut p = valid.clone();
         match field {
@@ -1499,6 +1557,7 @@ fn mesh11sd_validate_mirrors_the_python_param_gates() {
             "lan_follows_link" => p.lan_follows_link = value.into(),
             "daemon_ula_fix" => p.daemon_ula_fix = value.into(),
             "daemon_stall_fix" => p.daemon_stall_fix = value.into(),
+            "keep_lan_bridge" => p.keep_lan_bridge = value.into(),
             _ => unreachable!(),
         }
         let msg = gate(p);

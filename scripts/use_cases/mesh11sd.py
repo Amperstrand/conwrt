@@ -51,8 +51,23 @@ Verified on a WS-AP3915i (OpenWrt 25.12.6, netifd 2026.02.26, mesh11sd 7.3.1-r1)
    by line number; the result must hash to the known patched build before
    it replaces the daemon. The block ran against BusyBox 1.36.1 on that
    file and produced a file byte-identical to the fork's patch
-   (Amperstrand/mesh11sd, ``fix/stall-baseline-reset-7.3.1``). Not yet run
-   on hardware;
+   (Amperstrand/mesh11sd, ``fix/stall-baseline-reset-7.3.1``). On hardware
+   (COVR-X1860, 2026-12-09) 25 ``wifi`` reloads on the patched daemon caused
+   no reboot, where the stock daemon rebooted the node about 19 s after one;
+ * with the node no longer rebooting, every ``wifi`` reload left the mesh and
+   gate interfaces on a random subset of br-lan, with no self-heal (the same
+   unit: 1 of 8 reloads ended with all three bridged). The bridge is a
+   ``config device`` with no ``ports``, and netifd deletes it when the last
+   wifi interface leaves it, so the ``lan`` interface loses its device and
+   takes the first interface that comes back in its place, unbridged; a
+   bridge deleted under hostapd leaves the gate down as well
+   (``l2_packet_init: No such device``). ``keep_lan_bridge`` (default on) sets
+   ``bridge_empty='1'`` on exactly that bridge: with it 20 of 20 reloads
+   ended with all three interfaces bridged (staged by hand, committed across
+   a reboot, and set by this use case's own script through conwrt's
+   transport), and once the node was booting clean the ``lan`` came back on
+   its DHCP lease about 20 s after each reload. On a node that was already
+   degraded the ``lan`` interface needs a reboot to come back;
 * mesh11sd 7.3.1 decides whether a mesh id can work unpatched: it derives
   the ULA base from the hashed mesh id and then greps the kernel's address
   list for that text uncompressed. When the hash has a leading zero at the
@@ -106,6 +121,7 @@ _CHOICES: dict[str, tuple[str, ...]] = {
     "lan_follows_link": ("0", "1"),
     "daemon_ula_fix": ("0", "1"),
     "daemon_stall_fix": ("0", "1"),
+    "keep_lan_bridge": ("0", "1"),
 }
 _DEFAULTS: dict[str, str] = {
     "mesh_key": "",
@@ -124,6 +140,7 @@ _DEFAULTS: dict[str, str] = {
     "lan_follows_link": "1",
     "daemon_ula_fix": "1",
     "daemon_stall_fix": "1",
+    "keep_lan_bridge": "1",
 }
 
 # WPA3, WPA2/WPA3-mixed and WPA2 gates: they need a key and can carry 802.11r
@@ -205,6 +222,29 @@ _WAN_PROBE_BLOCK = "\n".join([
     "\tuci set network.wan.proto='none'",
     "\tuci set network.wan.auto='0'",
     f'\t[ "$(uci -q get network.wan.device)" = {_WAN_PROBE_DEVICE} ] && uci commit network',
+    "fi",
+])
+_LAN_BRIDGE_NOTE = (
+    "The mesh and gate wifi interfaces join the lan bridge at run time. A bridge with no",
+    "configured ports is deleted when the last of them is torn down, and after a `wifi` reload",
+    "the interfaces come back on random subsets of it, or not at all: bridge_empty keeps it.",
+    "Only the bridge network.lan uses is touched, and only when it has no ports.",
+    _LAN_LINK_NOTE[3],
+)
+_LAN_BRIDGE_BLOCK = "\n".join([
+    "dev=$(uci -q get network.lan.device || true)",
+    'if [ -n "$dev" ]; then',
+    "\tuci -q revert network 2>/dev/null || true",
+    "\tfor s in $(uci -q show network 2>/dev/null | "
+    "sed -n 's/^network\\.\\([^.]*\\)\\.type=.bridge.$/\\1/p'); do",
+    '\t\t[ "$(uci -q get network.$s.name)" = "$dev" ] || continue',
+    '\t\t[ -z "$(uci -q get network.$s.ports)" ] || continue',
+    '\t\t[ "$(uci -q get network.$s.bridge_empty)" = 1 ] && continue',
+    "\t\tuci set network.$s.bridge_empty='1'",
+    '\t\t[ "$(uci -q get network.$s.bridge_empty)" = 1 ] && uci commit network '
+    '&& echo "mesh11sd: bridge_empty=\'1\' set on the lan bridge ($dev): a bridge with no ports '
+    'stays in place when the wifi interfaces are torn down"',
+    "\tdone",
     "fi",
 ])
 # The daemon fix, as a block: mesh11sd 7.3.1-r1 (OpenWrt 25.12.6) derives
@@ -427,6 +467,10 @@ def _build_mesh11sd_ops(params: dict[str, Any]) -> list[Op]:
         for line in _WAN_PROBE_NOTE:
             ops.append(Comment(text=line))
         ops.append(ShellCommand(command=_WAN_PROBE_BLOCK))
+    if r["keep_lan_bridge"] == "1":
+        for line in _LAN_BRIDGE_NOTE:
+            ops.append(Comment(text=line))
+        ops.append(ShellCommand(command=_LAN_BRIDGE_BLOCK))
     values: dict[str, str] = {"auto_mesh_id": r["mesh_id"]}
     if r["mesh_key"]:
         values["auto_mesh_key"] = r["mesh_key"]
@@ -519,8 +563,16 @@ register(UseCase(
                                      description="1 = when /usr/sbin/mesh11sd is exactly the known mesh11sd 7.3.1 build with "
                                                  "the leading-zero ULA fix, install the fix for its stall rule (without it a "
                                                  "mesh vif replaced by `wifi` reads as a stalled radio and the node reboots); "
-                                                 "the result is verified by sha256 before it replaces the daemon; any other "
-                                                 "build is left alone; 0 = never touch the daemon for this"),
+                                                  "the result is verified by sha256 before it replaces the daemon; any other "
+                                                  "build is left alone; 0 = never touch the daemon for this"),
+        "keep_lan_bridge": ParamDef(type=str, default=_DEFAULTS["keep_lan_bridge"],
+                                    choices=_CHOICES["keep_lan_bridge"],
+                                    description="1 = set bridge_empty='1' on the bridge network.lan uses when it has no "
+                                                "configured ports (the mesh and gate wifi interfaces join it at run time): "
+                                                "without it netifd deletes the bridge when the last wifi interface leaves it, "
+                                                "and after `wifi` the interfaces come back on random subsets of it, or not "
+                                                "at all (uncommitted network changes are dropped first); "
+                                                "0 = netifd's default"),
     },
     build_configure=lambda p: render_shell(_build_mesh11sd_ops(p)),
     build_configure_ops=_build_mesh11sd_ops,
@@ -536,6 +588,9 @@ register(UseCase(
                   "through the mesh, three forced client moves at 1.3-2.7 s each, peer back after a "
                   "reboot); that peer ran mesh11sd 7.3.1 patched for a leading-zero ULA base in "
                   "this mesh id, the fix daemon_ula_fix now installs (see the module docstring). "
+                  "On a COVR-X1860 peer (2026-12-09) the stall-rule fix stopped the reboot after "
+                  "`wifi` (25 reloads, none) and bridge_empty on the lan bridge kept all three "
+                  "interfaces bridged through 20 reloads (1 of 8 without). "
                   "SAE/OWE gates, 5 GHz clients, "
                   "802.11r clients and steered roaming are not yet hardware-verified.",
     post_install_notes="The daemon reads its options when it starts: this use case commits them and restarts "
@@ -549,7 +604,9 @@ register(UseCase(
                         "mesh11sd 7.3.1: daemon_ula_fix installs that fix on exactly that build and keeps the "
                         "original; any other build is reported and left alone. A mesh vif replaced by `wifi` "
                         "still reboots an unpatched mesh11sd 7.3.1 about 20 s later: daemon_stall_fix installs "
-                        "that fix on exactly the ULA-fixed build. A portal serves "
+                        "that fix on exactly the ULA-fixed build. A bridge with no ports does not survive the "
+                        "wifi teardown: keep_lan_bridge sets bridge_empty on the bridge the lan interface uses, "
+                        "so the mesh and gate interfaces rejoin it after `wifi`. A portal serves "
                        "DHCP and IPv6 RAs on its LAN side: do not cable that side into a segment with its own "
                        "DHCP/RA authority. Devices shipped with ath10k-ct need the non-ct ath10k driver "
                        "swapped in before the mesh comes up.",
