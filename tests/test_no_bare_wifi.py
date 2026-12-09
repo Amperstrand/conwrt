@@ -1,7 +1,8 @@
 """No generated device script may run a bare ``wifi``.
 
-Measured on an 802.11s node (D-Link COVR-X1860, OpenWrt snapshot with
-wifi-scripts and mesh11sd 7.3.1; conwrt-bench ``ee78ac0``, 2026-12-09):
+Measured on an 802.11s node (D-Link COVR-X1860, OpenWrt 25.12.6 with
+wifi-scripts 1.0-r1, netifd 2026.02.26 and mesh11sd 7.3.1; conwrt-bench
+``ee78ac0``, 2026-12-09):
 
 * ``wifi`` and ``wifi up`` are ``network.wireless down`` -> ``network reload``
   -> ``network.wireless up``: every vif is destroyed and re-created. The mesh
