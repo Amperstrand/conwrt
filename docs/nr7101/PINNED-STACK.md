@@ -224,7 +224,7 @@ is still there and still hash-identical (re-downloaded:
 `e2bc145a…162c`, 340,614 bytes), but `apk add wwand=1.10.0_pre35-r1` fails,
 and an install that trusts the index silently gets a different build than
 this pin. Fetch the URL, check the hash. For a unit that must stay up, prefer
-`stable` — see [ADR 0012](../adr/ADR-0012-wwand-cellular-layer.md) Q1.
+`stable` — see [ADR 0014](../adr/ADR-0014-wwand-cellular-layer.md) Q1.
 
 **The line the packages do not carry.** In `/etc/init.d/wwand`, inside
 `start_service`, right after `procd_set_param command /usr/sbin/wwand`:

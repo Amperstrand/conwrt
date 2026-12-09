@@ -38,7 +38,7 @@ links inline). Apply on a clean branch cut from origin/master.
 
 ## 0. THE RECOMMENDED STACK (decided 2026-11-04, revised 2026-12-09)
 **wwand from UPSTREAM** (`ddimension/wwand`, pinned by artifact — see
-[ADR 0012](../adr/ADR-0012-wwand-cellular-layer.md) and
+[ADR 0014](../adr/ADR-0014-wwand-cellular-layer.md) and
 [PINNED-STACK](PINNED-STACK.md)). Cold boot → zero-touch data on both test
 cards; 23 Mbit/s burst measured; survived reboots/reflashes/SIM flips. Config:
 `wwand_modem` + per-ICCID `wwand_sim`. quectel-CM+vendor-kmod remains the
