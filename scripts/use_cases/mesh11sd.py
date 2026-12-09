@@ -52,7 +52,7 @@ Verified on a WS-AP3915i (OpenWrt 25.12.6, netifd 2026.02.26, mesh11sd 7.3.1-r1)
    it replaces the daemon. The block ran against BusyBox 1.36.1 on that
    file and produced a file byte-identical to the fork's patch
    (Amperstrand/mesh11sd, ``fix/stall-baseline-reset-7.3.1``). On hardware
-   (COVR-X1860, 2026-12-09) 25 ``wifi`` reloads on the patched daemon caused
+   (COVR-X1860, 2026-12-09) 29 ``wifi`` reloads on the patched daemon caused
    no reboot, where the stock daemon rebooted the node about 19 s after one;
  * with the node no longer rebooting, every ``wifi`` reload left the mesh and
    gate interfaces on a random subset of br-lan, with no self-heal (the same
@@ -589,7 +589,7 @@ register(UseCase(
                   "reboot); that peer ran mesh11sd 7.3.1 patched for a leading-zero ULA base in "
                   "this mesh id, the fix daemon_ula_fix now installs (see the module docstring). "
                   "On a COVR-X1860 peer (2026-12-09) the stall-rule fix stopped the reboot after "
-                  "`wifi` (25 reloads, none) and bridge_empty on the lan bridge kept all three "
+                  "`wifi` (29 reloads, none) and bridge_empty on the lan bridge kept all three "
                   "interfaces bridged through 20 reloads (1 of 8 without). "
                   "SAE/OWE gates, 5 GHz clients, "
                   "802.11r clients and steered roaming are not yet hardware-verified.",
