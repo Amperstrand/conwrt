@@ -18,12 +18,16 @@ wifi-scripts 1.0-r1, netifd 2026.02.26 and mesh11sd 7.3.1; conwrt-bench
 So device scripts use ``wifi reload``. These tests scan the shell text the
 planners emit - Python constants, Rust string literals and the packaged shell
 files - and fail on a bare ``wifi`` / ``wifi up`` in command position: at the
-start of a line, or behind a shell operator or an opening parenthesis. A plain
-string is a hit only when it reads as shell (a "uci ", "ubus " or similar
-marker in the same string), because ``"wifi"`` is also a capability token; a
-Rust ``command: "wifi"`` literal is a hit anywhere. Each scan also counts the
-``wifi reload`` lines it saw, so "no offender" is never the result of a scan
-that read nothing.
+start of a line, behind a shell operator, an opening parenthesis or
+``then`` / ``do`` / ``exec``; with or without a ``/sbin/`` path; followed by
+the end of the line, an operator or a redirection. A plain string is a hit
+only when it reads as shell (a "uci ", "ubus " or similar marker in the same
+string), because ``"wifi"`` is also a capability token; a Rust
+``command: "wifi"`` literal is a hit anywhere. Not caught: ``sh -c "wifi"``,
+a bare ``"wifi"`` with no shell marker next to it, and a command split over
+implicitly concatenated strings. Each scan also counts the ``wifi reload``
+lines it saw, so "no offender" is never the result of a scan that read
+nothing.
 """
 from __future__ import annotations
 
@@ -42,7 +46,12 @@ RUST_ROOTS = ("apps", "crates", "providers")
 BARE = {"wifi", "wifi up"}
 SHELL_MARKERS = ("uci ", "ubus ", "/etc/init.d/", ">/dev/null", "ip link", "ip addr", "nft ", "opkg ", "apk ")
 
-COMMAND = re.compile(r"(?:(?<=^)|(?<=[;&|(]))\s*(?:wifi|wifi up)(?=\s*(?:$|[;&|)]|>\S))", re.MULTILINE)
+COMMAND = re.compile(
+    r"(?:(?<=^)|(?<=[;&|(])|(?<![\w-])(?:then|do|exec)\s+)[ \t]*"
+    r"(?:/sbin/|/usr/sbin/)?wifi(?:\s+up)?"
+    r"(?=\s*(?:$|[;&|)]|(?:\d*>>?|<&)\S*))",
+    re.MULTILINE,
+)
 RUST_COMMAND_FIELD = re.compile(r"command:\s*\"(?:wifi|wifi up)\"")
 SAFE = re.compile(r"\bwifi reload\b")
 RUST_RAW = re.compile(r'b?r(#*)"')
@@ -205,7 +214,7 @@ def _scan(kind: str) -> tuple[list[str], list[str]]:
             _scan_rust(path, offenders, safe)
         elif kind == "sh" and _is_shell_file(path):
             _scan_shell(path, offenders, safe)
-    return offenders, safe
+    return list(dict.fromkeys(offenders)), list(dict.fromkeys(safe))
 
 
 @pytest.mark.parametrize(
@@ -216,6 +225,12 @@ def _scan(kind: str) -> tuple[list[str], list[str]]:
         "uci commit wireless && wifi",
         "( wifi up; true )",
         "  || wifi\n",
+        "wifi 2>/dev/null\n",
+        "wifi 2>&1 >/dev/null\n",
+        "if [ -f x ]; then wifi; fi\n",
+        "for i in a; do wifi up; done\n",
+        "/sbin/wifi >/dev/null 2>&1\n",
+        "exec wifi\n",
     ],
 )
 def test_detector_flags_a_bare_wifi(text):
@@ -229,13 +244,15 @@ def test_detector_flags_a_bare_wifi(text):
         "wifi reconf",
         "wifi status",
         "wifi down",
+        "if wifi reload; then echo ok; fi\n",
         "  # wifi\n",
         "wifi radio",
         "wifi_network=3",
         "$WIFI",
         "wifinet2",
-        "/sbin/wifi",
+        "/sbin/wifi is the script these tests are about\n",
         "the node's wifi\n",
+        "todo wifi\n",
     ],
 )
 def test_detector_ignores_other_uses(text):
