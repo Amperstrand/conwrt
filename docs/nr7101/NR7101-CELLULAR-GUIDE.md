@@ -36,15 +36,22 @@ links inline). Apply on a clean branch cut from origin/master.
    zero-touch, both cards (silent.link/Telenor roaming + ICE home
    dual-stack).
 
-## 0. THE RECOMMENDED STACK (decided 2026-11-04, bench-proven)
-**wwand from our fork** (Amperstrand/wwand@feat/nr7101-rg502q): the
-GET_VERSION_INFO quirk patch makes it fully drive this modem. Cold
-boot → zero-touch data on both test cards; 23 Mbit/s burst measured;
-survived reboots/reflashes/SIM flips. Build: conwrt-bench
-NR7101-WWAND-SDK-BUILD.md. Config: wwand_modem + per-ICCID wwand_sim.
-quectel-CM+vendor-kmod remains the proven FALLBACK (one command);
-ECM remains the simplest data path. The stacks below are the menu;
-wwand is the default.
+## 0. THE RECOMMENDED STACK (decided 2026-11-04, revised 2026-12-09)
+**wwand from UPSTREAM** (`ddimension/wwand`, pinned by artifact — see
+[ADR 0012](../adr/ADR-0012-wwand-cellular-layer.md) and
+[PINNED-STACK](PINNED-STACK.md)). Cold boot → zero-touch data on both test
+cards; 23 Mbit/s burst measured; survived reboots/reflashes/SIM flips. Config:
+`wwand_modem` + per-ICCID `wwand_sim`. quectel-CM+vendor-kmod remains the
+proven FALLBACK (one command); ECM remains the simplest data path. The stacks
+below are the menu; **wwand is the default**.
+
+> **This section used to say "wwand from our fork".** That is superseded: the
+> fork carries zero commits outside upstream (`ahead: 0, behind: 9`), and its
+> one functional patch (the RG502Q `GET_VERSION_INFO` best-effort change)
+> landed upstream in evolved form. Adopting the fork would add divergence for
+> no benefit. The build-from-SDK recipe in §0.1 is likewise a 2026-11-04 bench
+> record, not the recommended path — the feed publishes signed
+> `mipsel_24kc`/25.12 packages.
 
 ## 1. Connection stacks (four, pick by firmware behavior)
 
