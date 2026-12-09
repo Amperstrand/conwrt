@@ -70,6 +70,18 @@ observation that justifies the whole adoption** — and it is cheap to test.
 false` (measured 2026-12-09), so "connected" and "no balance" are
 indistinguishable today. Top up before claiming N1 either way.
 
+**Re-measured 2026-12-10 — still blocked, and the fallback leg is now down
+too.** The `stable` trio is still installed and the daemon still comes up
+unattended (`wwandctl sims` sees the card; `data down 0 up 0`), and the line is
+still `bundleActive: false` at 1000/1000 MB with 62.7 h left on the window. New
+since 12-09: `phy0-sta0` has not associated once since the reboot — 97
+`CONN_FAILED` cycles, auth timeouts against a StarGate BSS that reports
+`channel utilisation 254/255` on ch1 ([#1078](https://github.com/Amperstrand/conwrt/issues/1078)).
+So the unit has **no working uplink on either leg**, and the N1 traffic check
+must be run with `ping -I wwand0` once the line is entitled. Also recorded
+there: `AT+QGDCNT` reads `0,0` after a reboot and is not a spend meter — the
+nadanada API is ([NR7101-WWAND-ADOPTION](../nr7101/NR7101-WWAND-ADOPTION.md#2026-12-10-re-measurement--still-no-traffic-and-now-no-fallback-either)).
+
 ---
 
 ## N2 — eSIM through wwand

@@ -14,7 +14,7 @@ the milestone is [N1 in the roadmap](../roadmap/nr7101-cellular-roadmap.md).
 | OpenWrt | 25.12.4, r32933-4ccb782af7, ramips/mt7621, mipsel_24kc |
 | Modem | Quectel RG502Q-EA, NCM composition, netdev `wwand0` |
 | SIM | ICCID `89353082711112926704`, nadanada (262/03), roaming, LTE B7 |
-| STA leg | `phy0-sta0` = 10.2.229.61/16 via 10.2.0.1, metric 20, **0% loss** |
+| STA leg | `phy0-sta0` = 10.2.229.61/16 via 10.2.0.1, metric 20, **0% loss** — *pre-reboot, 2026-12-09; down since the reboot, see [2026-12-10 re-measurement](#2026-12-10-re-measurement--still-no-traffic-and-now-no-fallback-either)* |
 | Cellular leg | `wwand0` = 100.100.223.126/32, metric 30 after the fix below, **no entitlement** |
 
 ## The pin — what was installed
@@ -208,6 +208,13 @@ adopted `/32`). Do not script a metric change and assume the reload applied it.
    plan takes the whole unit offline again.
 5. Re-read this table, update the roadmap, and only then mark N1 done.
 
+A second blocker was measured on 2026-12-10 and sits between 1 and 2: the STA
+leg has not associated since the reboot (97 `CONN_FAILED`, AP reporting channel
+utilisation 254/255 — [#1078](https://github.com/Amperstrand/conwrt/issues/1078)).
+With it down the unit has no uplink at all, so N1's traffic check has to be run
+through `wwand0` directly rather than over a general default route. See the
+[2026-12-10 re-measurement](#2026-12-10-re-measurement--still-no-traffic-and-now-no-fallback-either).
+
 ## Reproduce
 
 ```sh
@@ -219,5 +226,78 @@ uci set network.wwan0.metric='30' && uci commit network
 ubus call network reload && ubus call network.interface.wwan0 up
 ping -c 2 1.1.1.1                        # STA leg
 ping -I wwand0 -c 2 1.1.1.1              # the line's entitlement
-wwandctl at 'AT+QGDCNT?'                # bytes up,down — the line's meter
+wwandctl at 'AT+QGDCNT?'                # bytes up,down — but only since the modem's last boot
 ```
+
+`AT+QGDCNT` is **not** the line's lifetime meter and not a spend meter across a
+reboot: after the 2026-12-10 boot it read `+QGDCNT: 0,0` on a line the carrier
+API still reports at 1000/1000 MB. The counter is per modem boot; the nadanada
+API (`tools/nadanada/nadanada-quota.py --iccid … --json`, `rc 3`) is the
+authoritative spend figure. A zero counter is not evidence of unspent data.
+
+## 2026-12-10 re-measurement — still no traffic, and now no fallback either
+
+Second read of the same unit, after an unattended reboot. The gate did not
+move, and the fallback the 12-09 record relied on is gone.
+
+**The install half still holds** (read-only checks, nothing reinstalled):
+
+| Check | Result |
+|---|---|
+| `apk info -v` | `wwand-1.9.0-r1`, `wwand-ncm-1.9.0-r1`, `wwand-qmi-1.9.0-r1`, `ucode-mod-struct`, `kmod-rmnet` — the `stable` pin, unchanged |
+| daemon | `ucode /usr/sbin/wwand`, pid 1723 (started at boot, `S19wwand`) |
+| `wwandctl sims` | `89353082711112926704  wwmodem_auto  active · imsi 272250101293975` |
+| `wwandctl status` | `state CONNECTED`, `datapath auto → cdc_ether`, `data down 0 bytes up 0 bytes` |
+| `network.wwan0.metric` | `30` — still the backup, unchanged by the boot |
+
+**The traffic half did not move:**
+
+```text
+ping -c 3 -W 3 -I wwand0 1.1.1.1   → 3 transmitted, 0 received, 100% loss
+nslookup github.com                → connection timed out; no servers reached
+```
+
+and the carrier still refuses entitlement, read host-side on 2026-12-10:
+
+```json
+{"iccid":"89353082711112926704","bundleActive":false,"bundleName":"esimc_1GB_7D_DE_V2",
+"usedMB":1000.0,"totalMB":1000.0,"remainingMB":0.0,"usedPct":100,
+"expiry":"2026-12-12T13:52:03+00:00","hoursLeft":62.7,
+"state":["bundle not active","quota exhausted"],"rc":3}
+```
+
+So the bytes are gone with 62.7 h of the window left. Nothing on the router can
+change that; only a top-up can.
+
+**The new finding — the STA leg is dead, so there is no fallback at all.**
+`phy0-sta0` is DOWN and `wpa_supplicant` has logged **97 `CONN_FAILED`
+cycles** (one per 300 s since boot) without a single successful association.
+The AP is still there and still the one we authenticate against, but it
+reports its channel as full:
+
+```text
+BSS b2:36:4a:2a:03:32  SSID StarGate  freq 2412  signal -74 dBm
+RSN: PSK/CCMP, caps 0x0000 (no PMF)
+BSS Load: station count 1, channel utilisation 254/255
+```
+
+Three UniFi BSSes (`TollGate-AF92`, `c08r4d0r-AF92`, `archipelago`, all
+`a8:63:7d:dc:51:65`) sit on the same channel at **-40 dBm** from this unit —
+34 dB above StarGate. Every attempt dies at auth (3 tries, then timeout), never
+reaching the 4-way handshake, so this is RF/channel, not the PSK.
+
+The sanctioned recovery pair (`ubus call network reload` +
+`ubus call network.interface.wwan up`, the form #1061 requires) did **not**
+bring it back, `wpa_cli` is **not on the image** so a targeted `reassociate` is
+not available, and a bare `wifi`/`wifi up` is the vif-destroying form we must
+not run (#1061). The leg is unrecoverable from the router with the tools this
+image carries. Filed as [#1078](https://github.com/Amperstrand/conwrt/issues/1078).
+
+Consequence for the milestone: **the unit currently has no working uplink on
+either leg.** A cellular top-up is necessary but, on this boot, would not by
+itself restore general egress, because the cellular leg is metric 30 by design
+(cellular is the backup, per the policy note above). Validating N1 through the
+cellular leg alone is still possible with `-I wwand0` once the line is entitled
+— that is what criterion 2 measures. The ordered list of what remains is
+[What finishes N1](#what-finishes-n1) above.
+
