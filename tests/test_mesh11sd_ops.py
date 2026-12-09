@@ -103,7 +103,11 @@ WAN_CALLS = [
 # in it; the known build gets a one-line fix, first thing in the script.
 FIX_NOTE = ["# " + line for line in mesh11sd._DAEMON_ULA_FIX_NOTE]
 FIX_BLOCK = mesh11sd._daemon_ula_fix_block().splitlines()
-HEAD = FIX_NOTE + FIX_BLOCK
+# the same build's stall rule reboots a node whose mesh vif was merely
+# replaced; the ULA-fixed build gets that fix, right after the ULA fix
+STALL_NOTE = ["# " + line for line in mesh11sd._DAEMON_STALL_FIX_NOTE]
+STALL_BLOCK = mesh11sd._daemon_stall_fix_block().splitlines()
+HEAD = FIX_NOTE + FIX_BLOCK + STALL_NOTE + STALL_BLOCK
 DEFAULT_LINES = [
     "# --- Mesh11sd 802.11s mesh ---",
     *HEAD,
@@ -575,6 +579,7 @@ def test_mesh_id_is_required():
         ("ssid_suffix", "yes"), ("vtun_enable", "2"), ("portal_detect", "2"),
         ("keep_lan_ipv4", "true"), ("fast_roaming", "on"), ("lan_follows_link", "on"),
         ("daemon_ula_fix", "on"), ("daemon_ula_fix", "yes"),
+        ("daemon_stall_fix", "on"), ("daemon_stall_fix", "yes"),
     ],
 )
 def test_choices_are_enforced_by_the_builder_and_the_registry(param: str, value: str):
@@ -744,9 +749,157 @@ def test_daemon_fix_names_two_different_builds():
 
 @pytest.mark.parametrize("flag, present", [("1", True), ("0", False)])
 def test_daemon_fix_rides_first_and_before_the_restart(flag: str, present: bool):
-    lines = _lines({"daemon_ula_fix": flag, "fast_roaming": "1"})
+    lines = _lines({"daemon_ula_fix": flag, "daemon_stall_fix": flag, "fast_roaming": "1"})
     assert any(line == "f=/usr/sbin/mesh11sd" for line in lines) is present
     assert any("ula_base" in line for line in lines) is present
     if present:
-        assert lines[1:1 + len(HEAD)] == HEAD
+        assert lines[1:1 + len(FIX_NOTE) + len(FIX_BLOCK)] == FIX_NOTE + FIX_BLOCK
         assert lines.index("/etc/init.d/mesh11sd restart") > lines.index(FIX_BLOCK[-1])
+
+
+# -- daemon_stall_fix ------------------------------------------------------------
+
+
+# A stand-in for the 7.3.1 daemon with the ULA fix: the four lines the fix
+# replaces (2244-2247 of that file), verbatim, between a kept line and the
+# brace — and the text they must become, verbatim from the fork's patch.
+STALL_OLD = (
+    "\t# Counter went backwards. The vif was replaced; this is not a hearing radio.",
+    '\tlog_notice "mesh radio stalled, $ifname rx [ $mesh_ctr_rx ] tx [ $mesh_ctr_tx ] now rx [ $rx ] tx [ $tx ]"',
+    "\twrite_to_watchdog_nonvolatile_log",
+    "\treturn 0",
+)
+STALL_KEPT = (
+    "#!/bin/sh\n"
+    "mesh_radio_stalled() {\n"
+    "\treturn 0\n"
+)
+STALL_REST = (
+    "}\n"
+    'log_notice "mesh radio stalled, $ifname rx unchanged"\n'
+)
+STALL_DAEMON = STALL_KEPT + "\n".join(STALL_OLD) + "\n" + STALL_REST
+STALL_FIXED = STALL_KEPT + "\n".join(mesh11sd._DAEMON_STALL_LINES) + "\n" + STALL_REST
+
+
+def test_daemon_stall_fix_lines_are_the_forks_fix():
+    assert mesh11sd._DAEMON_STALL_LINES == (
+        "\t# Counter went backwards. The vif was replaced, so the old baseline is void.",
+        "\t# Take this sample as the new baseline and judge the new vif on the next pass.",
+        '\tmesh_ctr_if="$ifname"',
+        '\tmesh_ctr_rx="$rx"',
+        '\tmesh_ctr_tx="$tx"',
+        '\tlog_info "mesh radio counters went backwards, $ifname replaced, new baseline rx [ $rx ] tx [ $tx ]"',
+        "\twrite_to_watchdog_nonvolatile_log",
+        "\treturn 1",
+    )
+    # 2244-2247 of the 7.3.1 file: the tail of mesh_radio_stalled, up to its brace
+    assert (mesh11sd._DAEMON_STALL_KEEP, mesh11sd._DAEMON_STALL_RESUME) == (2243, 2248)
+    assert mesh11sd._DAEMON_STALL_RESUME - mesh11sd._DAEMON_STALL_KEEP == 1 + len(STALL_OLD)
+
+
+def _daemon_stall_world(tmp_path: Path, monkeypatch, daemon_text, *, reproduce: bool = True):
+    """Point the fix block at a stand-in daemon: the ULA-fixed build hashes to the
+    stand-in, the patched build to the stand-in with the four lines replaced
+    (or to nothing, when `reproduce` is false)."""
+    sbin = tmp_path / "usr" / "sbin"
+    sbin.mkdir(parents=True)
+    daemon = sbin / "mesh11sd"
+    if daemon_text is not None:
+        daemon.write_text(daemon_text)
+        daemon.chmod(0o755)
+    monkeypatch.setattr(mesh11sd, "_DAEMON_PATH", str(daemon))
+    monkeypatch.setattr(mesh11sd, "_DAEMON_FIXED_SHA256", _sha(STALL_DAEMON))
+    monkeypatch.setattr(mesh11sd, "_DAEMON_STALL_FIXED_SHA256",
+                        _sha(STALL_FIXED) if reproduce else "0" * 64)
+    monkeypatch.setattr(mesh11sd, "_DAEMON_STALL_KEEP", STALL_KEPT.count("\n"))
+    monkeypatch.setattr(mesh11sd, "_DAEMON_STALL_RESUME",
+                        STALL_KEPT.count("\n") + len(STALL_OLD) + 1)
+    return daemon
+
+
+def _run_daemon_stall_fix() -> subprocess.CompletedProcess:
+    # the way the transport delivers the step: under `set -e`, with the rest
+    # of the configure script still to come
+    script = "set -e\n" + mesh11sd._daemon_stall_fix_block() + "\necho NEXT-STEP\n"
+    return subprocess.run(["busybox", "sh", "-c", script], env={"PATH": "/usr/bin:/bin"},
+                          capture_output=True, text=True, check=False)
+
+
+def test_daemon_stall_fix_installs_the_fix_and_nothing_else(tmp_path: Path, monkeypatch):
+    daemon = _daemon_stall_world(tmp_path, monkeypatch, STALL_DAEMON)
+    r = _run_daemon_stall_fix()
+    assert r.returncode == 0, r.stderr
+    assert "stall-rule fix installed" in r.stdout and "NEXT-STEP" in r.stdout
+    assert daemon.read_text() == STALL_FIXED
+    assert oct(daemon.stat().st_mode & 0o777) == "0o755"
+    assert not (daemon.parent / "mesh11sd.new").exists()
+
+
+def test_daemon_stall_fix_is_idempotent(tmp_path: Path, monkeypatch):
+    daemon = _daemon_stall_world(tmp_path, monkeypatch, STALL_DAEMON)
+    assert _run_daemon_stall_fix().returncode == 0
+    first = daemon.read_text()
+    r = _run_daemon_stall_fix()
+    assert "already installed" in r.stdout and "NEXT-STEP" in r.stdout
+    assert daemon.read_text() == first
+
+
+def test_daemon_stall_fix_wants_the_ula_fix_first(tmp_path: Path, monkeypatch):
+    # the stock 7.3.1 build: patched only through daemon_ula_fix
+    daemon = _daemon_stall_world(tmp_path, monkeypatch, STALL_DAEMON)
+    monkeypatch.setattr(mesh11sd, "_DAEMON_FIXED_SHA256", "1" * 64)
+    monkeypatch.setattr(mesh11sd, "_DAEMON_ORIG_SHA256", _sha(STALL_DAEMON))
+    r = _run_daemon_stall_fix()
+    assert r.returncode == 0 and "rides on the leading-zero ULA fix" in r.stderr and "NEXT-STEP" in r.stdout
+    assert daemon.read_text() == STALL_DAEMON
+    assert not (daemon.parent / "mesh11sd.new").exists()
+
+
+def test_daemon_stall_fix_leaves_any_other_build_alone(tmp_path: Path, monkeypatch):
+    other = STALL_DAEMON + "# a later build\n"
+    daemon = _daemon_stall_world(tmp_path, monkeypatch, other)
+    r = _run_daemon_stall_fix()
+    assert r.returncode == 0 and "unknown build" in r.stdout and "NEXT-STEP" in r.stdout
+    assert daemon.read_text() == other
+
+
+def test_daemon_stall_fix_never_replaces_a_file_it_cannot_reproduce(tmp_path: Path, monkeypatch):
+    daemon = _daemon_stall_world(tmp_path, monkeypatch, STALL_DAEMON, reproduce=False)
+    r = _run_daemon_stall_fix()
+    assert r.returncode == 0 and "NEXT-STEP" in r.stdout
+    assert "did not reproduce the known patched file" in r.stderr
+    assert daemon.read_text() == STALL_DAEMON
+    assert not (daemon.parent / "mesh11sd.new").exists()
+
+
+def test_daemon_stall_fix_without_the_daemon_installed(tmp_path: Path, monkeypatch):
+    _daemon_stall_world(tmp_path, monkeypatch, None)
+    r = _run_daemon_stall_fix()
+    assert r.returncode == 0 and "not found" in r.stdout and "NEXT-STEP" in r.stdout
+
+
+def test_daemon_stall_fix_names_builds_beyond_the_ula_fix():
+    for value in (mesh11sd._DAEMON_STALL_FIXED_SHA256,):
+        assert re.fullmatch(r"[0-9a-f]{64}", value)
+    known = {mesh11sd._DAEMON_ORIG_SHA256, mesh11sd._DAEMON_FIXED_SHA256, mesh11sd._DAEMON_STALL_FIXED_SHA256}
+    assert len(known) == 3
+    block = "\n".join(STALL_BLOCK)
+    assert "md5sum" not in block and "sha256sum" in block
+
+
+def test_the_ula_fix_still_knows_its_build_once_the_stall_fix_is_in():
+    # the stall fix replaces the file the ULA fix left: that file must still
+    # read as "ULA fix already installed", not as an unknown build
+    block = mesh11sd._daemon_ula_fix_block()
+    assert f'elif [ "$have" = {mesh11sd._DAEMON_FIXED_SHA256} ] || [ "$have" = {mesh11sd._DAEMON_STALL_FIXED_SHA256} ]; then' in block
+    assert block.index("leading-zero ULA fix already installed") > block.index(mesh11sd._DAEMON_STALL_FIXED_SHA256)
+
+
+@pytest.mark.parametrize("flag, present", [("1", True), ("0", False)])
+def test_daemon_stall_fix_rides_after_the_ula_fix_and_before_the_restart(flag: str, present: bool):
+    lines = _lines({"daemon_stall_fix": flag, "fast_roaming": "1"})
+    assert lines.count("f=/usr/sbin/mesh11sd") == (2 if present else 1)
+    if present:
+        assert lines[1 + len(FIX_NOTE) + len(FIX_BLOCK):1 + len(HEAD)] == STALL_NOTE + STALL_BLOCK
+        assert lines.index("/etc/init.d/mesh11sd restart") > lines.index(STALL_BLOCK[-1])

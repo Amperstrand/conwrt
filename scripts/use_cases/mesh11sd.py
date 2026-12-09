@@ -40,7 +40,19 @@ Verified on a WS-AP3915i (OpenWrt 25.12.6, netifd 2026.02.26, mesh11sd 7.3.1-r1)
   daemon, see the next point. A client (NR7101, 2.4 GHz, wpad-basic:
   802.11k/v, no 802.11r) kept one DHCP lease across three forced moves
   between the two units, 1.3 to 2.7 s of interruption each and none of it
-  lost inside the mesh;
+   lost inside the mesh;
+ * mesh11sd 7.3.1's stall rule (``mesh_radio_stalled``) reads a replaced
+   mesh vif as a stalled radio: ``wifi`` replaces the vif, the new vif's rx
+   counter starts below the baseline stored for the old one, the daemon
+   logs "mesh radio stalled" and its watchdog reboots a healthy node about
+   20 s after the ``wifi``. ``daemon_stall_fix`` (default on) splices the
+   fix (take the fresh sample as the new baseline and judge the new vif on
+   the next pass) into the 7.3.1 build that already carries the ULA fix,
+   by line number; the result must hash to the known patched build before
+   it replaces the daemon. The block ran against BusyBox 1.36.1 on that
+   file and produced a file byte-identical to the fork's patch
+   (Amperstrand/mesh11sd, ``fix/stall-baseline-reset-7.3.1``). Not yet run
+   on hardware;
 * mesh11sd 7.3.1 decides whether a mesh id can work unpatched: it derives
   the ULA base from the hashed mesh id and then greps the kernel's address
   list for that text uncompressed. When the hash has a leading zero at the
@@ -93,6 +105,7 @@ _CHOICES: dict[str, tuple[str, ...]] = {
     "fast_roaming": ("0", "1"),
     "lan_follows_link": ("0", "1"),
     "daemon_ula_fix": ("0", "1"),
+    "daemon_stall_fix": ("0", "1"),
 }
 _DEFAULTS: dict[str, str] = {
     "mesh_key": "",
@@ -110,6 +123,7 @@ _DEFAULTS: dict[str, str] = {
     "fast_roaming": "0",
     "lan_follows_link": "1",
     "daemon_ula_fix": "1",
+    "daemon_stall_fix": "1",
 }
 
 # WPA3, WPA2/WPA3-mixed and WPA2 gates: they need a key and can carry 802.11r
@@ -255,12 +269,71 @@ def _daemon_ula_fix_block() -> str:
         '\t\techo "mesh11sd 7.3.1: the fix did not reproduce the known patched file ($now): '
         'daemon left untouched; a mesh id whose ULA base has a leading zero will not peer" >&2',
         "\tfi",
-        f'elif [ "$have" = {fixed} ]; then',
-        '\techo "mesh11sd 7.3.1: leading-zero ULA fix already installed"',
+        f'elif [ "$have" = {fixed} ] || [ "$have" = {_DAEMON_STALL_FIXED_SHA256} ]; then',
+        '\t\techo "mesh11sd 7.3.1: leading-zero ULA fix already installed"',
         "else",
-        '\techo "mesh11sd: unknown build ($have): leading-zero ULA fix not applied"',
+        f'echo "mesh11sd: unknown build ($have): leading-zero ULA fix not applied"',
         "fi",
     ])
+
+
+_DAEMON_STALL_KEEP = 2243
+_DAEMON_STALL_RESUME = 2248
+_DAEMON_STALL_FIXED_SHA256 = "6267bf9468f75aff381ab5bedc02f876f6b5a2228604cd86d770d3f74a80723c"
+_DAEMON_STALL_LINES = (
+    "\t# Counter went backwards. The vif was replaced, so the old baseline is void.",
+    "\t# Take this sample as the new baseline and judge the new vif on the next pass.",
+    '\tmesh_ctr_if="$ifname"',
+    '\tmesh_ctr_rx="$rx"',
+    '\tmesh_ctr_tx="$tx"',
+    '\tlog_info "mesh radio counters went backwards, $ifname replaced, new baseline rx [ $rx ] tx [ $tx ]"',
+    "\twrite_to_watchdog_nonvolatile_log",
+    "\treturn 1",
+)
+
+
+_DAEMON_STALL_FIX_NOTE = (
+    "mesh11sd 7.3.1's stall rule reads a replaced mesh vif (after `wifi`) as a stalled radio",
+    "and reboots a healthy node: with daemon_stall_fix=1 the build carrying the ULA fix gets",
+    "the fix, verified by sha256 before it replaces the daemon; any other build is reported",
+    "and left alone.",
+)
+
+
+def _daemon_stall_fix_block() -> str:
+    """Patch exactly the known mesh11sd 7.3.1 build with the ULA fix, or say why it was left."""
+    orig, fixed = _DAEMON_FIXED_SHA256, _DAEMON_STALL_FIXED_SHA256
+    return "\n".join([
+        f"f={_DAEMON_PATH}",
+        "have=$(sha256sum \"$f\" 2>/dev/null | cut -d' ' -f1)",
+        f'if [ ! -f "{_DAEMON_PATH}" ]; then',
+        f'\techo "mesh11sd: {_DAEMON_PATH} not found: stall-rule fix not applied (is mesh11sd installed?)"',
+        f'elif [ "$have" = {orig} ]; then',
+        "\t{",
+        f'\t\thead -n {_DAEMON_STALL_KEEP} "$f"',
+        *(f"\t\tprintf '{line}\\n'" for line in _DAEMON_STALL_LINES),
+        f'\t\ttail -n +{_DAEMON_STALL_RESUME} "$f"',
+        '\t} > "$f.new"',
+        '\tsh -n "$f.new"',
+        "\tnow=$(sha256sum < \"$f.new\" | cut -d' ' -f1)",
+        f'\tif [ "$now" = {fixed} ]; then',
+        '\t\tchmod 0755 "$f.new"',
+        '\t\tmv "$f.new" "$f"',
+        '\t\techo "mesh11sd 7.3.1: stall-rule fix installed: a replaced mesh vif no longer counts as a stalled radio"',
+        "\telse",
+        '\t\trm -f "$f.new"',
+        '\t\techo "mesh11sd 7.3.1: the fix did not reproduce the known patched file ($now): '
+        'daemon left untouched; a replaced mesh vif will still reboot the node" >&2',
+        "\tfi",
+        f'elif [ "$have" = {fixed} ]; then',
+        '\t\techo "mesh11sd 7.3.1: stall-rule fix already installed"',
+        f'elif [ "$have" = {_DAEMON_ORIG_SHA256} ]; then',
+        '\t\techo "mesh11sd 7.3.1: the stall-rule fix rides on the leading-zero ULA fix: set daemon_ula_fix=1" >&2',
+        "else",
+        '\techo "mesh11sd: unknown build ($have): stall-rule fix not applied"',
+        "fi",
+    ])
+
 
 
 def _mobility_domain(ssid: str) -> str:
@@ -337,6 +410,10 @@ def _build_mesh11sd_ops(params: dict[str, Any]) -> list[Op]:
         for line in _DAEMON_ULA_FIX_NOTE:
             ops.append(Comment(text=line))
         ops.append(ShellCommand(command=_daemon_ula_fix_block()))
+    if r["daemon_stall_fix"] == "1":
+        for line in _DAEMON_STALL_FIX_NOTE:
+            ops.append(Comment(text=line))
+        ops.append(ShellCommand(command=_daemon_stall_fix_block()))
     if r["fast_roaming"] == "1":
         ops.append(ShellCommand(command=_roaming_command(r["encryption"], r["ssid"])))
         ops.append(UciCommit(config="wireless"))
@@ -437,6 +514,13 @@ register(UseCase(
                                                "one mesh id in eight never peers and the node reboots every ~10 min); "
                                                "the result is verified by sha256 before it replaces the daemon and the "
                                                "original is kept; any other build is left alone; 0 = never touch the daemon"),
+        "daemon_stall_fix": ParamDef(type=str, default=_DEFAULTS["daemon_stall_fix"],
+                                     choices=_CHOICES["daemon_stall_fix"],
+                                     description="1 = when /usr/sbin/mesh11sd is exactly the known mesh11sd 7.3.1 build with "
+                                                 "the leading-zero ULA fix, install the fix for its stall rule (without it a "
+                                                 "mesh vif replaced by `wifi` reads as a stalled radio and the node reboots); "
+                                                 "the result is verified by sha256 before it replaces the daemon; any other "
+                                                 "build is left alone; 0 = never touch the daemon for this"),
     },
     build_configure=lambda p: render_shell(_build_mesh11sd_ops(p)),
     build_configure_ops=_build_mesh11sd_ops,
@@ -463,7 +547,9 @@ register(UseCase(
                         "mesh11sd takes any neighbour for one and makes the node a second portal. A mesh id "
                         "whose hashed ULA base has a leading zero (about one in eight) only peers on a patched "
                         "mesh11sd 7.3.1: daemon_ula_fix installs that fix on exactly that build and keeps the "
-                        "original; any other build is reported and left alone. A portal serves "
+                        "original; any other build is reported and left alone. A mesh vif replaced by `wifi` "
+                        "still reboots an unpatched mesh11sd 7.3.1 about 20 s later: daemon_stall_fix installs "
+                        "that fix on exactly the ULA-fixed build. A portal serves "
                        "DHCP and IPv6 RAs on its LAN side: do not cable that side into a segment with its own "
                        "DHCP/RA authority. Devices shipped with ath10k-ct need the non-ct ath10k driver "
                        "swapped in before the mesh comes up.",
