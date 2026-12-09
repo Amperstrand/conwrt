@@ -217,6 +217,25 @@ ddd7f18cb64331a8f030fcd4ac93e2b0b1754f2f28c4cf7f239fef95bdb1883b  wwand-qmi-1.10
 1321fd1c84be1d72c366cb0e11605c1e98c392a08581ee22df81e6fc828bbb4f  wwand-lpac-2.3.0-r4.apk      471291
 ```
 
+**The stable pin the NR7101 runs now (2026-12-09) — ADR 0014 Q1 answered.**
+The bench unit was moved from the from-source `1.10.0_pre35` tree to the
+`stable` channel: no `main`-channel fix is required for adoption, so it does
+not take a pre-release. Installed from
+`https://ddimension.github.io/openwrt-repo/stable/openwrt-25.12/mipsel_24kc/packages.adb`
+(already in `/etc/apk/repositories.d/ddimension.list`), fetched with `apk fetch`
+and hashed on the unit:
+
+| Package | Version | Bytes | sha256 |
+|---|---|---|---|
+| `wwand` | `1.9.0-r1` | 306,197 | `9aff62b21029f9ac9386d3ee6295db1ab83a8506ab6c0bdbfdff59df9b0849f4` |
+| `wwand-ncm` | `1.9.0-r1` | 21,606 | `fc990ae33217bac7adf09738dc361e09bd72da80eb95764262642c4440aec7a3` |
+| `wwand-qmi` | `1.9.0-r1` | 42,117 | `b0f4fd5e0b89dce233bf21d794ff37dad25ea98ae610bed1019977f6bba0b30c` |
+
+`wwand-esim` is not installed on this unit (that is N2). The install record,
+the boot trace and the two defects it exposed are in
+[NR7101-WWAND-ADOPTION](NR7101-WWAND-ADOPTION.md). Note that the feed's apk
+index is `packages.adb`; `apk fetch` fails until `apk update` populates it.
+
 **A `main`-channel pin is fetched by exact URL, never by package name
 (measured 2026-12-09).** `stable` serves `wwand 1.9.0-r1`; `main` has moved to
 `1.10.0_pre61-r1` and its `index.json` no longer lists `pre35`. The artifact

@@ -36,6 +36,16 @@ PINNED-STACK.
 
 ## N1 — Adopt wwand on the unit
 
+**Installed 2026-12-09, NOT met.** `wwand 1.9.0-r1` (the `stable` pin), NCM
+datapath up as `wwand0`, `CONNECTED` with the named SIM, survives a cold boot,
+`/overlay` at 49% after reclaim. `ping -I wwand0` is 100% loss because the line
+has no entitlement (1006.9 MB of 1000 MB, `bundleActive: false`) — see
+[NR7101-WWAND-ADOPTION](../nr7101/NR7101-WWAND-ADOPTION.md) for the record and
+the pin. One defect came out of it: the proto's default route arrived at
+metric 0 and blackholed the unit while a healthy STA leg sat at metric 20; the
+unit now runs the cellular leg at metric 30 (backup), tracked in
+[#1068](https://github.com/Amperstrand/conwrt/issues/1068).
+
 Install from the pinned feed and bring up a cellular data session.
 
 - Reclaim flash first: the hand-built lpac trees (`/opt/converge-r3` 6.3 MB,
