@@ -66,8 +66,14 @@ config_get PUBLIC_PORT main public_port
 config_get TARGET_IP main target_ip
 config_get TARGET_PORT main target_port
 config_get PROTO main proto
+config_get SRC main src
+config_get DEST main dest
+config_get FAMILY main family
 config_get INTERVAL main interval
 [ -n "$INTERVAL" ] || INTERVAL=60
+[ -n "$SRC" ] || SRC=wan
+[ -n "$DEST" ] || DEST=lan
+[ -n "$FAMILY" ] || FAMILY=ipv4
 
 while true; do
 \tNEED_RELOAD=0
@@ -89,17 +95,20 @@ while true; do
 \t\t\tif [ "$(uci -q get "firewall.$SECTION.target")" != "DNAT" ] \\
 \t\t\t\t|| [ "$(uci -q get "firewall.$SECTION.dest_ip")" != "$TARGET_IP" ] \\
 \t\t\t\t|| [ "$(uci -q get "firewall.$SECTION.dest_port")" != "$TARGET_PORT" ] \\
-\t\t\t\t|| [ "$(uci -q get "firewall.$SECTION.src_dport")" != "$PORT" ]; then
+\t\t\t\t|| [ "$(uci -q get "firewall.$SECTION.src_dport")" != "$PORT" ] \\
+\t\t\t\t|| [ "$(uci -q get "firewall.$SECTION.src")" != "$SRC" ] \\
+\t\t\t\t|| [ "$(uci -q get "firewall.$SECTION.dest")" != "$DEST" ] \\
+\t\t\t\t|| [ "$(uci -q get "firewall.$SECTION.family")" != "$FAMILY" ]; then
 \t\t\t\tuci set "firewall.$SECTION=redirect"
 \t\t\t\tuci set "firewall.$SECTION.name=Paid-Ingress-$PORT"
-\t\t\t\tuci set "firewall.$SECTION.src=wan"
-\t\t\t\tuci set "firewall.$SECTION.dest=lan"
+\t\t\t\tuci set "firewall.$SECTION.src=$SRC"
+\t\t\t\tuci set "firewall.$SECTION.dest=$DEST"
 \t\t\t\tuci set "firewall.$SECTION.proto=$PROTO"
 \t\t\t\tuci set "firewall.$SECTION.src_dport=$PORT"
 \t\t\t\tuci set "firewall.$SECTION.dest_ip=$TARGET_IP"
 \t\t\t\tuci set "firewall.$SECTION.dest_port=$TARGET_PORT"
 \t\t\t\tuci set "firewall.$SECTION.target=DNAT"
-\t\t\t\tuci set "firewall.$SECTION.family=ipv4"
+\t\t\t\tuci set "firewall.$SECTION.family=$FAMILY"
 \t\t\t\tuci set "firewall.$SECTION.enabled=1"
 \t\t\t\tNEED_RELOAD=1
 \t\t\tfi
@@ -209,6 +218,9 @@ def _build_paid_ingress_ops(params: dict[str, Any]) -> list[Op]:
                 "target_ip": r["target_ip"],
                 "target_port": str(r["target_port"]),
                 "proto": r["proto"],
+                "src": r["src"],
+                "dest": r["dest"],
+                "family": r["family"],
                 "interval": str(r["agent_interval"]),
             }),
             UciCommit(config="tollgate_ingress"),

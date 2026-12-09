@@ -35,6 +35,11 @@ class TestPaidIngressOps:
         assert "uci set tollgate_ingress.main=service" in rendered
         assert "tollgate_ingress.main.control_plane_url='https://ingress.example'" in rendered
         assert "tollgate_ingress.main.lease_id='lease-abc123'" in rendered
+        assert "tollgate_ingress.main.src='wan'" in rendered
+        assert "tollgate_ingress.main.dest='lan'" in rendered
+        assert "tollgate_ingress.main.family='ipv4'" in rendered
+        assert 'uci set "firewall.$SECTION.src=$SRC"' in rendered
+        assert 'uci set "firewall.$SECTION.dest=$DEST"' in rendered
         assert "cat > /etc/init.d/tollgate-ingress-agent" in rendered
         assert "cat > /usr/bin/tollgate-ingress-agent" in rendered
         assert "/etc/init.d/tollgate-ingress-agent enable" in rendered
@@ -54,6 +59,11 @@ class TestPaidIngressOps:
         assert "firewall.pf_tcp_18090=redirect" in rendered
         assert "ddns.myddns" not in rendered
         assert "tollgate-ingress-agent" not in rendered
+
+    def test_custom_source_zone_is_propagated(self):
+        rendered = _render(src="vpn")
+        assert "uci set firewall.pf_tcp_18090.src='vpn'" in rendered
+        assert "tollgate_ingress.main.src='vpn'" in rendered
 
     def test_ipv6_ddns_is_propagated(self):
         rendered = _render(ddns_ip_version="ipv6")
