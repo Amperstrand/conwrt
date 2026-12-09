@@ -198,6 +198,11 @@ documented gentle ladder is in the wedge research notes).
 
 ## Where each deep doc lives
 
+> **New here? Start with `docs/nr7101/ONBOARDING-TUTORIAL.md` instead.** It is the
+> one-page path from a bare router to working internet, written for someone with
+> the same hardware, with the exact `make` targets to type and the traps that
+> cost us real money. This document is the deeper reference behind it.
+
 | Topic | Doc |
 |---|---|
 | Flash mechanics, two-stage why, identity overlay | `docs/zycast.md` §1b-§1e |
