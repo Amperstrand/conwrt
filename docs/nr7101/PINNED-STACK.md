@@ -217,6 +217,15 @@ ddd7f18cb64331a8f030fcd4ac93e2b0b1754f2f28c4cf7f239fef95bdb1883b  wwand-qmi-1.10
 1321fd1c84be1d72c366cb0e11605c1e98c392a08581ee22df81e6fc828bbb4f  wwand-lpac-2.3.0-r4.apk      471291
 ```
 
+**A `main`-channel pin is fetched by exact URL, never by package name
+(measured 2026-12-09).** `stable` serves `wwand 1.9.0-r1`; `main` has moved to
+`1.10.0_pre61-r1` and its `index.json` no longer lists `pre35`. The artifact
+is still there and still hash-identical (re-downloaded:
+`e2bc145a…162c`, 340,614 bytes), but `apk add wwand=1.10.0_pre35-r1` fails,
+and an install that trusts the index silently gets a different build than
+this pin. Fetch the URL, check the hash. For a unit that must stay up, prefer
+`stable` — see [ADR 0012](../adr/ADR-0012-wwand-cellular-layer.md) Q1.
+
 **The line the packages do not carry.** In `/etc/init.d/wwand`, inside
 `start_service`, right after `procd_set_param command /usr/sbin/wwand`:
 

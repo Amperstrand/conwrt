@@ -1,0 +1,164 @@
+# Roadmap — NR7101 cellular and multi-WAN
+
+Status: active · Decisions: [ADR 0012](../adr/ADR-0012-wwand-cellular-layer.md)
+Cellular reference: [NR7101-CELLULAR-GUIDE](NR7101-CELLULAR-GUIDE.md) ·
+Pins: [PINNED-STACK](PINNED-STACK.md)
+
+This is the NR7101 track. The Conwrt 2.0 Rust migration lives in
+[../roadmap/roadmap.md](../roadmap/roadmap.md) and is a separate programme.
+
+Milestones are dependency-ordered. Each names its exit criterion and its
+evidence standard — **a milestone is done when the evidence exists, not when
+the code is written.**
+
+```
+N0 decision ──► N1 adopt wwand ──► N2 eSIM via wwand ──► N3 metered uplink
+                                          │
+                                          └──► N4 bonding prerequisites ──► N5 bond
+```
+
+---
+
+## N0 — Decide the cellular layer ✅ COMPLETE (2026-12-09)
+
+ADR 0012 accepted: **wwand, upstream, pinned by artifact.** The hand-rolled
+ECM role (conwrt#1052) stays as the documented fallback, not the future.
+
+**Exit:** ADR merged; the guide's "wwand from our fork" contradiction
+resolved so §0 and §0.1 agree. ✔
+
+**Evidence:** `Amperstrand/wwand` is `ahead: 0, behind: 9` vs
+`ddimension:main` (a pin, not a divergence); the pinned `pre35` artifact
+re-downloaded at `e2bc145a…162c`, 340,614 bytes, byte-identical to
+PINNED-STACK.
+
+---
+
+## N1 — Adopt wwand on the unit
+
+Install from the pinned feed and bring up a cellular data session.
+
+- Reclaim flash first: the hand-built lpac trees (`/opt/converge-r3` 6.3 MB,
+  `/usr/lib/lpac` 6.0 MB) are superseded by the packaged `wwand-lpac`. The
+  unit has ~4.3 MB free at overlay 70%; wwand needs ~2 MB.
+- Install `wwand` + `wwand-qmi` + (or `wwand-ncm`) + `ucode`. **Prefer the
+  `stable` channel** (`1.9.0-r1`) unless a specific `main` fix is required —
+  see ADR 0012 Q1.
+- Bring up a context with APN `data.esim` (in modem NVM as PDP context 1).
+- Keep the ECM role installed and documented as the way back.
+
+**Exit:** `wwandctl status` reports `CONNECTED` with a named SIM, **and**
+`ping -I wwand0` returns 0% loss, **and** the session survives a cold reboot.
+One of those three is not the milestone.
+
+**Why this matters more than it looks:** the QMI bearer that dropped after
+~5 s in the ECM work did so because nothing held the WDS client. wwand *is*
+that client. **A session that persists past five minutes is the single
+observation that justifies the whole adoption** — and it is cheap to test.
+
+**Blocked by:** SIM balance. The line is at 0/1000 MB with `bundleActive:
+false` (measured 2026-12-09), so "connected" and "no balance" are
+indistinguishable today. Top up before claiming N1 either way.
+
+---
+
+## N2 — eSIM through wwand
+
+Replace the bespoke host relay, `at_csim`, hex-case handling and manual
+logical-channel work with wwand's APDU chain.
+
+- `wwandctl sims` for the authoritative card↔seat map.
+- `wwandctl slot <n>` for the seat switch (the unit is on `+QUIMSLOT: 2`).
+- `wwandctl reset` for the modem GPIO reset — the cure for the `sim_transport`
+  wedge class that cost us a session.
+- eSIM install via `wwand-esim` (APDU transport auto-selected: MBIM UICC →
+  QMI UIM → AT → QMI Send APDU).
+
+**Exit:** a profile install performed entirely through `wwandctl`, with the
+relay **not** in the path, and the card read back by `wwandctl` rather than by
+`lpac`.
+
+**Blocked by:** N1, plus an activation code. Do not spend one to prove the
+transport — the free pre-BPP `authenticateClient` proof already exists and
+should be run first.
+
+---
+
+## N3 — Metered uplink (required before any bond)
+
+The cellular leg is paid and metered. **A paid uplink that anything on the LAN
+can use for free is a leak, and this has already happened once:** `cellular`
+was added to the WAN zone for NAT, which forwards from LAN, and 1000 MB was
+consumed in 3 days with `mt6000` at `192.168.1.251` forwarding through it.
+
+- Meter per-client with nft counters (upload in `prerouting`, download in
+  `postrouting` — the redirect rule is not a meter; NAT chains see only the
+  first packet).
+- Metered chains **`policy drop`** with an explicit terminal `drop`. An
+  accept-policy metered chain makes the meter a free tunnel.
+- No default path from LAN to the paid leg without an explicit decision.
+
+**Exit:** a LAN client cannot reach the internet through the cellular uplink
+without being accounted, proven by moving a known byte count and reading the
+counter back.
+
+**This is a gate for N5, not a nicety.** The bonding programme already
+mandates exactly this shape for the same reason.
+
+---
+
+## N4 — Bonding prerequisites (four of them are not met)
+
+Measured on the unit 2026-12-09. **None of these are software tasks:**
+
+| Requirement | Status | Detail |
+|---|---|---|
+| Second cellular path | ❌ | One modem (`usb0`, RG502Q-EA), one active SIM (`+QUIMSLOT: 2`). One radio cannot give two disjoint paths to the same PLMN. |
+| 5 GHz-capable STA radio | ❌ | `mt7603e`, **Band 1 only, zero channels at 24xx MHz** — this is 2.4 GHz-only. `managed` mode is supported, so a 2.4 GHz STA to Stargate is possible. |
+| De-aggregation server | ❓ | MPTCP bonding needs a remote server with a public address. Nothing here works without one. |
+| LAN steering | ❌ | Only proxiéd TCP is bonded (xray-core with `sockopt.tcpMPTCP`; `mptcpize`/`sing-box` cannot do it — Go static binaries ignore `LD_PRELOAD`). UDP, including QUIC, does not bond. |
+
+**Exit:** each row has a real answer. Two of them are procurement decisions,
+not engineering ones.
+
+**Cheap falsifier, do this first:** bring up the 2.4 GHz STA standalone and
+measure it. If it is under ~20 Mbit/s it will never help throughput, and the
+throughput premise is dead for €0 — before any bond is built on it. A 2.4 GHz
+802.11n radio sharing a box with a 5G modem is a **resilience** leg, not a
+speed leg. That is a prediction, and it is testable.
+
+---
+
+## N5 — The bond
+
+Only after N3 and N4. Reuse
+[`felixfelix-bot/mt6000-mptcp-bonding`] rather than rewriting it:
+
+- `common` (packages, mptcp sysctl limits), `uplinks` (per-source policy
+  routing), `bond` (endpoints), `proxy` (xray `tcpMPTCP`), `steering` (TPROXY).
+- **Policy routing is mandatory** — without `ip rule from <src> lookup <table>`
+  with a default route *and* connected-subnet routes, the MP_JOIN SYN egresses
+  the primary uplink and is silently dropped, leaving `subflows_total:1`
+  forever.
+- **Exclude router-local addresses from tproxy** or SSH dies with
+  `kex_exchange_identification: Connection closed`.
+
+**Exit:** `ss -Min` shows `subflows:2` and `MPJoinSynRx` is non-zero. The
+independence protocol (`ip route get` differing in BOTH egress interface and
+gateway, over all peer addresses) must pass first — two different subnets are
+not evidence of independence.
+
+**Expectation management, from the reference implementation's own README:**
+~1.17× measured (19.4 vs 16.5 Mbit/s), described there as *"resilient
+multi-path with modest aggregation, not 2× the speed."* Plan for resilience,
+not doubling.
+
+---
+
+## Anti-goals
+
+- **Do not revive a QMI/`wwand` path in parallel with wwand.** One manager.
+- **Do not hand-roll another APDU/relay layer.** N2 exists to delete ours.
+- **Do not put the paid leg in a forwarding zone before N3.**
+- **Do not claim a bond works from `subflows:2` alone** — non-zero
+  `MPJoinSynRx` or it is not carrying traffic.
