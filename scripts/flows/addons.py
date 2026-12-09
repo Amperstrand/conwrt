@@ -42,7 +42,8 @@ def get(name: str) -> AddOn | None:
 register(AddOn(
     name="random-password",
     title="Set a random root password",
-    description="Generate a random 16-char root password and print it once.",
+    description="Generate a random 16-char root password on the host, record it in the "
+                "credentials file, set it (replacing any existing one), and print it once.",
     build_step=lambda p: Step(kind="password", title="Set a random root password"),
 ))
 

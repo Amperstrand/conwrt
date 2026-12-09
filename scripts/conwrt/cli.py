@@ -352,7 +352,12 @@ def _build_parser() -> argparse.ArgumentParser:
                         metavar="KEY=VALUE",
                         help="Flow param, repeatable (e.g. --set upstream_ssid=home)")
         _p.add_argument("--set-password", dest="set_password", action="store_true",
-                        help="Prepend a step that sets a random root password (composes with any flow)")
+                        help="Kept for compatibility: the root password step is the default "
+                             "since 2026-12-06 (a flow never leaves a blank root password behind). "
+                             "To force a NEW random password use --addon random-password")
+        _p.add_argument("--no-password", dest="no_password", action="store_true",
+                        help="Leave out the default root password step: the router keeps "
+                             "whatever root password it has (possibly blank)")
         _p.add_argument("--addon", dest="addon", action="append", default=[],
                         metavar="NAME",
                         help="Stack an add-on, repeatable: random-password, set-password, hostname, wan-ssh")

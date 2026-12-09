@@ -15,19 +15,86 @@ password is a remote-root hole. This module gives conwrt one policy:
 Lockout safety: setting a password only ever ADDS an auth method —
 installed SSH keys keep working, so a recorded password cannot lock
 us out.
+
+One audit for every conwrt path that ends with a configured device
+(`configure`, `adopt`, the post-flash chain): :func:`ensure_root_password`. Six properties of it
+are load-bearing and were learned on the bench (2026-12-06, two mesh units
+left with a blank root hash after `adopt` + a use-case apply):
+
+- a successful dial PROVES NOTHING about the key. On a blank unit dropbear
+  accepts a keyless `none` login, so every probe gets in — with a wrong key
+  or none at all (OpenSSH even reports `using "none"` when the right key IS
+  offered). Key access is therefore proven from the unit's authorized_keys
+  against keys this host can use, never from a dial that worked; a blank
+  password is replaced only then (2026-12-11, on the test VM).
+- a FAILED probe is not a blank hash. "Blank" is only ever concluded from a
+  probe that succeeded and answered; otherwise nothing is touched. (An
+  unreadable shadow file must never end in `passwd root` overwriting a
+  password that exists.)
+- a failed dial is retried before the unit is called unreachable. A dropbear
+  (re)start right before the audit is routine — the ssh-hardening use case
+  ends with one — and on the test VM 4 of 5 `configure` runs met that
+  restart window (2026-12-09);
+- the new password travels over stdin, never in a command line (process
+  lists, transport logs);
+- an existing password is never replaced;
+- the recovery record is written BEFORE the password is set — a password
+  that exists nowhere but on the unit is a lockout.
+
+The recovery record is local (gitignored). The bench's own secret store is
+where an issued password has to be documented — the audit says so in its log
+line, because conwrt cannot write that store itself.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import string
+import subprocess
+import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import IO
 
 _CHARSET = string.ascii_letters + string.digits
 _LENGTH = 16
+_AUTHORIZED_KEYS_CMD = "cat /etc/dropbear/authorized_keys 2>/dev/null"
+# Key types as they appear in an authorized_keys line (the token before the blob).
+_KEY_TYPES = frozenset({
+    "ssh-rsa", "ssh-dss", "ssh-ed25519", "ssh-xmss@openssh.com",
+    "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
+})
+# The audit runs right after the use cases, and ssh-hardening ends by
+# restarting dropbear: a dial refused in that window is retried, not read as
+# "unreachable" (nor — before that — as a blank hash).
+_PROBE_ATTEMPTS = 5
+_PROBE_RETRY_DELAY = 2.0
+
+
+@dataclass
+class PasswordAudit:
+    """Outcome of :func:`ensure_root_password`.
+
+    reached  — the device answered the hash probe at all (False: unreachable
+               or /etc/shadow unreadable; nothing was changed)
+    ok       — a root password exists on the unit afterwards. False for every
+               refusal, correct or not (``reason`` and ``left_blank`` say
+               which): callers must report it, never read it as success
+    changed  — a password was set by this call
+    left_blank — the unit is still blank because no key of this host is on
+               it (the pre-adoption state; nothing was changed)
+    """
+
+    ok: bool
+    reached: bool = True
+    changed: bool = False
+    left_blank: bool = False
+    reason: str = ""
+    mac: str = ""
+    record_path: Path | None = None
 
 
 def generate(length: int = _LENGTH) -> str:
@@ -69,16 +136,318 @@ def record(
 
 
 def blank_password_probe() -> str:
-    """SSH command printing root's shadow field ('' means blank/no password)."""
-    return "awk -F: '$1==\"root\" {print $2}' /etc/shadow"
+    """SSH command answering ``len=<n>`` for root's shadow field.
+
+    ``len=0`` is a blank password. An unreadable shadow file or a missing
+    root line prints NOTHING, which is a third state, not "blank" — parse it
+    with :func:`shadow_len`.
+    """
+    return "awk -F: '$1==\"root\" {print \"len=\" length($2)}' /etc/shadow"
+
+
+_SHADOW_LEN = re.compile(r"len=(\d+)\s*")
+
+
+def shadow_len(probe_stdout: str) -> int | None:
+    """Root's shadow-field length from a probe answer; None when it did not answer."""
+    m = _SHADOW_LEN.fullmatch(probe_stdout)
+    return int(m.group(1)) if m else None
 
 
 def is_blank(shadow_field: str) -> bool:
+    """True for an empty shadow FIELD (legacy helper; not a probe result)."""
     return shadow_field.strip() == ""
 
 
-def set_password_cmd(password: str) -> str:
-    return "printf '%s\\n%s\\n' '{pw}' '{pw}' | passwd root".format(pw=password)
+def set_password_cmd() -> str:
+    """The remote command that reads the new password from stdin.
+
+    The password itself never enters a command line.
+    """
+    return "passwd root"
+
+
+def set_password_input(password: str) -> str:
+    """What to feed :func:`set_password_cmd` over stdin: the password, twice."""
+    return f"{password}\n{password}\n"
+
+
+def _default_runner(ip, command, key=None, **kwargs):
+    from ssh_utils import run_ssh  # lazy: keeps this module free of conwrt imports
+    return run_ssh(ip, command, key=key, **kwargs)
+
+
+def _answered(resp) -> int | None:
+    """Shadow-field length when the probe truly answered; None otherwise."""
+    if resp.returncode != 0:
+        return None
+    return shadow_len(resp.stdout)
+
+
+def _probe_root_hash(run, ip: str, ssh_key: str | None) -> tuple[int | None, str]:
+    """Root's shadow-field length once a probe answers; ``(None, why)`` when none does."""
+    why = "no attempt was made"
+    for attempt in range(1, _PROBE_ATTEMPTS + 1):
+        try:
+            resp = run(ip, blank_password_probe(), key=ssh_key)
+        except (subprocess.SubprocessError, OSError) as exc:
+            why = f"{type(exc).__name__}: {exc}"
+        else:
+            length = _answered(resp)
+            if length is not None:
+                return length, ""
+            why = f"rc {resp.returncode}"
+            stderr = getattr(resp, "stderr", "") or ""
+            stderr = "; ".join(line.strip() for line in stderr.splitlines()
+                               if line.strip() and not line.startswith("Warning: Permanently added"))
+            if "Permission denied" in stderr:
+                why += ", no key of ours is accepted"
+            elif stderr:
+                why += f": {stderr[:160]}"
+        if attempt < _PROBE_ATTEMPTS:
+            time.sleep(_PROBE_RETRY_DELAY)
+    return None, why
+
+
+# One authorized_keys line as the daemons read it: optional comma-separated
+# options (quoted values may hold spaces — and key-looking text), then the
+# key type and its blob. What follows the blob is a comment, not a key.
+_OPTION = r'!?[A-Za-z0-9-]+="(?:[^"\\]|\\.)*"|!?[A-Za-z0-9-]+=\S+|!?[A-Za-z0-9-]+'
+_KEY_LINE = re.compile(
+    r"^\s*(?:(?:%s)(?:,(?:%s))*[ \t]+)?(?P<type>%s)[ \t]+(?P<blob>[A-Za-z0-9+/=]+)"
+    % (_OPTION, _OPTION, "|".join(sorted(_KEY_TYPES, key=len, reverse=True))))
+
+
+def _public_key_blobs(text: str) -> set[str]:
+    """``type base64`` of each key in an authorized_keys, agent or ssh-keygen answer.
+
+    Read the way the daemons read it: one key per line, after its options. A
+    line that starts with ``#`` is a comment — a commented-out key is no key
+    on the unit, so it must not pass for one here (neither must a key that is
+    only quoted in another line's comment or options).
+    """
+    found: set[str] = set()
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        match = _KEY_LINE.match(line)
+        if match:
+            found.add(f"{match['type']} {match['blob']}")
+    return found
+
+
+def _usable_public_keys(private_path: str) -> set[str]:
+    """Blobs of a private key file this host can use WITHOUT a prompt.
+
+    ``ssh-keygen -y`` under the empty passphrase: an encrypted key that is
+    not in the agent fails here — and then it is not a way back in either.
+    """
+    path = os.path.expanduser(private_path or "")
+    if not os.path.isfile(path):
+        return set()
+    try:
+        shown = subprocess.run(["ssh-keygen", "-y", "-P", "", "-f", path],
+                               capture_output=True, text=True, timeout=10, check=False)
+    except (subprocess.SubprocessError, OSError):
+        return set()
+    return _public_key_blobs(shown.stdout) if shown.returncode == 0 else set()
+
+
+def _shown(*argv: str) -> str:
+    """stdout of a local command that must not prompt; "" when it fails."""
+    try:
+        done = subprocess.run(list(argv), capture_output=True, text=True,
+                              timeout=10, check=False, stdin=subprocess.DEVNULL)
+    except (subprocess.SubprocessError, OSError):
+        return ""
+    return done.stdout if done.returncode == 0 else ""
+
+
+def _pub_half(identity: str) -> str:
+    """Text of an identity file's ``.pub`` side ("" when there is none)."""
+    pub = os.path.expanduser(identity or "")
+    if not pub.endswith(".pub"):
+        pub += ".pub"
+    try:
+        with open(pub, encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+    except OSError:
+        return ""
+
+
+def offered_public_keys(ip: str, ssh_key: str | None) -> set[str]:
+    """Public keys this host can prove it can use for root@ip.
+
+    Everything ``ssh`` would really offer for that login, and nothing else:
+
+    - ``ssh_key`` — the key conwrt dials with (``-i``). A ``.pub`` path names
+      the key just the same, so its private half is read instead.
+    - the identity files the client configuration names (``ssh -G``);
+    - the agent's keys — unless the client is told not to use the agent, and,
+      under ``IdentitiesOnly yes``, only those that ARE configured identities.
+
+    A key counts only when it is usable WITHOUT a prompt (``ssh-keygen -y``
+    succeeds) or sits decrypted in the agent: an encrypted key that is
+    nowhere loaded is no way back in.
+    """
+    keys: set[str] = set()
+    private = ""
+    if ssh_key:
+        private = ssh_key[:-4] if ssh_key.endswith(".pub") else ssh_key
+        keys |= _usable_public_keys(private)
+    agent: set[str] = set()
+    identities: list[str] = []
+    use_agent = bool(os.environ.get("SSH_AUTH_SOCK"))
+    identities_only = False
+    # `-i` is passed along so the dial key is one of the identity files named
+    for line in _shown("ssh", "-G", *(["-i", private] if private else []),
+                       f"root@{ip}").splitlines():
+        name, _, value = line.partition(" ")
+        if name == "identityfile" and value:
+            identities.append(value)
+        elif name == "identityagent" and value == "none":
+            use_agent = False
+        elif name == "identitiesonly" and value == "yes":
+            identities_only = True
+    if use_agent:
+        agent = _public_key_blobs(_shown("ssh-add", "-L"))
+    if identities_only:
+        configured: set[str] = set()
+        for identity in identities:
+            configured |= _public_key_blobs(_pub_half(identity))
+        agent &= configured
+    keys |= agent
+    for identity in identities:
+        keys |= _usable_public_keys(identity)
+    return keys
+
+
+def _keys_on_unit(run, ip: str, ssh_key: str | None) -> set[str]:
+    resp = run(ip, _AUTHORIZED_KEYS_CMD, key=ssh_key)
+    if resp.returncode != 0:
+        return set()
+    return _public_key_blobs(resp.stdout)
+
+
+def _key_login_proven(run, ip: str, ssh_key: str | None) -> bool:
+    """A key this host can use is in the unit's authorized_keys.
+
+    The file's ownership and permissions are deliberately NOT part of this:
+    on the test VM (dropbear, OpenWrt 25.12.5) a key in a world-writable
+    authorized_keys still logs in, so reading them would only refuse units
+    that are perfectly reachable.
+    """
+    return bool(_keys_on_unit(run, ip, ssh_key) & offered_public_keys(ip, ssh_key))
+
+
+def ensure_root_password(
+    ip: str,
+    ssh_key: str | None,
+    provided: str | None = None,
+    model_id: str = "",
+    source: str = "configure",
+    log_fn=None,
+    runner=None,
+    hint: str = "",
+) -> PasswordAudit:
+    """No managed device left with a blank root password.
+
+    A blank root password is the bench recovery primitive, but with
+    system-auth services (uhttpd/LuCI, a mesh gate) listening it is a
+    remote-root hole on any shared interface. Setting a password only ADDS
+    an auth method, so it cannot lock out a key that works — and that is
+    proven first, from authorized_keys, not assumed from a dial that got in
+    (see the module docstring: on a blank unit every dial gets in). A unit
+    with no key of this host on it is left untouched (the bench pre-adoption
+    state whose only door IS the blank password).
+
+    ``runner`` defaults to ``ssh_utils.run_ssh``; it must accept
+    ``key=`` and ``input=`` and return an object with ``returncode`` and
+    ``stdout``. Every issued password is appended to the credentials file
+    keyed by the unit's most stable MAC — and written there BEFORE it is set:
+    a password that exists only on the unit is a lockout. ``hint`` replaces
+    the closing advice of the no-key refusal (``adopt`` has a better one).
+    """
+    say = log_fn or (lambda _msg: None)
+    run = runner or _default_runner
+
+    def refused(reason: str, ok: bool = False, reached: bool = True,
+                left_blank: bool = False) -> PasswordAudit:
+        say(f"  ⚠ {reason}")
+        return PasswordAudit(ok=ok, reached=reached, reason=reason, left_blank=left_blank)
+
+    def stable_mac() -> str:
+        """The unit's most stable MAC; '' (after saying why) when it may be random
+        or could not be read — the record is then filed without a key."""
+        try:
+            resp = run(ip, mac_probe(), key=ssh_key)
+        except (subprocess.SubprocessError, OSError) as exc:
+            say(f"  ⚠ no stable MAC read from {ip} ({type(exc).__name__}) — the record is "
+                "filed without one")
+            return ""
+        if resp.returncode != 0:
+            say(f"  ⚠ no stable MAC read from {ip} (rc {resp.returncode}) — the record is "
+                "filed without one")
+            return ""
+        mac, warning = parse_mac_probe(resp.stdout)
+        if warning:
+            say(f"  ⚠ {warning}")
+            return ""
+        return mac
+
+    current, why = _probe_root_hash(run, ip, ssh_key)
+    if current is None:
+        return refused(f"root password not checked and not changed: the probe on {ip} did not answer "
+                       f"in {_PROBE_ATTEMPTS} attempts (last: {why}) — device unreachable, no key "
+                       "of ours accepted, or /etc/shadow unreadable", reached=False)
+    if current > 0:
+        if provided:
+            # Not verifiable over ssh (that would need a password login):
+            # recorded as what THIS run gave the unit, and said to be assumed.
+            mac = stable_mac()
+            try:
+                record(provided, mac=mac, model=model_id, ip=ip, source=f"{source}-explicit")
+            except OSError as exc:
+                return refused(f"root password already set, but the recovery record could not "
+                               f"be written ({exc}) — fix CONWRT_CREDENTIALS_FILE, then re-run")
+            say("  root password already set — the password this run provided is recorded for "
+                "recovery (assumed to be the unit's; not verified)")
+        return PasswordAudit(ok=True)
+
+    try:
+        proven = _key_login_proven(run, ip, ssh_key)
+    except (subprocess.SubprocessError, OSError) as exc:
+        return refused(f"root password not checked and not changed: {ip} stopped answering "
+                       f"while its keys were read ({type(exc).__name__}: {exc})")
+    if not proven:
+        return refused(f"blank root password left in place: no SSH key this host can use is on "
+                       f"{ip} — the blank password is the only way in, so setting one would "
+                       f"close it. {hint or 'Install a key first, then re-run to harden.'}",
+                       left_blank=True)
+    password = provided or generate()
+    mac = stable_mac()
+    try:
+        path = record(password, mac=mac, model=model_id, ip=ip, source=source)
+    except OSError as exc:
+        # A password that exists nowhere but on the unit is a lockout waiting
+        # to happen: no record, nothing set.
+        return refused(f"root password NOT set: the recovery record could not be written "
+                       f"({exc}) — fix CONWRT_CREDENTIALS_FILE, then re-run")
+    try:
+        passwd = run(ip, set_password_cmd(), key=ssh_key, input=set_password_input(password))
+        after = _answered(run(ip, blank_password_probe(), key=ssh_key))
+    except (subprocess.SubprocessError, OSError) as exc:
+        return refused(f"root password was SENT to {ip} and recorded to {path}, but the unit "
+                       f"could not be checked afterwards ({type(exc).__name__}: {exc}) — if "
+                       "the blank login is refused now, the recorded password is the way in")
+    if not after:
+        return refused(f"failed to set root password (still blank or unverifiable; passwd rc "
+                       f"{passwd.returncode}) — it is recorded to {path}; if {ip} accepts it, "
+                       "that is the password")
+    say(f"  root password was BLANK — {'the configured password' if provided else 'a random password'} "
+        f"set and recorded to {path} (mac={mac}). "
+        "SSH key login stays the preferred way in; file the password in the bench's secret store.")
+    return PasswordAudit(ok=True, changed=True, mac=mac, record_path=path)
 
 
 # One decision place for "which address identifies this unit" (#1029). POSIX sh,

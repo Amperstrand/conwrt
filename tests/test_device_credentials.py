@@ -62,10 +62,9 @@ def test_blank_detection():
 
 
 def test_probe_and_set_commands():
-    assert "shadow" in dc.blank_password_probe()
-    assert "root" in dc.blank_password_probe()
-    cmd = dc.set_password_cmd("abc123XYZ")
-    assert cmd == "printf '%s\\n%s\\n' 'abc123XYZ' 'abc123XYZ' | passwd root"
+    probe = dc.blank_password_probe()
+    assert "shadow" in probe and "root" in probe
+    assert dc.set_password_cmd() == "passwd root"
     assert "address" in dc.mac_probe()
 
 
@@ -242,11 +241,11 @@ def test_ensure_does_not_key_record_by_random_eth0(monkeypatch, tmp_path):
     filed without a MAC key, not under an address that moves on the next boot."""
     credfile = tmp_path / "c.jsonl"
     monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
-    import conwrt.commands_configure as cc
-
-    replies = [_Resp(""), _Resp("2\n"), _Resp("ok"), _Resp("$6$h"),
-               _Resp(f"{_random(7)} random eth0\n")]
-    monkeypatch.setattr(cc, "run_ssh", lambda ip, cmd, key=None: replies.pop(0))
+    cc = _configure()
+    _this_host_offers(monkeypatch, HOST_KEY)
+    replies = [_Resp("len=0\n"), UNIT_HAS_HOST_KEY, _Resp(f"{_random(7)} random eth0\n"),
+               _Resp("ok"), _Resp("len=63\n")]
+    monkeypatch.setattr(cc, "run_ssh", _runner(replies, [], []))
     logs = []
     ok = cc._ensure_root_password("192.0.2.10", ssh_key=None, provided=None,
                                   model_id="m", log_fn=logs.append)
@@ -260,10 +259,9 @@ def test_ensure_does_not_key_record_by_random_eth0(monkeypatch, tmp_path):
 def test_ensure_explicit_password_record_skips_random_key(monkeypatch, tmp_path):
     credfile = tmp_path / "c.jsonl"
     monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
-    import conwrt.commands_configure as cc
-
-    replies = [_Resp("$6$hash"), _Resp(f"{_random(7)} random eth0\n")]
-    monkeypatch.setattr(cc, "run_ssh", lambda ip, cmd, key=None: replies.pop(0))
+    cc = _configure()
+    replies = [_Resp("len=63\n"), _Resp(f"{_random(7)} random eth0\n")]
+    monkeypatch.setattr(cc, "run_ssh", _runner(replies, [], []))
     logs = []
     assert cc._ensure_root_password("192.0.2.10", ssh_key=None, provided="op-chosen-pw",
                                     model_id="m", log_fn=logs.append)
@@ -274,103 +272,584 @@ def test_ensure_explicit_password_record_skips_random_key(monkeypatch, tmp_path)
     assert any("random" in line for line in logs)
 
 
+def test_shadow_len_has_three_states_not_two():
+    assert dc.shadow_len("len=0\n") == 0, "answered: blank"
+    assert dc.shadow_len("len=63\n") == 63, "answered: set"
+    assert dc.shadow_len("") is None, "no answer is NOT blank"
+    assert dc.shadow_len("awk: can't open file /etc/shadow") is None
+
+
 class _Resp:
-    def __init__(self, out: str):
+    def __init__(self, out: str, rc: int = 0):
         self.stdout = out
+        self.returncode = rc
+
+
+def _runner(replies, calls, inputs):
+    """A stand-in for ssh: canned replies in order; records commands and stdin."""
+    def run(ip, cmd, key=None, **kwargs):
+        calls.append(cmd)
+        inputs.append(kwargs.get("input"))
+        return replies.pop(0)
+    return run
+
+
+def _always(reply, calls):
+    """A stand-in for ssh that answers every dial the same way."""
+    def run(ip, cmd, key=None, **kwargs):
+        calls.append(cmd)
+        return reply
+    return run
+
+
+def _configure():
+    import conwrt.commands_configure as cc
+    return cc
+
+
+def _recorded(path: Path):
+    return json.loads(path.read_text().splitlines()[0])
+
+
+# What this host can use, and what the unit holds. A blank unit answers every
+# dial (dropbear's keyless `none` login), so the audit decides on these two.
+# (blobs: ``type base64``, the form both sides are compared in)
+HOST_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExBQkhPU1Qta2V5"
+OTHER_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEFOT1RIRVIta2V5"
+UNIT_HAS_HOST_KEY = _Resp(HOST_KEY + " host@bench\n" + OTHER_KEY + " someone@else\n")
+
+
+def _this_host_offers(monkeypatch, *keys: str) -> None:
+    monkeypatch.setattr(dc, "offered_public_keys", lambda ip, key: set(keys))
+
+
+MAC = _Resp("aa:bb:cc:00:11:22\n")
+
+
+def _blank_unit_that_takes_the_password(after: str = "len=106\n") -> list:
+    """The dials, in order, for a unit that is blank, holds our key, takes the
+    password and answers the readback: probe, keys, MAC, set, verify."""
+    return [_Resp("len=0\n"), UNIT_HAS_HOST_KEY, MAC, _Resp("password changed"), _Resp(after)]
 
 
 def test_ensure_sets_records_and_verifies(monkeypatch, tmp_path):
-    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(tmp_path / "c.jsonl"))
-    import conwrt.commands_configure as cc
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    cc = _configure()
 
-    calls = []
-    replies = [
-        _Resp(""),            # initial blank probe
-        _Resp("2\n"),        # authorized_keys count (key present -> safe to harden)
-        _Resp("password changed"),  # passwd set
-        _Resp("$6$hash"),     # post-set verification (non-blank)
-        _Resp("aa:bb:cc:00:11:22\n"),  # mac probe
-    ]
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    replies = _blank_unit_that_takes_the_password()
+    inner = _runner(replies, calls, inputs)
+    seen_at_set: dict[str, bool] = {}
 
-    def fake_ssh(ip, cmd, key=None):
-        calls.append(cmd)
-        return replies.pop(0)
+    def runner(ip, cmd, key=None, **kwargs):
+        if cmd == "passwd root":
+            seen_at_set["recorded"] = (credfile.exists()
+                                       and _recorded(credfile)["root_password"]
+                                       == kwargs["input"].split()[0])
+        return inner(ip, cmd, key=key, **kwargs)
 
-    monkeypatch.setattr(cc, "run_ssh", fake_ssh)
+    monkeypatch.setattr(cc, "run_ssh", runner)
     logs = []
-    cc._ensure_root_password("1.2.3.4", ssh_key=None, provided=None,
-                             model_id="m1", log_fn=logs.append)
-    assert any("passwd root" in c for c in calls)
-    entry = json.loads((tmp_path / "c.jsonl").read_text().splitlines()[0])
+    assert cc._ensure_root_password("1.2.3.4", ssh_key=None, provided=None,
+                                    model_id="m1", log_fn=logs.append)
+    entry = _recorded(credfile)
     assert entry["mac"] == "aa:bb:cc:00:11:22"
     assert entry["source"] == "configure"
-    assert entry["root_password"].isalnum()
+    password = entry["root_password"]
+    assert password.isalnum()
     assert any("BLANK" in l for l in logs)
+    assert seen_at_set["recorded"] is True, "recorded BEFORE it was set"
+    # the password rode on stdin, never in a command line
+    assert inputs[3] == f"{password}\n{password}\n"
+    assert not any(password in c for c in calls)
+
+
+@pytest.mark.parametrize("failed", [
+    _Resp("", 255),                               # ssh could not reach the unit
+    _Resp("", 2),                                 # shadow file unreadable
+    _Resp("awk: can't open file /etc/shadow", 2),
+])
+def test_failed_probe_never_reads_as_blank(monkeypatch, tmp_path, failed):
+    """The bug this rewrite closes: an empty/erroneous answer is not a blank
+    hash. Before, a probe that failed for any reason looked blank, and the
+    audit then ran `passwd root` over a password that existed."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    cc = _configure()
+    calls, inputs = [], []
+    monkeypatch.setattr(cc, "run_ssh", _always(failed, calls))
+    logs = []
+    assert not cc._ensure_root_password("1.2.3.4", ssh_key=None, provided=None,
+                                        model_id="m", log_fn=logs.append)
+    assert calls == [dc.blank_password_probe()] * dc._PROBE_ATTEMPTS, \
+        "only the probe was retried; nothing else was run on the device"
+    assert not any("passwd" in c for c in calls)
+    assert not credfile.exists()
+    assert any("did not answer" in l for l in logs)
+
+
+def test_a_restarting_dropbear_is_waited_for(monkeypatch, tmp_path):
+    """ssh-hardening ends by restarting dropbear, and the audit runs right
+    after it. A refused dial is retried; a probe that then answers blank is
+    handled as usual."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    cc = _configure()
+    calls, inputs = [], []
+    _this_host_offers(monkeypatch, HOST_KEY)
+    replies = [_Resp("", 255), _Resp("", 255)] + _blank_unit_that_takes_the_password()
+    monkeypatch.setattr(cc, "run_ssh", _runner(replies, calls, inputs))
+    assert cc._ensure_root_password("1.2.3.4", ssh_key=None, provided=None, model_id="m",
+                                    log_fn=lambda *_: None)
+    assert calls[:3] == [dc.blank_password_probe()] * 3
+    assert _recorded(credfile)["mac"] == "aa:bb:cc:00:11:22"
+
+
+def test_a_transport_error_is_retried_then_reported_not_raised(monkeypatch, tmp_path):
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    cc = _configure()
+    calls: list[str] = []
+
+    def runner(ip, cmd, key=None, **kwargs):
+        calls.append(cmd)
+        raise OSError("ssh: Could not resolve hostname")
+
+    monkeypatch.setattr(cc, "run_ssh", runner)
+    logs = []
+    assert not cc._ensure_root_password("1.2.3.4", ssh_key=None, provided=None,
+                                        model_id="m", log_fn=logs.append)
+    assert calls == [dc.blank_password_probe()] * dc._PROBE_ATTEMPTS
+    assert any("OSError" in l and "did not answer" in l for l in logs)
+    assert not credfile.exists()
+
+
+def test_probe_without_a_root_line_is_not_blank(monkeypatch, tmp_path):
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    cc = _configure()
+    calls: list[str] = []
+    monkeypatch.setattr(cc, "run_ssh", _always(_Resp(""), calls))
+    assert not cc._ensure_root_password("1.2.3.4", ssh_key=None, provided=None,
+                                        model_id="m", log_fn=lambda *_: None)
+    assert not any("passwd" in c for c in calls)
+    assert not credfile.exists()
 
 
 def test_ensure_skips_when_not_blank(monkeypatch, tmp_path):
     credfile = tmp_path / "c.jsonl"
     monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
-    import conwrt.commands_configure as cc
-
-    monkeypatch.setattr(cc, "run_ssh", lambda ip, cmd, key=None: _Resp("$6$hash"))
-    cc._ensure_root_password("1.2.3.4", ssh_key=None, provided=None,
-                             model_id="m", log_fn=lambda *_: None)
+    cc = _configure()
+    calls, inputs = [], []
+    monkeypatch.setattr(cc, "run_ssh", _runner([_Resp("len=63\n")], calls, inputs))
+    assert cc._ensure_root_password("1.2.3.4", ssh_key=None, provided=None,
+                                    model_id="m", log_fn=lambda *_: None)
+    assert calls == [dc.blank_password_probe()], "an existing password is never replaced"
     assert not credfile.exists()
 
 
 def test_ensure_records_explicit_password_when_set(monkeypatch, tmp_path):
     credfile = tmp_path / "c.jsonl"
     monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
-    import conwrt.commands_configure as cc
-
-    replies = [_Resp("$6$hash"), _Resp("aa:bb:cc:00:11:99\n")]
-    monkeypatch.setattr(cc, "run_ssh",
-                        lambda ip, cmd, key=None: replies.pop(0))
+    cc = _configure()
+    calls, inputs = [], []
+    replies = [_Resp("len=63\n"), MAC]
+    monkeypatch.setattr(cc, "run_ssh", _runner(replies, calls, inputs))
+    logs = []
     cc._ensure_root_password("1.2.3.4", ssh_key=None, provided="op-chosen-pw",
-                             model_id="m", log_fn=lambda *_: None)
-    entry = json.loads(credfile.read_text().splitlines()[0])
+                             model_id="m", log_fn=logs.append)
+    entry = _recorded(credfile)
     assert entry["root_password"] == "op-chosen-pw"
     assert entry["source"] == "configure-explicit"
+    # it was not (cannot be) verified over ssh: the log says it is assumed
+    assert any("assumed to be the unit's; not verified" in line for line in logs)
 
 
 def test_ensure_warns_when_set_fails(monkeypatch, tmp_path):
-    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(tmp_path / "c.jsonl"))
-    import conwrt.commands_configure as cc
-
-    replies = [_Resp(""), _Resp("2\n"), _Resp(""), _Resp("")]
-    monkeypatch.setattr(cc, "run_ssh", lambda ip, cmd, key=None: replies.pop(0))
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    cc = _configure()
+    calls, inputs = [], []
+    _this_host_offers(monkeypatch, HOST_KEY)
+    replies = [_Resp("len=0\n"), UNIT_HAS_HOST_KEY, MAC, _Resp("", 1), _Resp("len=0\n")]
+    monkeypatch.setattr(cc, "run_ssh", _runner(replies, calls, inputs))
     logs = []
     ok = cc._ensure_root_password("1.2.3.4", ssh_key=None, provided=None,
                                   model_id="m", log_fn=logs.append)
     assert not ok
     assert any("failed to set" in l for l in logs)
-    assert not (tmp_path / "c.jsonl").exists()
+    # recorded first, so that password is never lost — the log says where
+    assert _recorded(credfile)["root_password"]
+    assert any("it is recorded to" in l for l in logs)
+
+
+def test_ensure_warns_when_the_recheck_itself_fails(monkeypatch, tmp_path):
+    """Set ran, but the re-probe did not answer: unverifiable is not success."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    cc = _configure()
+    calls, inputs = [], []
+    _this_host_offers(monkeypatch, HOST_KEY)
+    replies = [_Resp("len=0\n"), UNIT_HAS_HOST_KEY, MAC, _Resp("password changed"),
+               _Resp("", 255)]
+    monkeypatch.setattr(cc, "run_ssh", _runner(replies, calls, inputs))
+    logs = []
+    assert not cc._ensure_root_password("1.2.3.4", ssh_key=None, provided=None,
+                                        model_id="m", log_fn=logs.append)
+    assert any("failed to set" in l and "recorded to" in l for l in logs)
+
+
+def test_nothing_is_set_when_the_record_cannot_be_written(monkeypatch, tmp_path):
+    """A password that would exist nowhere but on the unit is a lockout: when
+    the recovery record cannot be written, nothing is set — and it is said
+    plainly, not as 'device unreachable'."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    cc = _configure()
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls: list[str] = []
+    replies = _blank_unit_that_takes_the_password()
+
+    def unwritable(*args, **kwargs):
+        raise OSError(13, "Permission denied", str(credfile))
+
+    monkeypatch.setattr(dc, "record", unwritable)
+    monkeypatch.setattr(cc, "run_ssh", _runner(replies, calls, []))
+    logs = []
+    result = dc.ensure_root_password("1.2.3.4", None, provided=None, model_id="m",
+                                     log_fn=logs.append, runner=cc.run_ssh)
+    assert not result.ok and not result.left_blank and result.reached
+    assert any("NOT set" in l and "Permission denied" in l for l in logs)
+    assert not any("passwd" in c for c in calls)
+    assert not credfile.exists()
+
+
+def test_a_dial_that_dies_after_the_password_was_sent_says_so(monkeypatch, tmp_path):
+    """The password went over stdin; the readback never happened. The unit may
+    now refuse the blank login — the refusal says which password that is."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls: list[str] = []
+    replies = _blank_unit_that_takes_the_password()[:-1]
+
+    def runner(ip, cmd, key=None, **kwargs):
+        calls.append(cmd)
+        if not replies:
+            raise OSError("ssh: connect to host 1.2.3.4 port 22: Connection reset")
+        return replies.pop(0)
+
+    logs = []
+    result = dc.ensure_root_password("1.2.3.4", ssh_key=None, provided=None, model_id="m",
+                                     log_fn=logs.append, runner=runner)
+    assert not result.ok and not result.left_blank and result.reached
+    assert any("was SENT" in l and "recorded to" in l and "Connection reset" in l
+               for l in logs)
+    assert _recorded(credfile)["root_password"], "what was sent is on record"
 
 
 def test_ensure_refuses_without_any_key(monkeypatch, tmp_path):
     """Bench pre-adoption state: blank password is the only door -> refuse to harden."""
-    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(tmp_path / "c.jsonl"))
-    import conwrt.commands_configure as cc
-
-    replies = [_Resp(""), _Resp("0\n")]  # blank password, zero keys installed
-    monkeypatch.setattr(cc, "run_ssh", lambda ip, cmd, key=None: replies.pop(0))
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    cc = _configure()
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    replies = [_Resp("len=0\n"), _Resp("", 1)]  # blank password, no authorized_keys at all
+    run = _runner(replies, calls, inputs)
     logs = []
-    ok = cc._ensure_root_password("1.2.3.4", ssh_key=None, provided=None,
-                                  model_id="m", log_fn=logs.append)
-    assert not ok
-    assert any("pre-adoption" in l for l in logs)
-    assert not (tmp_path / "c.jsonl").exists()
+    result = dc.ensure_root_password("1.2.3.4", ssh_key=None, provided=None,
+                                     model_id="m", log_fn=logs.append, runner=run)
+    assert not result.ok and result.left_blank and result.reached
+    assert any("blank root password left in place" in l and "Install a key first" in l
+               for l in logs)
+    assert not any("passwd" in c for c in calls)
+    assert not credfile.exists()
 
 
-def test_ensure_proceeds_when_connected_with_key(monkeypatch, tmp_path):
-    """Key in use (even with zero keys installed) -> safe to harden."""
-    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(tmp_path / "c.jsonl"))
-    import conwrt.commands_configure as cc
+def test_a_refusal_can_carry_the_callers_own_advice(monkeypatch, tmp_path):
+    logs = []
+    replies = [_Resp("len=0\n"), _Resp("", 1)]
+    result = dc.ensure_root_password("1.2.3.4", None, runner=_runner(replies, [], []),
+                                     log_fn=logs.append, hint="load it in the ssh-agent.")
+    assert result.left_blank
+    assert "ssh-agent" in " ".join(logs) and "Install a key first" not in " ".join(logs)
 
-    replies = [_Resp(""), _Resp("0\n"), _Resp("ok"), _Resp("$6$h"), _Resp("aa:bb\n")]
-    monkeypatch.setattr(cc, "run_ssh", lambda ip, cmd, key=None: replies.pop(0))
+
+def test_ensure_proceeds_when_our_key_is_on_the_unit(monkeypatch, tmp_path):
+    """A key this host can use is on the unit -> setting a password cannot
+    lock us out, even if it is the only key there."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    cc = _configure()
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    replies = [_Resp("len=0\n"), _Resp(HOST_KEY + "\n"), MAC, _Resp("ok"), _Resp("len=106\n")]
+    monkeypatch.setattr(cc, "run_ssh", _runner(replies, calls, inputs))
     ok = cc._ensure_root_password("1.2.3.4", ssh_key="/k", provided=None,
                                   model_id="m", log_fn=lambda *_: None)
     assert ok
-    assert (tmp_path / "c.jsonl").exists()
+    assert credfile.exists()
+
+
+def test_a_blank_unit_answers_every_dial_so_the_key_is_proven_from_authorized_keys(
+        monkeypatch, tmp_path):
+    """The trap (2026-12-11, on the test VM): a blank unit lets EVERY dial in
+    — dropbear accepts a keyless `none` login, wrong key or none. So "we got
+    in" says nothing about the key. Before this guard the audit proceeded
+    whenever a key path was given, or ANY key was installed, and closed the
+    only door on a unit this host could not get back into."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls: list[str] = []
+
+    def every_dial_succeeds(ip, cmd, key=None, **kwargs):
+        calls.append(cmd)
+        if "shadow" in cmd:
+            return _Resp("len=0\n")
+        if "authorized_keys" in cmd:
+            return _Resp(OTHER_KEY + "\n")       # somebody else's key, not ours
+        return _Resp("", 0)
+
+    logs = []
+    result = dc.ensure_root_password("1.2.3.4", ssh_key="/wrong-key", provided=None,
+                                     model_id="m", log_fn=logs.append, runner=every_dial_succeeds)
+    assert not result.ok and result.left_blank, "refused although every dial answered"
+    assert any("no SSH key this host can use" in l for l in logs)
+    assert not any("passwd" in c for c in calls), "the only door was not closed"
+    assert not credfile.exists()
+
+
+def test_the_key_is_read_from_the_unit_not_from_the_path_given(monkeypatch, tmp_path):
+    """`ssh_key` names what to dial with; what counts is whether a key this
+    host can actually use sits in the unit's authorized_keys."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+
+    def unit(blank_after_set: bool = False):
+        """A blank unit holding our key; its shadow answers 0 until passwd ran."""
+        calls: list[str] = []
+
+        def runner(ip, cmd, key=None, **kwargs):
+            calls.append(cmd)
+            if "shadow" in cmd:
+                return _Resp("len=0\n" if not any(c == "passwd root" for c in calls[:-1])
+                             else "len=63\n")
+            if "authorized_keys" in cmd:
+                return _Resp(HOST_KEY + "\n")
+            return _Resp("ok" if cmd == "passwd root" else "aa:bb\n")
+
+        return runner
+
+    monkeypatch.setattr(dc, "offered_public_keys", lambda ip, key: set())
+    result = dc.ensure_root_password("1.2.3.4", ssh_key="/k", runner=unit(),
+                                     log_fn=lambda *_: None)
+    assert not result.ok and result.left_blank and not credfile.exists()
+
+    monkeypatch.setattr(dc, "offered_public_keys", lambda ip, key: {HOST_KEY})
+    result = dc.ensure_root_password("1.2.3.4", ssh_key="/k", runner=unit(),
+                                     log_fn=lambda *_: None)
+    assert result.ok and result.changed
+
+
+def _new_key(tmp_path, name: str, passphrase: str) -> Path:
+    import subprocess
+    path = tmp_path / name
+    argv = ["ssh-keygen", "-q", "-t", "ed25519", "-N", passphrase, "-C", name, "-f", str(path)]
+    done = subprocess.run(argv, capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr
+    return path
+
+
+def test_offered_public_keys_are_proven_not_assumed(tmp_path, monkeypatch):
+    """A key counts only when this host can use it without a prompt: an
+    encrypted key that is not in the agent is no way back in."""
+    plain = _new_key(tmp_path, "plain", "")
+    locked = _new_key(tmp_path, "locked", "a-passphrase")
+    plain_blob = plain.with_suffix(".pub").read_text().split()[1]
+    assert dc._usable_public_keys(str(plain)) == {f"ssh-ed25519 {plain_blob}"}
+    assert dc._usable_public_keys(str(locked)) == set()
+    assert dc._usable_public_keys(str(tmp_path / "missing")) == set()
+
+    no_config = ""                      # `ssh -G`: no identity files, no agent lines
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    monkeypatch.setattr(dc, "_shown", lambda *argv: no_config)
+    assert dc.offered_public_keys("1.2.3.4", str(plain)) == {f"ssh-ed25519 {plain_blob}"}
+    assert dc.offered_public_keys("1.2.3.4", str(locked)) == set()
+    # a .pub path is how a key gets named from the command line: same key
+    assert dc.offered_public_keys("1.2.3.4", str(plain) + ".pub") == {f"ssh-ed25519 {plain_blob}"}
+
+    # no key named: what a plain `ssh root@ip` would offer, per `ssh -G`
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".ssh").mkdir()
+    for suffix in ("", ".pub"):
+        copy = tmp_path / ".ssh" / f"id_ed25519{suffix}"
+        copy.write_text(Path(f"{plain}{suffix}").read_text())
+        copy.chmod(0o600)                     # ssh-keygen, like ssh, refuses an open one
+    shown = (f"identityfile {locked}\n"
+             "identityfile ~/.ssh/id_ed25519\n"
+             "identityagent /run/user/1000/keyring/ssh\n")
+    monkeypatch.setattr(dc, "_shown", lambda *argv: shown if argv[0] == "ssh" else "")
+    assert dc.offered_public_keys("1.2.3.4", None) == {f"ssh-ed25519 {plain_blob}"}
+
+    # an agent key counts — unless the client is told not to use the agent
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/run/user/1000/keyring/ssh")
+    agent_out = f"notice\n{HOST_KEY}\n"
+    no_agent = shown.replace("identityagent /run/user/1000/keyring/ssh", "identityagent none")
+    monkeypatch.setattr(dc, "_shown", lambda *argv: agent_out if argv[0] == "ssh-add" else no_agent)
+    assert dc.offered_public_keys("1.2.3.4", None) == {f"ssh-ed25519 {plain_blob}"}
+    monkeypatch.setattr(dc, "_shown", lambda *argv: agent_out if argv[0] == "ssh-add" else shown)
+    assert dc.offered_public_keys("1.2.3.4", None) == {f"ssh-ed25519 {plain_blob}", HOST_KEY}
+
+
+def test_under_identities_only_only_configured_agent_keys_count(tmp_path, monkeypatch):
+    """`IdentitiesOnly yes`: ssh offers the configured identity files and the
+    agent's key for those — not any other key the agent happens to hold."""
+    plain = _new_key(tmp_path, "plain", "")
+    plain_blob = f"ssh-ed25519 {plain.with_suffix('.pub').read_text().split()[1]}"
+    configured = "identityfile ~/.ssh/nowhere/id_ed25519\nidentitiesonly yes\n"
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/run/user/1000/keyring/ssh")
+
+    def shown(sources: dict, *argv: str) -> str:
+        return sources.get(argv[0], "")
+
+    agent_holds_other = {"ssh": configured, "ssh-add": f"{HOST_KEY}\n"}
+    monkeypatch.setattr(dc, "_shown", lambda *argv: shown(agent_holds_other, *argv))
+    assert dc.offered_public_keys("1.2.3.4", None) == set()
+
+    # the configured identity's public half, loaded in the agent (it is encrypted)
+    locked = _new_key(tmp_path, "id_ed25519", "secret")
+    locked_blob = f"ssh-ed25519 {locked.with_suffix('.pub').read_text().split()[1]}"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    agent_holds_configured = {
+        "ssh": f"identityfile {locked}\nidentitiesonly yes\nidentityagent /run/user/1000/keyring/ssh\n",
+        "ssh-add": f"{locked_blob}\n{HOST_KEY}\n",
+    }
+    monkeypatch.setattr(dc, "_shown", lambda *argv: shown(agent_holds_configured, *argv))
+    assert dc.offered_public_keys("1.2.3.4", None) == {locked_blob}
+
+
+def test_an_agent_with_no_identities_is_no_key(monkeypatch):
+    """`ssh-add -L` on an empty agent prints a sentence and exits 1. It names
+    no key — on the Python side, where a blob needs a key type."""
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/run/user/1000/keyring/ssh")
+    monkeypatch.setattr(dc, "_shown", lambda *argv: "")   # non-zero exit: nothing shown
+    assert dc.offered_public_keys("1.2.3.4", None) == set()
+
+
+def test_public_key_blobs_reads_options_and_ignores_junk():
+    text = ("# a comment\n"
+            'from="192.168.1.0/24",no-pty ssh-ed25519 AAAAOPTIONS opts@lab\n'
+            f"{HOST_KEY} with a trailing comment\n"
+            "ssh-rsa\n"                             # type without a blob
+            "ecdsa-sha2-nistp256 AAAAECC e@lab sk-ssh-ed25519@openssh.com AAAASK f@k\n")
+    assert dc._public_key_blobs(text) == {
+        "ssh-ed25519 AAAAOPTIONS", HOST_KEY, "ecdsa-sha2-nistp256 AAAAECC",
+    }
+    assert dc._public_key_blobs("the agent has no identities") == set()
+
+
+def test_one_key_per_line_the_way_the_daemon_reads_it():
+    """A second key line in a comment is no second key; neither is a key that
+    is commented out, nor one quoted inside another key's options."""
+    assert dc._public_key_blobs(f"# {HOST_KEY}\n") == set()
+    assert dc._public_key_blobs(f"   # {HOST_KEY} backup\n") == set()
+    quoted = f'command="echo {HOST_KEY}" ssh-rsa AAAAREAL x\n'
+    assert dc._public_key_blobs(quoted) == {"ssh-rsa AAAAREAL"}
+    # a bare key line needs no options
+    assert dc._public_key_blobs(f"  {HOST_KEY}  user@host\n") == {HOST_KEY}
+
+
+def test_a_commented_out_key_is_no_key(monkeypatch, tmp_path):
+    """`# ssh-ed25519 …` in authorized_keys is how a key is switched off.
+    Reading it as a key would close the only working door."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls: list[str] = []
+    replies = [_Resp("len=0\n"), _Resp(f"# {HOST_KEY} disabled 2026-10\n")]
+    logs: list[str] = []
+    result = dc.ensure_root_password("1.2.3.4", None, runner=_runner(replies, calls, []),
+                                     log_fn=logs.append)
+    assert not result.ok and result.left_blank
+    assert not any("passwd" in c for c in calls) and not credfile.exists()
+
+
+def test_a_dial_that_dies_while_the_keys_are_read_sets_nothing(monkeypatch, tmp_path):
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    calls: list[str] = []
+
+    def runner(ip, cmd, key=None, **kwargs):
+        calls.append(cmd)
+        if "shadow" not in cmd:
+            raise subprocess.TimeoutExpired("ssh", 30)
+        return _Resp("len=0\n")
+
+    logs: list[str] = []
+    result = dc.ensure_root_password("1.2.3.4", None, runner=runner, log_fn=logs.append)
+    assert not result.ok and not result.changed and result.reached
+    assert "stopped answering while its keys were read" in result.reason
+    assert not any("passwd" in c for c in calls) and not credfile.exists()
+
+
+def test_a_mac_probe_that_dies_does_not_lose_the_password(monkeypatch, tmp_path):
+    """The record key is a convenience; the record itself is the safety."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls: list[str] = []
+    canned = _blank_unit_that_takes_the_password()
+
+    def runner(ip, cmd, key=None, **kwargs):
+        calls.append(cmd)
+        reply = canned.pop(0)
+        if reply is MAC:
+            raise OSError("ssh: connect to host 1.2.3.4 port 22: Connection reset")
+        return reply
+
+    logs: list[str] = []
+    result = dc.ensure_root_password("1.2.3.4", None, runner=runner, log_fn=logs.append)
+    assert result.ok and result.changed
+    assert any("no stable MAC read" in line for line in logs)
+    assert _recorded(credfile)["mac"] == ""
+
+
+def test_audit_distinguishes_reached_changed_ok(monkeypatch, tmp_path):
+    """Callers act on the shape: adopt tries another address when reached is False."""
+    _this_host_offers(monkeypatch, HOST_KEY)
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(tmp_path / "c.jsonl"))
+    calls: list[str] = []
+    result = dc.ensure_root_password("1.2.3.4", ssh_key=None, runner=_always(_Resp("", 255), calls))
+    assert (result.ok, result.reached, result.changed, result.left_blank) == (False, False, False, False)
+
+    calls, inputs = [], []
+    run = _runner([_Resp("len=0\n"), UNIT_HAS_HOST_KEY, _Resp("aa:bb\n"), _Resp("ok"),
+                   _Resp("len=63\n")], calls, inputs)
+    result = dc.ensure_root_password("1.2.3.4", ssh_key="/k", source="adopt", runner=run)
+    assert (result.ok, result.reached, result.changed, result.left_blank) == (True, True, True, False)
+    assert result.mac == "aa:bb" and result.record_path is not None
+    assert _recorded(result.record_path)["source"] == "adopt"
+
+
+
+def test_the_dial_key_is_among_the_configured_identities(tmp_path, monkeypatch):
+    """`ssh -G` is asked with -i. So under IdentitiesOnly yes, a dial key
+    that is encrypted on disk but decrypted in the agent still counts — ssh
+    itself would offer it."""
+    locked = _new_key(tmp_path, "id_ed25519", "secret")
+    locked_blob = f"ssh-ed25519 {locked.with_suffix('.pub').read_text().split()[1]}"
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/run/user/1000/keyring/ssh")
+
+    def shown(*argv: str) -> str:
+        if argv[0] == "ssh-add":
+            return f"{locked_blob}\n{HOST_KEY}\n"
+        assert argv[1:4] == ("-G", "-i", str(locked)), argv
+        return f"identityfile {locked}\nidentitiesonly yes\n"
+
+    monkeypatch.setattr(dc, "_shown", shown)
+    assert dc.offered_public_keys("1.2.3.4", str(locked)) == {locked_blob}
+

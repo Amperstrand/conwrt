@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -456,18 +458,39 @@ class TestLanIpGuard:
 
 
 class TestAddonsOnVm:
-    def _addon_block(self, name, params=None):
+    def _addon_shell(self, name, params=None):
         bundle = _load_bundle()
         addon = next(a for a in bundle["addons"] if a["name"] == name)
         shell = addon["shell"]
         for key, value in {**PARAM_VALUES, **(params or {})}.items():
             shell = shell.replace("{{" + key + "}}", value)
-        blocks = _device_blocks(shell)
+        return shell
+
+    def _addon_block(self, name, params=None):
+        blocks = _device_blocks(self._addon_shell(name, params))
         assert blocks, f"addon {name} rendered no device-side block"
         return blocks[0]
 
     def _run_block(self, vm, block):
         return _vm_ssh(vm, f"sh -s <<'WIZEOF'\n{block}\nWIZEOF", timeout=30)
+
+    def _run_host_block(self, vm, shell, env):
+        """Run a host-side block with its `ssh` pointed at the session VM.
+
+        `ssh` is a shell function here: it logs what it was asked to dial, then
+        drops the recipe's destination argument and uses the VM's port and key.
+        """
+        prelude = (
+            "ssh() {\n"
+            "  printf '%s\\n' \"$*\" >> \"$CONWRT_TEST_SSH_CALLS\"\n"
+            "  shift\n"
+            "  command ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+            f"-o ConnectTimeout=5 -i {shlex.quote(vm['key'])} -p {vm['port']} "
+            f"root@{vm['host']} \"$@\"\n"
+            "}\n"
+        )
+        return subprocess.run(["bash", "-c", prelude + shell], env=env,
+                              capture_output=True, text=True, timeout=60)
 
     def test_hostname_addon_sets_hostname(self, openwrt_vm):
         r = self._run_block(openwrt_vm, self._addon_block("hostname"))
@@ -491,12 +514,27 @@ class TestAddonsOnVm:
         shadow = _vm_ssh(openwrt_vm, "grep '^root:' /etc/shadow | cut -d: -f2").stdout.strip()
         assert shadow.startswith("$"), f"root password hash not set: {shadow!r}"
 
-    def test_random_password_addon_sets_root_hash(self, openwrt_vm):
-        r = self._run_block(openwrt_vm, self._addon_block("random-password"))
+    def test_random_password_addon_sets_root_hash(self, openwrt_vm, tmp_path):
+        """Since 2026-12-06 the password is generated AND RECORDED on the host
+        and pushed over stdin — there is no device-side heredoc any more. So
+        the block runs on the host, with its ssh pointed at the VM."""
+        env = {**os.environ, "IP": "192.168.1.1",
+               "CONWRT_CREDENTIALS_FILE": str(tmp_path / "creds.jsonl"),
+               "CONWRT_TEST_SSH_CALLS": str(tmp_path / "calls.txt")}
+        creds, calls = (Path(env[k]) for k in ("CONWRT_CREDENTIALS_FILE", "CONWRT_TEST_SSH_CALLS"))
+        r = self._run_host_block(openwrt_vm, self._addon_shell("random-password"), env)
         assert r.returncode == 0, (
             f"random-password addon failed on real BusyBox: {r.stderr} — "
-            "recipe uses a tool the device does not have"
+            "recipe uses a tool the device or the host does not have"
         )
-        assert "root password:" in r.stdout
+        printed = re.search(r"^root password: (\S+) \(recorded in ", r.stdout, re.MULTILINE)
+        assert printed, r.stdout
+        password = printed.group(1)
+        assert re.fullmatch(r"[A-Za-z0-9]{16}", password), password
         shadow = _vm_ssh(openwrt_vm, "grep '^root:' /etc/shadow | cut -d: -f2").stdout.strip()
         assert shadow.startswith("$"), f"root password hash not set: {shadow!r}"
+        # recorded first: the same value, in an owner-only file
+        assert json.loads(creds.read_text().splitlines()[0])["root_password"] == password
+        assert creds.stat().st_mode & 0o777 == 0o600
+        # it travelled over stdin: no ssh command line carries it
+        assert calls.read_text().splitlines() == ["root@192.168.1.1 passwd root"]

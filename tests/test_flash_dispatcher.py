@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import itertools
 import queue
+import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
@@ -65,6 +66,19 @@ def _make_ctx(state=State.DETECTING, **overrides):
     )
     defaults.update(overrides)
     return RecoveryContext(**defaults)
+
+
+def _quiet_postflash_chain():
+    """Patch the whole post-flash chain at once; yields the mocks by name.
+
+    Same effect as the per-test decorator stacks: no step dials anything."""
+    return patch.multiple(
+        "conwrt.flash_dispatcher",
+        _restore_port_isolation=DEFAULT, _record_inventory=DEFAULT,
+        _deploy_tollgate_post_flash=DEFAULT, _register_wireguard_post_flash=DEFAULT,
+        _apply_sticker_credentials_post_flash=DEFAULT, _apply_profile_post_flash=DEFAULT,
+        _load_config=DEFAULT, _print_timeline=DEFAULT,
+    )
 
 
 # ===================================================================
@@ -1375,6 +1389,12 @@ class TestRunStateMachine(TestCase):
     def setUp(self):
         from conwrt.flash_dispatcher import _run_state_machine
         self.runner = _run_state_machine
+        # The post-flash chain ends with the root-password rung. Like its
+        # siblings (patched per test below) it must never dial from a unit
+        # test; patching it here once covers every chain test in this class.
+        harden = patch("conwrt.flash_dispatcher._harden_root_password_post_flash")
+        self.mock_harden = harden.start()
+        self.addCleanup(harden.stop)
 
     @patch("conwrt.flash_dispatcher._restore_port_isolation")
     @patch("conwrt.flash_dispatcher._record_inventory")
@@ -1683,6 +1703,138 @@ class TestRunStateMachine(TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(ctx.profile.openwrt_ip, "192.168.1.1")
 
+    # --- the root-password rung: how the chain ends since 2026-12-06 ---
+
+    def test_postflash_chain_hardens_the_root_password(self):
+        """A stock image comes up BLANK, and `flash` alone used to leave it so.
+        The rung aims at the address the device answers at now, with whatever
+        key the flash used (None when it used none)."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "10.0.0.9"
+            ctx = _make_ctx(state=State.COMPLETE)
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "10.0.0.9", ssh_key="", model_id="test-model", provided=None)
+
+    def test_baked_password_is_passed_through_so_it_is_recorded(self):
+        """A random password the image build was asked to bake existed only as
+        a console banner. Passed as `provided`, the audit confirms and records
+        it — or sets exactly that password if the build did not."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.ssh_key_path = "/tmp/k"
+            ctx.generated_password = "baked-pw"
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "192.168.1.1", ssh_key="/tmp/k", model_id="test-model", provided="baked-pw")
+
+    def test_configured_literal_password_is_passed_through(self):
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal="lit-pw", password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            self.runner(_make_ctx(state=State.COMPLETE), queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "192.168.1.1", ssh_key="", model_id="test-model", provided="lit-pw")
+
+    def test_key_only_is_the_explicit_opt_out(self):
+        """--no-password / [password] mode = "key-only" is the operator's own
+        decision; it is honoured (and the log says what that leaves behind)."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.auth_type = "key-only"
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_not_called()
+
+    def test_an_explicit_password_on_the_command_line_beats_a_key_only_config(self):
+        """`--request-image --password X` decided the auth type on the command
+        line; a `[password] mode = "key-only"` config does not undo it."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=True)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.auth_type = "key-and-password"
+            ctx.generated_password = "chosen"
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "192.168.1.1", ssh_key="", model_id="test-model", provided="chosen")
+
+    def test_the_rung_runs_after_the_inventory(self):
+        """The inventory fingerprint dials without the flash key: on a stock
+        unit it gets in through the blank-password door. The rung closes that
+        door, so it must run last (2026-12-09: run first, it cost the record)."""
+        order: list[str] = []
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            mocks["_record_inventory"].side_effect = lambda ctx: order.append("inventory")
+            self.mock_harden.side_effect = (
+                lambda *a, **k: order.append("rung") or True)
+            self.runner(_make_ctx(state=State.COMPLETE), queue.Queue(), None, None)
+        self.assertEqual(order, ["inventory", "rung"])
+
+    def test_config_key_only_opts_out_on_a_prebuilt_image_flash(self):
+        """`flash --image` carries no auth_type; the config's mode must still
+        be honoured there, or the rung would close a door the operator asked
+        to keep open."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=True)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.auth_type = ""          # what a prebuilt --image flash carries
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_not_called()
+
+
+class TestHardenRung(TestCase):
+    """The rung itself (TestRunStateMachine patches it for every chain test)."""
+
+    def test_reports_and_is_never_fatal(self):
+        """The flash has succeeded by the time this runs: a declined or failed
+        hardening is reported (False), never raised. No key = None, not ""."""
+        from conwrt import flash_dispatcher as fd
+        for ok in (True, False):
+            with patch.object(fd, "ensure_root_password") as audit, patch.object(fd, "log") as log:
+                audit.return_value = SimpleNamespace(ok=ok, reached=True, reason="failed to set",
+                                                    left_blank=False)
+                self.assertIs(fd._harden_root_password_post_flash("1.2.3.4", "", "m", provided="p"), ok)
+                audit.assert_called_once_with("1.2.3.4", None, "p", model_id="m", source="flash",
+                                              log_fn=fd.log, runner=fd.run_ssh)
+                self.assertNotIn("conwrt adopt", " ".join(str(c.args[0]) for c in log.call_args_list))
+
+    def test_points_at_adopt_when_the_unit_stayed_blank(self):
+        """A stock image comes up with no key: the rung cannot get in, and
+        the log says which command closes that unit instead."""
+        from conwrt import flash_dispatcher as fd
+        for audit_result in (
+            SimpleNamespace(ok=False, reached=False, left_blank=False, reason="... did not answer ..."),
+            SimpleNamespace(ok=False, reached=True, left_blank=True, reason="blank root password "
+                           "left in place: no SSH key this host can use is on 192.168.1.1 ..."),
+        ):
+            with patch.object(fd, "ensure_root_password") as audit, patch.object(fd, "log") as log:
+                audit.return_value = audit_result
+                self.assertFalse(fd._harden_root_password_post_flash("1.2.3.4", "", "m"))
+                self.assertIn("conwrt adopt", " ".join(str(c.args[0]) for c in log.call_args_list))
+
+    def test_a_failed_dial_is_reported_never_raised(self):
+        """The flash has succeeded by the time this runs: a dial that timed
+        out or could not start is reported, never raised."""
+        from conwrt import flash_dispatcher as fd
+        for boom in (subprocess.TimeoutExpired(["ssh"], 30), OSError("ssh: No such file")):
+            with patch.object(fd, "ensure_root_password", side_effect=boom):
+                self.assertFalse(fd._harden_root_password_post_flash("1.2.3.4", "", "m"))
+
 
 # ===================================================================
 # _wait_for_event_or_timeout (alias)
@@ -1704,6 +1856,7 @@ class TestWaitForEventOrTimeout(TestCase):
 class TestMultiStepTransitions(TestCase):
     """Tests for multi-step state machine transitions."""
 
+    @patch("conwrt.flash_dispatcher._harden_root_password_post_flash")
     @patch("conwrt.flash_dispatcher._restore_port_isolation")
     @patch("conwrt.flash_dispatcher._record_inventory")
     @patch("conwrt.flash_dispatcher._deploy_tollgate_post_flash")
@@ -1719,7 +1872,8 @@ class TestMultiStepTransitions(TestCase):
     def test_full_detecting_to_complete_chain(self, mock_detect, mock_upload,
                                                mock_reboot, mock_boot, mock_timeline,
                                                mock_config, mock_apply, mock_sticker,
-                                               mock_wg, mock_tollgate, mock_inv, mock_restore):
+                                               mock_wg, mock_tollgate, mock_inv, mock_restore,
+                                               mock_harden):
         """DETECTING → UPLOADING → REBOOTING → BOOTING → COMPLETE."""
         mock_config.return_value = MagicMock()
         mock_apply.return_value = "192.168.1.1"

@@ -53,7 +53,7 @@ Dark or just-flashed unit (the detection-and-recovery first moves, in order — 
 | `conwrt listen` | Classify a boot/PoE-cycle capture into a JSON verdict + next action (kernel-up → v6door, ARP leak → alias-probe, vendor beacon → model hints) |
 | `conwrt discover` | The dark-unit ladder: positive control → v6 link-local → v4 archaeology → banners; credentials printed, never executed |
 | `conwrt v6door` | Dial a unit's derived `fe80::` link-local through an on-link host (survives every v4 failure mode) |
-| `conwrt adopt` | Post-flash adoption as one gate ladder: rogue-DHCP disarm, mgmt IP, SSH key — every value read back |
+| `conwrt adopt` | Post-flash adoption as one gate ladder: rogue-DHCP disarm, mgmt IP, SSH key — every value read back — and a root password as the last rung |
 | `conwrt initramfs-bake --model-id ID` | Emit the profile-baked overlay (uci-defaults identity + SDK build recipe) for a zycast stage-1 boot — DHCP-off forced, empty fragment refused (#784) |
 | EAD raw-L2 shell (see docs/EAD-EMERGENCY-ACCESS.md) | Deploy-on-demand root shell over broadcast Ethernet for bench troubleshooting — six upstream fixes required, fork branch `ead-bench-fixes`; **not recommended for production units** |
 | `conwrt felix-preflight --stage {flash,configure,esim} …` | The stage-gated checklist driver for the flash → configure → eSIM chain: machine-checkable gates with evidence, verdicts READY/BLOCKED/PENDING (#853, #876) |
@@ -470,6 +470,12 @@ python3 scripts/router-fingerprint.py --ip 192.168.1.1 --output fingerprint.json
 | `--serial SPEC` | Optional serial boot-milestone monitor: `tcp://HOST:PORT[,baud]` (serial bridge, baud ignored) or `/dev/path[,baud]` — milestones detected from the serial stream alongside pcap; serial wins conflicts |
 | `--transport ssh\|ubus` | Transport for `configure` command: SSH shell or ubus HTTP |
 | `--version` | Print version and exit |
+
+### Root password after a flash (2026-12-06)
+
+A successful flash ends with a root-password audit. A unit that came up with a blank root password (the stock-image default) gets one over the key-authenticated path: the password the image build was asked to bake, else a random one. Every issued password is written to the gitignored `data/device-credentials.jsonl` (keyed by MAC) before it is set; the log says so and asks for the bench's secret store. An existing password is never replaced. `--no-password` (with `--request-image` or `--source-image`) or `[password] mode = "key-only"` in `config.toml` is the explicit opt-out, and the log says out loud that the unit was left as it is. `conwrt configure` and `conwrt adopt` (last rung) apply the same audit; `conwrt flow` carries a default step with the same policy (`--no-password` leaves it out). The adopt rung needs a key path from the host running it: with `--via`, a management IP that host cannot route to ends the adoption there, loudly — keyed, still blank, nothing closed.
+
+Two rules keep this from locking anyone out. (1) A blank unit lets every login in — dropbear accepts a keyless login there, with any key or none — so a login that worked is no proof of a key. Before a blank password is replaced, a key this host can use must be present in the unit's `authorized_keys`; otherwise the unit is left blank and the log says why (install a key first, then re-run). (2) The flow's default step only fills a blank: an existing password — yours included — is never touched. `--addon random-password` is the explicit way to force a new one.
 
 ## Data Model
 
