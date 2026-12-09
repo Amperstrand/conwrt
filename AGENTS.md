@@ -1149,3 +1149,39 @@ playbook; these are the cross-cutting ones. Each was paid for.
    (outcome/state/validation/blockers/next) into the lane notes, say so,
    and let the sequencer retire it; a fresh lane resumes from the handoff
    when a real input lands.
+
+## Review and Hatch Lessons (2026-12-07 → 12-09, the wifi-guard round)
+
+Rules from PR #1061 (the bare-`wifi` guard) and the bench work around it
+(full retrospective and footgun table:
+docs/LESSONS-2026-12-GUARDS-AND-HATCHES.md). Each was paid for.
+
+1. **A guard is only as good as its must-flag table.** Write down the
+   inputs that MUST be caught, with the exact expected result per row,
+   and the inputs that must stay silent, before the pattern. Then have
+   an agent other than the author try to get past it. The first
+   bare-`wifi` pattern caught 6 of 14 forms.
+2. **A count is a weak control, and an empty control is none.** Assert
+   on names and lines, not totals. A control that returned nothing made
+   a secrets check read "0 matches" against 0 reference values.
+3. **Read `runs-on` before explaining a pending check.** The
+   `test (3.x)` legs run on GitHub-hosted runners and take about 7
+   minutes. Pending there is not "waiting for a runner".
+4. **Run CI's legs by hand before the push, not instead of CI.**
+   pyright (`make typecheck`) found a real type error that pytest and
+   ruff let through. A test that parses the whole tree is run on every
+   Python in CI's matrix.
+5. **A negative result belongs to the context that produced it.**
+   "No module named", "no route" and "not installed" are facts about
+   one interpreter, one account, one path. Before writing "missing":
+   which account runs the service, and does the call work from there.
+6. **An untested hatch is a rumor, written down or not** (Escape-Hatch
+   rule 7). Call a rung, read-only, from the account that will use it,
+   before it goes into a ladder. A PoE backend's `on` means "port
+   enabled"; only the switch's own port status says power is delivered.
+7. **A detached job is launched as its own statement**, with stdin,
+   stdout and stderr redirected, and its pid recorded in a second step.
+   `a && setsid nohup … & echo $! > pid` can leave an empty pidfile and
+   holds the calling tool until its timeout. `dev-session.sh stop` names
+   an empty or malformed pidfile instead of reporting a process for it
+   (#1062, #1063).
