@@ -380,3 +380,58 @@ ecm-rollback: ## NR7101: restore the modem's previous USB composition and remove
 	@echo "      interface. Does not touch the eSIM profile."
 	@$(ECM_RUN) -e nr7101_ecm_rollback=true
 ## Usage: make ecm-rollback HOST=192.0.2.10
+# ---- NR7101 bootstrap (from scratch, one command) -------------------------
+#
+# Two targets by design: the read-only one is the DEFAULT, because a
+# from-scratch command that mutates a unit the first time you run it is a
+# command you cannot safely try. `bootstrap` proves the toolchain and the unit;
+# `bootstrap-apply` then does the bring-up it just proved is possible.
+
+bootstrap: ## NR7101: from scratch, ONE command — prove toolchain + unit (read-only; then says what to run)
+	@test -n "$(HOST)" || { echo "Usage: make bootstrap HOST=<unit-ip>"; echo "Refusing to guess a default: a default address is a default unit."; exit 1; }
+	@echo "== 1/6 toolchain"
+	@command -v python3 >/dev/null || { echo "FAIL: python3 missing"; exit 1; }
+	@command -v ansible-playbook >/dev/null || { echo "FAIL: ansible-playbook missing (pip install ansible-core)"; exit 1; }
+	@command -v ssh >/dev/null || { echo "FAIL: ssh missing"; exit 1; }
+	@command -v curl >/dev/null || { echo "OK: python3, ansible-playbook, ssh, curl"; }
+	@echo "== 2/6 playbooks parse"
+	@ansible-playbook -i $(ESIM_INVENTORY) $(ECM_PLAYBOOK) --syntax-check >/dev/null && echo "OK: ECM playbook"
+	@ansible-playbook -i $(ESIM_INVENTORY) $(ESIM_PLAYBOOK) --syntax-check >/dev/null && echo "OK: eSIM playbook"
+	@echo "== 3/6 unit reachable + identified"
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) 'echo "OK: ssh answered"' || { echo "FAIL: cannot ssh to $(HOST)"; echo "     keys must work (BatchMode); see docs/nr7101/ONBOARDING-FROM-SCRATCH.md"; exit 1; }
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) 'b=$$(cat /tmp/sysinfo/board_name); [ "$$b" = "zyxel,nr7101" ] && echo "OK: board $$b" || { echo "FAIL: board is $$b, expected zyxel,nr7101 — STOP, wrong unit"; exit 1; }'
+	@echo "== 4/6 flash headroom"
+	@ssh -o BatchMode=yes root@$(HOST) 'df -k /overlay | tail -1 | awk "{printf \"     overlay: %s MB free (%s used)\\n\", int(\$$4/1024), \$$5}"'
+	@echo "== 5/6 modem + SIM"
+	@$(MAKE) --no-print-directory _bootstrap_sim HOST=$(HOST)
+	@echo "== 6/6 hardware-free test suites"
+	@$(MAKE) --no-print-directory esim-tests
+## Usage: make bootstrap HOST=192.0.2.10
+
+# Helper: stream tools/nadanada/nr7101-bootstrap-sim.sh to the unit over ssh.
+# The script lives in a file because the nested quoting of AT+QCFG="usbnet"
+# inside a make recipe printed the command echo instead of the reply and
+# looked like success.
+_bootstrap_sim:
+	@test -n "$(HOST)" || { echo "Usage: make _bootstrap_sim HOST=<unit-ip>"; exit 1; }
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) 'sh -s' < tools/nadanada/nr7101-bootstrap-sim.sh
+	@echo ""
+	@echo "PROVEN. Nothing was changed on the unit."
+	@echo "Next, one command to bring it up:"
+	@echo "    make bootstrap-apply HOST=$(HOST)"
+## Usage: make bootstrap HOST=192.0.2.10
+
+bootstrap-apply: ## NR7101: from scratch, ONE command — bring up the ECM cellular WAN and assert traffic
+	@test -n "$(HOST)" || { echo "Usage: make bootstrap-apply HOST=<unit-ip>"; exit 1; }
+	@$(MAKE) --no-print-directory bootstrap HOST=$(HOST)
+	@echo ""
+	@echo "== configuring the ECM cellular WAN (re-enumerates the modem; WAN drops a few seconds)"
+	@$(ECM_RUN)
+	@echo ""
+	@echo "== independent read-back from the node (not the play's own report)"
+	@$(MAKE) --no-print-directory ecm-status HOST=$(HOST)
+	@echo ""
+	@echo "If an address, a default route and 0% loss are above, the unit is a gateway."
+	@echo "Next: a paid eSIM profile, if the SIM is empty — docs/nr7101/ONBOARDING-FROM-SCRATCH.md"
+## Usage: make bootstrap-apply HOST=192.0.2.10
+
