@@ -853,6 +853,9 @@ pub struct Mesh11sdProfile {
     /// build, install the one-line fix for its leading-zero ULA match
     /// (sha256-gated, original kept); any other build is left alone.
     pub daemon_ula_fix: String,
+    /// `1` = install the fix for the same build's stall rule on the ULA-fixed
+    /// daemon (sha256-gated); any other build is left alone.
+    pub daemon_stall_fix: String,
 }
 
 impl Default for Mesh11sdProfile {
@@ -874,6 +877,7 @@ impl Default for Mesh11sdProfile {
             fast_roaming: "0".into(),
             lan_follows_link: "1".into(),
             daemon_ula_fix: "1".into(),
+            daemon_stall_fix: "1".into(),
         }
     }
 }
@@ -909,6 +913,7 @@ impl Mesh11sdProfile {
             ("fast_roaming", &self.fast_roaming, &["0", "1"][..]),
             ("lan_follows_link", &self.lan_follows_link, &["0", "1"][..]),
             ("daemon_ula_fix", &self.daemon_ula_fix, &["0", "1"][..]),
+            ("daemon_stall_fix", &self.daemon_stall_fix, &["0", "1"][..]),
         ] {
             if !choices.contains(&value.as_str()) {
                 return Err(Unsupported::InvalidParams(format!(

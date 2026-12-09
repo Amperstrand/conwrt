@@ -272,7 +272,7 @@ def _daemon_ula_fix_block() -> str:
         f'elif [ "$have" = {fixed} ] || [ "$have" = {_DAEMON_STALL_FIXED_SHA256} ]; then',
         '\t\techo "mesh11sd 7.3.1: leading-zero ULA fix already installed"',
         "else",
-        f'echo "mesh11sd: unknown build ($have): leading-zero ULA fix not applied"',
+        f'\t\techo "mesh11sd: unknown build ($have): leading-zero ULA fix not applied"',
         "fi",
     ])
 

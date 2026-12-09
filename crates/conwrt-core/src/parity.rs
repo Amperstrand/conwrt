@@ -308,6 +308,9 @@ pub fn profile_from_fixture(fixture: &serde_json::Value) -> Result<Profile, Stri
             if let Some(v) = get_str(&params, "daemon_ula_fix") {
                 p.daemon_ula_fix = v;
             }
+            if let Some(v) = get_str(&params, "daemon_stall_fix") {
+                p.daemon_stall_fix = v;
+            }
             Ok(Profile::Mesh11sd(p))
         }
         "travelmate" => {

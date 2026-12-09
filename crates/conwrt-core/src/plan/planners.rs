@@ -3059,10 +3059,52 @@ elif [ "$have" = 23480375ad3b0578ccb30d17985c1565e60d26d8f8b4cf46952e96a2914d15d
 		rm -f "$f.new"
 		echo "mesh11sd 7.3.1: the fix did not reproduce the known patched file ($now): daemon left untouched; a mesh id whose ULA base has a leading zero will not peer" >&2
 	fi
-elif [ "$have" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then
-	echo "mesh11sd 7.3.1: leading-zero ULA fix already installed"
+elif [ "$have" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ] || [ "$have" = 6267bf9468f75aff381ab5bedc02f876f6b5a2228604cd86d770d3f74a80723c ]; then
+		echo "mesh11sd 7.3.1: leading-zero ULA fix already installed"
 else
-	echo "mesh11sd: unknown build ($have): leading-zero ULA fix not applied"
+		echo "mesh11sd: unknown build ($have): leading-zero ULA fix not applied"
+fi"#
+        .to_string()
+}
+
+/// The fix for the stall rule of the same build, as a shell block: spliced
+/// by line number into the 7.3.1 file that already carries the ULA fix, and
+/// installed only when the result hashes to the known patched build. Mirrors
+/// `_daemon_stall_fix_block` in the Python builder byte for byte.
+fn mesh11sd_daemon_stall_fix_block() -> String {
+    r#"f=/usr/sbin/mesh11sd
+have=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)
+if [ ! -f "/usr/sbin/mesh11sd" ]; then
+	echo "mesh11sd: /usr/sbin/mesh11sd not found: stall-rule fix not applied (is mesh11sd installed?)"
+elif [ "$have" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then
+	{
+		head -n 2243 "$f"
+		printf '	# Counter went backwards. The vif was replaced, so the old baseline is void.\n'
+		printf '	# Take this sample as the new baseline and judge the new vif on the next pass.\n'
+		printf '	mesh_ctr_if="$ifname"\n'
+		printf '	mesh_ctr_rx="$rx"\n'
+		printf '	mesh_ctr_tx="$tx"\n'
+		printf '	log_info "mesh radio counters went backwards, $ifname replaced, new baseline rx [ $rx ] tx [ $tx ]"\n'
+		printf '	write_to_watchdog_nonvolatile_log\n'
+		printf '	return 1\n'
+		tail -n +2248 "$f"
+	} > "$f.new"
+	sh -n "$f.new"
+	now=$(sha256sum < "$f.new" | cut -d' ' -f1)
+	if [ "$now" = 6267bf9468f75aff381ab5bedc02f876f6b5a2228604cd86d770d3f74a80723c ]; then
+		chmod 0755 "$f.new"
+		mv "$f.new" "$f"
+		echo "mesh11sd 7.3.1: stall-rule fix installed: a replaced mesh vif no longer counts as a stalled radio"
+	else
+		rm -f "$f.new"
+		echo "mesh11sd 7.3.1: the fix did not reproduce the known patched file ($now): daemon left untouched; a replaced mesh vif will still reboot the node" >&2
+	fi
+elif [ "$have" = 6267bf9468f75aff381ab5bedc02f876f6b5a2228604cd86d770d3f74a80723c ]; then
+		echo "mesh11sd 7.3.1: stall-rule fix already installed"
+elif [ "$have" = 23480375ad3b0578ccb30d17985c1565e60d26d8f8b4cf46952e96a2914d15d2 ]; then
+		echo "mesh11sd 7.3.1: the stall-rule fix rides on the leading-zero ULA fix: set daemon_ula_fix=1" >&2
+else
+	echo "mesh11sd: unknown build ($have): stall-rule fix not applied"
 fi"#
         .to_string()
 }
@@ -3153,6 +3195,11 @@ pub(super) fn plan_mesh11sd(
     if mesh.daemon_ula_fix == "1" {
         ops.push(PlanOp::Shell {
             command: mesh11sd_daemon_ula_fix_block(),
+        });
+    }
+    if mesh.daemon_stall_fix == "1" {
+        ops.push(PlanOp::Shell {
+            command: mesh11sd_daemon_stall_fix_block(),
         });
     }
     if mesh.fast_roaming == "1" {
