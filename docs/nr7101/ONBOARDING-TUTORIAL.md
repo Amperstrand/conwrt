@@ -4,6 +4,11 @@
 **Written:** 2026-12-09. Every command below was run on hardware before being written down.
 **Deep detail lives elsewhere** — this is the one-page path; each stage links to the doc that owns the subject.
 
+> **Shareable version:** [GUIDE-CELLULAR-ROUTER.md](GUIDE-CELLULAR-ROUTER.md) is
+> this same path written for an outside reader — send that one to someone who
+> just bought the hardware. It carries the make-target table and an explicit
+> what-is-not-proven section.
+
 ---
 
 ## What you need
