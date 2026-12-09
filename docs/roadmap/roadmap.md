@@ -150,3 +150,75 @@ removed with parity evidence linked in the removal PRs.
 - Transparent Ethernet tunneling (ADR-0004 level 4).
 - Native desktop GUI.
 - sunset-based SSH from MCUs (adopt when a milestone needs it).
+
+---
+
+# NR7101 platform track (not part of the 2.0 migration)
+
+Separate from the Rust strangler-fig milestones above. This track covers the
+NR7101 cellular platform, whose hardware and firmware constraints are
+independent of the 2.0 codebase rewrite. Decision record:
+[ADR-0014](../adr/ADR-0014-wwan-stack-wwand.md).
+
+## N0 — ECM data path ✅ done
+
+ECM (`cdc_ether` / `usb0` / DHCP WAN / firewall NAT) proven on hardware with
+real client traffic: public IPv4 ping, DNS, and HTTPS 200 through cellular NAT.
+Reproducible as an opt-in role — `ansible/roles/nr7101_ecm/` — with node-side
+verification that fails when the unit is broken behind working UCI state.
+
+**Exit:** met. Idempotent converge, both-direction gate evidence, merged.
+
+## N1 — WWAN abstraction on upstream wwand
+
+Adopt upstream `ddimension/wwand` per ADR-0014 (pin `1.10.0_pre35-r1`,
+sha256 `e2bc145a…`). Not the Amperstrand fork, which carries zero commits not
+upstream.
+
+- Resolve the `NR7101-CELLULAR-GUIDE.md` §0 / §0.1 contradiction (ADR-0014
+  supersedes §0).
+- Migration must be validated with **traffic**, not `wwandctl status`.
+- ECM stays installed as the fallback.
+
+**Exit:** a unit boots to data on wwand, proven by real client traffic, with
+ECM rollback documented and exercised at least once.
+
+**Blocked on:** a data plan with real allowance. A WWAN stack cannot be
+validated against a spent plan.
+
+## N2 — Cellular link failover (`pbr`)
+
+Reliability half of the multi-WAN ask. `pbr` is 34 KB (~1.6 MB with deps) and
+fits the unit's 4.3 MB free overlay; `mwan3` does not (19.7 MiB dependency
+set).
+
+- `pbr` policy routing with failover between `usb0` and a wireless uplink.
+- `mwan3` remains out of scope on this unit unless ~15 MB is reclaimed.
+
+**Exit:** an uplink loss moves traffic to the alternate path, demonstrated by
+breaking the primary on purpose.
+
+**Blocked on:** the 2.4 GHz radio never brings up an interface on this
+firmware (`config wifi-iface 'default_radio0'` ships disabled; `wifi up`
+tears phy0 down and creates no netdev). Resolve before any STA-based uplink.
+
+## N3 — True bonding (deferred, likely infeasible on this unit)
+
+MPTCP bonding as on the MT6000 needs an independent IP path **per leg** plus a
+remote de-aggregation endpoint. On a single NR7101:
+
+- **Two SIMs cannot be bonded.** `AT+QUIMSLOT?` → 2 is two *slots* on **one
+  baseband**; the modem carries one PDP session at a time.
+- **The userspace proxy does not fit.** xray-core 10.3 MB,
+  sing-box-tiny 10.3 MB, sing-box 14.6 MB, against 4.3 MB free.
+  `mptcpize` (15 KB) is a kernel shim for binaries we control and cannot steer
+  forwarded LAN traffic.
+
+Unblocking requires extroot onto USB storage, or a second modem. Even then the
+MT6000's own record is **~1.17× aggregation** with failover-mid-transfer not
+achieved, so the honest target is reliability, not speed.
+
+**Exit (if pursued):** two independent legs and a reachable de-aggregation
+endpoint, with measured aggregation and failover evidence — or an explicit
+decision to retire N3.
+

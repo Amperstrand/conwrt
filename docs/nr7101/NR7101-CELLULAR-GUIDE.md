@@ -6,14 +6,17 @@ links inline). Apply on a clean branch cut from origin/master.
 
 ## 0.1 The complete wwand deployment recipe (all pieces, 2026-11-04)
 
-> **Superseded 2026-12-01 — pin upstream, not the fork.** The fork's
-> `main` has zero commits outside ddimension/wwand, and the one patch this
-> recipe exists for (the RG502Q `GET_VERSION_INFO` best-effort change)
-> landed upstream in evolved form (`modem_init_qmi.uc` continues on an
-> unanswered version query). The current pin is upstream
-> `1.10.0_pre35-r1` @ `748ee4a3` with sha256s and the reproducible
-> SDK/feed build record in `docs/nr7101/PINNED-STACK.md`. The text below
-> is kept as the 2026-11-04 bench record.
+> **Superseded twice — read [ADR-0014](../../docs/adr/ADR-0014-wwan-stack-wwand.md).**
+> The current decision is: **pin upstream `ddimension/wwand`, not the fork.**
+> The pin, sha256s and the reproducible SDK/feed build record live in
+> `docs/nr7101/PINNED-STACK.md` (`1.10.0_pre35-r1` @ `748ee4a3`).
+>
+> History, in order: this recipe targeted the fork's `feat/nr7101-rg502q`
+> branch for one patch (the RG502Q `GET_VERSION_INFO` best-effort change) — but
+> that patch landed upstream in evolved form, so §0.1 superseded it on
+> 2026-12-01. §0 below was then found still instructing readers to use the fork,
+> and ADR-0014 closed that contradiction on 2026-12-09. Both texts are kept as
+> the dated bench record; neither is current guidance.
 
 1. Fork: Amperstrand/wwand@feat/nr7101-rg502q (one patch: CTL
    GET_VERSION_INFO timeout treated as best-effort — this firmware
@@ -37,6 +40,16 @@ links inline). Apply on a clean branch cut from origin/master.
    dual-stack).
 
 ## 0. THE RECOMMENDED STACK (decided 2026-11-04, bench-proven)
+
+> **Superseded 2026-12-09 by [ADR-0014](../../docs/adr/ADR-0014-wwan-stack-wwand.md).**
+> The decision is now: **adopt upstream `ddimension/wwand`, not this fork.**
+> The fork's `main` carries **zero** commits not upstream — the one patch this
+> section was written for (RG502Q `GET_VERSION_INFO` best-effort) landed
+> upstream in evolved form and names our exact firmware string
+> (`modem_init_qmi.uc`, `ddimension/wwand#82`). ECM remains the documented
+> fallback. The text below is the 2026-11-04 bench record and is **not**
+> current guidance; do not follow "from our fork".
+
 **wwand from our fork** (Amperstrand/wwand@feat/nr7101-rg502q): the
 GET_VERSION_INFO quirk patch makes it fully drive this modem. Cold
 boot → zero-touch data on both test cards; 23 Mbit/s burst measured;
