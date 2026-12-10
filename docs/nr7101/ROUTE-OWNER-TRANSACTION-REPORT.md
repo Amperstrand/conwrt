@@ -111,4 +111,3 @@ inherited BusyBox doctor assertion documented above; that test was not changed.
 `python3 -m ruff check tools/nadanada/route-owner-transaction.py tests/test_route_owner_lifetime.py`
 failed: `No module named ruff`; no ruff/uv/pyright executable is on this shell's PATH.
 Full repository suite, CI and hardware gates are not claimed.
-
