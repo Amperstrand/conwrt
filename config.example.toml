@@ -136,6 +136,8 @@ wan_ssh = false
 #                             #     without it a mesh vif replaced by `wifi` reads as a stalled radio and the node reboots (default)
 # keep_lan_bridge = "1"     # 1 = set bridge_empty on the bridge the LAN uses when it has no ports: without it a `wifi`
 #                             #     reload leaves the mesh and gate interfaces unbridged (default)
+#                             #     (a netifd from openwrt/master, 680cf6b of 2026-12-09, does not need it; the
+#                             #      25.12 releases ship the one that does)
 #
 # [use_cases.mwan3]
 # primary = "wan"             # primary WAN interface

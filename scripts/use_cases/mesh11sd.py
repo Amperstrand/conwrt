@@ -65,9 +65,15 @@ Verified on a WS-AP3915i (OpenWrt 25.12.6, netifd 2026.02.26, mesh11sd 7.3.1-r1)
    ``bridge_empty='1'`` on exactly that bridge: with it 20 of 20 reloads
    ended with all three interfaces bridged (staged by hand, committed across
    a reboot, and set by this use case's own script through conwrt's
-   transport), and once the node was booting clean the ``lan`` came back on
-   its DHCP lease about 20 s after each reload. On a node that was already
-   degraded the ``lan`` interface needs a reboot to come back;
+    transport), and once the node was booting clean the ``lan`` came back on
+    its DHCP lease about 20 s after each reload. It is a workaround for the
+    netifd the 25.12 releases ship (``cbb83a18``, also the head of netifd's
+    own openwrt-25.12 branch): netifd master (``680cf6b``, 2026-12-09) does
+    not need it. On the same node, with the option off and a master build
+    swapped in next to a build of the shipped version, master came back
+    complete on 8 of 8 reloads and the shipped one on 0 of 4 (2026-12-10).
+    On a node that was already degraded the ``lan`` interface needs a reboot
+    to come back;
 * mesh11sd 7.3.1 decides whether a mesh id can work unpatched: it derives
   the ULA base from the hashed mesh id and then greps the kernel's address
   list for that text uncompressed. When the hash has a leading zero at the
