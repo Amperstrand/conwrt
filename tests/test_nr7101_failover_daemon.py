@@ -461,12 +461,18 @@ def test_status_says_why_a_selected_p2p_leg_has_no_reach(tmp_path):
 
 # --- egress ownership: `healthy=yes` must mean THIS leg carried the packet ---
 #
-# `ping -I <dev>` binds the source address; it does not choose the egress. With
-# a default route in the main table pointing at another leg, the kernel can send
-# the probe out that other door and the leg under test gets credit for a path it
-# never carried. On this unit the p2p default (wwand0) sits in the main table,
-# so a probe "through" the STA leg can leave via the cellular line and report
-# healthy=yes — the exact substitution that makes failover a lie.
+# `ping -I <dev>` does not by itself prove the egress: iputils binds the device
+# for TX while BusyBox may read a device name as a hostname, and WHICH BINARY
+# SHIPS ON THE UNIT IS UNESTABLISHED — so the daemon relies on neither and asks
+# the kernel separately. With a default route in the main table pointing at
+# another leg, a probe "through" the STA leg can leave via the cellular line and
+# report healthy=yes — the exact substitution that makes failover a lie.
+#
+# The kernel's answer (`ip route get <t> oif <dev>`) is a ROUTE lookup, not an
+# observation of the packet: `egress=own` means "the kernel would choose this
+# device", which narrows healthy=yes without proving the passing probe used it.
+# That is the measured contract these tests pin — see the daemon's leg_healthy
+# comment for the packet-level gap (counter delta / conntrack) left open.
 
 def _egress(h: dict, dev: str, actual: str) -> None:
     """Declare what the kernel really uses for a probe aimed at `dev`."""

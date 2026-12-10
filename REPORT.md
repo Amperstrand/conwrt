@@ -61,27 +61,69 @@ reload + read-back:
 - after reloading it reads `srcnat_<zone>` / `forward_<zone>` back and fails on
   `leak:` (dropped leg still forwarding) or `missing:` (added leg absent);
 - `--check-only` is the same assertion read-only, run again by the role after
-  the converge.
+  the converge;
+- `changed` is reported as ONE token (`changed=1` when the config was written
+  **or** the ruleset was reloaded). The role binds `changed_when` to it, so a
+  zone write that reloaded is no longer reported unchanged (D2).
+
+### B3 scope — what the zone read-back does NOT prove
+
+The guard is a **fail-closed proxy**, not a proof of forwarding isolation:
+
+- it inspects only the one chain it resolves (`srcnat_<zone>`, else
+  `forward_<zone>`); a leg matched in `dstnat`, a `pbr_*` chain, or another
+  zone's srcnat is invisible here;
+- absence of a leg does **not** terminate existing traffic: `fw4 reload` does
+  not flush conntrack, and established conntrack / flow-offload entries keep
+  forwarding. The guard deliberately never flushes conntrack or touches
+  offload — that would cut live management sessions on a single-path unit.
+
+So a green read-back means "the configured membership is correct", not "the
+metered leg is not carrying bytes". That distinction is the remaining functional
+gap, and it needs a packet-level check (conntrack, counter delta) run with a
+management path that survives it.
+
+### D1/D3 — read-only really is read-only; parsing does not guess
+
+- `--check-only` computes the diff **without staging**: it issues no
+  `add_list`/`del_list`/`commit` at all, so a failed check leaves no
+  `/tmp/.uci` debris for a later `uci commit` to absorb, and any pre-existing
+  staged edit is left byte-identical. (Reproduced before the fix: a stale-commit
+  check took the store from `'wan wan6 wwan wwan0'` to `'wan wan6 wwan'`.)
+- applied membership is read from `nft -j list chain` and parsed structurally,
+  not grepped. A first-match text regex kept only the first member of
+  `oifname { "a", "b" }` (dropping a leaked metered leg), matched device-shaped
+  strings inside `comment "..."`, and could not tell `oifname !=` from `oifname
+  ==`. Negated matches, named-set references, unreadable right-hand sides, and
+  an `nft` without `-j` now all FAIL CLOSED (`unsupported-ruleset` / exit 3)
+  instead of returning a green guess.
 
 ### O2 — the two-path gate could not be satisfied, and could be fooled
 
 `tasks/verify.yml` required `reach=yes` on two legs. On this unit the cellular
 leg is point-to-point: its reach is **undefined**, so the gate could never pass
 however well the line worked. Meanwhile `healthy=yes` was weaker than it looked:
-`ping -I <dev>` binds the source address, not the egress, so a probe aimed at
-the STA leg could leave via the p2p cellular default and report success for a
-path the STA never carried.
+`ping -I <dev>` was treated as if it established the egress.
 
-Now:
+Two corrections, and one honest limitation:
 
-- `leg_healthy` requires `ip route get <target> oif <dev>` to name the leg's own
-  device — a probe that would leave by another door is not evidence;
+- **`ping -I <dev>` is not relied on for the door.** iputils binds the device
+  for TX; BusyBox may read a device name as a hostname. Which binary ships on
+  this image is NOT established here, so neither behaviour is adopted as fact.
+- `leg_healthy` additionally requires `ip route get <target> oif <dev>` to name
+  the leg's own device — a probe that would leave by another door is rejected.
+- **That lookup is a route answer, not a packet observation.** It shows the
+  kernel *would* choose this device (and can name a device that is DOWN or has
+  no IPv4), so `egress=own` narrows `healthy=yes` without proving the passing
+  probe travelled the device. Real proof would be a counter delta (`ip -s
+  link`), conntrack, or `traceroute -i`; none is implemented. This is the
+  forward-path proof gate that remains open.
 - `--status` gains `egress=own|other` and `p2p=yes|no`;
 - the gate requires **two** legs with `egress=own` plus a selection level
   (`own_path>=2`), which a healthy p2p leg satisfies and a borrowed-egress
   probe does not. The two-leg requirement itself is unchanged;
-- the restore direction additionally proves the kernel's egress for the probe
-  target is the restored leg.
+- the restore direction additionally requires the kernel's route for the probe
+  target to name the restored leg (same lookup caveat).
 
 ### B1/B2 — bounded, and pinned by tests
 
@@ -125,32 +167,41 @@ Treat it as *verified artifact, restore untested*.
 ```
 $ python3 -m pytest tests/test_nr7101_failover_daemon.py \
       tests/test_nr7101_failover_role.py tests/test_nr7101_failover_zone_guard.py -q
-79 passed in 5.12s          # daemon 20, role 45, zone-guard 14
-
-$ python3 -m pytest tests/ -q -k nr7101
-303 passed, 2 skipped, 7592 deselected in 28.06s
-
-$ make failover-check
-OK: failover playbook and role parse; nothing was contacted.
-
-$ shellcheck -s sh -S warning ansible/roles/nr7101_failover/files/nr7101-zone-guard
-(clean)
-$ sh -n ansible/roles/nr7101_failover/files/nr7101-zone-guard
-(rc 0)
+91 passed in 7.10s          # daemon 20, role 45, zone-guard 26
 ```
 
-RED proof (same three files, pre-fix code restored from HEAD, guard removed):
+Zone-guard suite alone after the D1/D2/D3 round: **26 passed** (was 14).
+The 12 new cases are behavioural: `--check-only` issues zero mutating uci verbs
+and leaves staged edits byte-identical; `changed_when` is evaluated against the
+REAL stdout of the rendered guard invocation (config write, reload-only, and
+converged); brace-set members are all read; a device name inside `comment` is
+not a match; negated / named-set / non-JSON `nft` forms fail closed.
+
+Earlier round (unchanged): `tests/ -k nr7101` 303 passed, 2 skipped;
+`make failover-check` OK; `shellcheck -s sh -S warning` clean; `sh -n` rc 0.
+
+RED proof for this round (new cases run against the pre-fix guard, 2026-12-10):
 
 ```
-27 failed, 50 passed
+10 failed, 16 passed
+test_check_only_issues_no_mutating_uci_verb_on_a_stale_commit
+test_check_only_does_not_disturb_preexisting_staged_edits
+test_changed_when_matches_the_guard_stdout_it_reads
+test_changed_when_is_false_when_only_the_reload_happened
+test_changed_when_is_false_on_a_converged_unit
+test_brace_set_members_are_all_read
+test_brace_set_members_are_all_read_on_the_check_only_path
+test_negated_ifname_match_fails_closed
+test_ifname_referencing_a_named_set_fails_closed
+test_nft_without_json_support_fails_closed
 ```
 
-The 27 are the new behavioural cases: reload-failure swallowed, committed-but-
-unapplied accepted, stale zone accepted, a missing zone chain passing, the
-p2p/egress status markers absent, and the role still shipping
-`fw4 reload ... || true`. After the fix the same set is 79 passed. The old
-suite alone (52) was green on the old code — which is why the new cases are
-behavioural, not textual.
+Two of the six intermediate failures were harness defects, not guard defects,
+and were fixed in the harness rather than by weakening a guard assertion: the
+world-render needed every role default the task does not read, and three
+"leak" cases ran against a self-healing stub where a successful reload
+legitimately repaired the chain (`fw4_leave_stale` now models the real failure
+shape — a reload that returns 0 and changes nothing).
 
 ## Remaining gates before any deploy
 
@@ -159,8 +210,22 @@ behavioural, not textual.
 2. Sole-writer confirmation and a before/after management-channel check on the
    unit — the converge runs `fw4 reload`, which is the step that can strand you.
 3. Converge with `nr7101_failover_allow_metered_lan=false` and read back that
-   `srcnat_wan` carries `phy0-sta0` and not `wwand0`.
+   `srcnat_wan` carries `phy0-sta0` and not `wwand0`. Read that as membership,
+   not as forwarding isolation (see B3 scope) and not as conntrack invalidation.
 4. `make failover-verify` needs two legs with `egress=own`. Today only the STA
    leg carries traffic; the cellular leg's internet half is a data-plan
    question (SIM bundle exhausted, no purchase authorized).
-5. Merge stays with the operator. No approval was requested and none was given.
+5. **Forward-path proof (open).** `egress=own` is a route lookup, not a packet
+   observation, and `ping -I` semantics on the unit's actual binary are
+   unestablished. Proving the passing probe left the leg needs a counter delta
+   / conntrack / `traceroute -i` check, run on the unit with a management path
+   that survives it.
+6. **Conntrack / flow-offload (open).** Nothing here purges established flows,
+   deliberately (purging cuts live management). Whether a metered leg keeps
+   carrying in-flight traffic after a green read-back has not been measured on
+   the unit.
+7. **`nft -j` capability on the target is unverified** — the guard fails closed
+   if absent, but no live capture of `nft -j list chain inet fw4 srcnat_wan`
+   from this fw4 release is attached, so whether that release ever emits a
+   brace-set (the D3 shape) is still unknown from evidence.
+8. Merge stays with the operator. No approval was requested and none was given.

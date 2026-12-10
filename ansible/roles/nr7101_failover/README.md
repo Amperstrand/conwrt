@@ -35,12 +35,21 @@ pings **through** each declared leg and rewrites the pbr policy only when the
 winner changes. A leg is healthy only when netifd says it is up, the kernel
 would actually send the probe **out of that leg**, and the probe comes back.
 
-That egress clause is not pedantry. `ping -I <dev>` binds the source address; it
-does not choose the door. On this unit the point-to-point cellular default sits
-in the main routing table, so a probe aimed at the STA leg can leave via the
-cellular line and report `healthy=yes` for a path the STA never carried. The
-daemon therefore asks the kernel directly (`ip route get <target> oif <dev>`)
-and refuses to call a leg healthy when the answer names another device.
+That egress clause is not pedantry. `ping -I <dev>` is not proof of the door: on
+iputils it binds the device for TX, on BusyBox a device name may be read as a
+hostname, and which binary ships on this image is not established — so neither
+behaviour is assumed. On this unit the point-to-point cellular default sits in
+the main routing table, so a probe aimed at the STA leg can leave via the
+cellular line and report `healthy=yes` for a path the STA never carried.
+
+The daemon therefore asks the kernel directly: `ip route get <target> oif
+<dev>`, and refuses to call a leg healthy when the answer names another device.
+Read that as a **route lookup, not a packet observation** — it proves the kernel
+*would* choose this device for a packet to the target, which is exactly what
+makes it able to reject a borrowed-egress probe, but it does not prove the
+passing probe left through it. A counter delta (`ip -s link`), conntrack, or
+`traceroute -i` would be packet evidence; none is implemented, and `own_path`
+should be read with that gap in mind.
 `--status` prints the answer:
 
 ```
@@ -97,9 +106,26 @@ The role asserts, from the node:
 - a pbr chain exists in the **live nft ruleset** (a committed uci file is not a
   running policy);
 - the daemon process is running;
-- the **applied** `wan` zone carries exactly the eligible legs (read back from
-  `srcnat_wan`/`forward_wan`, not from uci);
+- the **applied** `wan` zone carries the eligible legs and not the metered ones,
+  read back from the live `srcnat_wan`/`forward_wan` chain in its structured
+  (`nft -j`) form, not from uci. This is a **fail-closed proxy, not a proof of
+  forwarding isolation**: only that one chain is inspected, so a leg matched in
+  another chain (`dstnat`, `pbr_*`, another zone's srcnat) is invisible, and a
+  ruleset this parser cannot read with certainty (negated ifname match, named
+  set, no `nft -j` support, missing chain) makes the guard FAIL rather than
+  guess. `--check-only` issues no mutating uci verb and no reload;
 - `nr7101-failover --status` reports the leg it selected.
+
+**What a green read-back does NOT establish.** Removing a leg from
+`srcnat_<zone>`/`forward_<zone>` unconfigures new flows; it does not terminate
+existing ones. `fw4 reload` does not flush conntrack, and established conntrack
+and software/hardware flow-offload entries keep carrying that leg's traffic.
+This role never flushes conntrack or touches offload — doing so would cut live
+management sessions, which is a worse failure on a single-path unit. So a green
+converge means "the configured membership is correct"; it does not mean "the
+metered leg is not carrying bytes right now". Closing that needs a packet-level
+check (conntrack inspection / counter delta) run by an operator with a
+management path that survives it.
 
 `nr7101_failover_verify=true` adds the both-directions gate: it takes the
 trusted leg down, requires the selection to move to the other leg, restores it,

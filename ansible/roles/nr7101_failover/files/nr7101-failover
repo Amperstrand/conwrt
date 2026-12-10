@@ -123,13 +123,25 @@ leg_reachable() {
 # NET — the same packet reaches the PROBE TARGET. Only this one may be called
 # "healthy": the spent bundle answers its gateway 2/2 and drops 1.1.1.1 100%.
 #
-# `-I <dev>` binds the SOURCE ADDRESS, it does not choose the egress. With a
-# route to the target in the main table pointing somewhere else, the kernel can
-# still send the probe out another door and the leg under test gets the credit
-# for a path it never carried (this is the same class of mistake as the bare
-# `ping <gw>` fixed for reach). So the egress is pinned to the leg's own device
-# as well: `-I <src>` for the source, and a /32 route through the leg's device
-# for the destination when the leg has a first hop to send it via.
+# WHAT `ping -I <dev>` DOES — and does not — guarantee. The two shipped ping
+# implementations disagree, and which one this image carries is NOT established
+# here, so neither is relied on:
+#   * iputils binds the device for TX (SO_BINDTODEVICE) and takes the source
+#     from routing;
+#   * BusyBox treats a non-address argument as a HOSTNAME, so a device name
+#     may be rejected ("bad address") or fall back to a source bind.
+# Therefore `-I` is treated as "at best a source/device bind", never as proof
+# of the path. The egress question is asked separately, of the kernel, in
+# leg_egress_is_own below.
+#
+# That lookup is a ROUTE answer, not an observation: `ip route get <t> oif
+# <dev>` says the kernel WOULD send such a packet out of <dev>. It is a
+# constrained hypothetical — it can name a device that is DOWN, has no IPv4, or
+# cannot carry the packet at all. So `egress=own` NARROWS the meaning of
+# healthy=yes (a probe that provably left elsewhere is rejected) without
+# PROVING the passing probe travelled this device. A packet observation —
+# `ip -s link` byte/packet delta on the device across the probe, conntrack, or
+# traceroute -i — is not implemented here and is the remaining proof gap.
 #
 # A p2p leg with no `via` is handled by the `dev` form of the route, which pins
 # the outbound interface without inventing a gateway.
