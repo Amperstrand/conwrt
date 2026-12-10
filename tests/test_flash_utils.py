@@ -3,6 +3,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import subprocess
 import tempfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -78,6 +79,21 @@ class TestScpUpload:
         mock_run.return_value = _mock_result(0)
         ok, remote = _scp_upload("1.2.3.4", "/some/deep/path/myimage.bin")
         assert remote == "/tmp/myimage.bin"
+
+    @patch("conwrt.flash_utils.subprocess.run")
+    @patch("conwrt.flash_utils.os.path.getsize", return_value=1024)
+    @patch("conwrt.flash_utils.scp_cmd", return_value=["scp", "src", "dst"])
+    def test_the_upload_names_the_unit(self, mock_scp_cmd, mock_getsize, mock_run):
+        """The unit is named in the destination (conwrt#1086, on this starter).
+
+        `scp_cmd` leaves the destination to the caller. A bare path makes
+        scp a local copy, which exits 0.
+        """
+        from conwrt.flash_utils import _scp_upload
+        mock_run.return_value = _mock_result(0)
+        _scp_upload("1.2.3.4", "/some/deep/path/myimage.bin")
+        assert mock_scp_cmd.call_args.args[1:] == (
+            "/some/deep/path/myimage.bin", "root@1.2.3.4:/tmp/myimage.bin")
 
 
 class TestFlashViaSysupgrade:
@@ -244,9 +260,76 @@ class TestFlashViaMtdWrite:
         assert _flash_via_mtd_write("1.2.3.4", "/fw.bin") is False
 
 
+NO_SUCH_OVERLAY = "/nonexistent/conwrt-flash-utils/overlay.tar.gz"
+"""A path that never exists, so the starter's cleanup cannot remove a real file."""
+
+
 class TestFlashViaSysupgradeOverlay:
     """Router-to-router flashing (platform=openwrt) uploads a DHCP-disabled
     overlay tarball alongside the firmware and runs sysupgrade -n -f."""
+
+    def _run_on_an_openwrt_host(self, build_error=None, run=()):
+        """Run the starter on an "OpenWrt" host with every call replaced.
+
+        *build_error* is what `build_overlay_tarball` raises, and *run* is
+        what `subprocess.run` returns or raises, in call order. Returns the
+        overlay build, the calls `subprocess.run` was given, the mock that
+        receives the flash command, and the error that ended the run.
+        """
+        from conwrt.flash_utils import _flash_via_sysupgrade
+        error = None
+        with (
+            patch("conwrt.flash_utils.detect_platform", return_value="openwrt"),
+            patch("conwrt.flash_utils._scp_upload", return_value=(True, "/tmp/fw.bin")),
+            patch("profile.overlay.resolve_overlay_identity",
+                  return_value=("10.0.0.9", "ssh-ed25519 AAAAIDENTITY")),
+            patch("profile.overlay.build_overlay_tarball",
+                  return_value=NO_SUCH_OVERLAY, side_effect=build_error) as build,
+            patch("conwrt.flash_utils.subprocess.run", side_effect=list(run)) as calls,
+            patch("conwrt.flash_utils.ssh_cmd",
+                  side_effect=lambda ip, cmd, **kw: ["ssh", cmd]) as flash,
+        ):
+            try:
+                _flash_via_sysupgrade("1.2.3.4", "/fw.bin")
+            except Exception as exc:
+                error = exc
+        return SimpleNamespace(build=build, calls=calls, flash=flash, error=error)
+
+    def test_with_nothing_failing_the_overlay_is_attached(self):
+        """The control for the two pins below: the same run, with nothing failing.
+
+        It is also the control for conwrt#1086 on this starter: the overlay
+        upload names the unit.
+        """
+        seen = self._run_on_an_openwrt_host(
+            run=[_mock_result(0), _mock_result(0, stdout="Commencing upgrade")])
+        assert seen.error is None
+        assert seen.build.call_args.kwargs == {
+            "disable_dhcp": True, "lan_ip": "10.0.0.9",
+            "authorized_keys": "ssh-ed25519 AAAAIDENTITY"}
+        assert seen.calls.call_args_list[0].args[0][-2:] == [
+            NO_SUCH_OVERLAY, "root@1.2.3.4:/tmp/overlay.tar.gz"]
+        assert seen.flash.call_args[0][1] == "sysupgrade -n -f /tmp/overlay.tar.gz /tmp/fw.bin"
+
+    def test_an_overlay_upload_that_times_out_ends_the_run(self):
+        """Pins conwrt#1085: a slow upload is not a failed one.
+
+        `except OSError` does not catch `TimeoutExpired`. The run ends here
+        with a traceback and nothing is flashed.
+        """
+        seen = self._run_on_an_openwrt_host(run=[subprocess.TimeoutExpired("scp", 30)])
+        assert isinstance(seen.error, subprocess.TimeoutExpired)
+        seen.flash.assert_not_called()
+
+    def test_an_overlay_that_cannot_be_built_ends_the_run(self):
+        """Pins conwrt#1085: nothing is flashed, but not on purpose.
+
+        The overlay is built outside the `try` that promises a fallback, so
+        the error escapes.
+        """
+        seen = self._run_on_an_openwrt_host(build_error=OSError(28, "No space left on device"))
+        assert isinstance(seen.error, OSError)
+        seen.flash.assert_not_called()
 
     @patch("conwrt.flash_utils.subprocess.run")
     @patch("conwrt.flash_utils.ssh_cmd")
