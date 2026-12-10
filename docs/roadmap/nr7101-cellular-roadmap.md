@@ -124,6 +124,18 @@ doctor's `--probe` resolver leg has the same wrong-path hole
 ([#1097](https://github.com/Amperstrand/conwrt/issues/1097)). Record in the
 [fifth read](../nr7101/NR7101-WWAND-ADOPTION.md#2026-12-10-fifth-read--both-defects-closed-the-entitlement-is-not-and-a-source-bound-ping-passes-on-the-wrong-path).
 
+**Re-read 2026-12-11 — the gate itself was probing an interface that no longer
+exists.** The pre-migration form `ping -I usb0` now returns `ping: bad address
+'usb0'` (exit 1), the same exit status as a dead line, because #1092 removed
+the ECM netdev; the gate for this unit is `ping -I wwand0`. Filed as
+[#1103](https://github.com/Amperstrand/conwrt/issues/1103). Over the real
+netdev: `ping -I wwand0 1.1.1.1` 0 of 2; the `stable` trio re-fetched by bare
+name and byte-identical to PINNED-STACK; the doctor PASS on route with netifd
+`wwan0` up **3 h 47 m**; the line still `bundleActive: false` at 1000/1000 MB
+with **38.8 h** left. N1's traffic criterion is unmet and the plan is the only
+blocker. Record:
+[sixth read](../nr7101/NR7101-WWAND-ADOPTION.md#2026-12-11-sixth-read--the-gate-named-an-interface-the-image-no-longer-has).
+
 ---
 
 ## N2 — eSIM through wwand

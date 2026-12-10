@@ -470,3 +470,43 @@ line. Filed as [#1097](https://github.com/Amperstrand/conwrt/issues/1097); the
 **Still blocked, in order** (shortened): the top-up, then the traffic verdict
 over the context's own route. Both defects the install exposed (#1082, #1078)
 are closed, so the plan is the only blocker left.
+
+## 2026-12-11 sixth read — the gate named an interface the image no longer has
+
+Sixth read, ~1 d 8 h uptime. Read-only: nothing installed, restarted or
+reconfigured, and the routing table's md5 was identical before and after every
+probe (`d4eb670b…`), so no path was switched.
+
+| Check | Result |
+|---|---|
+| the gate as scheduled: `ping -c 2 -W 3 -I usb0 1.1.1.1` | `ping: bad address 'usb0'` — `usb0` is not a netdev on this image, so this is **not a line verdict** (filed [#1103](https://github.com/Amperstrand/conwrt/issues/1103)) |
+| `ip -brief link` | `wwand0` (cellular), `phy0-sta0`, `br-lan`; no `usb0` |
+| `ping -c 2 -W 3 -I wwand0 1.1.1.1` | 0 of 2, 100% loss — the real line verdict |
+| `ping -c 2 -W 3 -I phy0-sta0 1.1.1.1` | 2/2, 19.5–23.0 ms — the fallback leg is up |
+| `wwandctl status` | `READY`, LTE, rsrp -104 dBm / rsrq -17 dB, 31 °C, apdu `at`, `CONNECTED`, `datapath auto → cdc_ether`, `data down 0 up 0` |
+| `wwandctl sims` | one card, `active` |
+| `apk info -v \| grep -i wwand` | the `stable` trio, `1.9.0-r1` |
+| `apk fetch wwand wwand-ncm wwand-qmi` (bare names, `stable` list) | 306,197 / 21,606 / 42,117 B; sha256 `9aff62b2…`, `fc990ae3…`, `b0f4fd5e…` — byte-identical to PINNED-STACK |
+| `wwand-doctor.sh` (no `--probe`) | PASS daemon, port, modem, line, netifd, address, route, DNS, no recovery; 2 UNKNOWN (card/eSIM profile, debug-level log); `VERDICT cannot say`, exit 2 |
+| netifd `wwan0` | up **3 h 47 m** at read time — the context has held far past the ~5 s failure mode |
+| `/overlay` | 7.5 M of 15.3 M used, 7.0 M free, 52% |
+| nadanada API | `bundleActive: false`, 1000.0/1000.0 MB, 0.0 remaining, expires `2026-12-12T13:52Z`, **38.8 h** left, `rc 3` |
+
+**A gate can fail for a reason that is not the line.** Busybox `ping` prints
+`bad address` for an unresolvable *host* and for an *interface that does not
+exist*; both exit 1. An automation gate keying on that exit status records the
+same verdict for "the plan is spent" and "this image has no such netdev", and
+would keep recording it after a top-up. The adoption gate for this unit is
+`ping -I wwand0`; `-I usb0` remains correct only in the ECM fallback
+(`make ecm-status`, `scripts/conwrt/esim.py`'s switch-back step), which is why
+it is right to keep it there and wrong to reuse it here.
+
+**The pin reproduces from the unit, not just from the host.** A bare
+`apk fetch` of the three package names against the `stable` list produced
+artifacts byte-identical to PINNED-STACK, on the unit, today. That is also the
+only form that works on apk-tools 3.0.5 — the `=version` selector still fails
+([#1088](https://github.com/Amperstrand/conwrt/issues/1088)).
+
+**What is still not evidence.** `CONNECTED`, a held netifd session and
+`data down 0 up 0` say the daemon owns the context. They do not say the carrier
+forwards. N1's traffic criterion is unmet and the plan is the only blocker.
