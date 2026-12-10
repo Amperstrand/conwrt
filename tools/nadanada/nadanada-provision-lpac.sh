@@ -42,8 +42,12 @@
 # unproven load session.
 set -euo pipefail
 
-# Offline pre-provision review only. No activation code, SSH, evidence directory
-# or paid operation is reached here. Apply remains gated on live rollback proof.
+# Separate explicit modes: never reached from the paid activation path.
+# Apply is experimental and requires local-target safety acknowledgements.
+if [ "${1:-}" = --route-owner-apply ]; then
+  exec python3 "$(dirname "$0")/route-owner-transaction.py" "$@"
+fi
+# Offline review needs neither target access nor an activation code.
 if [ "${1:-}" = --route-owner-plan ]; then
   shift
   exec python3 "$(dirname "$0")/plan-nr7101-route-owner.py" "$@"

@@ -23,10 +23,36 @@ Canonical `wwan0` must already be `interface`, `wwand`, `wwand0`. Nothing
 silently repairs a different protocol/device. Replanning the resulting config
 produces no commands. Command output is a review aid, NOT a safe transaction.
 
+## Transaction prototype milestone (still blocked for live use)
+
+`route-owner-transaction.py` now exercises backup/apply/rollback with offline
+backends. Backups are private and hash-checked; pending UCI edits are refused;
+full staged/committed snapshots must match the narrow plan; failures restore
+both original files. Tests include partial commits, reload failure, named zone
+restoration and a real sandbox fork/timeout rollback.
+
+The provisioner has a separate `--route-owner-apply` entry, never reached from
+an activation code. **LocalBackend is unconditionally refused before UCI I/O.**
+Acknowledgements do not bypass this block. Cold review found unresolved guardian
+races: caller death can orphan an in-flight UCI command past recovery, and
+synchronous and watchdog rollback can race. A single recovery owner must control
+and reap mutation children; add kill-during-commit tests before lifting the gate.
+The prototype also needs bounded convergence polling after asynchronous reload.
+Do not call backend helpers directly on a target.
+
+`route-ownership-check.py --netifd-json <dump.json>` now accepts a captured
+`ubus call network.interface dump`. It requires an up wwand interface with the
+canonical l3 device and IPv4 default inside its own route array, and rejects
+other interfaces referencing the device, malformed data and duplicate names.
+A passing screen reports `netifd_owner_observed=true`, but still reports
+`runtime_owner_verified=false` and `traffic_qualified=false`. This is a netifd
+observation, not proof about arbitrary processes or traffic. Missing netifd
+input remains blocked. See `ROUTE-OWNER-TRANSACTION-REPORT.md` for evidence.
+
 ## Deliberately incomplete / do not apply automatically
 
-This savepoint does **not** implement backup, rollback, reload, or automatic
-migration during paid profile provisioning. AGENTS.md requires manual live
+The original savepoint below preceded the offline transaction prototype.
+Neither milestone enables automatic migration during paid profile provisioning. AGENTS.md requires manual live
 verification before automating state-changing network configuration, while
 this task prohibits live changes. The existing paid download path is unchanged;
 the new entry mode is offline planning only. Do not pipe printed commands into
@@ -51,8 +77,8 @@ Before enabling apply in the existing provisioning entry point:
    data path independently. None of these live gates has been run here.
 
 `route-ownership-check.py` now separates `config_clean` from runtime ownership.
-It deliberately returns BLOCKED even for consistent config+kernel-route
-snapshots: runtime qualification is not implemented. This is a conservative
+Without netifd input it returns BLOCKED even for consistent config+kernel-route
+snapshots: full runtime qualification remains unimplemented. This is a conservative
 loss of the old false-positive exit 0, not a claim that every unit is broken.
 `wwand-doctor.sh` was inspected but is unchanged: its device route check says
 that a default traverses the device, not who installed it. It is not a

@@ -10,6 +10,11 @@ The live case these encode is conwrt#1082, captured verbatim from the unit:
 wwand reports CONNECTED and owns no route. Every test below is a shape that
 has to be caught, or a near-miss that must stay silent.
 """
+import copy
+import json
+import subprocess
+
+import pytest
 import importlib.util
 import pathlib
 import sys
@@ -124,3 +129,128 @@ def test_configuration_and_kernel_route_do_not_prove_runtime_owner():
 def test_wrong_proto_cannot_pass_configuration_gate():
     n = {"wwan0": {**CLEAN["wwan0"], "proto": "dhcp"}}
     assert roc.check(n, ROUTE_CELLGW, "wwan0", "wwand0")["clean"] is False
+
+
+NETIFD = {"interface": [{
+    "interface": "wwan0", "up": True, "proto": "wwand",
+    "l3_device": "wwand0",
+    "route": [{"target": "0.0.0.0", "mask": 0,
+               "nexthop": "192.168.225.1", "metric": 30}],
+}]}
+
+
+def test_netifd_owner_observed():
+    before = copy.deepcopy(NETIFD)
+    assert roc.netifd_owner(NETIFD) == []
+    assert NETIFD == before
+
+
+@pytest.mark.parametrize("dump", [None, [], {}, {"interface": None},
+    {"interface": {}}, {"interface": []}, {"interface": [None]},
+    {"interface": [{}]}, {"interface": [NETIFD["interface"][0]] * 2}])
+def test_netifd_invalid_dump_fails_closed(dump):
+    assert roc.netifd_owner(dump)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("interface", "cellgw"), ("up", False), ("up", 1), ("up", "true"),
+    ("proto", "dhcp"), ("l3_device", "usb0"), ("device", "usb0"),
+    ("route", None), ("route", {}), ("route", []),
+    ("route", [None]), ("route", [{}]),
+    ("route", [{"target": "::", "mask": 0}]),
+    ("route", [{"target": "0.0.0.0", "mask": 24}]),
+    ("route", [{"target": "0.0.0.0", "mask": False}]),
+    ("route", [{"target": "0.0.0.0", "mask": "0"}]),
+    ("route", [{"target": "0.0.0.0", "mask": 0, "nexthop": "garbage"}]),
+    ("route", [{"target": "0.0.0.0", "mask": 0, "nexthop": "::1"}]),
+])
+def test_netifd_invalid_canonical_status(field, value):
+    dump = copy.deepcopy(NETIFD)
+    dump["interface"][0][field] = value
+    assert roc.netifd_owner(dump)
+
+
+@pytest.mark.parametrize("field", ["interface", "up", "proto", "l3_device", "route"])
+def test_netifd_missing_canonical_field(field):
+    dump = copy.deepcopy(NETIFD)
+    del dump["interface"][0][field]
+    assert roc.netifd_owner(dump)
+
+
+@pytest.mark.parametrize("field", ["device", "l3_device"])
+@pytest.mark.parametrize("up", [True, False])
+def test_netifd_competitor_even_when_down(field, up):
+    dump = copy.deepcopy(NETIFD)
+    dump["interface"].append({"interface": "cellgw", "up": up,
+                              "proto": "dhcp", field: "wwand0"})
+    assert any("cellgw" in p for p in roc.netifd_owner(dump))
+
+
+def test_netifd_unrelated_interfaces_and_ipv6_do_not_compete():
+    dump = copy.deepcopy(NETIFD)
+    dump["interface"].extend([
+        {"interface": "wifi", "up": True, "proto": "dhcp",
+         "device": "phy0-sta0", "l3_device": "phy0-sta0"},
+        {"interface": "unused", "up": False, "proto": "dhcp"},
+    ])
+    dump["interface"][0]["route"].append({"target": "::", "mask": 0})
+    assert roc.netifd_owner(dump) == []
+
+
+def test_netifd_default_must_belong_to_intended_status():
+    dump = copy.deepcopy(NETIFD)
+    dump["interface"].append({**dump["interface"][0], "interface": "wifi",
+                              "l3_device": "phy0-sta0", "proto": "dhcp"})
+    dump["interface"][0]["route"] = []
+    assert roc.netifd_owner(dump)
+
+
+def test_netifd_custom_interface_and_device():
+    dump = copy.deepcopy(NETIFD)
+    dump["interface"][0].update(interface="mobile", l3_device="modem1")
+    assert roc.netifd_owner(dump, "mobile", "modem1") == []
+
+
+def test_check_observation_is_not_full_deploy_or_traffic_proof():
+    v = roc.check(CLEAN, ROUTE_CELLGW, "wwan0", "wwand0", netifd_status=NETIFD)
+    assert v["clean"] is True
+    assert v["netifd_owner_observed"] is True
+    assert v["runtime_owner_verified"] is False
+    assert v["traffic_qualified"] is False
+    assert "not" in v["evidence_scope"].lower()
+
+
+def test_check_observation_does_not_override_configuration_failure():
+    v = roc.check(DRIFTED, ROUTE_CELLGW, "wwan0", "wwand0", netifd_status=NETIFD)
+    assert v["clean"] is False
+
+
+def test_check_missing_or_bad_evidence_is_blocked():
+    for dump in [None, {}, {"interface": []}]:
+        v = roc.check(CLEAN, ROUTE_CELLGW, "wwan0", "wwand0", netifd_status=dump)
+        assert v["clean"] is False
+        assert v["netifd_owner_observed"] is False
+
+
+@pytest.mark.parametrize("as_file", [False, True])
+def test_cli_accepts_netifd_json(as_file, tmp_path):
+    evidence = json.dumps(NETIFD)
+    if as_file:
+        path = tmp_path / "status.json"
+        path.write_text(evidence)
+        evidence = str(path)
+    result = subprocess.run([sys.executable, str(SPEC.origin),
+        "--uci-json", json.dumps(CLEAN), "--routes", ROUTE_CELLGW,
+        "--intended", "wwan0", "--netifd-json", evidence, "--json"],
+        text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["traffic_qualified"] is False
+
+
+def test_cli_malformed_netifd_json_is_input_error():
+    result = subprocess.run([sys.executable, str(SPEC.origin),
+        "--uci-json", json.dumps(CLEAN), "--routes", ROUTE_CELLGW,
+        "--intended", "wwan0", "--netifd-json", "{"],
+        text=True, capture_output=True)
+    assert result.returncode == 4
+    assert "netifd" in result.stderr

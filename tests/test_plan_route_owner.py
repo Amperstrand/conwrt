@@ -184,6 +184,16 @@ def test_repurposed_legacy_name_refused():
         planroc.plan(n, ZONE)
 
 
+def test_provisioner_apply_opt_in_routes_to_transaction_help_without_paid_work(tmp_path):
+    import subprocess
+    result = subprocess.run(["bash", str(ROOT / "tools/nadanada/nadanada-provision-lpac.sh"),
+                             "--route-owner-apply", "--help"],
+                            cwd=tmp_path, text=True, capture_output=True)
+    assert result.returncode == 0
+    assert "--ack-exclusive-uci" in result.stdout
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_provisioner_route_plan_is_offline_and_needs_no_activation_code(tmp_path):
     import json
     import subprocess
