@@ -672,14 +672,14 @@ class TestInstallSysupgrade(TestCase):
             os.unlink(tmp_path)
 
     @patch("flash.oem_handlers.subprocess.run", return_value=_mock_run())
-    def test_the_image_upload_names_no_host(self, mock_run):
-        """Pins conwrt#1086: the image is copied on the host, not uploaded.
+    def test_the_image_upload_names_the_unit(self, mock_run):
+        """The image is uploaded to the unit, not copied on the host (conwrt#1086).
 
-        `scp_cmd` leaves the destination to the caller, and this one is a
-        bare path. scp copies the image from one place on the host to another
-        and exits 0, and the install then tells the unit to flash a file
-        nothing has put there.
+        `scp_cmd` leaves the destination to the caller. A bare path makes scp
+        copy the image from one place on the host to another and exit 0, and
+        the install then tells the unit to flash a file nothing has put there.
         """
+        unit = "192.168.1.1"
         with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
             f.write(b"\x00" * 1024)
             tmp_path = f.name
@@ -687,9 +687,9 @@ class TestInstallSysupgrade(TestCase):
             ctx = MagicMock()
             ctx.image_path = tmp_path
             ctx.ssh_key_path = ""
-            self.assertTrue(install_sysupgrade(ctx, "192.168.1.1"))
+            self.assertTrue(install_sysupgrade(ctx, unit))
             upload = mock_run.call_args_list[0].args[0]
-            self.assertEqual(upload[-2:], [tmp_path, "/tmp/" + os.path.basename(tmp_path)])
+            self.assertEqual(upload[-2:], [tmp_path, f"root@{unit}:/tmp/" + os.path.basename(tmp_path)])
         finally:
             os.unlink(tmp_path)
 
@@ -862,14 +862,14 @@ class TestInstallMtdWrite(TestCase):
             self.assertEqual(mock_run.call_args.kwargs["timeout"], 120)
 
     @patch("flash.oem_handlers.subprocess.run", return_value=_mock_run())
-    def test_both_uploads_name_no_host(self, mock_run):
-        """Pins conwrt#1086: the loader and the image are copied on the host, not uploaded.
+    def test_both_uploads_name_the_unit(self, mock_run):
+        """The loader and the image are uploaded to the unit, not copied on the host (conwrt#1086).
 
-        `scp_cmd` leaves the destination to the caller, and both here are
-        bare paths. scp copies each file from one place on the host to
-        another and exits 0. The unit is then told to write files that
-        nothing has put there.
+        `scp_cmd` leaves the destination to the caller. Bare paths make scp
+        copy each file from one place on the host to another and exit 0. The
+        unit is then told to write files that nothing has put there.
         """
+        unit = "192.168.1.1"
         with tempfile.TemporaryDirectory() as tmpdir:
             sysupgrade = os.path.join(tmpdir, "sysupgrade.bin")
             loader = os.path.join(tmpdir, "loader.bin")
@@ -880,9 +880,10 @@ class TestInstallMtdWrite(TestCase):
             ctx = MagicMock()
             ctx.image_path = sysupgrade
             ctx.ssh_key_path = ""
-            self.assertTrue(install_mtd_write(ctx, "192.168.1.1"))
+            self.assertTrue(install_mtd_write(ctx, unit))
         uploads = [call.args[0][-2:] for call in mock_run.call_args_list[:2]]
-        self.assertEqual(uploads, [[loader, "/tmp/loader.bin"], [sysupgrade, "/tmp/sysupgrade.bin"]])
+        self.assertEqual(uploads, [[loader, f"root@{unit}:/tmp/loader.bin"],
+                                   [sysupgrade, f"root@{unit}:/tmp/sysupgrade.bin"]])
 
 
 class TestOemHttpStateTransitions(TestCase):
