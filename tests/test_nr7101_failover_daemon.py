@@ -95,7 +95,8 @@ while [ $# -gt 0 ]; do
 done
 f="$STUB/ping.$dev.$target"
 [ -f "$f" ] || f="$STUB/ping.$dev"
-[ -f "$f" ] || exit 1
+[ -f "$f" ] || { printf '%s\n' "$dev $target" >> "$STUB/ping.invocations"; exit 1; }
+printf '%s\n' "$dev $target" >> "$STUB/ping.invocations"
 exit "$(cat "$f")"
 """
 
@@ -153,6 +154,7 @@ def _harness(tmp_path: pathlib.Path) -> dict:
 
     return {
         "env": env, "stub": stub, "db": db, "uci": uci,
+        "set": lambda k, v: uci("set", f"{k}={v}"),
         "value": lambda k: subprocess.run(
             [str(stub / "uci"), "-q", "get", k], env=env,
             capture_output=True, text=True,
@@ -360,3 +362,76 @@ def test_reach_probe_source_is_the_leg_device_not_the_main_table(tmp_path):
         "the reach target must come from the leg's own netifd route"
     )
     assert 'ping -c "$COUNT" -W 2 -I "$_dev" "$_gw"' in script
+
+
+# --- point-to-point legs: reach is UNDEFINED, not a ping to 0.0.0.0 ---------
+
+P2P_NEXTHOP = "0.0.0.0"
+
+
+def test_p2p_leg_with_no_first_hop_is_never_probed_at_0_0_0_0(tmp_path):
+    """Measured live 2026-12-10 on the bench unit:
+        default dev wwand0 proto static scope link metric 30   (no `via`)
+        ubus network.interface.wwan0 -> route[0].nexthop 0.0.0.0
+
+    wwand0 is a point-to-point bearer, so it has no first hop. Before this test
+    the daemon used the nexthop verbatim and issued `ping -I wwand0 0.0.0.0`;
+    a "reach" verdict on that is meaningless either way. Reach must be reported
+    as undefined — and a p2p leg that DOES carry packets must still be selected
+    at the net level.
+    """
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=True,
+         gateway=P2P_NEXTHOP)
+
+    res = _run(h, "--status")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    line = [l for l in res.stdout.splitlines() if l.startswith("leg=wwan0 ")][0]
+    assert "up=yes" in line, line
+    assert "healthy=yes" in line, line
+    assert "reach=no" in line, (
+        "a p2p leg has no first hop; reach must be undefined, not a probe at "
+        f"0.0.0.0. Got: {line}"
+    )
+    invocations = (h["stub"] / "ping.invocations").read_text().splitlines()
+    for dev, target in (l.split() for l in invocations):
+        assert not (dev == "wwand0" and target == P2P_NEXTHOP), (
+            "the daemon issued a reach probe at the unspecified address: "
+            f"{invocations}"
+        )
+
+
+def test_p2p_reach_leg_is_not_selected_as_a_degraded_reach_winner(tmp_path):
+    """A `reach` selection is only legitimate when a real first hop answered.
+    A p2p leg whose net probe fails must not be promoted to `mode=reach` on the
+    strength of a probe that never had a destination."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False,
+         gateway=P2P_NEXTHOP)
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan"
+    assert h["calls"]() == []
+
+
+def test_status_says_why_a_selected_p2p_leg_has_no_reach(tmp_path):
+    """The degraded state must be legible: an operator reading --status on this
+    unit needs to know `reach=no` means "no first hop", not "gateway down".
+    The default harness config already declares both legs and selects `wwan`;
+    here the p2p leg is the SELECTED one and still up."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=True,
+         gateway=P2P_NEXTHOP)
+    h["set"](f"pbr.{POLICY}.interface", "wwan0")
+
+    res = _run(h, "--status")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "selected=wwan0" in res.stdout, res.stdout
+    assert "reach-undefined-p2p" in res.stdout, res.stdout

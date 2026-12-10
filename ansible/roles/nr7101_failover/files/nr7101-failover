@@ -86,17 +86,31 @@ leg_up() {
 		| jsonfilter -e '@.up' 2>/dev/null | grep -qx 'true'
 }
 
-# The leg's own default gateway, straight from netifd. This is the first hop;
+# A leg's default gateway, straight from netifd. This is the first hop;
 # it is not the internet, and on this unit the difference is the whole point.
+#
+# It can legitimately be ABSENT. A point-to-point uplink (wwand0, and the ECM
+# usb0 before it) installs a scope-link default with no `via`, and netifd then
+# reports the nexthop as 0.0.0.0. That is not a gateway: pinging it is pinging
+# an unspecified address. Reach is undefined for such a leg, and the probe has
+# to say so rather than manufacture a target.
 leg_gateway() {
 	_gw="$REACH_TARGET"
 	[ -n "$_gw" ] || _gw="$(ubus call "network.interface.$1" status 2>/dev/null \
 		| jsonfilter -e '@.route[0].nexthop' 2>/dev/null)"
+	case "$_gw" in
+		""|0.0.0.0|::) _gw="" ;;
+	esac
 	printf '%s' "$_gw"
 }
 
 # REACH — netifd has the leg up, packets leave by ITS device, and its own
 # gateway answers. Proves the L2/L3 path, says nothing about the internet.
+#
+# A p2p leg has no first hop to ask, so reach is UNDEFINED and this returns
+# "not reachable": the leg can still be selected at the net level (see pick),
+# but it is never recorded as a degraded `reach` winner on the strength of a
+# probe that had no destination.
 leg_reachable() {
 	leg_up "$1" || return 1
 	_dev="$(l3_device "$1")"
@@ -183,6 +197,14 @@ status() {
 		say "leg=$_leg device=$(l3_device "$_leg") up=$_up reach=$_r healthy=$_h"
 	done
 	say "selected=$(current)"
+	_selected="$(current)"
+	for _leg in $LEGS; do
+		if [ "$_leg" = "$_selected" ] && [ -z "$(leg_gateway "$_leg")" ] \
+				&& [ "$(ubus call "network.interface.$_leg" status 2>/dev/null \
+					| jsonfilter -e '@.up' 2>/dev/null)" = true ]; then
+			say "note=reach-undefined-p2p (${_leg}: selected leg is up with no first hop)"
+		fi
+	done
 	if [ -f "$STATE" ]; then
 		say "state=$(tr '\n' ' ' < "$STATE" 2>/dev/null)"
 		_m="$(sed -n 's/^mode=//p' "$STATE" 2>/dev/null)"

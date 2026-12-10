@@ -36,11 +36,37 @@ The role therefore ships `/usr/bin/nr7101-failover`:
 
 - probes **through** each declared leg (`ping -I <device>`), because a probe
   that does not leave by the leg under test proves nothing;
-- requires BOTH netifd `up` and a successful through-leg probe;
+- requires netifd `up` for any selection, and a successful through-leg probe;
 - rewrites `pbr.<policy>.interface` **and** `pbr.config.uplink_interface` only
   when the winner changes, then reloads pbr;
 - when no eligible leg is healthy, leaves the selection alone and logs it. It
   does not move traffic onto a dead leg to make the service look green.
+
+## Reach is undefined on a point-to-point leg
+
+The two probe levels are not interchangeable, and one of them does not always
+exist. `wwand0` (and the ECM `usb0` before it) is a **point-to-point** bearer:
+it installs a scope-link default with no `via`, and netifd reports
+
+```
+default dev wwand0 proto static scope link metric 30
+ubus network.interface.wwan0 -> route[0].nexthop = 0.0.0.0
+```
+
+There is no first hop to ask, so **reach is undefined** for that leg. The daemon
+treats an empty or unspecified (`0.0.0.0` / `::`) nexthop as "no gateway" and
+never probes it — pinging the unspecified address is not a reach test. The leg
+can still be selected at the **net** level, and `--status` says why when the
+selected leg is in this state:
+
+```
+leg=wwan0 device=wwand0 up=yes reach=no healthy=yes
+note=reach-undefined-p2p (wwan0: selected leg is up with no first hop)
+```
+
+A `mode=reach` selection is therefore only ever recorded when a real first hop
+answered. Do not "fix" `reach=no` on a p2p leg by inventing a gateway: the leg
+is either carrying packets (net) or it is not.
 
 ## The policy
 
@@ -101,6 +127,9 @@ It refuses to run with fewer than two healthy legs. One leg proves nothing.
 | bare `wifi` destroys every vif | conwrt#1061; no interface at all | `test_role_never_calls_bare_wifi` |
 | `{"radio0": {}}` is an invalid ubus message | `Invalid argument`; API wants `{"device": "radio0"}` | `test_radio_recovery_uses_the_device_scoped_message` |
 | metered leg was in the LAN forwarding zone | live `firewall.@zone[1].network` listed `wwan0` | `test_metered_leg_is_removed_from_the_forwarding_zone` |
+| p2p leg probed at `0.0.0.0` as if it were a gateway | live `default dev wwand0 ... scope link`; netifd nexthop `0.0.0.0` | `test_p2p_leg_with_no_first_hop_is_never_probed_at_0_0_0_0` |
+| dynamic `include_role` made `--syntax-check` vacuous | `make failover-check` green, first converge died on an unparseable `raw` block | `test_role_task_arguments_actually_parse` |
+| `uci set` on a never-converged unit: `Entry not found` | uci does not create `/etc/config/<name>` | `test_playbook_declares_the_role_statically_so_syntax_check_parses_it` |
 
 ## Known limits
 
