@@ -35,8 +35,9 @@ Cold fresh-context review returned CHANGES_REQUESTED (model metadata only
 2. Deadline expiry can race synchronous rollback against watchdog rollback.
 3. Single immediate netifd sample can reject legitimate asynchronous convergence.
 
-These findings are NOT fixed. A tested unconditional LocalBackend refusal
-contains them while preserving the prototype for further offline development.
+The original milestone did NOT fix these findings. The continuation below
+addresses ordinary process-group lifetime, single rollback ownership and bounded
+convergence offline. The unconditional LocalBackend refusal remains in place.
 Two earlier review/diagnosis workers failed with model output truncation;
 no approvals were inferred from those runs.
 
@@ -53,3 +54,61 @@ Python-on-target availability is an additional deployment prerequisite.
 The existing PR head branch is `fix/nr7101-route-owner-1082`. Renaming a GitHub
 PR head can close/disrupt its PR; this milestone retains it. Manager must handle
 any `pr/` namespace transition without replacing PR #1093.
+
+## Single-owner continuation (offline only)
+
+The detached owner now executes mutation argv itself, kills the entire command
+process group on timeout/caller EOF (including descendants ignoring SIGTERM),
+reaps the leader and waits until remaining group members are non-running before
+restoration. A successful leader cannot leave a delayed-writing descendant.
+The same owner holds a config-directory advisory lock through the final rollback
+reload. Explicit recovery joins that owner via socket half-close; it never runs
+another restoration in the caller. Deadline and EOF share one rollback path.
+Netifd proof now polls at 50 ms intervals for at most 10 seconds, capped by the
+transaction deadline; exhausted convergence restores both configs.
+
+New real-process sandbox tests exercise caller SIGKILL, timeout, successful
+leader/orphan child, ignored TERM, concurrent owner refusal during restoration,
+explicit recovery racing deadline recovery, command timeout, transient convergence
+and persistent nonconvergence. No hardware, UCI, network or firmware operations
+were performed. The live-backend refusal test remains unchanged and passing.
+
+### Limits / next gate
+
+This is NOT live qualification. Children escaping their process group (setsid),
+owner SIGKILL, power loss, uninterruptible kernel tasks and daemon-side work after
+ubus returns are not contained by this prototype. If a killed group remains
+running, recovery deliberately keeps the lock and waits rather than restoring
+under a live writer; this pathological path is not a bounded completion promise.
+File I/O, socket output capacity and owner death also need independent review.
+The advisory lock excludes only this implementation, not outside UCI writers.
+The full target transaction remains mechanically refused; real staged-UCI/ubus
+semantics and restoration runtime convergence remain unproven. No cross-family
+review claim. Next: independent cold review before any manager-authorized isolated
+OpenWrt qualification; no live enablement in this milestone.
+
+### Actual commands and output
+
+All commands ran in the existing PR worktree. Full RED and broad output is in
+`ROUTE-OWNER-LIFETIME-TEST-OUTPUT.txt` (local usernames/paths normalized).
+
+```text
+python3 -m pytest tests/test_route_owner_lifetime.py -q
+7 failed in the pre-implementation RED run (see full output).
+python3 -m pytest tests/test_route_owner_lifetime.py tests/test_route_owner_transaction.py tests/test_plan_route_owner.py tests/test_route_ownership_check.py -q
+........................................................................ [ 64%]
+........................................                                 [100%]
+112 passed in 17.34s
+
+python3 -m pytest tests/test_route_owner_lifetime.py tests/test_route_owner_transaction.py tests/test_plan_route_owner.py tests/test_route_ownership_check.py tests/test_wwand_doctor.py tests/test_nadanada_tools.py tests/test_wwand_window.py -q
+1 failed, 253 passed in 115.75s (0:01:55)
+```
+
+The broad run preceded the final recovery-response bookkeeping/comment adjustment;
+the focused run above tested the final code. The sole broad failure is the same
+inherited BusyBox doctor assertion documented above; that test was not changed.
+`git diff --check` exited 0 without output.
+`python3 -m ruff check tools/nadanada/route-owner-transaction.py tests/test_route_owner_lifetime.py`
+failed: `No module named ruff`; no ruff/uv/pyright executable is on this shell's PATH.
+Full repository suite, CI and hardware gates are not claimed.
+

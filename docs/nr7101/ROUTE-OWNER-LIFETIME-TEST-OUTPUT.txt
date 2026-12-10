@@ -1,0 +1,394 @@
+
+$ python3 -m pytest tests/test_route_owner_lifetime.py -q
+FFFFFFF                                                                  [100%]
+=================================== FAILURES ===================================
+_______ test_mutation_descendants_cannot_write_after_restoration[death] ________
+
+mod = <module 'lifetime_transaction' from '<worktree>/tools/nadanada/route-owner-transaction.py'>
+tmp_path = PosixPath('<home>/.tmp/pytest-of-user/pytest-2571/test_mutation_descendants_cann0')
+cancel = 'death'
+
+    @pytest.mark.parametrize('cancel', ['death', 'timeout'])
+    def test_mutation_descendants_cannot_write_after_restoration(mod, tmp_path, cancel):
+        b, backup, config = sandbox(mod, tmp_path)
+        ready = tmp_path / 'ready'
+        late = tmp_path / 'late'
+        # The grandchild ignores TERM and attempts a delayed write after rollback.
+        code = ("import os,time,signal; from pathlib import Path; "
+                "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                f"Path({str(ready)!r}).touch(); "
+                "pid=os.fork(); time.sleep(.8); "
+                f"Path({str(late)!r}).write_text('orphan'); "
+                f"Path({str(config / 'network')!r}).write_text('late'); time.sleep(.1)")
+        caller = os.fork()
+        if caller == 0:
+            try:
+                b.arm(backup, .3 if cancel == 'timeout' else 3)
+                b.run([sys.executable, '-c', code])
+            except BaseException:
+                pass
+            finally:
+                os._exit(0)
+        try:
+            wait_for(ready.exists)
+            if cancel == 'death':
+                os.kill(caller, signal.SIGKILL)
+            os.waitpid(caller, 0)
+>           wait_for((backup / 'watchdog-result.txt').exists)
+
+tests/test_route_owner_lifetime.py:77: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+predicate = <bound method Path.exists of PosixPath('<home>/.tmp/pytest-of-user/pytest-2571/test_mutation_descendants_cann0/backup/watchdog-result.txt')>
+seconds = 4
+
+    def wait_for(predicate, seconds=4):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if predicate():
+                return
+            time.sleep(.01)
+>       assert predicate(), 'bounded wait expired'
+E       AssertionError: bounded wait expired
+E       assert False
+E        +  where False = exists()
+
+tests/test_route_owner_lifetime.py:30: AssertionError
+______ test_mutation_descendants_cannot_write_after_restoration[timeout] _______
+
+mod = <module 'lifetime_transaction' from '<worktree>/tools/nadanada/route-owner-transaction.py'>
+tmp_path = PosixPath('<home>/.tmp/pytest-of-user/pytest-2571/test_mutation_descendants_cann1')
+cancel = 'timeout'
+
+    @pytest.mark.parametrize('cancel', ['death', 'timeout'])
+    def test_mutation_descendants_cannot_write_after_restoration(mod, tmp_path, cancel):
+        b, backup, config = sandbox(mod, tmp_path)
+        ready = tmp_path / 'ready'
+        late = tmp_path / 'late'
+        # The grandchild ignores TERM and attempts a delayed write after rollback.
+        code = ("import os,time,signal; from pathlib import Path; "
+                "signal.signal(signal.SIGTERM,signal.SIG_IGN); "
+                f"Path({str(ready)!r}).touch(); "
+                "pid=os.fork(); time.sleep(.8); "
+                f"Path({str(late)!r}).write_text('orphan'); "
+                f"Path({str(config / 'network')!r}).write_text('late'); time.sleep(.1)")
+        caller = os.fork()
+        if caller == 0:
+            try:
+                b.arm(backup, .3 if cancel == 'timeout' else 3)
+                b.run([sys.executable, '-c', code])
+            except BaseException:
+                pass
+            finally:
+                os._exit(0)
+        try:
+            wait_for(ready.exists)
+            if cancel == 'death':
+                os.kill(caller, signal.SIGKILL)
+            os.waitpid(caller, 0)
+>           wait_for((backup / 'watchdog-result.txt').exists)
+
+tests/test_route_owner_lifetime.py:77: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+predicate = <bound method Path.exists of PosixPath('<home>/.tmp/pytest-of-user/pytest-2571/test_mutation_descendants_cann1/backup/watchdog-result.txt')>
+seconds = 4
+
+    def wait_for(predicate, seconds=4):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if predicate():
+                return
+            time.sleep(.01)
+>       assert predicate(), 'bounded wait expired'
+E       AssertionError: bounded wait expired
+E       assert False
+E        +  where False = exists()
+
+tests/test_route_owner_lifetime.py:30: AssertionError
+_______ test_single_owner_lock_covers_restore_and_concurrent_invocations _______
+
+mod = <module 'lifetime_transaction' from '<worktree>/tools/nadanada/route-owner-transaction.py'>
+tmp_path = PosixPath('<home>/.tmp/pytest-of-user/pytest-2571/test_single_owner_lock_covers_0')
+
+    def test_single_owner_lock_covers_restore_and_concurrent_invocations(mod, tmp_path):
+        b, backup, config = sandbox(mod, tmp_path)
+        b.arm(backup, .1)
+>       wait_for((tmp_path / 'restores').exists)
+
+tests/test_route_owner_lifetime.py:93: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+predicate = <bound method Path.exists of PosixPath('<home>/.tmp/pytest-of-user/pytest-2571/test_single_owner_lock_covers_0/restores')>
+seconds = 4
+
+    def wait_for(predicate, seconds=4):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if predicate():
+                return
+            time.sleep(.01)
+>       assert predicate(), 'bounded wait expired'
+E       AssertionError: bounded wait expired
+E       assert False
+E        +  where False = exists()
+
+tests/test_route_owner_lifetime.py:30: AssertionError
+______________ test_deadline_and_explicit_recovery_do_not_compete ______________
+
+mod = <module 'lifetime_transaction' from '<worktree>/tools/nadanada/route-owner-transaction.py'>
+tmp_path = PosixPath('<home>/.tmp/pytest-of-user/pytest-2571/test_deadline_and_explicit_rec0')
+
+    def test_deadline_and_explicit_recovery_do_not_compete(mod, tmp_path):
+        b, backup, _ = sandbox(mod, tmp_path)
+        b.arm(backup, .1)
+>       wait_for((tmp_path / 'restores').exists)
+
+tests/test_route_owner_lifetime.py:104: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+predicate = <bound method Path.exists of PosixPath('<home>/.tmp/pytest-of-user/pytest-2571/test_deadline_and_explicit_rec0/restores')>
+seconds = 4
+
+    def wait_for(predicate, seconds=4):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if predicate():
+                return
+            time.sleep(.01)
+>       assert predicate(), 'bounded wait expired'
+E       AssertionError: bounded wait expired
+E       assert False
+E        +  where False = exists()
+
+tests/test_route_owner_lifetime.py:30: AssertionError
+____________ test_command_timeout_terminates_process_before_return _____________
+
+mod = <module 'lifetime_transaction' from '<worktree>/tools/nadanada/route-owner-transaction.py'>
+tmp_path = PosixPath('<home>/.tmp/pytest-of-user/pytest-2571/test_command_timeout_terminate0')
+
+    def test_command_timeout_terminates_process_before_return(mod, tmp_path):
+        b, backup, _ = sandbox(mod, tmp_path)
+        mod.COMMAND_TIMEOUT = .1
+        b.arm(backup, 2)
+        late = tmp_path / 'late'
+        with pytest.raises((mod.TransactionError, subprocess.TimeoutExpired, TimeoutError)):
+            b.run([sys.executable, '-c', f'import time; from pathlib import Path; time.sleep(.4); Path({str(late)!r}).touch()'])
+>       b.recover()
+        ^^^^^^^^^
+E       AttributeError: 'Sandbox' object has no attribute 'recover'
+
+tests/test_route_owner_lifetime.py:118: AttributeError
+________________ test_runtime_converges_after_transient_samples ________________
+
+backend = <test_route_owner_transaction.Backend object at 0x762aedfe2d50>
+backup_dir = PosixPath('<home>/.tmp/pytest-of-user/pytest-2571/test_runtime_converges_after_t0/backup')
+proof = <function test_runtime_converges_after_transient_samples.<locals>.<lambda> at 0x762aede33600>
+deadline = 180
+
+    def transact(backend, backup_dir, *, proof=None, deadline=180):
+        # Cold review found orphan-command and dual-rollback races. Keep the
+        # prototype exercisable with test doubles, never executable on a target.
+        if isinstance(backend, LocalBackend):
+            raise TransactionError('live apply blocked: guardian command lifetime and rollback ownership unproven')
+        if not 1 <= deadline <= 600:
+            raise ValueError('deadline must be 1..600 seconds')
+        proof = proof or runtime_proof
+        if backend.changes():
+            raise ValueError('pending UCI edits; refusing all configs')
+        planner = load_sibling('plan-nr7101-route-owner.py')
+        before = backend.snapshot()
+        network, firewall = before
+        zone, members = planner.wan_zone(firewall)
+        plan = planner.plan(network, members)
+        if plan['clean']:
+            problems = proof(backend.status())
+            if problems:
+                raise ValueError('runtime evidence failed: ' + '; '.join(problems))
+            return {'status': 'unchanged', 'deployment_qualified': False}
+        commands = [shlex.split(line)[1:] for line in planner.render_commands(plan, zone)]
+        if len(commands) > MAX_OPERATIONS:
+            raise ValueError('operation budget exceeded')
+        expected_network, expected_firewall = copy.deepcopy(before)
+        for name in plan['delete']:
+            del expected_network[name]
+        for section, option, value in plan['set']:
+            expected_network[section][option] = value
+        if plan['zone_remove']:
+            expected_firewall[zone]['network'] = [n for n in members if n not in plan['zone_remove']]
+        original = backup_configs(backend, backup_dir)
+        disarm = backend.arm(Path(backup_dir), deadline)
+        # Before mutation a refusal must NOT overwrite newly arrived operator edits.
+        try:
+            if backend.changes() or backend.snapshot() != before or any(
+                    backend.read_config(n) != original[n] for n in CONFIGS):
+                raise ValueError('configuration changed before mutation')
+        except BaseException:
+            disarm()
+            raise
+        try:
+            for command in commands:
+                if command[0] == 'commit' and backend.snapshot() != (expected_network, expected_firewall):
+                    raise ValueError('staged configuration readback mismatch')
+                backend.command(command)
+            if backend.changes() or backend.snapshot() != (expected_network, expected_firewall):
+                raise ValueError('committed configuration readback mismatch')
+            backend.reload()
+            problems = proof(backend.status())
+            if problems:
+>               raise ValueError('runtime evidence failed: ' + '; '.join(problems))
+E               ValueError: runtime evidence failed: not ready
+
+tools/nadanada/route-owner-transaction.py:154: ValueError
+
+The above exception was the direct cause of the following exception:
+
+mod = <module 'lifetime_transaction' from '<worktree>/tools/nadanada/route-owner-transaction.py'>
+tmp_path = PosixPath('<home>/.tmp/pytest-of-user/pytest-2571/test_runtime_converges_after_t0')
+
+    def test_runtime_converges_after_transient_samples(mod, tmp_path):
+        b = Backend()
+        samples = iter([['not ready'], ['still pending'], []])
+>       assert run(mod, b, tmp_path, proof=lambda _: next(samples))['status'] == 'applied'
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_route_owner_lifetime.py:126: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/test_route_owner_transaction.py:63: in run
+    return mod.transact(backend, tmp_path / 'backup', proof=kw.pop('proof', lambda status: []), **kw)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+backend = <test_route_owner_transaction.Backend object at 0x762aedfe2d50>
+backup_dir = PosixPath('<home>/.tmp/pytest-of-user/pytest-2571/test_runtime_converges_after_t0/backup')
+proof = <function test_runtime_converges_after_transient_samples.<locals>.<lambda> at 0x762aede33600>
+deadline = 180
+
+    def transact(backend, backup_dir, *, proof=None, deadline=180):
+        # Cold review found orphan-command and dual-rollback races. Keep the
+        # prototype exercisable with test doubles, never executable on a target.
+        if isinstance(backend, LocalBackend):
+            raise TransactionError('live apply blocked: guardian command lifetime and rollback ownership unproven')
+        if not 1 <= deadline <= 600:
+            raise ValueError('deadline must be 1..600 seconds')
+        proof = proof or runtime_proof
+        if backend.changes():
+            raise ValueError('pending UCI edits; refusing all configs')
+        planner = load_sibling('plan-nr7101-route-owner.py')
+        before = backend.snapshot()
+        network, firewall = before
+        zone, members = planner.wan_zone(firewall)
+        plan = planner.plan(network, members)
+        if plan['clean']:
+            problems = proof(backend.status())
+            if problems:
+                raise ValueError('runtime evidence failed: ' + '; '.join(problems))
+            return {'status': 'unchanged', 'deployment_qualified': False}
+        commands = [shlex.split(line)[1:] for line in planner.render_commands(plan, zone)]
+        if len(commands) > MAX_OPERATIONS:
+            raise ValueError('operation budget exceeded')
+        expected_network, expected_firewall = copy.deepcopy(before)
+        for name in plan['delete']:
+            del expected_network[name]
+        for section, option, value in plan['set']:
+            expected_network[section][option] = value
+        if plan['zone_remove']:
+            expected_firewall[zone]['network'] = [n for n in members if n not in plan['zone_remove']]
+        original = backup_configs(backend, backup_dir)
+        disarm = backend.arm(Path(backup_dir), deadline)
+        # Before mutation a refusal must NOT overwrite newly arrived operator edits.
+        try:
+            if backend.changes() or backend.snapshot() != before or any(
+                    backend.read_config(n) != original[n] for n in CONFIGS):
+                raise ValueError('configuration changed before mutation')
+        except BaseException:
+            disarm()
+            raise
+        try:
+            for command in commands:
+                if command[0] == 'commit' and backend.snapshot() != (expected_network, expected_firewall):
+                    raise ValueError('staged configuration readback mismatch')
+                backend.command(command)
+            if backend.changes() or backend.snapshot() != (expected_network, expected_firewall):
+                raise ValueError('committed configuration readback mismatch')
+            backend.reload()
+            problems = proof(backend.status())
+            if problems:
+                raise ValueError('runtime evidence failed: ' + '; '.join(problems))
+            disarm()
+        except BaseException as exc:
+            try:
+                # The watchdog still owns recovery if the caller dies here.
+                if hasattr(backend, 'expires'):
+                    backend.expires = None
+                rollback(backend, backup_dir)
+            except Exception as rollback_exc:
+                raise TransactionError(f'apply failed: {exc}; ROLLBACK FAILED: {rollback_exc}; watchdog remains armed') from exc
+            disarm()
+>           raise TransactionError(f'apply failed: {exc}; both configs restored') from exc
+E           lifetime_transaction.TransactionError: apply failed: runtime evidence failed: not ready; both configs restored
+
+tools/nadanada/route-owner-transaction.py:165: TransactionError
+_________________ test_nonconvergence_is_bounded_and_restored __________________
+
+mod = <module 'lifetime_transaction' from '<worktree>/tools/nadanada/route-owner-transaction.py'>
+tmp_path = PosixPath('<home>/.tmp/pytest-of-user/pytest-2571/test_nonconvergence_is_bounded0')
+
+    def test_nonconvergence_is_bounded_and_restored(mod, tmp_path):
+        b = Backend()
+        count = []
+        start = time.monotonic()
+        with pytest.raises(mod.TransactionError, match='evidence|convergence'):
+            run(mod, b, tmp_path, deadline=1, proof=lambda _: count.append(1) or ['no owner'])
+>       assert 2 <= len(count) <= 100
+E       assert 2 <= 1
+E        +  where 1 = len([1])
+
+tests/test_route_owner_lifetime.py:135: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_route_owner_lifetime.py::test_mutation_descendants_cannot_write_after_restoration[death]
+FAILED tests/test_route_owner_lifetime.py::test_mutation_descendants_cannot_write_after_restoration[timeout]
+FAILED tests/test_route_owner_lifetime.py::test_single_owner_lock_covers_restore_and_concurrent_invocations
+FAILED tests/test_route_owner_lifetime.py::test_deadline_and_explicit_recovery_do_not_compete
+FAILED tests/test_route_owner_lifetime.py::test_command_timeout_terminates_process_before_return
+FAILED tests/test_route_owner_lifetime.py::test_runtime_converges_after_transient_samples
+FAILED tests/test_route_owner_lifetime.py::test_nonconvergence_is_bounded_and_restored
+7 failed in 17.48s
+
+$ python3 -m pytest tests/test_route_owner_lifetime.py tests/test_route_owner_transaction.py tests/test_plan_route_owner.py tests/test_route_ownership_check.py tests/test_wwand_doctor.py tests/test_nadanada_tools.py tests/test_wwand_window.py -q
+........................................................................ [ 28%]
+........................................................................ [ 56%]
+............F........................................................... [ 85%]
+......................................                                   [100%]
+=================================== FAILURES ===================================
+__ test_under_busybox_ash_what_does_not_read_an_applet_is_said_as_under_dash ___
+
+unit = Unit(env={'SHELL': '/bin/bash', 'HERMES_MEDIA_TRUST_RECENT_FILES': '1', 'DISCORD_REACTIONS': 'true', 'QT_ACCESSIBILITY...h('<home>/.tmp/pytest-of-user/pytest-2574/test_under_busybox_ash_what_do0/state'), shell=['busybox', 'sh'])
+
+    @pytest.mark.skipif(not shutil.which("busybox"), reason="busybox is not installed")
+    def test_under_busybox_ash_what_does_not_read_an_applet_is_said_as_under_dash(unit):
+        unit.env["TZ"] = "UTC0"  # the date applet is the host's there: POSIX form, no zone tables needed
+        dash = unit.run()
+        assert dash.returncode == 0, dash.stdout
+        unit.shell = ["busybox", "sh"]
+        (unit.stubs / "calls").unlink()
+        ash = unit.run()
+        # The host's `ip` has no wwand0 and the host's logread has no syslog buffer.
+>       assert lines_of(ash, "FAIL") == [
+            "no IPv4 address on wwand0: the context is CONNECTED and the address did not arrive. /tmp/fake-etc-init.d/wwand restart asks for it again",
+            "no default route through wwand0: the context is up and nothing leaves the unit. /tmp/fake-etc-init.d/wwand restart sets it again",
+        ]
+E       AssertionError: assert [] == ['no IPv4 add...ets it again']
+E         
+E         Right contains 2 more items, first extra item: 'no IPv4 address on wwand0: the context is CONNECTED and the address did not arrive. /tmp/fake-etc-init.d/wwand restart asks for it again'
+E         Use -v to get more diff
+
+tests/test_wwand_doctor.py:1153: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_wwand_doctor.py::test_under_busybox_ash_what_does_not_read_an_applet_is_said_as_under_dash
+1 failed, 253 passed in 115.75s (0:01:55)
+
+$ python3 -m pytest tests/test_route_owner_lifetime.py tests/test_route_owner_transaction.py tests/test_plan_route_owner.py tests/test_route_ownership_check.py -q
+........................................................................ [ 64%]
+........................................                                 [100%]
+112 passed in 17.34s

@@ -2,7 +2,7 @@
 """Opt-in LOCAL NR7101 transaction; offline-tested, NOT deployment-qualified.
 
 No SSH, paid provisioning, reboot, modem operation or firmware write. Requires
-Python on the target. Detached watchdog survives caller/SSH loss, not power loss.
+Python on the target. Detached owner survives caller/SSH loss, not power loss.
 Operator must exclude every other UCI writer for the entire transaction window.
 """
 from __future__ import annotations
@@ -16,6 +16,8 @@ import json
 import os
 from pathlib import Path
 import shlex
+import signal
+import select
 import socket
 import subprocess
 import sys
@@ -102,13 +104,14 @@ def runtime_proof(status):
 
 
 def transact(backend, backup_dir, *, proof=None, deadline=180):
-    # Cold review found orphan-command and dual-rollback races. Keep the
-    # prototype exercisable with test doubles, never executable on a target.
+    # Offline ownership regressions pass, but process-group escape, owner death
+    # and target UCI semantics are unqualified. Never enable live apply here.
     if isinstance(backend, LocalBackend):
         raise TransactionError('live apply blocked: guardian command lifetime and rollback ownership unproven')
     if not 1 <= deadline <= 600:
         raise ValueError('deadline must be 1..600 seconds')
     proof = proof or runtime_proof
+    expires = time.monotonic() + deadline
     if backend.changes():
         raise ValueError('pending UCI edits; refusing all configs')
     planner = load_sibling('plan-nr7101-route-owner.py')
@@ -117,9 +120,7 @@ def transact(backend, backup_dir, *, proof=None, deadline=180):
     zone, members = planner.wan_zone(firewall)
     plan = planner.plan(network, members)
     if plan['clean']:
-        problems = proof(backend.status())
-        if problems:
-            raise ValueError('runtime evidence failed: ' + '; '.join(problems))
+        converge(backend, proof, expires)
         return {'status': 'unchanged', 'deployment_qualified': False}
     commands = [shlex.split(line)[1:] for line in planner.render_commands(plan, zone)]
     if len(commands) > MAX_OPERATIONS:
@@ -149,21 +150,43 @@ def transact(backend, backup_dir, *, proof=None, deadline=180):
         if backend.changes() or backend.snapshot() != (expected_network, expected_firewall):
             raise ValueError('committed configuration readback mismatch')
         backend.reload()
-        problems = proof(backend.status())
-        if problems:
-            raise ValueError('runtime evidence failed: ' + '; '.join(problems))
+        converge(backend, proof, expires)
         disarm()
     except BaseException as exc:
         try:
-            # The watchdog still owns recovery if the caller dies here.
-            if hasattr(backend, 'expires'):
-                backend.expires = None
-            rollback(backend, backup_dir)
+            if hasattr(backend, 'recover'):
+                backend.recover()
+            else:
+                rollback(backend, backup_dir)
         except Exception as rollback_exc:
-            raise TransactionError(f'apply failed: {exc}; ROLLBACK FAILED: {rollback_exc}; watchdog remains armed') from exc
-        disarm()
+            raise TransactionError(f'apply failed: {exc}; ROLLBACK FAILED: {rollback_exc}; recovery unconfirmed') from exc
+        if not hasattr(backend, 'recover'):
+            disarm()
         raise TransactionError(f'apply failed: {exc}; both configs restored') from exc
     return {'status': 'applied', 'backup': str(backup_dir), 'deployment_qualified': False}
+
+
+def group_alive(pgid):
+    for path in Path('/proc').glob('[0-9]*/stat'):
+        try:
+            fields = path.read_text().rsplit(')', 1)[1].split()
+            if int(fields[2]) == pgid and fields[0] not in ('Z', 'X'):
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def converge(backend, proof, expires):
+    """Poll asynchronous netifd evidence within the transaction's total budget."""
+    end = min(expires, time.monotonic() + COMMAND_TIMEOUT)
+    while True:
+        problems = proof(backend.status())
+        if time.monotonic() >= end:
+            raise ValueError('runtime evidence convergence deadline expired')
+        if not problems:
+            return
+        time.sleep(min(0.05, max(0, end - time.monotonic())))
 
 
 class LocalBackend:
@@ -172,8 +195,15 @@ class LocalBackend:
         self.runner = runner or subprocess.run
         self.config_dir = Path(config_dir)
         self.expires = None
+        self.owner: socket.socket | None = None
+        self.owning = False
+        self.recovery_response = None
 
     def run(self, argv):
+        if self.owning and self.runner is subprocess.run:
+            return self._owned_command(argv, None, time.monotonic() + COMMAND_TIMEOUT)
+        if self.owner is not None:
+            return self.request({"op": "run", "argv": argv})
         if self.expires is not None and time.monotonic() >= self.expires:
             raise TimeoutError('transaction deadline expired')
         result = self.runner(argv, stdin=subprocess.DEVNULL, capture_output=True,
@@ -220,15 +250,49 @@ class LocalBackend:
     def status(self):
         return json.loads(self.run(['ubus', 'call', 'network.interface', 'dump']))
 
-    def arm(self, backup, seconds):
-        """Fork a detached guardian, ACK readiness before the first mutation.
+    def request(self, message):
+        assert self.owner is not None
+        self.owner.sendall(json.dumps(message).encode())
+        response = json.loads(self.owner.recv(1024 * 1024))
+        if 'error' in response:
+            raise TransactionError(response['error'])
+        if 'restored' in response:
+            self.recovery_response = response
+        if 'stdout' not in response:
+            raise TransactionError('owner recovered instead of accepting request')
+        return response['stdout']
 
-        Deadline recovery waits one command timeout so an in-flight child UCI
-        cannot commit *after* restoration. EOF also triggers recovery. This is
-        not reboot/power-loss protection; backups must be on persistent storage.
+    def recover(self):
+        # EOF requests recovery without unread data causing a socket reset.
+        assert self.owner is not None
+        try:
+            self.owner.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+        try:
+            response = self.recovery_response or json.loads(self.owner.recv(1024 * 1024))
+            if response.get('restored') is not True:
+                raise TransactionError(response.get('error', 'recovery not confirmed'))
+        finally:
+            self.owner.close()
+            self.owner = None
+            os.waitpid(self.owner_pid, 0)
+
+    def arm(self, backup, seconds):
+        """One detached owner holds the lock, runs children and restores.
+
+        EOF, explicit recovery and expiry take the SAME rollback path after
+        killing the active process group and reaping its leader. This is not
+        power-loss or owner-SIGKILL recovery.
         """
-        parent, child = socket.socketpair()
-        self.expires = time.monotonic() + seconds
+        lock = open(self.config_dir / '.route-owner.lock', 'a')
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            lock.close()
+            raise TransactionError('transaction lock busy') from exc
+        parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        expires = time.monotonic() + seconds
         pid = os.fork()
         if pid == 0:
             parent.close()
@@ -239,39 +303,96 @@ class LocalBackend:
                     os.dup2(null, fd)
                     if null > 2:
                         os.close(null)
-                child.settimeout(seconds)
-                child.sendall(b'R')
-                cancelled = False
-                try:
-                    cancelled = child.recv(1) == b'C' and time.monotonic() < self.expires
-                except (TimeoutError, OSError):
-                    pass
-                if cancelled:
-                    child.sendall(b'C')
-                else:
-                    time.sleep(COMMAND_TIMEOUT)
-                    self.expires = None
-                    try:
-                        rollback(self, backup)
-                        outcome = 'both configs restored; runtime recovery unproven'
-                    except Exception as exc:
-                        outcome = f'ROLLBACK FAILED: {exc}'
-                    private_write(backup / 'watchdog-result.txt', outcome.encode())
+                self._own(child, backup, expires)
             finally:
+                child.close()
+                lock.close()
                 os._exit(0)
         child.close()
-        parent.settimeout(COMMAND_TIMEOUT)
+        lock.close()  # owner retains the same locked open description
+        self.owner = parent
+        self.owner_pid = pid
         if parent.recv(1) != b'R':
-            raise TransactionError('watchdog readiness failed')
+            raise TransactionError('owner readiness failed')
 
         def disarm():
-            parent.sendall(b'C')
-            if parent.recv(1) != b'C':
-                raise TransactionError('watchdog did not confirm cancellation')
+            self.request({'op': 'disarm'})
             parent.close()
+            self.owner = None
             os.waitpid(pid, 0)
-            self.expires = None
         return disarm
+
+    def _own(self, channel, backup, expires):
+        def send(value):
+            try:
+                channel.sendall(json.dumps(value).encode())
+            except OSError:
+                pass
+
+        self.owning = True
+        channel.sendall(b'R')
+        while time.monotonic() < expires:
+            ready, _, _ = select.select([channel], [], [], max(0, expires - time.monotonic()))
+            if not ready:
+                break
+            data = channel.recv(1024 * 1024)
+            if not data:
+                break
+            message = json.loads(data)
+            if message['op'] == 'disarm':
+                if time.monotonic() >= expires:
+                    break
+                send({'stdout': ''})
+                return
+            if message['op'] != 'run':
+                break
+            try:
+                output = self._owned_command(message['argv'], channel, expires)
+            except Exception as exc:
+                send({'error': str(exc)})
+                break
+            send({'stdout': output})
+        try:
+            rollback(self, backup)
+            outcome = 'both configs restored; runtime recovery unproven'
+            response = {'restored': True}
+        except Exception as exc:
+            outcome = f'ROLLBACK FAILED: {exc}'
+            response = {'error': outcome}
+        private_write(backup / 'watchdog-result.txt', outcome.encode())
+        send(response)
+
+    def _owned_command(self, argv, channel, expires):
+        # Files avoid pipe-buffer deadlocks without a reader thread.
+        import tempfile
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out,
+                                    stderr=err, start_new_session=True)
+            end = min(expires, time.monotonic() + COMMAND_TIMEOUT)
+            try:
+                while proc.poll() is None:
+                    if time.monotonic() >= end:
+                        raise TimeoutError('command/transaction deadline expired')
+                    if channel is None:
+                        time.sleep(.02)
+                    elif select.select([channel], [], [], min(.02, max(0, end - time.monotonic())))[0]:
+                        raise TransactionError('caller cancelled or disconnected')
+            finally:
+                # Also kill descendants left behind by a successful leader.
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+                # killpg delivery is asynchronous. Do not restore until every
+                # member is dead (zombies cannot mutate); Linux-only prototype.
+                while group_alive(proc.pid):
+                    time.sleep(.01)
+            out.seek(0)
+            err.seek(0)
+            if proc.returncode:
+                raise TransactionError(f'command failed ({proc.returncode}): {err.read().decode()}')
+            return out.read().decode()
 
 
 def main(argv=None):
