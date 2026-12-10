@@ -61,10 +61,13 @@ Both are why the tool uses its own base chain instead of a LuCI rule.
    zone, writes them in router-clock time and re-renders daily (`sync`).
    That wiki recipe is for the old firewall. It is a nightly cron job,
    `0 0 * * * service system restart`, and it works by re-running `date -k`,
-   which reloads the kernel timezone the iptables time match used. On firewall4
-   it changes nothing: in openwrt/openwrt#9470 (open since 2022-03) reporters
-   found that `service system restart` and `date -k` leave a stale time rule as
-   it is, and `fw4 reload` fixes it. After a DST change, reload the firewall.
+   which reloads the kernel timezone the iptables time match used (18.06 and
+   19.07 ran that in `/etc/init.d/system`; since 21.02 the same line is
+   `hwclock -u --systz`). On firewall4 it changes nothing: in
+   openwrt/openwrt#9470 (open since 2022-03) reporters found that `service
+   system restart` leaves a stale time rule as it is (BusyBox `date` there
+   has no `-k`), and `fw4 reload` fixes it. After a DST change, reload the
+   firewall.
 
 ## Built-in option: a LuCI traffic rule with Time Restrictions
 
