@@ -1,19 +1,23 @@
-# PROGRESS — N2 nr7101 uplink failover (recovery run)
+# PROGRESS — N2 nr7101 uplink failover (second pass, 2026-12-10)
 
-Resume notes. Append one line per cluster.
-
-- 2026-12-10T17:50Z recovery start. Quota gate: ALLOW (cheap-gate exit 0).
-  Read-only state: branch `pr/nr7101-failover` local f03aa9bb == 1 ahead of
-  origin/master 47ac916a, 0 behind. Local is the rebase of remote 5fb404cf.
-  No hosted PR existed (fork branch yes, PR no). 4 modified files = prior run's
-  uncommitted salvage (playbook static role, defaults cellgw->wwan0, STA leg,
-  uci config-file creation, syntax tests). 49/49 tests pass; --syntax-check
-  exit 0 with the static role (the point of the change).
-- 2026-12-10 live unit (read-only): 192.168.1.1, NR7101, 25.12.4.
-  #1082 fix IS live: network.cellgw gone, wwan0.defaultroute='1', default route
-  is `default dev wwand0 proto static scope link metric 30` (p2p, NO via).
-  pbr STILL names cellgw: config.uplink_interface='cellgw',
-  policy.nr7101_lan.interface='cellgw'. /etc/config/nr7101_failover absent,
-  daemon not running. So the role has NOT converged with the new defaults.
-  Host-side backup from prior run: cache/scratch/nr7101/nr7101-pre-failover.tgz
-  (network/wireless/dhcp/pbr/firewall uci, 18:35Z).
+- 2026-12-10 quota gate ALLOW. Head verified 2b023a48 == fork remote; no
+  concurrent writer (only this session in ps); no ledger file in this worktree.
+- B4 RESOLVED: rollback tarball found at
+  ~/.hermes/profiles/manager/cache/scratch/nr7101/nr7101-pre-failover.tgz
+  sha256 b9887312...150d1d, 1937 B. 7 uci files, all non-empty, extracted +
+  inspected in scratch. Restore-into-place still UNTESTED (needs the unit).
+- B3 reproduced on the controller: old task prints "written", exit 0, with
+  fw4 rc=1. New nr7101-zone-guard: reload failure fails the task; commit is
+  decided by the config diff, reload by the LIVE ruleset (retry path);
+  --check-only read-back in the role after converge.
+- O2: leg_healthy now requires ip route get <target> oif <dev> == the leg's
+  device; status gains egress=own|other, p2p=yes|no; verify gate requires
+  own_path>=2 instead of reach>=2 (p2p reach is undefined, not failed).
+- B1/B2 bounded + pinned by tests (unlisted leg never probed/selected;
+  no-healthy-leg tears nothing down). No all-down behaviour added.
+- Tests: RED 27 failed/50 passed -> GREEN 79 passed; -k nr7101 303 passed,
+  2 skipped; make failover-check OK; shellcheck clean.
+- HEAD cea3de87 pushed to fork. REPORT.md + role README updated.
+- Remaining: restore-test tarball, sole-writer + mgd-channel check, converge
+  with allow_metered_lan=false + srcnat readback, failover-verify (data plan),
+  merge (operator only).

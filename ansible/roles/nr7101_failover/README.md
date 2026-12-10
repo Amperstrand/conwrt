@@ -31,12 +31,32 @@ Link state is not evidence of internet on this unit:
 - an STA vif can exist with `NO-CARRIER` for hours while the AP is in range.
 
 So the role installs `/usr/bin/nr7101-failover`, a procd-managed daemon that
-pings **through** each declared leg (`ping -I <device>`) and rewrites the pbr
-policy only when the winner changes. A leg is healthy only when netifd says it
-is up **and** packets sent through it come back.
+pings **through** each declared leg and rewrites the pbr policy only when the
+winner changes. A leg is healthy only when netifd says it is up, the kernel
+would actually send the probe **out of that leg**, and the probe comes back.
+
+That egress clause is not pedantry. `ping -I <dev>` binds the source address; it
+does not choose the door. On this unit the point-to-point cellular default sits
+in the main routing table, so a probe aimed at the STA leg can leave via the
+cellular line and report `healthy=yes` for a path the STA never carried. The
+daemon therefore asks the kernel directly (`ip route get <target> oif <dev>`)
+and refuses to call a leg healthy when the answer names another device.
+`--status` prints the answer:
+
+```
+leg=wwan device=phy0-sta0 up=yes reach=yes healthy=yes egress=own p2p=no
+leg=wwan0 device=wwand0 up=yes reach=no healthy=yes egress=own p2p=yes
+```
+
+`p2p=yes` means the leg has no first hop at all — a point-to-point bearer
+installs a scope-link default with no `via`. Its `reach` is **undefined**, not
+failed, and a gate that reads `reach=no` as "this leg is useless" can never pass
+on this unit however well the line works.
 
 When no eligible leg is healthy the daemon **leaves the selection alone** and
-logs it. Falling back to a dead leg would hide an outage behind a green service.
+logs it. Falling back to a dead leg would hide an outage behind a green service;
+tearing the policy down would also cost management access, so nothing is undone
+while an outage is in progress.
 
 ## The N3 guard
 
@@ -46,8 +66,29 @@ The cellular leg is metered, and LAN forwarding through it has already burned a
 - the metered leg is not written into the failover leg list (never selected);
 - it is **removed** from the LAN forwarding zone (no masquerade, no forward).
 
+The zone half is done by `/usr/sbin/nr7101-zone-guard`, which owns the write,
+the reload and the read-back as one unit:
+
+- a failed `fw4 reload` **fails the task** (it used to be `|| true`);
+- the committed config decides whether to *commit*; the **running ruleset**
+  decides whether to *reload*. A run that died after committing but before
+  reloading is therefore repaired by the next run, instead of being read as
+  `changed=0, all good`;
+- after reloading it reads the live zone chain back and fails if a dropped leg
+  still forwards or an added leg is missing;
+- `--check-only` is the same check read-only — the role runs it again after the
+  converge, so a green play means the **applied** zone matches the N3 policy.
+
 Turning the guard off is an explicit operator decision and requires the N3
 metering work first. This is a fail-closed default, not a preference.
+
+The guard is a role-time property. The daemon has no `metered` concept: if
+someone later writes an extra leg into `/etc/config/nr7101_failover`
+(`main.leg`), the daemon will probe and select it. That is a privileged
+configuration change and is treated as an operator decision — the default
+converge removes such a leg and rewrites the zone. The daemon's own guarantees
+are the two that matter at runtime: it never touches a leg it was not given, and
+it never moves traffic or tears anything down when nothing is healthy.
 
 ## Verification
 
@@ -56,12 +97,23 @@ The role asserts, from the node:
 - a pbr chain exists in the **live nft ruleset** (a committed uci file is not a
   running policy);
 - the daemon process is running;
+- the **applied** `wan` zone carries exactly the eligible legs (read back from
+  `srcnat_wan`/`forward_wan`, not from uci);
 - `nr7101-failover --status` reports the leg it selected.
 
 `nr7101_failover_verify=true` adds the both-directions gate: it takes the
 trusted leg down, requires the selection to move to the other leg, restores it,
-and requires the selection to move back. It refuses to run with fewer than two
-healthy legs — one leg proves nothing about failover.
+and requires the selection to move back — with the marked route **and** the
+kernel's egress for the probe target both naming the leg under test. It refuses
+to run with fewer than two legs that can prove a path of their own. That bar
+accepts a healthy point-to-point leg (whose `reach` is undefined) and still
+refuses to count a probe that left by another door; one steerable leg proves
+nothing about failover.
+
+**Structural limit on this unit:** because the cellular leg is p2p, its `reach`
+is undefined and the gate's internet half can only be closed in one direction
+until the paid line has a data plan again. The gate reports internet separately
+rather than averaging the two legs into a green.
 
 ## Never `wifi`
 
