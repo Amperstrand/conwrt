@@ -236,6 +236,25 @@ the boot trace and the two defects it exposed are in
 [NR7101-WWAND-ADOPTION](NR7101-WWAND-ADOPTION.md). Note that the feed's apk
 index is `packages.adb`; `apk fetch` fails until `apk update` populates it.
 
+**A version pin cannot be fetched on the unit (measured 2026-12-10).** With the
+index populated, `apk fetch wwand=1.9.0-r1` fails on apk-tools 3.0.5
+(`wwand: unable to select package (or its dependencies)`), and so does
+`apk fetch wwand=1.8.0-r1` — a version that is *not* installed — while
+`apk fetch wwand` (bare, no `=version`) downloads `1.9.0-r1`. So the pin-form
+fetch above is history, not a procedure ([#1088](https://github.com/Amperstrand/conwrt/issues/1088)).
+What reproduces the pin is the artifact URL, hashed off the unit:
+
+```text
+https://ddimension.github.io/openwrt-repo/stable/openwrt-25.12/mipsel_24kc/wwand-1.9.0-r1.apk
+  9aff62b2…49f4   306197 B
+…/wwand-ncm-1.9.0-r1.apk   fc990ae3…aec7a3    21606 B
+…/wwand-qmi-1.9.0-r1.apk   b0f4fd5e…0b30c     42117 B
+```
+
+Re-downloaded 2026-12-10: all three byte-identical to the table above. The
+same rule as `main`, then — fetch the URL, check the hash — and the version
+selector is not an option on this unit.
+
 **A `main`-channel pin is fetched by exact URL, never by package name
 (measured 2026-12-09).** `stable` serves `wwand 1.9.0-r1`; `main` has moved to
 `1.10.0_pre61-r1` and its `index.json` no longer lists `pre35`. The artifact
