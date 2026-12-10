@@ -26,6 +26,7 @@ from flash.context import (
     REBOOT_TIMEOUT,
     SERIAL_MILESTONES,
     State,
+    _note_boot_id_before_flash,
     apply_serial_milestone,
     drain_serial_milestones,
     log,
@@ -62,7 +63,7 @@ from conwrt.extreme import (
 
 from conwrt.flash_utils import (
     _flash_via_sysupgrade, _flash_via_mtd_write,
-    _read_boot_id, _wait_for_new_boot, _find_model_id_by_board, _detect_ssh_key_path,
+    _wait_for_new_boot, _find_model_id_by_board, _detect_ssh_key_path,
     _verify_device_identity,
 )
 
@@ -429,12 +430,7 @@ def _handle_detecting(ctx: RecoveryContext, event_queue: queue.Queue) -> None:
 
 def _handle_sysupgrade_uploading(ctx: RecoveryContext, event_queue: queue.Queue) -> None:
     openwrt_ip = ctx.profile.openwrt_ip or DEFAULT_IP
-    ctx.pre_flash_boot_id = _read_boot_id(openwrt_ip)
-    if ctx.pre_flash_boot_id:
-        log(f"Boot id before the flash: {ctx.pre_flash_boot_id}")
-    else:
-        log("Boot id before the flash not readable: the reboot will only count "
-            "after the unit drops off SSH at least once.")
+    _note_boot_id_before_flash(ctx, openwrt_ip)
     if ctx.profile.flash_method == "mtd-write":
         model = load_model(ctx.profile.name)
         mtd_cfg = model.get("flash_methods", {}).get("mtd-write", {})
@@ -537,7 +533,26 @@ def _handle_rebooting(ctx: RecoveryContext, eq: queue.Queue) -> None:
 
 
 def _handle_openwrt_booting(ctx: RecoveryContext, eq: queue.Queue) -> None:
+    """Wait for the unit to answer after the flash.
+
+    A flash started from a running system leaves that system answering on
+    SSH until it reboots, so its first answer proves nothing: the wait ends
+    only on a boot other than the one the flash was started from (#1080).
+    After a bootloader flash (U-Boot, Zycast, serial) no such system
+    exists and the first answer counts.
+    """
     openwrt_ip = ctx.profile.openwrt_ip or ctx.profile.recovery_ip
+    if ctx.flash_from_running_boot or ctx.pre_flash_boot_id:
+        reboot_seen = _wait_for_new_boot(openwrt_ip, old_boot_id=ctx.pre_flash_boot_id)
+        drain_serial_milestones(eq, ctx)
+        if reboot_seen:
+            ctx.mark_success("router recovered.", verify_fn=verify_router)
+        else:
+            ctx._say_fn("Device did not come back after flash.")
+            log(f"FAIL: no new boot at {openwrt_ip} after the flash.")
+            ctx.state = State.FAILED
+        return
+
     ssh_monitor = SSHMonitor(openwrt_ip, eq, poll_interval=5.0)
     ssh_thread = threading.Thread(target=ssh_monitor.run, daemon=True)
     ssh_thread.start()

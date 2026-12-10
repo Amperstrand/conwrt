@@ -8,7 +8,7 @@ from typing import Optional
 
 from flash.context import log, ts
 from model_loader import find_model_by_board_name
-from ssh_utils import run_ssh, scp_cmd, ssh_cmd
+from ssh_utils import _read_boot_id, scp_cmd, ssh_cmd
 from platform_utils import detect_platform
 from config import load_config as _load_config
 from conwrt.monitors import check_ssh
@@ -160,22 +160,6 @@ def _flash_via_mtd_write(device_ip: str, firmware_path: str, ssh_key: Optional[s
     except OSError as e:
         log(f"mtd write error: {e}")
         return False
-
-
-def _read_boot_id(device_ip: str) -> str:
-    """Boot id of the system running at *device_ip*; "" when it cannot be read.
-
-    Reaches the unit the way ``check_ssh`` does (same options, no key), so
-    a unit that answers the reachability probe answers this one too.
-    """
-    try:
-        r = run_ssh(device_ip, "cat /proc/sys/kernel/random/boot_id",
-                    connect_timeout=3, timeout=8)
-    except (subprocess.SubprocessError, OSError):
-        return ""
-    if r.returncode != 0:
-        return ""
-    return (r.stdout or "").strip()
 
 
 def _wait_for_new_boot(device_ip: str, old_boot_id: str = "", timeout: int = 900) -> bool:

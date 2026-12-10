@@ -1,5 +1,7 @@
 """Tests for OEM flash method support (oem-http for GS1900-8HP, oem-ftp for GS1920-24)."""
+import itertools
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -9,7 +11,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from flash.device_profile import build_profile_from_model, find_recovery_flash_method
-from flash.context import State
+from flash.context import RecoveryContext, State
 from flash.oem_handlers import (
     zyxel_encode_password,
     OEM_METHOD_CONFIG,
@@ -22,7 +24,9 @@ from flash.oem_handlers import (
     oem_http_accept_reboot,
     install_sysupgrade,
     install_mtd_write,
+    oem_reboot_wait_and_install,
     _read_xssid_cookie,
+    _run_install_command,
 )
 from model_loader import load_model
 
@@ -551,6 +555,74 @@ class TestOemHttpAcceptReboot(TestCase):
         self.assertIn("reboot=1", call_args)
 
 
+class TestRunInstallCommand(TestCase):
+    @patch("flash.oem_handlers.log")
+    @patch("flash.oem_handlers.subprocess.run", side_effect=subprocess.TimeoutExpired("ssh", 30))
+    def test_a_timeout_does_not_raise(self, mock_run, mock_log):
+        _run_install_command(["ssh", "root@192.168.1.1", "sysupgrade -n"], 30, "sysupgrade")
+        self.assertIn("still running", mock_log.call_args[0][0])
+
+    @patch("flash.oem_handlers.subprocess.run")
+    def test_the_command_runs_with_its_timeout(self, mock_run):
+        mock_run.return_value = _mock_run(returncode=1)
+        _run_install_command(["ssh", "x"], 30, "sysupgrade")
+        mock_run.assert_called_once_with(["ssh", "x"], capture_output=True, text=True, timeout=30, check=False)
+
+
+class TestOemRebootWaitAndInstall(TestCase):
+    def setUp(self):
+        image = tempfile.NamedTemporaryFile(suffix=".bin", delete=False)
+        image.write(b"\x00" * 1024)
+        image.close()
+        self.addCleanup(os.unlink, image.name)
+        self.ctx = RecoveryContext(profile=MagicMock(flash_time_seconds=120), image_path=image.name,
+                                   interface="en0", pcap_path="/tmp/test.pcap")
+
+    def _wait_and_install(self, install_fn, boot_id="boot-a", ssh_up=True):
+        clock = itertools.count(0, 5)
+        with (
+            patch("flash.oem_handlers.check_ssh", return_value=ssh_up),
+            patch("flash.oem_handlers.time.sleep"),
+            patch("flash.oem_handlers.ts", side_effect=lambda: next(clock)),
+            patch("flash.context._read_boot_id", return_value=boot_id) as read,
+        ):
+            result = oem_reboot_wait_and_install(self.ctx, "192.168.1.1", install_fn)
+        return result, read
+
+    def test_the_boot_is_noted_before_the_install(self):
+        """The install reboots the initramfs answering now (#1080): its boot is recorded first."""
+        seen = {}
+
+        def install(ctx, ip):
+            seen["boot_id"] = ctx.pre_flash_boot_id
+            seen["from_running_boot"] = ctx.flash_from_running_boot
+            return True
+
+        result, read = self._wait_and_install(install)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(seen, {"boot_id": "boot-a", "from_running_boot": True})
+        self.assertEqual(result, State.OPENWRT_BOOTING)
+
+    def test_a_failed_install_fails(self):
+        result, _read = self._wait_and_install(MagicMock(return_value=False))
+        self.assertEqual(result, State.FAILED)
+
+    def test_initramfs_only_completes_without_an_install(self):
+        self.ctx.image_path = "/nonexistent/sysupgrade.bin"
+        install = MagicMock()
+        result, read = self._wait_and_install(install)
+        self.assertEqual(result, State.COMPLETE)
+        install.assert_not_called()
+        read.assert_not_called()
+
+    def test_no_ssh_within_the_flash_time_fails(self):
+        install = MagicMock()
+        result, read = self._wait_and_install(install, ssh_up=False)
+        self.assertEqual(result, State.FAILED)
+        install.assert_not_called()
+        read.assert_not_called()
+
+
 class TestInstallSysupgrade(TestCase):
     @patch("flash.oem_handlers.subprocess.run", return_value=_mock_run())
     def test_install_scp_and_sysupgrade(self, mock_run):
@@ -564,6 +636,22 @@ class TestInstallSysupgrade(TestCase):
             result = install_sysupgrade(ctx, "192.168.1.1")
             self.assertTrue(result)
             self.assertEqual(mock_run.call_count, 2)
+        finally:
+            os.unlink(tmp_path)
+
+    @patch("flash.oem_handlers.subprocess.run")
+    def test_an_install_command_that_outlives_its_timeout_still_succeeds(self, mock_run):
+        mock_run.side_effect = [_mock_run(), subprocess.TimeoutExpired("ssh", 30)]
+        with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
+            f.write(b"\x00" * 1024)
+            tmp_path = f.name
+        try:
+            ctx = MagicMock()
+            ctx.image_path = tmp_path
+            ctx.ssh_key_path = ""
+            self.assertTrue(install_sysupgrade(ctx, "192.168.1.1"))
+            self.assertEqual(mock_run.call_count, 2)
+            self.assertEqual(mock_run.call_args.kwargs["timeout"], 30)
         finally:
             os.unlink(tmp_path)
 
@@ -622,6 +710,24 @@ class TestInstallMtdWrite(TestCase):
             last_call_args = " ".join(mock_run.call_args_list[-1][0][0])
             self.assertNotIn("loader.bin", last_call_args)
             self.assertIn("mtd -r write /tmp/sysupgrade.bin firmware", last_call_args)
+
+    @patch("flash.oem_handlers.subprocess.run")
+    def test_an_install_command_that_outlives_its_timeout_still_succeeds(self, mock_run):
+        mock_run.side_effect = [_mock_run(), _mock_run(), subprocess.TimeoutExpired("ssh", 120)]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sysupgrade = os.path.join(tmpdir, "sysupgrade.bin")
+            loader = os.path.join(tmpdir, "loader.bin")
+            with open(sysupgrade, "wb") as f:
+                f.write(b"\x00" * 1024)
+            with open(loader, "wb") as f:
+                f.write(b"\x00" * 512)
+
+            ctx = MagicMock()
+            ctx.image_path = sysupgrade
+            ctx.ssh_key_path = ""
+            self.assertTrue(install_mtd_write(ctx, "192.168.1.1"))
+            self.assertEqual(mock_run.call_count, 3)
+            self.assertEqual(mock_run.call_args.kwargs["timeout"], 120)
 
 
 class TestOemHttpStateTransitions(TestCase):

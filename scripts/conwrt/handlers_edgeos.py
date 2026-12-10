@@ -5,6 +5,7 @@ import subprocess
 import time
 
 from flash.context import Event, State, DEFAULT_IP, log, ts, sha256_file, poll_until
+from flash.context import _note_boot_id_before_flash
 from ssh_utils import ssh_cmd, scp_cmd
 from ssh_utils import check_ssh
 from conwrt.infrastructure import RecoveryContext
@@ -180,7 +181,12 @@ def _handle_edgeos_stage2_uploading(ctx: RecoveryContext, event_queue: queue.Que
 
 
 def _handle_edgeos_stage2_flashing(ctx: RecoveryContext, event_queue: queue.Queue) -> None:
-    """Stage 2b: Manual dd — extract kernel+rootfs from tar and write to eMMC."""
+    """Stage 2b: Manual dd — extract kernel+rootfs from tar and write to eMMC.
+
+    The flash reboots the initramfs that is answering on SSH right now, so
+    the boot it is started from is recorded first: OPENWRT_BOOTING then
+    waits for a boot other than that one (#1080).
+    """
     openwrt_ip = ctx.profile.openwrt_ip or DEFAULT_IP
     profile = ctx.profile
     model_id = profile.name
@@ -217,6 +223,7 @@ def _handle_edgeos_stage2_flashing(ctx: RecoveryContext, event_queue: queue.Queu
 
     log("Stage 2: Flashing squashfs kernel + rootfs to eMMC...")
     ctx._say_fn("Flashing firmware. Do not unplug.")
+    _note_boot_id_before_flash(ctx, openwrt_ip)
 
     ssh_command = ssh_cmd(openwrt_ip,
                           f"sh -c '{flash_script}'",

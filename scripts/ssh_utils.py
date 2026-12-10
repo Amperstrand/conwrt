@@ -117,3 +117,19 @@ def check_ssh(ip: str, connect_timeout: int = 3, sentinel: str = "SSH_OK") -> bo
         return r.returncode == 0 and sentinel in r.stdout
     except (subprocess.SubprocessError, OSError):
         return False
+
+
+def _read_boot_id(device_ip: str) -> str:
+    """Boot id of the system running at *device_ip*; "" when it cannot be read.
+
+    Reaches the unit the way ``check_ssh`` does (same options, no key), so
+    a unit that answers the reachability probe answers this one too.
+    """
+    try:
+        r = run_ssh(device_ip, "cat /proc/sys/kernel/random/boot_id",
+                    connect_timeout=3, timeout=8)
+    except (subprocess.SubprocessError, OSError):
+        return ""
+    if r.returncode != 0:
+        return ""
+    return (r.stdout or "").strip()

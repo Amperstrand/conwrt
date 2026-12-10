@@ -3,8 +3,8 @@ from __future__ import annotations
 import itertools
 import json
 import os
-import subprocess
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 
@@ -345,39 +345,37 @@ class TestWaitForSysupgradeReboot:
         assert _wait_for_sysupgrade_reboot("1.2.3.4", timeout=180) is False
 
 
-class TestReadBootId:
-    @patch("conwrt.flash_utils.run_ssh")
-    def test_reads_the_kernel_boot_id(self, mock_run):
-        from conwrt.flash_utils import _read_boot_id
-        mock_run.return_value = _mock_result(0, stdout="boot-a\n")
-        assert _read_boot_id("1.2.3.4") == "boot-a"
-        assert mock_run.call_args[0][1] == "cat /proc/sys/kernel/random/boot_id"
+class TestNoteBootIdBeforeFlash:
+    def _note(self, boot_id):
+        from flash.context import RecoveryContext, _note_boot_id_before_flash
+        ctx = RecoveryContext(profile=SimpleNamespace(), image_path="/tmp/test.bin",
+                              interface="en0", pcap_path="/tmp/test.pcap")
+        with (
+            patch("flash.context._read_boot_id", return_value=boot_id) as read,
+            patch("flash.context.log") as logged,
+        ):
+            _note_boot_id_before_flash(ctx, "1.2.3.4")
+        messages = " ".join(str(c.args[0]) for c in logged.call_args_list)
+        return ctx, read, messages
 
-    @patch("conwrt.flash_utils.run_ssh")
-    def test_probes_the_unit_like_the_reachability_check(self, mock_run):
-        from conwrt.flash_utils import _read_boot_id
-        mock_run.return_value = _mock_result(0, stdout="boot-a\n")
-        _read_boot_id("1.2.3.4")
-        assert mock_run.call_args.kwargs == {"connect_timeout": 3, "timeout": 8}
+    def test_records_the_boot_the_flash_is_started_from(self):
+        ctx, read, messages = self._note("boot-a")
+        read.assert_called_once_with("1.2.3.4")
+        assert ctx.pre_flash_boot_id == "boot-a"
+        assert ctx.flash_from_running_boot is True
+        assert "Boot id before the flash: boot-a" in messages
 
-    @patch("conwrt.flash_utils.run_ssh")
-    def test_empty_when_the_command_fails(self, mock_run):
-        from conwrt.flash_utils import _read_boot_id
-        mock_run.return_value = _mock_result(255, stderr="Permission denied")
-        assert _read_boot_id("1.2.3.4") == ""
+    def test_an_unreadable_boot_id_still_marks_a_flash_from_a_running_boot(self):
+        ctx, _read, messages = self._note("")
+        assert ctx.pre_flash_boot_id == ""
+        assert ctx.flash_from_running_boot is True
+        assert "Boot id before the flash not readable" in messages
 
-    @patch("conwrt.flash_utils.run_ssh")
-    def test_empty_when_nothing_is_printed(self, mock_run):
-        from conwrt.flash_utils import _read_boot_id
-        mock_run.return_value = _mock_result(0, stdout=" \n")
-        assert _read_boot_id("1.2.3.4") == ""
-
-    @patch("conwrt.flash_utils.run_ssh",
-           side_effect=[subprocess.TimeoutExpired("ssh", 8), OSError("ssh: not found")])
-    def test_empty_when_ssh_cannot_run(self, mock_run):
-        from conwrt.flash_utils import _read_boot_id
-        assert _read_boot_id("1.2.3.4") == ""
-        assert _read_boot_id("1.2.3.4") == ""
+    def test_a_fresh_context_is_not_marked(self):
+        from flash.context import RecoveryContext
+        ctx = RecoveryContext(profile=SimpleNamespace(), image_path="", interface="", pcap_path="")
+        assert ctx.pre_flash_boot_id == ""
+        assert ctx.flash_from_running_boot is False
 
 
 class TestWaitForNewBoot:

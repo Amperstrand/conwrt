@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import queue
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -14,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from flash.context import State
+from flash.context import State, Timeline
 from conwrt.extreme import (
     _resolve_extreme_uboot_value,
     _extreme_tftp_server_ip,
@@ -22,6 +23,72 @@ from conwrt.extreme import (
     _setup_interface_ips,
     _write_json_file,
 )
+
+
+class TestExtremeSysupgradeFlashing(TestCase):
+    def _make_ctx(self, openwrt_ip="192.168.1.1"):
+        return SimpleNamespace(
+            profile=SimpleNamespace(openwrt_ip=openwrt_ip),
+            image_path="/tmp/sysupgrade.bin",
+            timeline=Timeline(),
+            _say_fn=MagicMock(),
+        )
+
+    @patch("platform_utils.detect_platform", return_value="linux")
+    @patch("flash.context._read_boot_id", return_value="boot-a")
+    @patch("conwrt.extreme._extreme_openwrt_ssh",
+           return_value=MagicMock(returncode=0, stdout="Commencing upgrade", stderr=""))
+    def test_the_boot_is_noted_before_the_flash_command(self, mock_ssh, mock_read, mock_platform):
+        """The flash reboots the initramfs answering now (#1080): its boot is recorded first."""
+        from conwrt.extreme import _handle_extreme_sysupgrade_flashing
+        order = MagicMock()
+        order.attach_mock(mock_read, "read_boot_id")
+        order.attach_mock(mock_ssh, "ssh")
+        ctx = self._make_ctx(openwrt_ip="10.0.0.5")
+        _handle_extreme_sysupgrade_flashing(ctx, queue.Queue())
+        self.assertEqual([c[0] for c in order.mock_calls], ["read_boot_id", "ssh"])
+        mock_read.assert_called_once_with("10.0.0.5")
+        self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
+        self.assertTrue(ctx.flash_from_running_boot)
+        self.assertEqual(mock_ssh.call_args[0][0], ctx)
+        self.assertEqual(mock_ssh.call_args[0][1], "sysupgrade -n /tmp/sysupgrade.bin")
+        self.assertEqual(ctx.state, State.OPENWRT_BOOTING)
+        self.assertIsNotNone(ctx.timeline.flash_triggered)
+
+    @patch("platform_utils.detect_platform", return_value="linux")
+    @patch("flash.context._read_boot_id", return_value="boot-a")
+    @patch("conwrt.extreme._extreme_openwrt_ssh", side_effect=subprocess.TimeoutExpired("ssh", 60))
+    def test_a_flash_command_that_outlives_its_timeout_still_waits_for_the_reboot(self, mock_ssh, mock_read,
+                                                                                  mock_platform):
+        from conwrt.extreme import _handle_extreme_sysupgrade_flashing
+        ctx = self._make_ctx()
+        _handle_extreme_sysupgrade_flashing(ctx, queue.Queue())
+        self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
+        self.assertEqual(ctx.state, State.OPENWRT_BOOTING)
+
+    @patch("platform_utils.detect_platform", return_value="openwrt")
+    @patch("profile.overlay.resolve_overlay_identity", return_value=("10.0.0.9", ["key"]))
+    @patch("conwrt.extreme._extreme_openwrt_scp_to_remote", return_value=MagicMock(returncode=0))
+    @patch("flash.context._read_boot_id", return_value="boot-a")
+    @patch("conwrt.extreme._extreme_openwrt_ssh", return_value=MagicMock(returncode=0, stdout="", stderr=""))
+    def test_the_overlay_is_uploaded_before_the_boot_is_noted(
+        self, mock_ssh, mock_read, mock_scp, mock_identity, mock_platform,
+    ):
+        from conwrt.extreme import _handle_extreme_sysupgrade_flashing
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("profile.overlay.build_overlay_tarball", return_value=str(Path(tmpdir) / "overlay.tar.gz")),
+        ):
+            order = MagicMock()
+            order.attach_mock(mock_scp, "scp")
+            order.attach_mock(mock_read, "read_boot_id")
+            order.attach_mock(mock_ssh, "ssh")
+            ctx = self._make_ctx()
+            _handle_extreme_sysupgrade_flashing(ctx, queue.Queue())
+        self.assertEqual([c[0] for c in order.mock_calls], ["scp", "read_boot_id", "ssh"])
+        self.assertEqual(mock_ssh.call_args[0][1], "sysupgrade -n -f /tmp/overlay.tar.gz /tmp/sysupgrade.bin")
+        self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
+        self.assertEqual(ctx.state, State.OPENWRT_BOOTING)
 
 
 class TestResolveExtremeUbootValue(TestCase):

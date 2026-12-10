@@ -11,6 +11,7 @@ from enum import Enum, auto
 from typing import Callable, Optional, TypedDict
 
 from platform_utils import get_link_state as platform_get_link_state
+from ssh_utils import _read_boot_id
 
 DEFAULT_IP = "192.168.1.1"
 DEFAULT_CLIENT_IP = "192.168.1.2"
@@ -157,6 +158,7 @@ class RecoveryContext:
     no_pcap: bool = False
     boot_state: str = "unknown"
     pre_flash_boot_id: str = ""
+    flash_from_running_boot: bool = False
     ssh_key_path: str = ""
     serial_port: str = ""
     serial_method: str = ""
@@ -260,6 +262,23 @@ def log(msg: str) -> None:
     t = time.strftime("%H:%M:%S")
     print(f"  [{t}] {msg}")
     sys.stdout.flush()
+
+
+def _note_boot_id_before_flash(ctx: RecoveryContext, device_ip: str) -> None:
+    """Record the system a flash is about to be started from.
+
+    The wait that follows the flash accepts only a boot other than this one.
+    When the boot id cannot be read the flash is still known to start from a
+    running system, so that wait needs a failed poll first instead of taking
+    the first answer for the rebooted unit (#1080).
+    """
+    ctx.pre_flash_boot_id = _read_boot_id(device_ip)
+    ctx.flash_from_running_boot = True
+    if ctx.pre_flash_boot_id:
+        log(f"Boot id before the flash: {ctx.pre_flash_boot_id}")
+    else:
+        log("Boot id before the flash not readable: the reboot will only count "
+            "after the unit drops off SSH at least once.")
 
 
 def get_link_state(interface: str) -> bool:
