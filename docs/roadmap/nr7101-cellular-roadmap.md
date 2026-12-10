@@ -82,6 +82,20 @@ must be run with `ping -I wwand0` once the line is entitled. Also recorded
 there: `AT+QGDCNT` reads `0,0` after a reboot and is not a spend meter — the
 nadanada API is ([NR7101-WWAND-ADOPTION](../nr7101/NR7101-WWAND-ADOPTION.md#2026-12-10-re-measurement--still-no-traffic-and-now-no-fallback-either)).
 
+**Third read, 2026-12-10 — the acceptance test itself does not measure wwand.**
+A leftover ECM-era DHCP client (`network.cellgw`, proto `dhcp` on netdev
+`wwand0`) still holds `192.168.225.51/24` from the modem's internal DHCP server
+and installs the default route that `network.wwan0.defaultroute='0'` was meant
+to suppress — the wwand proto owns no route at all
+([#1082](https://github.com/Amperstrand/conwrt/issues/1082)). So
+`ping -I wwand0` resolves via the modem's internal gateway and sources the DHCP
+address: on an entitled line it could pass on the ECM path while wwand carries
+nothing. The fix is one `uci set` and a reload, deliberately **not** applied
+while the line is unentitled — there is nothing to validate it against. The
+entitlement verdict is unchanged (`bundleActive:false`, 1000/1000 MB, 58.8 h
+left), and `ping -I wwand0 192.168.225.1` is 2/2 at 3.2 ms while `1.1.1.1` is
+100% loss — link and modem work; only the carrier refuses to forward.
+
 ---
 
 ## N2 — eSIM through wwand

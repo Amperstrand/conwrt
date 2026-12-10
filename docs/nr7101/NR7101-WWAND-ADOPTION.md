@@ -86,7 +86,7 @@ No `ifup`, `reload`, `reattach` or `wwandctl` call sits between boot and
 | # | Criterion | Status | Evidence |
 |---|---|---|---|
 | 1 | `wwandctl status` `CONNECTED` with a named SIM | **PASS** | `wwandctl status`: `CONNECTED`, ICCID `89353082711112926704`; `wwandctl sims`: one card, `active` |
-| 2 | `ping -I wwand0` → 0% loss | **FAIL — 100% loss** | the line has no entitlement; see below |
+| 2 | `ping -I wwand0` → 0% loss | **FAIL — 100% loss** | the line has no entitlement; see below. **The test is also invalid as written** — a leftover `cellgw` DHCP client owns the default route on `wwand0`, so this ping would measure the ECM path; see the [third read](#2026-12-10-third-read--the-route-on-wwand0-is-not-wwands) and [#1082](https://github.com/Amperstrand/conwrt/issues/1082) |
 | 3 | session survives a cold reboot, no manual steps | **PASS (observed)** | boot trace above; brought up by `S19wwand` |
 | 4 | `/overlay` headroom after install | **PASS** | 7.5 M free, 49% |
 | 5 | ECM role still installed and documented as fallback | **PASS** | `/usr/lib/lpac`, `esim-lpac`, three `nr7101-*` scripts present; ADR 0014 keeps #1052 as the fallback |
@@ -300,4 +300,68 @@ itself restore general egress, because the cellular leg is metric 30 by design
 cellular leg alone is still possible with `-I wwand0` once the line is entitled
 — that is what criterion 2 measures. The ordered list of what remains is
 [What finishes N1](#what-finishes-n1) above.
+
+## 2026-12-10 third read — the route on wwand0 is not wwand's
+
+Third read of the same unit, ~12.4 h uptime. The install half and the
+entitlement verdict are unchanged. One new defect was measured, and it changes
+what the traffic test is allowed to conclude.
+
+| Check | Result |
+|---|---|
+| `ping -I wwand0 -c 2 1.1.1.1` | 2 transmitted, **0 received, 100% loss** |
+| `ping -I wwand0 -c 2 192.168.225.1` | **2/2, 3.1–3.4 ms** — link and modem fine, only the carrier refuses to forward |
+| nadanada API (`tools/nadanada/nadanada-quota.py`) | `bundleActive: false`, 1000.0/1000.0 MB, `remainingMB: 0.0`, `rc 3`, **58.8 h** left on the window |
+| `apk info -v \| grep wwand` | `wwand-1.9.0-r1`, `wwand-ncm-1.9.0-r1`, `wwand-qmi-1.9.0-r1` — the `stable` pin, unchanged |
+| daemon | ubus `wwand.instance1`: `running`, pid 1723, respawn threshold 3600 |
+| `wwandctl sims` | `89353082711112926704  wwmodem_auto  active · imsi 272250101293975` |
+| ECM fallback | `/usr/lib/lpac`, `/usr/bin/esim-lpac`, `/usr/libexec/nr7101-{at-query,ecm,esim-gates}.sh` all present |
+| `/overlay` | 7.0 M of 15.3 M used, **7.5 M free, 52%** |
+
+**The new finding: `wwand0`'s default route belongs to a leftover DHCP client,
+not to wwand.**
+
+```text
+uci get network.wwan0.defaultroute   → 0
+uci get network.wwan0.metric         → 30
+ip route get 1.1.1.1                 → via 192.168.225.1 dev wwand0 src 192.168.225.51
+ubus call network.interface.wwan0 status | .route → []
+```
+
+`network.cellgw` (proto `dhcp`, device `wwand0`, metric 30, `defaultroute='1'`,
+not disabled) holds `192.168.225.51/24` from the modem's **internal** DHCP
+server and installs `0.0.0.0/0 via 192.168.225.1`. The wwand proto is doing
+exactly what it was told — `/lib/netifd/proto/wwand.sh:224` skips the default
+when `defaultroute = 0` — so the only IPv4 default on the unit is the
+ECM-shaped path, and the PDP context carries none. `cellgw` appears nowhere in
+this repo: it is hand-made config drift on the unit.
+
+**Consequence for the milestone:** `ping -I wwand0` is **not a valid wwand test
+today.** It resolves through the modem's internal gateway and sources the DHCP
+address, so on an entitled line it could pass on the ECM path while the wwand
+datapath carries nothing — the exact "connected but not carrying" shape N1 is
+meant to distinguish. Filed as
+[#1082](https://github.com/Amperstrand/conwrt/issues/1082) with the fix and the
+corrected test (an explicit `1.1.1.1/32 dev wwand0 src <PDP>` route, since
+`defaultroute='0'` means there is no default to lean on). Do not apply that fix
+while the plan is spent: there is nothing to prove the change with.
+
+**Also measured, and not a defect:** `wwandctl status` reports `data down 0
+bytes up 0 bytes` while `/sys/class/net/wwand0/statistics` has counted
+1,268,026 B tx / 442,838 B rx and 18,297 / 5,330 packets since boot. The two
+counters answer different questions — the daemon's is the bearer's PDP
+accounting, the kernel's is everything handed to the netdev — so `data 0/0`
+must not be read as "nothing crossed the link", and neither is a spend meter
+(the nadanada API is).
+
+**Still blocked, in order:**
+
+1. Top-up of ICCID `89353082711112926704` — a purchase, 58.8 h left on the
+   current window so a new bundle starts a new window.
+2. [#1082](https://github.com/Amperstrand/conwrt/issues/1082) — remove the
+   stray `cellgw` manager so the acceptance test measures wwand.
+3. Then the traffic verdict: 0% loss **plus** DNS and TLS through the leg.
+4. [#1078](https://github.com/Amperstrand/conwrt/issues/1078) — the STA leg is
+   still dead (unrelated to N1's cellular criterion, but without either leg the
+   unit has no general egress).
 
