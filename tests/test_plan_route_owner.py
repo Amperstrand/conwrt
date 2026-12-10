@@ -12,6 +12,7 @@ Each test pins a decision that has a wrong-but-plausible alternative.
 import importlib.util
 import pathlib
 import sys
+import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -92,7 +93,7 @@ def test_deletes_are_emitted_before_the_default_route_set():
     # is whichever netifd processes last.
     r = planroc.plan(DRIFTED, ZONE)
     r["_zone_all"] = ZONE
-    cmds = planroc.render_commands(r)
+    cmds = planroc.render_commands(r, "@zone[4]")
     first_del = next(i for i, c in enumerate(cmds) if c.startswith("uci delete"))
     first_set = next(i for i, c in enumerate(cmds)
                      if c.startswith("uci set network.wwan0.defaultroute"))
@@ -105,7 +106,7 @@ def test_zone_removal_emits_one_del_list_per_name():
     r = planroc.plan(DRIFTED, ZONE)
     r["zone_remove"] = ["cellular", "cellgw"]
     r["_zone_all"] = ZONE
-    cmds = planroc.render_commands(r)
+    cmds = planroc.render_commands(r, "@zone[4]")
     dels = [c for c in cmds if c.startswith("uci del_list")]
     assert len(dels) == 2
     assert all(c.count("uci") == 1 for c in dels)
@@ -115,14 +116,14 @@ def test_no_add_list_rebuild():
     # Re-adding every kept name is churn and can reorder the list.
     r = planroc.plan(DRIFTED, ZONE)
     r["_zone_all"] = ZONE
-    cmds = planroc.render_commands(r)
+    cmds = planroc.render_commands(r, "@zone[4]")
     assert not any(c.startswith("uci add_list") for c in cmds)
 
 
 def test_commands_are_committed():
     r = planroc.plan(DRIFTED, ZONE)
     r["_zone_all"] = ZONE
-    cmds = planroc.render_commands(r)
+    cmds = planroc.render_commands(r, "@zone[4]")
     assert "uci commit network" in cmds
     assert "uci commit firewall" in cmds
 
@@ -134,11 +135,66 @@ def test_wrong_proto_is_not_silently_rewritten():
         wwan0={".type": "interface", "proto": "dhcp", "device": "wwand0",
                "defaultroute": "1"},
     )
-    r = planroc.plan(weird, ["wwan0"])
-    assert not any(s[1] == "proto" for s in r["set"])
+    with pytest.raises(ValueError):
+        planroc.plan(weird, ["wwan0"])
 
 
 if __name__ == "__main__":
     import pytest
 
     sys.exit(pytest.main([__file__, "-v"]))
+
+@pytest.mark.parametrize("name", ["lan2", "sta", "vlan42", "tunnel"])
+def test_missing_device_is_not_legacy_evidence(name):
+    n = dict(DRIFTED, **{name: {".type": "interface", "proto": "dhcp", "device": "absent", "_device_exists": False}})
+    assert name not in planroc.plan(n, ZONE)["delete"]
+
+@pytest.mark.parametrize("change", [{"proto": "static"}, {"device": "usb9"}, {".type": "device"}])
+def test_refuses_wrong_canonical(change):
+    n = dict(DRIFTED, wwan0={**DRIFTED["wwan0"], **change})
+    with pytest.raises(ValueError):
+        planroc.plan(n, ZONE)
+
+def test_refuses_unknown_competitor():
+    n = dict(DRIFTED, custom={".type": "interface", "device": "wwand0", "proto": "dhcp"})
+    with pytest.raises(ValueError):
+        planroc.plan(n, ZONE)
+
+def test_dynamic_zone_and_clean_no_commands():
+    r = planroc.plan(DRIFTED, ZONE)
+    assert "uci del_list firewall.@zone[4].network='cellular'" in planroc.render_commands(r, "@zone[4]")
+    n = {k: dict(v) for k,v in DRIFTED.items() if k not in r["delete"]}
+    n["wwan0"]["defaultroute"] = "1"
+    assert planroc.render_commands(planroc.plan(n, ["wwan0"]), "wan") == []
+
+
+def test_selects_wan_by_name_not_position():
+    firewall = {"@zone[0]": {".type": "zone", "name": "wan", "network": ["cellular", "wwan0"]},
+                "@zone[1]": {".type": "zone", "name": "lan", "network": ["lan"]}}
+    assert planroc.wan_zone(firewall) == ("@zone[0]", ["cellular", "wwan0"])
+
+@pytest.mark.parametrize("firewall", [{}, {"a": {".type": "zone", "name": "wan"}, "b": {".type": "zone", "name": "wan"}}])
+def test_zone_missing_or_ambiguous_refused(firewall):
+    with pytest.raises(ValueError):
+        planroc.wan_zone(firewall)
+
+def test_repurposed_legacy_name_refused():
+    n = dict(DRIFTED, cellular={".type": "interface", "proto": "dhcp", "device": "eth2"})
+    with pytest.raises(ValueError):
+        planroc.plan(n, ZONE)
+
+
+def test_provisioner_route_plan_is_offline_and_needs_no_activation_code(tmp_path):
+    import json
+    import subprocess
+    network = tmp_path / "network.json"
+    firewall = tmp_path / "firewall.json"
+    network.write_text(json.dumps(DRIFTED))
+    firewall.write_text(json.dumps({"@zone[4]": {".type": "zone", "name": "wan", "network": ZONE}}))
+    result = subprocess.run(["bash", str(ROOT / "tools/nadanada/nadanada-provision-lpac.sh"),
+                             "--route-owner-plan", "--network-json", str(network),
+                             "--firewall-json", str(firewall), "--json"],
+                            cwd=tmp_path, text=True, capture_output=True)
+    assert result.returncode == 1
+    assert json.loads(result.stdout)["delete"] == ["cellgw", "cellular"]
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["firewall.json", "network.json"]

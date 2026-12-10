@@ -42,6 +42,13 @@
 # unproven load session.
 set -euo pipefail
 
+# Offline pre-provision review only. No activation code, SSH, evidence directory
+# or paid operation is reached here. Apply remains gated on live rollback proof.
+if [ "${1:-}" = --route-owner-plan ]; then
+  shift
+  exec python3 "$(dirname "$0")/plan-nr7101-route-owner.py" "$@"
+fi
+
 ROUTER="${NADANADA_ROUTER:-}"
 RELAY="${NADANADA_RELAY:-$(dirname "$0")/esim-http-relay/relay.py}"
 CTX="${NADANADA_CA_BUNDLE:-$(dirname "$0")/gsma-ci-bundle.pem}"

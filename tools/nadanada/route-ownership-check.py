@@ -1,22 +1,8 @@
 #!/usr/bin/env python3
-"""route-ownership-check.py — exactly one manager may own the cellular netdev.
+"""Read-only configuration/route consistency screen, NOT runtime ownership proof.
 
-Why this exists
-    conwrt#1082: a leftover `network.cellgw` (proto dhcp, device wwand0) holds
-    the ONLY IPv4 default route, while the wwand interface is configured with
-    `defaultroute=0`. The daemon reports CONNECTED and owns no route at all.
-
-    That is not a cosmetic misconfiguration. It makes every downstream
-    measurement a lie: `ping -I wwand0` egresses via the modem's internal DHCP
-    gateway, so a green ping is evidence for the ECM path, not for wwand
-    holding a data session. The N1 exit criterion was measuring the wrong path.
-
-    This check runs BEFORE the traffic test and refuses to let a measurement
-    proceed while more than one manager holds the netdev, or while the route
-    that exists does not belong to the interface that claims to own the link.
-
-Exit: 0 clean · 1 more than one manager on the netdev · 2 no default route on
-      the intended interface · 3 the intended interface does not exist · 4 usage
+UCI plus a kernel default cannot identify the writer of that route. This
+screen deliberately blocks traffic qualification pending runtime evidence.
 """
 from __future__ import annotations
 
@@ -87,10 +73,17 @@ def check(uci_network: dict, ip_route_output: str, intended_iface: str,
     if intended.get("defaultroute") in ("0", 0, False):
         problems.append(
             f"{intended_iface}.defaultroute is 0, so the daemon installs no "
-            "default — any route present belongs to someone else"
+            "default — a route present alone cannot establish its owner"
         )
 
+    if mgrs != [intended_iface] or intended.get("proto") != "wwand":
+        problems.append("intended interface must be the sole configured wwand manager")
+    config_clean = not problems
+    problems.append("runtime ownership unverified: collect netifd status, wwand context/PDP "
+                    "and process/route evidence before qualifying traffic")
     return {
+        "config_clean": config_clean,
+        "runtime_owner_verified": False,
         "device": device,
         "intended_iface": intended_iface,
         "managers": mgrs,
@@ -131,7 +124,7 @@ def main() -> int:
         print(f"  managers          : {', '.join(v['managers']) or 'none'}")
         print(f"  default routes    : {len(v['default_routes_on_device'])}")
         if v["clean"]:
-            print("  VERDICT: clean — one manager, and the route is its own")
+            print("  VERDICT: configuration consistent (runtime ownership still unverified)")
         else:
             print("  VERDICT: BLOCKED")
             for p in v["problems"]:
