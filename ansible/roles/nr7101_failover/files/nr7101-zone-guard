@@ -24,18 +24,33 @@
 #   nr7101-zone-guard --zone wan --add "wwan" --drop "wwan0"
 #       converge: write the membership if it differs, reload if needed, verify.
 #   nr7101-zone-guard --zone wan --add "wwan" --drop "wwan0" --check-only
-#       read-only: exit 0 only if the config AND the live ruleset both match.
-#       Used as the read-back assertion so a play cannot go green on a
-#       committed-but-unapplied zone.
+#       READ-ONLY. Issues no mutating uci verb and no reload; exits 0 only if
+#       the committed config AND the live ruleset both match. Used as the
+#       read-back assertion so a play cannot go green on a committed-but-
+#       unapplied zone.
+#
+# WHAT IT DOES *NOT* PROVE
+#   Absence of a device from srcnat_<zone>/forward_<zone> is a fail-closed
+#   proxy for "not forwarding configured here". It is NOT proof that the leg
+#   cannot carry traffic: a leg can still be matched by a rule in another
+#   chain (dstnat, pbr_*, another zone) and, more importantly, ESTABLISHED
+#   conntrack entries and flow-offload entries keep carrying packets for flows
+#   that started before the reload. `fw4 reload` does not flush conntrack.
+#   This program never flushes or rewrites conntrack and never touches
+#   offload, deliberately: that would cut live management sessions. Treat
+#   `applied=ok` as "the configured membership is correct", not as "the leg is
+#   not carrying bytes right now".
 #
 # EXIT CODES
 #   0  applied state matches the desired one (or --check-only proved it does)
 #   1  could not be applied / verified — fail closed, never report success
 #   2  usage error
+#   3  the live ruleset could not be read with certainty (unsupported form)
 
 set -u
 
 FW4_BIN="${NRF_FW4_BIN:-fw4}"
+NFT_BIN="${NRF_NFT_BIN:-nft}"
 
 ZONE="wan"
 ADD=""
@@ -80,19 +95,156 @@ device_of() {
 # itself. forward_<zone> is the fallback for a zone with masq disabled; if
 # neither exists the zone is not in the live ruleset at all and nothing can be
 # proven, which is a failure, not a pass.
+#
+# NOTE (scope): only the one chain is inspected below. A zone with masq=0 that
+# also has srcnat rules, or a leg matched in another chain, is NOT visible
+# here. The chain preference is a documented limitation, not a proof of
+# forwarding isolation.
+chain_json() {
+	"$NFT_BIN" -j list chain inet fw4 "$1" 2>/dev/null
+}
+
 zone_chain() {
 	for _c in "srcnat_$ZONE" "forward_$ZONE"; do
-		nft list chain inet fw4 "$_c" >/dev/null 2>&1 && { printf '%s' "$_c"; return 0; }
+		_j="$(chain_json "$_c")" || continue
+		[ -n "$_j" ] || continue
+		printf '%s' "$_j" | grep -q '"chain"' || continue
+		printf '%s' "$_c"
+		return 0
 	done
 	return 1
 }
 
-# Devices the LIVE ruleset actually forwards/masquerades for.
+# Devices the LIVE ruleset actually matches on oifname/iifname.
+#
+# Structured JSON, not a regex over the text render. The text form cannot
+# distinguish `oifname { "a", "b" }` (both members forward) from
+# `oifname != "a"` (the opposite meaning) from a device-shaped string inside
+# `comment "..."`. A first-match regex over it silently drops set members —
+# which turns a leaked metered leg into applied=ok.
+#
+# Anything this parser cannot read with certainty prints `!unsupported:<why>`
+# and exits 3; the caller fails closed rather than guessing.
+AWK_DEVICES='
+function tokenize(s,    i, n, c, cur, e) {
+	n = length(s); i = 1; nt = 0
+	while (i <= n) {
+		c = substr(s, i, 1)
+		if (c == " " || c == "\t" || c == "\n" || c == "\r") { i++; continue }
+		if (c == "{" || c == "}" || c == "[" || c == "]" || c == ":" || c == ",") {
+			ty[++nt] = "p"; tx[nt] = c; i++; continue
+		}
+		if (c == "\"") {
+			cur = ""; i++
+			while (i <= n) {
+				c = substr(s, i, 1)
+				if (c == "\\") {
+					e = substr(s, i + 1, 1)
+					if (e == "n") cur = cur "\n"
+					else if (e == "t") cur = cur "\t"
+					else if (e == "r") cur = cur "\r"
+					else if (e == "u") { cur = cur "?"; i += 4 }
+					else cur = cur e
+					i += 2; continue
+				}
+				if (c == "\"") { i++; break }
+				cur = cur c; i++
+			}
+			ty[++nt] = "s"; tx[nt] = cur; continue
+		}
+		cur = ""
+		while (i <= n) {
+			c = substr(s, i, 1)
+			if (index("{}[]:, \t\n\r", c) > 0) break
+			cur = cur c; i++
+		}
+		ty[++nt] = "l"; tx[nt] = cur
+	}
+	return nt
+}
+function parse_value(path) {
+	if (ty[p] == "p" && tx[p] == "{") { parse_obj(path); return }
+	if (ty[p] == "p" && tx[p] == "[") { parse_arr(path); return }
+	p++
+	if (path != "") { np++; paths[np] = path; values[np] = tx[p - 1] }
+}
+function parse_obj(path,    k) {
+	p++
+	while (!(ty[p] == "p" && tx[p] == "}")) {
+		k = tx[p]; p++
+		p++
+		parse_value(path == "" ? k : path "." k)
+		if (ty[p] == "p" && tx[p] == ",") p++
+	}
+	p++
+}
+function parse_arr(path,    idx) {
+	p++; idx = -1
+	while (!(ty[p] == "p" && tx[p] == "]")) {
+		idx++
+		parse_value(path "[" idx "]")
+		if (ty[p] == "p" && tx[p] == ",") p++
+	}
+	p++
+}
+{ buf = buf $0 "\n" }
+END {
+	tokenize(buf)
+	if (nt == 0) { print "!unsupported:empty ruleset document"; exit 3 }
+	p = 1
+	parse_value("")
+	if (p <= nt) { print "!unsupported:trailing tokens"; exit 3 }
+	for (i = 1; i <= np; i++)
+		if (paths[i] ~ /^nftables\[[0-9]+\]\.rule\.expr\[[0-9]+\]\.match\.op$/)
+			op_at[substr(paths[i], 1, length(paths[i]) - 3)] = i
+	ns = 0
+	for (i = 1; i <= np; i++) {
+		if (paths[i] !~ /^nftables\[[0-9]+\]\.rule\.expr\[[0-9]+\]\.match\.left\.meta\.key$/) continue
+		if (values[i] != "oifname" && values[i] != "iifname") continue
+		rule = paths[i]; sub(/\..*$/, "", rule)
+		prefix = paths[i]; sub(/\.left.*$/, "", prefix)
+		right = prefix ".right"
+		op = (op_at[prefix] ? values[op_at[prefix]] : "")
+		if (op != "==" && op != "in") {
+			bad = 1
+			why = "ifname match uses a non-equality operator"
+		}
+		got = 0
+		for (j = 1; j <= np; j++) {
+			if (j == i) continue
+			if (substr(paths[j], 1, length(rule) + 1) != rule ".") continue
+			if (paths[j] == right) {
+				if (substr(values[j], 1, 1) == "@") {
+					bad = 1
+					why = "ifname match references a named set whose elements are not listed here"
+				} else { ns++; out[ns] = values[j]; got = 1 }
+			} else if (substr(paths[j], 1, length(right)) == right &&
+			           (substr(paths[j], length(right) + 1, 4) == ".set" ||
+			            substr(paths[j], length(right) + 1, 7) == ".concat")) {
+				ns++; out[ns] = values[j]; got = 1
+			} else if (substr(paths[j], 1, length(right)) == right || paths[j] == prefix) {
+				bad = 1
+				why = "ifname match right-hand side is not a plain string or anonymous set"
+			}
+		}
+		if (!got && !bad) { bad = 1; why = "ifname match with no readable right-hand side" }
+	}
+	if (bad) { print "!unsupported:" why; exit 3 }
+	for (i = 1; i <= ns; i++) print out[i]
+}
+'
+
 applied_devices() {
 	_chain="$(zone_chain)" || return 1
-	nft list chain inet fw4 "$_chain" 2>/dev/null \
-		| grep -o '[io]ifname[ {]*"[^"]*"' 2>/dev/null \
-		| sed 's/.*"\([^"]*\)".*/\1/' | tr ' ' '\n' | sed '/^$/d' | sort -u
+	_j="$(chain_json "$_chain")" || return 1
+	[ -n "$_j" ] || return 1
+	if ! _raw="$(printf '%s' "$_j" | awk "$AWK_DEVICES")"; then
+		case "$_raw" in
+			!unsupported:*) printf 'unsupported-ruleset:%s %s\n' "$_chain" "${_raw#!unsupported:}" >&2 ;;
+		esac
+		return 1
+	fi
+	printf '%s\n' "$_raw" | sed '/^$/d' | sort -u
 }
 
 # Returns 0 when the live ruleset matches the desired membership; prints one
@@ -104,10 +256,11 @@ verify_applied() {
 	# variable instead of saying why — a guard that cannot say why it failed is
 	# indistinguishable from one that passed.
 	_chain="$(zone_chain)" || {
-		say "no-zone-chain:$ZONE (live ruleset has neither srcnat_$ZONE nor forward_$ZONE)"
+		say "no-zone-chain:$ZONE (live ruleset has neither srcnat_$ZONE nor forward_$ZONE, or it could not be read as JSON)"
 		return 1
 	}
 	_applied="$(applied_devices)" || return 1
+	[ -n "${_applied:-}" ] || _applied="__none__"
 	for _leg in $ADD; do
 		_dev="$(device_of "$_leg")"
 		[ -n "$_dev" ] || { say "no-device:$_leg"; return 1; }
@@ -131,26 +284,30 @@ section="$(zone_section)"
 cur="$(uci -q get "firewall.$section.network" || true)"
 
 # --- config half: decide the commit from the diff ---------------------------
+# The diff is computed WITHOUT touching the staging area. Staging first and
+# deciding afterwards is how a "read-only" check left uncommitted deletions in
+# /tmp/.uci that a later `uci commit firewall` would silently absorb.
 changed=0
+stale_add=""
+stale_drop=""
 for leg in $ADD; do
-	case " $cur " in *" $leg "*) ;; *)
-        [ "$CHECK_ONLY" = 0 ] || die "config-stale (read-only; no edits staged)"
-        uci add_list "firewall.$section.network=$leg" || die "stage-add-failed"
-        changed=1 ;;
-    esac
+	case " $cur " in *" $leg "*) ;; *) changed=1; stale_add="$stale_add $leg" ;; esac
 done
 for leg in $DROP; do
-	case " $cur " in *" $leg "*)
-        [ "$CHECK_ONLY" = 0 ] || die "config-stale (read-only; no edits staged)"
-        uci del_list "firewall.$section.network=$leg" || die "stage-drop-failed"
-        changed=1 ;;
-    esac
+	case " $cur " in *" $leg "*) changed=1; stale_drop="$stale_drop $leg" ;; esac
 done
 
+if [ "$changed" = 1 ] && [ "$CHECK_ONLY" = 1 ]; then
+	die "config-stale (committed zone membership differs from the desired list; a write is required; would add:${stale_add:- none}; would drop:${stale_drop:- none})"
+fi
+
 if [ "$changed" = 1 ]; then
-	if [ "$CHECK_ONLY" = 1 ]; then
-		die "config-stale (committed zone membership differs from the desired list; a write is required)"
-	fi
+	for leg in $stale_add; do
+		uci add_list "firewall.$section.network=$leg" || die "stage-failed:add:$leg"
+	done
+	for leg in $stale_drop; do
+		uci del_list "firewall.$section.network=$leg" || die "stage-failed:drop:$leg"
+	done
 	uci commit firewall || die "commit-failed"
 	say "config=changed"
 else
@@ -174,10 +331,11 @@ if [ "$CHECK_ONLY" = 1 ]; then
 		die "applied-mismatch (a reload is required): $(printf '%s' "$why" | tr '\n' ' ')"
 	fi
 	say "applied=ok"
-	say "changed=$changed"
+	say "changed=0"
 	exit 0
 fi
 
+reloaded=0
 if [ "$reload_needed" = 1 ]; then
 	# NOT `|| true`. A discarded reload is how the paid leg stayed usable with a
 	# green recap; the caller must see this as a failure.
@@ -185,6 +343,7 @@ if [ "$reload_needed" = 1 ]; then
 		die "reload-failed: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"
 	fi
 	say "reload=ok"
+	reloaded=1
 else
 	say "reload=not-needed"
 fi
@@ -193,5 +352,14 @@ if ! why="$(verify_applied)"; then
 	die "applied-mismatch after reload: $(printf '%s' "$why" | tr '\n' ' ')"
 fi
 say "applied=ok"
-say "changed=$changed"
+
+# ONE change token the role can bind `changed_when` to. Either half moving is
+# a state change: the config was written, or the running ruleset was rebuilt.
+# Printing only the config half made a zone write that reloaded report
+# changed=false, which skipped the pbr reload wired to it.
+if [ "$changed" = 1 ] || [ "$reloaded" = 1 ]; then
+	say "changed=1"
+else
+	say "changed=0"
+fi
 exit 0

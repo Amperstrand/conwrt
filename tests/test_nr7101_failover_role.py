@@ -391,7 +391,12 @@ def test_role_ships_a_zone_guard_that_owns_write_reload_and_readback():
     assert "reload-failed" in body
     assert "applied-mismatch" in body
     assert "--check-only" in body
-    assert 'nft list chain inet fw4' in body
+    # It must read the LIVE ruleset, and now does so in the structured form:
+    # a text grep cannot tell an anonymous brace-set from a negated match from
+    # a device-shaped comment string (D3).
+    assert "list chain inet fw4" in body
+    assert "-j list chain inet fw4" in body
+    assert "unsupported" in body, "an unreadable ruleset must fail closed, not pass"
 
 
 def test_role_installs_the_zone_guard_executable():
