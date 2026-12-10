@@ -21,3 +21,11 @@
 - Remaining: restore-test tarball, sole-writer + mgd-channel check, converge
   with allow_metered_lan=false + srcnat readback, failover-verify (data plan),
   merge (operator only).
+
+- 2026-12-10 (cont.) D1/D2/D3 closed offline: --check-only issues zero
+  mutation verbs (diff computed before staging); changed=1 token covers
+  config-write OR reload and is tested against real task stdout; applied
+  membership read from nft -j JSON, negated/named-set/no--j fail closed.
+  92 passed (guard 27, role 45, daemon 20); shellcheck+sh -n clean.
+  Rebased onto sibling 3843780f; pushed 8d158f32 to fork/pr/nr7101-failover.
+  Open: forward-path packet proof, conntrack/offload, target nft -j capture.
