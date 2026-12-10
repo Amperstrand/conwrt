@@ -107,6 +107,23 @@ entitlement verdict is unchanged (`bundleActive:false`, 1000/1000 MB, 58.8 h
 left), and `ping -I wwand0 192.168.225.1` is 2/2 at 3.2 ms while `1.1.1.1` is
 100% loss — link and modem work; only the carrier refuses to forward.
 
+**Fourth read, 2026-12-10 — both defects closed, so the plan is the only
+blocker left.** [#1082](https://github.com/Amperstrand/conwrt/issues/1082) is
+fixed and merged (#1092, `5b97cd06`): `network.cellgw` is gone, no
+`192.168.225.x` address exists, `wwand0` carries the PDP's `/32`, and netifd
+holds the default (`mask: 0`, `nexthop: 0.0.0.0`) — the doctor now prints
+`PASS route: a default route goes through wwand0`.
+[#1078](https://github.com/Amperstrand/conwrt/issues/1078) is closed too:
+`phy0-sta0` is back (2/2, 23.8 ms) and the STA default sits at metric 20. The
+line is still unentitled (`bundleActive: false`, 1000/1000 MB, 42.8 h left,
+`rc 3`); `-I wwand0` stays 100% loss and a route-forced ping is 0 of 3 with the
+netdev's tx counter moving. **The trap this read added:** `ping -I <context
+address>` passes 3 of 3 at ~27 ms because the address binds the *source* and the
+STA's router NATs it — only `-I <netdev>` measures the context, and the
+doctor's `--probe` resolver leg has the same wrong-path hole
+([#1097](https://github.com/Amperstrand/conwrt/issues/1097)). Record in the
+[fifth read](../nr7101/NR7101-WWAND-ADOPTION.md#2026-12-10-fifth-read--both-defects-closed-the-entitlement-is-not-and-a-source-bound-ping-passes-on-the-wrong-path).
+
 ---
 
 ## N2 — eSIM through wwand

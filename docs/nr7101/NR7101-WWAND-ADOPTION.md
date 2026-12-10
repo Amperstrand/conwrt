@@ -13,9 +13,9 @@ the milestone is [N1 in the roadmap](../roadmap/nr7101-cellular-roadmap.md).
 | Unit | Zyxel NR7101, `root@192.168.1.1` |
 | OpenWrt | 25.12.4, r32933-4ccb782af7, ramips/mt7621, mipsel_24kc |
 | Modem | Quectel RG502Q-EA, NCM composition, netdev `wwand0` |
-| SIM | ICCID `89353082711112926704`, nadanada (262/03), roaming, LTE B7 |
-| STA leg | `phy0-sta0` = 10.2.229.61/16 via 10.2.0.1, metric 20, **0% loss** — *pre-reboot, 2026-12-09; down since the reboot, see [2026-12-10 re-measurement](#2026-12-10-re-measurement--still-no-traffic-and-now-no-fallback-either)* |
-| Cellular leg | `wwand0` = 100.100.223.126/32, metric 30 after the fix below, **no entitlement** |
+| SIM | ICCID `89••••••••••••••••••••`, nadanada (262/03), roaming, LTE B7 |
+| STA leg | `phy0-sta0` = 10.2.229.61/16 via 10.2.0.1, metric 20, **0% loss** — *as installed 2026-12-09; it was down for a day and is back, 0% loss at 23.8 ms, in the [fifth read](#2026-12-10-fifth-read--both-defects-closed-the-entitlement-is-not-and-a-source-bound-ping-passes-on-the-wrong-path)* |
+| Cellular leg | `wwand0` = the PDP's `/32`, metric 30 after the fix below, **no entitlement** (address moved with the session; see the fifth read) |
 
 ## The pin — what was installed
 
@@ -85,7 +85,7 @@ No `ifup`, `reload`, `reattach` or `wwandctl` call sits between boot and
 
 | # | Criterion | Status | Evidence |
 |---|---|---|---|
-| 1 | `wwandctl status` `CONNECTED` with a named SIM | **PASS** | `wwandctl status`: `CONNECTED`, ICCID `89353082711112926704`; `wwandctl sims`: one card, `active` |
+| 1 | `wwandctl status` `CONNECTED` with a named SIM | **PASS** | `wwandctl status`: `CONNECTED`, ICCID `89••••••••••••••••••••`; `wwandctl sims`: one card, `active` |
 | 2 | `ping -I wwand0` → 0% loss | **FAIL — 100% loss** | the line has no entitlement; see below. **The test is also invalid as written** — a leftover `cellgw` DHCP client owns the default route on `wwand0`, so this ping would measure the ECM path; see the [third read](#2026-12-10-third-read--the-route-on-wwand0-is-not-wwands) and [#1082](https://github.com/Amperstrand/conwrt/issues/1082) |
 | 3 | session survives a cold reboot, no manual steps | **PASS (observed)** | boot trace above; brought up by `S19wwand` |
 | 4 | `/overlay` headroom after install | **PASS** | 7.5 M free, 49% |
@@ -197,7 +197,7 @@ adopted `/32`). Do not script a metric change and assume the reload applied it.
 
 ## What finishes N1
 
-1. Top up ICCID `89353082711112926704` (the line is `esimc_1GB_7D_DE_V2`;
+1. Top up ICCID `89••••••••••••••••••••` (the line is `esimc_1GB_7D_DE_V2`;
    expiry 2026-12-12T13:52Z, so the bundle window matters).
 2. `ping -I wwand0 -c 3 1.1.1.1` → 0% loss, and DNS/TLS through the leg.
    A ping alone is not enough for N1; the exit says real traffic.
@@ -246,7 +246,7 @@ move, and the fallback the 12-09 record relied on is gone.
 |---|---|
 | `apk info -v` | `wwand-1.9.0-r1`, `wwand-ncm-1.9.0-r1`, `wwand-qmi-1.9.0-r1`, `ucode-mod-struct`, `kmod-rmnet` — the `stable` pin, unchanged |
 | daemon | `ucode /usr/sbin/wwand`, pid 1723 (started at boot, `S19wwand`) |
-| `wwandctl sims` | `89353082711112926704  wwmodem_auto  active · imsi 272250101293975` |
+| `wwandctl sims` | `89••••••••••••••••••••  wwmodem_auto  active · imsi 272•••••••••••••` |
 | `wwandctl status` | `state CONNECTED`, `datapath auto → cdc_ether`, `data down 0 bytes up 0 bytes` |
 | `network.wwan0.metric` | `30` — still the backup, unchanged by the boot |
 
@@ -260,7 +260,7 @@ nslookup github.com                → connection timed out; no servers reached
 and the carrier still refuses entitlement, read host-side on 2026-12-10:
 
 ```json
-{"iccid":"89353082711112926704","bundleActive":false,"bundleName":"esimc_1GB_7D_DE_V2",
+{"iccid":"89••••••••••••••••••••","bundleActive":false,"bundleName":"esimc_1GB_7D_DE_V2",
 "usedMB":1000.0,"totalMB":1000.0,"remainingMB":0.0,"usedPct":100,
 "expiry":"2026-12-12T13:52:03+00:00","hoursLeft":62.7,
 "state":["bundle not active","quota exhausted"],"rc":3}
@@ -276,13 +276,13 @@ The AP is still there and still the one we authenticate against, but it
 reports its channel as full:
 
 ```text
-BSS b2:36:4a:2a:03:32  SSID StarGate  freq 2412  signal -74 dBm
+BSS b2:36:4a:XX:XX:XX  SSID StarGate  freq 2412  signal -74 dBm
 RSN: PSK/CCMP, caps 0x0000 (no PMF)
 BSS Load: station count 1, channel utilisation 254/255
 ```
 
 Three UniFi BSSes (`TollGate-AF92`, `c08r4d0r-AF92`, `archipelago`, all
-`a8:63:7d:dc:51:65`) sit on the same channel at **-40 dBm** from this unit —
+`a8:63:7d:XX:XX:XX`) sit on the same channel at **-40 dBm** from this unit —
 34 dB above StarGate. Every attempt dies at auth (3 tries, then timeout), never
 reaching the 4-way handshake, so this is RF/channel, not the PSK.
 
@@ -314,7 +314,7 @@ what the traffic test is allowed to conclude.
 | nadanada API (`tools/nadanada/nadanada-quota.py`) | `bundleActive: false`, 1000.0/1000.0 MB, `remainingMB: 0.0`, `rc 3`, **58.8 h** left on the window |
 | `apk info -v \| grep wwand` | `wwand-1.9.0-r1`, `wwand-ncm-1.9.0-r1`, `wwand-qmi-1.9.0-r1` — the `stable` pin, unchanged |
 | daemon | ubus `wwand.instance1`: `running`, pid 1723, respawn threshold 3600 |
-| `wwandctl sims` | `89353082711112926704  wwmodem_auto  active · imsi 272250101293975` |
+| `wwandctl sims` | `89••••••••••••••••••••  wwmodem_auto  active · imsi 272•••••••••••••` |
 | ECM fallback | `/usr/lib/lpac`, `/usr/bin/esim-lpac`, `/usr/libexec/nr7101-{at-query,ecm,esim-gates}.sh` all present |
 | `/overlay` | 7.0 M of 15.3 M used, **7.5 M free, 52%** |
 
@@ -356,7 +356,7 @@ must not be read as "nothing crossed the link", and neither is a spend meter
 
 **Still blocked, in order:**
 
-1. Top-up of ICCID `89353082711112926704` — a purchase, 58.8 h left on the
+1. Top-up of ICCID `89••••••••••••••••••••` — a purchase, 58.8 h left on the
    current window so a new bundle starts a new window.
 2. [#1082](https://github.com/Amperstrand/conwrt/issues/1082) — remove the
    stray `cellgw` manager so the acceptance test measures wwand.
@@ -378,7 +378,7 @@ Nothing was installed, restarted or reconfigured; every check below is a read.
 | nadanada API (`tools/nadanada/nadanada-quota.py --iccid … --json`) | `bundleActive: false`, 1000.0/1000.0 MB, `remainingMB: 0.0`, `rc 3`, **54.8 h** left on the window |
 | `apk info -v \| grep wwand` | `wwand-1.9.0-r1`, `wwand-ncm-1.9.0-r1`, `wwand-qmi-1.9.0-r1` — the `stable` pin, unchanged |
 | `wwandctl status` | `MODEM READY`, `INTERFACE wwan0 CONNECTED`, `datapath auto → cdc_ether`, `data down 0 up 0` |
-| `wwandctl sims` | `89353082711112926704  wwmodem_auto  active` — the card is seen |
+| `wwandctl sims` | `89••••••••••••••••••••  wwmodem_auto  active` — the card is seen |
 | `AT+QGDCNT?` | `0,0` — the per-boot counter, not a spend meter (the API is) |
 | `/overlay` | 7,680 K of 15,712 K used, **7,188 K free, 52%** |
 | `phy0-sta0` | **DOWN**, `iw … link` = `Not connected` ([#1078](https://github.com/Amperstrand/conwrt/issues/1078) unchanged) |
@@ -410,3 +410,63 @@ that would pass on the wrong path. The criterion itself is unchanged and still
 
 **Still blocked, in order** (unchanged): the top-up, then #1082, then the
 traffic verdict, then #1078 for general egress.
+
+## 2026-12-10 fifth read — both defects closed, the entitlement is not, and a source-bound ping passes on the wrong path
+
+Fifth read, ~28.4 h uptime. Nothing was installed, restarted or reconfigured;
+every check below is a read, except the route-forced ping, whose table and rule
+were removed in the same session and the removal verified.
+
+| Check | Result |
+|---|---|
+| `ip -4 addr show usb0` | `Device "usb0" does not exist` — the ECM netdev is gone and `wwand0` owns the PDP address |
+| `apk info -v \| grep wwand` | `wwand-1.9.0-r1`, `wwand-ncm-1.9.0-r1`, `wwand-qmi-1.9.0-r1` — the `stable` pin, unchanged |
+| `wwandctl status` | `READY`, LTE, 35 °C, apdu `at`, `CONNECTED`, `datapath auto → cdc_ether`, `data down 0 up 0` |
+| `wwandctl sims` | one card, `active` |
+| `ip -4 addr show wwand0` | one `/32` — the PDP address moved with the session, as a `/32` QMI context does |
+| `ip -4 route show default` | `via 10.2.0.1 dev phy0-sta0 proto static src … metric 20` and `dev wwand0 proto static scope link metric 30` |
+| `ubus call network.interface.wwan0 status` | a mask-32 address and a mask-0 route with `nexthop 0.0.0.0` — **netifd holds the default** |
+| `uci show network \| grep -c cellgw` | `0`, and no `192.168.225.x` address — [#1082](https://github.com/Amperstrand/conwrt/issues/1082) closed by [#1092](https://github.com/Amperstrand/conwrt/pull/1092) (`5b97cd06`) |
+| `ping -I 10.2.229.61 1.1.1.1` | 2/2, 23.0–24.5 ms — the STA leg is back; [#1078](https://github.com/Amperstrand/conwrt/issues/1078) closed |
+| `wwand-doctor.sh` (no `--probe`) | PASS daemon, port, modem, line, netifd, address, route, DNS, no recovery; 2 UNKNOWN (card/eSIM profile, debug-level log); `VERDICT cannot say` |
+| `/overlay` | 7.5 M of 15.3 M used, 7.0 M free, 52% |
+| nadanada API | `bundleActive: false`, 1000.0/1000.0 MB, `remainingMB: 0.0`, expires `2026-12-12T13:52Z`, **42.8 h** left, `rc 3` |
+
+**The measurement trap, measured.** With the PDP address on the netdev,
+`ping -c 3 -I <context address> 1.1.1.1` returned **3 of 3 replies at 25.1–28.6
+ms on an unentitled line**. It did not go over the modem:
+
+```text
+ip route get 1.1.1.1 from <context address> → via 10.2.0.1 dev phy0-sta0 uid 0
+```
+
+The address binds the **source**, not the path: the packet left through the STA,
+whose router NATs that CGNAT source like any other, and the reply proves the STA
+leg works and nothing about the context. This is the shape an operator reaches
+for first now that the netdev carries a `/32` instead of a subnet.
+
+The device-bound forms agree with each other and with the carrier:
+
+```text
+ping -c 2 -W 4 -I wwand0 1.1.1.1                    → 0 of 2, 100% loss
+ip route add 1.1.1.1/32 dev wwand0 table 4242
+ip rule add to 1.1.1.1/32 lookup 4242 priority 100
+ping -c 3 -W 4 1.1.1.1                              → 0 of 3, 100% loss
+wwand0 tx_bytes +212, rx_bytes +72                  → the modem transmitted; nothing came back
+ip rule del …; ip route flush table 4242            → verified empty
+```
+
+So `-I <netdev>` is a path test and `-I <context address>` is not. N1's
+criterion already names the netdev; the address form is written down here as
+**not evidence**, because it is the wrong-path pass this milestone was told to
+stop accepting.
+
+The doctor's own `--probe` has the same hole in its resolver leg — the lookup is
+routed by the preferred default, so it would have reported a pass-shaped
+`WARN … the line carries traffic (the resolver answered)` on this unentitled
+line. Filed as [#1097](https://github.com/Amperstrand/conwrt/issues/1097); the
+`--probe` verdict is not used for N1 until it is fixed.
+
+**Still blocked, in order** (shortened): the top-up, then the traffic verdict
+over the context's own route. Both defects the install exposed (#1082, #1078)
+are closed, so the plan is the only blocker left.
