@@ -105,6 +105,27 @@ printf '%s\n' "$1" >> "$STUB/pbr.calls"
 exit 0
 """
 
+STUB_IP = r"""#!/bin/sh
+# `ip route get <target> oif <dev>` -> the route the kernel would use.
+# $STUB/egress.<dev> names the device the kernel actually picks; absent means
+# "the device you asked about", which is the ordinary single-uplink case.
+[ "${1:-}" = "route" ] || exit 1
+[ "${2:-}" = "get" ] || exit 1
+target="$3"; oif=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    oif) oif="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "$oif" ] || exit 1
+dev="$oif"
+[ -f "$STUB/egress.$oif" ] && dev="$(cat "$STUB/egress.$oif")"
+[ -n "$dev" ] || exit 1
+printf '%s via 10.0.0.1 dev %s src 10.0.0.2 uid 0\n' "$target" "$dev"
+exit 0
+"""
+
 
 def _write_exec(path: pathlib.Path, body: str) -> None:
     path.write_text(body)
@@ -123,6 +144,7 @@ def _harness(tmp_path: pathlib.Path) -> dict:
         ("logger", "#!/bin/sh\nexit 0\n"),
         ("sleep", "#!/bin/sh\nexit 0\n"),
         ("pbr-init", STUB_PBR_INIT),
+        ("ip", STUB_IP),
     ):
         _write_exec(stub / name, body)
 
@@ -435,3 +457,126 @@ def test_status_says_why_a_selected_p2p_leg_has_no_reach(tmp_path):
     assert res.returncode == 0, res.stdout + res.stderr
     assert "selected=wwan0" in res.stdout, res.stdout
     assert "reach-undefined-p2p" in res.stdout, res.stdout
+
+
+# --- egress ownership: `healthy=yes` must mean THIS leg carried the packet ---
+#
+# `ping -I <dev>` binds the source address; it does not choose the egress. With
+# a default route in the main table pointing at another leg, the kernel can send
+# the probe out that other door and the leg under test gets credit for a path it
+# never carried. On this unit the p2p default (wwand0) sits in the main table,
+# so a probe "through" the STA leg can leave via the cellular line and report
+# healthy=yes — the exact substitution that makes failover a lie.
+
+def _egress(h: dict, dev: str, actual: str) -> None:
+    """Declare what the kernel really uses for a probe aimed at `dev`."""
+    (h["stub"] / f"egress.{dev}").write_text(actual)
+
+
+def test_healthy_requires_the_probe_to_leave_by_the_leg_under_test(tmp_path):
+    """A probe that passes through ANOTHER device is evidence about that
+    device. Reporting it as this leg's health is how a blackhole gets a green
+    status."""
+    h = _harness(tmp_path)
+    h["set"]("nr7101_failover.main.leg", "wwan")
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True)
+    _egress(h, "phy0-sta0", "wwand0")   # kernel sends it out the other leg
+
+    res = _run(h, "--status")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    line = [l for l in res.stdout.splitlines() if l.startswith("leg=wwan ")][0]
+    assert "healthy=no" in line, (
+        "a probe that left by wwand0 proves nothing about phy0-sta0: " + line
+    )
+    assert "egress=other" in line, line
+
+
+def test_healthy_yes_requires_own_egress_and_a_passing_probe(tmp_path):
+    h = _harness(tmp_path)
+    h["set"]("nr7101_failover.main.leg", "wwan")
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True)
+    _egress(h, "phy0-sta0", "phy0-sta0")
+
+    res = _run(h, "--status")
+
+    line = [l for l in res.stdout.splitlines() if l.startswith("leg=wwan ")][0]
+    assert "healthy=yes" in line, line
+    assert "egress=own" in line, line
+
+
+def test_p2p_leg_reports_the_reach_undefined_marker_on_the_status_line(tmp_path):
+    """`reach=no` alone is indistinguishable from "gateway down". A p2p leg is a
+    third state (no first hop exists), and the two-path gate has to tell them
+    apart to accept a healthy p2p leg without weakening itself."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=True, gateway=P2P_NEXTHOP)
+    _egress(h, "wwand0", "wwand0")
+
+    res = _run(h, "--status")
+
+    line = [l for l in res.stdout.splitlines() if l.startswith("leg=wwan0 ")][0]
+    assert "p2p=yes" in line, line
+    assert "healthy=yes" in line and "egress=own" in line, line
+
+
+def test_a_non_p2p_leg_is_not_marked_p2p(tmp_path):
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True, gateway="10.2.0.1")
+    _egress(h, "phy0-sta0", "phy0-sta0")
+
+    res = _run(h, "--status")
+
+    line = [l for l in res.stdout.splitlines() if l.startswith("leg=wwan ")][0]
+    assert "p2p=no" in line, line
+
+
+# --- B1/B2 scope: what the daemon can and cannot re-admit on its own -------
+#
+# The reviewer's B1/B2 concern is that the metered guard lives only in the role:
+# the daemon has no `metered` concept, so any later write to `main.leg` would
+# re-admit the paid leg. That is true, and it is a statement about a PRIVILEGED
+# CONFIG CHANGE, not about the default config. These two tests pin the actual
+# contract, so a future change that breaks it goes red:
+#
+#   * with the role's filtered leg list (the default, allow_metered_lan=false),
+#     the daemon never probes, never selects and never reloads pbr for a
+#     metered leg — even when that leg is healthy;
+#   * with no healthy leg it leaves the policy alone (no all-down action), so
+#     management access survives an outage.
+
+
+def test_daemon_never_selects_a_leg_outside_the_configured_list(tmp_path):
+    """The eligible list IS the policy. A metered leg absent from `main.leg` is
+    invisible to the daemon even when it is the only healthy one."""
+    h = _harness(tmp_path)
+    h["set"]("nr7101_failover.main.leg", "wwan")
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=True)   # healthy, unlisted
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 1, "no listed leg is healthy; selection must not move"
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan"
+    assert h["value"]("pbr.config.uplink_interface") == "wwan"
+    assert h["calls"]() == [], "pbr was reloaded for an ineligible leg"
+    inv = (h["stub"] / "ping.invocations")
+    if inv.exists():
+        assert not [l for l in inv.read_text().splitlines() if l.endswith("wwand0")] \
+            and "wwand0" not in inv.read_text(), (
+                "the daemon probed a leg the operator excluded"
+            )
+
+
+def test_no_healthy_leg_never_tears_anything_down(tmp_path):
+    """An outage must not cost management access: no pbr reload, no policy
+    rewrite, no interface action. The last known policy stays in place."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False)
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 1
+    assert h["calls"]() == []
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan"

@@ -30,22 +30,48 @@
   register: fo_before
   changed_when: false
 
-- name: Count the reachable and the internet-capable legs
+- name: Count the legs that can PROVE an own-path, and the internet-capable ones
+  # "Two reachable legs" was the old bar, and on this unit it is unsatisfiable:
+  # the cellular leg is point-to-point, so its reach is undefined by physics and
+  # `reach=yes` is false however well the line works. A gate that can never go
+  # green is not a gate — it just stops the run from ever being honest.
+  #
+  # The bar is now: two legs each able to prove a path OF ITS OWN. That is
+  # `egress=own` (the kernel would send the probe out of this device) AND a
+  # selection level of net or reach. A leg whose probe only passed because the
+  # kernel chose another door does not count, which is the failure mode that
+  # made `healthy=yes` meaningless on a p2p default route.
   ansible.builtin.raw: |
-    echo "reach=$(/usr/bin/nr7101-failover --status | grep -c 'reach=yes')"
-    echo "net=$(/usr/bin/nr7101-failover --status | grep -c 'healthy=yes')"
+    out="$(/usr/bin/nr7101-failover --status)"
+    own=0
+    while IFS= read -r line; do
+      case "$line" in
+        leg=*)
+          printf '%s\n' "$line" | grep -q 'egress=own' || continue
+          printf '%s\n' "$line" | grep -qE 'reach=yes|healthy=yes' || continue
+          own=$((own + 1)) ;;
+      esac
+    done <<EOF
+    $out
+    EOF
+    echo "own_path=$own"
+    echo "reach=$(printf '%s\n' "$out" | grep -c 'reach=yes')"
+    echo "net=$(printf '%s\n' "$out" | grep -c 'healthy=yes')"
+    echo "p2p=$(printf '%s\n' "$out" | grep -c 'p2p=yes')"
   register: fo_counts
   changed_when: false
 
-- name: Refuse to claim failover without a reachable second leg
+- name: Refuse to claim failover without two independently steerable legs
   ansible.builtin.assert:
     that:
-      - fo_counts.stdout is search('(?m)^reach=([2-9]|[1-9][0-9])$')
+      - fo_counts.stdout is search('(?m)^own_path=([2-9]|[1-9][0-9])$')
     fail_msg: |
-      This gate needs at least TWO reachable legs — one to break, one to move
-      to. Measured:
+      This gate needs at least TWO legs that can prove a path of their own —
+      one to break, one to move to. Measured:
       {{ fo_before.stdout }}
-      One reachable leg proves nothing about failover.
+      {{ fo_counts.stdout }}
+      One steerable leg proves nothing about failover. `reach=no` on a p2p leg
+      is expected and is not the reason this fails; `egress=other` is.
 
 - name: Refuse to spend a metered line without the explicit N3 decision
   ansible.builtin.assert:
@@ -233,9 +259,15 @@
     dev="$(ubus call network.interface.$sel status 2>/dev/null | jsonfilter -e '@.l3_device')"
     /usr/bin/nr7101-failover --status | grep -q '^mode=net$' || {
       echo "restored but mode is not net"; /usr/bin/nr7101-failover --status; exit 1; }
+    # The probe must leave by the restored leg, not merely succeed. Reading the
+    # route the kernel would use is the difference between "internet works" and
+    # "internet works through this door"; the latter is what failover claims.
+    ip route get {{ nr7101_failover_probe_target }} oif "$dev" 2>/dev/null \
+      | grep -q "dev $dev " || {
+      echo "restored leg does not own the egress for the probe target"; exit 1; }
     ping -c 3 -W 2 -I "$dev" {{ nr7101_failover_probe_target }} >/dev/null 2>&1 || {
       echo "no-internet-through-$dev after restore"; exit 1; }
-    echo "internet-restored-via=$dev"
+    echo "internet-restored-via=$dev (egress=own)"
   register: fo_internet
   changed_when: false
   failed_when: fo_internet.rc != 0

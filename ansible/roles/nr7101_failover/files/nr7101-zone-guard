@@ -1,0 +1,189 @@
+#!/bin/sh
+# nr7101-zone-guard — keep the LAN forwarding zone honest and PROVE it applied.
+#
+# WHY THIS IS A PROGRAM AND NOT THREE LINES OF `raw`
+#
+# The zone is what makes an uplink usable by LAN clients at all (masquerade +
+# lan->wan forwarding). For this unit that is also the N3 leak: a paid SIM
+# carried 1000 MB in three days through exactly this membership. The previous
+# implementation wrote the membership, ran `fw4 reload >/dev/null 2>&1 || true`
+# and reported success — so a reload that failed (firewall restart in progress,
+# nft error) left the paid leg forwarding-eligible with a green play recap.
+#
+# It also went green the *other* way: when the committed uci already matched the
+# desired list it printed "unchanged" and touched nothing, even if the running
+# ruleset had been rebuilt from something else (a reboot, a manual `fw4
+# restart`, a failed earlier reload). "The config is right" is not "the policy
+# is applied", and the difference is a live leak.
+#
+# So: the config diff decides whether to COMMIT, and the LIVE ruleset decides
+# whether to RELOAD and whether the result is acceptable. A reload failure is
+# never discarded.
+#
+# USAGE
+#   nr7101-zone-guard --zone wan --add "wwan" --drop "wwan0"
+#       converge: write the membership if it differs, reload if needed, verify.
+#   nr7101-zone-guard --zone wan --add "wwan" --drop "wwan0" --check-only
+#       read-only: exit 0 only if the config AND the live ruleset both match.
+#       Used as the read-back assertion so a play cannot go green on a
+#       committed-but-unapplied zone.
+#
+# EXIT CODES
+#   0  applied state matches the desired one (or --check-only proved it does)
+#   1  could not be applied / verified — fail closed, never report success
+#   2  usage error
+
+set -u
+
+FW4_BIN="${NRF_FW4_BIN:-fw4}"
+
+ZONE="wan"
+ADD=""
+DROP=""
+CHECK_ONLY=0
+
+say() { printf '%s\n' "$*"; }
+die() { say "FAIL:$*"; exit 1; }
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--zone)       [ $# -ge 2 ] || die "usage"; ZONE="$2"; shift 2 ;;
+		--add)        [ $# -ge 2 ] || die "usage"; ADD="$2"; shift 2 ;;
+		--drop)       [ $# -ge 2 ] || die "usage"; DROP="$2"; shift 2 ;;
+		--check-only) CHECK_ONLY=1; shift ;;
+		*)            say "usage: $0 --zone <zone> --add \"<legs>\" --drop \"<legs>\" [--check-only]"
+		              exit 2 ;;
+	esac
+done
+
+[ -n "$ZONE" ] || die "usage: --zone is required"
+
+# The uci section whose .name is the zone. Never guess by index: a unit with a
+# hand-edited firewall can have `wan` at any position.
+zone_section() {
+	uci show firewall 2>/dev/null \
+		| sed -n "s/^firewall\.\([^.]*\)\.name='$ZONE'$/\1/p" | head -1
+}
+
+# The interface name in a zone is the UCI network section; the ruleset is built
+# from the l3 device it resolves to. Both directions of the check need the
+# device, not the section name.
+device_of() {
+	_d="$(ubus call "network.interface.$1" status 2>/dev/null \
+		| jsonfilter -e '@.l3_device' 2>/dev/null)"
+	[ -n "$_d" ] || _d="$(uci -q get "network.$1.device" 2>/dev/null)"
+	printf '%s' "$_d"
+}
+
+# The zone's chains in the running ruleset. srcnat_<zone> is masquerade — the
+# mechanism that makes a leg usable for LAN clients — so it is the leak surface
+# itself. forward_<zone> is the fallback for a zone with masq disabled; if
+# neither exists the zone is not in the live ruleset at all and nothing can be
+# proven, which is a failure, not a pass.
+zone_chain() {
+	for _c in "srcnat_$ZONE" "forward_$ZONE"; do
+		nft list chain inet fw4 "$_c" >/dev/null 2>&1 && { printf '%s' "$_c"; return 0; }
+	done
+	return 1
+}
+
+# Devices the LIVE ruleset actually forwards/masquerades for.
+applied_devices() {
+	_chain="$(zone_chain)" || return 1
+	nft list chain inet fw4 "$_chain" 2>/dev/null \
+		| grep -o '[io]ifname[ {]*"[^"]*"' 2>/dev/null \
+		| sed 's/.*"\([^"]*\)".*/\1/' | tr ' ' '\n' | sed '/^$/d' | sort -u
+}
+
+# Returns 0 when the live ruleset matches the desired membership; prints one
+# reason line per mismatch so the caller can report it verbatim.
+verify_applied() {
+	# The chain name is resolved HERE, not inherited from applied_devices: that
+	# runs in a command substitution subshell, so a variable set there is gone by
+	# the next line. With `set -u` the mismatch path then died on an unbound
+	# variable instead of saying why — a guard that cannot say why it failed is
+	# indistinguishable from one that passed.
+	_chain="$(zone_chain)" || {
+		say "no-zone-chain:$ZONE (live ruleset has neither srcnat_$ZONE nor forward_$ZONE)"
+		return 1
+	}
+	_applied="$(applied_devices)" || return 1
+	for _leg in $ADD; do
+		_dev="$(device_of "$_leg")"
+		[ -n "$_dev" ] || { say "no-device:$_leg"; return 1; }
+		printf '%s\n' "$_applied" | grep -qx "$_dev" \
+			|| { say "missing:$_leg -> $_dev not in $_chain"; return 1; }
+	done
+	for _leg in $DROP; do
+		_dev="$(device_of "$_leg")"
+		# An absent device is not a leak; an absent interface is not our bug.
+		[ -n "$_dev" ] || continue
+		if printf '%s\n' "$_applied" | grep -qx "$_dev"; then
+			say "leak:$_leg -> $_dev still in $_chain"
+			return 1
+		fi
+	done
+	return 0
+}
+
+section="$(zone_section)"
+[ -n "$section" ] || die "no-such-zone:$ZONE"
+cur="$(uci -q get "firewall.$section.network" || true)"
+
+# --- config half: decide the commit from the diff ---------------------------
+changed=0
+for leg in $ADD; do
+	case " $cur " in *" $leg "*) ;; *) uci add_list "firewall.$section.network=$leg"; changed=1 ;; esac
+done
+for leg in $DROP; do
+	case " $cur " in *" $leg "*) uci del_list "firewall.$section.network=$leg"; changed=1 ;; esac
+done
+
+if [ "$changed" = 1 ]; then
+	if [ "$CHECK_ONLY" = 1 ]; then
+		die "config-stale (committed zone membership differs from the desired list; a write is required)"
+	fi
+	uci commit firewall || die "commit-failed"
+	say "config=changed"
+else
+	say "config=unchanged"
+fi
+
+# --- applied half: decide the reload from the RULESET, not the diff ---------
+# This is the retry path. A previous run can have committed the config and died
+# before (or during) the reload; `changed=0` says nothing about what is running.
+reload_needed=0
+if [ "$changed" = 1 ]; then
+	reload_needed=1
+else
+	verify_applied >/dev/null 2>&1 || reload_needed=1
+fi
+
+if [ "$CHECK_ONLY" = 1 ]; then
+	# Read-only: never reload, but never pass on an unapplied zone either.
+	if [ "$reload_needed" = 1 ]; then
+		why="$(verify_applied)"
+		die "applied-mismatch (a reload is required): $(printf '%s' "$why" | tr '\n' ' ')"
+	fi
+	say "applied=ok"
+	say "changed=$changed"
+	exit 0
+fi
+
+if [ "$reload_needed" = 1 ]; then
+	# NOT `|| true`. A discarded reload is how the paid leg stayed usable with a
+	# green recap; the caller must see this as a failure.
+	if ! out="$("$FW4_BIN" reload 2>&1)"; then
+		die "reload-failed: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-400)"
+	fi
+	say "reload=ok"
+else
+	say "reload=not-needed"
+fi
+
+if ! why="$(verify_applied)"; then
+	die "applied-mismatch after reload: $(printf '%s' "$why" | tr '\n' ' ')"
+fi
+say "applied=ok"
+say "changed=$changed"
+exit 0

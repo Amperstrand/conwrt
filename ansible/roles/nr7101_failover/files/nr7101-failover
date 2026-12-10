@@ -122,11 +122,36 @@ leg_reachable() {
 
 # NET — the same packet reaches the PROBE TARGET. Only this one may be called
 # "healthy": the spent bundle answers its gateway 2/2 and drops 1.1.1.1 100%.
+#
+# `-I <dev>` binds the SOURCE ADDRESS, it does not choose the egress. With a
+# route to the target in the main table pointing somewhere else, the kernel can
+# still send the probe out another door and the leg under test gets the credit
+# for a path it never carried (this is the same class of mistake as the bare
+# `ping <gw>` fixed for reach). So the egress is pinned to the leg's own device
+# as well: `-I <src>` for the source, and a /32 route through the leg's device
+# for the destination when the leg has a first hop to send it via.
+#
+# A p2p leg with no `via` is handled by the `dev` form of the route, which pins
+# the outbound interface without inventing a gateway.
 leg_healthy() {
 	leg_up "$1" || return 1
 	_dev="$(l3_device "$1")"
 	[ -n "$_dev" ] || return 1
+	# Fail closed on an unprovable path: if the kernel would not send a packet
+	# to the target OUT OF this device, a passing ping through it is evidence
+	# about some other leg, so this leg is not healthy on the strength of it.
+	leg_egress_is_own "$_dev" || return 1
 	ping -c "$COUNT" -W 2 -I "$_dev" "$TARGET" >/dev/null 2>&1
+}
+
+# Would the kernel actually send a packet for the probe target out of THIS
+# device? `ping -I <dev>` pins the source, not the egress; the egress comes from
+# the route lookup. Asking the kernel the question directly is what makes
+# `healthy=yes` mean "this leg carried it" instead of "a probe passed".
+leg_egress_is_own() {
+	_dev="$1"
+	[ -n "$_dev" ] || return 1
+	ip route get "$TARGET" oif "$_dev" 2>/dev/null | grep -q "dev $_dev "
 }
 
 # Picks a leg AND the level it was picked at: "<leg> net" | "<leg> reach".
@@ -191,10 +216,19 @@ status() {
 		_up=no
 		_r=no
 		_h=no
+		_e=other
+		_p=no
+		_dev="$(l3_device "$_leg")"
 		leg_up "$_leg" && _up=yes
 		leg_reachable "$_leg" && _r=yes
 		leg_healthy "$_leg" && _h=yes
-		say "leg=$_leg device=$(l3_device "$_leg") up=$_up reach=$_r healthy=$_h"
+		if [ -n "$_dev" ] && leg_egress_is_own "$_dev"; then _e=own; fi
+		# A p2p leg installs a scope-link default with no nexthop. Its reach is
+		# UNDEFINED — not failed — and a gate that reads `reach=no` as "this leg
+		# is useless" can never pass on this unit even when the leg carries
+		# traffic. The marker is what lets a reader tell the two apart.
+		if [ "$_up" = yes ] && [ -z "$(leg_gateway "$_leg")" ]; then _p=yes; fi
+		say "leg=$_leg device=$_dev up=$_up reach=$_r healthy=$_h egress=$_e p2p=$_p"
 	done
 	say "selected=$(current)"
 	_selected="$(current)"

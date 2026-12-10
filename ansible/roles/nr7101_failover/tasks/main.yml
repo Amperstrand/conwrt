@@ -100,7 +100,7 @@
   changed_when: "'installed' in failover_pkg.stdout"
   failed_when: failover_pkg.rc != 0
 
-- name: Push the failover daemon and its init script
+- name: Push the failover daemon, its init script and the zone guard
   # scp -O, not the copy module: dropbear has no sftp-server. Done from the
   # controller because an inline Jinja body produced a zero-byte file on this
   # unit once already (the ECM role carries the same note).
@@ -112,7 +112,8 @@
     opts="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={{ nr7101_failover_known_hosts }}"
     changed=0
     for pair in "{{ role_path }}/files/nr7101-failover:/usr/bin/nr7101-failover" \
-                "{{ role_path }}/files/nr7101-failover.init:/etc/init.d/nr7101-failover"; do
+                "{{ role_path }}/files/nr7101-failover.init:/etc/init.d/nr7101-failover" \
+                "{{ role_path }}/files/nr7101-zone-guard:/usr/sbin/nr7101-zone-guard"; do
       src="${pair%%:*}"; dst="${pair#*:}"
       want="$(sha256sum "$src" | cut -d' ' -f1)"
       have="$(ssh $opts -p "$port" "$user@$host" "sha256sum $dst 2>/dev/null | cut -d' ' -f1" || true)"
@@ -121,7 +122,7 @@
         changed=1
       fi
     done
-    ssh $opts -p "$port" "$user@$host" 'chmod 755 /usr/bin/nr7101-failover /etc/init.d/nr7101-failover'
+    ssh $opts -p "$port" "$user@$host" 'chmod 755 /usr/bin/nr7101-failover /etc/init.d/nr7101-failover /usr/sbin/nr7101-zone-guard'
     echo "changed=$changed"
   args:
     executable: /bin/sh
@@ -282,43 +283,55 @@
   changed_when: "'written' in failover_meter.stdout"
   failed_when: failover_meter.rc != 0
 
-- name: Keep metered legs out of the forwarding zone (idempotent)
+- name: Keep metered legs out of the forwarding zone, and PROVE it applied
   # The zone is what makes a leg usable for LAN clients at all (masquerade +
-  # lan->wan forwarding). Adding a metered leg here is the N3 leak. This task
-  # adds every eligible leg and removes a metered leg when the guard is on.
+  # lan->wan forwarding). Adding a metered leg here is the N3 leak — measured:
+  # a paid SIM carried 1000 MB in three days through exactly this membership.
+  #
+  # `nr7101-zone-guard` owns the write, the reload AND the read-back:
+  #   * a reload failure is a task failure, never `|| true`;
+  #   * when the committed config already matches, it still checks the RUNNING
+  #     ruleset and reloads if they disagree — the retry path that a bare
+  #     "changed=0" check cannot see;
+  #   * after reloading it re-reads the live zone chain and fails if a dropped
+  #     leg is still forwarding or an added leg is missing.
+  # `changed` is reported from the guard so the pbr reload gate below can honour
+  # the fact that a zone change forces a ruleset rebuild.
   ansible.builtin.raw: |
-    set -e
-    zone='{{ nr7101_failover_lan_zone }}'
-    section="$(uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='$zone'$/\1/p" | head -1)"
-    [ -n "$section" ] || { echo "no-such-zone:$zone"; exit 1; }
-    cur="$(uci -q get "firewall.$section.network" || true)"
     add='{{ nr7101_failover_lan_legs | map(attribute='name') | join(' ') }}'
     {% if not (nr7101_failover_allow_metered_lan | bool) %}
     drop='{{ nr7101_failover_legs | selectattr('metered', 'equalto', true) | map(attribute='name') | join(' ') }}'
     {% else %}
     drop=''
     {% endif %}
-    changed=0
-    for leg in $add; do
-      case " $cur " in *" $leg "*) ;; *)
-        uci add_list "firewall.$section.network=$leg"; changed=1 ;;
-      esac
-    done
-    for leg in $drop; do
-      case " $cur " in *" $leg "*)
-        uci del_list "firewall.$section.network=$leg"; changed=1 ;;
-      esac
-    done
-    if [ "$changed" = 1 ]; then
-      uci commit firewall
-      fw4 reload >/dev/null 2>&1 || true
-      echo "written"
-    else
-      echo "unchanged"
-    fi
+    /usr/sbin/nr7101-zone-guard --zone '{{ nr7101_failover_lan_zone }}' \
+      --add "$add" --drop "$drop"
   register: failover_fw
-  changed_when: "'written' in failover_fw.stdout"
+  changed_when: "'changed=1' in failover_fw.stdout"
   failed_when: failover_fw.rc != 0
+
+- name: Read the forwarding zone back from the running ruleset (read-only)
+  # A play recap is not evidence. This is the same assertion as the guard's own
+  # final check, taken independently after the converge, so a green run means
+  # the APPLIED zone matches the N3 policy — not that the uci file does.
+  ansible.builtin.raw: |
+    add='{{ nr7101_failover_lan_legs | map(attribute='name') | join(' ') }}'
+    {% if not (nr7101_failover_allow_metered_lan | bool) %}
+    drop='{{ nr7101_failover_legs | selectattr('metered', 'equalto', true) | map(attribute='name') | join(' ') }}'
+    {% else %}
+    drop=''
+    {% endif %}
+    /usr/sbin/nr7101-zone-guard --zone '{{ nr7101_failover_lan_zone }}' \
+      --add "$add" --drop "$drop" --check-only
+  register: failover_fw_readback
+  changed_when: false
+  failed_when: failover_fw_readback.rc != 0
+
+- name: Record the applied zone for the evidence log
+  ansible.builtin.debug:
+    msg:
+      - "zone-converge: {{ failover_fw.stdout_lines | join(' | ') }}"
+      - "zone-readback: {{ failover_fw_readback.stdout_lines | join(' | ') }}"
 
 - name: Pin each leg's routing metric (idempotent)
   ansible.builtin.raw: |

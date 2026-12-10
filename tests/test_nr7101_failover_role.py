@@ -202,10 +202,17 @@ def test_metered_leg_is_excluded_from_lan_by_default():
 
 def test_metered_leg_is_removed_from_the_forwarding_zone():
     """Zone membership is what makes a leg usable by LAN clients; the paid leg
-    burned 1000 MB in 3 days through exactly this path."""
+    burned 1000 MB in 3 days through exactly this path.
+
+    The removal lives in the guard now, because the write, the reload and the
+    read-back have to be one unit — a membership written by one task and a
+    reload fired by another is how the failure got discarded."""
+    guard = read(ROLE / "files/nr7101-zone-guard")
+    assert "uci del_list" in guard
+    assert "firewall.$section.network=$leg" in guard
     body = read(TASKS)
-    assert "uci del_list" in body
     assert "selectattr('metered', 'equalto', true)" in body
+    assert "--drop" in body
 
 
 # --- the secret ----------------------------------------------------------
@@ -263,14 +270,19 @@ def test_verification_reads_the_live_ruleset_not_the_play_result():
     assert "pgrep -f nr7101-failover" in body
 
 
-def test_verify_gate_requires_two_reachable_legs():
-    """Reach, not net: the unit's only second leg answers its gateway and not
-    the internet, and a gate that demanded two *internet* legs could never run
-    here — while one that accepted one leg would prove nothing."""
+def test_verify_gate_requires_two_legs_that_prove_an_own_path():
+    """Reach, not net: the unit's second leg answers its gateway (or, on a p2p
+    bearer, has no first hop at all) and not the internet, so a gate that
+    demanded two *internet* legs could never run here — while one that accepted
+    one leg would prove nothing.
+
+    The bar is two legs that each prove a path OF THEIR OWN: `egress=own` plus a
+    selection level. That accepts a healthy p2p leg without weakening the
+    two-path requirement or counting a probe that left by another door."""
     body = read(VERIFY)
+    assert "own_path=" in body
+    assert "TWO legs that can prove a path of their own" in body
     assert "reach=yes" in body
-    assert "TWO reachable legs" in body
-    assert "healthy=yes" not in body.split("Count the reachable")[0]
 
 
 def test_verify_gate_requires_the_metered_consent():
@@ -364,3 +376,75 @@ def test_makefile_exposes_the_lifecycle():
 def test_makefile_never_guesses_a_default_unit():
     body = read(MAKEFILE)
     assert "Refusing to guess a default" in body
+
+
+# --- B3: the zone write is proven applied, not assumed --------------------
+
+
+def test_role_ships_a_zone_guard_that_owns_write_reload_and_readback():
+    """The defect was three lines of `raw`: write, `fw4 reload || true`, claim
+    success. The guard is the only place a reload happens, so the failure has
+    one home and the read-back has one implementation."""
+    guard = ROLE / "files/nr7101-zone-guard"
+    assert guard.is_file(), "the zone guard is missing"
+    body = guard.read_text()
+    assert "reload-failed" in body
+    assert "applied-mismatch" in body
+    assert "--check-only" in body
+    assert 'nft list chain inet fw4' in body
+
+
+def test_role_installs_the_zone_guard_executable():
+    body = read(TASKS)
+    assert "nr7101-zone-guard:/usr/sbin/nr7101-zone-guard" in body
+    assert "/usr/sbin/nr7101-zone-guard" in body.split("chmod 755")[1][:200]
+
+
+def test_role_never_discards_a_firewall_reload():
+    """`fw4 reload >/dev/null 2>&1 || true` is the fail-open shape B3 names."""
+    for path in (TASKS, VERIFY):
+        code = [l for l in read(path).splitlines() if not l.strip().startswith("#")]
+        offenders = [l for l in code if "fw4 reload" in l]
+        assert not offenders, f"{path.name}: reload must live in the guard: {offenders}"
+
+
+def test_role_reads_the_applied_zone_back_after_writing_it():
+    body = read(TASKS)
+    assert "Read the forwarding zone back from the running ruleset" in body
+    assert body.index("Read the forwarding zone back") > body.index(
+        "Keep metered legs out of the forwarding zone"
+    )
+    readback = body.split("Read the forwarding zone back", 1)[1]
+    assert "--check-only" in readback.split("- name:", 1)[0]
+
+
+# --- O2: two-path acceptance that a p2p leg can actually satisfy ----------
+
+
+def test_two_path_gate_requires_own_egress_not_a_reach_count():
+    """"Two reachable legs" is unsatisfiable on a unit whose cellular leg is
+    p2p: reach is undefined by physics, so reach=yes can never be 2. The bar
+    must be "two legs that can prove a path of their own" — and a leg whose
+    probe merely left by another door must not count."""
+    body = read(VERIFY)
+    assert "own_path=" in body
+    assert "egress=own" in body
+    assert "search('(?m)^own_path=([2-9]|[1-9][0-9])$')" in body
+    assert "search('(?m)^reach=([2-9]|[1-9][0-9])$')" not in body, (
+        "the reach count gate is the unsatisfiable one O2 identified"
+    )
+    assert "TWO legs that can prove a path of their own" in body
+
+
+def test_two_path_gate_still_requires_TWO_legs():
+    """Not weakened: one steerable leg proves nothing about failover."""
+    body = read(VERIFY)
+    assert "one to break, one to move to" in body
+    assert "own_path=0" not in body and "own_path=1" not in body
+
+
+def test_restore_gate_proves_the_egress_belongs_to_the_restored_leg():
+    body = read(VERIFY)
+    tail = body.split("Assert the restored leg carries internet again", 1)[1]
+    assert 'ip route get' in tail
+    assert 'oif "$dev"' in tail
