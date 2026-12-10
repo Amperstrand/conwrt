@@ -133,10 +133,18 @@ cur="$(uci -q get "firewall.$section.network" || true)"
 # --- config half: decide the commit from the diff ---------------------------
 changed=0
 for leg in $ADD; do
-	case " $cur " in *" $leg "*) ;; *) uci add_list "firewall.$section.network=$leg"; changed=1 ;; esac
+	case " $cur " in *" $leg "*) ;; *)
+        [ "$CHECK_ONLY" = 0 ] || die "config-stale (read-only; no edits staged)"
+        uci add_list "firewall.$section.network=$leg" || die "stage-add-failed"
+        changed=1 ;;
+    esac
 done
 for leg in $DROP; do
-	case " $cur " in *" $leg "*) uci del_list "firewall.$section.network=$leg"; changed=1 ;; esac
+	case " $cur " in *" $leg "*)
+        [ "$CHECK_ONLY" = 0 ] || die "config-stale (read-only; no edits staged)"
+        uci del_list "firewall.$section.network=$leg" || die "stage-drop-failed"
+        changed=1 ;;
+    esac
 done
 
 if [ "$changed" = 1 ]; then

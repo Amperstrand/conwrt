@@ -174,6 +174,16 @@ def _fw4_calls(h: dict) -> list[str]:
 ADD = ["--zone", "wan", "--add", "wwan", "--drop", "wwan0"]
 
 
+def test_check_only_stale_config_never_stages_edits(tmp_path):
+    h = _world(tmp_path, committed="wwan0", live="wwand0")
+    before = h["db"].read_bytes()
+    r = _run(h, *ADD, "--check-only")
+    assert r.returncode != 0
+    assert h["db"].read_bytes() == before
+    assert not (h["stub"] / "uci.commits").exists()
+    assert _fw4_calls(h) == []
+
+
 # --- shape 1: a failed reload is a failure, not a recap line ---------------
 
 
