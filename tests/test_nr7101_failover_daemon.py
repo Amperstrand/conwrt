@@ -1,0 +1,362 @@
+"""Behavioural regressions for the uplink selector — no hardware required.
+
+`tests/test_nr7101_failover_role.py` checks the *shape* of the role. This file
+executes the real `/usr/bin/nr7101-failover` against stub `uci`, `ubus`,
+`jsonfilter` and `ping`, so the selection state machine is measured rather than
+described.
+
+Why this is worth the stubs: the whole reason the daemon exists is that link
+state lies. On this unit the spent cellular bundle stays `up`, keeps its
+address, answers its gateway and carries nothing. A selector that keys off
+`up`, or off a ping that does not leave by the leg under test, passes every
+textual test and still blackholes the unit. These tests make that mistake fail
+on the controller.
+"""
+import os
+import pathlib
+import stat
+import subprocess
+import textwrap
+
+REPO = pathlib.Path(__file__).parents[1]
+DAEMON = REPO / "ansible/roles/nr7101_failover/files/nr7101-failover"
+
+POLICY = "nr7101_lan"
+
+STUB_UCI = r"""#!/bin/sh
+# Minimal uci: get / set / add_list / commit over a flat key=value file.
+[ "${1:-}" = "-q" ] && { QUIET=1; shift; } || QUIET=0
+cmd="${1:-}"; shift || true
+db="$UCI_DB"
+getv() { sed -n "s/^$1=//p" "$db" 2>/dev/null | tail -1; }
+case "$cmd" in
+  get)
+    v="$(getv "$1")"
+    if [ -z "$v" ]; then
+      [ "$QUIET" = 1 ] || echo "uci: Entry not found" >&2
+      exit 1
+    fi
+    printf '%s\n' "$v" ;;
+  set)
+    k="${1%%=*}"; v="${1#*=}"
+    { grep -v "^$k=" "$db" 2>/dev/null || true; } > "$db.tmp"
+    printf '%s=%s\n' "$k" "$v" >> "$db.tmp"
+    mv "$db.tmp" "$db" ;;
+  add_list)
+    k="${1%%=*}"; v="${1#*=}"
+    old="$(getv "$k")"
+    { grep -v "^$k=" "$db" 2>/dev/null || true; } > "$db.tmp"
+    printf '%s=%s\n' "$k" "${old:+$old }$v" >> "$db.tmp"
+    mv "$db.tmp" "$db" ;;
+  commit) : ;;
+  show) sed -n 'p' "$db" ;;
+  *) exit 1 ;;
+esac
+"""
+
+STUB_UBUS = r"""#!/bin/sh
+# ubus call network.interface.<leg> status -> the fields the daemon reads.
+# `.route[0].nexthop` is the leg's own gateway (the reach probe's target).
+[ "${1:-}" = "call" ] || exit 1
+obj="$2"
+leg="${obj#network.interface.}"
+u=false
+[ -f "$STUB/up.$leg" ] && [ "$(cat "$STUB/up.$leg")" = "1" ] && u=true
+d=""
+[ -f "$STUB/dev.$leg" ] && d="$(cat "$STUB/dev.$leg")"
+gw=""
+[ -f "$STUB/gw.$leg" ] && gw="$(cat "$STUB/gw.$leg")"
+printf '{"up":%s,"l3_device":"%s","route":[{"target":"0.0.0.0","mask":0,"nexthop":"%s"}]}\n' \
+  "$u" "$d" "$gw"
+"""
+
+STUB_JSONFILTER = r"""#!/bin/sh
+in="$(cat)"
+case "${2:-}" in
+  @.up) printf '%s\n' "$in" | sed -n 's/.*"up":\(true\|false\).*/\1/p' ;;
+  @.l3_device) printf '%s\n' "$in" | sed -n 's/.*"l3_device":"\([^"]*\)".*/\1/p' ;;
+  @.route\[0\].nexthop) printf '%s\n' "$in" | sed -n 's/.*"nexthop":"\([^"]*\)".*/\1/p' ;;
+  *) exit 1 ;;
+esac
+"""
+
+STUB_PING = r"""#!/bin/sh
+# Exit status comes from $STUB/ping.<iface>.<target>, falling back to
+# $STUB/ping.<iface>. Keying on the TARGET is what lets a test express the
+# spent-SIM shape: gateway answers, internet does not, same device.
+dev=""; target=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -I) dev="$2"; shift 2 ;;
+    -c|-W|-w) shift 2 ;;
+    -*) shift ;;
+    *) target="$1"; shift ;;
+  esac
+done
+f="$STUB/ping.$dev.$target"
+[ -f "$f" ] || f="$STUB/ping.$dev"
+[ -f "$f" ] || exit 1
+exit "$(cat "$f")"
+"""
+
+STUB_PBR_INIT = r"""#!/bin/sh
+printf '%s\n' "$1" >> "$STUB/pbr.calls"
+exit 0
+"""
+
+
+def _write_exec(path: pathlib.Path, body: str) -> None:
+    path.write_text(body)
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+
+
+def _harness(tmp_path: pathlib.Path) -> dict:
+    """Create the stub world and return the env + a mutable config handle."""
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    for name, body in (
+        ("uci", STUB_UCI),
+        ("ubus", STUB_UBUS),
+        ("jsonfilter", STUB_JSONFILTER),
+        ("ping", STUB_PING),
+        ("logger", "#!/bin/sh\nexit 0\n"),
+        ("sleep", "#!/bin/sh\nexit 0\n"),
+        ("pbr-init", STUB_PBR_INIT),
+    ):
+        _write_exec(stub / name, body)
+
+    db = tmp_path / "uci.db"
+    db.touch()
+    state = tmp_path / "state"
+    env = {
+        **os.environ,
+        "PATH": f"{stub}:{os.environ['PATH']}",
+        "UCI_DB": str(db),
+        "STUB": str(stub),
+        "NRF_STATE": str(state),
+        "NRF_LOCK": str(tmp_path / "lock"),
+        "NRF_PBR_INIT": str(stub / "pbr-init"),
+    }
+
+    def uci(*args: str) -> None:
+        subprocess.run([str(stub / "uci"), *args], env=env, check=True)
+
+    uci("set", "nr7101_failover.main.enabled=1")
+    uci("set", "nr7101_failover.main.interval=15")
+    uci("set", "nr7101_failover.main.probe_target=1.1.1.1")
+    uci("set", "nr7101_failover.main.probe_count=1")
+    uci("set", f"nr7101_failover.main.pbr_policy={POLICY}")
+    uci("add_list", "nr7101_failover.main.leg=wwan")
+    uci("add_list", "nr7101_failover.main.leg=wwan0")
+    uci("set", f"pbr.{POLICY}.interface=wwan")
+    uci("set", "pbr.config.uplink_interface=wwan")
+
+    return {
+        "env": env, "stub": stub, "db": db, "uci": uci,
+        "value": lambda k: subprocess.run(
+            [str(stub / "uci"), "-q", "get", k], env=env,
+            capture_output=True, text=True,
+        ).stdout.strip(),
+        "calls": lambda: (
+            (stub / "pbr.calls").read_text().split() if (stub / "pbr.calls").exists() else []
+        ),
+    }
+
+
+def _leg(
+    h: dict,
+    name: str,
+    *,
+    up: bool,
+    dev: str,
+    probe_ok: bool,
+    reach_ok: bool | None = None,
+    gateway: str = "10.0.0.1",
+) -> None:
+    """Declare one leg's observed state.
+
+    ``probe_ok`` is the NET level (the probe target answers through the device).
+    ``reach_ok`` is the REACH level (the leg's own gateway answers). They are
+    separate on purpose: the spent cellular bundle is reach=yes, healthy=no,
+    and any selector that collapses the two blackholes the unit.
+    """
+    stub = h["stub"]
+    (stub / f"up.{name}").write_text("1" if up else "0")
+    (stub / f"dev.{name}").write_text(dev)
+    (stub / f"gw.{name}").write_text(gateway)
+    (stub / f"ping.{dev}.1.1.1.1").write_text("0" if probe_ok else "1")
+    reach = probe_ok if reach_ok is None else reach_ok
+    (stub / f"ping.{dev}.{gateway}").write_text("0" if reach else "1")
+
+
+def _run(h: dict, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["sh", str(DAEMON), *args], env=h["env"], capture_output=True, text=True,
+        timeout=60,
+    )
+
+
+# --- the two halves of "healthy" -----------------------------------------
+
+
+def test_prefers_the_first_healthy_leg_and_does_not_touch_pbr(tmp_path):
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=True)
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan"
+    assert h["calls"]() == [], "a converged unit must not reload pbr every tick"
+
+
+def test_moves_the_policy_when_the_preferred_leg_stops_carrying_packets(tmp_path):
+    """The spent-SIM shape: netifd still says up, the gateway still answers,
+    and the probe through the leg fails. Link state must not win."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=True)
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan0"
+    assert h["value"]("pbr.config.uplink_interface") == "wwan0", (
+        "pbr only accepts a policy interface it knows as an uplink"
+    )
+    assert h["calls"]() == ["reload"]
+
+
+def test_requires_netifd_up_even_when_the_probe_passes(tmp_path):
+    """The inverse lie: a probe can pass through a device netifd has not
+    configured, and pbr would then have no route for it."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=False, dev="phy0-sta0", probe_ok=True)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=True)
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan0"
+
+
+def test_leaves_the_selection_alone_when_no_leg_is_healthy(tmp_path):
+    """Two dead legs must not look like a working failover."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False)
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 1, "no healthy leg must be reported, not hidden"
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan", "selection was moved to a dead leg"
+    assert h["calls"]() == []
+
+
+def test_switch_is_idempotent_after_the_move(tmp_path):
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=True)
+
+    _run(h, "--once")
+    first = h["calls"]()
+    _run(h, "--once")
+
+    assert first == ["reload"]
+    assert h["calls"]() == ["reload"], "a second tick must not reload pbr again"
+
+
+def test_status_is_read_only(tmp_path):
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=True)
+
+    res = _run(h, "--status")
+
+    assert res.returncode == 0
+    assert "leg=wwan " in res.stdout and "healthy=no" in res.stdout
+    assert "leg=wwan0 " in res.stdout and "healthy=yes" in res.stdout
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan", "--status mutated the policy"
+    assert h["calls"]() == []
+
+
+# --- reach is not net: the spent-bundle shape ------------------------------
+#
+# Measured on this unit 2026-12-10: `ping -I wwand0 192.168.225.1` is 2/2 at
+# 3.2 ms and `ping -I wwand0 1.1.1.1` is 100% loss. Both facts are true at the
+# same time, so a selector with one health bit cannot express this unit and the
+# bit it keeps is the wrong one.
+
+
+def test_a_gateway_answering_leg_is_not_reported_healthy(tmp_path):
+    h = _harness(tmp_path)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, reach_ok=True,
+         gateway="192.168.225.1")
+
+    res = _run(h, "--status")
+
+    assert "leg=wwan0 " in res.stdout
+    assert "reach=yes" in res.stdout
+    assert "healthy=no" in res.stdout, (
+        "a leg whose gateway answers but whose probe target does not must never "
+        "be reported as internet-capable"
+    )
+
+
+def test_prefers_a_net_leg_over_a_merely_reachable_one(tmp_path):
+    """The preferred leg answers its gateway and nothing else; the fallback has
+    internet. Internet must win, whatever the preference order says."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False, reach_ok=True)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=True)
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan0"
+    state = (tmp_path / "state").read_text()
+    assert "active=wwan0" in state and "mode=net" in state
+
+
+def test_falls_back_to_a_reachable_leg_when_nothing_reaches_the_internet(tmp_path):
+    """Two lines, neither carrying internet. Freezing the selection on the leg
+    that is DOWN would be worse than a degraded selection that still answers its
+    gateway and keeps the next probe alive — but it must be labelled reach."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, reach_ok=True,
+         gateway="192.168.225.1")
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan0"
+    assert "mode=reach" in _run(h, "--status").stdout, (
+        "a degraded selection must say so; calling it healthy is the defect"
+    )
+
+
+def test_a_leg_that_is_up_but_unreachable_is_never_selected(tmp_path):
+    """netifd up with no gateway answer is not a leg, it is a cable."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, reach_ok=False)
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 1
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan"
+    assert h["calls"]() == []
+
+
+def test_reach_probe_source_is_the_leg_device_not_the_main_table(tmp_path):
+    """The probe must be pinned to the leg. A bare `ping <gw>` resolves through
+    whatever default the main table holds, which on this unit is the OTHER leg —
+    the same mistake that made `ping -I wwand0 1.1.1.1` look meaningful in N1."""
+    script = DAEMON.read_text()
+    assert 'leg_gateway' in script
+    assert "@.route[0].nexthop" in script, (
+        "the reach target must come from the leg's own netifd route"
+    )
+    assert 'ping -c "$COUNT" -W 2 -I "$_dev" "$_gw"' in script

@@ -404,6 +404,44 @@ ecm-rollback: ## NR7101: restore the modem's previous USB composition and remove
 	@echo "      interface. Does not touch the eSIM profile."
 	@$(ECM_RUN) -e nr7101_ecm_rollback=true
 ## Usage: make ecm-rollback HOST=192.0.2.10
+
+## ---------------------------------------------------------------------------
+## NR7101 uplink failover (pbr + health-checking selector)
+##
+## `failover-converge` installs pbr and the failover daemon and asserts on the
+## node that the running ruleset and the daemon exist. `failover-verify` is the
+## both-directions fault-injection gate: it needs TWO healthy legs and will
+## refuse to report green with one.
+## ---------------------------------------------------------------------------
+
+FAILOVER_PLAYBOOK := ansible/playbooks/nr7101-failover.yml
+FAILOVER_RUN = ansible-playbook -i $(ESIM_INVENTORY) $(FAILOVER_PLAYBOOK) $(if $(HOST),-e ansible_host=$(HOST),) $(if $(LIMIT),--limit $(LIMIT),) $(ARGS)
+FAILOVER_REQUIRE_HOST = test -n "$(HOST)" || { echo "Usage: make $(1) HOST=<unit-ip>"; echo "Refusing to guess a default: a default address is a default unit."; exit 1; }
+
+failover-check: ## NR7101: prove the failover playbook parses (no network, contacts nothing)
+	@ansible-playbook -i $(ESIM_INVENTORY) $(FAILOVER_PLAYBOOK) --syntax-check
+	@echo "OK: failover playbook and role parse; nothing was contacted."
+## Usage: make failover-check
+
+failover-converge: ## NR7101: install pbr + the failover daemon and verify on the node
+	@$(call FAILOVER_REQUIRE_HOST,failover-converge)
+	@$(FAILOVER_RUN)
+## Usage: make failover-converge HOST=192.0.2.10
+
+failover-status: ## NR7101: read leg health and the selected uplink (read-only)
+	@$(call FAILOVER_REQUIRE_HOST,failover-status)
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) '/usr/bin/nr7101-failover --status'
+## Usage: make failover-status HOST=192.0.2.10
+
+failover-verify: ## NR7101: both-directions fault-injection gate (needs two healthy legs)
+	@$(call FAILOVER_REQUIRE_HOST,failover-verify)
+	@$(FAILOVER_RUN) -e nr7101_failover_verify=true
+## Usage: make failover-verify HOST=192.0.2.10
+
+failover-tests: ## NR7101: hardware-free tests for the failover role
+	@python3 -m pytest tests/test_nr7101_failover_role.py -q
+## Usage: make failover-tests
+
 # ---- NR7101 bootstrap (from scratch, one command) -------------------------
 #
 # Two targets by design: the read-only one is the DEFAULT, because a

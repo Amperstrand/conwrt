@@ -1,0 +1,19 @@
+# Uplink failover on an NR7101 — pbr policy + health-checking selector.
+#
+# Usage:
+#   ansible-playbook -i inventory/nr7101.yml playbooks/nr7101-failover.yml \
+#     -e ansible_host=192.0.2.10
+#
+# The PSK is never a playbook value:
+#   -e nr7101_failover_sta_psk="$(vault read -field=psk ...)"   # no_log task
+#
+# Both-directions fault-injection gate (needs two healthy legs):
+#   ... -e nr7101_failover_verify=true
+
+- name: Configure uplink failover on an NR7101
+  hosts: nr7101
+  gather_facts: false
+  tasks:
+    - name: Configure the pbr policy and the failover daemon
+      ansible.builtin.include_role:
+        name: ../roles/nr7101_failover

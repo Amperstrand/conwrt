@@ -1,0 +1,223 @@
+#!/bin/sh
+# nr7101-failover — select a HEALTHY uplink and point pbr at it.
+#
+# WHY THIS EXISTS
+#
+# pbr is a policy router, not a failover engine (1.2.2 has no health check of
+# any kind). It routes a policy through a named interface and rebuilds its nft
+# rules when netifd says an interface changed. That is link-state failover at
+# best, and link state is not evidence of internet:
+#
+#   * a metered SIM keeps its bearer up, keeps its address, answers its
+#     gateway, and carries nothing once the bundle is spent (measured on this
+#     unit: 1006.9 MB of 1000 MB, `ping -I wwand0 1.1.1.1` = 100% loss);
+#   * an STA vif can exist with NO-CARRIER for hours while the AP is in range.
+#
+# So this daemon probes THROUGH each leg, at TWO levels, and rewrites the pbr
+# policy only when the winner changes:
+#
+#   net   — packets leave by the leg and come back from the probe target.
+#   reach — packets leave by the leg and that leg's OWN gateway answers.
+#
+# A leg is selected at `net` when any leg is; otherwise the first `reach` leg
+# is selected and the state file records mode=reach. The distinction is not
+# cosmetic: it is the difference between "this line has internet" and "this
+# line answers its own modem", and reporting the second as the first is how a
+# unit ends up with a green status and no internet. It also never touches
+# wireless configuration: recovering a vif is netifd's job and the role does it
+# with a radio-scoped ubus call, never with the bare `wifi` command (which
+# destroys and recreates every vif — the measured damage in conwrt#1061).
+#
+# It also never selects a leg the role did not declare eligible. The metered
+# leg is excluded at configuration time (see nr7101_failover_allow_metered_lan)
+# because a paid uplink that LAN can use for free is the leak documented in
+# roadmap N3.
+#
+# USAGE
+#   nr7101-failover --status   read-only: per-leg link/reach/net state and the
+#                              currently selected leg plus the selection mode
+#   nr7101-failover --once     one selection pass (used by the role's gates)
+#   nr7101-failover --loop     the procd service body
+#
+# EXIT CODES
+#   0  a leg is selected (net or reach) — or --status ran
+#   1  no reachable eligible leg; selection left untouched on purpose
+#   2  usage error
+
+set -u
+
+CONF="${NRF_CONF:-nr7101_failover}"
+STATE="${NRF_STATE:-/var/run/nr7101-failover.state}"
+LOCK="${NRF_LOCK:-/var/run/nr7101-failover.lock}"
+# Absolute paths are overridable so the selection logic can be exercised on the
+# controller with no unit: tests/test_nr7101_failover_daemon.py runs this file
+# against stub uci/ubus/ping and a throwaway state file.
+PBR_INIT="${NRF_PBR_INIT:-/etc/init.d/pbr}"
+TAG=nr7101-failover
+
+log() { logger -t "$TAG" -- "$*" 2>/dev/null || true; }
+say() { printf '%s\n' "$*"; }
+
+opt() { uci -q get "$CONF.main.$1" 2>/dev/null; }
+
+load_config() {
+	ENABLED="$(opt enabled)";   ENABLED="${ENABLED:-1}"
+	INTERVAL="$(opt interval)"; INTERVAL="${INTERVAL:-15}"
+	TARGET="$(opt probe_target)"; TARGET="${TARGET:-1.1.1.1}"
+	COUNT="$(opt probe_count)"; COUNT="${COUNT:-1}"
+	# Optional global override for the FIRST-HOP probe. Empty means "the leg's
+	# own default gateway, read from netifd", which is what makes the reach
+	# level portable across the ECM (usb0) and wwand (wwand0) datapaths.
+	REACH_TARGET="${NRF_REACH_TARGET:-$(opt reach_target)}"
+	POLICY="$(opt pbr_policy)"; POLICY="${POLICY:-nr7101_lan}"
+	LEGS="$(uci -q get "$CONF.main.leg" 2>/dev/null)"
+}
+
+l3_device() {
+	_leg="$1"
+	_dev="$(ubus call "network.interface.$_leg" status 2>/dev/null \
+		| jsonfilter -e '@.l3_device' 2>/dev/null)"
+	[ -n "$_dev" ] || _dev="$(uci -q get "network.$_leg.device" 2>/dev/null)"
+	printf '%s' "$_dev"
+}
+
+leg_up() {
+	ubus call "network.interface.$1" status 2>/dev/null \
+		| jsonfilter -e '@.up' 2>/dev/null | grep -qx 'true'
+}
+
+# The leg's own default gateway, straight from netifd. This is the first hop;
+# it is not the internet, and on this unit the difference is the whole point.
+leg_gateway() {
+	_gw="$REACH_TARGET"
+	[ -n "$_gw" ] || _gw="$(ubus call "network.interface.$1" status 2>/dev/null \
+		| jsonfilter -e '@.route[0].nexthop' 2>/dev/null)"
+	printf '%s' "$_gw"
+}
+
+# REACH — netifd has the leg up, packets leave by ITS device, and its own
+# gateway answers. Proves the L2/L3 path, says nothing about the internet.
+leg_reachable() {
+	leg_up "$1" || return 1
+	_dev="$(l3_device "$1")"
+	[ -n "$_dev" ] || return 1
+	_gw="$(leg_gateway "$1")"
+	[ -n "$_gw" ] || return 1
+	ping -c "$COUNT" -W 2 -I "$_dev" "$_gw" >/dev/null 2>&1
+}
+
+# NET — the same packet reaches the PROBE TARGET. Only this one may be called
+# "healthy": the spent bundle answers its gateway 2/2 and drops 1.1.1.1 100%.
+leg_healthy() {
+	leg_up "$1" || return 1
+	_dev="$(l3_device "$1")"
+	[ -n "$_dev" ] || return 1
+	ping -c "$COUNT" -W 2 -I "$_dev" "$TARGET" >/dev/null 2>&1
+}
+
+# Picks a leg AND the level it was picked at: "<leg> net" | "<leg> reach".
+# A `reach` selection is a degraded selection and is recorded as such — it is
+# never reported as internet, because on this hardware it can be a line whose
+# bundle is spent, and calling that healthy is how the unit was blackholed.
+pick() {
+	_reach=""
+	for _leg in $LEGS; do
+		if leg_healthy "$_leg"; then
+			printf '%s net' "$_leg"
+			return 0
+		fi
+		if [ -z "$_reach" ] && leg_reachable "$_leg"; then _reach="$_leg"; fi
+	done
+	[ -n "$_reach" ] || return 1
+	printf '%s reach' "$_reach"
+}
+
+current() { uci -q get "pbr.$POLICY.interface" 2>/dev/null; }
+
+apply() {
+	_want="$1"
+	_mode="$2"
+	_cur="$(current)"
+	if [ "$_want" = "$_cur" ]; then
+		printf 'active=%s\nmode=%s\n' "$_want" "$_mode" > "$STATE"
+		return 0
+	fi
+	# Both ends of pbr's view must move together: `uplink_interface` is what
+	# makes the leg an accepted uplink, the policy interface is what routes
+	# LAN traffic through it.
+	uci set pbr.config.uplink_interface="$_want" || return 1
+	uci set "pbr.$POLICY.interface=$_want" || return 1
+	uci commit pbr || return 1
+	if ! "$PBR_INIT" reload >/dev/null 2>&1; then
+		"$PBR_INIT" restart >/dev/null 2>&1 || return 1
+	fi
+	log "switched uplink ${_cur:-none} -> $_want ($_mode)"
+	printf 'active=%s\nmode=%s\n' "$_want" "$_mode" > "$STATE"
+}
+
+tick() {
+	load_config
+	[ "$ENABLED" = "1" ] || return 0
+	if _sel="$(pick)"; then
+		apply "${_sel% *}" "${_sel#* }"
+	else
+		# Do NOT fall back to a dead leg: moving traffic onto a link that
+		# cannot carry it hides the outage behind a green service. Leaving
+		# the selection alone keeps the last known-good policy and makes
+		# --status/--once report the truth.
+		log "no healthy eligible leg (legs='${LEGS:-none}' target=$TARGET); selection left at '$(current)'"
+		return 1
+	fi
+}
+
+status() {
+	load_config
+	say "enabled=$ENABLED interval=${INTERVAL}s target=$TARGET policy=$POLICY"
+	for _leg in $LEGS; do
+		_up=no
+		_r=no
+		_h=no
+		leg_up "$_leg" && _up=yes
+		leg_reachable "$_leg" && _r=yes
+		leg_healthy "$_leg" && _h=yes
+		say "leg=$_leg device=$(l3_device "$_leg") up=$_up reach=$_r healthy=$_h"
+	done
+	say "selected=$(current)"
+	if [ -f "$STATE" ]; then
+		say "state=$(tr '\n' ' ' < "$STATE" 2>/dev/null)"
+		_m="$(sed -n 's/^mode=//p' "$STATE" 2>/dev/null)"
+		say "mode=${_m:-unknown}"
+	else
+		say "mode=unknown"
+	fi
+	return 0
+}
+
+acquire_lock() {
+	if [ -f "$LOCK" ]; then
+		_pid="$(cat "$LOCK" 2>/dev/null)"
+		if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
+			say "already running (pid $_pid)"
+			exit 2
+		fi
+	fi
+	printf '%s\n' "$$" > "$LOCK"
+	trap 'rm -f "$LOCK"' EXIT INT TERM
+}
+
+case "${1:---loop}" in
+	--status) status ;;
+	--once)   acquire_lock; tick ;;
+	--loop)
+		acquire_lock
+		while :; do
+			tick || true
+			load_config
+			sleep "$INTERVAL"
+		done
+		;;
+	*)
+		say "usage: $0 [--status|--once|--loop]"
+		exit 2
+		;;
+esac
