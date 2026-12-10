@@ -68,17 +68,15 @@ class Sandbox:
     def sha(self, path: str) -> str:
         return hashlib.sha256(self.read(path).encode()).hexdigest()
 
-    def state(self, package: str, staged: bool = True) -> dict:
-        """Parsed config as the REAL uci sees it (anonymous names, real lists).
+    def state(self, package: str) -> dict:
+        """Parsed config as the REAL uci sees it, including uncommitted edits.
 
-        staged=True includes the sandbox delta dir, i.e. uncommitted edits.
+        The cursor takes the sandbox delta as its save path, mirroring the
+        `uci -t` invocations under test.
         """
-        savedir = self.delta
         script = ('import * as uci from "uci"; '
-                  f'printf("%J\\n", uci.cursor("{self.config}", "{savedir}")'
-                  f'.get_all("{package}"));' if staged else
-                  'import * as uci from "uci"; '
-                  f'printf("%J\\n", uci.cursor("{self.config}").get_all("{package}"));')
+                  f'printf("%J\\n", uci.cursor("{self.config}", "{self.delta}")'
+                  f'.get_all("{package}"));')
         return json.loads(_chroot("/usr/bin/ucode", "-e", script).stdout)
 
     def uci(self, *argv: str, config: str | None = None) -> subprocess.CompletedProcess:
