@@ -86,7 +86,7 @@
       {% endfor %}
       echo "installing-from-bundle:$d"
       # --allow-untrusted is justified only because every file was pinned
-      # above; the release key is not in this image's apk keyring.
+      # above; the release key is not in this apk keyring.
       apk add --force-broken-world --allow-untrusted ./*.apk || exit 1
       echo "installed-offline"
     else
@@ -136,6 +136,10 @@
     want="1|{{ nr7101_failover_interval }}|{{ nr7101_failover_probe_target }}|{{ nr7101_failover_probe_count }}|{{ nr7101_failover_policy }}|{{ nr7101_failover_lan_legs | map(attribute='name') | join(' ') }}"
     have="$(uci -q get nr7101_failover.main.enabled || true)|$(uci -q get nr7101_failover.main.interval || true)|$(uci -q get nr7101_failover.main.probe_target || true)|$(uci -q get nr7101_failover.main.probe_count || true)|$(uci -q get nr7101_failover.main.pbr_policy || true)|$(uci -q get nr7101_failover.main.leg || true)"
     if [ "$want" = "$have" ]; then echo "unchanged"; exit 0; fi
+    # uci does not create a config file: `uci set` on a unit where this role
+    # has never run dies with "uci: Entry not found" (measured on the first
+    # converge). Create the file first; it is an empty file, not a template.
+    [ -f /etc/config/nr7101_failover ] || : > /etc/config/nr7101_failover
     uci -q delete nr7101_failover.main || true
     uci set nr7101_failover.main=failover
     uci set nr7101_failover.main.enabled='1'

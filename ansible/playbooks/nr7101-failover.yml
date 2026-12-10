@@ -13,7 +13,11 @@
 - name: Configure uplink failover on an NR7101
   hosts: nr7101
   gather_facts: false
-  tasks:
-    - name: Configure the pbr policy and the failover daemon
-      ansible.builtin.include_role:
-        name: ../roles/nr7101_failover
+  # Declared STATICALLY on purpose: `include_role` resolves at runtime, so
+  # `ansible-playbook --syntax-check` never parses the role's tasks and says OK
+  # for a role whose task arguments cannot be split at all. That happened — an
+  # apostrophe in a shell comment inside a `raw` block reads as an unbalanced
+  # quote, and the first converge died on it while `make failover-check` was
+  # green. A static entry makes the syntax gate look at what it claims to check.
+  roles:
+    - ../roles/nr7101_failover

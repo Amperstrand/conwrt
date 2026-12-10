@@ -9,11 +9,14 @@
 #   * the 2.4 GHz STA is `phy0-sta0` on UCI interface `wwan` at metric 20
 #     (measured 2026-12-09: 3/3 to 1.1.1.1, independent /16; on 2026-12-10 the
 #     StarGate BSS was off the air entirely — see conwrt#1078);
-#   * the cellular datapath is `wwand0` (ADR 0014, wwand proto `wwan0`), but the
-#     default route that pbr can actually use is installed by a LEFTOVER ECM-era
-#     DHCP client on that same netdev, UCI interface `cellgw` (conwrt#1082).
-#     `wwan0.defaultroute` is 0, so targeting `wwan0` in pbr yields a table with
-#     no gateway — the role asserts route ownership on the node to catch that.
+#   * the cellular datapath is `wwand0` (ADR 0014, wwand proto `wwan0`). Until
+#     conwrt#1082 the default route on that netdev was installed by a LEFTOVER
+#     ECM-era DHCP client (`cellgw`) and `wwan0.defaultroute` was 0, so targeting
+#     `wwan0` gave pbr a table with no gateway. #1082 removed the leftover and
+#     `wwan0` owns the default route itself, so the leg is declared as `wwan0` —
+#     the section that actually owns the route today. The role still asserts
+#     route ownership on the node, because this is exactly the assumption that
+#     silently black-holed the unit before.
 # The pre-wwand ECM netdev (`usb0`) is still supported: declare it as a leg with
 # `name: cellular, device: usb0` and this role drives it instead. Do not run two
 # modem managers at once — ADR 0014's anti-goal.
@@ -22,7 +25,7 @@ nr7101_failover_legs:
     device: phy0-sta0
     metric: 20
     metered: false
-  - name: cellgw        # UCI network section (proto dhcp on wwand0, conwrt#1082)
+  - name: wwan0         # UCI network section (proto wwand on wwand0, conwrt#1082)
     device: wwand0
     metric: 30
     metered: true

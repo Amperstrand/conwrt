@@ -10,7 +10,10 @@ cannot go red), and a YAML round-trip would hide exactly the text that matters.
 """
 import pathlib
 import re
+import shutil
 import subprocess
+
+import pytest
 
 REPO = pathlib.Path(__file__).parents[1]
 ROLE = REPO / "ansible/roles/nr7101_failover"
@@ -39,6 +42,29 @@ def test_playbook_uses_the_relative_role_path():
     body = read(PLAYBOOK)
     assert "../roles/nr7101_failover" in body
     assert not re.search(r"name:\s*nr7101_failover\s*$", body, re.M)
+
+
+def test_playbook_declares_the_role_statically_so_syntax_check_parses_it():
+    """A dynamic `include_role` makes `--syntax-check` report OK without ever
+    parsing the role's task arguments — the gate was green while the role was
+    unparseable (an apostrophe in a `raw` comment reads as an open quote)."""
+    body = read(PLAYBOOK)
+    assert not re.search(r"(?m)^\s*ansible\.builtin\.include_role:", body)
+    assert re.search(r"(?m)^\s*roles:\s*$", body)
+
+
+def test_role_task_arguments_actually_parse():
+    """Run the same syntax check the Makefile gate runs, and require that it
+    really parses the role. Hardware-free: --syntax-check contacts nothing."""
+    if shutil.which("ansible-playbook") is None:
+        pytest.skip("ansible-playbook not installed")
+    result = subprocess.run(
+        ["ansible-playbook", "-i", "ansible/inventory/nr7101.yml",
+         str(PLAYBOOK.relative_to(REPO)), "--syntax-check"],
+        cwd=REPO, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert "failed at splitting arguments" not in result.stderr
 
 
 def test_identity_gate_is_first_and_refuses_other_hardware():
@@ -315,9 +341,13 @@ def test_role_owns_the_sta_network_interface():
 
 
 def test_role_declares_the_cellular_leg_that_owns_the_route():
-    """Not an aesthetic choice: `cellgw` is where the gateway is today."""
+    """Not an aesthetic choice: the declared section must be the one that owns
+    the default route. Until conwrt#1082 that was a leftover ECM DHCP client
+    (`cellgw`); #1082 removed it and `wwan0` now owns the route itself, so the
+    declaration follows the route, not the history."""
     defaults = read(DEFAULTS)
-    assert "name: cellgw" in defaults
+    assert "name: wwan0" in defaults
+    assert "device: wwand0" in defaults
     assert "conwrt#1082" in defaults
 
 
