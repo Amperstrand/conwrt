@@ -54,12 +54,23 @@ Install from the pinned feed and bring up a cellular data session.
 - Install `wwand` + `wwand-qmi` + (or `wwand-ncm`) + `ucode`. **Prefer the
   `stable` channel** (`1.9.0-r1`) unless a specific `main` fix is required —
   see ADR 0014 Q1.
-- Bring up a context with APN `data.esim` (in modem NVM as PDP context 1).
-- Keep the ECM role installed and documented as the way back.
+- Bring up a context: context 1's APN is **empty** in NVM and the carrier
+  negotiated `mobile.sky` (a `262/03` roaming line with a blank APN reaches the
+  network default). The `data.esim` APN the card named is **not** what carries
+  the session — measured, see
+  [Finding 1](../nr7101/NR7101-WWAND-ADOPTION.md#finding-1--the-apn-in-the-card-was-not-the-apn-carrying-the-session).
+  Keep the ECM role installed and documented as the way back.
 
 **Exit:** `wwandctl status` reports `CONNECTED` with a named SIM, **and**
-`ping -I wwand0` returns 0% loss, **and** the session survives a cold reboot.
-One of those three is not the milestone.
+traffic passes over the context's **own** route (`tools/nadanada/wwand-doctor.sh`
+says `PASS route: a default route goes through wwand0`, and a ping over that
+route is 0% loss), **and** the session survives a cold reboot. One of those
+three is not the milestone.
+
+`ping -I wwand0` alone is **not** that test: it resolves through whatever
+default the device carries, and on this unit that is a leftover DHCP client's.
+The doctor's route check is the discriminator — it fails a unit whose default
+through the netdev is not the daemon's ([#1082](https://github.com/Amperstrand/conwrt/issues/1082)).
 
 **Why this matters more than it looks:** the QMI bearer that dropped after
 ~5 s in the ECM work did so because nothing held the WDS client. wwand *is*

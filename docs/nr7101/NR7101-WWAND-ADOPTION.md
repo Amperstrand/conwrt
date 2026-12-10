@@ -365,3 +365,48 @@ must not be read as "nothing crossed the link", and neither is a spend meter
    still dead (unrelated to N1's cellular criterion, but without either leg the
    unit has no general egress).
 
+
+## 2026-12-10 fourth read — the gate is unchanged, and the wrong-route shape is now detected
+
+Fourth read of the same unit, ~16.4 h uptime (the third read was at ~12.4 h).
+Nothing was installed, restarted or reconfigured; every check below is a read.
+
+| Check | Result |
+|---|---|
+| `ping -c 2 -W 3 -I wwand0 1.1.1.1` | 2 transmitted, **0 received, 100% loss** |
+| `ping -c 2 192.168.225.1` (the modem) | **2/2, 2.4–3.1 ms** — link and modem fine, only the carrier refuses to forward |
+| nadanada API (`tools/nadanada/nadanada-quota.py --iccid … --json`) | `bundleActive: false`, 1000.0/1000.0 MB, `remainingMB: 0.0`, `rc 3`, **54.8 h** left on the window |
+| `apk info -v \| grep wwand` | `wwand-1.9.0-r1`, `wwand-ncm-1.9.0-r1`, `wwand-qmi-1.9.0-r1` — the `stable` pin, unchanged |
+| `wwandctl status` | `MODEM READY`, `INTERFACE wwan0 CONNECTED`, `datapath auto → cdc_ether`, `data down 0 up 0` |
+| `wwandctl sims` | `89353082711112926704  wwmodem_auto  active` — the card is seen |
+| `AT+QGDCNT?` | `0,0` — the per-boot counter, not a spend meter (the API is) |
+| `/overlay` | 7,680 K of 15,712 K used, **7,188 K free, 52%** |
+| `phy0-sta0` | **DOWN**, `iw … link` = `Not connected` ([#1078](https://github.com/Amperstrand/conwrt/issues/1078) unchanged) |
+| `ip route get 1.1.1.1` | `via 192.168.225.1 dev wwand0 src 192.168.225.39` — still the leftover client's route |
+| `ubus call network.interface.wwan0 status` | `.route` = `[]`, one `mask: 32` address — the PDP owns no route ([#1082](https://github.com/Amperstrand/conwrt/issues/1082) unchanged) |
+
+`netifd wwan0` reports `up` for 1 h 29 m at this read: the interface had been
+reloaded since the third read, so both addresses moved (`192.168.225.51/24` →
+`192.168.225.39/24`, PDP `100.100.223.126/32` → `100.103.217.246/32`) and the
+default route came back from the DHCP client, not from the proto. That is the
+#1082 shape reassembling itself after a reload — a reboot will reproduce it the
+same way.
+
+**What changed in the tooling, not on the unit:** `tools/nadanada/wwand-doctor.sh`
+answered `PASS route: a default route goes through wwand0` and `VERDICT normal`
+on this unit, because it only asked whether a default existed through the
+device. It now asks who owns it (netifd's own route list for the context's
+interface must hold the mask-0 route) and, on the same unit, same run, same
+read-only invocation, prints:
+
+```text
+[doctor] FAIL    a default route through wwand0 is not the daemon's: netifd holds no default for wwan0, so another manager installed it and a traffic test through wwand0 would measure that path, not the context's
+[doctor] VERDICT not normal: 1 failed (failed 1, unknown 2, warnings 0)
+```
+
+So N1's traffic criterion is now a check a run can fail, instead of a `ping`
+that would pass on the wrong path. The criterion itself is unchanged and still
+**not met**.
+
+**Still blocked, in order** (unchanged): the top-up, then #1082, then the
+traffic verdict, then #1078 for general egress.
