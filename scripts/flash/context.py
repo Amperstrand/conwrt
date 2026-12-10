@@ -156,6 +156,7 @@ class RecoveryContext:
     force_uboot: bool = False
     no_pcap: bool = False
     boot_state: str = "unknown"
+    pre_flash_boot_id: str = ""
     ssh_key_path: str = ""
     serial_port: str = ""
     serial_method: str = ""

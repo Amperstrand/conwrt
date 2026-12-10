@@ -62,7 +62,7 @@ from conwrt.extreme import (
 
 from conwrt.flash_utils import (
     _flash_via_sysupgrade, _flash_via_mtd_write,
-    _wait_for_sysupgrade_reboot, _find_model_id_by_board, _detect_ssh_key_path,
+    _read_boot_id, _wait_for_new_boot, _find_model_id_by_board, _detect_ssh_key_path,
     _verify_device_identity,
 )
 
@@ -429,6 +429,12 @@ def _handle_detecting(ctx: RecoveryContext, event_queue: queue.Queue) -> None:
 
 def _handle_sysupgrade_uploading(ctx: RecoveryContext, event_queue: queue.Queue) -> None:
     openwrt_ip = ctx.profile.openwrt_ip or DEFAULT_IP
+    ctx.pre_flash_boot_id = _read_boot_id(openwrt_ip)
+    if ctx.pre_flash_boot_id:
+        log(f"Boot id before the flash: {ctx.pre_flash_boot_id}")
+    else:
+        log("Boot id before the flash not readable: the reboot will only count "
+            "after the unit drops off SSH at least once.")
     if ctx.profile.flash_method == "mtd-write":
         model = load_model(ctx.profile.name)
         mtd_cfg = model.get("flash_methods", {}).get("mtd-write", {})
@@ -456,13 +462,13 @@ def _handle_sysupgrade_rebooting(ctx: RecoveryContext, event_queue: queue.Queue)
 def _handle_sysupgrade_booting(ctx: RecoveryContext, event_queue: queue.Queue) -> None:
     openwrt_ip = getattr(ctx.profile, "post_flash_ip", "") or ctx.profile.openwrt_ip or DEFAULT_IP
     method = "mtd-write" if ctx.profile.flash_method == "mtd-write" else "sysupgrade"
-    reboot_seen = _wait_for_sysupgrade_reboot(openwrt_ip)
+    reboot_seen = _wait_for_new_boot(openwrt_ip, old_boot_id=ctx.pre_flash_boot_id)
     drain_serial_milestones(event_queue, ctx)
     if reboot_seen:
         ctx.mark_success(f"{method} recovery complete.", verify_fn=verify_router)
     else:
         ctx._say_fn("Device did not come back after flash.")
-        log(f"FAIL: SSH not available after {method} reboot.")
+        log(f"FAIL: no new boot at {openwrt_ip} after {method}.")
         ctx.state = State.FAILED
 
 

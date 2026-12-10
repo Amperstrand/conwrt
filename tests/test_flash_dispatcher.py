@@ -5,6 +5,7 @@ No hardware-mutating code paths (no SSH, network, serial, etc.).
 """
 from __future__ import annotations
 
+import itertools
 import queue
 import sys
 import time
@@ -726,6 +727,9 @@ class TestHandleSysupgradeUploading(TestCase):
     def setUp(self):
         from conwrt.flash_dispatcher import _handle_sysupgrade_uploading
         self.handler = _handle_sysupgrade_uploading
+        reader = patch("conwrt.flash_dispatcher._read_boot_id", return_value="boot-a")
+        self.read_boot_id = reader.start()
+        self.addCleanup(reader.stop)
 
     @patch("conwrt.flash_dispatcher.sha256_file", return_value="abc123")
     @patch("conwrt.flash_dispatcher._flash_via_sysupgrade", return_value=True)
@@ -789,6 +793,42 @@ class TestHandleSysupgradeUploading(TestCase):
         call_args = mock_flash.call_args
         self.assertEqual(call_args[0][0], DEFAULT_IP)
 
+    @patch("conwrt.flash_dispatcher.sha256_file", return_value="abc123")
+    @patch("conwrt.flash_dispatcher._flash_via_sysupgrade", return_value=True)
+    def test_reads_the_boot_id_before_the_flash_starts(self, mock_flash, mock_sha):
+        order = MagicMock()
+        order.attach_mock(self.read_boot_id, "read_boot_id")
+        order.attach_mock(mock_flash, "flash")
+        ctx = _make_ctx(state=State.SYSUPGRADE_UPLOADING)
+        eq = queue.Queue()
+        self.handler(ctx, eq)
+        self.assertEqual([c[0] for c in order.mock_calls], ["read_boot_id", "flash"])
+        self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
+        self.assertEqual(self.read_boot_id.call_args[0][0], mock_flash.call_args[0][0])
+
+    @patch("conwrt.flash_dispatcher.sha256_file", return_value="abc123")
+    @patch("conwrt.flash_dispatcher._flash_via_sysupgrade", return_value=True)
+    def test_flashes_even_when_the_boot_id_cannot_be_read(self, mock_flash, mock_sha):
+        self.read_boot_id.return_value = ""
+        ctx = _make_ctx(state=State.SYSUPGRADE_UPLOADING)
+        eq = queue.Queue()
+        self.handler(ctx, eq)
+        self.assertEqual(ctx.state, State.SYSUPGRADE_REBOOTING)
+        self.assertEqual(ctx.pre_flash_boot_id, "")
+
+    @patch("conwrt.flash_dispatcher.load_model", return_value={
+        "flash_methods": {"mtd-write": {"command": "mtd -r write /tmp/fw.bin firmware"}}
+    })
+    @patch("conwrt.flash_dispatcher.sha256_file", return_value="deadbeef")
+    @patch("conwrt.flash_dispatcher._flash_via_mtd_write", return_value=True)
+    def test_mtd_write_reads_the_boot_id_first(self, mock_mtd, mock_sha, mock_model):
+        profile = _make_profile(flash_method="mtd-write", name="test-model", openwrt_ip="10.0.0.9")
+        ctx = _make_ctx(state=State.SYSUPGRADE_UPLOADING, profile=profile)
+        eq = queue.Queue()
+        self.handler(ctx, eq)
+        self.read_boot_id.assert_called_once_with("10.0.0.9")
+        self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
+
 
 # ===================================================================
 # _handle_sysupgrade_rebooting
@@ -836,7 +876,7 @@ class TestHandleSysupgradeBooting(TestCase):
         self.handler = _handle_sysupgrade_booting
 
     @patch("conwrt.flash_dispatcher.verify_router")
-    @patch("conwrt.flash_dispatcher._wait_for_sysupgrade_reboot", return_value=True)
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
     def test_reboot_success_marks_complete(self, mock_wait, mock_verify):
         profile = _make_profile(openwrt_ip="192.168.1.1")
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING, profile=profile)
@@ -844,7 +884,7 @@ class TestHandleSysupgradeBooting(TestCase):
         self.handler(ctx, eq)
         self.assertEqual(ctx.state, State.COMPLETE)
 
-    @patch("conwrt.flash_dispatcher._wait_for_sysupgrade_reboot", return_value=False)
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=False)
     def test_reboot_failure_sets_failed(self, mock_wait):
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING)
         eq = queue.Queue()
@@ -852,36 +892,36 @@ class TestHandleSysupgradeBooting(TestCase):
         self.assertEqual(ctx.state, State.FAILED)
 
     @patch("conwrt.flash_dispatcher.verify_router")
-    @patch("conwrt.flash_dispatcher._wait_for_sysupgrade_reboot", return_value=True)
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
     def test_uses_correct_openwrt_ip(self, mock_wait, mock_verify):
         profile = _make_profile(openwrt_ip="10.0.0.5")
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING, profile=profile)
         eq = queue.Queue()
         self.handler(ctx, eq)
-        mock_wait.assert_called_once_with("10.0.0.5")
+        mock_wait.assert_called_once_with("10.0.0.5", old_boot_id="")
 
     @patch("conwrt.flash_dispatcher.verify_router")
-    @patch("conwrt.flash_dispatcher._wait_for_sysupgrade_reboot", return_value=True)
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
     def test_uses_default_ip_when_openwrt_ip_empty(self, mock_wait, mock_verify):
         profile = _make_profile(openwrt_ip="")
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING, profile=profile)
         eq = queue.Queue()
         self.handler(ctx, eq)
-        mock_wait.assert_called_once_with(DEFAULT_IP)
+        mock_wait.assert_called_once_with(DEFAULT_IP, old_boot_id="")
 
     @patch("conwrt.flash_dispatcher.verify_router")
-    @patch("conwrt.flash_dispatcher._wait_for_sysupgrade_reboot", return_value=True)
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
     def test_prefers_post_flash_ip_over_override(self, mock_wait, mock_verify):
         """sysupgrade -n + --ip: poll the model default, not the pre-flash override."""
         profile = _make_profile(openwrt_ip="10.0.0.5", post_flash_ip="192.168.1.1")
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING, profile=profile)
         eq = queue.Queue()
         self.handler(ctx, eq)
-        mock_wait.assert_called_once_with("192.168.1.1")
+        mock_wait.assert_called_once_with("192.168.1.1", old_boot_id="")
         self.assertEqual(ctx.state, State.COMPLETE)
 
     @patch("conwrt.flash_dispatcher.verify_router")
-    @patch("conwrt.flash_dispatcher._wait_for_sysupgrade_reboot", return_value=True)
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
     def test_success_verifies_at_post_flash_ip(self, mock_wait, mock_verify):
         """mark_success → verify_router targets the post-flash address."""
         profile = _make_profile(openwrt_ip="10.0.0.5", post_flash_ip="192.168.1.1")
@@ -891,13 +931,73 @@ class TestHandleSysupgradeBooting(TestCase):
         mock_verify.assert_called_once()
         self.assertEqual(mock_verify.call_args[0][0], "192.168.1.1")
 
-    @patch("conwrt.flash_dispatcher._wait_for_sysupgrade_reboot", return_value=False)
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=False)
     def test_failure_calls_say_fn(self, mock_wait):
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING)
         eq = queue.Queue()
         self.handler(ctx, eq)
         say_msg = ctx._say_fn.call_args[0][0]
         self.assertIn("did not come back", say_msg)
+
+    @patch("conwrt.flash_dispatcher.verify_router")
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
+    def test_passes_the_boot_id_from_before_the_flash(self, mock_wait, mock_verify):
+        ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING, pre_flash_boot_id="boot-a")
+        eq = queue.Queue()
+        self.handler(ctx, eq)
+        mock_wait.assert_called_once_with("192.168.1.1", old_boot_id="boot-a")
+        self.assertEqual(ctx.state, State.COMPLETE)
+
+
+class _FakeUnit:
+    """Answers each boot id read with the next scripted answer, "" once the script is spent."""
+
+    def __init__(self, script):
+        self.answers = list(script)
+        self.reads = 0
+
+    def read(self, device_ip):
+        self.reads += 1
+        return self.answers.pop(0) if self.answers else ""
+
+
+class TestSysupgradeRebootGate(TestCase):
+    """Uploading, rebooting and booting in sequence against a scripted unit."""
+
+    def _run(self, unit):
+        from conwrt.flash_dispatcher import (
+            _handle_sysupgrade_booting, _handle_sysupgrade_rebooting, _handle_sysupgrade_uploading,
+        )
+        clock = itertools.count(0, 10)
+        ctx = _make_ctx(state=State.SYSUPGRADE_UPLOADING)
+        eq = queue.Queue()
+        with (
+            patch("conwrt.flash_dispatcher._flash_via_sysupgrade", return_value=True),
+            patch("conwrt.flash_dispatcher.sha256_file", return_value="abc123"),
+            patch("conwrt.flash_dispatcher._read_boot_id", side_effect=unit.read),
+            patch("conwrt.flash_utils._read_boot_id", side_effect=unit.read),
+            patch("conwrt.flash_utils.ts", side_effect=lambda: next(clock)),
+            patch("conwrt.flash_utils.time.sleep"),
+            patch("conwrt.flash_dispatcher.verify_router") as verify,
+        ):
+            _handle_sysupgrade_uploading(ctx, eq)
+            _handle_sysupgrade_rebooting(ctx, eq)
+            _handle_sysupgrade_booting(ctx, eq)
+        return ctx, verify
+
+    def test_a_unit_that_stays_up_through_the_flash_window_is_not_complete(self):
+        unit = _FakeUnit(["boot-a"] * 100)
+        ctx, verify = self._run(unit)
+        self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
+        self.assertEqual(ctx.state, State.FAILED)
+        verify.assert_not_called()
+
+    def test_a_unit_that_reboots_is_complete(self):
+        unit = _FakeUnit(["boot-a", "boot-a", "boot-a", "", "", "boot-b"])
+        ctx, verify = self._run(unit)
+        self.assertEqual(ctx.state, State.COMPLETE)
+        verify.assert_called_once()
+        self.assertEqual(unit.reads, 6)
 
 
 # ===================================================================

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import itertools
 import json
 import os
+import subprocess
 import tempfile
 from unittest.mock import MagicMock, patch
 
@@ -341,6 +343,93 @@ class TestWaitForSysupgradeReboot:
     def test_timeout_returns_false(self, mock_ts, mock_check, mock_sleep):
         from conwrt.flash_utils import _wait_for_sysupgrade_reboot
         assert _wait_for_sysupgrade_reboot("1.2.3.4", timeout=180) is False
+
+
+class TestReadBootId:
+    @patch("conwrt.flash_utils.run_ssh")
+    def test_reads_the_kernel_boot_id(self, mock_run):
+        from conwrt.flash_utils import _read_boot_id
+        mock_run.return_value = _mock_result(0, stdout="boot-a\n")
+        assert _read_boot_id("1.2.3.4") == "boot-a"
+        assert mock_run.call_args[0][1] == "cat /proc/sys/kernel/random/boot_id"
+
+    @patch("conwrt.flash_utils.run_ssh")
+    def test_probes_the_unit_like_the_reachability_check(self, mock_run):
+        from conwrt.flash_utils import _read_boot_id
+        mock_run.return_value = _mock_result(0, stdout="boot-a\n")
+        _read_boot_id("1.2.3.4")
+        assert mock_run.call_args.kwargs == {"connect_timeout": 3, "timeout": 8}
+
+    @patch("conwrt.flash_utils.run_ssh")
+    def test_empty_when_the_command_fails(self, mock_run):
+        from conwrt.flash_utils import _read_boot_id
+        mock_run.return_value = _mock_result(255, stderr="Permission denied")
+        assert _read_boot_id("1.2.3.4") == ""
+
+    @patch("conwrt.flash_utils.run_ssh")
+    def test_empty_when_nothing_is_printed(self, mock_run):
+        from conwrt.flash_utils import _read_boot_id
+        mock_run.return_value = _mock_result(0, stdout=" \n")
+        assert _read_boot_id("1.2.3.4") == ""
+
+    @patch("conwrt.flash_utils.run_ssh",
+           side_effect=[subprocess.TimeoutExpired("ssh", 8), OSError("ssh: not found")])
+    def test_empty_when_ssh_cannot_run(self, mock_run):
+        from conwrt.flash_utils import _read_boot_id
+        assert _read_boot_id("1.2.3.4") == ""
+        assert _read_boot_id("1.2.3.4") == ""
+
+
+class TestWaitForNewBoot:
+    def _wait(self, answers, old_boot_id, timeout=900):
+        from conwrt.flash_utils import _wait_for_new_boot
+        clock = itertools.count(0, 10)
+        with (
+            patch("conwrt.flash_utils._read_boot_id", side_effect=answers) as read,
+            patch("conwrt.flash_utils.ts", side_effect=lambda: next(clock)),
+            patch("conwrt.flash_utils.time.sleep"),
+            patch("conwrt.flash_utils.log") as logged,
+        ):
+            seen = _wait_for_new_boot("1.2.3.4", old_boot_id=old_boot_id, timeout=timeout)
+        messages = " ".join(str(c.args[0]) for c in logged.call_args_list)
+        return seen, read.call_count, messages
+
+    def test_a_unit_that_never_drops_off_is_not_a_reboot(self):
+        seen, polls, messages = self._wait(itertools.repeat("boot-a"), "boot-a")
+        assert seen is False
+        assert polls > 10
+        assert "still on the boot from before the flash" in messages
+
+    def test_a_different_boot_id_ends_the_wait(self):
+        seen, polls, messages = self._wait(["boot-a", "", "boot-b"], "boot-a")
+        assert seen is True
+        assert polls == 3
+
+    def test_an_ssh_blip_without_a_reboot_is_not_a_reboot(self):
+        answers = itertools.chain(["boot-a", "", "boot-a"], itertools.repeat("boot-a"))
+        seen, polls, messages = self._wait(answers, "boot-a")
+        assert seen is False
+        assert "still on the boot from before the flash" in messages
+
+    def test_a_unit_that_never_answers_is_not_a_reboot(self):
+        seen, polls, messages = self._wait(itertools.repeat(""), "boot-a")
+        assert seen is False
+        assert "did not come back" in messages
+
+    def test_without_a_boot_id_the_unit_from_before_the_flash_does_not_count(self):
+        seen, polls, messages = self._wait(itertools.repeat("boot-a"), "")
+        assert seen is False
+        assert "answered on every poll" in messages
+
+    def test_without_a_boot_id_a_drop_and_return_counts(self):
+        seen, polls, messages = self._wait(["boot-a", "boot-a", "", "boot-a"], "")
+        assert seen is True
+        assert polls == 4
+
+    def test_without_a_boot_id_a_unit_already_down_counts_when_it_answers(self):
+        seen, polls, messages = self._wait(["", "boot-a"], "")
+        assert seen is True
+        assert polls == 2
 
 
 class TestFindModelIdByBoard:
