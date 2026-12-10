@@ -2,7 +2,7 @@ SHELL := /bin/bash
 SCRIPTS_DIR := scripts
 SCHEMAS_DIR := schemas
 
-.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback
+.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests
 
 help: ## Show this help
 	@echo "Usage: make [target] [ARGS='...']"
@@ -373,6 +373,30 @@ ecm-status: ## NR7101: read the cellular WAN state from the node (read-only)
 		echo "== zone"; uci show firewall | grep -i "network" | grep -c cellular || echo "  not in a zone"; \
 		echo "== probe"; ping -c 2 -W 3 -I usb0 1.1.1.1 2>&1 | tail -2'
 ## Usage: make ecm-status HOST=192.0.2.10
+
+nr7101-storage-report: ## NR7101: read the real flash/UBI budget from the node (read-only)
+	@test -n "$(HOST)" || { echo "Usage: make nr7101-storage-report HOST=<unit-ip>"; echo "Refusing to default: a default address is a default unit."; exit 1; }
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) '\
+		echo "== mtd layout"; cat /proc/mtd; \
+		echo "== ubi volumes"; for v in /sys/class/ubi/ubi0_*; do \
+			printf "  %-14s data_bytes=%s reserved_ebs=%s\n" "$$(cat $$v/name)" "$$(cat $$v/data_bytes)" "$$(cat $$v/reserved_ebs)"; done; \
+		echo "== eraseblock"; cat /sys/class/ubi/ubi0/eraseblock_size; \
+		echo "== squashfs (/rom)"; df -h /rom | tail -1; \
+		echo "== overlay"; df -h /overlay | tail -1; \
+		echo "== rootfs_data cap (empty = auto-fill)"; fw_printenv -n rootfs_data_max 2>&1 | tail -1'
+## Usage: make nr7101-storage-report HOST=192.0.2.10
+
+nr7101-image-size-check: ## NR7101: gate image(s) on the UBI fit + overlay invariants
+	@test -n "$(IMAGE)" || { echo "Usage: make nr7101-image-size-check IMAGE=<path.bin>"; echo "Budget: make nr7101-image-size-check IMAGE="; exit 1; }
+	@python3 scripts/nr7101-image-size-check.py $(IMAGE)
+## Usage: make nr7101-image-size-check IMAGE=out/...squashfs-sysupgrade.bin
+
+nr7101-image-budget: ## NR7101: print the storage budget ceiling (no network)
+	@python3 scripts/nr7101-image-size-check.py --print-budget
+## Usage: make nr7101-image-budget
+
+nr7101-image-tests: ## NR7101: the storage-gate test suite (hardware-free)
+	@python3 -m pytest tests/test_nr7101_image_size_gate.py -q
 
 ecm-rollback: ## NR7101: restore the modem's previous USB composition and remove the WAN config
 	@$(call ECM_REQUIRE_HOST,ecm-rollback)

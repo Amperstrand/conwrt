@@ -1,0 +1,87 @@
+# NR7101 + TollGate — buildroot config extension
+#
+# Designed to be CONCATENATED onto ddimension/openwrt-repo's
+# `.github/ci/config.nr7101` (the same way that file is appended to
+# `config.wwand`), so it extends the proven upstream NR7101 leg rather than
+# duplicating it. Their file first, this one second.
+#
+# Measured on the bench NR7101, 2026-12-10. Numbers: docs/nr7101/STORAGE-BUDGET.md
+
+# ---------------------------------------------------------------------------
+# Storage — corrected twice; the second correction is what matters.
+#
+# Measured UBI layout (mtd4, 23.0 MB usable, 124 KB eraseblocks):
+#   rootfs      (squashfs)   36 EB =  4.36 MB
+#   rootfs_data (overlay)   154 EB = 18.65 MB
+#
+# Installing tollgate-wrt into the OVERLAY fails: the payload is 20.03 MiB
+# uncompressed and must be materialised in writable space. apk says:
+#   ERROR: tollgate-wrt-0.6.0-r1: failed to extract usr/bin/tollgate-wrt:
+#          No space left on device
+#
+# The .apk itself is 8.40 MB compressed, so baking it in costs the compressed
+# size rather than the expanded one. That is what makes this fit.
+#
+# NO REPARTITION IS REQUIRED. `/lib/upgrade/nand.sh:258` creates rootfs_data
+# with `ubimkvol -N rootfs_data -m` (maximum available), and the bootloader has
+# no `rootfs_data_max` cap (fw_printenv: "rootfs_data_max" not defined). So the
+# overlay auto-sizes to whatever the squashfs leaves behind:
+#
+#   4.36 MB sqfs -> 18.65 MB overlay   (today)
+#  ~14     MB sqfs ->  ~9     MB overlay (with TollGate)
+#
+# Consequence: ImageBuilder is sufficient. No DTS patch, no full buildroot for
+# storage reasons. (The lte-power DTS patch is still wanted, but for modem power
+# cycling — see below — and that one does need a full tree.)
+
+# ---------------------------------------------------------------------------
+# TollGate, baked in (not installed after flashing)
+#
+# Pinned to the release whose mipsel_24kc apk was verified to resolve on
+# OpenWrt 25.12.4: 23 packages, including nodogsplash 5.0.2-r2.
+#   tollgate-wrt_0.6.0_mipsel_24kc-ramips-mt7621.apk   8,804,208 B
+CONFIG_PACKAGE_tollgate-wrt=y
+
+# The captive portal. src/valve/ is a thin wrapper over ndsctl; without it
+# there is no gate at all.
+CONFIG_PACKAGE_nodogsplash=y
+
+# ---------------------------------------------------------------------------
+# Cellular: wwand as the SOLE manager (spec §4)
+#
+# 1.9.0-r1 is the pin — already proven on this unit (conwrt PR #1073):
+# wwandctl CONNECTED, SIM read, unattended cold boot.
+# Do NOT add a second manager: no `qmi` proto, no ECM proto, no quectel-CM.
+CONFIG_PACKAGE_wwand=y
+CONFIG_PACKAGE_wwand-qmi=y
+CONFIG_PACKAGE_wwand-esim=y
+CONFIG_PACKAGE_wwand-lpac=y
+
+# Deliberately not wwand-ncm: the canonical profile uses QMI composition.
+
+# ---------------------------------------------------------------------------
+# QMAP datapath (spec §5)
+#
+# kmod-qmi_wwan_q does NOT load at boot by design (qmi_wwan_q/Makefile) — out of
+# the box mainline qmi_wwan keeps the modem. The provisioning state machine
+# switches the binding explicitly and verifies it. Baking the module in without
+# auto-loading keeps the image recoverable for anyone who does not opt in.
+CONFIG_PACKAGE_kmod-qmi_wwan_q=y
+CONFIG_PACKAGE_wwand-datapath-rmnet_nss=y
+
+# ---------------------------------------------------------------------------
+# Hard requirements for the provisioning path
+CONFIG_PACKAGE_jq=y
+CONFIG_PACKAGE_curl=y
+
+# ---------------------------------------------------------------------------
+# Deliberately excluded
+#
+# LuCI is absent. The device is an appliance with a captive portal, not an
+# interactive router; every MB of squashfs is contested and a web admin surface
+# is attack surface rather than a feature. Management is SSH on the LAN side,
+# which the base image already provides. To re-enable for development, build a
+# separate `-dev` variant — do not widen the production image.
+#
+# Also excluded: opkg/ipk-era helpers, alternative modem backends
+# (umbim/ModemManager/quectel-CM), and any package that duplicates wwand's role.
