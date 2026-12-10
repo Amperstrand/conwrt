@@ -14,7 +14,7 @@ the milestone is [N1 in the roadmap](../roadmap/nr7101-cellular-roadmap.md).
 | OpenWrt | 25.12.4, r32933-4ccb782af7, ramips/mt7621, mipsel_24kc |
 | Modem | Quectel RG502Q-EA, NCM composition, netdev `wwand0` |
 | SIM | ICCID `89••••••••••••••••••••`, nadanada (262/03), roaming, LTE B7 |
-| STA leg | `phy0-sta0` = 10.2.229.61/16 via 10.2.0.1, metric 20, **0% loss** — *as installed 2026-12-09; it was down for a day and is back, 0% loss at 23.8 ms, in the [fifth read](#2026-12-10-fifth-read--both-defects-closed-the-entitlement-is-not-and-a-source-bound-ping-passes-on-the-wrong-path)* |
+| STA leg | `phy0-sta0` = <sta-address>/16 via <sta-gateway>, metric 20, **0% loss** — *as installed 2026-12-09; it was down for a day and is back, 0% loss at 23.8 ms, in the [fifth read](#2026-12-10-fifth-read--both-defects-closed-the-entitlement-is-not-and-a-source-bound-ping-passes-on-the-wrong-path)* |
 | Cellular leg | `wwand0` = the PDP's `/32`, metric 30 after the fix below, **no entitlement** (address moved with the session; see the fifth read) |
 
 ## The pin — what was installed
@@ -155,12 +155,12 @@ from before the reload below):
 
 ```text
 default dev wwand0 scope link                      # metric 0
-default via 10.2.0.1 dev phy0-sta0 … metric 20
+default via <sta-gateway> dev phy0-sta0 … metric 20
 
 # ip route get 1.1.1.1
 1.1.1.1 dev wwand0 src 100.100.237.230
-# ip route get 1.1.1.1 from 10.2.229.61
-1.1.1.1 from 10.2.229.61 dev wwand0                ← even the STA's own source
+# ip route get 1.1.1.1 from <sta-address>
+1.1.1.1 from <sta-address> dev wwand0                ← even the STA's own source
 # ping -c 2 1.1.1.1                → 100% loss
 # ping -I phy0-sta0 -c 2 1.1.1.1   → 0% loss, 20 ms
 ```
@@ -281,7 +281,7 @@ RSN: PSK/CCMP, caps 0x0000 (no PMF)
 BSS Load: station count 1, channel utilisation 254/255
 ```
 
-Three UniFi BSSes (`TollGate-AF92`, `c08r4d0r-AF92`, `archipelago`, all
+Three UniFi BSSes on three other SSIDs (all
 `a8:63:7d:XX:XX:XX`) sit on the same channel at **-40 dBm** from this unit —
 34 dB above StarGate. Every attempt dies at auth (3 tries, then timeout), never
 reaching the 4-way handshake, so this is RF/channel, not the PSK.
@@ -424,10 +424,10 @@ were removed in the same session and the removal verified.
 | `wwandctl status` | `READY`, LTE, 35 °C, apdu `at`, `CONNECTED`, `datapath auto → cdc_ether`, `data down 0 up 0` |
 | `wwandctl sims` | one card, `active` |
 | `ip -4 addr show wwand0` | one `/32` — the PDP address moved with the session, as a `/32` QMI context does |
-| `ip -4 route show default` | `via 10.2.0.1 dev phy0-sta0 proto static src … metric 20` and `dev wwand0 proto static scope link metric 30` |
+| `ip -4 route show default` | `via <sta-gateway> dev phy0-sta0 proto static src … metric 20` and `dev wwand0 proto static scope link metric 30` |
 | `ubus call network.interface.wwan0 status` | a mask-32 address and a mask-0 route with `nexthop 0.0.0.0` — **netifd holds the default** |
 | `uci show network \| grep -c cellgw` | `0`, and no `192.168.225.x` address — [#1082](https://github.com/Amperstrand/conwrt/issues/1082) closed by [#1092](https://github.com/Amperstrand/conwrt/pull/1092) (`5b97cd06`) |
-| `ping -I 10.2.229.61 1.1.1.1` | 2/2, 23.0–24.5 ms — the STA leg is back; [#1078](https://github.com/Amperstrand/conwrt/issues/1078) closed |
+| `ping -I <sta-address> 1.1.1.1` | 2/2, 23.0–24.5 ms — the STA leg is back; [#1078](https://github.com/Amperstrand/conwrt/issues/1078) closed |
 | `wwand-doctor.sh` (no `--probe`) | PASS daemon, port, modem, line, netifd, address, route, DNS, no recovery; 2 UNKNOWN (card/eSIM profile, debug-level log); `VERDICT cannot say` |
 | `/overlay` | 7.5 M of 15.3 M used, 7.0 M free, 52% |
 | nadanada API | `bundleActive: false`, 1000.0/1000.0 MB, `remainingMB: 0.0`, expires `2026-12-12T13:52Z`, **42.8 h** left, `rc 3` |
@@ -437,7 +437,7 @@ were removed in the same session and the removal verified.
 ms on an unentitled line**. It did not go over the modem:
 
 ```text
-ip route get 1.1.1.1 from <context address> → via 10.2.0.1 dev phy0-sta0 uid 0
+ip route get 1.1.1.1 from <context address> → via <sta-gateway> dev phy0-sta0 uid 0
 ```
 
 The address binds the **source**, not the path: the packet left through the STA,
