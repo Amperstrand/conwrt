@@ -136,6 +136,32 @@ with **38.8 h** left. N1's traffic criterion is unmet and the plan is the only
 blocker. Record:
 [sixth read](../nr7101/NR7101-WWAND-ADOPTION.md#2026-12-11-sixth-read--the-gate-named-an-interface-the-image-no-longer-has).
 
+**Seventh read, 2026-12-11 — unchanged gate, and the fallback leg has a new
+failure shape.** `ping -I wwand0` is still 0 of 2 (line at 1000/1000 MB,
+**30.8 h** left, `rc 3`) and the `stable` trio is still installed; the on-unit
+`apk fetch` pin reproduction no longer runs because the unit has no uplink
+(`Operation not permitted`, exit 3). The doctor still PASSes the route with
+netifd `wwan0` up 5 h 47 m — the #1092 fix survives another reload. `phy0-sta0`
+went down at 05:33 after a host session's wireless reload, with **zero**
+`CONN_FAILED` since and `iw scan` returning `Resource busy (-16)` — a different
+shape from #1078, filed as [#1113](https://github.com/Amperstrand/conwrt/issues/1113).
+Record:
+[seventh read](../nr7101/NR7101-WWAND-ADOPTION.md#2026-12-11-seventh-read--the-plan-is-still-the-only-blocker-and-the-fallback-leg-went-down-with-a-reload).
+
+**Eighth read, 2026-12-11 — 0 of 2 again, and the fallback leg's failure shape
+moved.** `ping -I wwand0` is still 0 of 2 and the `stable` trio is still
+installed, but the pin was re-verified **from the host** by exact URL
+(`9aff62b2…`, `fc990ae3…`, `b0f4fd5e…`, byte-identical to PINNED-STACK) — the
+check the seventh read had to skip for want of egress. `/overlay` is at 52%
+with 7,180 K free; the doctor PASSes the route with netifd `wwan0` up 3 h 44 m.
+The fallback leg is no longer `NO-CARRIER`: it associated at 10:00:06Z and has
+been `CTRL-EVENT-CONNECTED` since 10:03:57Z, but netifd stays `pending` with an
+empty data block, udhcpc has no lease and the netdev has no address — filed as
+[#1115](https://github.com/Amperstrand/conwrt/issues/1115). The line is at
+1000/1000 MB, `bundleActive: false`, **26.8 h** left. N1's traffic criterion
+remains unmet and the top-up remains the first blocker. Record:
+[eighth read](../nr7101/NR7101-WWAND-ADOPTION.md#2026-12-11-eighth-read--the-fallback-leg-associates-and-stalls-at-dhcp-and-the-pin-is-re-checked-from-the-host).
+
 ---
 
 ## N2 — eSIM through wwand
