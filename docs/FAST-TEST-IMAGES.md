@@ -220,9 +220,8 @@ only ever the vehicle for recovery methods, never the target.
 ## 7. Not verified on hardware
 
 - That the baked `99-asu-defaults` is consumed on first boot on a 25.12
-  unit for every model listed by `asu-preview --all` (the mechanism is the
-  standard OpenWrt contract and was bench-proven on earlier builds; the
-  25.12.x row per model is not re-proven here).
+  unit for every model listed by `asu-preview --all`. It is proven for one
+  model, the COVR-X1860 A1 (section 8); the others are not re-proven here.
 - Which MAC (`br-lan` or the `eth0` fallback) the mac-hash block hashes at
   S10 on a given DSA device, and therefore the exact address per unit.
 - That `conwrt flash` reports success end-to-end with
@@ -236,3 +235,29 @@ only ever the vehicle for recovery methods, never the target.
   `tests/test_cmd_flash.py`) and nothing else in it changes, but no build of
   an overridden release was requested from ASU, and no unit was flashed with
   one.
+
+## 8. Measured on hardware (2026-12-11, COVR-X1860 A1)
+
+One run of section 4, end to end, on a unit that already ran OpenWrt 25.12.6.
+
+**Pass `--ip`.** Without it the flash probes the model's default address, finds nothing there and enters the recovery flow, where it waits for a power pull on a unit that is up (#1144).
+
+What happened, in order:
+
+- The model's `openwrt.version` was `24`, so the request carried `--version 25.12.6`. The override is announced in the log before anything is requested.
+- ASU answered with a build in seconds (a request it had built before), conwrt verified the image's checksum, `sysupgrade -n` ran, and the unit answered 35 seconds later at the LAN address the bake had pinned.
+- **The first-boot script was consumed**: `/etc/uci-defaults` was empty after the first boot. DHCP off, RA and DHCPv6 disabled, the baked key the only authorized key, password auth off, LAN static with its explicit netmask.
+- **The packages arrive in the image**: all twenty requested, including the `wpad-mbedtls` for `wpad-basic-mbedtls` swap, present before any install.
+- **A config restore brings the mesh back with nothing installed by hand.** The backup taken before the flash, `sysupgrade -r`, one cycle: three mesh peers and all three interfaces, as before.
+
+**The flash command reported FAIL.** With `--ip` and no `--keep-config` it polls the model's default address after the flash, while the bake had pinned the LAN to `--ip`. The unit was up; the tool looked in the wrong place (#1144). Judge a bench flash by read-backs on the unit, not by that exit code, until it is fixed.
+
+### What the bake does not have
+
+- **The web stack.** The vanilla release image ships LuCI, uhttpd, rpcd and attended-sysupgrade (36 packages); an ASU build does not. After this test the unit had 137 packages where the vanilla image with the same list had 173. Add them to `[asu].extra_packages` if a test image needs LuCI. A mesh node does not.
+- **No default AP.** The fresh bake brings both radios up with no Wi-Fi interface configured, so nothing beacons until a config says so.
+
+### Before the first run
+
+- A fresh image has a **new SSH host key**. Anything that connects with plain `ssh` and a trusted `known_hosts` is refused from then on: remove the old entry (`ssh-keygen -R <addr>`) and learn the new one.
+- `iw dev` is empty on a fresh bake even with the radios up. Read `ubus call network.wireless status` for the radios' state.
