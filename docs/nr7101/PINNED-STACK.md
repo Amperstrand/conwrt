@@ -377,6 +377,12 @@ place.
 
 ## 2026-12-06 — the wwand pin moved: the production unit runs the pre60 line
 
+**Status after 2026-12-09.** This section is the record of the 2026-12-06
+move and of what a bump changes on a unit. The set the NR7101 runs since
+2026-12-09 is the `stable` channel one, in "The stable pin the NR7101 runs
+now" at the top of this chapter and in
+[NR7101-WWAND-ADOPTION](NR7101-WWAND-ADOPTION.md).
+
 Owner-directed the same day; applied at 14:26Z and re-checked to T+335 min
 (20:02Z: same daemon pid throughout, no respawn; at T+88 min a 274 KB fetch
 through the modem was byte-identical to the host's copy; DNS answered
