@@ -16,6 +16,7 @@ from conwrt.device_credentials import (
     generate as generate_password,
     is_blank,
     mac_probe,
+    parse_mac_probe,
     record as record_password,
     set_password_cmd,
 )
@@ -53,6 +54,16 @@ def _sta_config_from_args(args: argparse.Namespace, cfg) -> "WifiSTAConfig | Non
     )
 
 
+def _record_mac(ip: str, ssh_key: str | None, log_fn=log) -> str:
+    """MAC to key a credential record with; '' when mac_probe() found only an
+    address that may be random — its warning is logged instead (#1029)."""
+    mac, warning = parse_mac_probe(run_ssh(ip, mac_probe(), key=ssh_key).stdout)
+    if warning:
+        log_fn(f"  ⚠ {warning}")
+        return ""
+    return mac
+
+
 def _ensure_root_password(
     ip: str,
     ssh_key: str | None,
@@ -69,12 +80,14 @@ def _ensure_root_password(
     (we refuse to touch devices with no key installed and no key in use,
     i.e. the bench pre-adoption state whose only door IS the blank
     password). Every issued password lands in the gitignored credential
-    file keyed by MAC. Returns False when hardening could not complete.
+    file keyed by the unit's most stable MAC, or without a MAC key when
+    the only address may be random. Returns False when hardening could not
+    complete.
     """
     probe = run_ssh(ip, blank_password_probe(), key=ssh_key)
     if not is_blank(probe.stdout):
         if provided:
-            record_password(provided, mac=run_ssh(ip, mac_probe(), key=ssh_key).stdout.strip(),
+            record_password(provided, mac=_record_mac(ip, ssh_key, log_fn),
                             model=model_id, ip=ip, source="configure-explicit")
             log_fn("  root password already set (provided password recorded for recovery)")
         return True
@@ -92,7 +105,7 @@ def _ensure_root_password(
     if is_blank(after.stdout):
         log_fn("  ⚠ failed to set root password (still blank) — check device state")
         return False
-    mac = run_ssh(ip, mac_probe(), key=ssh_key).stdout.strip()
+    mac = _record_mac(ip, ssh_key, log_fn)
     path = record_password(password, mac=mac, model=model_id, ip=ip, source="configure")
     log_fn(f"  root password was BLANK — random password set and recorded to {path} (mac={mac})")
     return True
