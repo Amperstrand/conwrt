@@ -7,6 +7,40 @@ from profile.plan import ProfilePlan, StepKind
 
 _ROOT_PASSWORD_LINE = re.compile(r"^[^\n]*\|\s*passwd root\s*$", re.M)
 _WITHHELD = "printf '(root password withheld)' | passwd root"
+_REDACTED = "<redacted>"
+
+# A uci value, and a line that assigns a literal to a name: ini, yaml, env.
+_UCI_SET = re.compile(
+    r"(?P<head>\buci\s+(?:set|add_list|add)\s+[\w.\[\]@-]*\.(?P<name>[A-Za-z0-9_-]+)\s*=)"
+    r"(?P<value>'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"|[^\s&|;)]*)",
+    re.IGNORECASE,
+)
+_NAMED_LITERAL = re.compile(
+    r"^(?P<head>\s*(?:export\s+)?(?P<name>[A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*)"
+    r"(?P<value>'[^']*'|\"[^\"]*\"|[^\s#]+)")
+
+
+def _names_a_secret(name: str) -> bool:
+    """A name that ends in key, password, pass, secret, psk or token — unless
+    it says the value is public: a peer's public key is no secret."""
+    low = name.lower()
+    if "public" in low or low.endswith("pubkey"):
+        return False
+    return low.endswith(("key", "password", "passwd", "pass", "secret", "psk", "token"))
+
+
+# A value that names a mode, not a secret: WireGuard's `private_key='generate'`
+# has the unit draw the key on first boot.
+_NOT_A_SECRET = frozenset({"generate"})
+
+
+def _is_a_literal(value: str) -> bool:
+    """Not a variable, a command substitution or a mode: nothing to hide, and
+    something to understand in the dry run."""
+    bare = value.strip("\"'")
+    if bare.lower() in _NOT_A_SECRET:
+        return False
+    return not (bare.startswith("$") or "$(" in bare or "`" in bare)
 
 
 def without_root_password(script: str) -> str:
@@ -14,6 +48,45 @@ def without_root_password(script: str) -> str:
     password keeps its shape and loses the password. Base64 is not a
     disguise — until 2026-12-11 the dry run printed it three times over."""
     return _ROOT_PASSWORD_LINE.sub(_WITHHELD, script)
+
+
+def without_named_secrets(script: str) -> str:
+    """``script`` without the secrets written under a name that says so — a
+    best effort, for display only.
+
+    Redacted: a uci option whose name ends in key, password, secret, psk or
+    token (`network.wg0.private_key`, `wireless.guest.key`); a literal
+    assigned to such a name, as an ini line, a yaml line or an env line. Not
+    recognised: a secret passed as a bare argument (`echo`, `curl -u`), or
+    written under a name that says nothing. Until 2026-12-11
+    `configure --dry-run` printed a WireGuard private key. What runs on the
+    unit is never touched by this. The root password has its own line and
+    its own rule (:func:`without_secrets`).
+    """
+    def hide(match: re.Match) -> str:
+        value = match.group("value")
+        if not _names_a_secret(match.group("name")) or not _is_a_literal(value):
+            return match.group(0)
+        quote = value[0] if value[:1] in ("'", '"') else ""
+        return match.group("head") + quote + _REDACTED + quote
+
+    return "\n".join(
+        _NAMED_LITERAL.sub(hide, _UCI_SET.sub(hide, line)) for line in script.split("\n"))
+
+
+def without_secrets(script: str) -> str:
+    """``script`` the way it may be shown: no root password, and nothing
+    :func:`without_named_secrets` hides."""
+    return without_named_secrets(without_root_password(script))
+
+
+def names_a_secret(script: str) -> bool:
+    """Whether ``script`` carries a secret an operator chose, written under a
+    name that says so. A hash over such a script — the ASU cache key is one —
+    can be checked against guesses, so it is not shown for a script like
+    this. The root password is not counted: a literal one is dealt with where
+    the password is known, and one drawn at random is no guess of anyone's."""
+    return without_named_secrets(script) != script
 
 
 def _apk_swap_branch(packages: list[str], remove: list[str]) -> str:
@@ -105,7 +178,7 @@ def print_plan(plan: ProfilePlan) -> None:
             n = len(step.firstboot_script.splitlines())
             print(f"       firstboot: {n} lines")
         if step.configure_script and step.include_in_post_install:
-            preview = without_root_password(step.configure_script).replace("\n", " ")[:120]
+            preview = without_secrets(step.configure_script).replace("\n", " ")[:120]
             print(f"       ssh: {preview}{'...' if len(step.configure_script) > 120 else ''}")
         if step.wifi_detect_band:
             print(f"       wifi: detect {step.wifi_detect_band} → {step.wifi_role}")
@@ -128,7 +201,7 @@ def ssh_steps_preview(plan: ProfilePlan) -> list[str]:
             lines.append(f"# {step.label}")
             for ln in step.configure_script.strip().splitlines():
                 if ln.strip() and not ln.strip().startswith("#"):
-                    lines.append(without_root_password(ln.strip()))
+                    lines.append(without_secrets(ln.strip()))
         if step.wifi_detect_band:
             lines.append(f"# {step.label}: detect radio for {step.wifi_detect_band}")
     return lines

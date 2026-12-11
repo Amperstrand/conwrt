@@ -36,6 +36,7 @@ from config import ConwrtConfig, load_config as _load_config
 from flash.device_profile import find_recovery_flash_method
 from mac_hash import mac_to_lan_ip
 from model_loader import list_models, load_model
+from profile.render import names_a_secret, without_named_secrets
 
 _fm = importlib.import_module("firmware-manager")
 
@@ -197,11 +198,17 @@ def build_preview(
         marker = _STAND_IN_MARKER if auth.generated_password else _REDACTED_MARKER
         blob = base64.b64encode(auth.password.encode()).decode()
         defaults_script = defaults_script.replace(blob, marker)
-        request["defaults"] = defaults_script
+    # The defaults script carries use-case secrets too — a WiFi PSK, a VPN
+    # key — wherever it shows one by name. Read before they are hidden; the
+    # password markers above stay, they say more than a withheld line does.
+    chosen_secret = names_a_secret(defaults_script)
+    defaults_script = without_named_secrets(defaults_script)
+    request["defaults"] = defaults_script
 
     # The cache key is sha256 over the defaults script, which embeds the
     # password: a key derived from a literal is an offline-guessing oracle
-    # for it, so it is withheld; one derived from the stand-in is not the key
+    # for it, so it is withheld — as it is for a secret an operator chose
+    # elsewhere in the script; one derived from the stand-in is not the key
     # the flash will compute, so it is labelled rather than trusted.
     basis = "none"
     cache_key: Optional[str] = summary["cache_key"]
@@ -209,7 +216,7 @@ def build_preview(
     if not summary["cache_key_deterministic"]:
         basis = "stand-in"
         cached = None
-    elif auth.password:
+    elif auth.password or chosen_secret:
         basis = "withheld"
         cache_key = None
         cached = bool(cached)
@@ -352,7 +359,8 @@ def render(p: dict[str, Any]) -> str:
         w(f"cache key:       {p['cache_key']}"
           + ("" if p["cache_key_basis"] == "none" else "  (derived from the stand-in, NOT the key the flash computes)"))
     elif p["cache_key_basis"] == "withheld":
-        w("cache key:       withheld — it is derived from the password")
+        w("cache key:       withheld — it is derived from the defaults script, "
+          "which carries a secret")
     w("")
     w("first-boot steps, in the order the defaults script runs them:")
     for i, step in enumerate(p["steps"], 1):

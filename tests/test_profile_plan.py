@@ -11,7 +11,7 @@ import pytest
 from config import ConwrtConfig, UseCaseConfig, WifiSTAConfig
 from profile import build_plan, print_plan
 from profile.plan import StepKind
-from profile.render import opkg_install_script
+from profile.render import names_a_secret, opkg_install_script, without_secrets
 
 
 def test_build_plan_collects_use_case_packages() -> None:
@@ -497,3 +497,78 @@ def test_the_plan_never_shows_the_root_password(capsys, mode) -> None:
     (step,) = [s for s in plan.steps if s.kind == StepKind.PASSWORD]
     assert "Fleet-Passw0rd-1" not in step.configure_script  # base64 there, as it must be
     assert base64.b64encode(b"Fleet-Passw0rd-1").decode() in step.configure_script
+
+
+_WG_SECRET = "DUMMY-WG-PRIV-789="
+_WG_PSK = "DUMMY-WG-PSK-000="
+
+
+def _wireguard_config() -> ConwrtConfig:
+    return ConwrtConfig(use_cases=[UseCaseConfig(
+        name="wireguard-client",
+        params={"private_key": _WG_SECRET, "peer_public_key": "DUMMY-PEER-PUB=",
+                "peer_psk": _WG_PSK, "endpoint_host": "203.0.113.1",
+                "endpoint_port": 51820, "address": "10.9.0.2/32"})])
+
+
+@pytest.mark.parametrize("mode", ["post_install", "preview"])
+def test_the_plan_shows_no_secret_it_can_name(capsys, mode) -> None:
+    """`configure --dry-run` printed a WireGuard private key and preshared
+    key, line for line as they run on the unit (until 2026-12-11)."""
+    from profile import ssh_steps_preview
+
+    plan = build_plan(_wireguard_config(), mode=mode)
+    print_plan(plan)
+    shown = capsys.readouterr().out + "\n".join(ssh_steps_preview(plan))
+
+    assert _WG_SECRET not in shown and _WG_PSK not in shown
+    assert "uci set network.wg0.private_key='<redacted>'" in shown
+    # what runs on the unit is untouched
+    (step,) = [s for s in plan.steps if s.kind == StepKind.USE_CASE]
+    assert _WG_SECRET in step.configure_script and _WG_PSK in step.configure_script
+
+
+def test_a_secret_named_in_a_line_loses_only_its_value() -> None:
+    shown = without_secrets(
+        "uci set wireless.guest.key='wifi-psk' && uci commit wireless\n"
+        "      password: cloud-init\n"
+        "PrivateKey = ini-style\n"
+        "WG_PASS='pa$word'\n"
+        "wg_pass=$squid\n"
+        "_key=$(wg genkey)\n"
+        "uci set system.@system[0].hostname='probe'\n")
+    assert shown.splitlines() == [
+        "uci set wireless.guest.key='<redacted>' && uci commit wireless",
+        "      password: <redacted>",
+        "PrivateKey = <redacted>",
+        "WG_PASS='<redacted>'",
+        "wg_pass=$squid",
+        "_key=$(wg genkey)",
+        "uci set system.@system[0].hostname='probe'",
+    ]
+    for secret in ("wifi-psk", "cloud-init", "ini-style", "pa$word"):
+        assert secret not in shown
+
+
+def test_a_public_key_and_a_mode_are_no_secret() -> None:
+    """A peer's public key is meant to be read; `generate` names what the unit
+    does on first boot. The dry run keeps both."""
+    for line in ("uci set network.wg0_peer.public_key='peer='",
+                 "uci set network.wg0.private_key='generate'",
+                 'uci set network.wg0.private_key="$(wg genkey)"'):
+        assert without_secrets(line) == line and not names_a_secret(line)
+
+
+def test_a_secret_nothing_names_is_shown_and_said_to_be() -> None:
+    """The redaction reads names. It is no guarantee and does not claim one."""
+    line = "echo 'hunter2' > /etc/openvpn/pass"
+    assert without_secrets(line) == line and not names_a_secret(line)
+
+
+def test_a_script_carries_a_chosen_secret_only_when_one_is_named() -> None:
+    assert names_a_secret("uci set network.wg0.private_key='k'")
+    assert names_a_secret("# defaults\n      password: x\n")
+    assert not names_a_secret("# defaults\nuci set system.@system[0].hostname='probe'\n")
+    # the root password has its own line and its own rule
+    assert not names_a_secret("# defaults\nprintf 'abc' | base64 -d | passwd root\n")
+

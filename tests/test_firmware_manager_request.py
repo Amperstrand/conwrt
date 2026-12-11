@@ -223,6 +223,24 @@ class TestCmdRequest:
 
         assert "cache_key=<withheld" not in capsys.readouterr().out
 
+    def test_a_use_case_secret_hides_the_cache_key_too(self, monkeypatch, tmp_path, capsys):
+        """The cache key is a hash over the defaults script. A WiFi PSK or a
+        VPN key in that script makes it an offline guess oracle for that
+        secret, exactly as a literal root password does."""
+        plan = _stub_plan(monkeypatch)
+        plan.asu_defaults_script = lambda: (
+            "# defaults\nuci set network.wg0.private_key='DUMMY-WG-PRIV-789='\n")
+        monkeypatch.setattr(fm, "print_plan", lambda p: print("PLAN-PRINTED"))
+        _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(
+            _args(dry_run=True, password="drawn", password_is_random=True)) == 0
+
+        out = capsys.readouterr().out
+        assert "DUMMY-WG-PRIV-789" not in out
+        assert out.count("private_key='<redacted>'") == 2, "the request and the defaults script"
+        assert "cache_key=<withheld" in out and cache_key_of(out) is None
+
     def test_netconsole_block_reaches_asu_request(self, monkeypatch, tmp_path):
         _stub_plan(monkeypatch)
         posts, _, _ = _stub_network(

@@ -416,6 +416,23 @@ class TestRedaction:
             "openwrt", "25.12.6", "ramips/mt7621", PROFILE, None, p["request"]["defaults"])
         assert p["password"] == "none — key-only" and "passwd root" not in p["request"]["defaults"]
 
+    def test_a_use_case_secret_is_not_shown_and_hides_the_cache_key(self, tmp_path, monkeypatch):
+        """The defaults script carries a VPN key. The cache key is a hash over
+        it — an offline guess oracle for a secret an operator chose."""
+        cfg = tmp_path / "config.toml"
+        cfg.write_text(
+            '[use_cases]\nenabled = ["wireguard-client"]\n\n'
+            '[use_cases."wireguard-client"]\nprivate_key = "DUMMY-WG-PRIV-789="\n'
+            'peer_public_key = "peer="\npeer_psk = "DUMMY-WG-PSK-000="\n'
+            'endpoint_host = "203.0.113.1"\naddress = "10.9.0.2/32"\n')
+        monkeypatch.setenv("CONWRT_CONFIG", str(cfg))
+        p = ap.build_preview(MODEL, ssh_key_path=_key(tmp_path), no_password=True,
+                             flash_method="sysupgrade")
+        self._assert_absent(p, "DUMMY-WG-PRIV-789=")
+        self._assert_absent(p, "DUMMY-WG-PSK-000=")
+        assert "private_key='<redacted>'" in p["request"]["defaults"]
+        assert p["cache_key"] is None and p["cache_key_basis"] == "withheld"
+
     def test_public_key_comment_is_not_baked(self, tmp_path, monkeypatch):
         _defaults(tmp_path, monkeypatch)
         p = ap.build_preview(MODEL, ssh_key_path=_key(tmp_path), no_password=True,
