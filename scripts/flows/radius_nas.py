@@ -15,6 +15,14 @@ identifiable from its first authentication request.
 
 The parameter names mirror the fields `tollgate-auth init` emits in its
 `ap-onboarding.txt`, so an operator can copy values across without renaming.
+
+The identity is an operator-supplied keypair (flow params `npub` / `nsec`),
+generated host-side and passed to `ap-nostr-id` by name. Nothing is generated
+at render time: a preset that minted a key when none was supplied rendered a
+different identity on every render, and the wizard bundle — which renders
+every flow with default parameters — would have published that private key.
+This mirrors the Rust twin, whose planner requires the key ("the planner does
+not generate keys").
 """
 from __future__ import annotations
 
@@ -39,11 +47,34 @@ register(
         name="radius-nas",
         description=(
             "Configure this access point as a RADIUS NAS: WPA2/WPA3-Enterprise with "
-            "an external auth/acct server. Gives the AP a Nostr identity first "
-            "(nas_identifier), then points it at the server. Use 'tollgate' instead "
+            "an external auth/acct server. Installs an operator-supplied Nostr identity "
+            "first (nas_identifier), then points it at the server. Use 'tollgate' instead "
             "if you want the payment gate running on the router itself."
         ),
         params={
+            # The identity must be supplied, never minted by the renderer. Names
+            # match ap-nostr-id's own params so the flow params reach the use case.
+            "npub": ParamDef(
+                type=str,
+                required=True,
+                allow_empty=False,
+                description=(
+                    "The AP's Nostr public key (bech32), paired with nsec. Generate "
+                    "host-side with `python3 scripts/generate_nostr_keypair.py`, or "
+                    "per device with `scripts/derive_device_secret.py`. Never generated "
+                    "at render time."
+                ),
+            ),
+            "nsec": ParamDef(
+                type=str,
+                required=True,
+                allow_empty=False,
+                description=(
+                    "The AP's Nostr secret key (bech32), the other half of the npub "
+                    "keypair. Generated host-side; nothing generates a key at render "
+                    "time."
+                ),
+            ),
             "auth_server": ParamDef(
                 type=str,
                 required=True,
@@ -102,9 +133,10 @@ register(
                 kind="apply_use_case",
                 title="Give the AP a Nostr identity",
                 detail=(
-                    "Generates a keypair per AP and writes the npub as hostapd "
-                    "nas_identifier, so this AP is distinguishable in the RADIUS "
-                    "server's logs."
+                    "Writes the operator-supplied keypair (the npub and nsec params) "
+                    "and stamps the npub as hostapd nas_identifier, so this AP is "
+                    "distinguishable in the RADIUS server's logs. The key is generated "
+                    "host-side, never at render time."
                 ),
                 use_case="ap-nostr-id",
                 use_case_params={},
