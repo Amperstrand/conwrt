@@ -171,9 +171,9 @@
     have="$(uci -q get "network.$leg" || true)|$(uci -q get "network.$leg.proto" || true)|$(uci -q get "network.$leg.device" || true)|$(uci -q get "network.$leg.metric" || true)"
     if [ "$want" = "$have" ]; then echo unchanged; exit 0; fi
     uci set "network.$leg=interface"
-    uci set "network.$leg.proto='dhcp'"
-    uci set "network.$leg.device='$dev'"
-    uci set "network.$leg.metric='$metric'"
+    uci set "network.$leg.proto=dhcp"
+    uci set network."$leg".device="$dev"
+    uci set network."$leg".metric="$metric"
     for k in apn auth pdptype dhcp timeout delay; do uci -q delete "network.$leg.$k" || true; done
     uci commit network
     echo written
@@ -249,9 +249,9 @@
     # The policy needs a selector: pbr refuses a policy with only an interface
     # ("errorPolicyNoSrcDest"). @<device> matches by ingress device, which is
     # exactly "everything arriving from the LAN bridge".
-    uci set "pbr.$policy.src_addr=@$land"
-    uci set "pbr.$policy.interface=$active"
-    uci set "pbr.$policy.enabled='1'"
+    uci set pbr."$policy".src_addr="@$land"
+    uci set pbr."$policy".interface="$active"
+    uci set pbr."$policy".enabled=1
     uci commit pbr
     echo "written"
   register: failover_pbr
@@ -268,15 +268,20 @@
     set -u
     ok=1
     for dev in {{ nr7101_failover_legs | map(attribute='device') | join(' ') }}; do
-      nft list chain inet nr7101_failover fwd 2>/dev/null \
+      nft list chain inet nr7101_failover legfwd 2>/dev/null \
         | grep -q "oifname \"$dev\" counter" || ok=0
     done
     if [ "$ok" = 1 ]; then echo unchanged; exit 0; fi
+    # The chain is legfwd, NOT fwd. "fwd" is a reserved token in the nft
+    # grammar: measured on this unit (nft 1.1.6), adding a chain named fwd
+    # fails with "syntax error, unexpected fwd, expecting string or last",
+    # and quoting the name does not help. The first live converge died here
+    # after pbr had already been rewritten.
     nft delete table inet nr7101_failover 2>/dev/null || true
     nft add table inet nr7101_failover || exit 1
-    nft add chain inet nr7101_failover fwd '{ type filter hook forward priority 0; policy accept; }' || exit 1
+    nft add chain inet nr7101_failover legfwd '{ type filter hook forward priority 0; policy accept; }' || exit 1
     {% for leg in nr7101_failover_legs %}
-    nft add rule inet nr7101_failover fwd oifname "{{ leg.device }}" counter comment "nr7101-leg-{{ leg.name }}" || exit 1
+    nft add rule inet nr7101_failover legfwd oifname "{{ leg.device }}" counter comment "nr7101-leg-{{ leg.name }}" || exit 1
     {% endfor %}
     echo written
   register: failover_meter
@@ -360,16 +365,16 @@
     changed=0
     if [ "$have" != "$want" ]; then
       uci set "wireless.$sec=wifi-iface"
-      uci set "wireless.$sec.device='{{ nr7101_failover_sta_radio }}'"
-      uci set "wireless.$sec.mode='sta'"
-      uci set "wireless.$sec.ssid='{{ nr7101_failover_sta_ssid }}'"
-      uci set "wireless.$sec.encryption='{{ nr7101_failover_sta_encryption }}'"
-      uci set "wireless.$sec.network='{{ nr7101_failover_sta_network }}'"
+      uci set wireless."$sec".device="{{ nr7101_failover_sta_radio }}"
+      uci set wireless."$sec".mode=sta
+      uci set wireless."$sec".ssid="{{ nr7101_failover_sta_ssid }}"
+      uci set wireless."$sec".encryption="{{ nr7101_failover_sta_encryption }}"
+      uci set wireless."$sec".network="{{ nr7101_failover_sta_network }}"
       changed=1
     fi
     if [ -z "$(uci -q get "wireless.$sec.key" || true)" ]; then
       {% if nr7101_failover_sta_psk | length > 0 %}
-      uci set "wireless.$sec.key='{{ nr7101_failover_sta_psk }}'"
+      uci set wireless."$sec".key="{{ nr7101_failover_sta_psk }}"
       changed=1
       {% else %}
       echo "missing-sta-key"

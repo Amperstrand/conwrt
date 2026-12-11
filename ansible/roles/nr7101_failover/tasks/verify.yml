@@ -105,7 +105,7 @@
 - name: Read the per-leg forward counters before the fault
   ansible.builtin.raw: |
     for dev in {{ nr7101_failover_legs | map(attribute='device') | join(' ') }}; do
-      n="$(nft list chain inet nr7101_failover fwd 2>/dev/null \
+      n="$(nft list chain inet nr7101_failover legfwd 2>/dev/null \
            | grep "oifname \"$dev\"" | sed -n 's/.*counter packets \([0-9]*\).*/\1/p' | head -1)"
       echo "before.$dev=${n:-0}"
     done
@@ -196,7 +196,7 @@
 - name: Read the per-leg forward counters after the fault traffic
   ansible.builtin.raw: |
     for dev in {{ nr7101_failover_legs | map(attribute='device') | join(' ') }}; do
-      n="$(nft list chain inet nr7101_failover fwd 2>/dev/null \
+      n="$(nft list chain inet nr7101_failover legfwd 2>/dev/null \
            | grep "oifname \"$dev\"" | sed -n 's/.*counter packets \([0-9]*\).*/\1/p' | head -1)"
       echo "after.$dev=${n:-0}"
     done

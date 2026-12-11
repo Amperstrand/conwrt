@@ -173,7 +173,9 @@ def test_shell_scripts_parse():
 def test_policy_has_a_selector():
     """pbr refuses a policy with only an interface (errorPolicyNoSrcDest)."""
     body = read(TASKS)
-    assert 'src_addr=@$land' in body
+    # The section name is interpolated and the value is @<lan device>; the two
+    # were once written as one double-quoted word with literal inner quotes.
+    assert re.search(r'\.src_addr="@\$land"', body)
     assert "nr7101_failover_lan_device" in read(DEFAULTS)
 
 
@@ -225,7 +227,10 @@ def test_psk_default_is_empty():
 def test_psk_is_never_a_literal_in_the_role():
     """The only assignment to the STA key must interpolate the runtime var."""
     body = read(TASKS)
-    assignments = re.findall(r"\.key='([^']*)'", body)
+    # Tolerate either quoting shape now that values are no longer wrapped in
+    # literal single quotes; what matters is that the KEY is interpolated, never
+    # hardcoded.
+    assignments = re.findall(r'\.key="([^"]*)"', body)
     assert assignments, "the STA key is never written — the role cannot own it"
     for value in assignments:
         assert value == "{{ nr7101_failover_sta_psk }}", value
@@ -347,8 +352,8 @@ def test_role_owns_the_sta_network_interface():
     """The STA vif was applied by hand; a role that only owns the wireless
     section leaves the interface half of the leg unmanaged."""
     body = read(TASKS)
-    assert "network.$leg.proto='dhcp'" in body
-    assert "network.$leg.device='$dev'" in body
+    assert re.search(r'network\.\$leg\.proto=dhcp', body)
+    assert re.search(r'network\."\$leg"\.device="\$dev"', body)
     assert "nr7101_failover_sta_device" in read(DEFAULTS)
 
 
@@ -488,3 +493,68 @@ def test_role_asserts_the_policy_table_is_never_left_empty():
     assert 'table="pbr_$leg"' not in body
     assert "unreachable default" in body
     assert "default=unreachable" in body
+
+
+def test_the_forward_counter_chain_is_not_named_fwd():
+    """`fwd` is a reserved token in nft's grammar, so the chain cannot exist.
+
+    Measured on the unit 2026-12-11: `nft add chain inet nr7101_failover fwd
+    '{ type filter hook forward priority 0; policy accept; }'` fails with
+    `syntax error, unexpected fwd, expecting string or last` — and quoting the
+    name does not help. The role therefore converged pbr and then died at the
+    counter task, leaving the run half-applied. A textual test is the right
+    shape: the defect is the identifier, not the mechanism.
+    """
+    body = read(TASKS) + read(VERIFY)
+    assert not re.search(r"nr7101_failover\s+fwd\b", body), (
+        "`fwd` is an nft keyword; a chain with that name cannot be created"
+    )
+
+
+def test_counter_chain_name_matches_where_it_is_created_and_read():
+    """Creation and both counter reads must name the SAME chain.
+
+    Renaming one side only would leave verify.yml reading a chain that does
+    not exist, silently reporting 0 packets for every leg — a gate that can't
+    see traffic is a gate that can't go red.
+    """
+    tasks = read(TASKS)
+    created = re.search(r"nft add chain inet nr7101_failover (\w+)", tasks)
+    assert created, "the role no longer creates the forward counter chain"
+    name = created.group(1)
+    refs = re.findall(
+        r"nft (?:list chain inet nr7101_failover|add rule inet nr7101_failover) (\w+)",
+        tasks + "\n" + read(VERIFY),
+    )
+    assert refs, "no counter chain reads found"
+    assert set(refs) == {name}, f"counter chain named {sorted(set(refs))}, created as {name}"
+
+
+def test_no_uci_write_embeds_literal_single_quotes():
+    """A value inside outer double quotes cannot be quoted with single quotes.
+
+    `uci set "network.$leg.proto='dhcp'"` needs the double quotes for $leg to
+    expand, so the single quotes are literal characters: the option is stored as
+    'dhcp' WITH quotes. Proven on the unit (nft 1.1.6, busybox ash): the buggy
+    form writes `'1'` and `uci get` returns `'1'`; the fixed form writes `1`.
+
+    This is a guard, not a proof of correct quoting in every context: it flags the
+    specific shape that bit us, where a single-quoted word sits inside a
+    double-quoted assignment.
+    """
+    body = read(TASKS)
+    offenders = []
+    for lineno, line in enumerate(body.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped.startswith("uci set"):
+            continue
+        # Only lines whose whole argument is double-quoted are at risk.
+        m = re.match(r"""uci set "([^"]*)"\s*$""", stripped)
+        if not m:
+            continue
+        if re.search(r"'[^']*'", m.group(1)):
+            offenders.append(f"{lineno}: {stripped}")
+    assert not offenders, (
+        "uci set argument holds literal single quotes inside double quotes; "
+        "they will be stored in the value:\n" + "\n".join(offenders)
+    )
