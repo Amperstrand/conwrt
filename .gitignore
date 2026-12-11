@@ -120,3 +120,6 @@ nadanada-buy/
 
 # Rust VM-test build artifacts (accidentally tracked since #429)
 .target-rustvm/
+
+# ansible local cache (controller-side scratch, never committed)
+ansible/.cache/

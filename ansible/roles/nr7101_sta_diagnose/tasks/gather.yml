@@ -1,0 +1,123 @@
+---
+# Gather two text blobs from the unit. Read-only by construction: `iwinfo scan`
+# and `logread` neither read nor write configuration.
+#
+# WHY iwinfo AND NOT `iw scan`
+# Measured 2026-12-11 on the bench unit: `iw dev phy0-sta0 scan` returns
+# `Resource busy (-16)` while the interface is up as a station, and
+# `No such device (-19)` while it is down. Scanning has to claim the radio, and
+# a bound STA vif will not give it up. `iwinfo <if> scan` goes through netifd,
+# which asks the driver without taking the interface over, and returns a full
+# report on the same interface in the same state.
+#
+# The trade-off is real and is surfaced in the verdict rather than hidden:
+# iwinfo does not print the BSS Load IE, so channel utilisation — the signal
+# that identified the saturated StarGate AP — is unavailable in this shape.
+#
+# Everything here is delegated to the controller: stock OpenWrt has no python,
+# and a remote module call against it yields a vacuous `ok` — the same trap that
+# produced `ok=2` on the ECM role.
+
+- name: Scan for visible networks on {{ nr7101_sta_diagnose_iface }}
+  ansible.builtin.command:
+    argv:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - ConnectTimeout=10
+      - -o
+      - UserKnownHostsFile={{ nr7101_sta_diagnose_known_hosts }}
+      - root@{{ nr7101_sta_diagnose_host }}
+      - iwinfo {{ nr7101_sta_diagnose_iface }} scan
+  delegate_to: localhost
+  register: nr7101_sta_scan
+  changed_when: false
+  # A failed scan is a finding, not a crash: the verdict says so plainly
+  # instead of the role dying on an ssh exit code.
+  failed_when: false
+
+- name: Read the recent association log
+  ansible.builtin.command:
+    argv:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - ConnectTimeout=10
+      - -o
+      - UserKnownHostsFile={{ nr7101_sta_diagnose_known_hosts }}
+      - root@{{ nr7101_sta_diagnose_host }}
+      - logread
+  delegate_to: localhost
+  register: nr7101_sta_log
+  changed_when: false
+  failed_when: false
+
+# Distinguish "we could not reach the unit" from "the scan failed". The first
+# version of this role conflated them: `iw scan` exits 237 on a perfectly
+# healthy unit, and the guard reported that as `Could not reach`. A diagnosis
+# tool that invents an outage is worse than no tool at all.
+- name: Check that the unit is reachable at all
+  ansible.builtin.command:
+    argv:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - ConnectTimeout=10
+      - -o
+      - UserKnownHostsFile={{ nr7101_sta_diagnose_known_hosts }}
+      - root@{{ nr7101_sta_diagnose_host }}
+      - "true"
+  delegate_to: localhost
+  register: nr7101_sta_reach
+  changed_when: false
+  failed_when: false
+
+- name: Stop if the unit is unreachable
+  ansible.builtin.fail:
+    msg: >-
+      Cannot reach {{ nr7101_sta_diagnose_host }} over ssh
+      (rc {{ nr7101_sta_reach.rc }}). This is a reachability problem, not a
+      Wi-Fi finding — nothing below would be evidence about the radio.
+      {{ nr7101_sta_reach.stderr | default('') | trim }}
+  when: nr7101_sta_reach.rc != 0
+
+- name: Warn when the scan itself failed on a reachable unit
+  ansible.builtin.debug:
+    msg: >-
+      The scan on {{ nr7101_sta_diagnose_iface }} produced no output
+      (rc {{ nr7101_sta_scan.rc }}):
+      {{ nr7101_sta_scan.stderr | default('') | trim }}. The verdict is based on
+      the log alone, and an AP missing from an empty scan has NOT been shown to
+      be out of range.
+  when: nr7101_sta_scan.stdout | length == 0
+
+- name: Make a private scratch directory for the gathered text
+  ansible.builtin.tempfile:
+    state: directory
+    suffix: nr7101-sta
+  delegate_to: localhost
+  register: nr7101_sta_dir
+
+- name: Write the gathered text where the classifier can read it
+  ansible.builtin.copy:
+    content: "{{ item.content }}"
+    dest: "{{ item.dest }}"
+    mode: "0600"
+  delegate_to: localhost
+  loop:
+    - content: "{{ nr7101_sta_scan.stdout }}"
+      dest: "{{ nr7101_sta_dir.path }}/scan.txt"
+    - content: "{{ nr7101_sta_log.stdout }}"
+      dest: "{{ nr7101_sta_dir.path }}/log.txt"
+  loop_control:
+    label: "{{ item.dest }}"
+
+- name: Keep the gathered text on the controller for the classifier
+  ansible.builtin.set_fact:
+    nr7101_sta_scan_text: "{{ nr7101_sta_scan.stdout }}"
+    nr7101_sta_log_text: "{{ nr7101_sta_log.stdout }}"
+    nr7101_sta_scan_path: "{{ nr7101_sta_dir.path }}/scan.txt"
+    nr7101_sta_log_path: "{{ nr7101_sta_dir.path }}/log.txt"
