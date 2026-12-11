@@ -8,7 +8,7 @@ from typing import Optional
 
 from flash.context import log, ts
 from model_loader import find_model_by_board_name
-from ssh_utils import ssh_cmd, scp_cmd
+from ssh_utils import _read_boot_id, scp_cmd, ssh_cmd
 from platform_utils import detect_platform
 from config import load_config as _load_config
 from conwrt.monitors import check_ssh
@@ -162,14 +162,51 @@ def _flash_via_mtd_write(device_ip: str, firmware_path: str, ssh_key: Optional[s
         return False
 
 
+def _wait_for_new_boot(device_ip: str, old_boot_id: str = "", timeout: int = 900) -> bool:
+    """Wait until the unit at *device_ip* runs a boot other than *old_boot_id*.
+
+    Answering on SSH is not proof of a reboot: a unit keeps answering for a
+    moment after ``reboot`` is accepted, and through a whole ``mtd write``.
+    With *old_boot_id* the wait ends only on a different boot id. Without
+    one it ends only after a poll has failed at least once, so the unit from
+    before the flash is never taken for the rebooted one (#1080).
+    """
+    log(f"Waiting for a new boot to answer at {device_ip}...")
+    start = ts()
+    saw_down = False
+    boot_id = ""
+    while ts() - start < timeout:
+        boot_id = _read_boot_id(device_ip)
+        if not boot_id:
+            saw_down = True
+        elif boot_id != old_boot_id and (old_boot_id or saw_down):
+            log(f"A new boot answers at {device_ip} (boot id {boot_id}).")
+            return True
+        time.sleep(10)
+    if boot_id and old_boot_id:
+        log(f"Unit at {device_ip} is still on the boot from before the flash after {timeout}s "
+            f"(boot id {boot_id}).")
+        log("The flash did not take effect, or the unit has not rebooted yet.")
+    elif boot_id:
+        log(f"Unit at {device_ip} answered on every poll and its boot id from before the flash "
+            f"is unknown, so no reboot is confirmed after {timeout}s.")
+    else:
+        log(f"Device did not come back at {device_ip} within {timeout}s")
+        log("Hint: the firmware may be incompatible with this device, or the device booted on a different subnet")
+    return False
+
+
 def _wait_for_sysupgrade_reboot(device_ip: str, timeout: int = 900) -> bool:
-    """Wait for device to come back after sysupgrade reboot.
+    """Wait until SSH answers at *device_ip*. This proves reachability, not a reboot.
 
     First boot of a custom image can take several minutes (NAND sysupgrade
     plus first-boot uci-defaults that wait on WiFi association and VPN
     handshakes) — 2026-10-08 x1860 reflash measured >180s.
+
+    A unit answers for a moment after a reboot is accepted, so a caller that
+    needs proof of a NEW boot uses ``_wait_for_new_boot`` instead (#1080).
     """
-    log(f"Waiting for device to reboot and SSH to come back at {device_ip}...")
+    log(f"Waiting for SSH to come back at {device_ip}...")
     start = ts()
     while ts() - start < timeout:
         if check_ssh(device_ip):

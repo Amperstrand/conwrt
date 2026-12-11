@@ -202,12 +202,15 @@ EOF
     if compgen -G "$pids/*.pid" >/dev/null; then
         echo "WARNING: leftover pidfiles in $pids — verify and kill before removing:"
         for f in "$pids"/*.pid; do
-            pid="$(cat "$f")"
-            if [ -d "/proc/$pid" ]; then
-                echo "  pid $pid: $(tr '\0' ' ' < "/proc/$pid/cmdline" | cut -c1-100)"
-            else
-                echo "  pid $pid: dead (stale pidfile)"
-            fi
+            pid="$(head -n 1 "$f" | tr -d '[:space:]')"
+            case "$pid" in
+              ''|*[!0-9]*) echo "  $(basename "$f"): empty or malformed pidfile" ;;
+              *) if [ -d "/proc/$pid" ]; then
+                     echo "  pid $pid: $(tr '\0' ' ' < "/proc/$pid/cmdline" | cut -c1-100)"
+                 else
+                     echo "  pid $pid: dead (stale pidfile)"
+                 fi ;;
+            esac
         done
         exit 1
     fi

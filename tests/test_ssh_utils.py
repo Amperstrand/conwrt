@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 from ssh_utils import (
     DROPBEAR_AUTH_KEYS_PATH,
     DROPBEAR_SSH_OPTIONS,
+    _read_boot_id,
     check_ssh,
     run_ssh,
     scp_cmd,
@@ -252,6 +253,47 @@ class TestCheckSsh(TestCase):
         check_ssh("192.168.1.1", connect_timeout=7)
         _, kwargs = mock_run_ssh.call_args
         self.assertEqual(kwargs["timeout"], 12)
+
+
+class TestReadBootId(TestCase):
+    @patch("ssh_utils.run_ssh")
+    def test_reads_the_kernel_boot_id(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="boot-a\n", stderr="")
+        self.assertEqual(_read_boot_id("192.168.1.1"), "boot-a")
+        self.assertEqual(mock_run.call_args[0][1], "cat /proc/sys/kernel/random/boot_id")
+
+    @patch("ssh_utils.run_ssh")
+    def test_probes_the_unit_like_the_reachability_check(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="boot-a\n", stderr="")
+        _read_boot_id("192.168.1.1")
+        self.assertEqual(mock_run.call_args.kwargs, {"connect_timeout": 3, "timeout": 8})
+
+    @patch("ssh_utils.subprocess.run")
+    def test_reaches_the_unit_through_the_same_door_as_check_ssh(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="SSH_OK\n", stderr="")
+        check_ssh("192.168.1.1")
+        reach = mock_run.call_args[0][0]
+        mock_run.return_value = MagicMock(returncode=0, stdout="boot-a\n", stderr="")
+        _read_boot_id("192.168.1.1")
+        probe = mock_run.call_args[0][0]
+        self.assertEqual(probe[:-1], reach[:-1])
+        self.assertNotIn("-i", probe)
+
+    @patch("ssh_utils.run_ssh")
+    def test_empty_when_the_command_fails(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=255, stdout="", stderr="Permission denied")
+        self.assertEqual(_read_boot_id("192.168.1.1"), "")
+
+    @patch("ssh_utils.run_ssh")
+    def test_empty_when_nothing_is_printed(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout=" \n", stderr="")
+        self.assertEqual(_read_boot_id("192.168.1.1"), "")
+
+    @patch("ssh_utils.run_ssh",
+           side_effect=[subprocess.TimeoutExpired("ssh", 8), OSError("ssh: not found")])
+    def test_empty_when_ssh_cannot_run(self, mock_run):
+        self.assertEqual(_read_boot_id("192.168.1.1"), "")
+        self.assertEqual(_read_boot_id("192.168.1.1"), "")
 
 
 class TestPortSupport:

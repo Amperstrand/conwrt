@@ -2,7 +2,7 @@ SHELL := /bin/bash
 SCRIPTS_DIR := scripts
 SCHEMAS_DIR := schemas
 
-.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback
+.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests
 
 help: ## Show this help
 	@echo "Usage: make [target] [ARGS='...']"
@@ -374,9 +374,126 @@ ecm-status: ## NR7101: read the cellular WAN state from the node (read-only)
 		echo "== probe"; ping -c 2 -W 3 -I usb0 1.1.1.1 2>&1 | tail -2'
 ## Usage: make ecm-status HOST=192.0.2.10
 
+nr7101-storage-report: ## NR7101: read the real flash/UBI budget from the node (read-only)
+	@test -n "$(HOST)" || { echo "Usage: make nr7101-storage-report HOST=<unit-ip>"; echo "Refusing to default: a default address is a default unit."; exit 1; }
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) '\
+		echo "== mtd layout"; cat /proc/mtd; \
+		echo "== ubi volumes"; for v in /sys/class/ubi/ubi0_*; do \
+			printf "  %-14s data_bytes=%s reserved_ebs=%s\n" "$$(cat $$v/name)" "$$(cat $$v/data_bytes)" "$$(cat $$v/reserved_ebs)"; done; \
+		echo "== eraseblock"; cat /sys/class/ubi/ubi0/eraseblock_size; \
+		echo "== squashfs (/rom)"; df -h /rom | tail -1; \
+		echo "== overlay"; df -h /overlay | tail -1; \
+		echo "== rootfs_data cap (empty = auto-fill)"; fw_printenv -n rootfs_data_max 2>&1 | tail -1'
+## Usage: make nr7101-storage-report HOST=192.0.2.10
+
+nr7101-image-size-check: ## NR7101: gate image(s) on the UBI fit + overlay invariants
+	@test -n "$(IMAGE)" || { echo "Usage: make nr7101-image-size-check IMAGE=<path.bin>"; echo "Budget: make nr7101-image-size-check IMAGE="; exit 1; }
+	@python3 scripts/nr7101-image-size-check.py $(IMAGE)
+## Usage: make nr7101-image-size-check IMAGE=out/...squashfs-sysupgrade.bin
+
+nr7101-image-budget: ## NR7101: print the storage budget ceiling (no network)
+	@python3 scripts/nr7101-image-size-check.py --print-budget
+## Usage: make nr7101-image-budget
+
+nr7101-image-tests: ## NR7101: the storage-gate test suite (hardware-free)
+	@python3 -m pytest tests/test_nr7101_image_size_gate.py -q
+
 ecm-rollback: ## NR7101: restore the modem's previous USB composition and remove the WAN config
 	@$(call ECM_REQUIRE_HOST,ecm-rollback)
 	@echo "NOTE: restores the composition recorded by the role and deletes the WAN"
 	@echo "      interface. Does not touch the eSIM profile."
 	@$(ECM_RUN) -e nr7101_ecm_rollback=true
 ## Usage: make ecm-rollback HOST=192.0.2.10
+
+## ---------------------------------------------------------------------------
+## NR7101 uplink failover (pbr + health-checking selector)
+##
+## `failover-converge` installs pbr and the failover daemon and asserts on the
+## node that the running ruleset and the daemon exist. `failover-verify` is the
+## both-directions fault-injection gate: it needs TWO healthy legs and will
+## refuse to report green with one.
+## ---------------------------------------------------------------------------
+
+FAILOVER_PLAYBOOK := ansible/playbooks/nr7101-failover.yml
+FAILOVER_RUN = ansible-playbook -i $(ESIM_INVENTORY) $(FAILOVER_PLAYBOOK) $(if $(HOST),-e ansible_host=$(HOST),) $(if $(LIMIT),--limit $(LIMIT),) $(ARGS)
+FAILOVER_REQUIRE_HOST = test -n "$(HOST)" || { echo "Usage: make $(1) HOST=<unit-ip>"; echo "Refusing to guess a default: a default address is a default unit."; exit 1; }
+
+failover-check: ## NR7101: prove the failover playbook parses (no network, contacts nothing)
+	@ansible-playbook -i $(ESIM_INVENTORY) $(FAILOVER_PLAYBOOK) --syntax-check
+	@echo "OK: failover playbook and role parse; nothing was contacted."
+## Usage: make failover-check
+
+failover-converge: ## NR7101: install pbr + the failover daemon and verify on the node
+	@$(call FAILOVER_REQUIRE_HOST,failover-converge)
+	@$(FAILOVER_RUN)
+## Usage: make failover-converge HOST=192.0.2.10
+
+failover-status: ## NR7101: read leg health and the selected uplink (read-only)
+	@$(call FAILOVER_REQUIRE_HOST,failover-status)
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) '/usr/bin/nr7101-failover --status'
+## Usage: make failover-status HOST=192.0.2.10
+
+failover-verify: ## NR7101: both-directions fault-injection gate (needs two healthy legs)
+	@$(call FAILOVER_REQUIRE_HOST,failover-verify)
+	@$(FAILOVER_RUN) -e nr7101_failover_verify=true
+## Usage: make failover-verify HOST=192.0.2.10
+
+failover-tests: ## NR7101: hardware-free tests for the failover role
+	@python3 -m pytest tests/test_nr7101_failover_role.py -q
+## Usage: make failover-tests
+
+# ---- NR7101 bootstrap (from scratch, one command) -------------------------
+#
+# Two targets by design: the read-only one is the DEFAULT, because a
+# from-scratch command that mutates a unit the first time you run it is a
+# command you cannot safely try. `bootstrap` proves the toolchain and the unit;
+# `bootstrap-apply` then does the bring-up it just proved is possible.
+
+bootstrap: ## NR7101: from scratch, ONE command — prove toolchain + unit (read-only; then says what to run)
+	@test -n "$(HOST)" || { echo "Usage: make bootstrap HOST=<unit-ip>"; echo "Refusing to guess a default: a default address is a default unit."; exit 1; }
+	@echo "== 1/6 toolchain"
+	@command -v python3 >/dev/null || { echo "FAIL: python3 missing"; exit 1; }
+	@command -v ansible-playbook >/dev/null || { echo "FAIL: ansible-playbook missing (pip install ansible-core)"; exit 1; }
+	@command -v ssh >/dev/null || { echo "FAIL: ssh missing"; exit 1; }
+	@command -v curl >/dev/null || { echo "OK: python3, ansible-playbook, ssh, curl"; }
+	@echo "== 2/6 playbooks parse"
+	@ansible-playbook -i $(ESIM_INVENTORY) $(ECM_PLAYBOOK) --syntax-check >/dev/null && echo "OK: ECM playbook"
+	@ansible-playbook -i $(ESIM_INVENTORY) $(ESIM_PLAYBOOK) --syntax-check >/dev/null && echo "OK: eSIM playbook"
+	@echo "== 3/6 unit reachable + identified"
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) 'echo "OK: ssh answered"' || { echo "FAIL: cannot ssh to $(HOST)"; echo "     keys must work (BatchMode); see docs/nr7101/ONBOARDING-FROM-SCRATCH.md"; exit 1; }
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) 'b=$$(cat /tmp/sysinfo/board_name); [ "$$b" = "zyxel,nr7101" ] && echo "OK: board $$b" || { echo "FAIL: board is $$b, expected zyxel,nr7101 — STOP, wrong unit"; exit 1; }'
+	@echo "== 4/6 flash headroom"
+	@ssh -o BatchMode=yes root@$(HOST) 'df -k /overlay | tail -1 | awk "{printf \"     overlay: %s MB free (%s used)\\n\", int(\$$4/1024), \$$5}"'
+	@echo "== 5/6 modem + SIM"
+	@$(MAKE) --no-print-directory _bootstrap_sim HOST=$(HOST)
+	@echo "== 6/6 hardware-free test suites"
+	@$(MAKE) --no-print-directory esim-tests
+## Usage: make bootstrap HOST=192.0.2.10
+
+# Helper: stream tools/nadanada/nr7101-bootstrap-sim.sh to the unit over ssh.
+# The script lives in a file because the nested quoting of AT+QCFG="usbnet"
+# inside a make recipe printed the command echo instead of the reply and
+# looked like success.
+_bootstrap_sim:
+	@test -n "$(HOST)" || { echo "Usage: make _bootstrap_sim HOST=<unit-ip>"; exit 1; }
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) 'sh -s' < tools/nadanada/nr7101-bootstrap-sim.sh
+	@echo ""
+	@echo "PROVEN. Nothing was changed on the unit."
+	@echo "Next, one command to bring it up:"
+	@echo "    make bootstrap-apply HOST=$(HOST)"
+## Usage: make bootstrap HOST=192.0.2.10
+
+bootstrap-apply: ## NR7101: from scratch, ONE command — bring up the ECM cellular WAN and assert traffic
+	@test -n "$(HOST)" || { echo "Usage: make bootstrap-apply HOST=<unit-ip>"; exit 1; }
+	@$(MAKE) --no-print-directory bootstrap HOST=$(HOST)
+	@echo ""
+	@echo "== configuring the ECM cellular WAN (re-enumerates the modem; WAN drops a few seconds)"
+	@$(ECM_RUN)
+	@echo ""
+	@echo "== independent read-back from the node (not the play's own report)"
+	@$(MAKE) --no-print-directory ecm-status HOST=$(HOST)
+	@echo ""
+	@echo "If an address, a default route and 0% loss are above, the unit is a gateway."
+	@echo "Next: a paid eSIM profile, if the SIM is empty — docs/nr7101/ONBOARDING-FROM-SCRATCH.md"
+## Usage: make bootstrap-apply HOST=192.0.2.10
+

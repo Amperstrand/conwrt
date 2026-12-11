@@ -1339,11 +1339,19 @@ class TestBridgeModes:
         assert 'meta hour "21:00:00"-"23:59:59"' in ap.blive and ap.bfile == ap.blive
         assert BLOAD in ap.calls and "fw4 reload" not in ap.calls
 
-    def test_a_zone_that_keeps_its_offset_needs_no_rerender_timer(self, ap):
+    def test_a_zone_that_keeps_its_offset_needs_no_rerender_timer(self, ap, tmp_path):
         ap.bfile = ap.blive = bridge([block()], tz="UTC")
         out = []
-        assert sched.cmd_status(args("status"), ap.rt, log=out.append) == 0
+        assert sched.cmd_status(args("status"), ap.rt, log=out.append, unit_dir=str(tmp_path)) == 0  # an empty unit dir: not this host's
         assert f"DST re-render timer ({sched.TIMER}.timer): NOT installed, and not needed yet: UTC keeps this offset for a year" in out
+
+    def test_status_reports_an_installed_timer(self, ap, tmp_path):
+        (tmp_path / f"{sched.TIMER}.timer").write_text("[Timer]\nOnCalendar=daily\n")  # the other branch of the same lookup
+        ap.bfile = ap.blive = bridge([block()], tz="UTC")
+        out = []
+        assert sched.cmd_status(args("status"), ap.rt, log=out.append, unit_dir=str(tmp_path)) == 0
+        assert f"DST re-render timer ({sched.TIMER}.timer): installed" in out
+        assert not any("NOT installed" in line for line in out)
 
     def test_two_schedules_on_one_device_are_refused(self, fake):
         fake.file = fake.live = include([block()])

@@ -320,6 +320,26 @@ def test_a_stop_that_refuses_on_leftover_pidfiles_keeps_the_row(lab):
     assert lab.lane("w").exists()
 
 
+def test_a_stop_names_an_empty_or_malformed_pidfile_and_no_process_for_it(lab):
+    """An empty pidfile made /proc/$pid the /proc directory, and the kernel
+    boot line was reported as a live process (#1062)."""
+    lab.start("e")
+    pids = lab.root / "tmp" / "opencode" / "conwrt-e" / "pids"
+    (pids / "race.pid").write_text("")
+    (pids / "junk.pid").write_text("not a pid\n")
+    (pids / "live.pid").write_text(f"{os.getpid()}\n")
+    (pids / "stale.pid").write_text("999999999\n")
+    r = lab.run("stop", "e")
+    assert r.returncode == 1 and "leftover pidfiles" in r.stdout
+    assert "race.pid: empty or malformed pidfile" in r.stdout
+    assert "junk.pid: empty or malformed pidfile" in r.stdout
+    assert f"pid {os.getpid()}: " in r.stdout
+    assert "pid 999999999: dead (stale pidfile)" in r.stdout
+    assert "pid : " not in r.stdout
+    assert "e" in lab.sessions()
+    assert lab.lane("e").exists()
+
+
 def test_a_stop_that_cannot_remove_the_worktree_keeps_the_row(lab):
     lab.start("d")
     (lab.lane("d") / "loose.txt").write_text("not committed\n")

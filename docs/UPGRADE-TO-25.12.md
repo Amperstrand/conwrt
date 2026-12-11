@@ -1,0 +1,154 @@
+# Moving to OpenWrt 25.12: what it takes
+
+Written 2026-12-11 for the 17 species still pinned to 24.x. Scope: what has
+to be true before a unit, or a whole species, moves from 24.10.x to 25.12.x,
+in which order, and what has already caught us. No upgrade was performed for
+this page and no version pin was changed: a species pin moves in its own
+per-model PR, after a real 25.x flash and apply (#607).
+
+## Short version
+
+- 24.10 is past end-of-support (September 2026) and 25.12 is the current
+  stable line, 25.12.6 as of 2026-12-11. The planner warns on every 24.x
+  model. Its only refusals today are profile floors, such as MPTCP bonding,
+  which needs 25.12 (#606, #607).
+- All 17 species still pinned to 24.x have images in the official 25.12.6
+  tree (table below). None is waiting for an image. What is missing is a
+  verified 25.x flash and apply, per species.
+- Two moves get confused. The **species pin** is `openwrt.version` in
+  `models/*.json`, and it is a claim that the species was qualified on that
+  release. The **specimen** is one physical unit; its actual firmware lives
+  in the private bench registry (`docs/version-pins-ssot.md`).
+- Per unit the job is: identify the specimen, count the doors, back up, pick
+  the exact image, record the installed packages (they do not carry over),
+  flash, verify, reinstall, record.
+
+## What changes for the unit
+
+| Change | Effect on the unit | Where it is already recorded |
+|---|---|---|
+| `opkg` becomes `apk` | `.ipk` files no longer install. Packages installed by the user never survive an upgrade: a plain `sysupgrade` carries configuration only. Kernel modules must match kernel 6.12 and come from the kmods feed | `docs/openwrt-version-compat.md`; local packages on an initramfs or tmpfs root need `apk add --allow-untrusted --force-non-repository` (AGENTS.md, AP3915i lesson 4) |
+| Kernel 6.6 becomes 6.12 | Anything built against the old kernel (out-of-tree modules, locally built tools) must be rebuilt. MPTCP is enabled by default | #606: OpenWrt floors per profile and kernel-patch verification (CVE-2026-98432) |
+| netifd default netmask | An `ipaddr` written without `netmask` becomes /32 (it was /24): the box answers ARP and nothing else | `docs/postmortem-2026-10-12-x1860-sysupgrade.md`; the builder emits the netmask since #152 |
+| BusyBox applets | Some applets present on 24.10 are missing on 25.12.x | `docs/LPAC-OPENWRT-UPDATES.md`, "Missing Busybox Applets on 25.12.x" |
+| Interface names | Some devices renamed interfaces to match their labels | `docs/version-testing-strategy.md` (reported there, not measured by us) |
+
+## What it changes in conwrt
+
+A unit on 25.x can only use the flows whose package steps know `apk`. These
+do not:
+
+- **OpenClash**: the install gate is `opkg`-only, so on a 25.x unit the flow
+  stops at its own precondition failure (#59) instead of installing
+  (`scripts/use_cases/openclash.py`, mirrored byte-for-byte in
+  `crates/conwrt-core/src/plan/planners.rs`).
+- **The dnsmasq-full swap**: guarded by `opkg list-installed` and installs a
+  `.ipk`, so on a 25.x unit the guard is false and the swap is silently
+  skipped (`crates/conwrt-core/src/plan/planners.rs`).
+- **Fieldlab fingerprints and capture**: package counts and installs go
+  through `opkg` and come back empty on 25.x
+  (`scripts/fieldlab/fingerprint_cmd.py`, `inspect_cmd.py`, `capture_cmd.py`).
+
+Already version-aware: the tollgate flow (branches on `.apk` or `.ipk`), the
+VPN providers' `jq` install (`apk add`, then `opkg`), the planner's own
+package steps (written for `apk`), and the artifact keying described in
+`docs/openwrt-version-compat.md`. The x86 oracle boots 25.12.5
+(`tests/integration/_pins.py`).
+
+So a species that uses one of the three opkg-only steps needs that step fixed
+before its units move. A species that does not can move today.
+
+## Per-species status
+
+Species pinned to 24.x in `models/`, with the image types listed for each
+profile in the official 25.12.6 indexes (checked 2026-12-11). "Nothing
+recorded" means the model file holds no 25.x observation: the move needs one
+flash and apply on real hardware, then the pin PR.
+
+| Species | Target | Documented path | 25.12.6 images | Still needed |
+|---|---|---|---|---|
+| `asus-lyra-map-ac2200` | ipq40xx/generic | stock SSH (initramfs, then mtd), sysupgrade | initramfs, sysupgrade | Nothing recorded |
+| `dlink-covr-x1860-a1` | ramips/mt7621 | U-Boot recovery HTTP, HNAP, sysupgrade | factory, recovery, sysupgrade | Already exercised on 25.12: the model file records a full recovery flash to a 25.12.5 build, and the 2026-10-12 sysupgrade is the postmortem above. Only the pin is still `24` (its `release` field already says 25.12.6) |
+| `extreme-networks-ws-ap3915i` | ipq40xx/generic | stock tools: CFG1 environment and `boot_openwrt`, initramfs over TFTP, sysupgrade | initramfs, sysupgrade | Re-verify flash-boot on 25.12. Our records show 6.12 images booting via `tftpboot` and failing via `sf read` + `bootm`; a later correction (2026-11-18) blamed the load address (0x83600000), and the corrected recipe is in the model file. A 25.12 flash-boot with that recipe is not recorded there. `fw_setenv` is unavailable on this species and `kmod-mtd-rw` is fetched with `opkg` today |
+| `glinet-gl-ar150` | ath79/generic | sysupgrade from OpenWrt | sysupgrade | Nothing recorded |
+| `glinet-gl-ar300m-lite` | ath79/generic | U-Boot HTTP recovery (pepe2k), sysupgrade | sysupgrade | Nothing recorded |
+| `glinet-gl-ar300m-nand` | ath79/nand | U-Boot HTTP recovery, sysupgrade, NOR recovery partition | factory, sysupgrade | Nothing recorded. Keep the boot arguments generic: the NAND-only default panics a NOR kernel |
+| `glinet-gl-ar300m-nor` | ath79/nand | U-Boot HTTP recovery, sysupgrade | sysupgrade (no factory image in 25.12.6) | Nothing recorded. Confirm which file the recovery step takes |
+| `glinet-mt3000` | mediatek/filogic | U-Boot HTTP recovery, sysupgrade | sysupgrade | Nothing recorded |
+| `glinet-mt6000` | mediatek/filogic | U-Boot HTTP recovery, sysupgrade | factory, sysupgrade | Nothing recorded |
+| `linksys-mx4200-v1` | qualcommax/ipq807x | sysupgrade; JNAP upload or `alt_kernel` | factory, sysupgrade | Two boot partitions: check both after the move (`docs/device-recovery-status.md`) |
+| `linksys-whw03-v1`, `-v2` | ipq40xx/generic | sysupgrade from OpenWrt | factory, sysupgrade | Nothing recorded |
+| `raspberrypi-4b` | bcm27xx/bcm2711 | SD or USB image, netboot rescue | factory and sysupgrade, ext4 and squashfs | Nothing recorded |
+| `ubnt-edgerouter-x` | ramips/mt7621 | sysupgrade from OpenWrt | sysupgrade, initramfs. **No factory image** | A unit still on stock firmware cannot go straight to 25.12.6: take it to 24.10.x with the factory image, then sysupgrade. The species itself is in use on 25.12 (`docs/gotchas.md`, 2026-12-07) |
+| `virtual-x86-64` | x86/64 | sysupgrade | combined images, ext4 and squashfs, BIOS and EFI | Pin only: the oracle already boots 25.12.5 |
+| `zyxel-ex5700-telenor` | mediatek/filogic | sysupgrade from OpenWrt | sysupgrade | Nothing recorded |
+| `zyxel-wx5600-t0` | mediatek/filogic | serial and TFTP (`-ubootmod` variant), sysupgrade; a stock-restore path is recorded | sysupgrade, initramfs factory and recovery, preloader, BL31/U-Boot | Bootloader writes are part of the path: brick-zone audit before anything (AGENTS.md) |
+
+## Procedure for one unit
+
+1. **Identify the specimen.** Read `board_name` and the MAC on the unit and
+   match them against the registry. A model name is not enough on a bench
+   with several units of the same kind (AGENTS.md, "Verify the SPECIMEN").
+2. **Count the doors** before changing anything: two independent ways back
+   in (key SSH, serial, recovery mode). Fewer means attach the console first
+   (AGENTS.md, "Escape-Hatch Discipline").
+3. **Stage the way back**: a `sysupgrade -b` backup, the known-good image
+   with its sha256 verified at download time, and the recovery command
+   written next to the upgrade command.
+4. **Check the overlay** if the unit has been reset or power-cycled a lot
+   (`dmesg | grep -i jffs2`). Do not stack an upgrade on a sick overlay.
+5. **Record what is installed.** The package list of the old system is the
+   reinstall list for the new one. `.ipk` files and opkg-only feeds need an
+   apk equivalent or get dropped.
+6. **Pick the image** for the exact target and profile (table above) and
+   verify its sha256 on both sides. If `sysupgrade` rejects the image, the
+   image is wrong for the hardware. Never `-F` (AGENTS.md).
+7. **Flash** by the documented path of the species. When conwrt can
+   reproduce the configuration, prefer `sysupgrade -n` (fresh overlay) and
+   re-apply, so that no 24.10-era configuration reaches 25.12 untested.
+   Keeping the configuration is reasonable with the backup in hand and a
+   console attached.
+8. **Verify the first boot** the way the postmortem learned. ARP-alive but
+   IP-dead points at the address configuration (netmask, routes), not at the
+   boot. Keep IPv6 enabled on the probe host and solicit a router
+   advertisement instead of listening.
+9. **Bring the unit back**: packages with `apk`, configuration read back by
+   value (`uci get`, not a textual diff), LAN and WAN reachability, then the
+   shared-segment rules (`dhcp.lan.ignore='1'` and the rest, AGENTS.md,
+   "Rogue-DHCP Discipline").
+10. **Record**: the unit's new version in the bench registry. A species that
+    passed becomes a per-model PR that bumps `openwrt.version`, run through
+    `make validate-models` and `make check-pins`. No test pins a model's
+    version today, so the model file is the whole change.
+
+## Suggested order
+
+1. **The two with 25.12 evidence already on file**: `virtual-x86-64` (the
+   oracle already boots 25.12.5) and `dlink-covr-x1860-a1` (a 25.12.5 flash
+   and apply is recorded in its model file).
+2. **Units already on OpenWrt, sysupgrade path, no bootloader step**: the
+   GL.iNet, Linksys WHW03 and Zyxel EX5700 species.
+3. **Paths that touch the bootloader or carry an open question**: AP3915i
+   (flash-boot on 25.12), MX4200 (two partitions), WX5600 (`-ubootmod`),
+   EdgeRouter X starting from stock firmware (no 25.12 factory image).
+
+## What this page does not do
+
+- No upgrade and no pin change. #607 sets the rule: one per-model PR per
+  species, after a real 25.x flash and apply.
+- No unit identifiers. Which physical units run which version is in the
+  private bench registry; `make check-pins` prints the species census.
+- Not a changelog. `docs/version-testing-strategy.md` has the release table
+  and the use-case matrix; the upstream release notes have the rest.
+
+## Sources
+
+- `docs/version-pins-ssot.md` (which layer owns a version),
+  `docs/openwrt-version-compat.md` (package managers and artifact keying),
+  `docs/version-testing-strategy.md` (release table, use-case matrix)
+- `docs/postmortem-2026-10-12-x1860-sysupgrade.md`
+- #606 (OpenWrt floors, 24.x deprecation warning), #607 (deprecation plan)
+- `models/*.json` for the 17 species above
+- Image types: the `profiles.json` of each target under
+  `https://downloads.openwrt.org/releases/25.12.6/targets/`, read on
+  2026-12-11

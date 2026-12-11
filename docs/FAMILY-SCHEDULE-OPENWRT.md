@@ -1,10 +1,11 @@
 # Family internet schedules on OpenWrt: what exists, what breaks, what to use
 
 Researched 2026-12-08 for `scripts/erx_device_schedule.py` (the "no internet at
-bedtime" tool). Scope: wall-clock curfews for devices, instant pause, bonus time,
-and the neighbouring ideas people reach for (per-app limits, DNS filtering, WiFi
-schedules, daily quotas). Everything marked *measured* was run on bench hardware
-that day; the rest is reported by its source.
+bedtime" tool), re-checked 2026-12-10. Scope: wall-clock curfews for devices,
+instant pause, bonus time, and the neighbouring ideas people reach for (per-app
+limits, DNS filtering, WiFi schedules, daily quotas). Everything marked
+*measured* was run on bench hardware that day; the rest is reported by its
+source.
 
 ## Short version
 
@@ -41,7 +42,15 @@ Both are why the tool uses its own base chain instead of a LuCI rule.
    (`echo <ip> > /proc/net/nf_conntrack`, an OpenWrt-specific extension;
    `echo f` flushes everything).
    The wiki's own workaround is "reorder firewall rules to enforce time
-   restrictions for already established connections".
+   restrictions for already established connections": its `dns_ipset` page
+   ships an include, `/etc/nftables.d/estab.sh`, that deletes the
+   `ct state established,related accept` rule from `chain forward` and inserts
+   it again at the position of the zone's `handle_reject` rule. A base chain
+   at `priority -1` in `/etc/nftables.d/` was posted on the forum as the fix
+   in 2022 (thread 123454): it sends every packet from the LAN interface into
+   the zone's rule chain ahead of that shortcut. Nothing is built in: the PR
+   to restore firewall3's conntrack flush when the firewall starts (firewall4
+   #61, raised from forum 228684) was closed unmerged in 2026-11.
 2. **Hours drift with the timezone.** nftables parses `meta hour "HH:MM:SS"` in
    the local zone of the `nft` process that loads the ruleset, and firewall4
    freezes that when it renders. A router without zoneinfo runs everything in UTC;
@@ -50,6 +59,15 @@ Both are why the tool uses its own base chain instead of a LuCI rule.
    process ran with `TZ=CET`. The wiki's workaround is "reload kernel timezone to
    handle DST-related changes". This tool computes the hours in the schedule's own
    zone, writes them in router-clock time and re-renders daily (`sync`).
+   That wiki recipe is for the old firewall. It is a nightly cron job,
+   `0 0 * * * service system restart`, and it works by re-running `date -k`,
+   which reloads the kernel timezone the iptables time match used (18.06 and
+   19.07 ran that in `/etc/init.d/system`; since 21.02 the same line is
+   `hwclock -u --systz`). On firewall4 it changes nothing: in
+   openwrt/openwrt#9470 (open since 2022-03) reporters found that `service
+   system restart` leaves a stale time rule as it is (BusyBox `date` there
+   has no `-k`), and `fw4 reload` fixes it. After a DST change, reload the
+   firewall.
 
 ## Built-in option: a LuCI traffic rule with Time Restrictions
 
@@ -58,10 +76,15 @@ in UCI on a `rule` section (OpenWrt wiki, firewall configuration):
 
 | option | meaning |
 |---|---|
-| `start_time` / `stop_time` | `hh:mm:ss`; stop is inclusive, so use `23:59:59` |
+| `start_time` / `stop_time` | `hh:mm:ss`; both ends are inclusive, so "until midnight" is `23:59:59` |
 | `weekdays` | list such as `sun mon thu fri`; prefix `!` inverts it |
-| `month_days`, `start_date`, `end_date` | day-of-month and absolute bounds |
-| `utc_time` | `1` treats all given times as UTC instead of local time |
+| `start_date` / `stop_date` | absolute bounds, `yyyy-mm-dd`, inclusive |
+| `monthdays` | listed by the wiki; firewall4 marks it unsupported |
+
+`utc_time` is listed by the wiki and by LuCI ("Time in UTC"), but firewall4
+does not implement it: the option is declared in `fw4.uc` and never read, and
+firewall4 PR #68 states "utc_time is not implemented". Times are always in the
+router's own clock.
 
 Good for: one or two rules, edited rarely, gateway-only. One rule may cross
 midnight (21:00 -> 07:00 works). Different weekend hours mean a second rule with
@@ -81,6 +104,9 @@ fixed in firewall4/ucode in 2022 (forum 123964, openwrt/openwrt#9923).
 | LuCI traffic rule (built-in) | L3, MAC or IP | yes, per rule | only new flows; timezone drift; see above |
 | Blank Schematic "internet curfew" (blog, 2025-01) | L3, MAC | yes, per group of MACs | shell scripts add/remove rules in `inet fw4 forward` by comment; a Home Assistant switch per group; a CGI endpoint for toggling; scheduled groups restored by an init script at boot; manual blocks auto-cancelled at 07:00. The rules live in fw4's own chain, which a firewall reload flushes, so they last only until something re-adds them. |
 | `luci-app-trafficctl` 2.x (2026, proposed for the official feeds) | L3, MAC | no wall-clock schedule as of 2.1.7 | on-demand block that kills existing connections, timed global cut (15 min / 1 h / 4 h), per-client WiFi deauth via `hostapd_cli`, rate limit and shaping, notifications, Telegram bot. Reports "NOT ENFORCED" when Qualcomm NSS acceleration is active, because accelerated flows bypass the Linux stack. |
+| `luci-app-timecontrol` (third-party: 4IceG) | L3 | yes: per device, weekdays, a window may cross midnight | drives `iptables` from its init script: a `TIMECONTROL` chain at the top of FORWARD with `-m time --kerneltz`, a window crossing midnight split into two rules, a strict mode that drops every packet in the window and a loose one that drops only NEW connections; a cron job deletes the device's conntrack entries at the boundaries. Declares only `luci-compat`, so a firewall4 image needs `iptables-nft` as well. |
+| `luci-access-control` (third-party: k-szuster, 2015-2020) | L3, MAC | yes: per device, weekdays plus a HH:MM window, or a permanent block | a LuCI form over ordinary firewall rules, so on firewall4 it has both gaps above. Its "ticket" grants extra time by switching the rule off until a given time; a daemon switches it back on and restarts the firewall. Declares no dependencies and predates firewall4. |
+| Cron switching one rule on and off (forum 234044, 2025; LTAN.ME, 2025) | L3, whatever the rule matches | yes, by crontab | two cron lines set `enabled` on a firewall rule and restart the firewall. Traps: firewall4 uses `enabled`, not the old `disabled`; each switch needs `uci commit` and a firewall restart, and writes flash; restart cron after editing the crontab; `@rule[N]` renumbers when rules are added; list the scripts in `/etc/sysupgrade.conf`. |
 | `wifischedule` + `luci-app-wifischedule` (official feed) | radio | on/off times per radio | turns WiFi on and off from UCI; whole radios, not clients. See openwrt/luci#4829 for a report of WiFi being disabled when it should not be. |
 | Dedicated SSID / zone per child, shut down at bedtime | L2 / zone | via cron or `wifischedule` | forum favourite (105819): cannot be defeated by keeping a flow open; but a phone simply moves to cellular data. |
 | AdGuard Home (`adguardhome`, official feed) | DNS | no schedule for parental control (AdguardTeam/AdGuardHome#6315 open since 2022) | per-client filtering; time-based behaviour is done with cron recipes that toggle rules. DNS-level: bypassed by any device using its own resolver, and by the cellular fallback. |
@@ -101,6 +127,23 @@ fixed in firewall4/ucode in 2022 (forum 123964, openwrt/openwrt#9923).
 - **MAC randomization** (Android 10+, iOS) and MAC spoofing defeat MAC-based
   rules; use the device's "device MAC" for the home network, and prefer per-device
   controls where they exist.
+- **nftables 1.1.3 broke time rules on routers not set to UTC.** From July
+  2025 snapshots a rule such as `meta hour "00:00:00"-"08:00:00"` failed to
+  load with `Error: Range negative size` when the router's zone was not UTC
+  (openwrt/openwrt#19482). OpenWrt moved to nftables 1.1.5 with the fix on
+  2025-09-20 (openwrt/openwrt#20055). The EdgeRouter X under test runs 1.1.6;
+  check an older image with `nft --version`.
+- **A 25.12 upgrade can leave the router on UTC.** Zone names with a space
+  (`Asia/Kuala Lumpur`, `America/Los Angeles`) stopped being accepted, and the
+  router silently fell back to UTC, so every time rule shifted by the zone
+  offset (openwrt/luci#8203, 2026-01). After an upgrade, check the router's
+  clock and zone before trusting a schedule.
+- **Often the rule is the fault, not the time match.** In two long threads
+  the fix was swapping source and destination (forum 123454) or moving a block
+  rule above an allow rule (forum 234044).
+- **BusyBox cron traps** (wiki, cron): weekday `7` makes a job run every day;
+  a crontab needs a newline after its last line, and `service cron restart`
+  to be applied.
 - **Rules added at runtime into fw4's chains disappear on the next firewall
   reload** (any LuCI firewall save), unless something re-adds them.
 - **Long-lived routers fill `/tmp`.** A full tmpfs makes firewall4's reload a
@@ -173,6 +216,9 @@ wired side of its bridge (23 of 23 checks):
 
 - Router mode: the `-1` base chain inside `table inet fw4`, cut-established,
   hours in router clock, daily `sync`.
+- The daily `sync` as a systemd timer on the managing host (`install-timer`),
+  so a DST change is corrected the next morning without anyone logging in. On
+  an unchanged day `sync` only reads the router.
 - Bridge mode (a dumb AP or a mesh node): the same hours and the same
   `pause` / `extend` on `ether saddr` / `ether daddr`, in a bridge table of
   the tool's own.
@@ -188,6 +234,16 @@ wired side of its bridge (23 of 23 checks):
 
 - OpenWrt wiki, Parental controls: <https://openwrt.org/docs/guide-user/firewall/fw3_configurations/fw3_parent_controls>
 - OpenWrt wiki, Firewall configuration (rule time options): <https://openwrt.org/docs/guide-user/firewall/firewall_configuration>
+- OpenWrt wiki, Intercept DNS (`dns_ipset`), "Established connections" include; System configuration, "Daylight saving time"; cron
+- Forum 123454, "Time control firewall rules fw4" (2022-03)
+- Forum 234044, "Time restrictions issue" (2025-06)
+- Forum 228684, "Firewall control over established sessions" (2025-04)
+- openwrt/openwrt#9470, DST and time rules (2022-03, open)
+- openwrt/openwrt#19482, "Range negative size"; openwrt/openwrt#20055, nftables 1.1.5 (2025-09)
+- openwrt/luci#8203, LuCI shows UTC after the 25.12 upgrade (2026-01)
+- openwrt/firewall4 PR #61, #68 (both closed unmerged)
+- github.com/4IceG/luci-app-timecontrol; github.com/k-szuster/luci-access-control
+- LTAN.ME, "Controlling Internet Access with OpenWRT Firewall" (2025-02)
 - Forum 105819, "Parental control: session continues after rule applied" (2021-09)
 - Forum 123964, "Firewall Time Restrictions/Parental Controls Problems" (2022-03)
 - openwrt/openwrt#9923, "fw4: Doesn't take into account time restrictions" (2022-05)
