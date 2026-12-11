@@ -44,6 +44,16 @@ PARAM_VALUES = {
     "lan_ip": "100.64.0.42",
     "root_password": "test-root-pw",
     "hostname": "test-hostname",
+    # radius-nas: the ap-onboarding.txt fields (never a real deployment's
+    # secret) and the AP's Nostr identity. The key values are the bech32
+    # alphabet in order — a stand-in for the wizard's client-side
+    # substitution, not a key.
+    "auth_server": "radius.example.com",
+    "auth_secret": "TESTONLYwizard0123456789abcdef",
+    "acct_server": "radius.example.com",
+    "acct_secret": "TESTONLYwizard0123456789abcdef",
+    "npub": "npub1" + "qpzry9x8gf2tvdw0",
+    "nsec": "nsec1" + "qpzry9x8gf2tvdw0",
 }
 
 # The recipe felix must hardware-verify (#32) — maximal relevance.
@@ -128,9 +138,49 @@ class TestBundleFreshness:
     def test_bundle_has_models_flows_renders(self):
         bundle = _load_bundle()
         assert len(bundle["models"]) >= 20
-        assert {f["name"] for f in bundle["flows"]} == {"net4sats", "tollgate"}
+        assert {f["name"] for f in bundle["flows"]} == {"net4sats", "radius-nas", "tollgate"}
         assert len(bundle["rendered"]) == len(bundle["models"])
         assert bundle["versions"], "no versions rendered"
+
+
+@pytest.mark.layer1
+class TestBundleCarriesNoKeyMaterial:
+    """docs/wizard-bundle.json is published site data, and it renders every flow
+    with default parameters. A flow that minted the AP's Nostr keypair at render
+    time (#930) put a fresh private key into a public repository and made the
+    bundle differ on every render, so the freshness check above could never
+    pass. The identity is an operator-supplied parameter instead."""
+
+    # nsec1 / npub1 followed by a key-sized run of bech32 data characters
+    KEY_LITERAL_RE = re.compile(r"\b(?:nsec|npub)1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}")
+
+    def test_detector_flags_a_key_and_ignores_a_placeholder(self):
+        """must-flag: the detector is not an empty control."""
+        assert self.KEY_LITERAL_RE.search("printf '%s\\n' '" + "nsec1" + "q" * 58 + "'")
+        assert self.KEY_LITERAL_RE.search("nas_identifier='" + "npub1" + "q" * 58 + "'")
+        assert not self.KEY_LITERAL_RE.search("printf '%s\\n' '{{nsec}}'")
+        assert not self.KEY_LITERAL_RE.search("nas_identifier='{{npub}}'")
+
+    def test_committed_bundle_has_no_nostr_key_literal(self):
+        raw = BUNDLE.read_text()
+        assert "nsec1" not in raw and "npub1" not in raw, (
+            "docs/wizard-bundle.json carries a Nostr key literal"
+        )
+
+    def test_radius_nas_renders_take_the_identity_as_a_placeholder(self):
+        """Every radius-nas render must ask for the key (`{{npub}}` / `{{nsec}}`,
+        substituted client-side by the wizard), never bake one in."""
+        bundle = _load_bundle()
+        seen = 0
+        for model, flows in bundle["rendered"].items():
+            for version, rend in flows["radius-nas"].items():
+                seen += 1
+                for kind in ("shell", "markdown"):
+                    assert "{{npub}}" in rend[kind] and "{{nsec}}" in rend[kind], (
+                        f"{model}/radius-nas@{version} {kind}: the identity is not "
+                        "offered as a placeholder"
+                    )
+        assert seen == len(bundle["models"]) * len(bundle["versions"])
 
 
 @pytest.mark.layer1

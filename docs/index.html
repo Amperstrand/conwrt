@@ -367,6 +367,24 @@ python3 scripts/conwrt.py auto</div>
         </tr>
         <tr>
           <td class="vendor">GL.iNet</td>
+          <td class="model">Mudi (GL-E750) portable 4G LTE router — QCA9533 2.4GHz + QCA9887 5GHz, battery powered<br><small class="id">glinet-gl-e750</small></td>
+          <td class="soc">QCA9533 ver 2 rev 0 (MIPS 24Kc V7.4)</td>
+          <td>128MB</td>
+          <td>NAND 128MB (ubi mtd5) + kernel mtd3 4MB</td>
+<td></td>
+<td><span class="badge defined">defined</span></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+          <td class="caps"><span class="cap">ethernet</span> <span class="cap">wifi</span> <span class="cap">usb</span> </td>
+        </tr>
+        <tr>
+          <td class="vendor">GL.iNet</td>
           <td class="model">Beryl AX (GL-MT3000) WiFi 6 travel router<br><small class="id">glinet-mt3000</small></td>
           <td class="soc">MT7981B (Filogic 820) dual-core Cortex-A53 @ 1.3GHz</td>
           <td>512MB DDR4</td>
@@ -528,6 +546,24 @@ python3 scripts/conwrt.py auto</div>
           <td class="caps"><span class="cap">ethernet</span> </td>
         </tr>
         <tr>
+          <td class="vendor">ZTE</td>
+          <td class="model">MF286D LTE cat.12 router (IPQ4019 + MDM9650 modem, Nordic/Telia carrier family)<br><small class="id">zte-mf286d</small></td>
+          <td class="soc">Qualcomm IPQ4019 quad-core Cortex-A7</td>
+          <td>256MB DDR3</td>
+          <td>SPI-NOR 2MB (gd25q16: SBL1/MIBIB/QSEE/CDT/DDRPARAMS/APPSBLENV/APPSBL) + SPI-NAND 128MB (128KiB erase blocks)</td>
+<td></td>
+<td><span class="badge defined">defined</span></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+          <td class="caps"><span class="cap">ethernet</span> <span class="cap">wifi</span> <span class="cap">usb</span> </td>
+        </tr>
+        <tr>
           <td class="vendor">Zyxel</td>
           <td class="model">EX5700 (Telenor) — MediaTek MT7986B, WiFi 6 tri-band<br><small class="id">zyxel-ex5700-telenor</small></td>
           <td class="soc">MT7986B (Filogic 830) quad-core Cortex-A53</td>
@@ -576,7 +612,7 @@ python3 scripts/conwrt.py auto</div>
 <td></td>
 <td></td>
 <td></td>
-<td><span class="badge defined">defined</span></td>
+<td><span class="badge tested">tested</span></td>
 <td><span class="badge defined">defined</span></td>
 <td></td>
           <td class="caps"><span class="cap">ethernet</span> </td>
@@ -633,7 +669,7 @@ python3 scripts/conwrt.py auto</div>
 <td></td>
 <td></td>
 <td><span class="badge tested">tested</span></td>
-          <td class="caps"><span class="cap">ethernet</span> <span class="cap">cellular</span> </td>
+          <td class="caps"><span class="cap">ethernet</span> <span class="cap">wifi</span> <span class="cap">cellular</span> </td>
         </tr>
         <tr>
           <td class="vendor">Zyxel</td>
@@ -672,6 +708,11 @@ python3 scripts/conwrt.py auto</div>
           <td class="model">Lyra MAP-AC2200 tri-band WiFi mesh node (IPQ4019 + QCA9886)<br><small class="id">asus-lyra-map-ac2200</small></td>
           <td class="test-entries"><div class="test-entry tested"><code>stock-ssh-mtd-batch1</code> <span class="badge tested">tested</span> <span class="date">2026-05-26</span></div>
 <div class="test-entry tested"><code>stock-ssh-mtd-batch2</code> <span class="badge tested">tested</span> <span class="date">2026-05-27</span></div></td>
+        </tr>
+        <tr>
+          <td class="vendor">COMFAST</td>
+          <td class="model">CF-WR632AX WiFi 6 travel router (MT7981B Filogic 830, 2.5G WAN)<br><small class="id">comfast-cf-wr632ax</small></td>
+          <td class="test-entries"><div class="test-entry tested"><code>stock_webui_openwrt_25_12_5</code> <span class="badge tested">tested</span> <span class="date">2026-10-25</span></div></td>
         </tr>
         <tr>
           <td class="vendor">D-Link</td>
@@ -734,6 +775,12 @@ python3 scripts/conwrt.py auto</div>
           <td class="test-entries"><div class="test-entry tested"><code>edgeos-kernel-swap</code> <span class="badge tested">tested</span> <span class="date">2026-05-19</span></div></td>
         </tr>
         <tr>
+          <td class="vendor">ZTE</td>
+          <td class="model">MF286D LTE cat.12 router (IPQ4019 + MDM9650 modem, Nordic/Telia carrier family)<br><small class="id">zte-mf286d</small></td>
+          <td class="test-entries"><div class="test-entry"><span class="badge defined">info</span> <code>confirmed_on</code> <span class="note">Nordic/Telia B09 router + BD_TELIAMF286DV1.0.0B09 modem (2026-11: full flash to OpenWrt 25.12.6 via tftp-blank-download, zero bricks, no serial)</span></div>
+<div class="test-entry"><span class="badge defined">info</span> <code>modem_fw_note</code> <span class="note">QMI works on modem fw B11/B12 and below; B14 breaks QMI under OpenWrt (community-verified; downgrade is lengthy). Check ATI before configuring wwan.</span></div></td>
+        </tr>
+        <tr>
           <td class="vendor">Zyxel</td>
           <td class="model">GS1900-24E 24-port managed gigabit switch, Realtek RTL8382M<br><small class="id">zyxel-gs1900-24e</small></td>
           <td class="test-entries"><div class="test-entry tested"><code>oem-http</code> <span class="badge tested">tested</span> <a href="https://github.com/amperstrand/conwrt/commit/bbaf09c" class="commit-link">@<code>bbaf09c</code></a> <span class="verified">Uploaded initramfs via Playwright, device booted into OpenWrt initramfs in ~90s</span> <span class="date">2026-05-18</span></div>
@@ -748,7 +795,7 @@ python3 scripts/conwrt.py auto</div>
           <td class="test-entries"><div class="test-entry tested"><code>oem-stock-upgrade</code> <span class="badge tested">tested</span> <span class="verified">V2.00(AAHI.2) → V2.90(AAHI.0) via Playwright HTTP upload, cmd=5903, partition=0 (Active)</span> <span class="date">2026-05-21</span></div>
 <div class="test-entry tested"><code>oem-http</code> <span class="badge tested">tested</span> <span class="verified">Uploaded OpenWrt 25.12.1 initramfs via OEM HTTP to V2.90 OEM firmware, device booted into initramfs in ~24s</span> <span class="date">2026-05-21</span></div>
 <div class="test-entry tested"><code>sysupgrade</code> <span class="badge tested">tested</span> <span class="verified">sysupgrade -n from 25.12.1 initramfs to 25.12.1 squashfs permanent install, SSH access after ~105s boot</span> <span class="date">2026-05-21</span></div>
-<div class="test-entry defined"><code>serial-tftp-openwrt</code> <span class="badge defined">defined</span></div></td>
+<div class="test-entry tested"><code>serial-tftp-openwrt</code> <span class="badge tested">tested</span> <span class="verified">conwrt flash-rescue (profile-driven, PR #545): BREAK ladder -&gt; rtk network on -&gt; bundled-TFTP tftpboot 5289055 B -&gt; iminfo -&gt; bootm -&gt; initramfs shell -&gt; wget 6554382 B -&gt; on-box sha gate -&gt; sysupgrade -n</span> <span class="date">2026-10-25</span></div></td>
         </tr>
         <tr>
           <td class="vendor">Zyxel</td>
@@ -756,7 +803,10 @@ python3 scripts/conwrt.py auto</div>
           <td class="test-entries"><div class="test-entry tested"><code>sysupgrade</code> <span class="badge tested">tested</span> <a href="https://github.com/amperstrand/conwrt/commit/5b45579" class="commit-link">@<code>5b45579</code></a> <span class="verified">sysupgrade -n 24.10.5→25.12.4, SSH key auth after ~60s boot</span> <span class="date">2026-05-19</span></div>
 <div class="test-entry tested"><code>zycast</code> <span class="badge tested">tested</span> <span class="verified">Go zycast binary on MIPS OpenWrt switch, NR7101 Telenor (MAC 78:c5:7d:xx:xx:xx — OUI kept, unit redacted #290), PoE power cycle, initramfs-recovery image</span> <span class="date">2026-05-26</span></div>
 <div class="test-entry tested"><code>modem_inventory</code> <span class="badge tested">tested</span> <a href="https://github.com/amperstrand/conwrt/commit/5b45579" class="commit-link">@<code>5b45579</code></a> <span class="verified">AT commands on /dev/ttyUSB2: ATI, AT+GMR, AT+QCCID all responded</span> <span class="date">2026-05-19</span></div>
-<div class="test-entry tested"><code>cellular_data</code> <span class="badge tested">tested</span> <a href="https://github.com/amperstrand/conwrt/commit/b68de06" class="commit-link">@<code>b68de06</code></a> <span class="verified">SIM card (ice+), ping 8.8.8.8 via LTE, 56Mbps down, 43ms latency</span> <span class="date">2026-05-19</span></div></td>
+<div class="test-entry tested"><code>cellular_data</code> <span class="badge tested">tested</span> <a href="https://github.com/amperstrand/conwrt/commit/b68de06" class="commit-link">@<code>b68de06</code></a> <span class="verified">SIM card (ice+), ping 8.8.8.8 via LTE, 56Mbps down, 43ms latency</span> <span class="date">2026-05-19</span></div>
+<div class="test-entry tested"><code>cellular_data_esim</code> <span class="badge tested">tested</span> <span class="verified">silent.link 9eSIM (Telia roaming profile), bench cold boot through a PoE switch</span> <span class="date">2026-11-05</span></div>
+<div class="test-entry tested"><code>cellular_data_remote_sap</code> <span class="badge tested">tested</span> <span class="verified">Android phone SIM over Bluetooth SAP (wwand + wwand-rsim), bench cold boot through a PoE switch</span> <span class="date">2026-11-05</span></div>
+<div class="test-entry tested"><code>wifi_ap</code> <span class="badge tested">tested</span> <span class="date">2026-10-24</span></div></td>
         </tr>
   </tbody>
 </table>
@@ -784,11 +834,11 @@ python3 scripts/conwrt.py auto</div>
         </tr>
         <tr>
           <td><code>ap-nostr-id</code></td>
-          <td>Generate a Nostr keypair per access point. Writes npub as hostapd nas_identifier so RADIUS requests self-identify the AP, and saves nsec to /etc/tollgate/ap-nsec for future use.</td>
+          <td>Write the AP's Nostr identity: an operator-supplied keypair, generated host-side. Writes npub as hostapd nas_identifier so RADIUS requests self-identify the AP, and saves nsec to /etc/tollgate/ap-nsec for future use. Never generates a key.</td>
           <td><span class="badge untested">untested</span></td>
           <td>ethernet</td>
           <td><small></small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-1">Show commands</button></td>
+          <td><em class="note">requires configuration</em></td>
         </tr>
         <tr>
           <td><code>auto-sqm</code></td>
@@ -815,12 +865,20 @@ python3 scripts/conwrt.py auto</div>
           <td><button class="cmd-toggle" data-cmd-id="cmd-4">Show commands</button></td>
         </tr>
         <tr>
+          <td><code>ddns</code></td>
+          <td>Dynamic DNS client (ddns-scripts) keeping a hostname on a dynamic WAN (#5)</td>
+          <td><span class="badge untested">untested</span></td>
+          <td>none</td>
+          <td><small>ddns-scripts, luci-app-ddns, curl, ca-certificates</small></td>
+          <td><em class="note">requires configuration</em></td>
+        </tr>
+        <tr>
           <td><code>doh</code></td>
           <td>DNS-over-HTTPS via https-dns-proxy for encrypted DNS resolution</td>
           <td><span class="badge tested">tested</span><br><small>ops characterization + transport parity</small></td>
           <td>none</td>
           <td><small>https-dns-proxy, luci-app-https-dns-proxy</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-5">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-6">Show commands</button></td>
         </tr>
         <tr>
           <td><code>fips-bluetooth-rfcomm</code></td>
@@ -828,7 +886,15 @@ python3 scripts/conwrt.py auto</div>
           <td><span class="badge defined">experimental</span><br><small>ASUS Lyra MAP-AC2200, star topology, RFCOMM transport</small></td>
           <td>bluetooth</td>
           <td><small>bluez-libs, bluez-utils, bluez-utils-extra, kmod-tun</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-6">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-7">Show commands</button></td>
+        </tr>
+        <tr>
+          <td><code>fleet_identity</code></td>
+          <td>Deterministic per-device identity: MAC-derived root password, <prefix>-<mac12> hostname, rogue-DHCP disarm. Host twin: scripts/fleet_secrets.py</td>
+          <td><span class="badge untested">untested</span><br><small>derivation parity unit-tested; on-device application (incl. AP block) pending NR7101 batch — verify unit #1 manually per AGENTS before batch</small></td>
+          <td>none</td>
+          <td><small></small></td>
+          <td><em class="note">requires configuration</em></td>
         </tr>
         <tr>
           <td><code>guest-wifi</code></td>
@@ -836,7 +902,23 @@ python3 scripts/conwrt.py auto</div>
           <td><span class="badge tested">tested</span><br><small>ops characterization + transport parity</small></td>
           <td>wifi</td>
           <td><small></small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-7">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-9">Show commands</button></td>
+        </tr>
+        <tr>
+          <td><code>iot</code></td>
+          <td>Isolated IoT network: separate WiFi AP, own subnet+DHCP, firewall zone, optional WAN cutoff (#4)</td>
+          <td><span class="badge untested">untested</span></td>
+          <td>wifi</td>
+          <td><small></small></td>
+          <td><em class="note">requires configuration</em></td>
+        </tr>
+        <tr>
+          <td><code>ipv6-wan</code></td>
+          <td>IPv6 WAN via DHCPv6-PD with ULA + NAT66 for stable LAN addressing (#3)</td>
+          <td><span class="badge untested">untested</span></td>
+          <td>none</td>
+          <td><small></small></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-11">Show commands</button></td>
         </tr>
         <tr>
           <td><code>maas-portable-lab</code></td>
@@ -858,9 +940,9 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
         <tr>
           <td><code>mesh11sd</code></td>
           <td>802.11s mesh networking with auto-config via mesh11sd</td>
-          <td><span class="badge tested">tested</span><br><small>ops characterization + transport parity</small></td>
+          <td><span class="badge tested">tested</span><br><small>ops verified on two WS-AP3915i (OpenWrt 25.12.6, mesh11sd 7.3.1-r1): the emitted script applied through conwrt&#x27;s transport — mesh on the requested channel, gate APs with the configured SSID/encryption and 802.11r/k/v, LAN address kept, and mesh + gates back on their own after a reboot. With lan_follows_link on, the one-armed portal kept its default route through 4 daemon restarts, 3 reboots, a br-lan bounce, a port flap and a 60 s cable pull (without it: 5 of 5 restarts and every reboot lost the route). A second unit in auto-detect mode peered with it (client served by the portal through the mesh, three forced client moves at 1.3-2.7 s each, peer back after a reboot); that peer ran mesh11sd 7.3.1 patched for a leading-zero ULA base in this mesh id, the fix daemon_ula_fix now installs (see the module docstring). On a COVR-X1860 peer (2026-12-09) the stall-rule fix stopped the reboot after `wifi` (29 reloads, none) and bridge_empty on the lan bridge kept all three interfaces bridged through 20 reloads (1 of 8 without). SAE/OWE gates, 5 GHz clients, 802.11r clients and steered roaming are not yet hardware-verified.</small></td>
           <td>wifi</td>
-          <td><small>mesh11sd, ip-full, kmod-nft-bridge, vxlan</small></td>
+          <td><small>mesh11sd, wpad-mbedtls, ip-full, kmod-nft-bridge, vxlan</small></td>
           <td><em class="note">requires configuration</em></td>
         </tr>
         <tr>
@@ -877,7 +959,15 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>ops characterization + transport parity. Verified on OpenWrt 24.10.2 with iptables-nft compat in QEMU/KVM. mwan3 status shows &#x27;online and tracking is active&#x27;. See pbr use case for nftables-native alternative.</small></td>
           <td>none</td>
           <td><small>mwan3, iptables-nft, ip6tables-nft, iptables-mod-conntrack-extra</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-11">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-15">Show commands</button></td>
+        </tr>
+        <tr>
+          <td><code>net-roles</code></td>
+          <td>Interface role assignment for constrained devices (NR7101 class): ordered uplinks (sim/wifi/ethernet) rendered as netifd metrics for passive failover, optional tagged-VLAN ethernet uplink or mgmt door on the single port, and single-radio STA/AP exclusivity. Stack mwan3 for health-checked failover. Enable AFTER tollgate-cellular (metric pass must run last).</td>
+          <td><span class="badge defined">experimental</span><br><small>renders validated (multi-mode sh -n); hardware run pending next TollGate build</small></td>
+          <td>none</td>
+          <td><small></small></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-16">Show commands</button></td>
         </tr>
         <tr>
           <td><code>nodns</code></td>
@@ -885,15 +975,15 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>Verified on OpenWrt 24.10.2 QEMU (SHC). dnsmasq config + DNS resolution.</small></td>
           <td>none</td>
           <td><small></small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-12">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-17">Show commands</button></td>
         </tr>
         <tr>
           <td><code>openclash</code></td>
           <td>Transparent proxy via Clash/Mihomo for censorship bypass (post-flash config)</td>
           <td><span class="badge tested">tested</span><br><small>ops characterization + transport parity</small></td>
           <td>none</td>
-          <td><small>luci-app-openclash, coreutils-nohup, bash, iptables, dnsmasq-full +4 more</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-13">Show commands</button></td>
+          <td><small>coreutils-nohup, bash, iptables, dnsmasq-full, curl +3 more</small></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-18">Show commands</button></td>
         </tr>
         <tr>
           <td><code>openperf_client</code></td>
@@ -901,7 +991,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge untested">untested</span></td>
           <td>wifi</td>
           <td><small>python3, iperf3</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-14">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-19">Show commands</button></td>
         </tr>
         <tr>
           <td><code>openperf_server</code></td>
@@ -909,7 +999,15 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge untested">untested</span></td>
           <td>wifi</td>
           <td><small>python3, iperf3</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-15">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-20">Show commands</button></td>
+        </tr>
+        <tr>
+          <td><code>paid-ingress</code></td>
+          <td>Paid public ingress: DNAT a leased WAN port, keep DDNS (A/AAAA) current, and reconcile the redirect from the TollGate control plane</td>
+          <td><span class="badge defined">experimental</span><br><small>ops tests + lease agent executed under BusyBox with stubs; one hardware apply documented in docs/PAID-INGRESS.md predates the ownership-mirror and HTTP-status changes</small></td>
+          <td>none</td>
+          <td><small>ddns-scripts, luci-app-ddns, curl, ca-certificates, ca-bundle</small></td>
+          <td><em class="note">requires configuration</em></td>
         </tr>
         <tr>
           <td><code>pbr</code></td>
@@ -917,7 +1015,23 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>nftables-native. Verified on OpenWrt 24.10.2 in QEMU/KVM. pbr creates fw4 include file at /usr/share/nftables.d/ruleset-post/30-pbr.nft. For multi-WAN load balancing, use mwan3 with iptables-nft until mwan4 ships.</small></td>
           <td>none</td>
           <td><small>pbr, luci-app-pbr</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-16">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-22">Show commands</button></td>
+        </tr>
+        <tr>
+          <td><code>port-forward</code></td>
+          <td>DNAT a WAN port to a LAN service</td>
+          <td><span class="badge tested">tested</span><br><small>structured ops tests; no hardware apply</small></td>
+          <td>none</td>
+          <td><small></small></td>
+          <td><em class="note">requires configuration</em></td>
+        </tr>
+        <tr>
+          <td><code>radius-nas</code></td>
+          <td>Configure this access point as a RADIUS NAS: enable 802.1X on every wifi-iface and point it at a RADIUS server configured by `tollgate-auth init`. Consumes that tool's ap-onboarding.txt, so the server and the AP never disagree about a field name. Swaps wpad-basic-mbedtls for wpad-mbedtls, which is required for EAP.</td>
+          <td><span class="badge untested">untested</span></td>
+          <td>ethernet</td>
+          <td><small>wpad-mbedtls</small></td>
+          <td><em class="note">requires configuration</em></td>
         </tr>
         <tr>
           <td><code>rescue-watchdog</code></td>
@@ -925,7 +1039,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge untested">untested</span><br><small>Design born from the 2026-10-08 wedges; verify the grace period and reboot behavior on hardware before trusting it unattended.</small></td>
           <td>none</td>
           <td><small></small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-17">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-25">Show commands</button></td>
         </tr>
         <tr>
           <td><code>sqm</code></td>
@@ -933,7 +1047,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>Verified on OpenWrt 24.10.2 QEMU (SHC). CAKE qdisc confirmed via tc.</small></td>
           <td>none</td>
           <td><small>sqm-scripts, luci-app-sqm</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-18">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-26">Show commands</button></td>
         </tr>
         <tr>
           <td><code>ssh-hardening</code></td>
@@ -941,7 +1055,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>ops unit tests, UciSet validation</small></td>
           <td>none</td>
           <td><small></small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-19">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-27">Show commands</button></td>
         </tr>
         <tr>
           <td><code>ssl</code></td>
@@ -949,7 +1063,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>Cert download + uhttpd config verified on COVR-X1860. Lancert/qip providers tested.</small></td>
           <td>none</td>
           <td><small>libustream-wolfssl, ca-bundle</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-20">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-28">Show commands</button></td>
         </tr>
         <tr>
           <td><code>tether</code></td>
@@ -957,7 +1071,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>GL.iNet MT3000, Android RNDIS + CDC-NCM (Pixel 10)</small></td>
           <td>usb</td>
           <td><small>kmod-usb-net, kmod-usb-net-rndis, kmod-usb-net-cdc-ether, kmod-usb-net-cdc-ncm, kmod-usb2 +9 more</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-21">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-29">Show commands</button></td>
         </tr>
         <tr>
           <td><code>tether-android</code></td>
@@ -965,7 +1079,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>GL.iNet MT3000</small></td>
           <td>usb</td>
           <td><small>kmod-usb-net, kmod-usb-net-rndis, kmod-usb-net-cdc-ether, kmod-usb-net-cdc-ncm, kmod-usb2 +1 more</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-22">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-30">Show commands</button></td>
         </tr>
         <tr>
           <td><code>tether-android-adb</code></td>
@@ -973,7 +1087,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>GL.iNet MT3000, Pixel 10 (Android 15) via UI toggle</small></td>
           <td>usb</td>
           <td><small>kmod-usb-net, kmod-usb-net-rndis, kmod-usb-net-cdc-ether, kmod-usb-net-cdc-ncm, kmod-usb2 +2 more</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-23">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-31">Show commands</button></td>
         </tr>
         <tr>
           <td><code>tether-ios</code></td>
@@ -981,7 +1095,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge defined">experimental</span><br><small>wiki-based; needs hardware validation</small></td>
           <td>usb</td>
           <td><small>kmod-usb-net, kmod-usb-net-ipheth, kmod-usb-net-cdc-ether, usbmuxd, libimobiledevice +2 more</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-24">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-32">Show commands</button></td>
         </tr>
         <tr>
           <td><code>tollgate</code></td>
@@ -989,7 +1103,15 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>ops characterization + resolve tests + transport parity + physical router verification</small></td>
           <td>none</td>
           <td><small>nodogsplash, libustream-wolfssl, ca-bundle, ca-certificates</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-25">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-33">Show commands</button></td>
+        </tr>
+        <tr>
+          <td><code>tollgate-cellular</code></td>
+          <td>Cellular upstream for the TollGate: brings the Quectel RG502Q-EA-class 5G modem up as an ECM WAN (auto-dial inside the modem), switches the active SIM slot, sets the APN, and stages sim.json + sim-balance (provider usage API + modem counters + NDS clients in one command). Pairs with the 'tollgate' preset — enable both. ECM chosen over QMI from bench evidence: stock uqmi hangs against this modem family and lacks QMAP aggregation.</td>
+          <td><span class="badge tested">tested</span><br><small>provision end-to-end on bench NR7101 2026-10-24 (ECM+slot+APN+tooling); see conwrt-bench sessions/2026-10-23-nr7101-a6e4-sim-bringup</small></td>
+          <td>none</td>
+          <td><small>kmod-usb-net-cdc-ether</small></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-34">Show commands</button></td>
         </tr>
         <tr>
           <td><code>tollgate-security</code></td>
@@ -997,7 +1119,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>ops unit tests, UciSet validation</small></td>
           <td>wifi</td>
           <td><small></small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-26">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-35">Show commands</button></td>
         </tr>
         <tr>
           <td><code>travelmate</code></td>
@@ -1005,7 +1127,15 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>Config generation verified. WiFi scanning needs physical hardware.</small></td>
           <td>wifi</td>
           <td><small>travelmate, luci-app-travelmate, ca-bundle, ca-certificates</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-27">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-36">Show commands</button></td>
+        </tr>
+        <tr>
+          <td><code>usteer</code></td>
+          <td>802.11k/v client steering between gate APs (roaming assist; never touches mesh peers)</td>
+          <td><span class="badge defined">experimental</span><br><small>ops applied on two nodes (2026-12-08, OpenWrt 25.12.6: a D-Link COVR-X1860 mesh peer (MT7915) and a WS-AP3915i portal), the rendered script piped to sh over ssh: rc=0 in about a second on each, one usteer section committed, the daemon enabled and restarted, its own get_config echoed every written value (the -128 dBm floors included), local_info listed both gate BSS, 802.11k/v stayed enabled on both BSS and mesh peers and APs were unchanged through a 1-9 min soak. Rollback (stop, disable, apk del) proven on both: binary, init script, rc.d links and the ubus object gone. NOT exercised: steering itself - no station was associated with any gate BSS (single node, remote_hosts empty), so no transition request, beacon report or kick was observed; the exchange between APs, ssid_list and every roam/load option are unverified. The first attempt failed on a gate bug that is now fixed and pinned by a stub-ubus test: `ubus list -v` is not the verbose form (ubus takes -v before the command).</small></td>
+          <td>wifi</td>
+          <td><small>usteer</small></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-37">Show commands</button></td>
         </tr>
         <tr>
           <td><code>vpn-ivpn</code></td>
@@ -1029,7 +1159,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge untested">untested</span></td>
           <td>none</td>
           <td><small>wireguard-tools, luci-proto-wireguard</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-30">Show commands</button></td>
+          <td><em class="note">requires configuration</em></td>
         </tr>
         <tr>
           <td><code>vpn-nordvpn</code></td>
@@ -1037,7 +1167,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>Tested on hardware 2026-10-08 (D-Link COVR-X1860 A1, OpenWrt 25.12.5): config_file mode with 5GHz STA uplink, full-tunnel WireGuard to NordVPN DE exit verified from LAN client (handshake, NAT, DNS via tunnel, kill switch). Token mode + 2.4GHz VPN-exit AP tested same day after reflash.</small></td>
           <td>none</td>
           <td><small>wireguard-tools, luci-proto-wireguard</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-31">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-41">Show commands</button></td>
         </tr>
         <tr>
           <td><code>vpn-nordvpn-ikev2</code></td>
@@ -1045,7 +1175,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge untested">untested</span><br><small>IKE_SA proven manually 2026-10-08 (EAP-MSCHAPv2, AES-CBC-256/SHA256); CHILD_SA blocked by SAD EINVAL with eip93 loaded — hw_accel=false is the supported path pending the driver verdict.</small></td>
           <td>none</td>
           <td><small>strongswan, strongswan-charon, strongswan-swanctl, strongswan-mod-aes, strongswan-mod-sha1 +19 more</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-32">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-42">Show commands</button></td>
         </tr>
         <tr>
           <td><code>vpn-nordvpn-openvpn</code></td>
@@ -1053,7 +1183,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>Tested on hardware 2026-10-08 (COVR-X1860 A1, OpenWrt 25.12.5): OpenVPN UDP to a DE server with service credentials from the access token, exit verified.</small></td>
           <td>none</td>
           <td><small>openvpn-openssl</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-33">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-43">Show commands</button></td>
         </tr>
         <tr>
           <td><code>vpn-openvpn</code></td>
@@ -1077,7 +1207,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge untested">untested</span><br><small>Recipe validated manually on GL-MT3000 / OpenWrt 25.12.5 (recipes/glinet/mt3000/notes.md) — provider op-path not yet exercised on hardware</small></td>
           <td>none</td>
           <td><small>openvpn-openssl</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-36">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-46">Show commands</button></td>
         </tr>
         <tr>
           <td><code>vpn-surfshark</code></td>
@@ -1093,7 +1223,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>D-Link COVR-X1860 A1</small></td>
           <td>none</td>
           <td><small>kmod-wireguard, wireguard-tools, luci-proto-wireguard</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-38">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-48">Show commands</button></td>
         </tr>
         <tr>
           <td><code>wireguard-server</code></td>
@@ -1101,7 +1231,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>ops characterization + transport parity</small></td>
           <td>none</td>
           <td><small>kmod-wireguard, wireguard-tools, luci-proto-wireguard, qrencode</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-39">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-49">Show commands</button></td>
         </tr>
   </tbody>
 </table>
@@ -1125,7 +1255,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
 
 <footer>
   Generated from <a href="https://github.com/amperstrand/conwrt/tree/master/models">models/*.json</a> — the authoritative single source of truth.<br>
-  Last update: 2026-10-23 18:11 UTC · <a href="wizard.html">Deployment Wizard</a> · <a href="https://github.com/amperstrand/conwrt">GitHub</a>
+  Last update: 2026-12-11 16:09 UTC · <a href="wizard.html">Deployment Wizard</a> · <a href="https://github.com/amperstrand/conwrt">GitHub</a>
 </footer>
 
 <div class="cmd-source" id="cmd-0"># --- AdGuard Home ---
@@ -1142,18 +1272,6 @@ uci add_list dhcp.@dnsmasq[0].server=&#x27;127.0.0.1#5353&#x27;
 uci commit dhcp
 /etc/init.d/dnsmasq restart
 echo &quot;AdGuard Home configured: DNS on port 5353, web UI at 0.0.0.0:3000&quot;</div>
-<div class="cmd-source" id="cmd-1"># --- AP Nostr identity ---
-mkdir -p /etc/tollgate
-[ -f /etc/tollgate/ap-nsec ] || printf &#x27;%s\n&#x27; &#x27;nsec1z7cthppjqdq6qdthqsmp8cjv74cfqac9lala98q0sh4cxrraqsvsc4xgza&#x27; &gt; /etc/tollgate/ap-nsec
-[ -f /etc/tollgate/ap-nsec ] || chmod 600 /etc/tollgate/ap-nsec
-[ -f /etc/tollgate/ap-npub ] || printf &#x27;%s\n&#x27; &#x27;npub1q2uxndg07hxk8qsggqxeggzvh7duk8t4cewsnaajhg4xrpqmr55szz646fz&#x27; &gt; /etc/tollgate/ap-npub
-[ -f /etc/tollgate/ap-npub ] || chmod 644 /etc/tollgate/ap-npub
-
-# --- Set nas_identifier on all wifi-iface sections ---
-for _s in $(uci show wireless 2&gt;/dev/null | grep &#x27;=wifi-iface&#x27; | cut -d. -f2 | cut -d= -f1); do uci set wireless.$_s.nas_identifier=&#x27;npub1q2uxndg07hxk8qsggqxeggzvh7duk8t4cewsnaajhg4xrpqmr55szz646fz&#x27;; done
-uci commit wireless
-wifi reload 2&gt;/dev/null || true
-echo &quot;AP Nostr identity configured: npub=npub1q2uxndg07hxk8qsggqx...&quot;</div>
 <div class="cmd-source" id="cmd-2"># --- Auto-SQM ---
 
 touch /etc/config/auto_sqm
@@ -1365,7 +1483,7 @@ i=0; while [ $i -lt 30 ]; do if wg show wg0 2&gt;/dev/null | grep -q &#x27;lates
 # Admin: http://router/ (uhttpd port 80)
 # Portal: served by NDS on port 2050
 # rpcd plugin bridges ubus → tollgate CLI</div>
-<div class="cmd-source" id="cmd-5"># --- DNS-over-HTTPS (cloudflare) ---
+<div class="cmd-source" id="cmd-6"># --- DNS-over-HTTPS (cloudflare) ---
 uci -q delete https-dns-proxy &gt;/dev/null 2&gt;&amp;1 || true
 
 uci set https-dns-proxy.main=https_dns_proxy
@@ -1384,7 +1502,7 @@ uci add_list dhcp.@dnsmasq[0].server=&#x27;127.0.0.1#5053&#x27;
 uci commit dhcp
 /etc/init.d/dnsmasq restart
 echo &quot;DoH configured: cloudflare on port 5053&quot;</div>
-<div class="cmd-source" id="cmd-6">mkdir -p /etc/fips
+<div class="cmd-source" id="cmd-7">mkdir -p /etc/fips
 echo &#x27;node:&#x27; &gt; /etc/fips/fips.yaml
 echo &#x27;  identity:&#x27; &gt;&gt; /etc/fips/fips.yaml
 echo &#x27;    persistent: true&#x27; &gt;&gt; /etc/fips/fips.yaml
@@ -1437,12 +1555,14 @@ echo &#x27;}&#x27; &gt;&gt; /etc/init.d/fips
 chmod +x /etc/init.d/fips
 /etc/init.d/fips enable
 echo &#x27;FIPS Bluetooth RFCOMM configured (client, channel 1, 0 peer(s))&#x27;</div>
-<div class="cmd-source" id="cmd-7"># --- Guest WiFi: &#x27;Guest&#x27; ---
+<div class="cmd-source" id="cmd-9"># --- Guest WiFi: &#x27;Guest&#x27; ---
 _lan_ip=$(uci get network.lan.ipaddr 2&gt;/dev/null || echo &#x27;192.168.1.1&#x27;)
 _guest_o3=$(echo &quot;$_lan_ip&quot; | cut -d. -f3)
 _guest_o3=$((_guest_o3 + 1))
 [ &quot;$_guest_o3&quot; -gt 255 ] &amp;&amp; _guest_o3=0
 _guest_prefix=$(echo &quot;$_lan_ip&quot; | cut -d. -f1-2).$_guest_o3
+
+_radio=&quot;&quot;; for _r in radio0 radio1 radio2 radio3; do _b=$(uci get wireless.${_r}.band 2&gt;/dev/null || true); if [ &quot;$_b&quot; = &quot;2g&quot; ]; then _radio=$_r; break; fi; done; if [ -z &quot;$_radio&quot; ]; then echo &#x27;guest-wifi: no 2g radio found — aborting before any config changes&#x27; &gt;&amp;2; exit 1; fi
 
 uci set network.guest=interface
 uci set network.guest.ipaddr=&quot;$_guest_prefix.1&quot;
@@ -1481,21 +1601,33 @@ uci set firewall.guest_dhcp.target=&#x27;ACCEPT&#x27;
 uci commit firewall
 
 while uci show wireless 2&gt;/dev/null | grep -q &quot;network=&#x27;guest&#x27;&quot;; do _s=$(uci show wireless 2&gt;/dev/null | grep &quot;network=&#x27;guest&#x27;&quot; | head -1 | cut -d. -f2 | cut -d= -f1); uci delete &quot;wireless.$_s&quot; 2&gt;/dev/null; done; true
-_radio=&quot;&quot;; for _r in radio0 radio1 radio2 radio3; do _b=$(uci get wireless.${_r}.band 2&gt;/dev/null); if [ &quot;$_b&quot; = &quot;2g&quot; ]; then _radio=$_r; break; fi; done; if [ -n &quot;$_radio&quot; ]; then uci set wireless.guest_ap=wifi-iface; uci set wireless.guest_ap.device=$_radio; uci set wireless.guest_ap.mode=ap; uci set wireless.guest_ap.ssid=&#x27;Guest&#x27;; uci set wireless.guest_ap.encryption=psk2; uci set wireless.guest_ap.network=guest; uci set wireless.guest_ap.isolate=1; fi
+uci set wireless.guest_ap=wifi-iface; uci set wireless.guest_ap.device=$_radio; uci set wireless.guest_ap.mode=ap; uci set wireless.guest_ap.ssid=&#x27;Guest&#x27;; uci set wireless.guest_ap.encryption=psk2; uci set wireless.guest_ap.network=guest; uci set wireless.guest_ap.isolate=1
 uci commit wireless
 
 /etc/init.d/network restart
 /etc/init.d/firewall restart
 echo &quot;Guest WiFi configured: SSID=&#x27;Guest&#x27; network=guest isolated=1&quot;</div>
-<div class="cmd-source" id="cmd-11"># --- mwan3 multi-WAN ---
+<div class="cmd-source" id="cmd-11"># --- IPv6 WAN (NAT66/ULA stable LAN) ---
+uci set network.wan6=interface
+uci set network.wan6.proto=&#x27;dhcpv6&#x27;
+uci set network.wan6.device=&#x27;@wan&#x27;
+uci set network.wan6.reqprefix=&#x27;auto&#x27;
+ula=$(uci -q get network.globals.ula_prefix) || ula=&#x27;&#x27;; [ -n &quot;$ula&quot; ] || { mac=$(cat /sys/class/net/eth0/address); m1=$(echo $mac | cut -d: -f1); m2=$(echo $mac | cut -d: -f2); m3=$(echo $mac | cut -d: -f3); m4=$(echo $mac | cut -d: -f4); m5=$(echo $mac | cut -d: -f5); uci set network.globals.ula_prefix=&quot;fd$(printf %02x $((0x$m1 ^ 2))):${m2}ff:fe${m3}:${m4}${m5}::/64&quot;; }
+uci set network.lan.ip6assign=&#x27;64&#x27;
+z=$(uci show firewall | grep &quot;=zone&quot; | grep &quot;name=&#x27;wan&#x27;&quot; | cut -d. -f2 | cut -d= -f1); [ -z &quot;$z&quot; ] || uci set firewall.$z.masq6=&#x27;1&#x27;
+uci commit network
+uci commit firewall
+/etc/init.d/network reload
+/etc/init.d/firewall reload</div>
+<div class="cmd-source" id="cmd-15"># --- mwan3 multi-WAN ---
 uci -q delete mwan3 &gt;/dev/null 2&gt;&amp;1 || true
 
 uci set mwan3.wan=interface
 uci set mwan3.wan.enabled=&#x27;1&#x27;
-list track_ip &#x27;1.0.0.1&#x27;
-list track_ip &#x27;1.1.1.1&#x27;
-list track_ip &#x27;8.8.8.8&#x27;
-list track_ip &#x27;8.8.4.4&#x27;
+uci add_list mwan3.wan.track_ip=&#x27;1.0.0.1&#x27;
+uci add_list mwan3.wan.track_ip=&#x27;1.1.1.1&#x27;
+uci add_list mwan3.wan.track_ip=&#x27;8.8.8.8&#x27;
+uci add_list mwan3.wan.track_ip=&#x27;8.8.4.4&#x27;
 uci set mwan3.wan.family=&#x27;ipv4&#x27;
 uci set mwan3.wan.reliability=&#x27;1&#x27;
 uci set mwan3.wan.count=&#x27;1&#x27;
@@ -1506,10 +1638,10 @@ uci set mwan3.wan.up=&#x27;8&#x27;
 
 uci set mwan3.usbwan=interface
 uci set mwan3.usbwan.enabled=&#x27;1&#x27;
-list track_ip &#x27;1.0.0.1&#x27;
-list track_ip &#x27;1.1.1.1&#x27;
-list track_ip &#x27;8.8.8.8&#x27;
-list track_ip &#x27;8.8.4.4&#x27;
+uci add_list mwan3.usbwan.track_ip=&#x27;1.0.0.1&#x27;
+uci add_list mwan3.usbwan.track_ip=&#x27;1.1.1.1&#x27;
+uci add_list mwan3.usbwan.track_ip=&#x27;8.8.8.8&#x27;
+uci add_list mwan3.usbwan.track_ip=&#x27;8.8.4.4&#x27;
 uci set mwan3.usbwan.family=&#x27;ipv4&#x27;
 uci set mwan3.usbwan.reliability=&#x27;1&#x27;
 uci set mwan3.usbwan.count=&#x27;1&#x27;
@@ -1545,7 +1677,14 @@ uci set mwan3.https_rule.use_policy=&#x27;wan_policy&#x27;
 uci commit mwan3
 /etc/init.d/mwan3 restart
 echo &quot;mwan3 configured: wan (primary) + usbwan (failover)&quot;</div>
-<div class="cmd-source" id="cmd-12"># --- nodns DNS bridge: local zone cache via dnsmasq ---
+<div class="cmd-source" id="cmd-16"># --- net-roles: uplinks=none serve_eth=True serve_wifi=True mgmt_vlan=off ---
+# --- net-roles: readbacks (gate the commits — staged values are visible to uci get) ---
+uci commit network
+uci commit firewall
+
+/etc/init.d/network reload
+echo &quot;net-roles applied: uplinks=0 serve_eth=True serve_wifi=True mgmt=lan&quot;</div>
+<div class="cmd-source" id="cmd-17"># --- nodns DNS bridge: local zone cache via dnsmasq ---
 mkdir -p /etc/dnsmasq.d
 touch /etc/dnsmasq.d/nodns.hosts
 
@@ -1620,7 +1759,8 @@ uci commit dhcp
 /etc/init.d/nodns-bridge enable
 /etc/init.d/nodns-bridge start
 echo &quot;nodns bridge configured: zone=nodns.shop interval=300s url=https://nodns.shop&quot;</div>
-<div class="cmd-source" id="cmd-13"># --- OpenClash transparent proxy ---
+<div class="cmd-source" id="cmd-18"># --- OpenClash transparent proxy ---
+if [ -n &quot;$(opkg list-installed luci-app-openclash 2&gt;/dev/null)&quot; ]; then echo &#x27;openclash: luci-app-openclash already installed&#x27;; elif [ -n &quot;$(opkg list luci-app-openclash 2&gt;/dev/null)&quot; ]; then opkg update &gt;/dev/null 2&gt;&amp;1; opkg install luci-app-openclash; else echo &#x27;PRECONDITION-FAIL (#59): luci-app-openclash ships from the third-party vernesong feed (github.com/vernesong/OpenClash), not the official OpenWrt package feeds - bake it into the image (packages_via=image) or configure the feed first; refusing before any configuration is touched&#x27;; exit 1; fi
 mkdir -p /etc/openclash/config
 uci -q revert openclash 2&gt;/dev/null || true
 uci set openclash.config.enable=&#x27;1&#x27;
@@ -1634,7 +1774,7 @@ uci commit openclash
 /etc/init.d/openclash enable
 echo &quot;OpenClash configured: Meta core, ss proxy&quot;
 echo &quot;Post-flash: import your subscription config via the LuCI web UI&quot;</div>
-<div class="cmd-source" id="cmd-14"># --- openperf-client: WiFi Performance Test Client ---
+<div class="cmd-source" id="cmd-19"># --- openperf-client: WiFi Performance Test Client ---
 
 # Create directories
 mkdir -p /root/openperf/init.d
@@ -1680,7 +1820,7 @@ uci commit wireless
 
 # NOTE: Python files must be pushed to /root/openperf/ via install-openperf.sh.
 # The autostart loop will wait for AP discovery via default gateway.</div>
-<div class="cmd-source" id="cmd-15"># --- openperf-server: Open WiFi Performance Testing ---
+<div class="cmd-source" id="cmd-20"># --- openperf-server: Open WiFi Performance Testing ---
 
 # Create directories
 mkdir -p /root/openperf/init.d
@@ -1726,7 +1866,7 @@ uci commit wireless
 # NOTE: Python files (server.py, protocol.py, radio_hal.py, radio_hal_iw.py)
 # must be pushed to /root/openperf/ via install-openperf.sh or SCP.
 # The service will fail to start until files are present, but procd will respawn.</div>
-<div class="cmd-source" id="cmd-16"># --- pbr (nftables-native policy routing) ---
+<div class="cmd-source" id="cmd-22"># --- pbr (nftables-native policy routing) ---
 uci set pbr.config=pbr
 uci set pbr.config.enabled=&#x27;1&#x27;
 uci set pbr.config.verbosity=&#x27;2&#x27;
@@ -1742,7 +1882,7 @@ uci commit pbr
 /etc/init.d/pbr restart
 echo &quot;pbr configured. Verify with: nft list table inet pbr 2&gt;/dev/null&quot;
 echo &quot;Check status: /etc/init.d/pbr status&quot;</div>
-<div class="cmd-source" id="cmd-17"># --- rescue-watchdog (reboot if 192.168.1.254 unreachable 3x1min) ---
+<div class="cmd-source" id="cmd-25"># --- rescue-watchdog (watch target 192.168.1.254, 3x1min trigger) ---
 cat &gt; /etc/init.d/rescue-watchdog &lt;&lt; &#x27;WD_EOF&#x27;
 #!/bin/sh /etc/rc.common
 
@@ -1760,7 +1900,7 @@ start_service() {
 WD_EOF
 chmod +x /etc/init.d/rescue-watchdog
 
-/usr/bin/rescue-watchdog-loop &lt;&lt; &#x27;WDL_EOF&#x27;
+cat &gt; /usr/bin/rescue-watchdog-loop &lt;&lt; &#x27;WDL_EOF&#x27;
 #!/bin/sh
 TARGET=&quot;${WATCHDOG_TARGET:-192.168.1.254}&quot;
 GRACE=600
@@ -1787,7 +1927,7 @@ chmod +x /usr/bin/rescue-watchdog-loop
 
 /etc/init.d/rescue-watchdog enable
 /etc/init.d/rescue-watchdog restart</div>
-<div class="cmd-source" id="cmd-18"># --- SQM Smart Queue Management ---
+<div class="cmd-source" id="cmd-26"># --- SQM Smart Queue Management ---
 for _s in $(uci -q show sqm 2&gt;/dev/null | grep &#x27;=queue&#x27; | cut -d. -f2 | cut -d= -f1); do uci -q delete sqm.$_s; done; true
 
 _sqm_dev=$(uci get network.wan.device 2&gt;/dev/null); if [ -z &quot;$_sqm_dev&quot; ] || ! ip addr show &quot;$_sqm_dev&quot; 2&gt;/dev/null | grep -q &quot;inet &quot;; then _sqm_dev=$(ip route show default 0.0.0.0/0 2&gt;/dev/null | awk &#x27;{print $5}&#x27; | head -1); fi; if [ -z &quot;$_sqm_dev&quot; ]; then _sqm_dev=wan; fi
@@ -1808,7 +1948,7 @@ uci commit sqm
 /etc/init.d/sqm enable
 /etc/init.d/sqm restart
 echo &quot;SQM configured: 10000/5000 kbit/s (cake) on $_sqm_dev&quot;</div>
-<div class="cmd-source" id="cmd-19"># --- SSH hardening ---
+<div class="cmd-source" id="cmd-27"># --- SSH hardening ---
 uci set dropbear.@dropbear[0].PasswordAuth=&#x27;off&#x27;
 uci set dropbear.@dropbear[0].RootPasswordAuth=&#x27;off&#x27;
 uci set dropbear.@dropbear[0].Port=&#x27;22&#x27;
@@ -1818,12 +1958,12 @@ uci set dropbear.@dropbear[0].GatewayPorts=&#x27;no&#x27;
 uci commit dropbear
 /etc/init.d/dropbear restart
 echo &quot;SSH hardened: password_auth=off idle=300s max_tries=3 port=22&quot;</div>
-<div class="cmd-source" id="cmd-20"># --- SSL: trusted HTTPS via lancert ---
+<div class="cmd-source" id="cmd-28"># --- SSL: trusted HTTPS via lancert ---
 # -- uhttpd HTTPS (admin interface) --
 if [ -f /etc/tollgate/ssl/server.crt ] &amp;&amp; [ -f /etc/tollgate/ssl/server.key ]; then (uci -q revert uhttpd 2&gt;/dev/null || true) &amp;&amp; uci set uhttpd.main.cert=&#x27;/etc/tollgate/ssl/server.crt&#x27; &amp;&amp; uci set uhttpd.main.key=&#x27;/etc/tollgate/ssl/server.key&#x27; &amp;&amp; (uci -q delete uhttpd.main.listen_https || true) &amp;&amp; uci add_list uhttpd.main.listen_https=&#x27;0.0.0.0:443&#x27; &amp;&amp; uci add_list uhttpd.main.listen_https=&#x27;[::]:443&#x27; &amp;&amp; uci commit uhttpd &amp;&amp; uci -q get uhttpd.main.listen_https | grep -q &#x27;0.0.0.0:443&#x27; &amp;&amp; /etc/init.d/uhttpd restart &amp;&amp; echo &#x27;ssl: uhttpd HTTPS wired on :443&#x27;; else echo &#x27;ssl: /etc/tollgate/ssl certs not present yet — skipping uhttpd HTTPS wiring (deploy certs, then re-run)&#x27; &gt;&amp;2; fi
 # -- Allow port 443 through nodogsplash --
 if uci -q show nodogsplash &gt;/dev/null 2&gt;&amp;1; then (uci -q revert nodogsplash 2&gt;/dev/null || true) &amp;&amp; (uci -q del_list nodogsplash.@nodogsplash[0].users_to_router=&#x27;allow tcp port 443&#x27; || true) &amp;&amp; uci add_list nodogsplash.@nodogsplash[0].users_to_router=&#x27;allow tcp port 443&#x27; &amp;&amp; uci commit nodogsplash &amp;&amp; uci -q get nodogsplash.@nodogsplash[0].users_to_router | grep -q &#x27;allow tcp port 443&#x27; &amp;&amp; /etc/init.d/nodogsplash restart &amp;&amp; echo &#x27;ssl: nodogsplash allows tcp/443 to the router&#x27;; fi</div>
-<div class="cmd-source" id="cmd-21"># --- USB tethering (auto-detect) ---
+<div class="cmd-source" id="cmd-29"># --- USB tethering (auto-detect) ---
 /usr/sbin/usbmuxd -v -U -f &gt;/dev/null 2&gt;&amp;1 &amp;
 USB_DEV=&quot;&quot;
 for _ in $(seq 1 45); do
@@ -1916,7 +2056,7 @@ done
 logger -t usb-tether &quot;ADB tethering gave up after $attempt attempts&quot;
 ) &amp;
 HOTPLUG_EOF</div>
-<div class="cmd-source" id="cmd-22"># --- Android USB tethering (manual) ---
+<div class="cmd-source" id="cmd-30"># --- Android USB tethering (manual) ---
 USB_DEV=&quot;&quot;
 for _ in $(seq 1 45); do
 for dev in /sys/class/net/*; do
@@ -1951,7 +2091,7 @@ echo &quot;USB tethering enabled on $USB_DEV -&gt; usbwan&quot;
 else
 echo &quot;USB tethering: no USB network device found, skipping&quot; &gt;&amp;2
 fi</div>
-<div class="cmd-source" id="cmd-23"># --- Android USB tethering (ADB auto-enable) ---
+<div class="cmd-source" id="cmd-31"># --- Android USB tethering (ADB auto-enable) ---
 USB_DEV=&quot;&quot;
 for _ in $(seq 1 45); do
 for dev in /sys/class/net/*; do
@@ -2038,7 +2178,7 @@ done
 logger -t usb-tether &quot;ADB tethering gave up after $attempt attempts&quot;
 ) &amp;
 HOTPLUG_EOF</div>
-<div class="cmd-source" id="cmd-24"># --- iPhone USB tethering ---
+<div class="cmd-source" id="cmd-32"># --- iPhone USB tethering ---
 /usr/sbin/usbmuxd -v -U -f &gt;/dev/null 2&gt;&amp;1 &amp;
 USB_DEV=&quot;&quot;
 for _ in $(seq 1 45); do
@@ -2079,10 +2219,12 @@ echo &quot;USB tethering enabled on $USB_DEV -&gt; usbwan&quot;
 else
 echo &quot;USB tethering: no USB network device found, skipping&quot; &gt;&amp;2
 fi</div>
-<div class="cmd-source" id="cmd-25"># --- TollGate: nodogsplash captive portal ---
+<div class="cmd-source" id="cmd-33"># --- TollGate: nodogsplash captive portal ---
 uci set nodogsplash.@nodogsplash[0].enabled=&#x27;1&#x27;
 uci set nodogsplash.@nodogsplash[0].clientid=&#x27;mac&#x27;
+uci -q del_list nodogsplash.@nodogsplash[0].users_to_router=&#x27;allow tcp port 2121&#x27; 2&gt;/dev/null || true
 uci add_list nodogsplash.@nodogsplash[0].users_to_router=&#x27;allow tcp port 2121&#x27;
+uci -q del_list nodogsplash.@nodogsplash[0].users_to_router=&#x27;allow tcp port 2050&#x27; 2&gt;/dev/null || true
 uci add_list nodogsplash.@nodogsplash[0].users_to_router=&#x27;allow tcp port 2050&#x27;
 uci commit nodogsplash
 /etc/init.d/nodogsplash enable
@@ -2097,49 +2239,121 @@ logger -t tollgate-hotplug &quot;wwan up \u2014 restarting tollgate&quot;
 &#x27; &gt; /etc/hotplug.d/iface/95-tollgate-restart &amp;&amp; chmod +x /etc/hotplug.d/iface/95-tollgate-restart
 
 # --- TollGate: ipk installed separately via deploy_tollgate_post_flash() ---</div>
-<div class="cmd-source" id="cmd-26"># --- TollGate Security: RFC 1918 isolation ---
-uci set firewall.Block-LAN-To-RFC1918-10=rule
-uci set firewall.Block-LAN-To-RFC1918-10.name=&#x27;Block-LAN-To-RFC1918-10&#x27;
-uci set firewall.Block-LAN-To-RFC1918-10.src=&#x27;lan&#x27;
-uci set firewall.Block-LAN-To-RFC1918-10.dest=&#x27;wan&#x27;
-uci set firewall.Block-LAN-To-RFC1918-10.dest_ip=&#x27;10.0.0.0/8&#x27;
-uci set firewall.Block-LAN-To-RFC1918-10.proto=&#x27;all&#x27;
-uci set firewall.Block-LAN-To-RFC1918-10.family=&#x27;ipv4&#x27;
-uci set firewall.Block-LAN-To-RFC1918-10.target=&#x27;DROP&#x27;
+<div class="cmd-source" id="cmd-34"># --- cellular: WAN (wan) = modem ECM interface (dhcp from modem) ---
+uci -q revert network.wan || true
+uci set network.wan.proto=&#x27;dhcp&#x27;
+uci set network.wan.device=&#x27;usb0&#x27;
+uci set network.wan.metric=&#x27;5&#x27;
+uci commit network
+G1=&quot;$(uci -q get network.wan.proto)&quot;; G2=&quot;$(uci -q get network.wan.device)&quot;; [ &quot;$G1&quot; = dhcp ] &amp;&amp; [ &quot;$G2&quot; = usb0 ] || { echo &quot;cellular: readback FAILED (proto=$G1 device=$G2)&quot;; exit 1; }
+
+# --- cellular: modem one-shot (ECM + slot + APN; detached, idempotent) ---
+mkdir -p /usr/bin &amp;&amp; printf &#x27;%s&#x27; &#x27;\
+#!/bin/sh
+# Cellular modem bring-up (one-shot, idempotent). Validated 2026-10-24.
+# Timings: USB enum ~35-50s after CFUN; roaming registration up to ~135s.
+# NEVER substitute uqmi status calls — the uqmi hang class hangs SSH
+# sessions against this modem family; the AT port is the truth.
+MARKER=/etc/cellular-modem.done
+[ -f &quot;$MARKER&quot; ] &amp;&amp; exit 0
+(
+  N=0
+  while [ $N -lt 30 ]; do
+    for p in /dev/ttyUSB0 /dev/ttyUSB1 /dev/ttyUSB2 /dev/ttyUSB3; do
+      [ -c &quot;$p&quot; ] || continue
+      f=/tmp/atdet.$$
+      cat &quot;$p&quot; &gt; &quot;$f&quot; &amp;
+      cp=$!
+      sleep 1
+      printf &#x27;\&#x27;&#x27;AT\r&#x27;\&#x27;&#x27; &gt; &quot;$p&quot;
+      sleep 2
+      kill $cp 2&gt;/dev/null
+      grep -q OK &quot;$f&quot; 2&gt;/dev/null &amp;&amp; { ATPORT=$p; rm -f &quot;$f&quot;; break; }
+      rm -f &quot;$f&quot;
+    done
+    [ -n &quot;${ATPORT:-}&quot; ] &amp;&amp; break
+    N=$((N+1)); sleep 5
+  done
+  [ -z &quot;${ATPORT:-}&quot; ] &amp;&amp; { logger -t cellular-setup &quot;no AT port&quot;; exit 1; }
+  at() { f=/tmp/atcmd.$$;
+         # watchdog-bounded read (L20/L21): never leak a reader, never block forever
+         ( stty -F $ATPORT 115200 raw -echo min 1 time 5 2&gt;/dev/null;
+           dd bs=1 count=400 &lt;$ATPORT &gt;$f 2&gt;/dev/null ) &amp; c=$!; sleep 1;
+         printf &#x27;\&#x27;&#x27;%s\r&#x27;\&#x27;&#x27; &quot;$1&quot; &gt; $ATPORT; sleep 4; kill $c 2&gt;/dev/null; wait $c 2&gt;/dev/null;
+         grep -qE &#x27;\&#x27;&#x27;^\+|^OK&#x27;\&#x27;&#x27; $f 2&gt;/dev/null; rc=$?; rm -f $f; return $rc; }
+  FAIL=0
+  # ECM mode: auto-dial + DHCP inside the modem; persists in modem NVM.
+  at &#x27;\&#x27;&#x27;AT+QCFG=&quot;usbnet&quot;,1&#x27;\&#x27;&#x27; || { logger -t cellular-setup &quot;usbnet set failed&quot;; FAIL=1; }
+  # SIM slot: dual-slot modems must point at the card with the profile.
+  if [ -n &quot;&quot; ]; then at &quot;AT+QUIMSLOT=&quot; || { logger -t cellular-setup &quot;slot set failed&quot;; FAIL=1; }; fi
+  # APN on cid 1 (matches the modem auto-dial in ECM mode).
+  at &#x27;\&#x27;&#x27;AT+CGDCONT=1,&quot;IPV4V6&quot;,&quot;&quot;&#x27;\&#x27;&#x27; || { logger -t cellular-setup &quot;apn set failed&quot;; FAIL=1; }
+  # Reset applies mode+slot; USB re-enumerates (~40s); registration &lt;=135s.
+  at &#x27;\&#x27;&#x27;AT+CFUN=1,1&#x27;\&#x27;&#x27; || { logger -t cellular-setup &quot;cfun reset failed&quot;; FAIL=1; }
+  sleep 45
+  ifup wan 2&gt;/dev/null
+  # Marker only on full success — a failed setup must retry on next boot.
+  if [ &quot;$FAIL&quot; = 0 ]; then
+    touch &quot;$MARKER&quot;
+    logger -t cellular-setup &quot;modem setup complete (at=$ATPORT)&quot;
+  else
+    logger -t cellular-setup &quot;modem setup FAILED — will retry on next boot&quot;
+  fi
+) &amp;
+exit 0
+&#x27; &gt; /usr/bin/cellular-setup &amp;&amp; chmod +x /usr/bin/cellular-setup &amp;&amp; ( /usr/bin/cellular-setup || true )
+
+# --- cellular: hotplug re-up (usb0 ifup -&gt; wan) ---
+mkdir -p /etc/hotplug.d/iface &amp;&amp; printf &#x27;%s&#x27; &#x27;#!/bin/sh
+[ &quot;$ACTION&quot; = ifup ] || exit 0
+[ &quot;$INTERFACE&quot; = &quot;usb0&quot; ] || exit 0
+ifup wan 2&gt;/dev/null
+&#x27; &gt; /etc/hotplug.d/iface/96-cellular-up &amp;&amp; chmod +x /etc/hotplug.d/iface/96-cellular-up
+/etc/init.d/network reload</div>
+<div class="cmd-source" id="cmd-35"># --- TollGate Security: RFC 1918 isolation ---
+uci set firewall.Block_LAN_To_RFC1918_10=rule
+uci set firewall.Block_LAN_To_RFC1918_10.name=&#x27;Block-LAN-To-RFC1918-10&#x27;
+uci set firewall.Block_LAN_To_RFC1918_10.src=&#x27;lan&#x27;
+uci set firewall.Block_LAN_To_RFC1918_10.dest=&#x27;wan&#x27;
+uci set firewall.Block_LAN_To_RFC1918_10.dest_ip=&#x27;10.0.0.0/8&#x27;
+uci set firewall.Block_LAN_To_RFC1918_10.proto=&#x27;all&#x27;
+uci set firewall.Block_LAN_To_RFC1918_10.family=&#x27;ipv4&#x27;
+uci set firewall.Block_LAN_To_RFC1918_10.target=&#x27;DROP&#x27;
 #   Block-LAN-To-RFC1918-10: RFC 1918 private (class A)
-uci set firewall.Block-LAN-To-RFC1918-172=rule
-uci set firewall.Block-LAN-To-RFC1918-172.name=&#x27;Block-LAN-To-RFC1918-172&#x27;
-uci set firewall.Block-LAN-To-RFC1918-172.src=&#x27;lan&#x27;
-uci set firewall.Block-LAN-To-RFC1918-172.dest=&#x27;wan&#x27;
-uci set firewall.Block-LAN-To-RFC1918-172.dest_ip=&#x27;172.16.0.0/12&#x27;
-uci set firewall.Block-LAN-To-RFC1918-172.proto=&#x27;all&#x27;
-uci set firewall.Block-LAN-To-RFC1918-172.family=&#x27;ipv4&#x27;
-uci set firewall.Block-LAN-To-RFC1918-172.target=&#x27;DROP&#x27;
+uci set firewall.Block_LAN_To_RFC1918_172=rule
+uci set firewall.Block_LAN_To_RFC1918_172.name=&#x27;Block-LAN-To-RFC1918-172&#x27;
+uci set firewall.Block_LAN_To_RFC1918_172.src=&#x27;lan&#x27;
+uci set firewall.Block_LAN_To_RFC1918_172.dest=&#x27;wan&#x27;
+uci set firewall.Block_LAN_To_RFC1918_172.dest_ip=&#x27;172.16.0.0/12&#x27;
+uci set firewall.Block_LAN_To_RFC1918_172.proto=&#x27;all&#x27;
+uci set firewall.Block_LAN_To_RFC1918_172.family=&#x27;ipv4&#x27;
+uci set firewall.Block_LAN_To_RFC1918_172.target=&#x27;DROP&#x27;
 #   Block-LAN-To-RFC1918-172: RFC 1918 private (class B)
-uci set firewall.Block-LAN-To-RFC1918-192=rule
-uci set firewall.Block-LAN-To-RFC1918-192.name=&#x27;Block-LAN-To-RFC1918-192&#x27;
-uci set firewall.Block-LAN-To-RFC1918-192.src=&#x27;lan&#x27;
-uci set firewall.Block-LAN-To-RFC1918-192.dest=&#x27;wan&#x27;
-uci set firewall.Block-LAN-To-RFC1918-192.dest_ip=&#x27;192.168.0.0/16&#x27;
-uci set firewall.Block-LAN-To-RFC1918-192.proto=&#x27;all&#x27;
-uci set firewall.Block-LAN-To-RFC1918-192.family=&#x27;ipv4&#x27;
-uci set firewall.Block-LAN-To-RFC1918-192.target=&#x27;DROP&#x27;
+uci set firewall.Block_LAN_To_RFC1918_192=rule
+uci set firewall.Block_LAN_To_RFC1918_192.name=&#x27;Block-LAN-To-RFC1918-192&#x27;
+uci set firewall.Block_LAN_To_RFC1918_192.src=&#x27;lan&#x27;
+uci set firewall.Block_LAN_To_RFC1918_192.dest=&#x27;wan&#x27;
+uci set firewall.Block_LAN_To_RFC1918_192.dest_ip=&#x27;192.168.0.0/16&#x27;
+uci set firewall.Block_LAN_To_RFC1918_192.proto=&#x27;all&#x27;
+uci set firewall.Block_LAN_To_RFC1918_192.family=&#x27;ipv4&#x27;
+uci set firewall.Block_LAN_To_RFC1918_192.target=&#x27;DROP&#x27;
 #   Block-LAN-To-RFC1918-192: RFC 1918 private (class C — ISP router LAN)
-uci set firewall.Block-LAN-To-RFC1918-LL=rule
-uci set firewall.Block-LAN-To-RFC1918-LL.name=&#x27;Block-LAN-To-RFC1918-LL&#x27;
-uci set firewall.Block-LAN-To-RFC1918-LL.src=&#x27;lan&#x27;
-uci set firewall.Block-LAN-To-RFC1918-LL.dest=&#x27;wan&#x27;
-uci set firewall.Block-LAN-To-RFC1918-LL.dest_ip=&#x27;169.254.0.0/16&#x27;
-uci set firewall.Block-LAN-To-RFC1918-LL.proto=&#x27;all&#x27;
-uci set firewall.Block-LAN-To-RFC1918-LL.family=&#x27;ipv4&#x27;
-uci set firewall.Block-LAN-To-RFC1918-LL.target=&#x27;DROP&#x27;
+uci set firewall.Block_LAN_To_RFC1918_LL=rule
+uci set firewall.Block_LAN_To_RFC1918_LL.name=&#x27;Block-LAN-To-RFC1918-LL&#x27;
+uci set firewall.Block_LAN_To_RFC1918_LL.src=&#x27;lan&#x27;
+uci set firewall.Block_LAN_To_RFC1918_LL.dest=&#x27;wan&#x27;
+uci set firewall.Block_LAN_To_RFC1918_LL.dest_ip=&#x27;169.254.0.0/16&#x27;
+uci set firewall.Block_LAN_To_RFC1918_LL.proto=&#x27;all&#x27;
+uci set firewall.Block_LAN_To_RFC1918_LL.family=&#x27;ipv4&#x27;
+uci set firewall.Block_LAN_To_RFC1918_LL.target=&#x27;DROP&#x27;
 #   Block-LAN-To-RFC1918-LL: RFC 3927 link-local (mDNS, SSDP)
 uci commit firewall
+/etc/init.d/firewall restart
 # --- WiFi client isolation ---
-uci set wireless.default_radio0.isolate=&#x27;1&#x27;
-uci set wireless.default_radio1.isolate=&#x27;1&#x27;
-uci commit wireless</div>
-<div class="cmd-source" id="cmd-27"># --- Travelmate travel router ---
+for _s in $(uci show wireless 2&gt;/dev/null | grep &#x27;=wifi-iface&#x27; | cut -d. -f2 | cut -d= -f1); do uci set wireless.$_s.isolate=&#x27;1&#x27;; done; true
+uci commit wireless
+wifi reload</div>
+<div class="cmd-source" id="cmd-36"># --- Travelmate travel router ---
 uci set travelmate.global.trm_enabled=&#x27;1&#x27;
 uci set travelmate.global.trm_automatic=&#x27;1&#x27;
 uci set travelmate.global.trm_captive=&#x27;1&#x27;
@@ -2150,42 +2364,31 @@ uci commit travelmate
 /etc/init.d/travelmate enable
 /etc/init.d/travelmate restart
 echo &quot;Travelmate configured: auto-connect on radio0&quot;</div>
-<div class="cmd-source" id="cmd-30"># --- VPN Node: Nostr listing publisher ---
-cat &gt; /etc/vpn-listing.sh &lt;&lt; &#x27;SCRIPT&#x27;
-#!/bin/sh
-# Publish Europa listing on first boot
-NSEC_FILE=&quot;/etc/vpn-node/nsec&quot;
-WG_PUBKEY=$(wg show wg0 public-key 2&gt;/dev/null)
-if [ -z &quot;$WG_PUBKEY&quot; ] || [ ! -f &quot;$NSEC_FILE&quot; ]; then
-    echo &quot;vpn-listing: missing wg0 pubkey or nsec, skipping&quot; &gt;&amp;2
-    exit 0
-fi
-NSEC=$(cat &quot;$NSEC_FILE&quot;)
-/usr/bin/nak event \
-    -k 30402 \
-    --sec &quot;$NSEC&quot; \
-    -d &quot;vpn-1792779072&quot; \
-    -t &quot;t=vpn-service&quot; \
-    -t &quot;t=wireguard&quot; \
-    -t &quot;protocol=wireguard&quot; \
-    -t &quot;region=US&quot; \
-    -t &quot;price=50sat/hour&quot; \
-    -c &#x27;{&quot;type&quot;:&quot;vpn-service&quot;,&quot;name&quot;:&quot;VPN Node&quot;,&quot;endpoint&quot;:&quot;:51820&quot;,&quot;protocols&quot;:[&quot;wireguard&quot;],&quot;prices&quot;:[{&quot;amount&quot;:50,&quot;currency&quot;:&quot;sat&quot;,&quot;unit&quot;:&quot;hour&quot;}],&quot;policies&quot;:[&quot;no-logs&quot;],&quot;content&quot;:&quot;VPN node. WireGuard. No logs.&quot;}&#x27; \
-    wss://relay.damus.io wss://relay.cashu.email 2&gt;&amp;1
-echo &quot;vpn-listing: published&quot;
-SCRIPT
-chmod +x /etc/vpn-listing.sh
+<div class="cmd-source" id="cmd-37"># --- usteer: 802.11k/v steering on lan ---
+command -v usteerd &gt;/dev/null 2&gt;&amp;1 || { echo &#x27;usteer: package not installed - aborting before any config changes&#x27; &gt;&amp;2; exit 1; }
+_ok=0; for _o in $(ubus list &#x27;hostapd.*&#x27; 2&gt;/dev/null); do _v=$(ubus -v list &quot;$_o&quot; 2&gt;/dev/null); case &quot;$_v&quot; in *rrm_nr_get_own*:*bss_transition_request*) _ok=1;; esac; done; if [ &quot;$_ok&quot; -ne 1 ]; then echo &#x27;usteer: no AP with 802.11k/v support found (no hostapd.* object on ubus lists both rrm_nr_get_own and bss_transition_request) - a full wpad and a running AP with 802.11k/v are required; aborting before any config changes&#x27; &gt;&amp;2; exit 1; fi
+_bad=&quot;&quot;; for _n in lan; do ifstatus &quot;$_n&quot; &gt;/dev/null 2&gt;&amp;1 || _bad=&quot;$_bad $_n&quot;; done; if [ -n &quot;$_bad&quot; ]; then echo &quot;usteer: unknown network$_bad - aborting before any config changes&quot; &gt;&amp;2; exit 1; fi
 
-mkdir -p /etc/vpn-node
-echo &#x27;&#x27; &gt; /etc/vpn-node/nsec
-chmod 600 /etc/vpn-node/nsec
+for _s in $(uci -q show usteer 2&gt;/dev/null | grep &#x27;=usteer&#x27; | cut -d. -f2 | cut -d= -f1); do uci -q delete &quot;usteer.$_s&quot;; done; true
+uci set usteer.main=usteer
+uci set usteer.main.network=&#x27;lan&#x27;
+uci set usteer.main.syslog=&#x27;1&#x27;
+uci set usteer.main.ipv6=&#x27;0&#x27;
+uci set usteer.main.local_mode=&#x27;0&#x27;
+uci set usteer.main.debug_level=&#x27;2&#x27;
+uci set usteer.main.load_kick_enabled=&#x27;0&#x27;
+uci set usteer.main.assoc_steering=&#x27;0&#x27;
+uci commit usteer
 
-( sleep 30 &amp;&amp; /etc/vpn-listing.sh &gt; /tmp/vpn-listing.log 2&gt;&amp;1 ) &amp;</div>
-<div class="cmd-source" id="cmd-31"># vpn-nordvpn: NOT CONFIGURED — set [use_cases.vpn-nordvpn] config_file (path to a WireGuard .conf) or access_token in config.toml</div>
-<div class="cmd-source" id="cmd-32"># vpn-nordvpn-ikev2: NOT CONFIGURED — set access_token in config.toml [use_cases.vpn-nordvpn-ikev2] (EAP credentials are derived from it at build time)</div>
-<div class="cmd-source" id="cmd-33"># vpn-nordvpn: openvpn technologies require access_token (service credentials are fetched from it at build time)</div>
-<div class="cmd-source" id="cmd-36"># vpn-pia-openvpn: NOT CONFIGURED — set username (p-number) and password in config.toml [use_cases.vpn-pia-openvpn]</div>
-<div class="cmd-source" id="cmd-38"># --- WireGuard VPN client ---
+/etc/init.d/usteer enable
+/etc/init.d/usteer restart
+_i=0; while [ $_i -lt 15 ]; do ubus call usteer local_info &gt;/dev/null 2&gt;&amp;1 &amp;&amp; break; sleep 1; _i=$((_i+1)); done; ubus call usteer local_info &gt;/dev/null 2&gt;&amp;1 || { echo &#x27;usteer: daemon not answering on ubus after 15s - config committed, service enabled; see logread | grep usteer&#x27; &gt;&amp;2; exit 1; }; _d=$(ifstatus lan 2&gt;/dev/null | sed -n &#x27;s/.*&quot;l3_device&quot;: *&quot;\([^&quot;]*\)&quot;.*/\1/p&#x27;); [ -n &quot;$_d&quot; ] &amp;&amp; ubus call usteer get_config 2&gt;/dev/null | grep -q &quot;$_d&quot; || { echo &quot;usteer: running config does not list $_d - see ubus call usteer get_config&quot; &gt;&amp;2; exit 1; }
+echo &quot;usteer configured: networks=&#x27;lan&#x27; ssids=all ipv6=0 local_mode=0 load_kick=0&quot;</div>
+<div class="cmd-source" id="cmd-41"># vpn-nordvpn: NOT CONFIGURED — set [use_cases.vpn-nordvpn] config_file (path to a WireGuard .conf) or access_token in config.toml</div>
+<div class="cmd-source" id="cmd-42"># vpn-nordvpn-ikev2: NOT CONFIGURED — set access_token in config.toml [use_cases.vpn-nordvpn-ikev2] (EAP credentials are derived from it at build time), or pass resolved statics (username + password + station)</div>
+<div class="cmd-source" id="cmd-43"># vpn-nordvpn: openvpn technologies require access_token (service credentials are fetched from it at build time)</div>
+<div class="cmd-source" id="cmd-46"># vpn-pia-openvpn: NOT CONFIGURED — set username (p-number) and password in config.toml [use_cases.vpn-pia-openvpn]</div>
+<div class="cmd-source" id="cmd-48"># --- WireGuard VPN client ---
 uci set network.wg0=interface
 uci set network.wg0.proto=&#x27;wireguard&#x27;
 uci set network.wg0.private_key=&#x27;generate&#x27;
@@ -2229,7 +2432,7 @@ uci commit firewall
 /etc/init.d/network restart
 echo &#x27;WireGuard client configured: :51820&#x27;
 i=0; while [ $i -lt 30 ]; do if wg show wg0 2&gt;/dev/null | grep -q &#x27;latest handshake&#x27;; then echo &#x27;WG kill-switch: tunnel verified&#x27;; exit 0; fi; sleep 1; i=$((i+1)); done; echo &#x27;WG kill-switch: tunnel failed — removing kill switch to restore WAN&#x27;; uci delete firewall.wg_client_killswitch; uci commit firewall; fw4 restart</div>
-<div class="cmd-source" id="cmd-39"># --- WireGuard VPN server ---
+<div class="cmd-source" id="cmd-49"># --- WireGuard VPN server ---
 uci set network.wg0=interface
 uci set network.wg0.proto=&#x27;wireguard&#x27;
 uci set network.wg0.private_key=&#x27;generate&#x27;

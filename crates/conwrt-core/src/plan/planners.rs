@@ -4844,7 +4844,10 @@ pub(super) fn plan_ap_nostr_id(
             ),
         },
         PlanOp::Shell {
-            command: "[ -f /etc/tollgate/ap-nsec ] || chmod 600 /etc/tollgate/ap-nsec".into(),
+            // Runs whenever the file exists, which includes right after the
+            // write above: a first apply must create the key private, not at
+            // the umask's mode.
+            command: "[ -f /etc/tollgate/ap-nsec ] && chmod 600 /etc/tollgate/ap-nsec".into(),
         },
         PlanOp::Shell {
             command: format!(
@@ -4853,7 +4856,7 @@ pub(super) fn plan_ap_nostr_id(
             ),
         },
         PlanOp::Shell {
-            command: "[ -f /etc/tollgate/ap-npub ] || chmod 644 /etc/tollgate/ap-npub".into(),
+            command: "[ -f /etc/tollgate/ap-npub ] && chmod 644 /etc/tollgate/ap-npub".into(),
         },
         PlanOp::Shell {
             command: format!(
