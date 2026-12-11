@@ -1710,3 +1710,144 @@ def test_provisioner_refuses_a_gates_script_that_does_not_prove_the_switches(pro
     assert "do NOT spend the code" in out
     assert "PHASE 5" not in out
     assert not (provisioner.shim_dir / "relay.args").exists()
+
+
+# --------------------------------------------------------------------------
+# the cold reset: a failed step inside it is NOT an observation
+#
+# Ported from PR #986's tests/test_reset_evidence.py — the part of that PR the
+# review judged worth keeping. These CHARACTERISE gate_cold_repower as it
+# stands: the gate's behaviour is not changed by this file's author, and every
+# test below passes on the unchanged gate. They are here so a later edit cannot
+# trade a failed step for a verdict: a step's exit status is authoritative, and
+# only the measured answer counts — a plausible payload from a failed command,
+# an empty reply or an error payload is no observation at all.
+# --------------------------------------------------------------------------
+ISDR_9000 = '{"channel_id": 1, "sw1": 144, "sw2": 0}\n'
+
+
+def _perfect_cycle():
+    """The stub takes the whole cycle perfectly: {} on both gone-probes, then ready forever."""
+    return "0|{}\n0|{}\n" + ("0|" + READY + "\n") * 40
+
+
+@pytest.mark.parametrize("rc", [1, 255], ids=["rc-1", "rc-255-the-ssh-failure-status"])
+def test_a_failed_probe_is_not_an_observation_even_when_its_reply_says_gone(gate_env, rc):
+    """#986 test_failed_query_is_never_an_observation: a failed command made 'empty' look like 'measured'.
+
+    This failed probe goes further and prints the no-card answer. The status decides: the card was not seen gone.
+    """
+    env, set_out, _ = gate_env
+    set_out("open.out", ISDR_9000)
+    set_out("state.seq", f"{rc}|{{}}\n" * 12)
+    r = run_gate(env, "gate_cold_repower", timeout=60)
+    assert r.returncode != 0, "a failed probe's {} was counted as the card being gone"
+    assert "not a real reset" in r.stdout and f"rc={rc} reply={{}}" in r.stdout
+    assert "card confirmed absent" not in r.stdout and "card ready again" not in r.stdout
+    assert "RECOVER: power-on re-issued" in r.stdout, "the slot must not be left off behind a failed proof"
+
+
+@pytest.mark.parametrize("reply", ["[]", "", '{"error":"timeout"}'], ids=["list", "empty-reply", "error-payload"])
+def test_a_reply_that_is_not_the_no_card_answer_is_not_the_card_gone(gate_env, reply):
+    """#986 test_non_dict_powered_off_payload_is_not_an_observation: status 0 proves nothing by itself; only the measured {} is the card gone."""
+    env, set_out, _ = gate_env
+    set_out("open.out", ISDR_9000)
+    set_out("state.seq", f"0|{reply}\n" * 12)
+    r = run_gate(env, "gate_cold_repower", timeout=60)
+    assert r.returncode != 0, f"a probe answering {reply!r} was counted as the card being gone"
+    assert "not a real reset" in r.stdout
+    assert "RECOVER: power-on re-issued" in r.stdout
+
+
+@pytest.mark.parametrize(
+    "open_reply",
+    [
+        '{"channel_id": 1, "sw1": 144, "sw2": 100}\n',  # 9000 needs BOTH bytes
+        '{"channel_id": 1, "sw1": 106, "sw2": 130}\n',  # 6A82: a plain SIM refuses the ISD-R AID
+        '{"error":"timeout"}\n',  # status 0 and an error payload
+        "\n",  # status 0 and no reply
+    ],
+    ids=["sw2-nonzero", "6a82", "error-payload", "no-reply"],
+)
+def test_a_failed_slot_identity_blocks_the_repower_however_well_the_card_would_answer(gate_env, open_reply):
+    """#986 test_failed_baseline_blocks_even_with_perfect_payload and test_error_payload_at_baseline_blocks.
+
+    The stub would take the whole cycle perfectly. The baseline did not prove an eUICC, so nothing is powered off.
+    """
+    env, set_out, stub_file = gate_env
+    set_out("open.out", open_reply)
+    set_out("state.seq", _perfect_cycle())
+    r = run_gate(env, "gate_cold_repower", timeout=60)
+    assert r.returncode != 0
+    assert "did not answer the ISD-R AID" in r.stdout
+    assert "powering OFF" not in r.stdout and "PASS" not in r.stdout
+    assert "--uim-power-off" not in stub_file("uqmi.calls").read_text()
+
+
+def test_a_refused_power_off_ends_the_cycle_with_no_further_claim(gate_env):
+    """The failed step is not stepped over: no probe is taken after it, so nothing is 'confirmed absent'."""
+    env, set_out, stub_file = gate_env
+    set_out("open.out", ISDR_9000)
+    set_out("state.seq", _perfect_cycle())
+    set_out("poweroff.rc", "1")
+    r = run_gate(env, "gate_cold_repower", timeout=60)
+    assert r.returncode != 0
+    assert "power-off refused" in r.stdout
+    assert "card confirmed absent" not in r.stdout and "card ready again" not in r.stdout
+    calls = stub_file("uqmi.calls").read_text()
+    assert "--uim-get-sim-state" not in calls and "--uim-power-on" not in calls
+
+
+def test_a_refused_power_on_is_not_read_as_the_card_back(gate_env):
+    """The stub would answer ready after the power-on. The power-on was refused: that step decides."""
+    env, set_out, _ = gate_env
+    set_out("open.out", ISDR_9000)
+    set_out("state.seq", _perfect_cycle())
+    set_out("poweron.rc", "1")
+    r = run_gate(env, "gate_cold_repower", timeout=60)
+    assert r.returncode != 0
+    assert "POWERED OFF" in r.stdout and "--uim-power-on" in r.stdout
+    assert "card ready again" not in r.stdout
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "1|\n" * 40,  # every probe after the power-on FAILS
+        '0|{"card_application_state":"absent"}\n' * 40,  # the card answers, and is not ready
+    ],
+    ids=["failed-probes", "present-not-ready"],
+)
+def test_a_failed_read_after_power_on_is_not_the_card_back(gate_env, tail):
+    """The same rule on the other end of the cycle: only a measured ready is the card back."""
+    env, set_out, _ = gate_env
+    set_out("open.out", ISDR_9000)
+    set_out("state.seq", "0|{}\n0|{}\n" + tail)
+    r = run_gate(env, "gate_cold_repower", timeout=60)
+    assert r.returncode != 0
+    assert "did not return to ready" in r.stdout
+    # slot identity's own PASS line is expected here; the cycle's verdict is not
+    assert "card ready again" not in r.stdout
+
+
+def test_provisioner_takes_the_repower_status_over_a_proof_line(provisioner):
+    """#986: the status is authoritative. A transcript that carries the proof line from an ssh that FAILED is not a reset."""
+    _green_before_repower(provisioner)
+    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    (provisioner.shim_dir / "repower.rc").write_text("255")
+    r, out = provisioner()
+    assert r.returncode != 0, "a failed ssh with the proof line in its output was read as a re-power"
+    assert "cold re-power failed" in out and "do NOT spend the code" in out
+    assert "PHASE 5" not in out
+
+
+def test_provisioner_does_not_read_a_failed_power_off_sample_as_a_reset(provisioner):
+    """The gate's own FAIL line for the power-off, with ssh's status lost (0): not a re-power."""
+    _green_before_repower(provisioner)
+    (provisioner.shim_dir / "repower.out").write_text("[gate] FAIL  uim-power-off refused\n")
+    (provisioner.shim_dir / "repower.rc").write_text("0")
+    r, out = provisioner()
+    assert r.returncode != 0
+    assert "carries no 'card ready again' proof" in out
+    assert "uim-power-off refused" in out, "the gate's reason must reach the operator"
+    assert "PHASE 5" not in out
