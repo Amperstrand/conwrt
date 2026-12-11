@@ -299,13 +299,14 @@ def _public_key_blobs(text: str) -> set[str]:
     return found
 
 
-# Key types that are a way back in from a stock OpenSSH client — the ones it
-# offers on its own (`ssh -G root@unit` → pubkeyacceptedalgorithms: ed25519,
-# the three nistp curves, rsa-sha2-256/512 over an `ssh-rsa` key). Never
-# `ssh-dss`: no OpenSSH has offered DSA by default since 7.0, and 9.8 dropped
-# it. Never an `sk-*` FIDO key: a token and a touch are part of using one.
-# (`ssh -Q` lists both anyway — it shows what a build was compiled with.)
-# Pinned to the flow step's awk by a parity test (tests/test_flows_tollgate_password.py).
+# Key types that are a way back in from a stock OpenSSH client: ed25519, the
+# three nistp curves, and RSA (an `ssh-rsa` key, signed as rsa-sha2-256/512).
+# Never `ssh-dss`: no OpenSSH has offered DSA by default since 7.0, and 9.8
+# dropped it. Never an `sk-*` FIDO key: a token and a touch are part of using
+# one. (`ssh -Q key` lists both anyway — it shows what a build was compiled
+# with, not what a login will send.) Checked against a real dropbear in
+# tests/integration/test_root_password_options_vm.py; pinned to the flow
+# step's awk by a parity test (tests/test_flows_tollgate_password.py).
 _WAY_IN_KEY_TYPES = ("ssh-rsa", "ssh-ed25519", "ecdsa-sha2-nistp256",
                      "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521")
 # A line that is a way back in — the grammar BOTH daemons read as a bare key
