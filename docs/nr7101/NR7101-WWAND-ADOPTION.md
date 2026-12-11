@@ -571,3 +571,61 @@ well, so the unit has no general egress and the on-unit pin check degrades as
 above. Still blocked, in order: the top-up, then the traffic verdict over the
 context's own route, then [#1113](https://github.com/Amperstrand/conwrt/issues/1113)
 for general egress.
+
+## 2026-12-11 eighth read — the fallback leg associates and stalls at DHCP, and the pin is re-checked from the host
+
+Eighth read, 10:02–11:10Z, unit up 1 d 20 h. Read-only: nothing installed,
+restarted or reconfigured; every probe below is a read or a ping, and no route
+was added.
+
+| Check | Result |
+|---|---|
+| the gate as scheduled: `ping -c 2 -W 3 -I usb0 1.1.1.1` | `ping: bad address 'usb0'` — not a line verdict, unchanged ([#1103](https://github.com/Amperstrand/conwrt/issues/1103)) |
+| `ping -c 2 -W 3 -I wwand0 1.1.1.1` | 0 of 2, **100% loss** — the real line verdict |
+| `ping -c 2 -W 3 1.1.1.1` (default route) | 0 of 2 — the one default is the cellular leg at metric 30 |
+| `wwandctl status` | `READY`, `CONNECTED`, LTE, rsrp -102 dBm / rsrq -16 dB, 31 °C, apdu `at`, `datapath auto → cdc_ether`, `data down 0 up 0` |
+| `wwandctl sims` | one card, `active` |
+| `ip -4 addr` | one `/32` on `wwand0` (the PDP address), and **no address on the STA netdev** |
+| `ip route show default` | one line: `dev wwand0 proto static scope link metric 30` |
+| `wwand-doctor.sh` (no `--probe`) | PASS daemon, port, modem, line, netifd (`wwan0` up 3 h 44 m), address, route, DNS, no recovery; 2 UNKNOWN; `VERDICT cannot say`, exit 2 |
+| `apk list -I \| grep wwand` | `wwand`, `wwand-ncm`, `wwand-qmi` — all `1.9.0-r1` |
+| `/overlay` | 7,180 K free of 15,712 K, **52%** |
+| the `stable` trio fetched **on the host** by exact URL and hashed | `9aff62b2…49f4` / `fc990ae3…aec7a3` / `b0f4fd5e…0b30c` — **byte-identical to PINNED-STACK** |
+| nadanada API | `bundleActive: false`, 1000.0/1000.0 MB, remaining 0.0, expires `2026-12-12T13:52Z`, **26.8 h** left, `rc 3` |
+
+**The fallback leg is no longer "down"; it is associated and stuck before the
+address.** The kernel and `wpa_supplicant` record `phy0-sta0: associated` at
+10:00:06Z, one deauthentication with `Reason: 6` at 10:03:55Z, then
+`associated` and `CTRL-EVENT-CONNECTED` at 10:03:57Z. `iw dev phy0-sta0 link`
+says `Connected` at 2412 MHz, `carrier` is 1 and `operstate` is `up`. It is not
+usable: one hour later `ubus call network.interface.wwan status` is still
+`up:false`, `pending:true`, `available:true`, `proto dhcp`, with an empty
+`data` block; `ip -4 addr` shows no address on the netdev; `udhcpc` (`-t 0`,
+pidfile written at 10:03) has produced no `/tmp/dhcp-*.lease`; and the netdev's
+TX counter moves by ~5 packets/min while RX grows by a handful — the client
+sends, nothing answers. The seventh read's verdict on this leg is therefore
+superseded in shape, not in consequence: it is #1115 now (DHCP stall), still
+open beside [#1113](https://github.com/Amperstrand/conwrt/issues/1113)
+(association/scan).
+
+Also recorded because it is the only non-SSH activity in that minute: between
+11:00:02Z and 11:00:12Z the log holds 11 × `RSN: Group rekeying completed
+[GTK=CCMP]` paired with 15 × `Unknown event 37`, at ~1 Hz. DHCP OFFER/ACK to an
+unaddressed client are broadcast frames and GTK-encrypted, so this is a
+candidate for the missing lease — a candidate, not a finding; nothing was
+changed to test it, and testing it needs a capture or the AP's own client
+table. It is also an evidence-loss hazard of its own: at 2 lines/s the
+1225-line ring buffer is minutes deep.
+
+**A run without egress can still check the artifact, just not on the unit.**
+The seventh read recorded the on-unit `apk fetch` failing at the network layer
+and left the pin at "hashed 2026-12-10". The host has egress, so this run
+re-fetched the three `stable` apks by exact URL (never by package name) and
+hashed them: byte-identical to PINNED-STACK. That closes the artifact question
+for today. It does not say what is installed — that is `apk list` — and the two
+claims stay apart.
+
+**Exit criterion: NOT met.** The line is 0 of 1000 MB with 26.8 h left before
+the bundle expires, so the traffic half cannot be exercised. Blocked in order:
+the top-up, then the traffic verdict over the context's own route, then
+[#1115](https://github.com/Amperstrand/conwrt/issues/1115) for general egress.
