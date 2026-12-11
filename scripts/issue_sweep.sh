@@ -112,7 +112,13 @@ unit() { # $1 = issue number; runs in its own shell, one per issue
         < "$WT/_issue/prompt.md" > "$LOG" 2>&1; echo "LANE_EXIT=$?" >> "$LOG" ) || true
     TS="$(date -u +%FT%TZ)"   # a row is stamped when its unit ended
     # The last RESULT line wins, wherever the agent indented it.
-    LINE="$(grep -E '^[[:space:]]*RESULT[[:space:]]' "$LOG" 2>/dev/null | tail -1 | sed 's/^[[:space:]]*//' || true)"
+    #
+    # -a: an agent's log can carry NUL and escape bytes (a terminal UI writes
+    # them). Without it grep answers "binary file matches" and prints no line,
+    # so a unit that finished, posted its verdict and closed an issue was
+    # ledgered FAILED "no RESULT line" (2026-12-11) and the closure was
+    # invisible to the closure audit.
+    LINE="$(grep -a -E '^[[:space:]]*RESULT[[:space:]]' "$LOG" 2>/dev/null | tail -1 | sed 's/^[[:space:]]*//' || true)"
     # Control characters, quotes and backslashes would break the JSONL row
     CLEAN="$(printf '%s' "$LINE" | tr -d '\000-\010\013\014\016-\037' | sed "s/\"/'/g; s/\\\\/\//g")"
     VERDICT="$(printf '%s' "$LINE" | sed -nE 's/.*verdict=([A-Za-z-]+).*/\1/p')"
@@ -120,7 +126,7 @@ unit() { # $1 = issue number; runs in its own shell, one per issue
     if [ -n "$LINE" ]; then
         ledger_add "{\"ts\":\"$TS\", \"issue\": $N, \"verdict\": \"${VERDICT:-UNKNOWN}\", \"raw\": \"$CLEAN\"}"
     else
-        ledger_add "{\"ts\":\"$TS\", \"issue\": $N, \"verdict\": \"FAILED\", \"why\": \"${WHY:-no RESULT line}\", \"lane_exit\": \"$(grep -m1 LANE_EXIT "$LOG" 2>/dev/null || true)\"}"
+        ledger_add "{\"ts\":\"$TS\", \"issue\": $N, \"verdict\": \"FAILED\", \"why\": \"${WHY:-no RESULT line}\", \"lane_exit\": \"$(grep -a -m1 LANE_EXIT "$LOG" 2>/dev/null || true)\"}"
     fi
     git -C "$REPO_CHECKOUT" worktree remove --force "$WT" >/dev/null 2>&1 || true
     trap - EXIT
