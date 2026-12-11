@@ -1,11 +1,14 @@
+import contextlib
 import importlib.util
+import io
 import json
 import socket
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 
 _SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
@@ -149,6 +152,13 @@ class TestRunSshCommandSuccess(TestCase):
         self.assertTrue(ok)
         self.assertIn("===HOST===", output)
 
+    @patch("router_fingerprint.run_ssh")
+    def test_key_is_passed_to_the_dial(self, mock_run_ssh):
+        mock_run_ssh.return_value = _completed(stdout="ok")
+        ok, _ = rf.run_ssh_command("192.168.1.1", quiet=True, key="/keys/id")
+        self.assertTrue(ok)
+        self.assertEqual(mock_run_ssh.call_args.kwargs["key"], "/keys/id")
+
 
 class TestRunSshCommandFailure(TestCase):
     @patch("router_fingerprint.run_ssh")
@@ -169,6 +179,22 @@ class TestRunSshCommandFailure(TestCase):
         ok, output = rf.run_ssh_command("192.168.1.1", quiet=True)
         self.assertFalse(ok)
         self.assertEqual(output, "")
+
+    @patch("router_fingerprint.run_ssh")
+    def test_quiet_keeps_the_failure_off_stderr(self, mock_run_ssh):
+        mock_run_ssh.return_value = _completed(returncode=1, stderr="connection refused")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            ok, output = rf.run_ssh_command("192.168.1.1", quiet=True)
+        self.assertFalse(ok)
+        self.assertIn("connection refused", output)
+        self.assertEqual(err.getvalue(), "")
+
+    @patch("router_fingerprint.run_ssh")
+    def test_loud_still_reports_the_failure(self, mock_run_ssh):
+        mock_run_ssh.return_value = _completed(returncode=1, stderr="connection refused")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            rf.run_ssh_command("192.168.1.1")
+        self.assertIn("connection refused", err.getvalue())
 
 
 class TestParseOutputBasicSections(TestCase):
@@ -400,6 +426,47 @@ class TestFingerprintRouter(TestCase):
     @patch("router_fingerprint.run_ssh_command", return_value=(False, ""))
     def test_ssh_failure_returns_none(self, mock_ssh):
         self.assertIsNone(rf.fingerprint_router("192.168.1.1"))
+
+    @patch("router_fingerprint.run_ssh_command", return_value=(True, "===HOSTNAME===\nrouter\n"))
+    def test_without_a_key_the_unit_is_asked_once(self, mock_ssh):
+        rf.fingerprint_router("192.168.1.1")
+        self.assertEqual(mock_ssh.call_args_list, [call("192.168.1.1", quiet=True)])
+
+    @patch("router_fingerprint.run_ssh_command", return_value=(True, "===HOSTNAME===\nrouter\n"))
+    def test_a_key_is_tried_first_and_alone_when_it_works(self, mock_ssh):
+        result = rf.fingerprint_router("192.168.1.1", key="/keys/id")
+        self.assertEqual(result["identity"]["hostname"], "router")
+        self.assertEqual(mock_ssh.call_args_list,
+                         [call("192.168.1.1", quiet=True, key="/keys/id")])
+
+    @patch("router_fingerprint.run_ssh_command",
+           side_effect=[(False, "Permission denied (publickey)"),
+                        (True, "===HOSTNAME===\nstock\n")])
+    def test_a_unit_without_the_key_is_asked_without_it(self, mock_ssh):
+        """A stock unit before its key is installed is still fingerprinted."""
+        result = rf.fingerprint_router("192.168.1.1", key="/keys/id")
+        self.assertEqual(result["identity"]["hostname"], "stock")
+        self.assertEqual(mock_ssh.call_args_list,
+                         [call("192.168.1.1", quiet=True, key="/keys/id"),
+                          call("192.168.1.1", quiet=True)])
+
+    @patch("router_fingerprint.run_ssh_command",
+           side_effect=[(False, "Permission denied (publickey)"), (False, "")])
+    def test_a_hardened_unit_the_key_cannot_open_answers_nothing(self, mock_ssh):
+        self.assertIsNone(rf.fingerprint_router("192.168.1.1", key="/keys/stale"))
+        self.assertEqual(mock_ssh.call_count, 2)
+
+    def test_a_pub_path_is_dialed_with_its_private_half(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "id_ed25519").write_text("private")
+            with patch("router_fingerprint.run_ssh_command",
+                       return_value=(True, "===HOSTNAME===\nrouter\n")) as mock_ssh:
+                rf.fingerprint_router("192.168.1.1", key=str(Path(d, "id_ed25519.pub")))
+            self.assertEqual(mock_ssh.call_args.kwargs["key"], str(Path(d, "id_ed25519")))
+            # no private half next to it: asked without a key, never with a public key
+            with patch("router_fingerprint.run_ssh_command", return_value=(False, "")) as mock_ssh:
+                rf.fingerprint_router("192.168.1.1", key=str(Path(d, "lonely.pub")))
+            self.assertEqual(mock_ssh.call_args_list, [call("192.168.1.1", quiet=True)])
 
 
 class TestSaveFingerprint(TestCase):

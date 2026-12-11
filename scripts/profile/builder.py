@@ -620,6 +620,11 @@ def build_plan(
 
         uc_params = dict(uc_cfg.params)
         resolved = _apply_defaults(uc.name, uc_params)
+        if uc.disables_password_auth and not all_keys:
+            # This plan puts no SSH key on the unit. The use case is told to
+            # leave password login alone: off would leave nobody a way in, and
+            # on would give a key-only unit its password login back (#155).
+            resolved = {**resolved, "disable_password_auth": None}
         pkgs, remove = _uc_packages_for_mode(uc, mode)
         fb = _firstboot_for_mode(uc, resolved, mode)
         cfg_script = _configure_script_for_mode(uc, resolved, mode)

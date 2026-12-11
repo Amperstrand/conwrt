@@ -207,7 +207,17 @@ def test_nodns_dry_run_generates_dnsmasq_config(tmp_path):
     assert "dnsmasq" in output.lower()
 
 
-def test_ssh_hardening_dry_run_disables_password_auth(tmp_path):
+def _throwaway_pub(tmp_path: Path) -> str:
+    key = tmp_path / "id_ed25519"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                   capture_output=True, text=True, check=True)
+    return str(key) + ".pub"
+
+
+def test_ssh_hardening_without_a_key_leaves_password_login_alone(tmp_path):
+    """The use case turns password login off. With no SSH key in the plan
+    that would leave nobody a way in, so conwrt leaves it as it is and says
+    so in the dry run."""
     output = _run_configure_dry_run("""\
         [password]
         mode = "key-only"
@@ -221,7 +231,31 @@ def test_ssh_hardening_dry_run_disables_password_auth(tmp_path):
     """, tmp_path)
 
     assert "dropbear" in output.lower()
-    assert "PasswordAuth" in output or "passwordauth" in output.lower()
+    assert "ssh-hardening: password login left as it is" in output
+    assert "PasswordAuth='off'" not in output and "PasswordAuth='on'" not in output
+    assert "password_auth=as it is" in output
+
+
+def test_ssh_hardening_disables_password_login_once_a_key_is_in_the_plan(tmp_path):
+    output = _run_configure_dry_run(f"""\
+        [password]
+        mode = "key-only"
+
+        [ssh]
+        key = "{_throwaway_pub(tmp_path)}"
+
+        [network]
+        lan_ip_mode = "static"
+        lan_ip = "192.168.1.1"
+
+        [use_cases]
+        enabled = ["ssh-hardening"]
+    """, tmp_path)
+
+    assert "dropbear" in output.lower()
+    assert "PasswordAuth='off'" in output
+    assert "password_auth=off" in output
+    assert "left as it is" not in output
 
 
 def test_wireguard_client_dry_run_generates_wg0_config(tmp_path):

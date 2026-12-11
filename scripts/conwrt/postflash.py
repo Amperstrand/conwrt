@@ -610,17 +610,21 @@ def _cfg_install_ssh_key(ip: str, key_path: str, auth_key: str = "", ssh_key: st
 
 
 def _cfg_set_password(ip: str, password: str, ssh_key: str = "") -> bool:
-    """Set root password. Always runs (idempotent — setting same password is fine)."""
+    """Set root password. Always runs (idempotent — setting same password is fine).
+
+    The password travels on stdin, never in the command line, where the
+    unit's process list and any command log would show it.
+    """
     if not password:
         log("  Password: no password provided — skipping")
         return False
 
     log("  Password: setting...")
-    pw_b64 = base64.b64encode(password.encode()).decode()
     r = run_ssh(
         ip,
-        f"printf '%s\\n%s\\n' \"$(echo '{pw_b64}' | base64 -d)\" \"$(echo '{pw_b64}' | base64 -d)\" | passwd root",
+        "passwd root",
         key=ssh_key,
+        input=f"{password}\n{password}\n",
     )
     if r.returncode != 0:
         log(f"  ⚠ Password: failed (rc={r.returncode})")
@@ -642,8 +646,12 @@ def _record_configure_inventory(
     Called from cmd_configure after successful configuration. Records the
     generated password, serial (if provided), MAC addresses, and device
     identity so we have a permanent record of what was configured.
+
+    The unit is fingerprinted with the key configure dialed with. The
+    root-password audit has run by then, so a unit that came up blank has a
+    password now and answers nothing keyless.
     """
-    fp = fingerprint_router(ip)
+    fp = fingerprint_router(ip, key=ssh_key_path or None)
     if not fp:
         log("  ⚠ inventory: could not fingerprint router — skipping inventory write")
         return
@@ -713,11 +721,16 @@ def _resolve_configure_options(
     ssh_key_path = args.ssh_key or cfg.ssh_private_key_path or ""
     ssh_pub_path = cfg.ssh_public_key_path
     ssh_key_text = cfg.ssh_public_key_text
-    if args.ssh_key:
+    if args.ssh_key and args.ssh_key.endswith(".pub"):
         from pathlib import Path as _P
-        p = _P(args.ssh_key).expanduser()
-        if p.is_file() and p.suffix == ".pub":
-            ssh_pub_path = str(p)
+        from config import _resolve_private_from_public
+        ssh_pub_path = str(_P(args.ssh_key).expanduser())
+        # `-i` cannot use a public key. Dial with the private half next to it,
+        # else with the configured one. (Until 2026-12-11 the .pub itself was
+        # the transport identity: that only ever reached a unit through the
+        # blank-password login, never through the key being installed.)
+        private = _P(_resolve_private_from_public(ssh_pub_path))
+        ssh_key_path = str(private) if private.is_file() else (cfg.ssh_private_key_path or "")
 
     if args.no_password:
         password = ""

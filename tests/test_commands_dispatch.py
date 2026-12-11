@@ -15,6 +15,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 
 # Ensure scripts/ on path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -699,7 +701,7 @@ class TestCmdConfigureInventory:
     ):
         from conwrt.commands_configure import cmd_configure
         mock_load.return_value = _make_cfg()
-        mock_resolve.return_value = ("pw", "/k", "", "", True)
+        mock_resolve.return_value = ("pw", "/k", "/k.pub", "", True)
         mock_iface.return_value = "en0"
         mock_apply.return_value = "192.168.1.1"
 
@@ -709,6 +711,54 @@ class TestCmdConfigureInventory:
         assert kw["serial"] == "SN12345"
         assert kw["password"] == "pw"
         assert kw["wan_ssh"] is True
+
+    @pytest.mark.parametrize("dry_run", [False, True])
+    @patch("conwrt.commands_configure._ensure_root_password")
+    @patch("conwrt.commands_configure._record_configure_inventory")
+    @patch("conwrt.commands_configure._cfg_install_ssh_key")
+    @patch("conwrt.commands_configure._apply_profile_post_flash")
+    @patch("conwrt.commands_configure._resolve_configure_options")
+    @patch("conwrt.commands_configure._load_config")
+    @patch("conwrt.commands_configure.auto_detect_interface")
+    @patch("conwrt.commands_configure.log")
+    def test_wan_ssh_without_a_key_is_refused_before_the_unit_is_touched(
+        self, mock_log, mock_iface, mock_load, mock_resolve, mock_apply,
+            mock_install, mock_record, mock_ensure, dry_run,
+    ):
+        """`--wan-ssh` turns password login off. With no key in the plan
+        nobody could log in afterwards — the rule `flash --wan-ssh` has."""
+        from conwrt.commands_configure import cmd_configure
+        mock_load.return_value = _make_cfg()
+        mock_resolve.return_value = ("", "", "", "", True)
+
+        rc = cmd_configure(_make_configure_args(wan_ssh=True, dry_run=dry_run))
+
+        assert rc == 2
+        mock_apply.assert_not_called()
+        mock_install.assert_not_called()
+        mock_ensure.assert_not_called()
+        mock_record.assert_not_called()
+        assert "--wan-ssh requires an SSH key" in " ".join(
+            str(c.args[0]) for c in mock_log.call_args_list)
+
+    @patch("conwrt.commands_configure._ensure_root_password", return_value=True)
+    @patch("conwrt.commands_configure._record_configure_inventory")
+    @patch("conwrt.commands_configure._cfg_install_ssh_key")
+    @patch("conwrt.commands_configure._apply_profile_post_flash", return_value="192.168.1.1")
+    @patch("conwrt.commands_configure._resolve_configure_options")
+    @patch("conwrt.commands_configure._load_config")
+    @patch("conwrt.commands_configure.auto_detect_interface", return_value="")
+    @patch("conwrt.commands_configure.log")
+    def test_wan_ssh_with_a_key_goes_ahead(
+        self, mock_log, mock_iface, mock_load, mock_resolve, mock_apply,
+            mock_install, mock_record, mock_ensure,
+    ):
+        from conwrt.commands_configure import cmd_configure
+        mock_load.return_value = _make_cfg()
+        mock_resolve.return_value = ("", "", "/k.pub", "", True)
+
+        assert cmd_configure(_make_configure_args(wan_ssh=True)) == 0
+        mock_apply.assert_called_once()
 
     @patch("conwrt.commands_configure._ensure_root_password", return_value=True)
     @patch("conwrt.commands_configure._record_configure_inventory")

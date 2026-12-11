@@ -83,6 +83,12 @@ def cmd_configure(args: argparse.Namespace) -> int:
     password, ssh_key_path, ssh_pub_path, ssh_key_text, wan_ssh = _resolve_configure_options(
         args, cfg,
     )
+    if wan_ssh and not (ssh_pub_path or ssh_key_text):
+        # The rule `flash --wan-ssh` already has: it turns password login off,
+        # and with no key in this plan nobody could log in afterwards.
+        log("  ✗ --wan-ssh requires an SSH key: it turns password login off, and with "
+            "no key nobody could log in. Set [ssh].key in config.toml or use --ssh-key.")
+        return 2
     model_id = args.model_id
     interface = args.interface or auto_detect_interface() or ""
     effective_hostname = args.hostname or cfg.hostname
