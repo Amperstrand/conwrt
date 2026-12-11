@@ -1,7 +1,7 @@
 # eSIM on an NR7101 — field notes from a second unit
 
 > Written after installing and enabling a nadanada profile on a **second**
-> NR7101 (`d4:1a:d1:d2:1a:78`, RG502Q-EA) on 2026-12-05, following
+> NR7101 (`d4:1a:d1:xx:xx:xx`, RG502Q-EA) on 2026-12-05, following
 > `NADANADA-NR7101-PLAYBOOK.md`. The install worked. The data path did not,
 > for a reason that is visible in the playbook itself and easy to skim past.
 >
