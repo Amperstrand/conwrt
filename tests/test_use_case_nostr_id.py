@@ -1,6 +1,10 @@
 """Tests for the ap-nostr-id use case."""
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+
 import pytest
 
 from use_cases import get
@@ -170,6 +174,40 @@ def test_build_configure_deterministic_with_provided_params() -> None:
     out1 = uc.build_configure(params)
     out2 = uc.build_configure(params)
     assert out1 == out2
+
+
+def test_secret_file_is_created_private_on_the_first_apply(tmp_path) -> None:
+    """A first apply must create the key file private (mode 600).
+
+    Review finding on #1128, reproduced on a unit: the chmod ran only when the
+    file already existed, so the first write left the private key world-readable
+    until a second apply. This executes the generated script under BusyBox.
+    """
+    busybox = shutil.which("busybox")
+    if busybox is None:
+        pytest.skip("busybox not available to execute the script")
+    uc = get("ap-nostr-id")
+    assert uc is not None
+    root = tmp_path.resolve()
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    for tool in ("uci", "wifi"):  # no wireless sections to touch, no reload
+        stub = bin_dir / tool
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+    tollgate = root / "etc" / "tollgate"
+    tollgate.mkdir(parents=True)
+    script = uc.build_configure({"npub": _TEST_NPUB, "nsec": _TEST_NSEC}).replace(
+        "/etc/tollgate", str(tollgate))
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+    subprocess.run([busybox, "sh", "-c", script], env=env, check=True, capture_output=True)
+    assert (tollgate / "ap-nsec").stat().st_mode & 0o777 == 0o600
+    assert (tollgate / "ap-npub").stat().st_mode & 0o777 == 0o644
+    # a second apply leaves an existing key alone and its mode intact
+    (tollgate / "ap-nsec").write_text("nsec1existing\n")
+    subprocess.run([busybox, "sh", "-c", script], env=env, check=True, capture_output=True)
+    assert (tollgate / "ap-nsec").read_text() == "nsec1existing\n"
+    assert (tollgate / "ap-nsec").stat().st_mode & 0o777 == 0o600
 
 
 def test_generate_keypair_produces_valid_output() -> None:

@@ -86,12 +86,16 @@ def _build_ap_nostr_id_ops(params: dict[str, Any]) -> list[Op]:
             command=f"[ -f /etc/tollgate/ap-nsec ]"
             f" || printf '%s\\n' '{nsec}' > /etc/tollgate/ap-nsec"
         ),
-        ShellCommand(command="[ -f /etc/tollgate/ap-nsec ] || chmod 600 /etc/tollgate/ap-nsec"),
+        # The chmod must run when the file exists — including right after the
+        # write above. The old `||` form ran only when the file was absent, so a
+        # first apply left the private key at the umask's 644 until a second one
+        # (review finding on #1128, reproduced on a unit).
+        ShellCommand(command="[ -f /etc/tollgate/ap-nsec ] && chmod 600 /etc/tollgate/ap-nsec"),
         ShellCommand(
             command=f"[ -f /etc/tollgate/ap-npub ]"
             f" || printf '%s\\n' '{npub}' > /etc/tollgate/ap-npub"
         ),
-        ShellCommand(command="[ -f /etc/tollgate/ap-npub ] || chmod 644 /etc/tollgate/ap-npub"),
+        ShellCommand(command="[ -f /etc/tollgate/ap-npub ] && chmod 644 /etc/tollgate/ap-npub"),
         BlankLine(),
         Comment(text="--- Set nas_identifier on all wifi-iface sections ---"),
         ShellCommand(
