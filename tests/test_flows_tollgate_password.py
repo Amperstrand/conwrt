@@ -116,6 +116,7 @@ def test_password_step_actually_records_what_it_sets(tmp_path):
     password = entry["root_password"]
     assert len(password) == 16 and password.isalnum()
     assert (entry["ip"], entry["source"], entry["mac"]) == ("192.0.2.7", "flow", "")
+    assert entry["evidence"] == "issued", "the record says on what basis it claims the password"
     assert entry["model"] == "dlink-covr-x1860-a1"
     assert stat.S_IMODE(creds.stat().st_mode) == 0o600
     assert seen.read_text() == f"{password}\n{password}\n"
@@ -223,6 +224,9 @@ case " $* " in
   *" -G "*) printf '%s\n' "$STUB_SSH_G"; exit 0 ;;
 esac
 case "$*" in
+  *"/sys/class/net/"*)
+    if [ -f "$STUB_STATE/addresses" ]; then cat "$STUB_STATE/addresses"; exit 0; fi
+    exit 1 ;;
   *"cat /etc/dropbear/authorized_keys"*)
     if [ -f "$STUB_STATE/authorized_keys" ]; then cat "$STUB_STATE/authorized_keys"; exit 0; fi
     exit 1 ;;
@@ -271,12 +275,15 @@ def _ensure_step_script():
     return render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version="24.10.7")
 
 
-def _run_ensure_step(tmp_path, *, shell="sh", unit_keys=_UNSET, shadow_len="0", key_mode=0o600,
-                     private_key=True, agent_keys=None, passwd_takes=True, probe_fails=False,
-                     creds=None, ssh_g=None, passwd_fails=False):
-    """Run a script holding ONLY the default password step against a stub unit.
+def _run_step_script(tmp_path, script, *, shell="sh", unit_keys=_UNSET, shadow_len="0",
+                     key_mode=0o600, private_key=True, agent_keys=None, passwd_takes=True,
+                     probe_fails=False, creds=None, ssh_g=None, passwd_fails=False,
+                     expect_mac=None, addresses=_UNSET):
+    """Run a script holding a password step against a stub unit.
 
-    `ssh_g` replaces the client configuration the step reads with `ssh -G`."""
+    `ssh_g` replaces the client configuration the step reads with `ssh -G`;
+    `expect_mac` sets CONWRT_EXPECT_MAC and `addresses` what the unit answers
+    to the hardware-address read (None: the read fails)."""
     import subprocess
     state = tmp_path / "unit"
     state.mkdir(exist_ok=True)
@@ -284,6 +291,8 @@ def _run_ensure_step(tmp_path, *, shell="sh", unit_keys=_UNSET, shadow_len="0", 
         (state / "len").write_text(shadow_len + "\n")
     if unit_keys is not _UNSET and unit_keys is not None:
         (state / "authorized_keys").write_text(unit_keys)
+    if addresses is not _UNSET and addresses is not None:
+        (state / "addresses").write_text(addresses)
     if not passwd_takes:
         (state / "passwd-no-effect").write_text("")
     if passwd_fails:
@@ -300,8 +309,8 @@ def _run_ensure_step(tmp_path, *, shell="sh", unit_keys=_UNSET, shadow_len="0", 
     for name, text in (("ssh", STUB_SSH), ("ssh-add", STUB_SSH_ADD)):
         (bin_ / name).write_text(text)
         (bin_ / name).chmod(0o755)
-    script = tmp_path / "step.sh"
-    script.write_text(_ensure_step_script())
+    step = tmp_path / "step.sh"
+    step.write_text(script)
     creds = creds or tmp_path / "creds" / "device-credentials.jsonl"
     env = {
         "PATH": f"{bin_}:{os.environ['PATH']}",
@@ -312,10 +321,21 @@ def _run_ensure_step(tmp_path, *, shell="sh", unit_keys=_UNSET, shadow_len="0", 
                            "identityagent /run/user/1000/agent\n",
         "CONWRT_CREDENTIALS_FILE": str(creds),
     }
+    if expect_mac is not None:
+        env["CONWRT_EXPECT_MAC"] = expect_mac
     if agent_keys is not None:
         env["SSH_AUTH_SOCK"] = "/run/user/1000/agent"
         env["STUB_AGENT_KEYS"] = agent_keys
-    return subprocess.run([shell, str(script)], env=env, capture_output=True, text=True, check=False)
+    return subprocess.run([shell, str(step)], env=env, capture_output=True, text=True, check=False)
+
+
+def _run_ensure_step(tmp_path, **why):
+    """The DEFAULT password step alone, against a stub unit."""
+    return _run_step_script(tmp_path, _ensure_step_script(), **why)
+
+
+def _calls(tmp_path) -> list[str]:
+    return (tmp_path / "unit" / "calls").read_text().splitlines()
 
 
 def _our_pub(key) -> str:
@@ -336,6 +356,7 @@ def test_default_step_sets_a_blank_password_when_our_key_is_on_the_unit(tmp_path
     password = entry["root_password"]
     assert len(password) == 16 and password.isalnum()
     assert (entry["ip"], entry["source"], entry["model"]) == ("192.0.2.7", "flow", "dlink-covr-x1860-a1")
+    assert entry["evidence"] == "issued"
     assert stat.S_IMODE(creds.stat().st_mode) == 0o600
     assert (tmp_path / "unit" / "passwd-stdin").read_text() == f"{password}\n{password}\n"
     assert f"root password: {password} (was BLANK" in proc.stdout
@@ -497,3 +518,250 @@ def test_default_step_runs_under_bash_too(tmp_path):
     proc = _run_ensure_step(tmp_path, unit_keys=ours, shell="bash")
     assert proc.returncode == 0, proc.stderr
     assert (tmp_path / "unit" / "len").read_text().strip() == "63"
+
+
+# --- the specimen gate (#1148 P2): a password only ever on THE unit ---------
+# `CONWRT_EXPECT_MAC=<the unit's address>` names the unit the step may set a
+# password on. The same variable the Python audit reads, the same rule: the
+# hardware addresses are read over the key path before anything is set, and a
+# unit that does not carry the address is left exactly as it is.
+
+SPECIMEN = "b4:2d:56:25:79:b1"
+STRANGER = "00:11:22:33:44:55\n00:11:22:33:44:56\n"
+
+
+def test_with_an_expected_address_the_step_records_it_and_sets_the_password(tmp_path):
+    ours = _our_pub(_throwaway_key(tmp_path))
+    creds = tmp_path / "creds.jsonl"
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, creds=creds, expect_mac=SPECIMEN,
+                            addresses=f"lo\n00:00:00:00:00:00\nbr-lan\n{SPECIMEN}\n")
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "unit" / "passwd-stdin").exists()
+    assert _records(creds)[0]["mac"] == SPECIMEN, "a verified address is worth recording"
+    calls = _calls(tmp_path)
+    read = next(i for i, c in enumerate(calls) if "/sys/class/net/" in c)
+    # the gate guards what the step SETS: read after the key proof (read-only
+    # dials), before the password — and over the same key path
+    assert read < next(i for i, c in enumerate(calls) if "passwd root" in c)
+    assert calls[read].startswith("root@192.0.2.7 for i in /sys/class/net/*; do cat"), calls[read]
+
+
+def test_the_expected_address_takes_the_dossier_notation(tmp_path):
+    ours = _our_pub(_throwaway_key(tmp_path))
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, expect_mac=SPECIMEN.upper().replace(":", "-"),
+                            addresses=f"{SPECIMEN}\n")
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+def test_a_unit_that_is_not_the_specimen_gets_nothing(tmp_path):
+    """Another unit holds the address (a shared bench): no password on it, no
+    record under ITS address — and the step stops, because the flow's next
+    steps are aimed at the specimen too."""
+    ours = _our_pub(_throwaway_key(tmp_path))
+    creds = tmp_path / "creds.jsonl"
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, creds=creds, expect_mac=SPECIMEN,
+                            addresses=STRANGER)
+    assert proc.returncode == 1
+    assert "wrong unit at 192.0.2.7" in proc.stderr and SPECIMEN in proc.stderr
+    assert "00:11:22:33:44:55" in proc.stderr, "the operator is shown what answered"
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+    assert not creds.exists()
+
+
+def test_an_expected_address_that_cannot_be_read_refuses(tmp_path):
+    ours = _our_pub(_throwaway_key(tmp_path))
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, expect_mac=SPECIMEN, addresses=None)
+    assert proc.returncode == 1
+    assert "could not read the hardware addresses on 192.0.2.7" in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+@pytest.mark.parametrize("bad", ["", "  ", "ap-lan4", "b4:2d:56"])
+def test_an_expected_address_that_is_not_a_mac_refuses(tmp_path, bad):
+    """The empty variable is the unset one (no gate). Anything else that is
+    not a MAC address — a name, half an address, even blanks — names no unit,
+    so nothing is set: the Python audit refuses the same values."""
+    ours = _our_pub(_throwaway_key(tmp_path))
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, expect_mac=bad,
+                            addresses=f"{SPECIMEN}\n")
+    assert proc.returncode == (0 if bad == "" else 1), proc.stderr
+    if bad:
+        assert "is not a MAC address" in proc.stderr
+        assert not (tmp_path / "unit" / "passwd-stdin").exists()
+    else:
+        assert (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+def test_without_an_expected_address_nothing_is_read(tmp_path):
+    ours = _our_pub(_throwaway_key(tmp_path))
+    proc = _run_ensure_step(tmp_path, unit_keys=ours)
+    assert proc.returncode == 0, proc.stderr
+    assert not any("/sys/class/net/" in c for c in _calls(tmp_path))
+    assert _records(tmp_path / "creds" / "device-credentials.jsonl")[0]["mac"] == ""
+
+
+def test_a_unit_that_already_has_a_password_is_left_alone_whoever_it_is(tmp_path):
+    """The gate guards what the step SETS; a password that exists is never
+    touched, so the specimen is not even read."""
+    _throwaway_key(tmp_path)
+    proc = _run_ensure_step(tmp_path, shadow_len="63", expect_mac=SPECIMEN, addresses=None)
+    assert proc.returncode == 0, proc.stderr
+    assert "already set" in proc.stdout
+    assert not any("/sys/class/net/" in c for c in _calls(tmp_path))
+
+
+def test_the_explicit_password_step_refuses_a_stranger_too(tmp_path):
+    """The random-password add-on replaces whatever password the unit had:
+    on a unit that is not the specimen, that is the last thing it may do."""
+    _throwaway_key(tmp_path)
+    creds = tmp_path / "creds.jsonl"
+    proc = _run_step_script(tmp_path, _password_step_script(), shadow_len="63", creds=creds,
+                            expect_mac=SPECIMEN, addresses=STRANGER)
+    assert proc.returncode == 1
+    assert "wrong unit at 192.0.2.7" in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+    assert not creds.exists()
+    # the specimen itself: replaced, as asked
+    proc = _run_step_script(tmp_path, _password_step_script(), shadow_len="63", creds=creds,
+                            expect_mac=SPECIMEN, addresses=f"{SPECIMEN}\n")
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+# --- one proof, two implementations (#1148 P2): parity --------------------------
+# "Is this line of authorized_keys a way back in?" is answered twice: in Python
+# (conwrt.device_credentials._way_back_in — what adopt, configure and flash
+# run) and in the rendered step above (the conwrt_keys awk — what a flow
+# runs). The audit used to skip a line's options to find the blob, and counted
+# a key that command=, from=, restrict or an expiry made useless — the blank
+# door closed, no shell left. One rule now, and this table holds both to it:
+# a bare key line of a type the client offers is the only proof.
+
+OTHER = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEFOT1RIRVIta2V5"
+
+
+def _of_type(blob: str, key_type: str) -> tuple[str, ...]:
+    return (f"{key_type} {blob}",)
+
+
+def _key_line_corpus(blob: str) -> list[tuple[str, str, bool, tuple[str, ...]]]:
+    """The must-flag table: (name, the unit's authorized_keys, is it a proof,
+    the keys this host can use). `blob` is our throwaway key's."""
+    ours = f"ssh-ed25519 {blob}"
+    return [
+        # --- a bare key line: the only thing that is a way back in ---
+        ("plain", f"{ours}\n", True, (ours,)),
+        ("leading-spaces", f"   {ours} deploy@bench\n", True, (ours,)),
+        ("leading-tab", f"\t{ours}\n", True, (ours,)),
+        ("after-another-key", f"{OTHER} board@lab\n{ours}\n", True, (ours,)),
+        ("after-a-comment-line", f"# bench keys\n\n{ours}\n", True, (ours,)),
+        ("no-trailing-newline", ours, True, (ours,)),
+        # CRLF: dropbear ends the line at the CR; OpenSSH's base64 decoder skips it
+        ("crlf-file", f"{ours}\r\n", True, (ours,)),
+        ("rsa-key", f"ssh-rsa {blob} old@bench\n", True, _of_type(blob, "ssh-rsa")),
+        ("ecdsa-p256", f"ecdsa-sha2-nistp256 {blob}\n", True, _of_type(blob, "ecdsa-sha2-nistp256")),
+        ("ecdsa-p384", f"ecdsa-sha2-nistp384 {blob}\n", True, _of_type(blob, "ecdsa-sha2-nistp384")),
+        ("ecdsa-p521", f"ecdsa-sha2-nistp521 {blob}\n", True, _of_type(blob, "ecdsa-sha2-nistp521")),
+        # --- an option in front: a restriction, never a way back in ---
+        ("command", f'command="uptime" {ours}\n', False, (ours,)),
+        ("from", f'from="192.168.1.0/24" {ours}\n', False, (ours,)),
+        ("restrict", f"restrict {ours}\n", False, (ours,)),
+        ("no-pty", f"no-pty {ours}\n", False, (ours,)),
+        ("expiry-in-the-future", f'expiry-time="20991231235959" {ours}\n', False, (ours,)),
+        ("expiry-in-the-past", f'expiry-time="20200101000000" {ours}\n', False, (ours,)),
+        ("no-agent-forwarding-permitopen", f'no-agent-forwarding,permitopen="host:22" {ours}\n', False, (ours,)),
+        ("cert-authority", f"cert-authority {ours}\n", False, (ours,)),
+        ("option-glued-to-the-type", f"restrict,{ours}\n", False, (ours,)),
+        # --- no key at all, the way the daemon reads it ---
+        ("commented-out", f"# {ours} disabled\n", False, (ours,)),
+        ("commented-out-indented", f"   # {ours}\n", False, (ours,)),
+        ("quoted-inside-an-option", f'command="run {ours} now" ssh-rsa AAAAREAL x\n', False, (ours,)),
+        ("quoted-inside-an-option-tightly", f'command="echo {ours}" ssh-rsa AAAAREAL x\n', False, (ours,)),
+        ("quoted-inside-a-comment", f"{OTHER} # {ours}\n", False, (ours,)),
+        ("empty-file", "", False, (ours,)),
+        ("a-sentence", "The agent has no identities.\n", False, (ours,)),
+        # --- not a line either daemon reads as a bare key ---
+        ("tab-between-type-and-blob", f"ssh-ed25519\t{blob} x\n", False, (ours,)),
+        ("two-spaces", f"ssh-ed25519  {blob}\n", False, (ours,)),
+        ("blob-then-tab", f"{ours}\tcomment\n", False, (ours,)),
+        ("comma-glued-to-the-blob", f"{ours},restrict\n", False, (ours,)),
+        ("bare-cr-inside-the-line", f"ssh-ed25519 {blob[:20]}\r{blob[20:]} x\n", False, (ours,)),
+        ("uppercase-type", f"SSH-ED25519 {blob}\n", False, (ours,)),
+        ("another-type-over-the-same-blob", f"ssh-rsa {blob}\n", False, (ours,)),
+        # --- a type this client does not offer: the key may be there, it is no way in ---
+        ("ssh-dss", f"ssh-dss {blob}\n", False, _of_type(blob, "ssh-dss")),
+        ("sk-ssh-ed25519", f"sk-ssh-ed25519@openssh.com {blob}\n", False,
+         _of_type(blob, "sk-ssh-ed25519@openssh.com")),
+        ("sk-ecdsa", f"sk-ecdsa-sha2-nistp256@openssh.com {blob}\n", False,
+         _of_type(blob, "sk-ecdsa-sha2-nistp256@openssh.com")),
+        ("ssh-xmss", f"ssh-xmss@openssh.com {blob}\n", False, _of_type(blob, "ssh-xmss@openssh.com")),
+    ]
+
+
+_CORPUS_IDS = [row[0] for row in _key_line_corpus("B")]
+
+
+@pytest.mark.parametrize("name", _CORPUS_IDS)
+def test_both_implementations_agree_on_what_is_a_way_back_in(tmp_path, monkeypatch, name):
+    """Every row of the table through BOTH implementations: the Python audit
+    (the proof itself) and the rendered step, run against a stub unit. A row
+    for another key type puts that key in the agent: the throwaway file is
+    ed25519."""
+    from conwrt import device_credentials as dc
+
+    key = _throwaway_key(tmp_path)
+    blob = key.with_suffix(".pub").read_text().split()[1]
+    _, unit, expect, host = next(row for row in _key_line_corpus(blob) if row[0] == name)
+    monkeypatch.setattr(dc, "offered_public_keys", lambda ip, k: set(host))
+    assert bool(dc._way_back_in(unit) & set(host)) == expect, "the Python audit"
+
+    via_agent = host != (f"ssh-ed25519 {blob}",)
+    proc = _run_step_script(tmp_path, _ensure_step_script(), unit_keys=unit,
+                            private_key=not via_agent,
+                            agent_keys="\n".join(host) + "\n" if via_agent else None)
+    assert ((tmp_path / "unit" / "passwd-stdin").exists() == expect), (
+        f"the rendered step: rc={proc.returncode}\n{proc.stderr}")
+
+
+def test_the_table_has_its_must_flags_and_its_controls():
+    verdicts = [expect for _, _, expect, _ in _key_line_corpus("B")]
+    assert verdicts.count(True) >= 10 and verdicts.count(False) >= 25, "a guard is only as good as its table"
+    assert len(set(_CORPUS_IDS)) == len(_CORPUS_IDS)
+
+
+def test_the_step_and_the_audit_name_the_same_key_types():
+    """The two spellings of the rule cannot drift apart unnoticed: the types
+    in the rendered awk are the audit's tuple."""
+    import re
+    from conwrt import device_credentials as dc
+
+    script = _ensure_step_script()
+    function = script[script.index("conwrt_keys() {"):script.index("conwrt_keys_mentioned() {")]
+    program = function[:function.index("\n  }")]
+    types = set(re.findall(r"ssh-[a-z0-9-]+|ecdsa-sha2-nistp\d+", program))
+    assert types == set(dc._WAY_IN_KEY_TYPES) and len(types) == 5
+    assert "ssh-dss" not in program and "sk-" not in program
+
+
+def test_a_restricted_copy_of_our_key_leaves_the_unit_blank_and_is_named(tmp_path):
+    """The key IS on the unit; it is no way back in. The step says both —
+    'no key this host can use is on it' would send the operator looking for
+    the wrong thing."""
+    ours = _our_pub(_throwaway_key(tmp_path))
+    proc = _run_ensure_step(tmp_path, unit_keys=f'command="uptime" {ours}')
+    assert proc.returncode == 0, proc.stderr
+    assert "A key of this host is on it, but not as a way back in" in proc.stderr
+    assert "options" in proc.stderr and "plain line" in proc.stderr
+    assert "no key this host can use is on it" not in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+def test_our_dsa_key_on_the_unit_leaves_it_blank_and_is_named(tmp_path):
+    key = _throwaway_key(tmp_path)
+    dsa = "ssh-dss " + key.with_suffix(".pub").read_text().split()[1]
+    proc = _run_ensure_step(tmp_path, unit_keys=dsa + "\n", private_key=False, agent_keys=dsa + "\n")
+    assert proc.returncode == 0, proc.stderr
+    assert "A key of this host is on it, but not as a way back in" in proc.stderr
+    assert "ssh-dss" in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()

@@ -17,9 +17,10 @@ installed SSH keys keep working, so a recorded password cannot lock
 us out.
 
 One audit for every conwrt path that ends with a configured device
-(`configure`, `adopt`, the post-flash chain): :func:`ensure_root_password`. Six properties of it
-are load-bearing and were learned on the bench (2026-12-06, two mesh units
-left with a blank root hash after `adopt` + a use-case apply):
+(`configure`, `adopt`, the post-flash chain): :func:`ensure_root_password`. Eight properties of it
+are load-bearing — six learned on the bench (2026-12-06, two mesh units
+left with a blank root hash after `adopt` + a use-case apply), the other two
+in the adversarial review of that fix (#1148):
 
 - a successful dial PROVES NOTHING about the key. On a blank unit dropbear
   accepts a keyless `none` login, so every probe gets in — with a wrong key
@@ -27,6 +28,16 @@ left with a blank root hash after `adopt` + a use-case apply):
   offered). Key access is therefore proven from the unit's authorized_keys
   against keys this host can use, never from a dial that worked; a blank
   password is replaced only then (2026-12-11, on the test VM).
+- a key the unit HOLDS is not yet a way back in. The proof is a bare key
+  line — nothing in front of it — of a type the client offers. A line that
+  starts with an option is a restriction: `command=` runs one forced command
+  instead of the shell, `from=` and an expiry refuse the login, `restrict`
+  and `no-pty` cut the pty, and dropbear refuses the whole line for an
+  option it does not know. An `ssh-dss` or `sk-*` key is one no stock client
+  will offer. The audit used to skip a line's options to find the blob, and
+  closed the blank door on a unit whose only copy of our key was restricted
+  (#1148). One rule for the Python audit and the flow step, under a parity
+  test.
 - a FAILED probe is not a blank hash. "Blank" is only ever concluded from a
   probe that succeeded and answered; otherwise nothing is touched. (An
   unreadable shadow file must never end in `passwd root` overwriting a
@@ -39,7 +50,13 @@ left with a blank root hash after `adopt` + a use-case apply):
   lists, transport logs);
 - an existing password is never replaced;
 - the recovery record is written BEFORE the password is set — a password
-  that exists nowhere but on the unit is a lockout.
+  that exists nowhere but on the unit is a lockout;
+- the unit is THE unit. Wherever a specimen's address is known — adopt's
+  dossier MAC, flash's ``--expect-mac`` or router MAC, the ``CONWRT_EXPECT_MAC``
+  variable for any rung — the hardware addresses are read over the key path
+  before anything else, and a unit that does not carry that address is left
+  exactly as it is (#1148: on a shared bench the management address can be
+  another unit's, and it used to get the password and the recovery record).
 
 The recovery record is local (gitignored). The bench's own secret store is
 where an issued password has to be documented — the audit says so in its log
@@ -86,12 +103,17 @@ class PasswordAudit:
     changed  — a password was set by this call
     left_blank — the unit is still blank because no key of this host is on
                it (the pre-adoption state; nothing was changed)
+    not_the_specimen — the unit that answered is not proven to be the one this
+               run may touch: it carries none of the expected hardware
+               addresses, or they could not be read. Nothing was changed, and
+               the unit may well be another one on a shared bench
     """
 
     ok: bool
     reached: bool = True
     changed: bool = False
     left_blank: bool = False
+    not_the_specimen: bool = False
     reason: str = ""
     mac: str = ""
     record_path: Path | None = None
@@ -112,7 +134,19 @@ def record(
     ip: str = "",
     source: str = "",
     path: Path | None = None,
+    evidence: str = "issued",
 ) -> Path:
+    """Append one recovery record; ``evidence`` says on what basis it claims
+    the password is the unit's.
+
+    ``issued`` — conwrt chose this password and wrote this line right before
+    setting it (the run's log says whether the read-back confirmed it);
+    ``assumed`` — the run gave the unit that password by other means (it set
+    it itself, or asked an image build to bake it) and found a password
+    present: probably that one, not verified — that would need a password
+    login. A run that merely WANTED a password on the unit records nothing
+    for a unit that already has one.
+    """
     target = path or credentials_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     entry = {
@@ -122,6 +156,7 @@ def record(
         "ip": ip,
         "source": source,
         "root_password": password,
+        "evidence": evidence,
     }
     line = json.dumps(entry, sort_keys=True) + "\n"
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -170,6 +205,31 @@ def set_password_cmd() -> str:
 def set_password_input(password: str) -> str:
     """What to feed :func:`set_password_cmd` over stdin: the password, twice."""
     return f"{password}\n{password}\n"
+
+
+# The specimen gate. A rung that sets a password names the unit it may set it
+# on; this is the one place the address is read (AGENTS.md: "Verify the
+# SPECIMEN, Not Just the Model" — model identity is not enough on a bench with
+# several identical units). Every hardware address the unit has, on one line
+# each; read-only; POSIX sh (BusyBox ash).
+_ADDRESSES_CMD = 'for i in /sys/class/net/*; do cat "$i/address" 2>/dev/null; done'
+# The same name the flow step reads (flows/render.py — that module must not
+# import this one): a caller that knows no specimen (configure) still gets the
+# gate from the environment.
+_EXPECT_MAC_ENV = "CONWRT_EXPECT_MAC"
+
+
+def hardware_addresses_cmd() -> str:
+    """SSH command printing every interface address of the unit, one per line."""
+    return _ADDRESSES_CMD
+
+
+def mac_digits(mac: str) -> str:
+    """A MAC as its 12 lower-case hex digits, in whichever notation a dossier
+    keeps it (``aa:bb:cc:00:11:22``, ``AA-BB-CC-00-11-22``, ``aabb.cc00.1122``);
+    ``''`` for anything that is not a MAC address."""
+    stripped = re.sub(r"[:.\-]", "", mac)
+    return stripped.lower() if re.fullmatch(r"[0-9a-fA-F]{12}", stripped) else ""
 
 
 def _default_runner(ip, command, key=None, **kwargs):
@@ -221,10 +281,13 @@ _KEY_LINE = re.compile(
 def _public_key_blobs(text: str) -> set[str]:
     """``type base64`` of each key in an authorized_keys, agent or ssh-keygen answer.
 
-    Read the way the daemons read it: one key per line, after its options. A
-    line that starts with ``#`` is a comment — a commented-out key is no key
-    on the unit, so it must not pass for one here (neither must a key that is
-    only quoted in another line's comment or options).
+    NOT the proof. This reads THROUGH a line's options to find the key, which
+    is right for what this host holds (``ssh-keygen``, ``ssh-add`` and
+    ``.pub`` files carry no options) and wrong for what the unit holds: a
+    line with options is a restriction (#1148 — the proof is
+    :func:`_way_back_in`). It stays the reader that names a key the unit
+    merely holds, so a refusal can say "your key is on it, but behind
+    options". A commented-out line is no key here either.
     """
     found: set[str] = set()
     for line in text.splitlines():
@@ -233,6 +296,48 @@ def _public_key_blobs(text: str) -> set[str]:
         match = _KEY_LINE.match(line)
         if match:
             found.add(f"{match['type']} {match['blob']}")
+    return found
+
+
+# Key types that are a way back in from a stock OpenSSH client: ed25519, the
+# three nistp curves, and RSA (an `ssh-rsa` key, signed as rsa-sha2-256/512).
+# Never `ssh-dss`: no OpenSSH has offered DSA by default since 7.0, and 9.8
+# dropped it. Never an `sk-*` FIDO key: a token and a touch are part of using
+# one. (`ssh -Q key` lists both anyway — it shows what a build was compiled
+# with, not what a login will send.) Checked against a real dropbear in
+# tests/integration/test_root_password_options_vm.py; pinned to the flow
+# step's awk by a parity test (tests/test_flows_tollgate_password.py).
+_WAY_IN_KEY_TYPES = ("ssh-rsa", "ssh-ed25519", "ecdsa-sha2-nistp256",
+                     "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521")
+# A line that is a way back in — the grammar BOTH daemons read as a bare key
+# (OpenSSH auth_check_authkey_line → sshkey_read; dropbear checkpubkey_line):
+# optional blanks, the key type, ONE space, the base64 blob, then a space or
+# the end of the line. Nothing in front of the type: an option there is a
+# restriction — command= runs one forced command instead of the shell, from=
+# and an expiry refuse the login, restrict and no-pty cut the pty, and
+# dropbear refuses the whole line for an option it does not know. And nothing
+# looser than dropbear reads: a tab or a second space after the type, a blob
+# that runs into what follows it — OpenSSH would take those, dropbear would
+# not, and OpenWrt ships dropbear.
+_WAY_IN_LINE = re.compile(
+    r"[ \t]*(%s) ([A-Za-z0-9+/=]+)(?: |$)" % "|".join(_WAY_IN_KEY_TYPES))
+
+
+def _way_back_in(text: str) -> set[str]:
+    """``type base64`` of each line of an authorized_keys that is a way back in.
+
+    :func:`_WAY_IN_LINE`, one key per line. The line ends at a newline, or at
+    the CR of a CRLF file (dropbear ends it there; OpenSSH's base64 decoder
+    skips the CR) — a CR anywhere else stays in the line and spoils the blob,
+    as it does for dropbear.
+    """
+    found: set[str] = set()
+    for line in text.split("\n"):
+        if line.endswith("\r"):
+            line = line[:-1]
+        match = _WAY_IN_LINE.match(line)
+        if match:
+            found.add(f"{match[1]} {match[2]}")
     return found
 
 
@@ -275,21 +380,9 @@ def _pub_half(identity: str) -> str:
         return ""
 
 
-def offered_public_keys(ip: str, ssh_key: str | None) -> set[str]:
-    """Public keys this host can prove it can use for root@ip.
-
-    Everything ``ssh`` would really offer for that login, and nothing else:
-
-    - ``ssh_key`` — the key conwrt dials with (``-i``). A ``.pub`` path names
-      the key just the same, so its private half is read instead.
-    - the identity files the client configuration names (``ssh -G``);
-    - the agent's keys — unless the client is told not to use the agent, and,
-      under ``IdentitiesOnly yes``, only those that ARE configured identities.
-
-    A key counts only when it is usable WITHOUT a prompt (``ssh-keygen -y``
-    succeeds) or sits decrypted in the agent: an encrypted key that is
-    nowhere loaded is no way back in.
-    """
+def _offered_keys(ip: str, ssh_key: str | None) -> set[str]:
+    """Every key this host can use for root@ip, of any type (see
+    :func:`offered_public_keys`, which keeps the ones that are a way back in)."""
     keys: set[str] = set()
     private = ""
     if ssh_key:
@@ -322,22 +415,48 @@ def offered_public_keys(ip: str, ssh_key: str | None) -> set[str]:
     return keys
 
 
-def _keys_on_unit(run, ip: str, ssh_key: str | None) -> set[str]:
-    resp = run(ip, _AUTHORIZED_KEYS_CMD, key=ssh_key)
-    if resp.returncode != 0:
-        return set()
-    return _public_key_blobs(resp.stdout)
+def offered_public_keys(ip: str, ssh_key: str | None) -> set[str]:
+    """Public keys this host can prove it can use for root@ip — as a way back in.
+
+    Everything ``ssh`` would really offer for that login, and nothing else:
+
+    - ``ssh_key`` — the key conwrt dials with (``-i``). A ``.pub`` path names
+      the key just the same, so its private half is read instead.
+    - the identity files the client configuration names (``ssh -G``);
+    - the agent's keys — unless the client is told not to use the agent, and,
+      under ``IdentitiesOnly yes``, only those that ARE configured identities.
+
+    A key counts only when it is usable WITHOUT a prompt (``ssh-keygen -y``
+    succeeds) or sits decrypted in the agent: an encrypted key that is
+    nowhere loaded is no way back in. And only of a type the client offers
+    (:data:`_WAY_IN_KEY_TYPES`): the unit's line for an `ssh-dss` key would
+    have to match one the client never sends.
+    """
+    return {key for key in _offered_keys(ip, ssh_key)
+            if key.partition(" ")[0] in _WAY_IN_KEY_TYPES}
 
 
-def _key_login_proven(run, ip: str, ssh_key: str | None) -> bool:
-    """A key this host can use is in the unit's authorized_keys.
+def _key_proof(run, ip: str, ssh_key: str | None) -> tuple[set[str], set[str]]:
+    """``(way back in, merely there)``: our keys the unit holds as bare key
+    lines, and — when it holds none that way — our keys it holds at all
+    (behind options, or of a type this client will not offer), so that a
+    refusal can name the key the operator sees on the unit.
 
     The file's ownership and permissions are deliberately NOT part of this:
     on the test VM (dropbear, OpenWrt 25.12.5) a key in a world-writable
     authorized_keys still logs in, so reading them would only refuse units
     that are perfectly reachable.
     """
-    return bool(_keys_on_unit(run, ip, ssh_key) & offered_public_keys(ip, ssh_key))
+    resp = run(ip, _AUTHORIZED_KEYS_CMD, key=ssh_key)
+    if resp.returncode != 0:
+        return set(), set()
+    offered = offered_public_keys(ip, ssh_key)
+    proven = _way_back_in(resp.stdout) & offered
+    if proven:
+        return proven, set()
+    # The types the client will not offer are not in `offered` — they are
+    # still ours, and the unit may hold nothing else of this host's.
+    return set(), _public_key_blobs(resp.stdout) & (offered | _offered_keys(ip, ssh_key))
 
 
 def ensure_root_password(
@@ -349,6 +468,8 @@ def ensure_root_password(
     log_fn=None,
     runner=None,
     hint: str = "",
+    expect_mac: str = "",
+    delivered: bool = True,
 ) -> PasswordAudit:
     """No managed device left with a blank root password.
 
@@ -367,14 +488,62 @@ def ensure_root_password(
     keyed by the unit's most stable MAC — and written there BEFORE it is set:
     a password that exists only on the unit is a lockout. ``hint`` replaces
     the closing advice of the no-key refusal (``adopt`` has a better one).
+
+    ``provided`` is the password this run wants on the unit: set if the unit
+    is blank. ``delivered`` says whether this run also gave it to the unit by
+    other means — ``configure``'s own ``passwd``, an image build asked to bake
+    it — so that a password the unit already HAS is probably that one, and is
+    recorded as assumed. A run that only wanted it there (a prebuilt image
+    plus ``--password``) records nothing for a unit that came up with a
+    password of its own: that one is not this password, and saying so in the
+    recovery record is how a lockout gets written down (#1148).
+
+    ``expect_mac`` is the specimen: a hardware address of THE unit this run
+    may set a password on. When one is known — given here, else in the
+    ``CONWRT_EXPECT_MAC`` environment — the unit's addresses are read over
+    the key path right after the probe answered, before the key proof, the
+    record or ``passwd``; a unit that carries none of it, or whose addresses
+    cannot be read, is refused whole (``not_the_specimen``). The dossier's
+    notation does not matter (:func:`mac_digits`); any of the unit's
+    interfaces may carry the address. Without an expected address nothing is
+    read: the rung cannot tell units apart it was never told apart.
     """
     say = log_fn or (lambda _msg: None)
     run = runner or _default_runner
 
     def refused(reason: str, ok: bool = False, reached: bool = True,
-                left_blank: bool = False) -> PasswordAudit:
+                left_blank: bool = False, stranger: bool = False) -> PasswordAudit:
         say(f"  ⚠ {reason}")
-        return PasswordAudit(ok=ok, reached=reached, reason=reason, left_blank=left_blank)
+        return PasswordAudit(ok=ok, reached=reached, reason=reason, left_blank=left_blank,
+                             not_the_specimen=stranger)
+
+    def specimen() -> PasswordAudit | None:
+        """The refusal when the unit that answered is not proven to be the
+        specimen; None when it is, or when none was named."""
+        named = expect_mac or os.environ.get(_EXPECT_MAC_ENV, "")
+        if not named:
+            return None
+        want = mac_digits(named)
+        if not want:
+            return refused(f"root password not checked and not changed: {named!r} is not a MAC "
+                           "address — the unit this run may set a password on could not be "
+                           "named", stranger=True)
+        try:
+            resp = run(ip, hardware_addresses_cmd(), key=ssh_key)
+        except (subprocess.SubprocessError, OSError) as exc:
+            return refused(f"root password not checked and not changed: {ip} stopped answering "
+                           f"while its hardware addresses were read ({type(exc).__name__}) — the "
+                           f"specimen {named} could not be verified", stranger=True)
+        shown = [token for token in resp.stdout.split() if mac_digits(token)]
+        if resp.returncode != 0 or not shown:
+            return refused(f"root password not checked and not changed: no hardware address "
+                           f"readable on {ip} — the specimen {named} is not verified", stranger=True)
+        if want not in {mac_digits(token) for token in shown}:
+            return refused(f"root password not checked and not changed: specimen mismatch at {ip} — "
+                           f"expected {named}, the unit carries {' '.join(shown)}: another unit "
+                           "holds that address (AGENTS.md: verify the SPECIMEN) — wrong unit, STOP",
+                           stranger=True)
+        return None
 
     def stable_mac() -> str:
         """The unit's most stable MAC; '' (after saying why) when it may be random
@@ -400,13 +569,23 @@ def ensure_root_password(
         return refused(f"root password not checked and not changed: the probe on {ip} did not answer "
                        f"in {_PROBE_ATTEMPTS} attempts (last: {why}) — device unreachable, no key "
                        "of ours accepted, or /etc/shadow unreadable", reached=False)
+    stranger = specimen()
+    if stranger is not None:
+        return stranger
     if current > 0:
-        if provided:
+        if provided and not delivered:
+            # Wanted on the unit, carried to it by nothing (a prebuilt image plus
+            # --password): the password it has is the image's own, not this one.
+            say(f"  ⚠ root password already set on {ip} — this run did not give it the password it "
+                "was asked for. An existing password is never replaced, and that one is not "
+                "recorded as the unit's")
+        elif provided:
             # Not verifiable over ssh (that would need a password login):
             # recorded as what THIS run gave the unit, and said to be assumed.
             mac = stable_mac()
             try:
-                record(provided, mac=mac, model=model_id, ip=ip, source=f"{source}-explicit")
+                record(provided, mac=mac, model=model_id, ip=ip, source=f"{source}-explicit",
+                       evidence="assumed")
             except OSError as exc:
                 return refused(f"root password already set, but the recovery record could not "
                                f"be written ({exc}) — fix CONWRT_CREDENTIALS_FILE, then re-run")
@@ -415,11 +594,25 @@ def ensure_root_password(
         return PasswordAudit(ok=True)
 
     try:
-        proven = _key_login_proven(run, ip, ssh_key)
+        proven, present = _key_proof(run, ip, ssh_key)
     except (subprocess.SubprocessError, OSError) as exc:
         return refused(f"root password not checked and not changed: {ip} stopped answering "
                        f"while its keys were read ({type(exc).__name__}: {exc})")
     if not proven:
+        if present:
+            # The operator can SEE this key on the unit. Say why it is no way
+            # back in, or "no key of ours is on it" reads as plain wrong.
+            why = []
+            restricted = sorted(k for k in present if k.partition(" ")[0] in _WAY_IN_KEY_TYPES)
+            unusable = sorted({k.partition(" ")[0] for k in present} - set(_WAY_IN_KEY_TYPES))
+            if restricted:
+                why.append("it is on the unit only behind options (command=, from=, restrict, "
+                           "an expiry) or on a line no daemon reads as a bare key")
+            if unusable:
+                why.append(f"its type is one this client will not offer ({', '.join(unusable)})")
+            return refused(f"blank root password left in place: a key of this host is on {ip}, but not "
+                           f"as a way back in — {'; '.join(why)}. Put the key on as a plain line, "
+                           "then re-run to harden.", left_blank=True)
         return refused(f"blank root password left in place: no SSH key this host can use is on "
                        f"{ip} — the blank password is the only way in, so setting one would "
                        f"close it. {hint or 'Install a key first, then re-run to harden.'}",

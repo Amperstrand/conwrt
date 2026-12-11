@@ -209,6 +209,8 @@ class CmdFlashTestCase(TestCase):
             captured.auth_type = c.auth_type
             captured.password_set = c.password_set
             captured.wan_ssh_enabled = c.wan_ssh_enabled
+            captured.expect_mac = c.expect_mac
+            captured.explicit_password = c.explicit_password
             return 0
 
         self.mocks["_run_state_machine"].side_effect = capture
@@ -760,6 +762,76 @@ class TestCmdFlashFingerprintLog(CmdFlashTestCase):
         self.assertEqual(rc, 0)
         # br-lan MAC adopted as router_mac when not explicitly given
         self.assertEqual(args.router_mac, "AA:BB:CC:DD:EE:FF")
+
+
+class TestCmdFlashSpecimenForThePasswordRung(CmdFlashTestCase):
+    """#1148: the post-flash password rung may only touch THE unit. cmd_flash
+    hands it the specimen's address: `--expect-mac`, else the router MAC the
+    flash already works with (given, or read off the unit before the flash)."""
+
+    def test_an_expected_mac_is_handed_to_the_rung(self):
+        ctx = self.captured_ctx()
+        self.run_cmd_flash(_make_args(image=self.image_path,
+                                      expect_mac="aa:bb:cc:00:11:22", router_mac="11:22:33:44:55:66"))
+        self.assertEqual(ctx.expect_mac, "aa:bb:cc:00:11:22")
+
+    def test_the_router_mac_stands_in_when_no_expected_mac_is_given(self):
+        ctx = self.captured_ctx()
+        self.run_cmd_flash(_make_args(image=self.image_path, router_mac="11:22:33:44:55:66"))
+        self.assertEqual(ctx.expect_mac, "11:22:33:44:55:66")
+
+    def test_a_br_lan_mac_read_before_the_flash_stands_in_too(self):
+        """The fingerprint's br-lan address becomes router_mac when none was
+        given: a live read of the unit that is about to be flashed is the
+        specimen as far as this run knows it."""
+        self.mocks["fingerprint_router"].return_value = {
+            "network": {"macs": {"br-lan": "AA:BB:CC:DD:EE:FF"}}}
+        ctx = self.captured_ctx()
+        self.run_cmd_flash(_make_args(image=self.image_path))
+        self.assertEqual(ctx.expect_mac, "AA:BB:CC:DD:EE:FF")
+
+    def test_nothing_known_no_gate(self):
+        ctx = self.captured_ctx()
+        self.run_cmd_flash(_make_args(image=self.image_path))
+        self.assertEqual(ctx.expect_mac, "")
+
+
+class TestCmdFlashLiteralPassword(CmdFlashTestCase):
+    """#1148: a literal --password is what the operator asked the unit to end
+    up with. It used to feed the ASU request only; the post-flash rung (which
+    sets it on a unit that came up blank, and records it) never saw it."""
+
+    def _request_args(self, **overrides):
+        overrides.setdefault("request_image", True)
+        overrides.setdefault("image", None)
+        overrides.setdefault("ssh_key", "/tmp/key.pub")
+        return _make_args(**overrides)
+
+    def test_a_request_image_flash_carries_the_literal_to_the_context(self):
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        ctx = self.captured_ctx()
+        rc = self.run_cmd_flash(self._request_args(password="chosen"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(ctx.explicit_password, "chosen")
+        self.assertTrue(ctx.password_set, "the image was asked to bake it")
+        self.assertEqual(self.mocks["_request_custom_image"].call_args.kwargs["password"], "chosen")
+
+    def test_a_sourced_image_flash_carries_the_literal_too(self):
+        """`--source-image --password X` passes validation; it is not unused."""
+        ctx = self.captured_ctx()
+        rc = self.run_cmd_flash(_make_args(image=None, request_image=False, password="chosen"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(ctx.explicit_password, "chosen")
+        self.assertEqual(ctx.password_set, False, "nothing was asked to bake it")
+
+    def test_a_random_password_is_not_a_literal(self):
+        self.mocks["_load_config"].return_value = _make_cfg(password_is_random=True)
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        ctx = self.captured_ctx()
+        rc = self.run_cmd_flash(self._request_args())
+        self.assertEqual(rc, 0)
+        self.assertEqual(ctx.explicit_password, "")
+        self.assertTrue(ctx.password_set)
 
 
 class TestCmdFlashSourceImage(CmdFlashTestCase):

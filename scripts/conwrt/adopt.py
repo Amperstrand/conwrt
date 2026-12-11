@@ -25,6 +25,9 @@ failure, DO NOT proceed on a failed gate):
 7. password  — the LAST rung, and not through the door: a random root
                password if the hash is blank, over the key-authenticated
                path (management IP, else link-local from an on-link host).
+               The unit that answers must be THE unit: its hardware
+               addresses are read over that path and compared with the
+               dossier's MAC before anything is set.
 
 Rung 7 closes the blank-password door on purpose — "no managed device
 keeps a blank root password" (owner decision 2026-12-06; both WS-AP3915i
@@ -32,7 +35,10 @@ mesh units were left blank by a `key`-then-stop adopt). It is last because
 every earlier rung NEEDS that door, and the audit it calls proves — from
 the unit's authorized_keys, never from a login that worked (a blank unit
 lets every login in) — that a key of this host is on the unit before it
-replaces the blank password. Consequence: `adopt` is not re-runnable
+replaces the blank password. It is also the specimen gate one rung earlier
+than the flash (#1148): on a shared bench another unit can hold the
+management address, and that unit must not get the password nor the
+recovery record. Consequence: `adopt` is not re-runnable
 on a unit it has completed — the door it dials is shut. That is the point;
 use the key (configure) or re-flash.
 
@@ -241,6 +247,15 @@ def gate_password(plan: AdoptPlan, runner=None) -> GateReport:
     host that reaches it. (Known limit: with ``--via`` there is no key path
     through the switch, so a management IP this host cannot route to ends
     the adoption here.)
+
+    The rung sets a password only on THE unit: ``plan.mac`` goes to the
+    audit as the specimen, and the unit that answers an address must carry
+    it (hardware addresses read over the key path) or nothing is set there.
+    When another unit holds the management address, the rung goes on to the
+    specimen's own link-local address — derived from the dossier MAC, so it
+    names one unit — and finishes there; the report says what sat at the
+    other address. If nothing is the specimen, the mismatch is what the
+    gate reports: it is the finding that matters, not the last dial's.
     """
     if not plan.set_password:
         return GateReport("password", True, "skipped (--no-password): root password left as it was")
@@ -248,22 +263,31 @@ def gate_password(plan: AdoptPlan, runner=None) -> GateReport:
     if plan.iface:
         targets.append(f"{derive_linklocal(plan.mac)}%{plan.iface}")
     result = None
+    stranger = None
     try:
         for target in targets:
             result = dc.ensure_root_password(
                 target, plan.key_path, source="adopt", runner=runner or _key_runner,
                 log_fn=lambda msg: print(msg, file=sys.stderr),
                 hint="the key adopt installed (--key) is not one this host can use — give the "
-                     "rung a private key with --key-file, or load it in the ssh-agent.")
-            if result.reached:
+                     "rung a private key with --key-file, or load it in the ssh-agent.",
+                expect_mac=plan.mac)
+            if result.not_the_specimen:
+                stranger = stranger or result
+            if result.reached and result.ok:
                 break
     except Exception as exc:  # a transport error inside a gate names the gate
         raise AdoptError(f"password: {exc}") from exc
     if result is None or not result.ok:
-        raise AdoptError(f"password: {result.reason if result else 'no path to the unit'}")
+        raise AdoptError(f"password: {(stranger or result).reason if (stranger or result) else 'no path to the unit'}")
     if result.changed:
-        return GateReport("password", True, f"random root password set, recorded to {result.record_path}")
-    return GateReport("password", True, "root password already set (left as it was)")
+        detail = f"random root password set, recorded to {result.record_path}"
+    else:
+        detail = "root password already set (left as it was)"
+    if stranger is not None:
+        detail += (f" — but {targets[0]} answered as another unit ({stranger.reason}): "
+                   "nothing was set there")
+    return GateReport("password", True, detail)
 
 
 def run_adoption(plan: AdoptPlan, door: Door, v4_timeout: int = 60,
@@ -303,6 +327,7 @@ def _dry_run_ladder(plan: AdoptPlan) -> list[str]:
         "# gate password (not through the door; with the key): "
         f"{dc.blank_password_probe()}  # on {plan.mgmt_ip.split('/')[0]}"
         + (f", then on {derive_linklocal(plan.mac)}%{plan.iface}" if plan.iface else "")
+        + f"; the unit must carry {plan.mac} ({dc.hardware_addresses_cmd()}), or nothing is set"
         + "; if len=0: passwd root (password over stdin), re-probe, record to "
         + str(dc.credentials_path())
         + ("" if plan.set_password else "  -- SKIPPED: --no-password"),

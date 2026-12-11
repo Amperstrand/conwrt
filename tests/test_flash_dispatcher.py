@@ -1716,7 +1716,8 @@ class TestRunStateMachine(TestCase):
             ctx = _make_ctx(state=State.COMPLETE)
             self.runner(ctx, queue.Queue(), None, None)
         self.mock_harden.assert_called_once_with(
-            "10.0.0.9", ssh_key="", model_id="test-model", provided=None)
+            "10.0.0.9", ssh_key="", model_id="test-model", provided=None, expect_mac="",
+            baked=False)
 
     def test_baked_password_is_passed_through_so_it_is_recorded(self):
         """A random password the image build was asked to bake existed only as
@@ -1728,19 +1729,26 @@ class TestRunStateMachine(TestCase):
             mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
             ctx = _make_ctx(state=State.COMPLETE)
             ctx.ssh_key_path = "/tmp/k"
+            ctx.password_set = True            # the ASU request carried it
             ctx.generated_password = "baked-pw"
             self.runner(ctx, queue.Queue(), None, None)
         self.mock_harden.assert_called_once_with(
-            "192.168.1.1", ssh_key="/tmp/k", model_id="test-model", provided="baked-pw")
+            "192.168.1.1", ssh_key="/tmp/k", model_id="test-model", provided="baked-pw", expect_mac="",
+            baked=True)
 
     def test_configured_literal_password_is_passed_through(self):
+        """A `[password]` literal baked into an ASU image: baked, so a password
+        the unit already has is probably that one."""
         with _quiet_postflash_chain() as mocks:
             mocks["_load_config"].return_value = SimpleNamespace(
                 password_literal="lit-pw", password_is_key_only=False)
             mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
-            self.runner(_make_ctx(state=State.COMPLETE), queue.Queue(), None, None)
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.password_set = True
+            self.runner(ctx, queue.Queue(), None, None)
         self.mock_harden.assert_called_once_with(
-            "192.168.1.1", ssh_key="", model_id="test-model", provided="lit-pw")
+            "192.168.1.1", ssh_key="", model_id="test-model", provided="lit-pw", expect_mac="",
+            baked=True)
 
     def test_key_only_is_the_explicit_opt_out(self):
         """--no-password / [password] mode = "key-only" is the operator's own
@@ -1763,10 +1771,86 @@ class TestRunStateMachine(TestCase):
             mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
             ctx = _make_ctx(state=State.COMPLETE)
             ctx.auth_type = "key-and-password"
+            ctx.password_set = True
             ctx.generated_password = "chosen"
             self.runner(ctx, queue.Queue(), None, None)
         self.mock_harden.assert_called_once_with(
-            "192.168.1.1", ssh_key="", model_id="test-model", provided="chosen")
+            "192.168.1.1", ssh_key="", model_id="test-model", provided="chosen", expect_mac="",
+            baked=True)
+
+    def test_the_rung_is_told_which_unit_it_may_touch(self):
+        """#1148: the rung sets a password only on THE unit. cmd_flash puts the
+        specimen's address on the context (--expect-mac, else the router MAC);
+        the chain hands it down, and the audit refuses any other unit."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.expect_mac = "b4:2d:56:25:79:b1"
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "192.168.1.1", ssh_key="", model_id="test-model", provided=None,
+            expect_mac="b4:2d:56:25:79:b1", baked=False)
+
+    def test_a_literal_password_on_the_command_line_reaches_the_rung(self):
+        """#1148: `flash --request-image --password X` with a literal Y in the
+        config baked X — and the rung was handed Y. If the unit came up with
+        X, the recovery record said Y; if it came up blank, the rung set Y.
+        The command line wins where it speaks."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal="lit-pw", password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.auth_type = "key-and-password"
+            ctx.password_set = True
+            ctx.explicit_password = "chosen"
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "192.168.1.1", ssh_key="", model_id="test-model", provided="chosen", expect_mac="",
+            baked=True)
+
+    def test_a_literal_password_reaches_the_rung_on_a_prebuilt_image_flash(self):
+        """`--source-image --password X` passed validation and was silently
+        unused. A prebuilt image cannot bake X: the rung sets it on a unit
+        that came up blank — and must not record X for one that came up with
+        a password of its own (`baked=False`)."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal="lit-pw", password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.explicit_password = "chosen"      # what a sourced-image flash carries
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "192.168.1.1", ssh_key="", model_id="test-model", provided="chosen", expect_mac="",
+            baked=False)
+
+    def test_a_configured_literal_on_a_prebuilt_image_is_set_but_never_assumed(self):
+        """The config's literal reaches the rung on every path (a stock image
+        comes up blank); only an image that was ASKED to bake it makes a
+        password the unit already has probably that one."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal="lit-pw", password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            self.runner(_make_ctx(state=State.COMPLETE), queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "192.168.1.1", ssh_key="", model_id="test-model", provided="lit-pw", expect_mac="",
+            baked=False)
+
+    def test_a_literal_password_beats_a_key_only_config_on_a_prebuilt_flash(self):
+        """`--source-image --password X` with `[password] mode = "key-only"`:
+        the command line spoke; the rung is not skipped."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=True)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.explicit_password = "chosen"
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_called_once()
 
     def test_the_rung_runs_after_the_inventory(self):
         """The inventory fingerprint dials without the flash key: on a stock
@@ -1810,8 +1894,21 @@ class TestHardenRung(TestCase):
                                                     left_blank=False)
                 self.assertIs(fd._harden_root_password_post_flash("1.2.3.4", "", "m", provided="p"), ok)
                 audit.assert_called_once_with("1.2.3.4", None, "p", model_id="m", source="flash",
-                                              log_fn=fd.log, runner=fd.run_ssh)
+                                              log_fn=fd.log, runner=fd.run_ssh, expect_mac="",
+                                              delivered=False)
                 self.assertNotIn("conwrt adopt", " ".join(str(c.args[0]) for c in log.call_args_list))
+
+    def test_hands_the_expected_address_to_the_audit(self):
+        from conwrt import flash_dispatcher as fd
+        with patch.object(fd, "ensure_root_password") as audit, patch.object(fd, "log"):
+            audit.return_value = SimpleNamespace(
+                ok=False, reached=True, left_blank=False, not_the_specimen=True,
+                reason="... specimen mismatch ...")
+            self.assertFalse(fd._harden_root_password_post_flash(
+                "1.2.3.4", "", "m", expect_mac="b4:2d:56:25:79:b1"))
+            audit.assert_called_once_with("1.2.3.4", None, None, model_id="m", source="flash",
+                                          log_fn=fd.log, runner=fd.run_ssh,
+                                          expect_mac="b4:2d:56:25:79:b1", delivered=False)
 
     def test_points_at_adopt_when_the_unit_stayed_blank(self):
         """A stock image comes up with no key: the rung cannot get in, and
@@ -1826,6 +1923,17 @@ class TestHardenRung(TestCase):
                 audit.return_value = audit_result
                 self.assertFalse(fd._harden_root_password_post_flash("1.2.3.4", "", "m"))
                 self.assertIn("conwrt adopt", " ".join(str(c.args[0]) for c in log.call_args_list))
+
+    def test_tells_the_audit_whether_the_image_carried_the_password(self):
+        """`baked` is what makes the audit record a password the unit already
+        has as probably the given one; a prebuilt image bakes nothing."""
+        from conwrt import flash_dispatcher as fd
+        with patch.object(fd, "ensure_root_password") as audit, patch.object(fd, "log"):
+            audit.return_value = SimpleNamespace(ok=True, reached=True, reason="", left_blank=False)
+            fd._harden_root_password_post_flash("1.2.3.4", "", "m", provided="p", baked=True)
+            audit.assert_called_once_with("1.2.3.4", None, "p", model_id="m", source="flash",
+                                          log_fn=fd.log, runner=fd.run_ssh, expect_mac="",
+                                          delivered=True)
 
     def test_a_failed_dial_is_reported_never_raised(self):
         """The flash has succeeded by the time this runs: a dial that timed

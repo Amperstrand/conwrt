@@ -268,7 +268,7 @@ def test_ensure_explicit_password_record_skips_random_key(monkeypatch, tmp_path)
     entry = json.loads(credfile.read_text().splitlines()[0])
     assert entry["root_password"] == "op-chosen-pw"
     assert entry["mac"] == ""
-    assert entry["source"] == "configure-explicit"
+    assert (entry["source"], entry["evidence"]) == ("configure-explicit", "assumed")
     assert any("random" in line for line in logs)
 
 
@@ -463,7 +463,8 @@ def test_ensure_records_explicit_password_when_set(monkeypatch, tmp_path):
     entry = _recorded(credfile)
     assert entry["root_password"] == "op-chosen-pw"
     assert entry["source"] == "configure-explicit"
-    # it was not (cannot be) verified over ssh: the log says it is assumed
+    # it was not (cannot be) verified over ssh: the record and the log say so
+    assert entry["evidence"] == "assumed"
     assert any("assumed to be the unit's; not verified" in line for line in logs)
 
 
@@ -834,6 +835,371 @@ def test_audit_distinguishes_reached_changed_ok(monkeypatch, tmp_path):
     assert result.mac == "aa:bb" and result.record_path is not None
     assert _recorded(result.record_path)["source"] == "adopt"
 
+
+# --- the specimen gate (#1148 P2): a password only ever on THE unit ---------
+
+SPECIMEN = "aa:bb:cc:00:11:22"
+STRANGER = "00:11:22:33:44:55"
+
+
+def test_an_expected_address_is_read_over_the_key_path_before_anything_is_set(
+        monkeypatch, tmp_path):
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    replies = [_Resp("len=0\n"), _Resp(f"00:00:00:00:00:00\neth0\n{SPECIMEN}\n"),
+               UNIT_HAS_HOST_KEY, MAC, _Resp("ok"), _Resp("len=63\n")]
+    keys_seen: list[str | None] = []
+
+    def runner(ip, cmd, key=None, **kwargs):
+        keys_seen.append(key)
+        return _runner(replies, calls, inputs)(ip, cmd, key=key, **kwargs)
+
+    logs = []
+    result = dc.ensure_root_password("1.2.3.4", ssh_key="/k", runner=runner, expect_mac=SPECIMEN,
+                                     log_fn=logs.append)
+    assert result.ok and result.changed and not result.not_the_specimen
+    assert calls[0] == dc.blank_password_probe(), "a probe that does not answer names no unit"
+    assert calls[1] == dc.hardware_addresses_cmd()
+    assert calls[2] == dc._AUTHORIZED_KEYS_CMD, "the identity is read before the key proof"
+    assert keys_seen[1] == "/k", "over the key-authenticated path, like every other dial"
+    assert _recorded(credfile)["mac"] == "aa:bb:cc:00:11:22"
+
+
+def test_the_unit_may_carry_the_expected_address_on_any_of_its_ports(monkeypatch, tmp_path):
+    """The dossier names one port's address (often the label's); a unit has
+    several. The specimen is whichever unit CARRIES it, on any interface."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    replies = [_Resp("len=0\n"), _Resp(f"lo\n{STRANGER}\nbr-lan\n{SPECIMEN.upper()}\nwlan0\n"),
+               UNIT_HAS_HOST_KEY, MAC, _Resp("ok"), _Resp("len=63\n")]
+    result = dc.ensure_root_password("1.2.3.4", ssh_key=None, runner=_runner(replies, calls, inputs),
+                                     expect_mac="AA-BB-CC-00-11-22")
+    assert result.ok and result.changed
+
+
+def test_a_unit_that_does_not_carry_the_expected_address_gets_nothing(monkeypatch, tmp_path):
+    """Another unit holds the management address (a shared bench): it is left
+    exactly as it is — no password, no record under ITS address, no key proof."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    calls, inputs = [], []
+    replies = [_Resp("len=0\n"), _Resp(f"{STRANGER}\n00:11:22:33:44:56\n")]
+    logs = []
+    result = dc.ensure_root_password("1.2.3.4", ssh_key=None, runner=_runner(replies, calls, inputs),
+                                     expect_mac=SPECIMEN, log_fn=logs.append)
+    assert not result.ok and not result.changed and result.reached
+    assert result.not_the_specimen and not result.left_blank
+    assert "specimen mismatch at 1.2.3.4" in result.reason
+    assert SPECIMEN in result.reason and STRANGER in result.reason
+    assert "wrong unit" in result.reason
+    assert [c for c in calls if "passwd" in c] == []
+    assert not any("authorized_keys" in c for c in calls)
+    assert not credfile.exists()
+    assert any("specimen mismatch" in line for line in logs)
+
+
+def test_an_existing_password_on_a_stranger_is_not_recorded_as_the_given_one(monkeypatch, tmp_path):
+    """The record is keyed by the unit that answered: for a stranger that is
+    the wrong unit's address with our password against its name."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    calls, inputs = [], []
+    replies = [_Resp("len=63\n"), _Resp(f"{STRANGER}\n")]
+    result = dc.ensure_root_password("1.2.3.4", None, "op-chosen-pw", runner=_runner(replies, calls, inputs),
+                                     expect_mac=SPECIMEN)
+    assert not result.ok and result.not_the_specimen
+    assert not credfile.exists()
+
+
+@pytest.mark.parametrize("answer", [
+    _Resp("", 255),            # the dial itself failed
+    _Resp("", 1),              # nothing to read
+    _Resp("\n"),               # no address on any interface
+    _Resp("not:an:address\n"), # text that is not an address
+])
+def test_an_expected_address_that_cannot_be_read_refuses(monkeypatch, tmp_path, answer):
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    replies = [_Resp("len=0\n"), answer]
+    result = dc.ensure_root_password("1.2.3.4", None, runner=_runner(replies, calls, inputs),
+                                     expect_mac=SPECIMEN)
+    assert not result.ok and not result.changed and result.not_the_specimen
+    assert "no hardware address readable" in result.reason
+    assert [c for c in calls if "passwd" in c] == []
+    assert not credfile.exists()
+
+
+def test_an_expected_address_that_is_not_a_mac_refuses(monkeypatch, tmp_path):
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    calls: list[str] = []
+    result = dc.ensure_root_password("1.2.3.4", None, runner=_always(_Resp("len=0\n"), calls),
+                                     expect_mac="ap-lan4")
+    assert not result.ok and result.not_the_specimen
+    assert "'ap-lan4' is not a MAC address" in result.reason
+    assert calls == [dc.blank_password_probe()], "nothing else is dialled on an unnameable specimen"
+
+
+def test_a_dial_that_dies_while_the_addresses_are_read_sets_nothing(monkeypatch, tmp_path):
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    calls: list[str] = []
+
+    def runner(ip, cmd, key=None, **kwargs):
+        calls.append(cmd)
+        if "/sys/class/net/*" in cmd:
+            raise subprocess.TimeoutExpired("ssh", 30)
+        return _Resp("len=0\n")
+
+    result = dc.ensure_root_password("1.2.3.4", None, runner=runner, expect_mac=SPECIMEN)
+    assert not result.ok and result.not_the_specimen
+    assert "stopped answering while its hardware addresses were read" in result.reason
+    assert [c for c in calls if "passwd" in c] == []
+    assert not credfile.exists()
+
+
+def test_the_expected_address_can_come_from_the_environment(monkeypatch, tmp_path):
+    """`configure` has no flag for it and adopt/flash pass what they know; any
+    rung honours CONWRT_EXPECT_MAC — the name the flow step reads too. A
+    specimen named by the caller wins over the environment."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    monkeypatch.setenv("CONWRT_EXPECT_MAC", SPECIMEN)
+    calls, inputs = [], []
+    replies = [_Resp("len=0\n"), _Resp(f"{STRANGER}\n")]
+    result = dc.ensure_root_password("1.2.3.4", None, runner=_runner(replies, calls, inputs))
+    assert result.not_the_specimen, "the environment names a unit this one is not"
+
+    calls, inputs = [], []
+    replies = [_Resp("len=0\n"), _Resp(f"{STRANGER}\n"), UNIT_HAS_HOST_KEY, MAC,
+               _Resp("ok"), _Resp("len=63\n")]
+    _this_host_offers(monkeypatch, HOST_KEY)
+    result = dc.ensure_root_password("1.2.3.4", None, runner=_runner(replies, calls, inputs),
+                                     expect_mac=STRANGER)
+    assert result.ok and result.changed, "the caller's specimen outranks the environment's"
+
+
+def test_without_an_expected_address_nothing_is_read(monkeypatch, tmp_path):
+    monkeypatch.delenv("CONWRT_EXPECT_MAC", raising=False)
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(tmp_path / "c.jsonl"))
+    calls: list[str] = []
+    dc.ensure_root_password("1.2.3.4", None, runner=_always(_Resp("", 255), calls))
+    dc.ensure_root_password("1.2.3.4", None, runner=_always(_Resp("len=63\n"), calls))
+    assert not any("/sys/class/net/*" in c for c in calls)
+
+
+def test_mac_digits_accepts_the_dossier_notations_and_refuses_the_rest():
+    assert dc.mac_digits("aa:bb:cc:00:11:22") == "aabbcc001122"
+    assert dc.mac_digits("AA-BB-CC-00-11-22") == "aabbcc001122"
+    assert dc.mac_digits("aabb.cc00.1122") == "aabbcc001122"
+    assert dc.mac_digits("AABBCC001122") == "aabbcc001122"
+    assert dc.mac_digits("") == "" and dc.mac_digits("ap-lan4") == ""
+    assert dc.mac_digits("aa:bb:cc:00:11:22:33") == "" and dc.mac_digits(" aa:bb:cc:00:11:22 ") == ""
+
+
+# --- one proof, the daemons' grammar (#1148 P2): a key behind options, or of a
+# type the client will not offer, is no way back in ---------------------------
+
+DSA = "ssh-dss " + HOST_KEY.split()[1]
+SK = "sk-ssh-ed25519@openssh.com " + HOST_KEY.split()[1]
+
+
+def test_a_key_behind_options_is_no_way_back_in():
+    """command= runs one forced command instead of the shell; from= and an
+    expiry refuse the login; restrict and no-pty cut the pty — and dropbear
+    refuses the whole line for an option it does not know. So no line that
+    starts with an option is a proof, whichever option it is."""
+    for line in (
+        f'command="uptime" {HOST_KEY}',
+        f'from="192.168.1.0/24" {HOST_KEY}',
+        f'restrict {HOST_KEY}',
+        f'no-pty {HOST_KEY}',
+        f'expiry-time="20991231235959" {HOST_KEY}',      # still valid for 73 years
+        f'expiry-time="20200101000000" {HOST_KEY}',
+        f'no-agent-forwarding,permitopen="host:22" {HOST_KEY}',
+        f'cert-authority {HOST_KEY}',
+        f'restrict,{HOST_KEY}',                           # no space before the type: no daemon reads a key there
+    ):
+        assert dc._way_back_in(line + "\n") == set(), line
+    assert dc._way_back_in(HOST_KEY + "\n") == {HOST_KEY}, "the same key, bare, is"
+
+
+def test_the_old_reader_still_sees_the_key_behind_the_options():
+    """The generic reader is what names the problem in the refusal ('a key of
+    this host is on it, but not as a way back in'); it was wrong only as the
+    proof."""
+    assert dc._public_key_blobs(f'command="uptime" {HOST_KEY}\n') == {HOST_KEY}
+
+
+def test_a_bare_key_line_is_read_the_way_both_daemons_read_it():
+    """The grammar OpenSSH's sshkey_read and dropbear's checkpubkey_line agree
+    on: optional blanks, the key type, ONE space, the base64 blob, then a
+    space or the end of the line."""
+    blob = HOST_KEY.split()[1]
+    for text, want in (
+        (HOST_KEY, {HOST_KEY}),                                    # no trailing newline
+        (f"  {HOST_KEY} host@bench\n", {HOST_KEY}),
+        (f"\t{HOST_KEY}\n", {HOST_KEY}),
+        (f"{OTHER_KEY} x\n{HOST_KEY}\n", {OTHER_KEY, HOST_KEY}),   # one key per line
+        (f"# off\n\n{HOST_KEY}\r\n", {HOST_KEY}),                  # CRLF: dropbear ends the line at the CR
+    ):                                                             # and OpenSSH's decoder skips it
+        assert dc._way_back_in(text) == want, text
+
+
+def test_nothing_else_is_a_key_line_for_both_daemons():
+    """A line that one daemon would not read as a bare key is no proof —
+    whoever runs on the unit. A commented-out key, one quoted in an option or
+    a comment, the type and the blob not separated by exactly one space, a
+    blob that does not end at a space, a bare CR inside the line."""
+    blob = HOST_KEY.split()[1]
+    for text in (f"ssh-ed25519\t{blob}\n",                 # a tab: dropbear wants a space
+                 f"ssh-ed25519  {blob}\n",                 # two spaces
+                 f"{HOST_KEY}\tcomment\n",                 # the blob runs to the next space on dropbear
+                 f"{HOST_KEY},restrict\n",
+                 f"SSH-ED25519 {blob}\n",
+                 "#" + HOST_KEY + "\n", f"   # {HOST_KEY} off\n",
+                 f'command="echo {HOST_KEY}" ssh-rsa AAAAREAL x\n',
+                 f"ssh-ed25519 {blob[:20]}\r{blob[20:]}\n",
+                 "The agent has no identities.\n", ""):
+        assert dc._way_back_in(text) == set(), text
+    # another key, with ours quoted in its comment: that key, not ours
+    assert dc._way_back_in(f"{OTHER_KEY} # {HOST_KEY}\n") == {OTHER_KEY}
+
+
+def test_only_the_types_a_stock_client_offers_are_a_way_back_in():
+    blob = HOST_KEY.split()[1]
+    types = ("ssh-rsa", "ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521")
+    assert dc._WAY_IN_KEY_TYPES == types
+    for way_in in types:
+        assert dc._way_back_in(f"{way_in} {blob}\n") == {f"{way_in} {blob}"}
+    for other in ("ssh-dss", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
+                  "ssh-xmss@openssh.com"):
+        assert dc._way_back_in(f"{other} {blob}\n") == set(), other
+
+
+def test_this_host_offers_no_key_of_a_type_the_client_will_not_offer(monkeypatch):
+    """`ssh -G` lists ssh-dss and the sk-* types among the algorithms a build
+    was compiled with; whether the client OFFERS them is another matter: no
+    OpenSSH offers DSA by default since 7.0 (9.8 dropped it), and an sk-* key
+    needs a token and a touch. Such a key on the unit is no way back in."""
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    monkeypatch.setattr(dc, "_shown", lambda *argv: "")
+    monkeypatch.setattr(dc, "_usable_public_keys", lambda path: {HOST_KEY, DSA, SK, "ssh-xmss@openssh.com X"})
+    assert dc.offered_public_keys("1.2.3.4", "/k") == {HOST_KEY}
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/run/user/1000/agent")
+    monkeypatch.setattr(dc, "_shown", lambda *argv: f"{DSA}\n{SK}\n" if argv[0] == "ssh-add" else "")
+    assert dc.offered_public_keys("1.2.3.4", None) == set()
+
+
+def test_a_unit_whose_only_copy_of_our_key_is_restricted_is_left_blank(monkeypatch, tmp_path):
+    """#1148 P2: the key IS on the unit, so the old audit counted it proven,
+    closed the blank door — and every login afterwards ran the forced command
+    instead of a shell. Left blank now, and the refusal names the key."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    monkeypatch.delenv("CONWRT_EXPECT_MAC", raising=False)
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    replies = [_Resp("len=0\n"), _Resp(f'command="uptime" {HOST_KEY}\n')]
+    logs = []
+    result = dc.ensure_root_password("1.2.3.4", None, runner=_runner(replies, calls, inputs),
+                                     log_fn=logs.append)
+    assert not result.ok and result.left_blank and not result.changed
+    assert "a key of this host is on 1.2.3.4, but not as a way back in" in result.reason
+    assert "options" in result.reason and "plain line" in result.reason
+    assert not any("passwd" in c for c in calls) and not credfile.exists()
+    assert any("not as a way back in" in line for line in logs)
+
+
+def test_a_unit_holding_only_our_dsa_key_is_left_blank_and_told_the_type(monkeypatch, tmp_path):
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    _this_host_offers(monkeypatch)                       # nothing offered the client will use
+    monkeypatch.setattr(dc, "_offered_keys", lambda ip, key: {DSA})
+    calls, inputs = [], []
+    replies = [_Resp("len=0\n"), _Resp(DSA + "\n")]
+    result = dc.ensure_root_password("1.2.3.4", None, runner=_runner(replies, calls, inputs))
+    assert not result.ok and result.left_blank
+    assert "a key of this host is on 1.2.3.4" in result.reason and "ssh-dss" in result.reason
+    assert not any("passwd" in c for c in calls) and not credfile.exists()
+
+
+def test_a_unit_with_none_of_our_keys_is_refused_as_before(monkeypatch, tmp_path):
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    replies = [_Resp("len=0\n"), _Resp(f'command="uptime" {OTHER_KEY}\n')]
+    result = dc.ensure_root_password("1.2.3.4", None, runner=_runner(replies, calls, inputs))
+    assert not result.ok and result.left_blank
+    assert "no SSH key this host can use is on 1.2.3.4" in result.reason
+
+
+
+# --- the recovery record says what the unit actually received (#1148 P2) -------
+
+def test_a_password_this_run_did_not_deliver_is_never_recorded_as_the_units(
+        monkeypatch, tmp_path):
+    """A prebuilt image plus `--password X`: nothing carried X to the unit. If
+    it came up with a password, that is the image's — recording X for it
+    put the wrong password in the recovery record (#1148)."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    monkeypatch.delenv("CONWRT_EXPECT_MAC", raising=False)
+    calls, inputs = [], []
+    logs = []
+    result = dc.ensure_root_password("1.2.3.4", None, "chosen", delivered=False,
+                                     runner=_runner([_Resp("len=63\n")], calls, inputs),
+                                     log_fn=logs.append)
+    assert result.ok and not result.changed, "the unit has a password: the policy holds"
+    assert calls == [dc.blank_password_probe()], "nothing else is dialled, nothing read"
+    assert not credfile.exists()
+    said = "\n".join(logs)
+    assert "this run did not give it" in said and "not recorded" in said
+    assert "chosen" not in said, "the password itself never enters a log line"
+
+
+def test_a_password_this_run_delivered_is_recorded_as_assumed(monkeypatch, tmp_path):
+    """Baked into the image, or set by the run itself: a password the unit
+    already has is probably that one — and the record says it is an
+    assumption, not a verification."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    replies = [_Resp("len=63\n"), _Resp(f"{_random(7)} random eth0\n")]
+    result = dc.ensure_root_password("1.2.3.4", None, "baked-pw", source="flash",
+                                     runner=_runner(replies, [], []))
+    assert result.ok
+    entry = _recorded(credfile)
+    assert (entry["root_password"], entry["source"], entry["evidence"]) == (
+        "baked-pw", "flash-explicit", "assumed")
+
+
+def test_an_issued_password_is_recorded_as_issued(monkeypatch, tmp_path):
+    """One conwrt set itself, over the key path, right after writing the line."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    result = dc.ensure_root_password("1.2.3.4", None, "op-chosen-pw",
+                                     runner=_runner(_blank_unit_that_takes_the_password(),
+                                                    calls, inputs))
+    assert result.changed and result.record_path == credfile
+    assert (_recorded(credfile)["root_password"], _recorded(credfile)["evidence"]) == (
+        "op-chosen-pw", "issued")
+
+
+def test_the_record_says_on_what_basis_it_claims_the_password(tmp_path):
+    path = tmp_path / "c.jsonl"
+    dc.record("pw", path=path)
+    dc.record("pw", path=path, evidence="assumed")
+    assert [json.loads(line)["evidence"] for line in path.read_text().splitlines()] == [
+        "issued", "assumed"]
 
 
 def test_the_dial_key_is_among_the_configured_identities(tmp_path, monkeypatch):
