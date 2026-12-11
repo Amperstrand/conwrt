@@ -34,19 +34,92 @@ from ssh_utils import ssh_cmd, scp_cmd
 LogFn = Callable[[str], None]
 
 
+# Which package manager the unit has: apk on OpenWrt 25.12, opkg before it.
+# Each is detected only by its own successful `command -v`, and the trailing
+# `true` keeps a lookup miss out of the exit status (#1028).
+_PKG_MANAGER_PROBE = (
+    "command -v apk >/dev/null 2>&1 && echo apk; "
+    "command -v opkg >/dev/null 2>&1 && echo opkg; true"
+)
+
+
+def _detect_package_manager(ip: str, ssh_key: str) -> str:
+    """`apk`, `opkg`, or '' when neither is on the PATH or the unit did not answer."""
+    try:
+        r = subprocess.run(
+            ssh_cmd(ip, _PKG_MANAGER_PROBE, key=ssh_key or None, connect_timeout=10),
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return ""
+    if r.returncode != 0:
+        return ""
+    found = r.stdout.split()
+    if "apk" in found:  # first, like opkg_install_script
+        return "apk"
+    if "opkg" in found:
+        return "opkg"
+    return ""
+
+
 def _check_missing_packages(
     ip: str, ssh_key: str, log: LogFn, packages: list[str],
-) -> list[str]:
-    if not packages:
-        return []
-    r = subprocess.run(
-        ssh_cmd(ip, "opkg list-installed 2>/dev/null", key=ssh_key or None, connect_timeout=10),
-        capture_output=True, text=True, timeout=15, check=False,
-    )
-    if r.returncode != 0:
-        return list(packages)
-    installed = set(line.split()[0] for line in r.stdout.splitlines() if line.strip())
-    return [p for p in packages if p not in installed]
+    remove: list[str] | None = None, manager: str = "",
+) -> tuple[list[str], list[str]] | None:
+    """What the package phase still has to do: (missing, installed to remove).
+
+    Returns None when that cannot be told — no known package manager on the
+    unit, no answer, or an apk probe that exited with other than 0/1. None
+    is not "missing": on a 25.12 (apk) unit `opkg list-installed` exits 127,
+    every baked package was reported missing, and an offline run then waited
+    60 s and warned "Package install failed" (#1028).
+
+    opkg keeps its historical answer: a completed `opkg list-installed`
+    that still fails means everything is missing — the install script
+    re-checks each package and self-heals that case.
+    """
+    remove = remove or []
+    if not packages and not remove:
+        return [], []
+    named = packages + [p for p in remove if p not in packages]
+    if manager == "apk":
+        # `apk info -e <pkg>` exits 0 for an installed package and 1 for one
+        # that is not; any other status is apk failing, not an answer.
+        command = f'for p in {" ".join(named)}; do apk info -e "$p" >/dev/null 2>&1; echo "$p=$?"; done'
+        timeout = 30
+    elif manager == "opkg":
+        command = "opkg list-installed 2>/dev/null"
+        timeout = 15
+    else:
+        log("  ⚠ no package manager on the unit (neither apk nor opkg) — cannot check installed packages")
+        return None
+    try:
+        r = subprocess.run(
+            ssh_cmd(ip, command, key=ssh_key or None, connect_timeout=10),
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        r = None
+    # 255 is ssh's own failure status: no session, so no answer from anyone.
+    if r is None or r.returncode == 255:
+        log("  ⚠ no answer from the unit — cannot check installed packages")
+        return None
+    if manager == "opkg":
+        if r.returncode != 0:
+            return list(packages), list(remove)
+        installed = set(line.split()[0] for line in r.stdout.splitlines() if line.strip())
+        return [p for p in packages if p not in installed], [p for p in remove if p in installed]
+    status: dict[str, int] = {}
+    if r.returncode == 0:
+        for line in r.stdout.splitlines():
+            name, _, code = line.strip().rpartition("=")
+            if code.isdigit():
+                status[name] = int(code)
+    for name in named:
+        if status.get(name) not in (0, 1):
+            log(f"  ⚠ apk did not answer for {name} — cannot check installed packages")
+            return None
+    return [p for p in packages if status[p] == 1], [p for p in remove if status[p] == 0]
 
 
 def _wait_for_internet(ip: str, ssh_key: str, log: LogFn, timeout: int = 60) -> bool:
@@ -167,6 +240,22 @@ def _run_step_script(
             log(f"    stderr: {r.stderr.strip()[:200]}")
         return False
     return True
+
+
+def _scp_fallback(
+    ip: str, packages: list[str], ssh_key: str, log: LogFn, manager: str, why: str,
+) -> bool:
+    """The SCP fallback once the online install did not happen (`why`).
+
+    It downloads .ipk files and runs `opkg install`, so it cannot work on an
+    apk unit (25.12 serves a packages.adb index): skipped there in one line
+    instead of a round of downloads that end in "opkg: not found" (#1028).
+    """
+    if manager == "apk":
+        log(f"  ⚠ apk: {why} — the SCP fallback is opkg-only and is not tried")
+        return False
+    log(f"  ⚠ opkg: {why} — trying SCP fallback...")
+    return _scp_install_packages(ip, packages, ssh_key, log)
 
 
 def _scp_install_packages(
@@ -386,18 +475,24 @@ def apply_plan(
     # Phase 2: Install packages (after WWAN_SETUP + WIFI_STA brought WAN up)
     packages_ok = True
     if opkg_pkgs or opkg_remove:
-        missing = _check_missing_packages(ip, ssh_key, _log, opkg_pkgs)
-        if not missing and not opkg_remove:
-            _log(f"  ✓ all {len(opkg_pkgs)} package(s) already installed")
-        elif _wait_for_internet(ip, ssh_key, _log, timeout=60):
-            _log(f"  opkg: installing {len(missing)} package(s)...")
-            script = opkg_install_script(missing, opkg_remove)
-            if not _run_ssh(ip, script, ssh_key, _log, timeout=300):
-                _log("  ⚠ opkg install failed, trying SCP fallback...")
-                packages_ok = _scp_install_packages(ip, missing, ssh_key, _log)
-        else:
-            _log("  ⚠ opkg: no internet after 60s — trying SCP fallback...")
-            packages_ok = _scp_install_packages(ip, missing, ssh_key, _log)
+        manager = _detect_package_manager(ip, ssh_key)
+        pending = _check_missing_packages(ip, ssh_key, _log, opkg_pkgs, opkg_remove, manager)
+        if pending is not None:
+            missing, to_remove = pending
+            if not missing and not to_remove:
+                done: list[str] = []
+                if opkg_pkgs:
+                    done.append(f"all {len(opkg_pkgs)} package(s) already installed")
+                if opkg_remove:
+                    done.append("nothing to remove")
+                _log(f"  ✓ {', '.join(done)}")
+            elif _wait_for_internet(ip, ssh_key, _log, timeout=60):
+                _log(f"  {manager}: installing {len(missing)} package(s)...")
+                script = opkg_install_script(missing, to_remove)
+                if not _run_ssh(ip, script, ssh_key, _log, timeout=300):
+                    packages_ok = _scp_fallback(ip, missing, ssh_key, _log, manager, "install failed")
+            else:
+                packages_ok = _scp_fallback(ip, missing, ssh_key, _log, manager, "no internet after 60s")
 
     if not packages_ok and opkg_pkgs:
         affected = [s.use_case_name for s in plan.steps
