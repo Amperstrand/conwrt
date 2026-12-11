@@ -1092,6 +1092,19 @@ const MESH11SD_WAN_PROBE_BLOCK: &str = "if ! uci -q get network.wan >/dev/null 2
  \tuci set network.wan.auto='0'\n\
  \t[ \"$(uci -q get network.wan.device)\" = stub-wan ] && uci commit network\n\
  fi\n";
+/// The exact block `_LAN_BRIDGE_BLOCK` in `scripts/use_cases/mesh11sd.py`
+/// (tabs included).
+const MESH11SD_LAN_BRIDGE_BLOCK: &str = "dev=$(uci -q get network.lan.device || true)\n\
+ if [ -n \"$dev\" ]; then\n\
+ \tuci -q revert network 2>/dev/null || true\n\
+ \tfor s in $(uci -q show network 2>/dev/null | sed -n 's/^network\\.\\([^.]*\\)\\.type=.bridge.$/\\1/p'); do\n\
+ \t\t[ \"$(uci -q get network.$s.name)\" = \"$dev\" ] || continue\n\
+ \t\t[ -z \"$(uci -q get network.$s.ports)\" ] || continue\n\
+ \t\t[ \"$(uci -q get network.$s.bridge_empty)\" = 1 ] && continue\n\
+ \t\tuci set network.$s.bridge_empty='1'\n\
+ \t\t[ \"$(uci -q get network.$s.bridge_empty)\" = 1 ] && uci commit network && echo \"mesh11sd: bridge_empty='1' set on the lan bridge ($dev): a bridge with no ports stays in place when the wifi interfaces are torn down\"\n\
+ \tdone\n\
+fi\n";
 
 #[test]
 fn mesh11sd_defaults_commit_before_restart_match_python() {
@@ -1123,10 +1136,44 @@ fn mesh11sd_defaults_commit_before_restart_match_python() {
             "rm -f \"$f.new\"",
             "echo \"mesh11sd 7.3.1: the fix did not reproduce the known patched file ($now): daemon left untouched; a mesh id whose ULA base has a leading zero will not peer\" >&2",
             "fi",
-            "elif [ \"$have\" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then",
+            "elif [ \"$have\" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ] || [ \"$have\" = 6267bf9468f75aff381ab5bedc02f876f6b5a2228604cd86d770d3f74a80723c ]; then",
             "echo \"mesh11sd 7.3.1: leading-zero ULA fix already installed\"",
             "else",
             "echo \"mesh11sd: unknown build ($have): leading-zero ULA fix not applied\"",
+            "fi",
+            "f=/usr/sbin/mesh11sd",
+            "have=$(sha256sum \"$f\" 2>/dev/null | cut -d' ' -f1)",
+            "if [ ! -f \"/usr/sbin/mesh11sd\" ]; then",
+            "echo \"mesh11sd: /usr/sbin/mesh11sd not found: stall-rule fix not applied (is mesh11sd installed?)\"",
+            "elif [ \"$have\" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then",
+            "{",
+            "head -n 2243 \"$f\"",
+            "printf '	# Counter went backwards. The vif was replaced, so the old baseline is void.\\n'",
+            "printf '	# Take this sample as the new baseline and judge the new vif on the next pass.\\n'",
+            "printf '	mesh_ctr_if=\"$ifname\"\\n'",
+            "printf '	mesh_ctr_rx=\"$rx\"\\n'",
+            "printf '	mesh_ctr_tx=\"$tx\"\\n'",
+            "printf '	log_info \"mesh radio counters went backwards, $ifname replaced, new baseline rx [ $rx ] tx [ $tx ]\"\\n'",
+            "printf '	write_to_watchdog_nonvolatile_log\\n'",
+            "printf '	return 1\\n'",
+            "tail -n +2248 \"$f\"",
+            "} > \"$f.new\"",
+            "sh -n \"$f.new\"",
+            "now=$(sha256sum < \"$f.new\" | cut -d' ' -f1)",
+            "if [ \"$now\" = 6267bf9468f75aff381ab5bedc02f876f6b5a2228604cd86d770d3f74a80723c ]; then",
+            "chmod 0755 \"$f.new\"",
+            "mv \"$f.new\" \"$f\"",
+            "echo \"mesh11sd 7.3.1: stall-rule fix installed: a replaced mesh vif no longer counts as a stalled radio\"",
+            "else",
+            "rm -f \"$f.new\"",
+            "echo \"mesh11sd 7.3.1: the fix did not reproduce the known patched file ($now): daemon left untouched; a replaced mesh vif will still reboot the node\" >&2",
+            "fi",
+            "elif [ \"$have\" = 6267bf9468f75aff381ab5bedc02f876f6b5a2228604cd86d770d3f74a80723c ]; then",
+            "echo \"mesh11sd 7.3.1: stall-rule fix already installed\"",
+            "elif [ \"$have\" = 23480375ad3b0578ccb30d17985c1565e60d26d8f8b4cf46952e96a2914d15d2 ]; then",
+            "echo \"mesh11sd 7.3.1: the stall-rule fix rides on the leading-zero ULA fix: set daemon_ula_fix=1\" >&2",
+            "else",
+            "echo \"mesh11sd: unknown build ($have): stall-rule fix not applied\"",
             "fi",
             "if [ -n \"$(uci -q get network.lan.gateway)\" ]; then",
             "uci -q revert network 2>/dev/null || true",
@@ -1140,6 +1187,17 @@ fn mesh11sd_defaults_commit_before_restart_match_python() {
             "uci set network.wan.proto='none'",
             "uci set network.wan.auto='0'",
             "[ \"$(uci -q get network.wan.device)\" = stub-wan ] && uci commit network",
+            "fi",
+            "dev=$(uci -q get network.lan.device || true)",
+            "if [ -n \"$dev\" ]; then",
+            "uci -q revert network 2>/dev/null || true",
+            "for s in $(uci -q show network 2>/dev/null | sed -n 's/^network\\.\\([^.]*\\)\\.type=.bridge.$/\\1/p'); do",
+            "[ \"$(uci -q get network.$s.name)\" = \"$dev\" ] || continue",
+            "[ -z \"$(uci -q get network.$s.ports)\" ] || continue",
+            "[ \"$(uci -q get network.$s.bridge_empty)\" = 1 ] && continue",
+            "uci set network.$s.bridge_empty='1'",
+            "[ \"$(uci -q get network.$s.bridge_empty)\" = 1 ] && uci commit network && echo \"mesh11sd: bridge_empty='1' set on the lan bridge ($dev): a bridge with no ports stays in place when the wifi interfaces are torn down\"",
+            "done",
             "fi",
             "uci set mesh11sd.setup.auto_mesh_id='testmesh'",
             "uci set mesh11sd.setup.auto_mesh_band='2g'",
@@ -1204,6 +1262,7 @@ fn mesh11sd_daemon_ula_fix_block_mirrors_python_and_rides_first() {
             key: "meshpass123".into(),
             fast_roaming: "1".into(),
             daemon_ula_fix: daemon_ula_fix.into(),
+            daemon_stall_fix: daemon_ula_fix.into(),
             ..Mesh11sdProfile::default()
         })))
     };
@@ -1260,6 +1319,38 @@ fn mesh11sd_wan_probe_block_mirrors_python_and_rides_in_auto_detect_mode_only() 
 }
 
 #[test]
+fn mesh11sd_lan_bridge_block_mirrors_python_and_rides_before_the_daemon_restart() {
+    let render = |keep_lan_bridge: &str, portal_detect: &str| {
+        render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
+            mesh_id: "m".into(),
+            key: "meshpass123".into(),
+            keep_lan_bridge: keep_lan_bridge.into(),
+            portal_detect: portal_detect.into(),
+            ..Mesh11sdProfile::default()
+        })))
+    };
+    // After the force_link block and the wan placeholder, before anything
+    // the daemon's start could revert.
+    for (portal_detect, before) in [
+        ("1", MESH11SD_WAN_PROBE_BLOCK),
+        ("0", MESH11SD_LAN_FOLLOWS_LINK_BLOCK),
+    ] {
+        assert_in_order(
+            &render("1", portal_detect),
+            &[
+                before,
+                MESH11SD_LAN_BRIDGE_BLOCK,
+                "uci set mesh11sd.setup.auto_mesh_id='m'\n",
+                "/etc/init.d/mesh11sd restart\n",
+            ],
+        );
+    }
+    // 0 = netifd's default: no network option is written for it
+    let off = render("0", "1");
+    assert!(!off.contains("bridge_empty") && off.contains(MESH11SD_WAN_PROBE_BLOCK));
+}
+
+#[test]
 fn mesh11sd_optional_options_sit_in_the_python_order() {
     // The configuration the WS-AP3915i bench runs used (single node,
     // forced portal, 802.11k/v/r on PSK2 gates).
@@ -1282,6 +1373,7 @@ fn mesh11sd_optional_options_sit_in_the_python_order() {
             MESH11SD_PSK2_ROAMING_LINE,
             "uci commit wireless\n",
             MESH11SD_LAN_FOLLOWS_LINK_BLOCK,
+            MESH11SD_LAN_BRIDGE_BLOCK,
             "uci set mesh11sd.setup.auto_mesh_id='benchmesh-t1'\n",
             "uci set mesh11sd.setup.auto_mesh_key='benchmeshkey'\n",
             "uci set mesh11sd.setup.auto_mesh_band='2g'\n",
@@ -1449,6 +1541,8 @@ fn mesh11sd_validate_mirrors_the_python_param_gates() {
         ("fast_roaming", "on"),
         ("lan_follows_link", "on"),
         ("daemon_ula_fix", "on"),
+        ("daemon_stall_fix", "on"),
+        ("keep_lan_bridge", "on"),
     ] {
         let mut p = valid.clone();
         match field {
@@ -1462,6 +1556,8 @@ fn mesh11sd_validate_mirrors_the_python_param_gates() {
             "fast_roaming" => p.fast_roaming = value.into(),
             "lan_follows_link" => p.lan_follows_link = value.into(),
             "daemon_ula_fix" => p.daemon_ula_fix = value.into(),
+            "daemon_stall_fix" => p.daemon_stall_fix = value.into(),
+            "keep_lan_bridge" => p.keep_lan_bridge = value.into(),
             _ => unreachable!(),
         }
         let msg = gate(p);
@@ -3290,4 +3386,43 @@ fn hostile_values_are_quoted_not_interpolated() {
         },
     )));
     assert!(script.contains("uci set network.wg0.private_key='k'\''; dropbear off'"));
+}
+
+#[test]
+fn mesh11sd_daemon_stall_fix_block_mirrors_python_and_rides_second() {
+    // One op, right after the ULA fix whose file it patches and before the
+    // daemon restart (the restart starts the fixed file); 0 = never added.
+    let render = |daemon_stall_fix: &str| {
+        render_shell(&plan_for(Profile::Mesh11sd(Mesh11sdProfile {
+            mesh_id: "m".into(),
+            key: "meshpass123".into(),
+            daemon_stall_fix: daemon_stall_fix.into(),
+            ..Mesh11sdProfile::default()
+        })))
+    };
+    let script = render("1");
+    let ula = script
+        .find("leading-zero ULA fix already installed")
+        .expect("ULA fix block");
+    let stall = script
+        .find("stall-rule fix already installed")
+        .expect("stall fix block");
+    assert!(ula < stall);
+    assert!(
+        stall
+            < script
+                .find("/etc/init.d/mesh11sd restart")
+                .expect("restart")
+    );
+    for text in [
+        "d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e",
+        "6267bf9468f75aff381ab5bedc02f876f6b5a2228604cd86d770d3f74a80723c",
+        "23480375ad3b0578ccb30d17985c1565e60d26d8f8b4cf46952e96a2914d15d2",
+        "head -n 2243 \"$f\"\n",
+        "tail -n +2248 \"$f\"\n",
+    ] {
+        assert!(script.contains(text), "missing {text:?} in\n{script}");
+    }
+    let off = render("0");
+    assert!(off.contains("leading-zero ULA fix") && !off.contains("head -n 2243"));
 }
