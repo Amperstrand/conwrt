@@ -1,0 +1,41 @@
+---
+# Classify on the controller with the tested module. The module is the single
+# source of truth for the verdict rules; this task only feeds it measured text.
+#
+# Deliberately NOT a shell pipeline into `jq`: the reasoning ("this AP has no
+# airtime, do not retype the password") lives in the Python module where it has
+# tests, not in YAML or shell.
+
+- name: Classify the STA failure
+  ansible.builtin.command:
+    argv:
+      - python3
+      - "{{ playbook_dir }}/../../tools/nadanada/plan-nr7101-sta.py"
+      - --ssid
+      - "{{ nr7101_sta_diagnose_ssid }}"
+      - --scan
+      - "{{ nr7101_sta_scan_path }}"
+      - --log
+      - "{{ nr7101_sta_log_path }}"
+      - --json
+  delegate_to: localhost
+  register: nr7101_sta_cli
+  changed_when: false
+  failed_when: false
+
+- name: Stop if the classifier itself failed
+  ansible.builtin.fail:
+    msg: >-
+      The STA classifier exited {{ nr7101_sta_cli.rc }} and produced no JSON.
+      Its stderr: {{ nr7101_sta_cli.stderr | default('') | trim }}
+  when: nr7101_sta_cli.stdout | length == 0
+
+- name: Parse the verdict
+  ansible.builtin.set_fact:
+    nr7101_sta_result: "{{ nr7101_sta_cli.stdout | from_json }}"
+
+- name: Remove the scratch directory
+  ansible.builtin.file:
+    path: "{{ nr7101_sta_dir.path }}"
+    state: absent
+  delegate_to: localhost

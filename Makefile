@@ -2,7 +2,7 @@ SHELL := /bin/bash
 SCRIPTS_DIR := scripts
 SCHEMAS_DIR := schemas
 
-.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests phone-uplink-tests phone-uplink-check phone-uplink-status phone-uplink-probe phone-uplink-world
+.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests phone-uplink-tests phone-uplink-check phone-uplink-status phone-uplink-probe phone-uplink-world sta-diagnose sta-tests
 
 help: ## Show this help
 	@echo "Usage: make [target] [ARGS='...']"
@@ -13,7 +13,7 @@ help: ## Show this help
 
 lint: ## Run ruff, severity-gated shellcheck (when installed), and shell syntax checks
 	@echo "Running ruff..."
-	@ruff check scripts tests
+	@ruff check scripts tests tools
 	@echo "Running shellcheck (severity=error) over scripts/ + recipes/ + tests/smoke.sh + tools/nadanada/..."
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		shellcheck --severity=error $(SCRIPTS_DIR)/*.sh $(SCRIPTS_DIR)/lib/*.sh $(SCRIPTS_DIR)/conwrt-lite/lib/*.sh recipes/*/*.sh recipes/*/*/*.sh tests/smoke.sh tools/nadanada/*.sh 2>/dev/null \
@@ -474,6 +474,26 @@ phone-uplink-world: ## NR7101: report unsatisfiable apk world entries (read-only
 	    apk search --quiet --exact "$$n" 2>/dev/null | grep -qx "$$n" || missing="$$missing $$n"; done; \
 	  echo "unsatisfiable:$${missing:- none}"; apk list --installed >/dev/null 2>&1 && echo "apk:ok" || echo "apk:BROKEN"'
 ## Usage: make phone-uplink-world HOST=192.0.2.10
+sta-diagnose: ## NR7101: WHY a Wi-Fi STA leg will not associate (read-only, no unit writes)
+## Usage: make sta-diagnose HOST=192.168.1.1 SSID=MyHotspot
+## Gathers the scan and the association log from the unit, then classifies the
+## failure. The distinction it makes is the one that costs hours: an AP on the
+## wrong band, or too saturated to answer, looks EXACTLY like a wrong password
+## in logread — and retyping the PSK is a guaranteed no-op for both.
+## Read-only by construction: no uci write, no reload, no service action.
+## Exits non-zero when the leg is BLOCKED, so it can gate other work.
+	@test -n "$(HOST)" || { echo "refusing: pass HOST=<unit ip>"; exit 2; }
+	@test -n "$(SSID)" || { echo "refusing: pass SSID=<wifi network name>"; exit 2; }
+	@ansible-playbook -i 'localhost,' ansible/playbooks/nr7101-sta-diagnose.yml \
+	  -e nr7101_sta_diagnose_host='$(HOST)' \
+	  -e nr7101_sta_diagnose_ssid='$(SSID)'
+
+sta-diagnose-check: ## NR7101: syntax-check the STA-diagnose playbook (touches nothing)
+	@ansible-playbook -i 'localhost,' ansible/playbooks/nr7101-sta-diagnose.yml --syntax-check
+
+sta-tests: ## NR7101: hardware-free tests for the STA failure classifier
+	@python3 -m pytest tests/test_plan_nr7101_sta.py -q
+## Usage: make sta-tests
 
 # ---- NR7101 bootstrap (from scratch, one command) -------------------------
 #

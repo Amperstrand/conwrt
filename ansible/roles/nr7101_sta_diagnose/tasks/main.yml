@@ -1,0 +1,61 @@
+---
+# NR7101 STA diagnosis — READ-ONLY.
+#
+# Everything here runs on the controller. The unit's shell is BusyBox with no
+# python, so the classifier cannot run there; the role gathers two text blobs
+# over SSH and classifies them locally. That is also why the gather is split
+# from the classify: a gather failure must be distinguishable from a verdict.
+#
+# Nothing in this role writes to the unit. There is no `uci set`, no reload, no
+# service action. If a future edit adds one, it belongs in a different role.
+
+- name: Refuse to run without a target host
+  ansible.builtin.assert:
+    that:
+      - nr7101_sta_diagnose_host | length > 0
+    fail_msg: >-
+      Pass -e nr7101_sta_diagnose_host=<unit ip>. A diagnosis run against a
+      host you did not name is worse than no run.
+    quiet: true
+
+- name: Refuse to run without an SSID
+  ansible.builtin.assert:
+    that:
+      - nr7101_sta_diagnose_ssid | length > 0
+    fail_msg: >-
+      Pass -e nr7101_sta_diagnose_ssid=<network name>. The classifier will not
+      guess which network is supposed to be the uplink.
+    quiet: true
+
+- name: Refuse an obviously wrong interface
+  ansible.builtin.assert:
+    that:
+      - nr7101_sta_diagnose_iface is match('^(phy|wlan|wl)[0-9A-Za-z_.-]+$')
+    fail_msg: >-
+      nr7101_sta_diagnose_iface looks wrong ({{ nr7101_sta_diagnose_iface }}).
+      This role only gathers from a Wi-Fi interface.
+    quiet: true
+
+- name: Gather the scan and the association log (read-only, no writes)
+  ansible.builtin.include_tasks: gather.yml
+
+- name: Classify the failure
+  ansible.builtin.include_tasks: classify.yml
+
+- name: Report the verdict
+  ansible.builtin.debug:
+    msg:
+      - "ssid:  {{ nr7101_sta_result.ssid }}"
+      - "class: {{ nr7101_sta_result['class'] }}"
+      - "{{ nr7101_sta_result.problems | default([]) }}"
+      - "VERDICT: {{ 'CLEAN' if nr7101_sta_result.clean else 'BLOCKED' }}"
+
+- name: Fail when the leg is blocked
+  ansible.builtin.fail:
+    msg: >-
+      The STA leg for '{{ nr7101_sta_diagnose_ssid }}' is BLOCKED
+      ({{ nr7101_sta_result['class'] }}). See the problems above — the first one
+      is the cause, and for ASSOC_TIMEOUT it is not the password.
+  when:
+    - nr7101_sta_diagnose_fail_on_blocked | bool
+    - not nr7101_sta_result.clean

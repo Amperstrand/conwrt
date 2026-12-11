@@ -1,0 +1,49 @@
+---
+# Defaults for the NR7101 STA diagnosis role.
+#
+# WHAT THIS IS FOR
+# A Wi-Fi client leg that will not associate has two causes that produce the
+# SAME log line and are weeks apart in remedy:
+#
+#   ASSOC_TIMEOUT  the AP never answers the authentication frame
+#   AUTH_FAIL      the AP answers and rejects the credential
+#
+# Retrying the password is the natural first move and is a guaranteed no-op for
+# the first class. Two measured ways to land in it on this hardware:
+#
+#   1. the AP is on 5 GHz and this radio has one 2.4 GHz band, so it is
+#      invisible — measured 2026-12-11: an AP that "would not authenticate"
+#      turned out to be 5 GHz only, and the auth timeouts were a phantom;
+#   2. the AP has no airtime — measured the same day at channel utilisation
+#      254/255, where every auth frame timed out regardless of credentials.
+#
+# The role reads only. It gathers a scan and the association log, classifies
+# them, and refuses to touch the radio.
+
+# Where the unit lives. No default: a diagnosis run against an unintended host
+# is worthless at best.
+nr7101_sta_diagnose_host: ""
+
+# The Wi-Fi client interface. The NR7101's MT7603 exposes one per configured
+# STA vif; phy0-sta0 is what the shipped config uses.
+nr7101_sta_diagnose_iface: "phy0-sta0"
+
+# The SSID that should be the uplink. Required — the classifier refuses to
+# guess, because "is anything associated" is not the question.
+nr7101_sta_diagnose_ssid: ""
+
+# How many log lines to consider. Real association failures repeat every few
+# seconds, so a short window is enough and keeps the payload small.
+nr7101_sta_diagnose_log_lines: 80
+
+# Utilisation at or above which an AP cannot be expected to complete a
+# handshake. 90 is deliberately conservative; the measured failure was 254/255.
+nr7101_sta_diagnose_saturated_pct: 90
+
+# The unit's host key must already be trusted. Changing this to false turns a
+# diagnosis run into a silent MITM opportunity.
+nr7101_sta_diagnose_known_hosts: "~/.ssh/known_hosts"
+
+# Failing loudly is the point: a diagnosis that exits 0 on a broken leg is
+# indistinguishable from one that found nothing wrong.
+nr7101_sta_diagnose_fail_on_blocked: true

@@ -1,0 +1,30 @@
+---
+# READ-ONLY diagnosis of an NR7101 Wi-Fi client leg.
+#
+# Exists because "the Wi-Fi will not connect" has two causes that look identical
+# in logread and are weeks apart in remedy:
+#
+#   ASSOC_TIMEOUT  the AP never answers the authentication frame — wrong band,
+#                  or an AP with no airtime. Retyping the PSK cannot help.
+#   AUTH_FAIL      the AP answered and rejected the credential.
+#
+# Measured on this hardware, 2026-12-11: an AP that had been "failing
+# authentication" for hours turned out to be 5 GHz only (the MT7603 has one
+# 2.4 GHz band), and a second AP at channel utilisation 254/255 timed out on
+# every auth frame regardless of credentials. Both would have been "fixed" by a
+# password change exactly never.
+#
+# This playbook CONTACTS the unit (ssh, read-only) and writes nothing.
+#
+# Usage:
+#   ansible-playbook -i 'localhost,' ansible/playbooks/nr7101-sta-diagnose.yml \
+#     -e nr7101_sta_diagnose_host=192.168.1.1 \
+#     -e nr7101_sta_diagnose_ssid=MyHotspot
+
+- name: Diagnose why the NR7101 Wi-Fi client leg will not associate
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  roles:
+    - ../roles/nr7101_sta_diagnose
