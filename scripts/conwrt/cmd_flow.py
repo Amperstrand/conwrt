@@ -15,7 +15,7 @@ import sys
 from types import SimpleNamespace
 
 from flows import registry as flow_registry
-from flows.render import render_flow_markdown, render_flow_shell
+from flows.render import render_flow_markdown, render_flow_shell, with_default_password_step
 from model_loader import load_model
 
 
@@ -60,10 +60,6 @@ def cmd_flow(args: SimpleNamespace) -> int:
     flow = _Flow(name=flow.name, description=flow.description,
                  params=flow.params, steps=list(flow.steps))
 
-    if getattr(args, "set_password", False):
-        flow.steps.insert(0, _Step(kind="password", title="Set a random root password",
-                                   detail="Generates a random 16-char root password and prints it once."))
-
     for name in getattr(args, "addon", None) or []:
         addon = _addons.get(name)
         if addon is None:
@@ -74,6 +70,18 @@ def cmd_flow(args: SimpleNamespace) -> int:
             raise SystemExit(f"Add-on {name!r} requires --set {missing[0]}=VALUE")
         if addon.build_step is not None:
             flow.steps.append(addon.build_step({k: params.get(k, "") for k in addon.params}))
+
+    # A flow must not leave a blank root password behind (owner decision
+    # 2026-12-06; until then this step was opt-in via --set-password, and
+    # `adopt` + a use-case apply left two bench units with a blank root hash).
+    # Default ON; --no-password is the explicit way out. Decided AFTER the
+    # add-ons so a flow that already sets a password — its own step or an
+    # add-on — is left alone (flows.with_default_password_step). The default
+    # step never replaces a password that exists; --addon random-password is
+    # the explicit way to do that.
+    wants_password = getattr(args, "set_password", False) or not getattr(args, "no_password", False)
+    if wants_password:
+        flow = with_default_password_step(flow)
 
     model = load_model(args.model_id)
 

@@ -160,11 +160,18 @@ class TestCmdConfigureDryRun:
         mock_iface.return_value = "en0"
         mock_apply.return_value = "192.168.1.1"
 
-        with patch("conwrt.commands_configure.run_ssh") as mock_ssh:
-            mock_ssh.return_value = _mock_result(0, stdout="192.168.5.1/24\n")
+        # One ssh mock serves both the LAN-IP lookup and the password audit,
+        # so it has to answer each question properly. (It used to return the
+        # LAN IP for every command, which passed only because any non-empty
+        # answer counted as "password set".)
+        def answer(ip, cmd, key=None, **kwargs):
+            return _mock_result(0, stdout="len=63\n" if "shadow" in cmd else "192.168.5.1/24\n")
+
+        with patch("conwrt.commands_configure.run_ssh", side_effect=answer) as mock_ssh:
             result = cmd_configure(_make_configure_args())
 
         assert result == 0
+        assert mock_ssh.call_count == 2, "LAN-IP lookup, then the audit's one probe (already set)"
         mock_client_ip.assert_called_once_with("192.168.5.1")
         assert mock_apply.call_args.kwargs["old_client_ip"] == "192.168.1.2"
 

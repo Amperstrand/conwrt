@@ -53,6 +53,55 @@ class FakeDoor(V.Door):
         return V.DoorResult(0, "")
 
 
+class _Resp:
+    """What the key-authenticated runner returns: stdout + a return code."""
+
+    def __init__(self, out: str, rc: int = 0):
+        self.stdout = out
+        self.returncode = rc
+
+
+def UNREACHABLE(ip, cmd, key=None, **kwargs):
+    """No key path answers — what ssh gives back for a unit that is not there."""
+    return _Resp("", 255)
+
+
+OUR_KEY = "ssh-ed25519 " + PLAN.ssh_key.split()[1]
+
+
+class FakeKeyRunner:
+    """Stands in for key-authenticated ssh in the password rung; never dials.
+
+    Every dial succeeds — exactly as it would against a BLANK unit, where
+    dropbear lets a keyless `none` login in. Whether the rung may proceed is
+    decided by what authorized_keys holds (``authorized``), not by that.
+    """
+
+    def __init__(self, shadow: str = "len=0\n", mac: str | None = None,
+                 authorized: str | None = None):
+        self.shadow = shadow
+        self.mac = mac if mac is not None else PLAN.mac + "\n"
+        self.authorized = authorized if authorized is not None else PLAN.ssh_key + "\n"
+        self.calls: list[tuple[str, str]] = []
+        self.inputs: list[str | None] = []
+        self.keys: list[str | None] = []
+
+    def __call__(self, ip: str, cmd: str, key=None, **kwargs):
+        self.calls.append((ip, cmd))
+        self.inputs.append(kwargs.get("input"))
+        self.keys.append(key)
+        if "shadow" in cmd:
+            return _Resp(self.shadow)
+        if "authorized_keys" in cmd:
+            return _Resp(self.authorized)
+        if cmd == "passwd root":
+            self.shadow = "len=63\n"  # the hash changes once passwd has run
+            return _Resp("password for root changed")
+        if "/sys/class/net" in cmd:
+            return _Resp(self.mac)
+        return _Resp("")
+
+
 class TestEui64:
     def test_known_vectors(self) -> None:
         assert V.derive_linklocal("00:11:22:33:44:55") == "fe80::211:22ff:fe33:4455"
@@ -63,15 +112,33 @@ class TestEui64:
             V.derive_linklocal("not-a-mac")
 
 
+@pytest.fixture(autouse=True)
+def _this_host_holds_the_adopted_key(monkeypatch) -> None:
+    """This host can use the key adopt installs (every fake unit holds it)."""
+    monkeypatch.setattr(A.dc, "offered_public_keys", lambda ip, key: {OUR_KEY})
+
+
 class TestAdoptLadder:
-    def test_happy_path_passes_all_gates(self) -> None:
+    def test_happy_path_passes_all_seven_gates(self, monkeypatch, tmp_path) -> None:
+        """Adopted, keyed, and no longer blank: 7 of 7, with the password last.
+        (The v4 ping is best-effort and fails here — nothing answers the test
+        address — without failing the adoption.)"""
+        monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(tmp_path / "c.jsonl"))
         door = FakeDoor()
-        report = A.run_adoption(PLAN, door, v4_timeout=0)
-        names = [g.name for g in report.gates]
-        assert names[:5] == ["alive", "shell", "rogue", "mgmt-ip", "key"]
-        assert all(g.ok for g in report.gates[:5])
-        # v4 is best-effort; with timeout 0 on an unreachable IP it may fail
-        # without failing the adoption *report's* early gates.
+        report = A.run_adoption(PLAN, door, v4_timeout=0, password_runner=FakeKeyRunner())
+        assert [g.name for g in report.gates] == [
+            "alive", "shell", "rogue", "mgmt-ip", "key", "v4", "password"]
+        assert all(g.ok for g in report.gates if g.name != "v4")
+        assert report.gates[-1].ok and "random root password set" in report.gates[-1].detail
+
+    def test_a_password_rung_that_cannot_reach_the_unit_fails_the_adoption(self) -> None:
+        """Every earlier rung went through the door; the last one needs a key
+        path from THIS host. Without one the unit is left keyed and blank —
+        and the report says so instead of calling the adoption complete."""
+        report = A.run_adoption(PLAN, FakeDoor(), v4_timeout=0, password_runner=UNREACHABLE)
+        last = report.gates[-1]
+        assert last.name == "password" and not last.ok
+        assert "did not answer" in last.detail
 
     def test_lying_rogue_readback_stops_the_ladder(self) -> None:
         door = FakeDoor(replies={
@@ -90,7 +157,7 @@ class TestAdoptLadder:
         # uncommitted one is re-armed by the next reboot (2026-12-05: adopt
         # left a flash-fresh unit with DHCP/RA only staged)
         door = FakeDoor()
-        A.run_adoption(PLAN, door, v4_timeout=0)
+        A.run_adoption(PLAN, door, v4_timeout=0, password_runner=UNREACHABLE)
         rogue_calls = [c for c in door.calls if "dhcp.lan" in c]
         assert len(rogue_calls) == 2
         staging, commit = rogue_calls
@@ -124,7 +191,7 @@ class TestAdoptLadder:
 
     def test_cidr_form_is_staged_never_bare_netmask(self) -> None:
         door = FakeDoor()
-        A.run_adoption(PLAN, door, v4_timeout=0)
+        A.run_adoption(PLAN, door, v4_timeout=0, password_runner=UNREACHABLE)
         staging = next(c for c in door.calls if "add_list network.lan.ipaddr" in c)
         assert f"'{PLAN.mgmt_ip}'" in staging
         assert "netmask" not in staging
@@ -133,14 +200,14 @@ class TestAdoptLadder:
 
     def test_key_install_is_idempotent_and_readback(self) -> None:
         door = FakeDoor()
-        A.run_adoption(PLAN, door, v4_timeout=0)
+        A.run_adoption(PLAN, door, v4_timeout=0, password_runner=UNREACHABLE)
         keycmd = next(c for c in door.calls if "authorized_keys" in c)
         assert "grep -qF" in keycmd and "||" in keycmd
         assert "chmod 600" in keycmd
 
     def test_json_report_shape(self) -> None:
         door = FakeDoor()
-        report = A.run_adoption(PLAN, door, v4_timeout=0)
+        report = A.run_adoption(PLAN, door, v4_timeout=0, password_runner=UNREACHABLE)
         doc = json.loads(report.to_json())
         assert doc["mac"] == PLAN.mac
         assert isinstance(doc["adopted"], bool)
@@ -179,6 +246,122 @@ class TestDoorsDialQuietly:
         # a failed dial still carries the unit's own error text into the gate
         assert result.rc == 255
         assert "uci: not found" in result.out and "disabled" in result.out
+
+
+class TestPasswordRung:
+    """Rung 7 — the one `adopt` used to be missing (two bench units were left
+    adopted, keyed, and with a blank root hash)."""
+
+    def test_sets_a_random_password_and_records_it(self, monkeypatch, tmp_path) -> None:
+        credfile = tmp_path / "c.jsonl"
+        monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+        runner = FakeKeyRunner()
+        report = A.run_adoption(PLAN, FakeDoor(), v4_timeout=0, password_runner=runner)
+        last = report.gates[-1]
+        assert last.name == "password" and last.ok
+        assert "random root password set" in last.detail
+        assert [g.name for g in report.gates][-2:] == ["v4", "password"], "it is the LAST rung"
+        # The v4 ping is best-effort and fails here (nothing answers the test
+        # address). The rung passes anyway: it rides on the key path, not on v4.
+        assert not report.gates[-2].ok and report.gates[-1].ok
+        entry = json.loads(credfile.read_text().splitlines()[0])
+        assert entry["mac"] == PLAN.mac and entry["source"] == "adopt"
+        password = entry["root_password"]
+        # over the management IP, on stdin — never in a command line
+        assert runner.calls[0][0] == PLAN.mgmt_ip.split("/")[0]
+        on_stdin = [stdin for (_, cmd), stdin in zip(runner.calls, runner.inputs, strict=True)
+                    if cmd == "passwd root"]
+        assert on_stdin == [f"{password}\n{password}\n"]
+        assert not any(password in cmd for _, cmd in runner.calls)
+
+    def test_never_runs_through_the_door(self, monkeypatch, tmp_path) -> None:
+        """The blank-password door is what the rung closes; it cannot be its own transport."""
+        # a record goes to a scratch file, never to this checkout's real one
+        monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(tmp_path / "c.jsonl"))
+        door = FakeDoor()
+        A.run_adoption(PLAN, door, v4_timeout=0, password_runner=FakeKeyRunner())
+        assert not any("passwd" in c or "shadow" in c for c in door.calls)
+
+    def test_leaves_an_existing_password_alone(self, monkeypatch, tmp_path) -> None:
+        credfile = tmp_path / "c.jsonl"
+        monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+        runner = FakeKeyRunner(shadow="len=63\n")
+        report = A.run_adoption(PLAN, FakeDoor(), v4_timeout=0, password_runner=runner)
+        last = report.gates[-1]
+        assert last.name == "password" and last.ok and "already set" in last.detail
+        assert not any(cmd == "passwd root" for _, cmd in runner.calls)
+        assert not credfile.exists()
+
+    def test_fails_closed_when_no_key_path_answers(self, monkeypatch, tmp_path) -> None:
+        """Key login must work before the rung touches anything. Here it does not:
+        nothing changes, the rung fails, and the door was still never used."""
+        credfile = tmp_path / "c.jsonl"
+        monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+        door = FakeDoor()
+        report = A.run_adoption(PLAN, door, v4_timeout=0, password_runner=UNREACHABLE)
+        last = report.gates[-1]
+        assert last.name == "password" and not last.ok
+        assert "did not answer" in last.detail
+        assert not any("passwd" in c for c in door.calls)
+        assert not credfile.exists()
+
+    def test_a_dial_that_got_in_proves_nothing_about_the_key(self, monkeypatch, tmp_path) -> None:
+        """The trap (2026-12-11, on the test VM): a blank unit answers EVERY
+        dial — dropbear accepts a keyless login there, wrong key or none. So
+        "the probe reached the unit" must never be read as "our key works".
+        Here every dial succeeds but the unit holds another key: nothing is
+        set, and the rung fails."""
+        credfile = tmp_path / "c.jsonl"
+        monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+        runner = FakeKeyRunner(authorized="ssh-ed25519 AAAASOMEONEELSESEY board@lab\n")
+        report = A.run_adoption(PLAN, FakeDoor(), v4_timeout=0, password_runner=runner)
+        last = report.gates[-1]
+        assert last.name == "password" and not last.ok
+        assert "no SSH key this host can use" in last.detail
+        assert any("shadow" in cmd for _, cmd in runner.calls), "the probe got in anyway"
+        assert not any(cmd == "passwd root" for _, cmd in runner.calls)
+        assert not credfile.exists()
+
+    def test_tries_the_link_local_address_second_with_the_key(self) -> None:
+        plan = A.AdoptPlan(**{**vars(PLAN), "iface": "enp2s0.1006", "key_path": "/k"})
+        seen: list[tuple[str, str | None]] = []
+
+        def runner(ip, cmd, key=None, **kwargs):
+            seen.append((ip, key))
+            return _Resp("", 255)
+
+        with pytest.raises(A.AdoptError):
+            A.gate_password(plan, runner)
+        # each path gets the probe's full set of tries, management IP first
+        assert list(dict.fromkeys(ip for ip, _ in seen)) == [
+            PLAN.mgmt_ip.split("/")[0],
+            V.derive_linklocal(PLAN.mac) + "%enp2s0.1006",
+        ]
+        assert len(seen) == 2 * A.dc._PROBE_ATTEMPTS
+        assert {key for _, key in seen} == {"/k"}
+
+    def test_can_be_skipped_explicitly(self, monkeypatch, tmp_path) -> None:
+        credfile = tmp_path / "c.jsonl"
+        monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+        plan = A.AdoptPlan(**{**vars(PLAN), "set_password": False})
+        runner = FakeKeyRunner()
+        report = A.run_adoption(plan, FakeDoor(), v4_timeout=0, password_runner=runner)
+        last = report.gates[-1]
+        assert last.name == "password" and last.ok and "skipped" in last.detail
+        assert runner.calls == [] and not credfile.exists()
+
+    def test_transport_error_names_the_gate(self) -> None:
+        def runner(ip, cmd, key=None, **kwargs):
+            raise OSError("ssh: Could not resolve hostname")
+
+        with pytest.raises(A.AdoptError, match="password:"):
+            A.gate_password(PLAN, runner)
+
+    def test_dry_run_shows_the_rung(self) -> None:
+        ladder = "\n".join(A._dry_run_ladder(PLAN))
+        assert "gate password" in ladder and "len=" in ladder
+        off_plan = A.AdoptPlan(**{**vars(PLAN), "set_password": False})
+        assert "SKIPPED" in "\n".join(A._dry_run_ladder(off_plan))
 
 
 class TestDryRun:

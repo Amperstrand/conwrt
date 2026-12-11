@@ -298,6 +298,25 @@ class TestCmdFlashModelAutoDetect(CmdFlashTestCase):
         self.assertEqual(probed[:2], ["192.168.1.1", "192.168.0.1"])
 
 
+class TestCmdFlashSourcedImageAuth(CmdFlashTestCase):
+    """`--source-image` (a vanilla image, nothing baked) is a flash path with
+    no ASU request, so none of the request-image auth branches run. The
+    operator's --no-password still has to reach the post-flash root-password
+    rung. (With --image the flag is rejected by validation; there the opt-out
+    is [password] mode = "key-only", see test_flash_dispatcher.)"""
+
+    def test_the_rung_is_on_by_default(self):
+        ctx = self.captured_ctx()
+        self.assertEqual(self.run_cmd_flash(_make_args(image=None)), 0)
+        self.assertEqual(ctx.auth_type, "")
+
+    def test_no_password_flag_is_key_only(self):
+        ctx = self.captured_ctx()
+        self.assertEqual(self.run_cmd_flash(_make_args(image=None, no_password=True)), 0)
+        self.assertEqual(ctx.auth_type, "key-only")
+        self.mocks["_request_custom_image"].assert_not_called()
+
+
 class TestCmdFlashRequestImage(CmdFlashTestCase):
     def _request_args(self, **overrides):
         overrides.setdefault("request_image", True)

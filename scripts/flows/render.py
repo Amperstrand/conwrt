@@ -155,15 +155,153 @@ def _apply_use_case_ops(step: Step, flow_params: dict[str, Any] | None = None) -
     merged.update(step.use_case_params)
     return list(build(merged))
 
-def _password_ops() -> list[Op]:
+# Default of conwrt.device_credentials.credentials_path(). A literal on
+# purpose: flows/ must not import the conwrt package (import cycle), and a
+# test pins the two together.
+_DEFAULT_CREDENTIALS_FILE = "data/device-credentials.jsonl"
+
+
+def _issue_password_lines(model: str) -> list[str]:
+    """Generate, record, set — shared by both password steps (no echo).
+
+    The password is generated on the host and appended to the same
+    credentials file the Python audit writes (``conwrt.device_credentials.record``)
+    BEFORE it is set: a password that only ever appeared on a console is a
+    lockout waiting to happen. The script runs under ``set -e``, so a record
+    that cannot be written aborts the run before anything is set. An empty
+    generated value is refused — setting it would produce exactly the blank
+    password this is about.
+    """
+    record = (
+        '{"ip": "%s", "mac": "", "model": "%s", "root_password": "%s", '
+        '"source": "flow", "ts": "%s"}\\n'
+    )
     return [
-        Comment("set a random root password (printed once)"),
-        ShellCommand(
-            command="PW=$(cat /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 16) "
-            "&& printf '%s\\n%s\\n' \"$PW\" \"$PW\" | passwd root "
-            "&& echo \"root password: $PW\""
-        ),
+        # LC_ALL=C: BSD tr (macOS) stops with "Illegal byte sequence" on raw
+        # bytes under a UTF-8 locale — and an empty password is the thing to avoid
+        "PW=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 16)",
+        '[ -n "$PW" ] || { echo "conwrt flow: no password generated; refusing to set an empty one" >&2; exit 1; }',
+        f"CONWRT_CREDS={sh_quote(_DEFAULT_CREDENTIALS_FILE)}",
+        'CONWRT_CREDS="${CONWRT_CREDENTIALS_FILE:-$CONWRT_CREDS}"',
+        'mkdir -p "$(dirname "$CONWRT_CREDS")"',
+        f"( umask 077; printf {sh_quote(record)} \\",
+        f'    "$IP" {sh_quote(model)} "$PW" "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" >> "$CONWRT_CREDS" )',
+        # `set -e` would end the script here without a word — but the password
+        # is on record, and it may have taken: say so
+        'printf \'%s\\n%s\\n\' "$PW" "$PW" | ssh root@"$IP" passwd root \\',
+        '  || { echo "conwrt flow: passwd root failed on $IP — the password is recorded in '
+        '$CONWRT_CREDS and may or may not have taken; check the unit" >&2; exit 1; }',
     ]
+
+
+def _password_step(target: dict[str, Any]) -> tuple[list[str], list[Op]]:
+    """Set a NEW random root password — the explicit form.
+
+    Asked for by name (the ``random-password`` add-on), so it replaces
+    whatever root password the unit had. The flow DEFAULT is the gentler
+    :func:`_ensure_password_step`.
+    """
+    host = [
+        "# an explicitly requested NEW root password (replaces the old one),",
+        "# generated on this host and recorded BEFORE it is set",
+        *_issue_password_lines(target.get("model_id", "")),
+        'echo "root password: $PW (recorded in $CONWRT_CREDS)"',
+    ]
+    return (host, [])
+
+
+def _ensure_password_step(target: dict[str, Any]) -> tuple[list[str], list[Op]]:
+    """The flow default: no unit left with a blank root password — safely.
+
+    Three things this step must never do, each learned the hard way:
+
+    - replace a password that exists (it is the default on EVERY flow now;
+      an operator's own password is not conwrt's to overwrite);
+    - close the only door: on a unit without a usable key the blank password
+      is the way in for the rest of this flow, exactly as for anyone else;
+    - trust a login that worked as proof of the key. On a blank unit dropbear
+      accepts a keyless login — any key or none (2026-12-11, on the test VM:
+      OpenSSH reports `using "none"` even when the right key is offered). So
+      the key is proven the data way: a key this host can use (usable without
+      a prompt, or loaded in the agent) appears in the unit's authorized_keys.
+      (The file's ownership and permissions are NOT part of that proof: on the
+      test VM dropbear honours even a world-writable authorized_keys.)
+
+    Same policy as the Python audit (``conwrt.device_credentials``).
+    """
+    model = target.get("model_id", "")
+    host = [
+        "# no unit left with a blank root password — but never through the only door",
+        "conwrt_root_len() {",
+        "  ssh root@\"$IP\" sh <<'CONWRT_EOF'",
+        "awk -F: '$1==\"root\" {print length($2)}' /etc/shadow",
+        "CONWRT_EOF",
+        "}",
+        'CONWRT_LEN=$(conwrt_root_len) || { echo "conwrt flow: could not read the root password '
+        'state on $IP — not touching it" >&2; exit 1; }',
+        'case "$CONWRT_LEN" in',
+        "  ''|*[!0-9]*) echo \"conwrt flow: /etc/shadow did not answer on $IP — root password "
+        'not touched" >&2; exit 1 ;;',
+        "esac",
+        'if [ "$CONWRT_LEN" -gt 0 ]; then',
+        '  echo "root password already set on $IP — left as it is"',
+        "else",
+        "  # a key this host can use, read from the unit's authorized_keys — never from a",
+        "  # login that worked: on a blank unit dropbear lets every login in",
+        "  # one key per line, the way the daemon reads it: a commented-out key is no key",
+        '  CONWRT_ONUNIT=$(ssh root@"$IP" cat /etc/dropbear/authorized_keys 2>/dev/null \\',
+        '                   | awk \'/^[[:space:]]*#/ { next } NF >= 2 { for (i = 1; i < NF; i++) '
+        'if ($i ~ /^(ssh-|ecdsa-|sk-)/) { print $i "." $(i + 1); break } }\' || true)',
+        '  CONWRT_G=$(ssh -G "root@$IP" 2>/dev/null || true)',
+        # under IdentitiesOnly yes the agent serves the configured identities only —
+        # so its keys prove nothing here (an identity file still does, below)
+        '  CONWRT_ONLY=$(printf \'%s\\n\' "$CONWRT_G" '
+        "| awk '$1 == \"identitiesonly\" && $2 == \"yes\" {print \"yes\"}')",
+        "  CONWRT_OURS=$(",
+        '    if [ -z "$CONWRT_ONLY" ] && [ -n "${SSH_AUTH_SOCK:-}" ] '
+        '&& ! printf \'%s\\n\' "$CONWRT_G" | grep -q \'^identityagent none$\'; then',
+        "      ssh-add -L 2>/dev/null || true",
+        "    fi",
+        '    printf \'%s\\n\' "$CONWRT_G" | awk \'/^identityfile /{print substr($0, 14)}\' '
+        "| while IFS= read -r CONWRT_ID; do",
+        '      case "$CONWRT_ID" in',
+        '        [~]/*) CONWRT_ID="$HOME/${CONWRT_ID#?/}" ;;',
+        "      esac",
+        '      ssh-keygen -y -P "" -f "$CONWRT_ID" 2>/dev/null || true',
+        "    done",
+        "    true",
+        "  )",
+        "  CONWRT_PROVEN=",
+        "  # only lines that ARE a key count: an empty agent answers `ssh-add -L` with a sentence.",
+        "  # Type and blob both (joined with a '.'), so a comment quoting our key, or a",
+        "  # key of another type over the same text, is not ours.",
+        "  for CONWRT_KEY in $(printf '%s\\n' \"$CONWRT_OURS\" \\",
+        "                      | awk '$1 ~ /^(ssh-|ecdsa-|sk-)/ && NF >= 2 {print $1 \".\" $2}'); do",
+        "    for CONWRT_HELD in $CONWRT_ONUNIT; do",
+        '      if [ "$CONWRT_HELD" = "$CONWRT_KEY" ]; then CONWRT_PROVEN=$CONWRT_KEY; break; fi',
+        "    done",
+        '    if [ -n "$CONWRT_PROVEN" ]; then break; fi',
+        "  done",
+        '  if [ -z "$CONWRT_PROVEN" ]; then',
+        "    {",
+        '      echo "conwrt flow: the root password on $IP is BLANK, and no key this host can use is on it."',
+        '      echo "conwrt flow: left as it is — the blank password is the only way in, for the rest of this flow too."',
+        '      echo "conwrt flow: to close it: put a key of yours on the unit (ssh-copy-id root@$IP gets in),"',
+        '      echo "conwrt flow: then run: conwrt configure --ip $IP"',
+        "    } >&2",
+        "  else",
+    *("    " + line for line in _issue_password_lines(model)),
+        '    CONWRT_LEN=$(conwrt_root_len) || { echo "conwrt flow: could not read back the root password '
+        'on $IP — it was just set to the password recorded in $CONWRT_CREDS; check the unit" >&2; exit 1; }',
+        '    case "$CONWRT_LEN" in',
+        "      ''|*[!0-9]*|0) echo \"conwrt flow: root password on $IP is still blank or unverified "
+        "(len='$CONWRT_LEN') — check the unit\" >&2; exit 1 ;;",
+        "    esac",
+        '    echo "root password: $PW (was BLANK — set and recorded in $CONWRT_CREDS)"',
+        "  fi",
+        "fi",
+    ]
+    return (host, [])
 
 
 def _set_password_ops(step: Step) -> list[Op]:
@@ -285,7 +423,9 @@ def _step_parts(step: Step, target: dict[str, Any], params: dict[str, Any]) -> t
     if step.kind == "apply_use_case":
         return ([], _apply_use_case_ops(step, params))
     if step.kind == "password":
-        return ([], _password_ops())
+        return _password_step(target)
+    if step.kind == "ensure_password":
+        return _ensure_password_step(target)
     if step.kind == "set_password":
         return ([], _set_password_ops(step))
     if step.kind == "hostname":
@@ -295,6 +435,51 @@ def _step_parts(step: Step, target: dict[str, Any], params: dict[str, Any]) -> t
     if step.kind == "set_lan_ip":
         return ([], _set_lan_ip_ops(step, target, params))
     return ([], [])  # "flash" and unknowns are documentation-only
+
+
+# --- the flow's default root-password step -----------------------------------
+# One definition for the CLI (`conwrt flow`) and the web wizard
+# (scripts/generate_site.py), so the published page cannot drift from what
+# the CLI runs.
+ENSURE_PASSWORD_TITLE = "Set a root password if the unit has none"
+ENSURE_PASSWORD_DETAIL = (
+    "No unit left with a blank root password (owner decision 2026-12-06). An existing "
+    "password is left as it is; a blank one gets a random 16-character password — generated "
+    "on the host, recorded in the credentials file, set, and printed once — but only when a "
+    "key this host can use is already on the unit. Otherwise the blank password is the only "
+    "way in, and the step says so and leaves it. `--addon random-password` is the explicit "
+    "way to force a new one.")
+_PASSWORD_STEP_KINDS = ("password", "set_password", "ensure_password")
+
+
+def ensure_password_step() -> Step:
+    return Step(kind="ensure_password", title=ENSURE_PASSWORD_TITLE, detail=ENSURE_PASSWORD_DETAIL)
+
+
+def flow_sets_password(flow: Flow) -> bool:
+    """The flow, or one of its add-ons, already has a password step."""
+    return any(step.kind in _PASSWORD_STEP_KINDS for step in flow.steps)
+
+
+def with_default_password_step(flow: Flow) -> Flow:
+    """The flow with the default password step where it belongs.
+
+    Added when the flow sets no password itself (two password steps used to
+    overwrite each other's printed password), before the first step that
+    does anything but after leading documentation-only `flash` steps: the
+    instructions then read flash, password, rest — never a password that the
+    flash wipes.
+    """
+    if flow_sets_password(flow):
+        return flow
+    steps = list(flow.steps)
+    steps.insert(_first_executable_step(steps), ensure_password_step())
+    return Flow(name=flow.name, description=flow.description, params=flow.params, steps=steps)
+
+
+def _first_executable_step(steps) -> int:
+    """Index of the first step that is not documentation-only."""
+    return next((i for i, s in enumerate(steps) if s.kind != "flash"), len(steps))
 
 
 def render_flow_shell(flow: Flow, model: dict[str, Any], params: dict[str, Any],

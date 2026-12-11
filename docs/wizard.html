@@ -208,15 +208,39 @@ function substitute(text, vals) {
   return text.replace(/\{\{(\w+)\}\}/g, (_, k) => (vals[k] != null ? vals[k] : ""));
 }
 
+// <default-password-step>
+// The flows in the bundle carry the default root-password step — the same
+// step `conwrt flow` runs. A password ADD-ON takes its place, exactly as on
+// the CLI, so two password steps never overwrite each other's password.
+const ENSURE_PASSWORD_TITLE = "Set a root password if the unit has none";
+function withoutDefaultPasswordStep(text, kind) {
+  if (kind === "shell") {
+    const start = text.indexOf("# --- " + ENSURE_PASSWORD_TITLE + " ---");
+    if (start < 0) return text;
+    const next = text.indexOf("\n# --- ", start + 1);
+    return next < 0 ? text.slice(0, start) : text.slice(0, start) + text.slice(next + 1);
+  }
+  const start = text.indexOf("## " + ENSURE_PASSWORD_TITLE);
+  if (start < 0) return text;
+  const next = text.indexOf("\n## ", start + 1);
+  return next < 0 ? text.slice(0, start) : text.slice(0, start) + text.slice(next + 1);
+}
+function isPasswordAddon(name) {
+  const ad = BUNDLE.addons.find(a => a.name === name);
+  return !!(ad && ad.sets_password);
+}
+// </default-password-step>
+
 function renderOutput() {
   const out = document.getElementById("output");
   if (!state.model) { out.innerHTML = '<span class="empty">Search and select a router…</span>'; return; }
   const flow = currentFlowObj();
   const entry = ((BUNDLE.rendered[state.model] || {})[state.flow] || {})[state.version];
   if (!entry) { out.innerHTML = '<span class="empty">No rendered output for this combination.</span>'; return; }
-  const vals = paramValues();
+  const vals = Object.assign({}, paramValues(), { model_id: state.model });
   const missing = flow ? Object.entries(flow.params).filter(([n, p]) => p.required && !vals[n]).map(x=>x[0]) : [];
   let text = substitute(state.output === "shell" ? entry.shell : entry.markdown, vals);
+  if (state.addons.some(isPasswordAddon)) text = withoutDefaultPasswordStep(text, state.output);
   for (const aname of state.addons) {
     const ad = BUNDLE.addons.find(a => a.name === aname);
     if (ad) text += "\n\n" + substitute(state.output === "shell" ? ad.shell : ad.markdown, vals);

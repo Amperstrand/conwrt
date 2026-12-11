@@ -1,11 +1,19 @@
 """CLI tests for `conwrt flow`."""
 from __future__ import annotations
 
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from conwrt.cmd_flow import cmd_flow
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _args(**kw):
@@ -73,6 +81,97 @@ def test_flow_script_with_set_password_injects_password_step(capsys):
     assert "root password: $PW" in out
 
 
+NET4: dict[str, Any] = dict(flow="net4sats", model_id="dlink-covr-x1860-a1", version="24.10.7",
+                            overrides=["upstream_ssid=A", "upstream_key=B"])
+ENSURE = "# --- Set a root password if the unit has none ---"
+SET_COMMAND = 'ssh root@"$IP" passwd root'      # the one place a password is set
+EXPLICIT = "# --- Set a random root password ---"
+FLASH_STEP = "# --- Flash stock OpenWrt ---"
+FIRST_REAL_STEP = "# --- Connect the router to upstream WiFi ---"
+
+
+def test_flow_sets_a_root_password_by_default(capsys):
+    """Default since 2026-12-06: a flow never leaves a blank root password.
+    Before, the step existed only behind --set-password. It is the first thing
+    the script DOES — placed after a documentation-only flash step, which only
+    says how to flash (a password set before a flash is wiped by it)."""
+    rc = cmd_flow(_args(flow_command="script", **NET4))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert out.count(ENSURE) == 1 and out.count(SET_COMMAND) == 1
+    ahead_of_it = [line for line in out[:out.index(ENSURE)].splitlines()
+                   if line and not line.startswith("#")]
+    assert ahead_of_it == ["set -e", "IP=${IP:-192.168.1.1}"], "nothing runs ahead of it"
+    assert out.index(FLASH_STEP) < out.index(ENSURE) < out.index(FIRST_REAL_STEP)
+
+
+def test_flow_default_step_never_replaces_and_never_closes_the_only_door(capsys):
+    """It is on EVERY flow now, so it may not do what the explicit add-on does.
+    An existing password stays; a blank one is replaced only when a key this
+    host can use is on the unit — proven from authorized_keys, never from a
+    login that worked (a blank unit lets every login in)."""
+    rc = cmd_flow(_args(flow_command="script", **NET4))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "root password already set on $IP — left as it is" in out
+    assert "cat /etc/dropbear/authorized_keys" in out
+    assert "no key this host can use is on it" in out
+    assert "root password: $PW (was BLANK" in out
+    assert out.index("passwd root") < out.rindex("conwrt_root_len)"), "and verified after"
+
+
+def test_flow_instructions_show_the_password_step_by_default(capsys):
+    rc = cmd_flow(_args(flow_command="instructions", **NET4))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "## Set a root password if the unit has none" in out
+
+
+def test_flow_no_password_is_the_explicit_way_out(capsys):
+    rc = cmd_flow(_args(flow_command="script", **NET4, no_password=True))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert ENSURE not in out and "passwd root" not in out
+
+
+def test_flow_default_password_step_is_not_duplicated(capsys):
+    """--set-password (now the default) must not yield two steps: a second
+    `passwd` would silently overwrite the password the first one printed."""
+    rc = cmd_flow(_args(flow_command="script", **NET4, set_password=True))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert out.count(ENSURE) == 1 and out.count(SET_COMMAND) == 1
+    assert EXPLICIT not in out, "--set-password no longer forces a NEW password"
+
+
+def test_flow_password_addon_suppresses_the_default_step(capsys):
+    """The add-on's own step is the one that runs, where the add-on put it —
+    not a second one in front of it. The add-on is how a NEW password is
+    forced; the default only ever fills a blank."""
+    rc = cmd_flow(_args(flow_command="script", **NET4, addon=["random-password"]))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert out.count(EXPLICIT) == 1 and ENSURE not in out
+    assert out.count(SET_COMMAND) == 1
+    assert out.index(FIRST_REAL_STEP) < out.index(EXPLICIT)
+
+
+def test_a_flow_that_sets_its_own_password_gets_no_default_step(capsys):
+    own = {**NET4, "overrides": NET4["overrides"] + ["root_password=chosen"]}
+    rc = cmd_flow(_args(flow_command="script", addon=["set-password"], **own))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert ENSURE not in out and "conwrt_root_len" not in out
+    assert "| passwd root" in out, "the flow's own password step is what runs"
+
+
+def test_flow_explicit_set_password_beats_no_password(capsys):
+    rc = cmd_flow(_args(flow_command="script", **NET4, set_password=True, no_password=True))
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert out.count(ENSURE) == 1
+
+
 def test_flow_script_with_addon_hostname(capsys):
     rc = cmd_flow(_args(
         flow_command="script", flow="net4sats", model_id="glinet-mt3000", version="24.10.7",
@@ -97,3 +196,86 @@ def test_flow_unknown_addon_exits(capsys):
             flow_command="script", flow="net4sats", model_id="glinet-mt3000", version="24.10.7",
             overrides=["upstream_ssid=A", "upstream_key=B"], addon=["nope"],
         ))
+
+
+def test_the_wizard_publishes_the_script_the_cli_runs(capsys):
+    """docs/wizard.html promises "the exact shell script ... conwrt would
+    run — no drift". The default password step used to be inserted by the
+    CLI alone, so every published script had none of it."""
+    bundle = json.loads((REPO_ROOT / "docs" / "wizard-bundle.json").read_text())
+    model_id = "dlink-covr-x1860-a1"
+    checked = 0
+    for flow in bundle["flows"]:
+        placeholders = [name + "={{" + name + "}}" for name in flow["params"]]
+        for version in bundle["versions"]:
+            published = bundle["rendered"][model_id][flow["name"]][version]
+            for command, key in (("script", "shell"), ("instructions", "markdown")):
+                capsys.readouterr()
+                rc = cmd_flow(_args(flow_command=command, flow=flow["name"],
+                                    model_id=model_id, version=version,
+                                    overrides=placeholders))
+                assert rc == 0
+                assert capsys.readouterr().out == published[key], (flow["name"], version, key)
+            checked += 1
+    assert checked
+    first = bundle["rendered"][model_id]["net4sats"][bundle["versions"][0]]["shell"]
+    assert ENSURE in first, "the published script carries the default password step"
+
+
+def blank_runs(text: str) -> str:
+    return re.sub(r"\n{3,}", "\n\n", text)
+
+
+def _wizard_page_code() -> str:
+    """The page's default-password-step helpers, to run under node."""
+    if not shutil.which("node"):
+        pytest.skip("node is not installed")
+    html = (REPO_ROOT / "docs" / "wizard.html").read_text()
+    return html.split("// <default-password-step>")[1].split("// </default-password-step>")[0]
+
+
+@pytest.mark.parametrize("addon", ["random-password", "set-password"])
+def test_wizard_password_add_on_takes_the_place_of_the_default_step(capsys, addon):
+    """On the CLI `--addon random-password` takes the place of the flow's
+    default step (two password steps overwrite each other's password). The
+    wizard builds its script from the same bundle — in the page's own code,
+    run here, it must do exactly the same, and record the selected model."""
+    code = _wizard_page_code()
+    bundle = json.loads((REPO_ROOT / "docs" / "wizard-bundle.json").read_text())
+    flow = next(f for f in bundle["flows"] if f["name"] == "net4sats")
+    published_addon = next(a for a in bundle["addons"] if a["name"] == addon)
+    assert published_addon["sets_password"] is True
+    model_id = "dlink-covr-x1860-a1"
+    overrides = [name + "={{" + name + "}}" for name in flow["params"]]
+    if addon == "set-password":
+        overrides.append("root_password={{root_password}}")
+    for version in bundle["versions"]:
+        base = bundle["rendered"][model_id]["net4sats"][version]
+        for command, kind in (("script", "shell"), ("instructions", "markdown")):
+            js = code + (
+                f"const base = {json.dumps(base[kind])};\n"
+                f"const addon = {json.dumps(published_addon[kind])};\n"
+                f"process.stdout.write(withoutDefaultPasswordStep(base, {json.dumps(kind)})"
+                ' + "\\n\\n" + addon);\n')
+            page = subprocess.run(["node", "-e", js], capture_output=True, text=True,
+                                  check=True).stdout
+            page = page.replace("{{model_id}}", model_id)      # what the page's substitute() does
+            assert ENSURE not in page and "passwd root" in page, (version, kind)
+            capsys.readouterr()
+            rc = cmd_flow(_args(flow_command=command, flow="net4sats", model_id=model_id,
+                                version=version, overrides=overrides, addon=[addon]))
+            assert rc == 0
+            # (the page leaves one blank line more between a flow and an add-on)
+            assert blank_runs(page) == blank_runs(capsys.readouterr().out), (version, kind)
+
+
+def test_add_on_records_name_the_selected_model_not_the_sample_one():
+    """`random-password` writes a credentials record. Baked for the first
+    model of the bundle, it would file every unit under the wrong model."""
+    bundle = json.loads((REPO_ROOT / "docs" / "wizard-bundle.json").read_text())
+    sample = bundle["models"][0]["id"]
+    for addon in bundle["addons"]:
+        assert sample not in addon["shell"] + addon["markdown"], addon["name"]
+    random_password = next(a for a in bundle["addons"] if a["name"] == "random-password")
+    assert "'{{model_id}}'" in random_password["shell"], "the record's model argument"
+

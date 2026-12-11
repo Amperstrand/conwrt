@@ -1,6 +1,12 @@
 """Tests for the tollgate flow (distinct from net4sats) and the password step."""
 from __future__ import annotations
 
+import json
+import os
+import stat
+
+import pytest
+
 from flows import Flow, Step, get as get_flow, registry as flow_registry
 from flows.render import render_flow_shell
 from model_loader import load_model
@@ -42,14 +48,103 @@ def test_set_lan_ip_step_skipped_when_model_has_no_subnet():
     assert "skip LAN move" in script
 
 
-def test_password_step_renders_busybox_passwd():
+def _password_step_script():
     flow = Flow(name="pw", description="", steps=[Step(kind="password", title="Set a random root password")])
-    script = render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version="24.10.7")
+    return render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version="24.10.7")
+
+
+def test_password_step_renders_busybox_passwd():
+    script = _password_step_script()
     # BusyBox on OpenWrt has no chpasswd — the render must pipe into passwd
     assert "chpasswd" not in script
     assert "passwd root" in script
     assert "root password: $PW" in script
-    assert "ssh root@$IP sh <<'CONWRT_EOF'" in script
+
+
+def test_password_step_runs_on_the_host_not_inside_the_router_heredoc():
+    """It generates and records the password on the host, then pipes it in."""
+    script = _password_step_script()
+    assert "ssh root@$IP sh <<'CONWRT_EOF'" not in script
+    assert 'printf \'%s\\n%s\\n\' "$PW" "$PW" | ssh root@"$IP" passwd root' in script
+
+
+def test_password_step_records_before_it_sets():
+    """A record that cannot be written must abort the run before anything is
+    set (the script runs under set -e) — and an empty value is refused."""
+    script = _password_step_script()
+    record = script.index('>> "$CONWRT_CREDS"')
+    setpw = script.index("| ssh root@")
+    assert script.index("set -e") < record < setpw
+    assert "refusing to set an empty one" in script
+
+
+def test_flow_credentials_file_default_matches_the_python_audit(monkeypatch):
+    """The renderer must not import the conwrt package, so the default path is
+    a literal here. Pin it to the module that owns it."""
+    monkeypatch.delenv("CONWRT_CREDENTIALS_FILE", raising=False)
+    from conwrt import device_credentials as dc
+    from flows import render
+
+    assert render._DEFAULT_CREDENTIALS_FILE == str(dc.credentials_path())
+
+
+def test_password_step_actually_records_what_it_sets(tmp_path):
+    """Run the step's host lines with a stub ssh: the appended line is one
+    conwrt.device_credentials.record could have written, and its password is
+    exactly what went to the router."""
+    import json
+    import os
+    import stat
+    import subprocess
+
+    script = _password_step_script()
+    start = script.index("PW=$(")
+    end = script.index("\n", script.index('echo "root password:'))
+    snippet = script[start:end]
+    creds = tmp_path / "creds" / "device-credentials.jsonl"
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    seen = tmp_path / "router-stdin.txt"
+    (stub / "ssh").write_text(f'#!/bin/sh\ncat > "{seen}"\necho "$@" > "{seen}.args"\n')
+    (stub / "ssh").chmod(0o755)
+    env = {"PATH": f"{stub}:{os.environ['PATH']}", "IP": "192.0.2.7",
+           "CONWRT_CREDENTIALS_FILE": str(creds)}
+    proc = subprocess.run(["sh", "-c", "set -e\n" + snippet], env=env,
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    entry = json.loads(creds.read_text().splitlines()[-1])
+    password = entry["root_password"]
+    assert len(password) == 16 and password.isalnum()
+    assert (entry["ip"], entry["source"], entry["mac"]) == ("192.0.2.7", "flow", "")
+    assert entry["model"] == "dlink-covr-x1860-a1"
+    assert stat.S_IMODE(creds.stat().st_mode) == 0o600
+    assert seen.read_text() == f"{password}\n{password}\n"
+    assert "root@192.0.2.7 passwd root" in (tmp_path / "router-stdin.txt.args").read_text()
+
+
+def test_password_step_refuses_to_set_an_empty_password(tmp_path):
+    """If the generator yields nothing the run stops BEFORE recording or
+    setting anything: an empty password is a blank one."""
+    import os
+    import subprocess
+
+    script = _password_step_script()
+    start = script.index('[ -n "$PW" ]')
+    end = script.index("\n", script.index('echo "root password:'))
+    guard_onwards = script[start:end]
+    creds = tmp_path / "creds.jsonl"
+    stub = tmp_path / "bin"
+    stub.mkdir()
+    (stub / "ssh").write_text("#!/bin/sh\necho SSH-WAS-CALLED\n")
+    (stub / "ssh").chmod(0o755)
+    proc = subprocess.run(["sh", "-c", "set -e\nPW=''\n" + guard_onwards],
+                          env={"PATH": f"{stub}:{os.environ['PATH']}", "IP": "192.0.2.7",
+                               "CONWRT_CREDENTIALS_FILE": str(creds)},
+                          capture_output=True, text=True)
+    assert proc.returncode == 1
+    assert "refusing to set an empty one" in proc.stderr
+    assert "SSH-WAS-CALLED" not in proc.stdout
+    assert not creds.exists()
 
 
 def test_tollgate_flow_renders_without_portal():
@@ -115,3 +210,290 @@ class TestInstallStepFailureSemantics:
 
         assert not re.search(r"sha256sum -c - \|\|", script)
         assert "refusing to flash" in script
+
+
+# --- the flow DEFAULT: set a root password only where there is none --------
+
+STUB_SSH = r"""#!/bin/sh
+# Answers the default password step's dials from files in $STUB_STATE, the way
+# a real unit would: `len` holds root's shadow-field length (no file: shadow
+# unreadable), `authorized_keys` what the unit holds.
+echo "$*" >> "$STUB_STATE/calls"
+case " $* " in
+  *" -G "*) printf '%s\n' "$STUB_SSH_G"; exit 0 ;;
+esac
+case "$*" in
+  *"cat /etc/dropbear/authorized_keys"*)
+    if [ -f "$STUB_STATE/authorized_keys" ]; then cat "$STUB_STATE/authorized_keys"; exit 0; fi
+    exit 1 ;;
+  *"passwd root")
+    cat > "$STUB_STATE/passwd-stdin"
+    [ -f "$STUB_STATE/passwd-fails" ] && exit 1
+    [ -f "$STUB_STATE/passwd-no-effect" ] || echo 63 > "$STUB_STATE/len"
+    exit 0 ;;
+  *" sh")
+    cat > "$STUB_STATE/probe-stdin"
+    if [ -f "$STUB_STATE/probe-fails" ]; then exit 255; fi
+    if [ -f "$STUB_STATE/len" ]; then cat "$STUB_STATE/len"; fi
+    exit 0 ;;
+esac
+echo "stub ssh: unexpected call: $*" >&2
+exit 97
+"""
+
+# As OpenSSH does it: the keys and exit 0 — or, for an empty agent, a
+# SENTENCE on stdout and exit 1 ("The agent has no identities.").
+STUB_SSH_ADD = """#!/bin/sh
+echo "ssh-add $*" >> "$STUB_STATE/calls"
+if [ -n "${STUB_AGENT_KEYS:-}" ]; then printf '%s\\n' "$STUB_AGENT_KEYS"; exit 0; fi
+echo "The agent has no identities."
+exit 1
+"""
+
+_UNSET = object()
+
+
+def _throwaway_key(tmp_path):
+    import subprocess
+    home = tmp_path / "home" / ".ssh"
+    home.mkdir(parents=True)
+    key = home / "id_ed25519"
+    done = subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "host@bench",
+                           "-f", str(key)], capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr
+    key.chmod(0o600)
+    return key
+
+
+def _ensure_step_script():
+    flow = Flow(name="pw", description="",
+                steps=[Step(kind="ensure_password", title="Set a root password if the unit has none")])
+    return render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version="24.10.7")
+
+
+def _run_ensure_step(tmp_path, *, shell="sh", unit_keys=_UNSET, shadow_len="0", key_mode=0o600,
+                     private_key=True, agent_keys=None, passwd_takes=True, probe_fails=False,
+                     creds=None, ssh_g=None, passwd_fails=False):
+    """Run a script holding ONLY the default password step against a stub unit.
+
+    `ssh_g` replaces the client configuration the step reads with `ssh -G`."""
+    import subprocess
+    state = tmp_path / "unit"
+    state.mkdir(exist_ok=True)
+    if shadow_len is not None:
+        (state / "len").write_text(shadow_len + "\n")
+    if unit_keys is not _UNSET and unit_keys is not None:
+        (state / "authorized_keys").write_text(unit_keys)
+    if not passwd_takes:
+        (state / "passwd-no-effect").write_text("")
+    if passwd_fails:
+        (state / "passwd-fails").write_text("")
+    if probe_fails:
+        (state / "probe-fails").write_text("")
+    key = tmp_path / "home" / ".ssh" / "id_ed25519"
+    if private_key:
+        key.chmod(key_mode)
+    else:
+        key.unlink()                        # only the agent (if any) holds this key
+    bin_ = tmp_path / "bin"
+    bin_.mkdir(exist_ok=True)
+    for name, text in (("ssh", STUB_SSH), ("ssh-add", STUB_SSH_ADD)):
+        (bin_ / name).write_text(text)
+        (bin_ / name).chmod(0o755)
+    script = tmp_path / "step.sh"
+    script.write_text(_ensure_step_script())
+    creds = creds or tmp_path / "creds" / "device-credentials.jsonl"
+    env = {
+        "PATH": f"{bin_}:{os.environ['PATH']}",
+        "HOME": str(tmp_path / "home"),
+        "IP": "192.0.2.7",
+        "STUB_STATE": str(state),
+        "STUB_SSH_G": ssh_g or "identityfile ~/.ssh/id_ed25519\n"
+                           "identityagent /run/user/1000/agent\n",
+        "CONWRT_CREDENTIALS_FILE": str(creds),
+    }
+    if agent_keys is not None:
+        env["SSH_AUTH_SOCK"] = "/run/user/1000/agent"
+        env["STUB_AGENT_KEYS"] = agent_keys
+    return subprocess.run([shell, str(script)], env=env, capture_output=True, text=True, check=False)
+
+
+def _our_pub(key) -> str:
+    return key.with_suffix(".pub").read_text()
+
+
+def _records(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_default_step_sets_a_blank_password_when_our_key_is_on_the_unit(tmp_path):
+    ours = _our_pub(_throwaway_key(tmp_path))
+    creds = tmp_path / "creds.jsonl"
+    proc = _run_ensure_step(tmp_path, unit_keys="ssh-ed25519 AAAAOTHER someone@else\n" + ours,
+                            creds=creds)
+    assert proc.returncode == 0, proc.stderr
+    (entry,) = _records(creds)
+    password = entry["root_password"]
+    assert len(password) == 16 and password.isalnum()
+    assert (entry["ip"], entry["source"], entry["model"]) == ("192.0.2.7", "flow", "dlink-covr-x1860-a1")
+    assert stat.S_IMODE(creds.stat().st_mode) == 0o600
+    assert (tmp_path / "unit" / "passwd-stdin").read_text() == f"{password}\n{password}\n"
+    assert f"root password: {password} (was BLANK" in proc.stdout
+    assert (tmp_path / "unit" / "len").read_text().strip() == "63", "set, and read back"
+
+
+def test_default_step_is_idempotent_and_never_replaces_a_password(tmp_path):
+    _throwaway_key(tmp_path)
+    creds = tmp_path / "creds.jsonl"
+    proc = _run_ensure_step(tmp_path, shadow_len="63", creds=creds)
+    assert proc.returncode == 0
+    assert "root password already set on 192.0.2.7 — left as it is" in proc.stdout
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+    assert not creds.exists()
+
+
+def test_default_step_leaves_the_only_door_open_when_no_key_of_ours_is_on_the_unit(tmp_path):
+    """A stock unit: blank, and nobody's key on it. The blank password is
+    the way in for the rest of the flow — so it stays, loudly."""
+    _throwaway_key(tmp_path)
+    creds = tmp_path / "creds.jsonl"
+    proc = _run_ensure_step(tmp_path, unit_keys="ssh-ed25519 AAAASOMEONEELSE board@lab\n", creds=creds)
+    assert proc.returncode == 0, "the flow goes on through the blank door"
+    assert "is BLANK, and no key this host can use is on it" in proc.stderr
+    assert "left as it is" in proc.stderr and "ssh-copy-id root@192.0.2.7" in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+    assert not creds.exists()
+
+
+def test_default_step_leaves_a_unit_without_any_authorized_keys_alone(tmp_path):
+    _throwaway_key(tmp_path)
+    proc = _run_ensure_step(tmp_path, unit_keys=None)
+    assert proc.returncode == 0
+    assert "is BLANK, and no key this host can use is on it" in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+def test_default_step_does_not_count_a_key_it_cannot_use(tmp_path):
+    """Our public key is on the unit, but the private key cannot be used
+    without a prompt (here: open file permissions — ssh refuses it too)."""
+    ours = _our_pub(_throwaway_key(tmp_path))
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, key_mode=0o644)
+    assert proc.returncode == 0
+    assert "no key this host can use is on it" in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+def test_default_step_accepts_an_agent_key(tmp_path):
+    ours = _our_pub(_throwaway_key(tmp_path))
+    # the identity file is gone: only the agent holds this key
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, private_key=False,
+                            agent_keys="ssh-ed25519 AAAANOTHER someone\n" + ours)
+    assert proc.returncode == 0, proc.stderr
+    assert "root password: " in proc.stdout and "(was BLANK" in proc.stdout
+    assert (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+def test_default_step_does_not_mistake_an_empty_agent_for_a_key(tmp_path):
+    """`ssh-add -L` on an empty agent prints "The agent has no identities."
+    Read as a key line that is the blob "agent" — which any authorized_keys
+    mentioning an agent (a comment, an option) would match."""
+    ours = _our_pub(_throwaway_key(tmp_path))
+    unit = ("no-agent-forwarding ssh-ed25519 AAAASOMEONEELSE deploy@build-agent-1\n")
+    proc = _run_ensure_step(tmp_path, unit_keys=unit, private_key=False,
+                            agent_keys="")
+    assert proc.returncode == 0, proc.stderr
+    assert "no key this host can use is on it" in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+    assert ours, "the throwaway pair exists; the host simply cannot use it here"
+
+
+def test_default_step_ignores_the_agent_under_identities_only(tmp_path):
+    """`IdentitiesOnly yes`: ssh offers the configured identity files only, so
+    a key that sits in the agent proves nothing this step can rely on."""
+    ours = _our_pub(_throwaway_key(tmp_path))
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, private_key=False, agent_keys=ours,
+                            ssh_g="identityfile ~/.ssh/id_ed25519\nidentitiesonly yes\n"
+                                  "identityagent /run/user/1000/agent\n")
+    assert proc.returncode == 0
+    assert "no key this host can use is on it" in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+def test_default_step_does_not_count_a_commented_out_key(tmp_path):
+    """`# ssh-ed25519 ...` is how a key is switched off. Read as a key it
+    would close the only working door."""
+    ours = _our_pub(_throwaway_key(tmp_path))
+    proc = _run_ensure_step(tmp_path, unit_keys=f"# {ours}disabled 2026-10\n")
+    assert proc.returncode == 0, proc.stderr
+    assert "no key this host can use is on it" in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+def test_default_step_matches_whole_keys_not_substrings(tmp_path):
+    """A unit key whose text merely contains our key's type and name, or a
+    comment quoting ours, is not our key."""
+    ours = _our_pub(_throwaway_key(tmp_path))
+    quoted = ours.replace("ssh-ed25519 ", "ssh-rsa ")          # same name, other key
+    proc = _run_ensure_step(tmp_path, unit_keys=f"{quoted} # {ours.strip()}\n")
+    assert proc.returncode == 0, proc.stderr
+    assert "no key this host can use is on it" in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+def test_default_step_reads_an_identity_file_whose_path_has_a_space(tmp_path):
+    key = _throwaway_key(tmp_path)
+    moved = tmp_path / "home" / ".ssh" / "my key"
+    moved.write_bytes(key.read_bytes())
+    moved.chmod(0o600)
+    proc = _run_ensure_step(tmp_path, unit_keys=_our_pub(key),
+                            ssh_g=f"identityfile {moved}\nidentityagent /run/x\n")
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+def test_password_generation_does_not_depend_on_the_hosts_locale():
+    """BSD tr (macOS) stops on raw bytes under a UTF-8 locale; the generated
+    password would be empty and every default flow would stop there."""
+    script = _ensure_step_script()
+    assert "LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 16" in script
+
+
+def test_a_passwd_failure_names_the_record_before_stopping(tmp_path):
+    """`set -e` would end the script without a word. The password is on
+    record and may have taken — the operator is told where to look."""
+    ours = _our_pub(_throwaway_key(tmp_path))
+    creds = tmp_path / "creds" / "device-credentials.jsonl"
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, passwd_fails=True, creds=creds)
+    assert proc.returncode == 1
+    assert "passwd root failed on 192.0.2.7" in proc.stderr and str(creds) in proc.stderr
+    assert len(_records(creds)) == 1, "what may have taken is on record"
+
+
+@pytest.mark.parametrize("why", [
+    dict(shadow_len=None),          # /etc/shadow unreadable: the probe answers nothing
+    dict(probe_fails=True),         # the dial itself fails
+])
+def test_default_step_touches_nothing_when_it_cannot_read_the_state(tmp_path, why):
+    _throwaway_key(tmp_path)
+    creds = tmp_path / "creds.jsonl"
+    proc = _run_ensure_step(tmp_path, creds=creds, **why)
+    assert proc.returncode == 1
+    assert "root password not touched" in proc.stderr or "not touching it" in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+    assert not creds.exists()
+
+
+def test_default_step_fails_loudly_when_the_password_did_not_take(tmp_path):
+    ours = _our_pub(_throwaway_key(tmp_path))
+    creds = tmp_path / "creds.jsonl"
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, passwd_takes=False, creds=creds)
+    assert proc.returncode == 1
+    assert "still blank or unverified" in proc.stderr
+    assert len(_records(creds)) == 1, "recorded before it was set — that one is recoverable"
+
+
+def test_default_step_runs_under_bash_too(tmp_path):
+    ours = _our_pub(_throwaway_key(tmp_path))
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, shell="bash")
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "unit" / "len").read_text().strip() == "63"

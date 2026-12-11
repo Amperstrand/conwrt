@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -15,7 +16,7 @@ from typing import Callable, Optional
 _CONWRT_DIR = str(Path(__file__).resolve().parent.parent)  # scripts/ — sibling modules live here
 if _CONWRT_DIR not in sys.path:
     sys.path.insert(0, _CONWRT_DIR)
-from ssh_utils import check_ssh
+from ssh_utils import check_ssh, run_ssh
 from config import load_config as _load_config
 from model_loader import load_model
 from flash.device_profile import build_profile_from_model as _build_profile_from_model
@@ -51,6 +52,7 @@ from platform_utils import (
 )
 from flash.preflight import run_preflight_checks
 
+from conwrt.device_credentials import ensure_root_password
 from conwrt.extreme import (
     _cleanup_extreme_tftp_assets,
     _setup_interface_ips,
@@ -370,6 +372,28 @@ def _run_state_machine(
         )
         _restore_port_isolation(ctx)
         _record_inventory(ctx)
+        # Never leave a freshly flashed unit with a blank root password
+        # (owner decision 2026-12-06; until then a stock image plus this
+        # chain ended blank-with-a-key until somebody ran `configure`).
+        # It is the last step for the same reason it is last in `adopt`:
+        # the inventory fingerprint dials WITHOUT the flash key and reaches
+        # a stock unit only through the blank-password door this rung
+        # closes (seen on the test VM, 2026-12-09: run first, it cost the
+        # inventory record).
+        # "key-only" is the operator's explicit opt-out (--no-password, or
+        # [password] mode = "key-only"), on every flash path: honoured, and
+        # said out loud. The command line wins where it speaks: a flash that
+        # carries an auth type decided there (--password bakes one into the
+        # image) is not overridden by the config; only a prebuilt --image
+        # flash, which carries none, defers to [password] mode.
+        if ctx.auth_type == "key-only" or (not ctx.auth_type and cfg.password_is_key_only):
+            log("  root password: key-only requested — left as it is "
+                "(blank if the image carries none, and dropbear accepts it)")
+        else:
+            _harden_root_password_post_flash(
+                openwrt_ip, ssh_key=ctx.ssh_key_path, model_id=ctx.profile.name,
+                provided=ctx.generated_password or cfg.password_literal or None,
+            )
         return 0
 
     _print_timeline(ctx)
@@ -378,6 +402,33 @@ def _run_state_machine(
         log("Recording partial inventory (flash may still succeed).")
         _record_inventory(ctx)
     return 1
+
+
+def _harden_root_password_post_flash(ip: str, ssh_key: str, model_id: str,
+                                     provided: str | None = None) -> bool:
+    """Post-flash rung of the root-password policy (conwrt.device_credentials).
+
+    A password the image build was asked to bake arrives as ``provided``:
+    confirmed-and-recorded if it took, set if it did not. A blank password is
+    replaced only once the audit has proven, from the unit's authorized_keys,
+    that a key of this host works there (see conwrt.device_credentials: on a
+    blank unit every dial gets in, so that is the only proof there is).
+    Reported, never fatal: the flash itself succeeded, and the cases that
+    return False (no key of this host on the unit; a dial that timed out or
+    could not start) leave a reachable unit exactly as it is. It is the
+    LAST step of the chain: the inventory fingerprint before it gets into a
+    stock unit through the blank-password door this rung closes.
+    """
+    try:
+        result = ensure_root_password(ip, ssh_key or None, provided, model_id=model_id,
+                                      source="flash", log_fn=log, runner=run_ssh)
+    except (subprocess.SubprocessError, OSError) as exc:
+        log(f"  ⚠ root password not checked and not changed ({exc})")
+        return False
+    if not result.ok and (not result.reached or result.left_blank):
+        log("  → the unit is left as the image brought it up: `conwrt adopt` installs the "
+            "management key and sets a root password as its last rung")
+    return result.ok
 
 
 def _handle_detecting(ctx: RecoveryContext, event_queue: queue.Queue) -> None:
@@ -830,6 +881,12 @@ def cmd_flash(args: argparse.Namespace) -> int:
         if not image_path:
             print("ERROR: Failed to obtain firmware image.", file=sys.stderr)
             return 1
+    elif args.no_password:
+        # key-only is the operator's opt-out on every flash path: a sourced
+        # vanilla image flashed with --no-password must not pick up a root
+        # password from the post-flash rung (--image rejects the flag; there
+        # the opt-out is [password] mode = "key-only")
+        auth_type = "key-only"
 
     if args.initramfs:
         request_metadata["initramfs_path"] = args.initramfs

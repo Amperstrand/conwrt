@@ -11,15 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from conwrt.device_inventory import auto_detect_interface
-from conwrt.device_credentials import (
-    blank_password_probe,
-    generate as generate_password,
-    is_blank,
-    mac_probe,
-    parse_mac_probe,
-    record as record_password,
-    set_password_cmd,
-)
+from conwrt.device_credentials import ensure_root_password
 from conwrt.postflash import (
     _apply_profile_post_flash,
     _cfg_install_ssh_key,
@@ -54,16 +46,6 @@ def _sta_config_from_args(args: argparse.Namespace, cfg) -> "WifiSTAConfig | Non
     )
 
 
-def _record_mac(ip: str, ssh_key: str | None, log_fn=log) -> str:
-    """MAC to key a credential record with; '' when mac_probe() found only an
-    address that may be random — its warning is logged instead (#1029)."""
-    mac, warning = parse_mac_probe(run_ssh(ip, mac_probe(), key=ssh_key).stdout)
-    if warning:
-        log_fn(f"  ⚠ {warning}")
-        return ""
-    return mac
-
-
 def _ensure_root_password(
     ip: str,
     ssh_key: str | None,
@@ -71,44 +53,18 @@ def _ensure_root_password(
     model_id: str,
     log_fn=log,
 ) -> bool:
-    """No managed device left with a blank root password after configure.
+    """Configure-flow wrapper over conwrt.device_credentials.ensure_root_password.
 
-    A blank root password is the bench recovery primitive, but with
-    system-auth services (uhttpd/LuCI) listening it is a remote-root hole
-    on any shared or mesh interface. Setting a password only ADDS an auth
-    method — installed SSH keys keep working, so this cannot lock us out
-    (we refuse to touch devices with no key installed and no key in use,
-    i.e. the bench pre-adoption state whose only door IS the blank
-    password). Every issued password lands in the gitignored credential
-    file keyed by the unit's most stable MAC, or without a MAC key when
-    the only address may be random. Returns False when hardening could not
+    The policy and its reasoning live in that module (one audit for every
+    conwrt path that ends with a configured device). This name is kept
+    because the configure and dispatch tests patch it. Records are keyed by
+    the unit's most stable MAC (#1029), or left without a MAC key when the
+    only address may be random. Returns False when hardening could not
     complete.
     """
-    probe = run_ssh(ip, blank_password_probe(), key=ssh_key)
-    if not is_blank(probe.stdout):
-        if provided:
-            record_password(provided, mac=_record_mac(ip, ssh_key, log_fn),
-                            model=model_id, ip=ip, source="configure-explicit")
-            log_fn("  root password already set (provided password recorded for recovery)")
-        return True
-    keys_installed = run_ssh(
-        ip, "wc -l < /etc/dropbear/authorized_keys 2>/dev/null || echo 0", key=ssh_key,
-    ).stdout.strip()
-    if ssh_key is None and (not keys_installed.isdigit() or int(keys_installed) == 0):
-        log_fn("  ⚠ blank root password left in place: no SSH key installed and none in use — "
-               "this looks like the bench pre-adoption state (blank password is its only door). "
-               "Install a key first, then re-run configure to harden.")
-        return False
-    password = provided or generate_password()
-    run_ssh(ip, set_password_cmd(password), key=ssh_key)
-    after = run_ssh(ip, blank_password_probe(), key=ssh_key)
-    if is_blank(after.stdout):
-        log_fn("  ⚠ failed to set root password (still blank) — check device state")
-        return False
-    mac = _record_mac(ip, ssh_key, log_fn)
-    path = record_password(password, mac=mac, model=model_id, ip=ip, source="configure")
-    log_fn(f"  root password was BLANK — random password set and recorded to {path} (mac={mac})")
-    return True
+    result = ensure_root_password(ip, ssh_key, provided, model_id=model_id,
+                                  source="configure", log_fn=log_fn, runner=run_ssh)
+    return result.ok
 
 
 def cmd_configure(args: argparse.Namespace) -> int:
@@ -196,7 +152,9 @@ def cmd_configure(args: argparse.Namespace) -> int:
                 log("  ⚠ password hardening incomplete — configure reported as failed")
                 return 1
         except Exception as exc:
-            log(f"  ⚠ password audit skipped (device unreachable: {exc})")
+            log(f"  ⚠ password audit did not run to the end ({type(exc).__name__}: {exc}) — "
+                "nothing was changed; configure reported as failed")
+            return 1
 
     if args.verify and not args.dry_run:
         _verify_persistence(
