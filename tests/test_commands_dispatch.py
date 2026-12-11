@@ -1258,3 +1258,86 @@ class TestCmdConfigureStaOverride:
 
         cmd_configure(_make_configure_args(dry_run=True))
         assert mock_apply.call_args.kwargs["cfg"] is cfg
+
+
+# ---------------------------------------------------------------------------
+# the root password on the configure path
+# ---------------------------------------------------------------------------
+
+
+class TestTheRootPasswordOnTheConfigurePath:
+    """The plan's password step used to set a fresh random password on every
+    `configure` (`mode = "random"` draws one each time), replacing whatever
+    the unit had. The audit is the only setter on this path now."""
+
+    @patch("conwrt.commands_configure._ensure_root_password", return_value=True)
+    @patch("conwrt.commands_configure._record_configure_inventory")
+    @patch("conwrt.commands_configure._cfg_install_ssh_key")
+    @patch("conwrt.commands_configure._apply_profile_post_flash", return_value="192.168.1.1")
+    @patch("conwrt.commands_configure._resolve_configure_options")
+    @patch("conwrt.commands_configure._load_config")
+    @patch("conwrt.commands_configure.auto_detect_interface", return_value="")
+    @patch("conwrt.commands_configure.log")
+    def test_random_mode_sets_nothing_through_the_plan(
+        self, _log, _iface, mock_load, mock_resolve, mock_apply,
+            mock_install, mock_record, mock_ensure,
+    ):
+        from conwrt.commands_configure import cmd_configure
+        mock_load.return_value = _make_cfg()
+        mock_resolve.return_value = ("", "/k", "", "", False)
+
+        assert cmd_configure(_make_configure_args()) == 0
+
+        assert mock_apply.call_args.kwargs["password"] is None
+        audit = mock_ensure.call_args.kwargs
+        assert audit["provided"] is None and audit["replace"] is False
+        assert mock_record.call_args.kwargs["password_set"] is True, \
+            "the audit passed, so the unit has a password"
+
+    @patch("conwrt.commands_configure._ensure_root_password", return_value=True)
+    @patch("conwrt.commands_configure._record_configure_inventory")
+    @patch("conwrt.commands_configure._cfg_install_ssh_key")
+    @patch("conwrt.commands_configure._apply_profile_post_flash", return_value="192.168.1.1")
+    @patch("conwrt.commands_configure._resolve_configure_options")
+    @patch("conwrt.commands_configure._load_config")
+    @patch("conwrt.commands_configure.auto_detect_interface", return_value="")
+    @patch("conwrt.commands_configure.log")
+    def test_an_explicit_password_is_a_replacement_and_goes_through_the_audit(
+        self, _log, _iface, mock_load, mock_resolve, mock_apply,
+            mock_install, mock_record, mock_ensure,
+    ):
+        """`--password X` is the operator's choice: set, key-proven, recorded first."""
+        from conwrt.commands_configure import cmd_configure
+        mock_load.return_value = _make_cfg()
+        mock_resolve.return_value = ("op-chosen-pw", "/k", "", "", False)
+
+        assert cmd_configure(_make_configure_args()) == 0
+
+        assert mock_apply.call_args.kwargs["password"] is None, "the plan never sets it"
+        audit = mock_ensure.call_args.kwargs
+        assert audit["provided"] == "op-chosen-pw" and audit["replace"] is True
+
+    @patch("conwrt.commands_configure._ensure_root_password", return_value=True)
+    @patch("conwrt.commands_configure._record_configure_inventory")
+    @patch("conwrt.commands_configure._cfg_install_ssh_key")
+    @patch("conwrt.commands_configure._apply_profile_post_flash", return_value="192.168.1.1")
+    @patch("conwrt.commands_configure._resolve_configure_options")
+    @patch("conwrt.commands_configure._load_config")
+    @patch("conwrt.commands_configure.auto_detect_interface", return_value="")
+    @patch("conwrt.commands_configure.log")
+    def test_dry_run_shows_no_password_and_says_what_would_happen(
+        self, mock_log, _iface, mock_load, mock_resolve, mock_apply,
+            mock_install, mock_record, mock_ensure,
+    ):
+        """The dry run printed the plan's password step — base64 and all."""
+        from conwrt.commands_configure import cmd_configure
+        mock_load.return_value = _make_cfg()
+        mock_resolve.return_value = ("", "/k", "", "", False)
+
+        assert cmd_configure(_make_configure_args(dry_run=True)) == 0
+
+        assert mock_apply.call_args.kwargs["password"] is None
+        mock_ensure.assert_not_called()
+        said = " ".join(str(c.args[0]) for c in mock_log.call_args_list)
+        assert "root password: set only if the unit has none" in said
+        assert "replaced" not in said

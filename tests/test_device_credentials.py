@@ -468,6 +468,115 @@ def test_ensure_records_explicit_password_when_set(monkeypatch, tmp_path):
     assert any("assumed to be the unit's; not verified" in line for line in logs)
 
 
+def _unit_with_a_password_that_takes_the_new_one() -> list:
+    """The dials, in order, for a unit that has a password, holds our key,
+    takes the replacement and answers the readback: probe, keys, MAC, set, verify."""
+    return [_Resp("len=63\n"), UNIT_HAS_HOST_KEY, MAC,
+            _Resp("password changed"), _Resp("len=71\n")]
+
+
+def test_an_explicit_password_replaces_one_that_exists_only_through_the_audit(
+        monkeypatch, tmp_path):
+    """`configure --password X` is an operator's choice: with our key proven,
+    the record is written first, then the password is set."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    cc = _configure()
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    inner = _runner(_unit_with_a_password_that_takes_the_new_one(), calls, inputs)
+    seen_at_set: dict[str, bool] = {}
+
+    def runner(ip, cmd, key=None, **kwargs):
+        if cmd == "passwd root":
+            seen_at_set["recorded"] = (_recorded(credfile)["root_password"]
+                                        == kwargs["input"].split()[0] == "op-chosen-pw")
+        return inner(ip, cmd, key=key, **kwargs)
+
+    monkeypatch.setattr(cc, "run_ssh", runner)
+    logs = []
+    assert cc._ensure_root_password("1.2.3.4", ssh_key=None, provided="op-chosen-pw",
+                                    model_id="m", log_fn=logs.append, replace=True)
+    assert seen_at_set["recorded"] is True, "recorded BEFORE it was set"
+    assert _recorded(credfile)["source"] == "configure-explicit"
+    assert inputs[3] == "op-chosen-pw\nop-chosen-pw\n"
+    assert not any("op-chosen-pw" in c for c in calls), "stdin, never a command line"
+    assert not any("op-chosen-pw" in line for line in logs), "never logged"
+    assert any("replaced" in line and "Not verified" in line for line in logs)
+
+
+def test_an_explicit_password_replaces_nothing_without_a_usable_key(monkeypatch, tmp_path):
+    """The password on the unit may be the only way in: it is left alone."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    cc = _configure()
+    _this_host_offers(monkeypatch, HOST_KEY)  # this host holds a key the unit does not
+    calls, inputs = [], []
+    replies = [_Resp("len=63\n"), _Resp(OTHER_KEY + " someone@else\n")]
+    monkeypatch.setattr(cc, "run_ssh", _runner(replies, calls, inputs))
+    logs = []
+    assert not cc._ensure_root_password("1.2.3.4", ssh_key=None, provided="op-chosen-pw",
+                                        model_id="m", log_fn=logs.append, replace=True)
+    assert not any("passwd" in c for c in calls), "nothing was set"
+    assert not credfile.exists(), "nothing was recorded"
+    assert any("left as it is" in line and "no SSH key this host can use" in line
+               for line in logs)
+
+
+def test_a_failed_replacement_says_the_old_one_still_works(monkeypatch, tmp_path):
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    cc = _configure()
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    replies = [_Resp("len=63\n"), UNIT_HAS_HOST_KEY, MAC,
+               _Resp("passwd: bad password", 1), _Resp("len=63\n")]
+    monkeypatch.setattr(cc, "run_ssh", _runner(replies, calls, inputs))
+    logs = []
+    assert not cc._ensure_root_password("1.2.3.4", ssh_key=None, provided="op-chosen-pw",
+                                        model_id="m", log_fn=logs.append, replace=True)
+    assert any("the old one is still the unit's" in line for line in logs)
+    assert _recorded(credfile)["root_password"] == "op-chosen-pw"
+
+
+def test_an_explicit_password_is_not_set_on_a_unit_that_is_not_the_specimen(
+        monkeypatch, tmp_path):
+    """The operator's --password is a password like any other: never on a unit
+    that is not the one named, whatever key would let it in."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    replies = [_Resp("len=63\n"), _Resp(f"eth0\n{STRANGER}\n"),
+               *_unit_with_a_password_that_takes_the_new_one()[1:]]
+    logs = []
+    result = dc.ensure_root_password("1.2.3.4", ssh_key="/k", provided="op-chosen-pw",
+                                     replace=True, runner=_runner(replies, calls, inputs),
+                                     expect_mac=SPECIMEN, log_fn=logs.append)
+    assert not result.ok and result.not_the_specimen and not result.changed
+    assert "specimen mismatch" in result.reason
+    assert not any("passwd" in c for c in calls) and not credfile.exists()
+
+
+def test_an_explicit_password_replaces_nothing_on_the_word_of_a_restricted_key(
+        monkeypatch, tmp_path):
+    """The key is on the unit, but only behind an option: after a replacement
+    it would be no way back in, so there is no replacement."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    monkeypatch.delenv("CONWRT_EXPECT_MAC", raising=False)
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    replies = [_Resp("len=63\n"), _Resp(f'command="uptime" {HOST_KEY}\n')]
+    logs = []
+    result = dc.ensure_root_password("1.2.3.4", None, provided="op-chosen-pw", replace=True,
+                                     runner=_runner(replies, calls, inputs), log_fn=logs.append)
+    assert not result.ok and not result.changed and not result.left_blank
+    assert "root password left as it is" in result.reason
+    assert "not as a way back in" in result.reason and "plain line" in result.reason
+    assert not any("passwd" in c for c in calls) and not credfile.exists()
+
+
 def test_ensure_warns_when_set_fails(monkeypatch, tmp_path):
     credfile = tmp_path / "c.jsonl"
     monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))

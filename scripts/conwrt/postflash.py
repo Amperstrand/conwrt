@@ -25,7 +25,6 @@ from inventory import append_to_inventory as _append_to_inventory
 from conwrt.monitors import check_ssh
 from conwrt.flash_utils import _wait_for_sysupgrade_reboot
 from conwrt.device_inventory import auto_detect_interface
-from conwrt.infrastructure import _generate_random_password
 
 _router_fingerprint = importlib.import_module("router-fingerprint")
 fingerprint_router = _router_fingerprint.fingerprint_router
@@ -640,12 +639,17 @@ def _record_configure_inventory(
     model_id: str = "",
     ssh_key_path: str = "",
     wan_ssh: bool = False,
+    password_set: Optional[bool] = None,
 ) -> None:
     """Fingerprint router and append configuration results to inventory.jsonl.
 
-    Called from cmd_configure after successful configuration. Records the
-    generated password, serial (if provided), MAC addresses, and device
-    identity so we have a permanent record of what was configured.
+    Called from cmd_configure after successful configuration. Records whether
+    a root password is on the unit (never the password itself), serial (if
+    provided), MAC addresses, and device identity so we have a permanent
+    record of what was configured.
+
+    ``password_set`` says whether the unit has one; without it, that is read
+    off ``password``, the password this run was given.
 
     The unit is fingerprinted with the key configure dialed with. The
     root-password audit has run by then, so a unit that came up blank has a
@@ -689,7 +693,7 @@ def _record_configure_inventory(
         "ssh_key_fingerprint": sec.get("ssh_fingerprint", ""),
         "ssh_key_count": sec.get("ssh_key_count", 0),
         "wan_ssh_rules": sec.get("wan_ssh_rules", 0),
-        "password_set": bool(password),
+        "password_set": bool(password) if password_set is None else password_set,
         "wan_ssh_enabled": wan_ssh,
         "flashed_by": os.environ.get("USER", ""),
         "fingerprint_file": str(fp_path) if fp_path else "",
@@ -700,8 +704,8 @@ def _record_configure_inventory(
     try:
         _append_to_inventory(entry, str(inventory_path))
         log(f"  ✓ inventory: entry appended to {inventory_path}")
-        if password:
-            log(f"  ✓ inventory: password recorded for serial={serial or '(unknown)'}")
+        if entry["password_set"]:
+            log(f"  ✓ inventory: root password on the unit (serial={serial or '(unknown)'})")
     except (OSError, TypeError) as e:
         log(f"  ⚠ inventory: failed to write — {e}")
 
@@ -712,7 +716,9 @@ def _resolve_configure_options(
     """Resolve effective configure options (CLI overrides config.toml).
 
     Returns (password, ssh_private_key_path, ssh_pub_path, ssh_key_text, wan_ssh).
-    Password is empty when --no-password or when not configured.
+    The password is one the operator chose: `--password`, or a literal
+    `[password] mode`. It is empty for `--no-password`, `key-only`, `random`,
+    and a word that means "no password" — those are left to the audit.
     """
     from config import ConwrtConfig
     if not isinstance(cfg, ConwrtConfig):
@@ -736,9 +742,11 @@ def _resolve_configure_options(
         password = ""
     elif args.password:
         password = args.password
-    elif cfg.password_is_random:
-        password = _generate_random_password()
     else:
+        # Only a password the operator chose. `mode = "random"` hands none:
+        # the audit sets one on a blank unit (recorded first) and leaves a
+        # password that exists alone. Until 2026-12-11 a fresh random one was
+        # drawn here on every run and set on the unit by the plan.
         password = cfg.password_literal or ""
 
     wan_ssh = cfg.wan_ssh

@@ -428,14 +428,16 @@ class TestResolveConfigureOptions:
         pw, *_ = _resolve_configure_options(args, cfg)
         assert pw == "cli-password"
 
-    @patch("conwrt.postflash._generate_random_password", return_value="rand-pw-123")
-    def test_random_password_from_cfg(self, mock_gen):
+    def test_random_mode_hands_no_password(self):
+        """`mode = "random"` draws a fresh password on every run. Handed on,
+        it replaced whatever the unit had each time and left every earlier
+        record of its password wrong. Nothing is handed on now: the audit
+        sets one on a blank unit, and records it first."""
         from conwrt.postflash import _resolve_configure_options
         cfg = _make_cfg(password_mode="random")
         args = _make_args()
         pw, *_ = _resolve_configure_options(args, cfg)
-        assert pw == "rand-pw-123"
-        mock_gen.assert_called_once()
+        assert pw == ""
 
     def test_password_literal_from_cfg(self):
         from conwrt.postflash import _resolve_configure_options
@@ -924,6 +926,26 @@ class TestRecordConfigureInventory:
             _record_configure_inventory("1.2.3.4", serial="S123", password="pw")
             entry = mock_inv.call_args[0][0]
             assert entry["device_serial"] == "S123"
+
+    @patch("conwrt.postflash.save_fingerprint", return_value=Path("/tmp/fp.json"))
+    @patch("conwrt.postflash.fingerprint_router")
+    def test_the_entry_says_whether_the_unit_has_a_password(self, mock_fp, mock_save):
+        """`password_set` is what the audit found, not whether this run handed
+        a password: a key-only run on a unit that has one must say so."""
+        from conwrt.postflash import _record_configure_inventory
+        mock_fp.return_value = {
+            "identity": {}, "firmware": {}, "network": {"macs": {}}, "security": {},
+        }
+        with patch("conwrt.postflash._append_to_inventory") as mock_inv, \
+             patch("conwrt.postflash.log") as mock_log:
+            _record_configure_inventory("1.2.3.4", password="", password_set=True)
+            assert mock_inv.call_args[0][0]["password_set"] is True
+            _record_configure_inventory("1.2.3.4", password="")
+            assert mock_inv.call_args[0][0]["password_set"] is False
+            said = " ".join(str(c.args[0]) for c in mock_log.call_args_list)
+            assert said.count("root password on the unit") == 1
+            assert "password recorded" not in said, \
+                "no password is recorded here, only that there is one"
 
     @patch("conwrt.postflash.save_fingerprint", return_value=Path("/tmp/fp.json"))
     @patch("conwrt.postflash.fingerprint_router")

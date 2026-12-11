@@ -33,6 +33,8 @@ keys = [
 #   " literal" = use this exact string as the password
 #   A word that means "no password" ("none", "off", "false", ...) is key-only too:
 #   it is never used as the password itself.
+# `conwrt configure` never rotates a password that exists: it sets one only on a
+# unit that has none (and records it first), unless --password is given.
 mode = "random"
 
 [asu]

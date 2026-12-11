@@ -470,6 +470,7 @@ def ensure_root_password(
     hint: str = "",
     expect_mac: str = "",
     delivered: bool = True,
+    replace: bool = False,
 ) -> PasswordAudit:
     """No managed device left with a blank root password.
 
@@ -491,12 +492,16 @@ def ensure_root_password(
 
     ``provided`` is the password this run wants on the unit: set if the unit
     is blank. ``delivered`` says whether this run also gave it to the unit by
-    other means — ``configure``'s own ``passwd``, an image build asked to bake
-    it — so that a password the unit already HAS is probably that one, and is
-    recorded as assumed. A run that only wanted it there (a prebuilt image
-    plus ``--password``) records nothing for a unit that came up with a
-    password of its own: that one is not this password, and saying so in the
-    recovery record is how a lockout gets written down (#1148).
+    other means — an image build asked to bake it — so that a password the
+    unit already HAS is probably that one, and is recorded as assumed. A run
+    that only wanted it there (a prebuilt image plus ``--password``) records
+    nothing for a unit that came up with a password of its own: that one is
+    not this password, and saying so in the recovery record is how a lockout
+    gets written down (#1148).
+
+    A password that exists is never replaced — unless the run was given one
+    and says so with ``replace`` (an operator's explicit ``--password``). That
+    needs a proven key like any other set, and the record is written first.
 
     ``expect_mac`` is the specimen: a hardware address of THE unit this run
     may set a password on. When one is known — given here, else in the
@@ -572,7 +577,8 @@ def ensure_root_password(
     stranger = specimen()
     if stranger is not None:
         return stranger
-    if current > 0:
+    replacing = current > 0
+    if replacing and not (replace and provided):
         if provided and not delivered:
             # Wanted on the unit, carried to it by nothing (a prebuilt image plus
             # --password): the password it has is the image's own, not this one.
@@ -599,10 +605,10 @@ def ensure_root_password(
         return refused(f"root password not checked and not changed: {ip} stopped answering "
                        f"while its keys were read ({type(exc).__name__}: {exc})")
     if not proven:
+        # The operator can SEE this key on the unit. Say why it is no way
+        # back in, or "no key of ours is on it" reads as plain wrong.
+        why = []
         if present:
-            # The operator can SEE this key on the unit. Say why it is no way
-            # back in, or "no key of ours is on it" reads as plain wrong.
-            why = []
             restricted = sorted(k for k in present if k.partition(" ")[0] in _WAY_IN_KEY_TYPES)
             unusable = sorted({k.partition(" ")[0] for k in present} - set(_WAY_IN_KEY_TYPES))
             if restricted:
@@ -610,6 +616,17 @@ def ensure_root_password(
                            "an expiry) or on a line no daemon reads as a bare key")
             if unusable:
                 why.append(f"its type is one this client will not offer ({', '.join(unusable)})")
+        if replacing:
+            # An existing password is being replaced on the word of a key: no
+            # proof, and the old one stays — it may be the only way in.
+            if present:
+                return refused(f"root password left as it is: a key of this host is on {ip}, but "
+                               f"not as a way back in — {'; '.join(why)}. Put the key on as a "
+                               "plain line, then re-run.")
+            return refused(f"root password left as it is: a password was given for {ip}, but no "
+                           "SSH key this host can use is on it — the password on the unit may be "
+                           f"the only way in. {hint or 'Install a key first, then re-run.'}")
+        if present:
             return refused(f"blank root password left in place: a key of this host is on {ip}, but not "
                            f"as a way back in — {'; '.join(why)}. Put the key on as a plain line, "
                            "then re-run to harden.", left_blank=True)
@@ -620,7 +637,8 @@ def ensure_root_password(
     password = provided or generate()
     mac = stable_mac()
     try:
-        path = record(password, mac=mac, model=model_id, ip=ip, source=source)
+        path = record(password, mac=mac, model=model_id, ip=ip,
+                      source=f"{source}-explicit" if replacing else source)
     except OSError as exc:
         # A password that exists nowhere but on the unit is a lockout waiting
         # to happen: no record, nothing set.
@@ -633,6 +651,19 @@ def ensure_root_password(
         return refused(f"root password was SENT to {ip} and recorded to {path}, but the unit "
                        f"could not be checked afterwards ({type(exc).__name__}: {exc}) — if "
                        "the blank login is refused now, the recorded password is the way in")
+    if replacing:
+        # The shadow field reads non-blank before and after: that proves
+        # nothing about which password the unit has now. Only the operator's
+        # own password was asked for, so nobody is locked out either way.
+        if passwd.returncode != 0 or not after:
+            state = ("the password field reads blank now — the blank login is the way in"
+                     if not after else "the old one is still the unit's")
+            return refused(f"failed to replace the root password on {ip} (passwd rc "
+                           f"{passwd.returncode}) — {state}; the new one is recorded to {path}")
+        say(f"  root password replaced with the one this run was given, recorded to {path} "
+            f"before it was set (mac={mac}). Not verified: the unit's password login is "
+            "not tried.")
+        return PasswordAudit(ok=True, changed=True, mac=mac, record_path=path)
     if not after:
         return refused(f"failed to set root password (still blank or unverifiable; passwd rc "
                        f"{passwd.returncode}) — it is recorded to {path}; if {ip} accepts it, "
