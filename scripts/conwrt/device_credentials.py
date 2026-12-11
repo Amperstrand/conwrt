@@ -17,10 +17,10 @@ installed SSH keys keep working, so a recorded password cannot lock
 us out.
 
 One audit for every conwrt path that ends with a configured device
-(`configure`, `adopt`, the post-flash chain): :func:`ensure_root_password`. Seven properties of it
+(`configure`, `adopt`, the post-flash chain): :func:`ensure_root_password`. Eight properties of it
 are load-bearing — six learned on the bench (2026-12-06, two mesh units
-left with a blank root hash after `adopt` + a use-case apply), the seventh in
-the adversarial review of that fix (#1148):
+left with a blank root hash after `adopt` + a use-case apply), the other two
+in the adversarial review of that fix (#1148):
 
 - a successful dial PROVES NOTHING about the key. On a blank unit dropbear
   accepts a keyless `none` login, so every probe gets in — with a wrong key
@@ -28,6 +28,16 @@ the adversarial review of that fix (#1148):
   offered). Key access is therefore proven from the unit's authorized_keys
   against keys this host can use, never from a dial that worked; a blank
   password is replaced only then (2026-12-11, on the test VM).
+- a key the unit HOLDS is not yet a way back in. The proof is a bare key
+  line — nothing in front of it — of a type the client offers. A line that
+  starts with an option is a restriction: `command=` runs one forced command
+  instead of the shell, `from=` and an expiry refuse the login, `restrict`
+  and `no-pty` cut the pty, and dropbear refuses the whole line for an
+  option it does not know. An `ssh-dss` or `sk-*` key is one no stock client
+  will offer. The audit used to skip a line's options to find the blob, and
+  closed the blank door on a unit whose only copy of our key was restricted
+  (#1148). One rule for the Python audit and the flow step, under a parity
+  test.
 - a FAILED probe is not a blank hash. "Blank" is only ever concluded from a
   probe that succeeded and answered; otherwise nothing is touched. (An
   unreadable shadow file must never end in `passwd root` overwriting a
@@ -258,10 +268,13 @@ _KEY_LINE = re.compile(
 def _public_key_blobs(text: str) -> set[str]:
     """``type base64`` of each key in an authorized_keys, agent or ssh-keygen answer.
 
-    Read the way the daemons read it: one key per line, after its options. A
-    line that starts with ``#`` is a comment — a commented-out key is no key
-    on the unit, so it must not pass for one here (neither must a key that is
-    only quoted in another line's comment or options).
+    NOT the proof. This reads THROUGH a line's options to find the key, which
+    is right for what this host holds (``ssh-keygen``, ``ssh-add`` and
+    ``.pub`` files carry no options) and wrong for what the unit holds: a
+    line with options is a restriction (#1148 — the proof is
+    :func:`_way_back_in`). It stays the reader that names a key the unit
+    merely holds, so a refusal can say "your key is on it, but behind
+    options". A commented-out line is no key here either.
     """
     found: set[str] = set()
     for line in text.splitlines():
@@ -270,6 +283,47 @@ def _public_key_blobs(text: str) -> set[str]:
         match = _KEY_LINE.match(line)
         if match:
             found.add(f"{match['type']} {match['blob']}")
+    return found
+
+
+# Key types that are a way back in from a stock OpenSSH client — the ones it
+# offers on its own (`ssh -G root@unit` → pubkeyacceptedalgorithms: ed25519,
+# the three nistp curves, rsa-sha2-256/512 over an `ssh-rsa` key). Never
+# `ssh-dss`: no OpenSSH has offered DSA by default since 7.0, and 9.8 dropped
+# it. Never an `sk-*` FIDO key: a token and a touch are part of using one.
+# (`ssh -Q` lists both anyway — it shows what a build was compiled with.)
+# Pinned to the flow step's awk by a parity test (tests/test_flows_tollgate_password.py).
+_WAY_IN_KEY_TYPES = ("ssh-rsa", "ssh-ed25519", "ecdsa-sha2-nistp256",
+                     "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521")
+# A line that is a way back in — the grammar BOTH daemons read as a bare key
+# (OpenSSH auth_check_authkey_line → sshkey_read; dropbear checkpubkey_line):
+# optional blanks, the key type, ONE space, the base64 blob, then a space or
+# the end of the line. Nothing in front of the type: an option there is a
+# restriction — command= runs one forced command instead of the shell, from=
+# and an expiry refuse the login, restrict and no-pty cut the pty, and
+# dropbear refuses the whole line for an option it does not know. And nothing
+# looser than dropbear reads: a tab or a second space after the type, a blob
+# that runs into what follows it — OpenSSH would take those, dropbear would
+# not, and OpenWrt ships dropbear.
+_WAY_IN_LINE = re.compile(
+    r"[ \t]*(%s) ([A-Za-z0-9+/=]+)(?: |$)" % "|".join(_WAY_IN_KEY_TYPES))
+
+
+def _way_back_in(text: str) -> set[str]:
+    """``type base64`` of each line of an authorized_keys that is a way back in.
+
+    :func:`_WAY_IN_LINE`, one key per line. The line ends at a newline, or at
+    the CR of a CRLF file (dropbear ends it there; OpenSSH's base64 decoder
+    skips the CR) — a CR anywhere else stays in the line and spoils the blob,
+    as it does for dropbear.
+    """
+    found: set[str] = set()
+    for line in text.split("\n"):
+        if line.endswith("\r"):
+            line = line[:-1]
+        match = _WAY_IN_LINE.match(line)
+        if match:
+            found.add(f"{match[1]} {match[2]}")
     return found
 
 
@@ -312,21 +366,9 @@ def _pub_half(identity: str) -> str:
         return ""
 
 
-def offered_public_keys(ip: str, ssh_key: str | None) -> set[str]:
-    """Public keys this host can prove it can use for root@ip.
-
-    Everything ``ssh`` would really offer for that login, and nothing else:
-
-    - ``ssh_key`` — the key conwrt dials with (``-i``). A ``.pub`` path names
-      the key just the same, so its private half is read instead.
-    - the identity files the client configuration names (``ssh -G``);
-    - the agent's keys — unless the client is told not to use the agent, and,
-      under ``IdentitiesOnly yes``, only those that ARE configured identities.
-
-    A key counts only when it is usable WITHOUT a prompt (``ssh-keygen -y``
-    succeeds) or sits decrypted in the agent: an encrypted key that is
-    nowhere loaded is no way back in.
-    """
+def _offered_keys(ip: str, ssh_key: str | None) -> set[str]:
+    """Every key this host can use for root@ip, of any type (see
+    :func:`offered_public_keys`, which keeps the ones that are a way back in)."""
     keys: set[str] = set()
     private = ""
     if ssh_key:
@@ -359,22 +401,48 @@ def offered_public_keys(ip: str, ssh_key: str | None) -> set[str]:
     return keys
 
 
-def _keys_on_unit(run, ip: str, ssh_key: str | None) -> set[str]:
-    resp = run(ip, _AUTHORIZED_KEYS_CMD, key=ssh_key)
-    if resp.returncode != 0:
-        return set()
-    return _public_key_blobs(resp.stdout)
+def offered_public_keys(ip: str, ssh_key: str | None) -> set[str]:
+    """Public keys this host can prove it can use for root@ip — as a way back in.
+
+    Everything ``ssh`` would really offer for that login, and nothing else:
+
+    - ``ssh_key`` — the key conwrt dials with (``-i``). A ``.pub`` path names
+      the key just the same, so its private half is read instead.
+    - the identity files the client configuration names (``ssh -G``);
+    - the agent's keys — unless the client is told not to use the agent, and,
+      under ``IdentitiesOnly yes``, only those that ARE configured identities.
+
+    A key counts only when it is usable WITHOUT a prompt (``ssh-keygen -y``
+    succeeds) or sits decrypted in the agent: an encrypted key that is
+    nowhere loaded is no way back in. And only of a type the client offers
+    (:data:`_WAY_IN_KEY_TYPES`): the unit's line for an `ssh-dss` key would
+    have to match one the client never sends.
+    """
+    return {key for key in _offered_keys(ip, ssh_key)
+            if key.partition(" ")[0] in _WAY_IN_KEY_TYPES}
 
 
-def _key_login_proven(run, ip: str, ssh_key: str | None) -> bool:
-    """A key this host can use is in the unit's authorized_keys.
+def _key_proof(run, ip: str, ssh_key: str | None) -> tuple[set[str], set[str]]:
+    """``(way back in, merely there)``: our keys the unit holds as bare key
+    lines, and — when it holds none that way — our keys it holds at all
+    (behind options, or of a type this client will not offer), so that a
+    refusal can name the key the operator sees on the unit.
 
     The file's ownership and permissions are deliberately NOT part of this:
     on the test VM (dropbear, OpenWrt 25.12.5) a key in a world-writable
     authorized_keys still logs in, so reading them would only refuse units
     that are perfectly reachable.
     """
-    return bool(_keys_on_unit(run, ip, ssh_key) & offered_public_keys(ip, ssh_key))
+    resp = run(ip, _AUTHORIZED_KEYS_CMD, key=ssh_key)
+    if resp.returncode != 0:
+        return set(), set()
+    offered = offered_public_keys(ip, ssh_key)
+    proven = _way_back_in(resp.stdout) & offered
+    if proven:
+        return proven, set()
+    # The types the client will not offer are not in `offered` — they are
+    # still ours, and the unit may hold nothing else of this host's.
+    return set(), _public_key_blobs(resp.stdout) & (offered | _offered_keys(ip, ssh_key))
 
 
 def ensure_root_password(
@@ -495,11 +563,25 @@ def ensure_root_password(
         return PasswordAudit(ok=True)
 
     try:
-        proven = _key_login_proven(run, ip, ssh_key)
+        proven, present = _key_proof(run, ip, ssh_key)
     except (subprocess.SubprocessError, OSError) as exc:
         return refused(f"root password not checked and not changed: {ip} stopped answering "
                        f"while its keys were read ({type(exc).__name__}: {exc})")
     if not proven:
+        if present:
+            # The operator can SEE this key on the unit. Say why it is no way
+            # back in, or "no key of ours is on it" reads as plain wrong.
+            why = []
+            restricted = sorted(k for k in present if k.partition(" ")[0] in _WAY_IN_KEY_TYPES)
+            unusable = sorted({k.partition(" ")[0] for k in present} - set(_WAY_IN_KEY_TYPES))
+            if restricted:
+                why.append("it is on the unit only behind options (command=, from=, restrict, "
+                           "an expiry) or on a line no daemon reads as a bare key")
+            if unusable:
+                why.append(f"its type is one this client will not offer ({', '.join(unusable)})")
+            return refused(f"blank root password left in place: a key of this host is on {ip}, but not "
+                           f"as a way back in — {'; '.join(why)}. Put the key on as a plain line, "
+                           "then re-run to harden.", left_blank=True)
         return refused(f"blank root password left in place: no SSH key this host can use is on "
                        f"{ip} — the blank password is the only way in, so setting one would "
                        f"close it. {hint or 'Install a key first, then re-run to harden.'}",

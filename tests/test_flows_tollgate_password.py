@@ -625,3 +625,141 @@ def test_the_explicit_password_step_refuses_a_stranger_too(tmp_path):
                             expect_mac=SPECIMEN, addresses=f"{SPECIMEN}\n")
     assert proc.returncode == 0, proc.stderr
     assert (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+# --- one proof, two implementations (#1148 P2): parity --------------------------
+# "Is this line of authorized_keys a way back in?" is answered twice: in Python
+# (conwrt.device_credentials._way_back_in — what adopt, configure and flash
+# run) and in the rendered step above (the conwrt_keys awk — what a flow
+# runs). The audit used to skip a line's options to find the blob, and counted
+# a key that command=, from=, restrict or an expiry made useless — the blank
+# door closed, no shell left. One rule now, and this table holds both to it:
+# a bare key line of a type the client offers is the only proof.
+
+OTHER = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEFOT1RIRVIta2V5"
+
+
+def _of_type(blob: str, key_type: str) -> tuple[str, ...]:
+    return (f"{key_type} {blob}",)
+
+
+def _key_line_corpus(blob: str) -> list[tuple[str, str, bool, tuple[str, ...]]]:
+    """The must-flag table: (name, the unit's authorized_keys, is it a proof,
+    the keys this host can use). `blob` is our throwaway key's."""
+    ours = f"ssh-ed25519 {blob}"
+    return [
+        # --- a bare key line: the only thing that is a way back in ---
+        ("plain", f"{ours}\n", True, (ours,)),
+        ("leading-spaces", f"   {ours} deploy@bench\n", True, (ours,)),
+        ("leading-tab", f"\t{ours}\n", True, (ours,)),
+        ("after-another-key", f"{OTHER} board@lab\n{ours}\n", True, (ours,)),
+        ("after-a-comment-line", f"# bench keys\n\n{ours}\n", True, (ours,)),
+        ("no-trailing-newline", ours, True, (ours,)),
+        # CRLF: dropbear ends the line at the CR; OpenSSH's base64 decoder skips it
+        ("crlf-file", f"{ours}\r\n", True, (ours,)),
+        ("rsa-key", f"ssh-rsa {blob} old@bench\n", True, _of_type(blob, "ssh-rsa")),
+        ("ecdsa-p256", f"ecdsa-sha2-nistp256 {blob}\n", True, _of_type(blob, "ecdsa-sha2-nistp256")),
+        ("ecdsa-p384", f"ecdsa-sha2-nistp384 {blob}\n", True, _of_type(blob, "ecdsa-sha2-nistp384")),
+        ("ecdsa-p521", f"ecdsa-sha2-nistp521 {blob}\n", True, _of_type(blob, "ecdsa-sha2-nistp521")),
+        # --- an option in front: a restriction, never a way back in ---
+        ("command", f'command="uptime" {ours}\n', False, (ours,)),
+        ("from", f'from="192.168.1.0/24" {ours}\n', False, (ours,)),
+        ("restrict", f"restrict {ours}\n", False, (ours,)),
+        ("no-pty", f"no-pty {ours}\n", False, (ours,)),
+        ("expiry-in-the-future", f'expiry-time="20991231235959" {ours}\n', False, (ours,)),
+        ("expiry-in-the-past", f'expiry-time="20200101000000" {ours}\n', False, (ours,)),
+        ("no-agent-forwarding-permitopen", f'no-agent-forwarding,permitopen="host:22" {ours}\n', False, (ours,)),
+        ("cert-authority", f"cert-authority {ours}\n", False, (ours,)),
+        ("option-glued-to-the-type", f"restrict,{ours}\n", False, (ours,)),
+        # --- no key at all, the way the daemon reads it ---
+        ("commented-out", f"# {ours} disabled\n", False, (ours,)),
+        ("commented-out-indented", f"   # {ours}\n", False, (ours,)),
+        ("quoted-inside-an-option", f'command="run {ours} now" ssh-rsa AAAAREAL x\n', False, (ours,)),
+        ("quoted-inside-an-option-tightly", f'command="echo {ours}" ssh-rsa AAAAREAL x\n', False, (ours,)),
+        ("quoted-inside-a-comment", f"{OTHER} # {ours}\n", False, (ours,)),
+        ("empty-file", "", False, (ours,)),
+        ("a-sentence", "The agent has no identities.\n", False, (ours,)),
+        # --- not a line either daemon reads as a bare key ---
+        ("tab-between-type-and-blob", f"ssh-ed25519\t{blob} x\n", False, (ours,)),
+        ("two-spaces", f"ssh-ed25519  {blob}\n", False, (ours,)),
+        ("blob-then-tab", f"{ours}\tcomment\n", False, (ours,)),
+        ("comma-glued-to-the-blob", f"{ours},restrict\n", False, (ours,)),
+        ("bare-cr-inside-the-line", f"ssh-ed25519 {blob[:20]}\r{blob[20:]} x\n", False, (ours,)),
+        ("uppercase-type", f"SSH-ED25519 {blob}\n", False, (ours,)),
+        ("another-type-over-the-same-blob", f"ssh-rsa {blob}\n", False, (ours,)),
+        # --- a type this client does not offer: the key may be there, it is no way in ---
+        ("ssh-dss", f"ssh-dss {blob}\n", False, _of_type(blob, "ssh-dss")),
+        ("sk-ssh-ed25519", f"sk-ssh-ed25519@openssh.com {blob}\n", False,
+         _of_type(blob, "sk-ssh-ed25519@openssh.com")),
+        ("sk-ecdsa", f"sk-ecdsa-sha2-nistp256@openssh.com {blob}\n", False,
+         _of_type(blob, "sk-ecdsa-sha2-nistp256@openssh.com")),
+        ("ssh-xmss", f"ssh-xmss@openssh.com {blob}\n", False, _of_type(blob, "ssh-xmss@openssh.com")),
+    ]
+
+
+_CORPUS_IDS = [row[0] for row in _key_line_corpus("B")]
+
+
+@pytest.mark.parametrize("name", _CORPUS_IDS)
+def test_both_implementations_agree_on_what_is_a_way_back_in(tmp_path, monkeypatch, name):
+    """Every row of the table through BOTH implementations: the Python audit
+    (the proof itself) and the rendered step, run against a stub unit. A row
+    for another key type puts that key in the agent: the throwaway file is
+    ed25519."""
+    from conwrt import device_credentials as dc
+
+    key = _throwaway_key(tmp_path)
+    blob = key.with_suffix(".pub").read_text().split()[1]
+    _, unit, expect, host = next(row for row in _key_line_corpus(blob) if row[0] == name)
+    monkeypatch.setattr(dc, "offered_public_keys", lambda ip, k: set(host))
+    assert bool(dc._way_back_in(unit) & set(host)) == expect, "the Python audit"
+
+    via_agent = host != (f"ssh-ed25519 {blob}",)
+    proc = _run_step_script(tmp_path, _ensure_step_script(), unit_keys=unit,
+                            private_key=not via_agent,
+                            agent_keys="\n".join(host) + "\n" if via_agent else None)
+    assert ((tmp_path / "unit" / "passwd-stdin").exists() == expect), (
+        f"the rendered step: rc={proc.returncode}\n{proc.stderr}")
+
+
+def test_the_table_has_its_must_flags_and_its_controls():
+    verdicts = [expect for _, _, expect, _ in _key_line_corpus("B")]
+    assert verdicts.count(True) >= 10 and verdicts.count(False) >= 25, "a guard is only as good as its table"
+    assert len(set(_CORPUS_IDS)) == len(_CORPUS_IDS)
+
+
+def test_the_step_and_the_audit_name_the_same_key_types():
+    """The two spellings of the rule cannot drift apart unnoticed: the types
+    in the rendered awk are the audit's tuple."""
+    import re
+    from conwrt import device_credentials as dc
+
+    script = _ensure_step_script()
+    function = script[script.index("conwrt_keys() {"):script.index("conwrt_keys_mentioned() {")]
+    program = function[:function.index("\n  }")]
+    types = set(re.findall(r"ssh-[a-z0-9-]+|ecdsa-sha2-nistp\d+", program))
+    assert types == set(dc._WAY_IN_KEY_TYPES) and len(types) == 5
+    assert "ssh-dss" not in program and "sk-" not in program
+
+
+def test_a_restricted_copy_of_our_key_leaves_the_unit_blank_and_is_named(tmp_path):
+    """The key IS on the unit; it is no way back in. The step says both —
+    'no key this host can use is on it' would send the operator looking for
+    the wrong thing."""
+    ours = _our_pub(_throwaway_key(tmp_path))
+    proc = _run_ensure_step(tmp_path, unit_keys=f'command="uptime" {ours}')
+    assert proc.returncode == 0, proc.stderr
+    assert "A key of this host is on it, but not as a way back in" in proc.stderr
+    assert "options" in proc.stderr and "plain line" in proc.stderr
+    assert "no key this host can use is on it" not in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+def test_our_dsa_key_on_the_unit_leaves_it_blank_and_is_named(tmp_path):
+    key = _throwaway_key(tmp_path)
+    dsa = "ssh-dss " + key.with_suffix(".pub").read_text().split()[1]
+    proc = _run_ensure_step(tmp_path, unit_keys=dsa + "\n", private_key=False, agent_keys=dsa + "\n")
+    assert proc.returncode == 0, proc.stderr
+    assert "A key of this host is on it, but not as a way back in" in proc.stderr
+    assert "ssh-dss" in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()

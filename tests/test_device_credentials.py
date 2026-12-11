@@ -1002,6 +1002,144 @@ def test_mac_digits_accepts_the_dossier_notations_and_refuses_the_rest():
     assert dc.mac_digits("aa:bb:cc:00:11:22:33") == "" and dc.mac_digits(" aa:bb:cc:00:11:22 ") == ""
 
 
+# --- one proof, the daemons' grammar (#1148 P2): a key behind options, or of a
+# type the client will not offer, is no way back in ---------------------------
+
+DSA = "ssh-dss " + HOST_KEY.split()[1]
+SK = "sk-ssh-ed25519@openssh.com " + HOST_KEY.split()[1]
+
+
+def test_a_key_behind_options_is_no_way_back_in():
+    """command= runs one forced command instead of the shell; from= and an
+    expiry refuse the login; restrict and no-pty cut the pty — and dropbear
+    refuses the whole line for an option it does not know. So no line that
+    starts with an option is a proof, whichever option it is."""
+    for line in (
+        f'command="uptime" {HOST_KEY}',
+        f'from="192.168.1.0/24" {HOST_KEY}',
+        f'restrict {HOST_KEY}',
+        f'no-pty {HOST_KEY}',
+        f'expiry-time="20991231235959" {HOST_KEY}',      # still valid for 73 years
+        f'expiry-time="20200101000000" {HOST_KEY}',
+        f'no-agent-forwarding,permitopen="host:22" {HOST_KEY}',
+        f'cert-authority {HOST_KEY}',
+        f'restrict,{HOST_KEY}',                           # no space before the type: no daemon reads a key there
+    ):
+        assert dc._way_back_in(line + "\n") == set(), line
+    assert dc._way_back_in(HOST_KEY + "\n") == {HOST_KEY}, "the same key, bare, is"
+
+
+def test_the_old_reader_still_sees_the_key_behind_the_options():
+    """The generic reader is what names the problem in the refusal ('a key of
+    this host is on it, but not as a way back in'); it was wrong only as the
+    proof."""
+    assert dc._public_key_blobs(f'command="uptime" {HOST_KEY}\n') == {HOST_KEY}
+
+
+def test_a_bare_key_line_is_read_the_way_both_daemons_read_it():
+    """The grammar OpenSSH's sshkey_read and dropbear's checkpubkey_line agree
+    on: optional blanks, the key type, ONE space, the base64 blob, then a
+    space or the end of the line."""
+    blob = HOST_KEY.split()[1]
+    for text, want in (
+        (HOST_KEY, {HOST_KEY}),                                    # no trailing newline
+        (f"  {HOST_KEY} host@bench\n", {HOST_KEY}),
+        (f"\t{HOST_KEY}\n", {HOST_KEY}),
+        (f"{OTHER_KEY} x\n{HOST_KEY}\n", {OTHER_KEY, HOST_KEY}),   # one key per line
+        (f"# off\n\n{HOST_KEY}\r\n", {HOST_KEY}),                  # CRLF: dropbear ends the line at the CR
+    ):                                                             # and OpenSSH's decoder skips it
+        assert dc._way_back_in(text) == want, text
+
+
+def test_nothing_else_is_a_key_line_for_both_daemons():
+    """A line that one daemon would not read as a bare key is no proof —
+    whoever runs on the unit. A commented-out key, one quoted in an option or
+    a comment, the type and the blob not separated by exactly one space, a
+    blob that does not end at a space, a bare CR inside the line."""
+    blob = HOST_KEY.split()[1]
+    for text in (f"ssh-ed25519\t{blob}\n",                 # a tab: dropbear wants a space
+                 f"ssh-ed25519  {blob}\n",                 # two spaces
+                 f"{HOST_KEY}\tcomment\n",                 # the blob runs to the next space on dropbear
+                 f"{HOST_KEY},restrict\n",
+                 f"SSH-ED25519 {blob}\n",
+                 "#" + HOST_KEY + "\n", f"   # {HOST_KEY} off\n",
+                 f'command="echo {HOST_KEY}" ssh-rsa AAAAREAL x\n',
+                 f"ssh-ed25519 {blob[:20]}\r{blob[20:]}\n",
+                 "The agent has no identities.\n", ""):
+        assert dc._way_back_in(text) == set(), text
+    # another key, with ours quoted in its comment: that key, not ours
+    assert dc._way_back_in(f"{OTHER_KEY} # {HOST_KEY}\n") == {OTHER_KEY}
+
+
+def test_only_the_types_a_stock_client_offers_are_a_way_back_in():
+    blob = HOST_KEY.split()[1]
+    types = ("ssh-rsa", "ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521")
+    assert dc._WAY_IN_KEY_TYPES == types
+    for way_in in types:
+        assert dc._way_back_in(f"{way_in} {blob}\n") == {f"{way_in} {blob}"}
+    for other in ("ssh-dss", "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
+                  "ssh-xmss@openssh.com"):
+        assert dc._way_back_in(f"{other} {blob}\n") == set(), other
+
+
+def test_this_host_offers_no_key_of_a_type_the_client_will_not_offer(monkeypatch):
+    """`ssh -G` lists ssh-dss and the sk-* types among the algorithms a build
+    was compiled with; whether the client OFFERS them is another matter: no
+    OpenSSH offers DSA by default since 7.0 (9.8 dropped it), and an sk-* key
+    needs a token and a touch. Such a key on the unit is no way back in."""
+    monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
+    monkeypatch.setattr(dc, "_shown", lambda *argv: "")
+    monkeypatch.setattr(dc, "_usable_public_keys", lambda path: {HOST_KEY, DSA, SK, "ssh-xmss@openssh.com X"})
+    assert dc.offered_public_keys("1.2.3.4", "/k") == {HOST_KEY}
+    monkeypatch.setenv("SSH_AUTH_SOCK", "/run/user/1000/agent")
+    monkeypatch.setattr(dc, "_shown", lambda *argv: f"{DSA}\n{SK}\n" if argv[0] == "ssh-add" else "")
+    assert dc.offered_public_keys("1.2.3.4", None) == set()
+
+
+def test_a_unit_whose_only_copy_of_our_key_is_restricted_is_left_blank(monkeypatch, tmp_path):
+    """#1148 P2: the key IS on the unit, so the old audit counted it proven,
+    closed the blank door — and every login afterwards ran the forced command
+    instead of a shell. Left blank now, and the refusal names the key."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    monkeypatch.delenv("CONWRT_EXPECT_MAC", raising=False)
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    replies = [_Resp("len=0\n"), _Resp(f'command="uptime" {HOST_KEY}\n')]
+    logs = []
+    result = dc.ensure_root_password("1.2.3.4", None, runner=_runner(replies, calls, inputs),
+                                     log_fn=logs.append)
+    assert not result.ok and result.left_blank and not result.changed
+    assert "a key of this host is on 1.2.3.4, but not as a way back in" in result.reason
+    assert "options" in result.reason and "plain line" in result.reason
+    assert not any("passwd" in c for c in calls) and not credfile.exists()
+    assert any("not as a way back in" in line for line in logs)
+
+
+def test_a_unit_holding_only_our_dsa_key_is_left_blank_and_told_the_type(monkeypatch, tmp_path):
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    _this_host_offers(monkeypatch)                       # nothing offered the client will use
+    monkeypatch.setattr(dc, "_offered_keys", lambda ip, key: {DSA})
+    calls, inputs = [], []
+    replies = [_Resp("len=0\n"), _Resp(DSA + "\n")]
+    result = dc.ensure_root_password("1.2.3.4", None, runner=_runner(replies, calls, inputs))
+    assert not result.ok and result.left_blank
+    assert "a key of this host is on 1.2.3.4" in result.reason and "ssh-dss" in result.reason
+    assert not any("passwd" in c for c in calls) and not credfile.exists()
+
+
+def test_a_unit_with_none_of_our_keys_is_refused_as_before(monkeypatch, tmp_path):
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    replies = [_Resp("len=0\n"), _Resp(f'command="uptime" {OTHER_KEY}\n')]
+    result = dc.ensure_root_password("1.2.3.4", None, runner=_runner(replies, calls, inputs))
+    assert not result.ok and result.left_blank
+    assert "no SSH key this host can use is on 1.2.3.4" in result.reason
+
+
 
 def test_the_dial_key_is_among_the_configured_identities(tmp_path, monkeypatch):
     """`ssh -G` is asked with -i. So under IdentitiesOnly yes, a dial key
