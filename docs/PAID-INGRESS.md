@@ -144,4 +144,29 @@ firewall reloaded. Router health after cleanup: `token_error=0`,
 That run predates three agent changes made in review: the static forward is no
 longer emitted in agent mode, ownership is mirrored under `/etc`, and HTTP
 404/410 is read from the status code. Those are covered by the executed
-BusyBox tests only and still need an on-device pass before merge.
+BusyBox tests and were verified on a unit on 2026-12-11 (next section).
+
+### On-device pass for the review fixes (2026-12-11, COVR-X1860 A1, OpenWrt 25.12.6)
+
+The agent and its init file were installed from the preset's own bytes (sha256
+compared against what the builder emits; `curl` installed with `apk add curl`,
+the package the preset declares). Poll interval 15 s. The control plane was a
+stub reached through the unit's loopback, with its answer changed between
+polls.
+
+| Step | Unit state after the poll |
+|---|---|
+| `active` | redirect `pf_tcp_18090` committed (`target=DNAT`), one nft rule, the runtime record and the `/etc` mirror both name the section |
+| 2xx body with no `state` | redirect kept; one syslog line, `lease answer without a state (HTTP 200); keeping last redirect` |
+| `revoked` | redirect, nft rule and both records gone |
+| agent stopped, control plane turned to 404, unit restarted | after the boot the committed redirect was still installed, the runtime record was gone and the mirror still named the section; the agent started from its init script, failed open while the control plane was unreachable, then logged `lease gone (HTTP 404); removed redirect pf_tcp_18090` and removed the redirect, the nft rule and both records |
+
+Cleanup left the firewall configuration identical to a backup taken before the
+test (line-set comparison), with no agent files or service links left. fw4 logs
+a note on every reload while the redirect exists on a unit without an external
+address: `external address range cannot be determined, disabling reflection`
+(harmless).
+
+Limits of this pass: the control plane ran on loopback (a host-side stub was
+not reachable from the unit on that bench path), the redirect carried no
+traffic, and the AAAA DDNS half of the preset was not exercised.
