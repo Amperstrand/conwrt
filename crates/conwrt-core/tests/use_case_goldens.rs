@@ -36,7 +36,7 @@
 //! print(r["ssh-hardening"].build_configure({}))
 //! print(r["travelmate"].build_configure({}))
 //! print(r["adguard"].build_configure({}))
-//! print(r["mesh11sd"].build_configure({"mesh_id": "testmesh"}))
+//! print(r["mesh11sd"].build_configure({"mesh_id": "testmesh", "key": "meshpass123"}))
 //! print(r["rescue-watchdog"].build_configure({"target": "192.168.105.10"}))
 //! print(r["mwan3"].build_configure({}))
 //! print(r["pbr"].build_configure({}))
@@ -217,7 +217,12 @@ fn command_lines(script: &str) -> Vec<String> {
 }
 
 fn assert_plan_matches_golden(profile: Profile, golden: &str) {
-    let model = model_with_capabilities(profile.requires().first().map(|cap| vec![(*cap).into()]));
+    // Supply ALL declared capabilities, not just the first. A profile that needs
+    // two (e.g. ethernet + wifi) otherwise fails to plan with
+    // "lacks required capability", which reads as a profile bug rather than a
+    // harness one. model_with_capabilities already accepts a list.
+    let needs: Vec<String> = profile.requires().iter().map(|c| (*c).into()).collect();
+    let model = model_with_capabilities(if needs.is_empty() { None } else { Some(needs) });
     let plan = plan_profile(&DeviceState::OpenWrt, &model, &profile)
         .unwrap_or_else(|e| panic!("plan must build: {e}"));
     let rendered = render_shell(&plan);
@@ -402,9 +407,13 @@ fn adguard_matches_1x_golden() {
 
 #[test]
 fn mesh11sd_matches_1x_golden() {
+    // The pure-default preset needs a key: encryption=1 is a SAE gate
+    // (mesh11sd drops keys under 8 characters, leaving a gate that
+    // cannot come up).
     assert_plan_matches_golden(
         Profile::Mesh11sd(Mesh11sdProfile {
             mesh_id: "testmesh".into(),
+            key: "meshpass123".into(),
             ..Mesh11sdProfile::default()
         }),
         include_str!("goldens/mesh11sd.sh"),
@@ -902,4 +911,31 @@ fn sqm_and_doh_renders_unchanged_shape() {
     assert!(script.contains(
         "uci set https-dns-proxy.main.resolver_url='https://cloudflare-dns.com/dns-query'"
     ));
+}
+
+/// Pin the harness fix directly.
+///
+/// `assert_plan_matches_golden` used to forward only `profile.requires().first()`
+/// as the model's capability. No profile in this tree requires more than one, so
+/// the golden sweep cannot catch a regression here - the mutation survives it.
+/// This test therefore exercises the helper with a genuinely multi-capability
+/// list, which is the only construction that fails if the helper reverts to
+/// forwarding a single tag.
+#[test]
+fn harness_forwards_every_capability_it_is_given() {
+    let wanted = vec!["ethernet".to_string(), "wifi".to_string()];
+    let model = model_with_capabilities(Some(wanted.clone()));
+    let declared = model.capabilities.as_deref().unwrap_or(&[]);
+
+    assert_eq!(
+        declared.len(),
+        wanted.len(),
+        "helper dropped capabilities: got {declared:?}, wanted {wanted:?}"
+    );
+    for cap in &wanted {
+        assert!(
+            declared.iter().any(|c| c == cap),
+            "helper lost capability {cap:?}; got {declared:?}"
+        );
+    }
 }

@@ -5,6 +5,16 @@ Everything below was proven live on bench units (conwrt-bench evidence
 links inline). Apply on a clean branch cut from origin/master.
 
 ## 0.1 The complete wwand deployment recipe (all pieces, 2026-11-04)
+
+> **Superseded 2026-12-01 — pin upstream, not the fork.** The fork's
+> `main` has zero commits outside ddimension/wwand, and the one patch this
+> recipe exists for (the RG502Q `GET_VERSION_INFO` best-effort change)
+> landed upstream in evolved form (`modem_init_qmi.uc` continues on an
+> unanswered version query). The current pin is upstream
+> `1.10.0_pre35-r1` @ `748ee4a3` with sha256s and the reproducible
+> SDK/feed build record in `docs/nr7101/PINNED-STACK.md`. The text below
+> is kept as the 2026-11-04 bench record.
+
 1. Fork: Amperstrand/wwand@feat/nr7101-rg502q (one patch: CTL
    GET_VERSION_INFO timeout treated as best-effort — this firmware
    never answers it; quectel-CM never asks, which is why it worked).
@@ -26,15 +36,22 @@ links inline). Apply on a clean branch cut from origin/master.
    zero-touch, both cards (silent.link/Telenor roaming + ICE home
    dual-stack).
 
-## 0. THE RECOMMENDED STACK (decided 2026-11-04, bench-proven)
-**wwand from our fork** (Amperstrand/wwand@feat/nr7101-rg502q): the
-GET_VERSION_INFO quirk patch makes it fully drive this modem. Cold
-boot → zero-touch data on both test cards; 23 Mbit/s burst measured;
-survived reboots/reflashes/SIM flips. Build: conwrt-bench
-NR7101-WWAND-SDK-BUILD.md. Config: wwand_modem + per-ICCID wwand_sim.
-quectel-CM+vendor-kmod remains the proven FALLBACK (one command);
-ECM remains the simplest data path. The stacks below are the menu;
-wwand is the default.
+## 0. THE RECOMMENDED STACK (decided 2026-11-04, revised 2026-12-09)
+**wwand from UPSTREAM** (`ddimension/wwand`, pinned by artifact — see
+[ADR 0014](../adr/ADR-0014-wwand-cellular-layer.md) and
+[PINNED-STACK](PINNED-STACK.md)). Cold boot → zero-touch data on both test
+cards; 23 Mbit/s burst measured; survived reboots/reflashes/SIM flips. Config:
+`wwand_modem` + per-ICCID `wwand_sim`. quectel-CM+vendor-kmod remains the
+proven FALLBACK (one command); ECM remains the simplest data path. The stacks
+below are the menu; **wwand is the default**.
+
+> **This section used to say "wwand from our fork".** That is superseded: the
+> fork carries zero commits outside upstream (`ahead: 0, behind: 9`), and its
+> one functional patch (the RG502Q `GET_VERSION_INFO` best-effort change)
+> landed upstream in evolved form. Adopting the fork would add divergence for
+> no benefit. The build-from-SDK recipe in §0.1 is likewise a 2026-11-04 bench
+> record, not the recommended path — the feed publishes signed
+> `mipsel_24kc`/25.12 packages.
 
 ## 1. Connection stacks (four, pick by firmware behavior)
 
@@ -64,8 +81,11 @@ Vendor-stack gotchas (all bench-proven):
   broken per community — use patched builds or build from source).
 - **APDU transport choice is the whole game** (wwand pattern:
   QMI UIM → MBIM UICC → AT fallback). On this firmware: QMI/uqmi
-  transports dead; **AT driver works** (`LPAC_APDU=at
-  LPAC_APDU_AT_DEVICE=/dev/ttyUSB2`). Loader requires the
+  transports dead; **AT works** — proven on the `at` driver
+  (`LPAC_APDU=at LPAC_APDU_AT_DEVICE=/dev/ttyUSB2`), which is upstream's
+  demo backend. Card operations run on `at_csim`
+  (`LPAC_APDU=at_csim LPAC_APDU_AT_DEVICE=/dev/ttyUSB2`): the driver rule
+  in `docs/NR7101-ESIM-PLAYBOOK.md` §"The driver rule". Loader requires the
   `/usr/local/lib/lpac/driver/` layout with RPATH baked — flat
   copies into /usr/lib break driver discovery.
 - Proven ops: profile list, nickname read/write. Card-as-state

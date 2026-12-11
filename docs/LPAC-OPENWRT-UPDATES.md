@@ -51,6 +51,18 @@ Interpreter `/lib/ld-musl-mipsel-sf.so.1` (present in the image).
 symbols. Runs natively on the router: `lpac version` → `code:0`,
 `lpac driver list` → `{"LPAC_APDU":["at","stdio"],"LPAC_HTTP":["stdio"]}`.
 
+**That binary has no `at_csim` driver** (`driver list` above: `at`, `stdio`).
+It was built from the upstream `v2.3.0` tarball and verified on 2026-11-26,
+before the driver rule of 2026-12-01: card operations run on
+`LPAC_APDU=at_csim`, and upstream's `at` backend is demo-only — the
+nadanada gates refuse it
+([NR7101-ESIM-PLAYBOOK.md](NR7101-ESIM-PLAYBOOK.md) §"The driver rule").
+The recipe stays the reference for an AT-only static build, but a download
+needs a binary whose `lpac driver list` contains `at_csim`: the fork's
+release bundle that `conwrt esim-bundle` installs (playbook §0, "fetch it,
+don't build it"), or a build from the Amperstrand/lpac fork
+(`docs/nr7101/AT-SESSION-VERDICT.md`).
+
 Source hashes used: SDK `03f4766fcfbae86a814cbbf194226fa7e9ec66be2d4273bc1a0927a72a43a333`,
 lpac `v2.3.0` codeload tarball `661dffbd1e9e5732dab4a0bb0a9837d4906c8c66bd748bda262fe3e8d3e420f6`
 (identical to the `PKG_HASH` in `openwrt/packages` `openwrt-25.12 utils/lpac`).
@@ -91,11 +103,15 @@ and the AT port is one of the `proto=00` interfaces. Do **not** conclude from
 protocol alone — confirm with a real `AT` round trip, and treat "no reply" as
 "wrong port", not "dead modem".
 
-Liveness/port probe (also a full Gate-0 read):
+Liveness/port probe (also a full Gate-0 read), on the driver a download
+will use:
 
 ```sh
-LPAC_APDU=at LPAC_APDU_AT_DEVICE=/dev/ttyUSBx /tmp/lpac chip info
+LPAC_APDU=at_csim LPAC_APDU_AT_DEVICE=/dev/ttyUSBx /tmp/lpac chip info
 ```
+
+The 2026-11-26 binary above answers this only with `LPAC_APDU=at`. That
+proves the port and the card, not the transport a download depends on.
 
 ## Card State, Not Card Fault: the Placeholder ICCID
 
@@ -105,8 +121,8 @@ dead card** — the ISD-R is usually healthy. Gate 0 distinguishes the two and
 needs no writes:
 
 ```sh
-LPAC_APDU=at LPAC_APDU_AT_DEVICE=/dev/ttyUSBx /tmp/lpac chip info     # EID, EUICCInfo2, free NVM
-LPAC_APDU=at LPAC_APDU_AT_DEVICE=/dev/ttyUSBx /tmp/lpac profile list  # data: [] == empty store
+LPAC_APDU=at_csim LPAC_APDU_AT_DEVICE=/dev/ttyUSBx /tmp/lpac chip info     # EID, EUICCInfo2, free NVM
+LPAC_APDU=at_csim LPAC_APDU_AT_DEVICE=/dev/ttyUSBx /tmp/lpac profile list  # data: [] == empty store
 ```
 
 Read both **before and after** any session and compare. A healthy 9eSIM with an

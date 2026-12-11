@@ -39,8 +39,8 @@ def main() -> int:
         "flash", "list", "list-use-cases", "setup-mgmt-wifi", "backup",
         "auto", "setup-nor-recovery", "configure", "profile", "fingerprint", "reset",
         "probe", "flow", "lan-migrate", "bench-doctor", "recovery-probe", "boot-watch", "listen",
-        "sim", "esim", "adopt", "v6door", "discover", "initramfs-bake", "esim-preflight",
-        "overlay", "esim-bundle",
+        "sim", "esim", "adopt", "v6door", "discover", "initramfs-bake", "initramfs-splice", "esim-preflight",
+        "overlay", "esim-bundle", "seat",
         "-h", "--help", "--version", "-V",
     ):
         sys.argv.insert(1, "flash")
@@ -110,7 +110,9 @@ def main() -> int:
         "boot-watch": ("conwrt.cmd_boot_watch", "cmd_boot_watch"),
         "listen": ("conwrt.bootlisten", "cmd_listen"),
         "discover": ("conwrt.discover", "cmd_discover"),
+        "seat": ("conwrt.seat", "cmd_seat"),
         "initramfs-bake": ("conwrt.initramfs_bake", "cmd_initramfs_bake"),
+        "initramfs-splice": ("conwrt.initramfs_splice", "cmd_initramfs_splice"),
         "esim-preflight": ("conwrt.esim_preflight", "cmd_esim_preflight"),
         "adopt": ("conwrt.adopt", "cmd_adopt"),
         "v6door": ("conwrt.v6door", "cmd_v6door"),

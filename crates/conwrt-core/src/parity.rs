@@ -259,13 +259,61 @@ pub fn profile_from_fixture(fixture: &serde_json::Value) -> Result<Profile, Stri
             Ok(Profile::Mwan3(p))
         }
         "mesh11sd" => {
-            let p = Mesh11sdProfile {
-                mesh_id: get_str(&params, "mesh_id").ok_or("mesh_id is required")?,
-                ssid: get_str(&params, "ssid").unwrap_or_else(|| "MeshNet".into()),
-                encryption: get_str(&params, "encryption").unwrap_or_else(|| "1".into()),
-                key: get_str(&params, "key").unwrap_or_default(),
-                auto_config: get_str(&params, "auto_config").unwrap_or_else(|| "0".into()),
-            };
+            let mut p = Mesh11sdProfile::default();
+            if let Some(v) = get_str(&params, "mesh_id") {
+                p.mesh_id = v;
+            }
+            if let Some(v) = get_str(&params, "mesh_key") {
+                p.mesh_key = v;
+            }
+            if let Some(v) = get_str(&params, "ssid") {
+                p.ssid = v;
+            }
+            if let Some(v) = get_str(&params, "encryption") {
+                p.encryption = v;
+            }
+            if let Some(v) = get_str(&params, "key") {
+                p.key = v;
+            }
+            if let Some(v) = get_str(&params, "auto_config") {
+                p.auto_config = v;
+            }
+            if let Some(v) = get_str(&params, "mesh_band") {
+                p.mesh_band = v;
+            }
+            if let Some(v) = get_str(&params, "portal_channel") {
+                p.portal_channel = v;
+            }
+            if let Some(v) = get_str(&params, "ssid_suffix") {
+                p.ssid_suffix = v;
+            }
+            if let Some(v) = get_str(&params, "vtun_enable") {
+                p.vtun_enable = v;
+            }
+            if let Some(v) = get_str(&params, "portal_detect") {
+                p.portal_detect = v;
+            }
+            if let Some(v) = get_str(&params, "keep_lan_ipv4") {
+                p.keep_lan_ipv4 = v;
+            }
+            if let Some(v) = get_str(&params, "country") {
+                p.country = v;
+            }
+            if let Some(v) = get_str(&params, "fast_roaming") {
+                p.fast_roaming = v;
+            }
+            if let Some(v) = get_str(&params, "lan_follows_link") {
+                p.lan_follows_link = v;
+            }
+            if let Some(v) = get_str(&params, "daemon_ula_fix") {
+                p.daemon_ula_fix = v;
+            }
+            if let Some(v) = get_str(&params, "daemon_stall_fix") {
+                p.daemon_stall_fix = v;
+            }
+            if let Some(v) = get_str(&params, "keep_lan_bridge") {
+                p.keep_lan_bridge = v;
+            }
             Ok(Profile::Mesh11sd(p))
         }
         "travelmate" => {

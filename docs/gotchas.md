@@ -584,3 +584,49 @@ port/VLAN — a stage-1 unit re-arms its DHCP server on every reboot
 (§above) — that is a *different* failure (sysupgrade FROM initramfs
 broken on that target); on ramips/mt7621 sysupgrade-from-initramfs is
 the proven path.
+
+## firewall4 time windows and a full /tmp (EdgeRouter X, OpenWrt 25.12, 2026-12-07)
+
+Learned while building `scripts/erx_device_schedule.py` (wall-clock
+"no internet" windows for LAN devices). All three were measured on the
+device, not read from documentation.
+
+### Traffic-rule time restrictions never cut a running flow
+
+fw4's `chain forward` starts with
+`ct state vmap { established : accept, related : accept }`, so every UCI
+traffic rule — including one with *Time Restrictions* — is evaluated for
+NEW connections only. A video, game or download already open at the
+window's start keeps going. Measured: a reject placed where a `lan -> wan`
+rule lands let an already-running ping continue; the same reject in a base
+chain with `priority -1` cut it on its next packet.
+
+**What to do:** put time rules in a raw include with its own chain
+(`type filter hook forward priority -1`), e.g. under `/etc/nftables.d/`.
+
+### `meta hour "HH:MM:SS"` is parsed in the nft process's own timezone
+
+The hours in a rule are converted using the LOCAL timezone of the `nft`
+process that loads the ruleset (`"20:00:00"` was stored as 19:00 under
+`TZ=CET`). A router without zoneinfo — `/etc/localtime` dangling, no
+`/usr/share/zoneinfo` — runs `nft` and `fw4` in UTC, so the rule means UTC
+hours, whatever the owner intended. The range end is INCLUSIVE (render
+`end - 1s`), weekdays must be full names (`Monday`; `Mon` is rejected),
+and numeric hours are not ms-of-day.
+
+**What to do:** render the hours for the router's actual clock (`date +%z`)
+and re-render after a DST change; the tool's `sync` does both.
+
+### A long-lived router's /tmp fills up, and services notice before you do
+
+/tmp is a tmpfs shared by dnsmasq (lease file), odhcpd (`/tmp/hosts`),
+uci staging (`/tmp/.uci`), TFTP-boot staging and every watcher log a
+session forgets. At 100 % the first symptoms are in `logread`
+(`odhcpd: Error flushing tmpfile: No space left on device`) and in
+"impossible" failures: a pidfile that cannot be written, a `touch` that
+fails. `fw4` keeps its lock and state under `/var/run` (→ `/tmp`), so a
+reload on such a box is a gamble.
+
+**What to do:** `df -k /tmp` is part of the pre-change readback on any
+router with months of uptime; clear stale staging (never another lane's
+live capture) before touching the firewall.

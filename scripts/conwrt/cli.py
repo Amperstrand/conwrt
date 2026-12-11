@@ -394,6 +394,9 @@ def _build_parser() -> argparse.ArgumentParser:
     discover_parser.add_argument("--json", default="", help="write ladder+results as JSON")
     discover_parser.set_defaults(func=discover_mod.cmd_discover)
 
+    from conwrt import seat as seat_mod
+    seat_mod.add_parser(subparsers)
+
     from conwrt import initramfs_bake as bake_mod
     bake_parser = subparsers.add_parser(
         "initramfs-bake", help="emit the profile-baked overlay for a zycast stage-1 boot (#784)")
@@ -402,7 +405,29 @@ def _build_parser() -> argparse.ArgumentParser:
     bake_parser.add_argument("--ssh-key", default=None)
     bake_parser.add_argument("--hostname", default="")
     bake_parser.add_argument("--lan-ip", default="")
+    bake_parser.add_argument("--self-install", default="", metavar="URL",
+                             help="bake the #910 self-installer: stage-1 fetches URL "
+                                  "and runs sysupgrade -n on it autonomously")
+    bake_parser.add_argument("--self-install-sha256", default="", metavar="SHA",
+                             help="the pinned sha256 of the self-install image (the "
+                                  "safety contract — required with --self-install)")
     bake_parser.set_defaults(func=bake_mod.cmd_initramfs_bake)
+
+    from conwrt import initramfs_splice as splice_mod
+    splice_parser = subparsers.add_parser(
+        "initramfs-splice",
+        help="bake an overlay INTO a stock initramfs image without a toolchain (#910 2a)")
+    splice_parser.add_argument("--stock", required=True,
+                               help="the known-good stock initramfs-recovery image")
+    splice_parser.add_argument("--overlay", required=True,
+                               help="initramfs-bake output directory (its files/ tree), or a files/ tree itself")
+    splice_parser.add_argument("--out", required=True, help="output image path (written only on success)")
+    splice_parser.add_argument("--sdk-host-tools", default=None,
+                               help="the OpenWrt SDK's staging_dir/host/bin (needs the LZMA SDK `lzma`); "
+                                    "default: $CONWRT_SDK_HOST_TOOLS")
+    splice_parser.add_argument("--expect-stock-sha256", default="",
+                               help="refuse unless --stock has this sha256 (the proven-artifact pin)")
+    splice_parser.set_defaults(func=splice_mod.cmd_initramfs_splice)
 
     from conwrt import esim_preflight as esim_pf_mod
     esim_pf_parser = subparsers.add_parser(

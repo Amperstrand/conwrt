@@ -171,27 +171,53 @@ DHCP off, keys) instead of configuring after the flash?":
 | Baked image (imagebuilder) | `conwrt profile` plan → uci-defaults fragments (LAN-IP modes incl. per-model subnet, MAC-suffix hostname, DHCP-off triple, ssh keys, password, TOFB) baked into a custom sysupgrade image via `FILES=` | fleet-flavored images; proven (bench `nr7101-wwand-v2c` release) |
 | Stock image + overlay (#780) | `build_overlay_tarball(disable_dhcp=, authorized_keys=, lan_ip=)` attached with `sysupgrade -n -f` | one-offs on stock downloads; no build step |
 
-**Stage 1 (the zycast'd boot itself) — NOT covered, by construction:**
-the payload is the stock `initramfs-recovery.bin` from downloads; a
-compressed kernel image cannot be amended post-hoc, and the
+**Stage 1 (the zycast'd boot itself) — covered by splicing, not by building:**
+the payload is the stock `initramfs-recovery.bin` from downloads; the
 imagebuilder does not emit initramfs images at all (verified against
-the 25.12.6 ramips/mt7621 IB — no initramfs in `profiles.json`;
-initramfs is a full-build artifact). So a stock-zycast'd unit WILL come
-up at 192.168.1.1 with DHCP+RA armed for its stage-1 life; that is why
-§1c mandates the isolated staging segment.
+the 25.12.6 ramips/mt7621 IB — no initramfs in `profiles.json`), and a
+full build is a toolchain-heavy detour for a few uci-defaults. A
+*stock* stage 1 still comes up at 192.168.1.1 with DHCP+RA armed for
+its stage-1 life — §1c's isolated staging segment stays mandatory for
+it. To carry identity into stage 1 without a build,
+`conwrt initramfs-splice` (#910 2a) amends the stock image **byte-format-
+faithfully**: it locates the initramfs stream inside the kernel
+(`.init.ramfs`, an LZMA-alone stream on mt7621), inserts the same
+`initramfs-bake` overlay (uci-defaults identity, keys, optional
+self-install hook) before the cpio `TRAILER!!!`, recompresses with the
+SDK's own `lzma`, and rebuilds the uImage + zytrx (RAS) headers. The
+result differs from stock ONLY inside that stream — every other byte,
+including the kernel's `__initramfs_size` word that bounds the slot, is
+identical by construction, and every run is gated on the pipeline
+reproducing the stock image byte-for-byte first.
 
-**Closing the gap (tracked, opt-in):** a custom initramfs built ONCE by
-the SDK/full-build lane with the same `FILES=`/uci-defaults profile
-bits gives every stage-1 boot the operator's IP + silent DHCP + keys
-(uci-defaults re-run on each ramdisk boot — persistence is irrelevant
-at this stage). The zycast sender side needs no change (same image
-class). The stretch variant — an initramfs that also pulls and
-self-installs the stage-2 sysupgrade image from a declared server —
-would make zycast a true one-touch provisioner, but auto-flashing on a
-recovery vehicle needs hard guards (board-match + sha verify + no
-retry loop) and is deliberately out of the first cut. Both tracked in
-the issue linked from the model JSON `post_flash` note; the default
-flow remains stock stage 1 + one-command stage 2.
+```
+conwrt initramfs-bake --model-id zyxel-nr7101 --out stage1-overlay \
+    --hostname nr-stage1 --ssh-key key.pub \
+    [--self-install http://<stage2-host>/sysupgrade.bin --self-install-sha256 <sha>]
+conwrt initramfs-splice --stock initramfs-recovery.bin --overlay stage1-overlay \
+    --sdk-host-tools <sdk>/staging_dir/host/bin --out nr7101-stage1.bin \
+    --expect-stock-sha256 <stock sha256>
+```
+
+Fit: the stock encoder already wins at its own parameters (liblzma
+preset 9e is ~3 KB *larger* on the unchanged archive), so the lever is
+the inner dictionary — the ladder tries the stock 1 MB, then 2/4/8 MB,
+and takes the first rung with ≥16 KiB spare. The kernel honours the
+header's dictionary size (`decompress_unlzma.c` allocates
+`MIN(dst_size, dict_size)`), so this is safe on-device. Measured on
+25.12.6 (slot 4,209,089 B): identity overlay → 2 MB dict, ~24 KiB
+spare; with the self-install hook → 2 MB, ~23 KiB spare.
+
+**Self-install (opt-in, #915):** `--self-install` adds an init.d hook
+(START=99) that fetches the stage-2 sysupgrade image with a pinned
+sha256 and runs `sysupgrade -n` detached; any failure leaves the unit
+on stage 1 (no retry loop). The zycast sender side needs no change
+(same image class). The hard guards the first cut asked for — board
+match (the stock kernel/DTB are untouched), sha verify, no retry loop —
+are all in place; the remaining one-touch gap is operator-side (a
+reachable stage-2 server on the staging segment). The default flow
+remains stock stage 1 + one-command stage 2; a spliced stage 1 is a
+pre-built, sha-pinned alternative for repeat provisioners.
 
 ## 2. Implementations
 
