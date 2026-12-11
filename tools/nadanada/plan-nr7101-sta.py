@@ -186,8 +186,18 @@ def classify_log(text: str, ssid: str | None = None) -> dict:
 
 
 def analyse(scan_text: str, log_text: str, ssid: str,
-            sta_freq: float | None = None) -> dict:
-    """Combine scan + log into a verdict with the actionable cause first."""
+            sta_freq: float | None = None,
+            link_text: str | None = None) -> dict:
+    """Combine scan + log into a verdict with the actionable cause first.
+
+    `link_text`, when given, is `iw dev <if> link` output and OUTRANKS the log.
+    This ordering is not a detail: logread is history, and a CONNECTED line from
+    two hours ago reads exactly like one from two seconds ago. Measured on the
+    bench unit 2026-12-11 — the log's last CTRL-EVENT-CONNECTED was at 20:25
+    while `iw link` said "Not connected" and the interface held no address, so a
+    log-only verdict reported a healthy link that did not exist. Live state must
+    win, or the tool confidently reports the opposite of the truth.
+    """
     if not ssid:
         raise Fail("an SSID is required")
     bsss, shape = parse_scan(scan_text)
@@ -195,9 +205,34 @@ def analyse(scan_text: str, log_text: str, ssid: str,
     verdict = classify_log(log_text, ssid)
     cls = verdict["class"]
 
+    # Live link state overrides the log. "Not connected" is definitive; a
+    # present SSID is definitive the other way; an empty read means the caller
+    # could not measure, so the log stands.
+    if link_text is not None:
+        live = link_text.strip()
+        if live:
+            if "Not connected" in live:
+                if cls == "ASSOCIATED":
+                    cls = "NO_ATTEMPT"
+                    verdict = {
+                        "class": "NO_ATTEMPT",
+                        "bssids": [],
+                        "stale_association_in_log": True,
+                    }
+            elif "SSID:" in live:
+                cls = "ASSOCIATED"
+
+    stale = bool(verdict.get("stale_association_in_log"))
     problems: list[str] = []
     notes: list[str] = []
     seen_bands = sorted({band_for(b["freq"]) for b in hits if b.get("freq")})
+
+    if stale:
+        notes.append(
+            "the log records a completed association, but the interface is NOT "
+            "connected now. The log line is history, not state — it predates the "
+            "disconnect and would otherwise be read as a healthy link."
+        )
 
     # 1. The band the AP is on, judged against the radio we are on.
     #
@@ -306,8 +341,9 @@ def main(argv: list[str]) -> int:
         description="Classify why an NR7101 Wi-Fi STA leg will not associate.",
     )
     ap.add_argument("--ssid", required=True)
-    ap.add_argument("--scan", default="-", help="iw scan output ('-' = stdin)")
+    ap.add_argument("--scan", default=None, help="scan output ('-' = stdin)")
     ap.add_argument("--log", default=None, help="logread excerpt")
+    ap.add_argument("--link", default=None, help="`iw dev <if> link` output (live state; outranks the log)")
     ap.add_argument("--sta-freq", type=float, default=None)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
@@ -326,7 +362,8 @@ def main(argv: list[str]) -> int:
             return fh.read()
 
     try:
-        result = analyse(read(args.scan), read(args.log), args.ssid, args.sta_freq)
+        result = analyse(read(args.scan), read(args.log), args.ssid, args.sta_freq,
+                         link_text=(read(args.link) if args.link else None))
     except Fail as exc:
         print(f"ERR: {exc}", file=sys.stderr)
         return 1

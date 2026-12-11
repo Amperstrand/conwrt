@@ -17,6 +17,8 @@
       - "{{ nr7101_sta_scan_path }}"
       - --log
       - "{{ nr7101_sta_log_path }}"
+      - --link
+      - "{{ nr7101_sta_link_path }}"
       - --json
   delegate_to: localhost
   register: nr7101_sta_cli

@@ -54,6 +54,28 @@
   changed_when: false
   failed_when: false
 
+# Live link state. This OUTRANKS the log in the classifier: logread is history,
+# and a CONNECTED line from two hours ago reads exactly like one from two
+# seconds ago. Measured on the unit 2026-12-11 — the log's last
+# CTRL-EVENT-CONNECTED was at 20:25 while `iw link` said "Not connected" and the
+# interface held no address, so a log-only verdict claimed a link that was down.
+- name: Read the live link state
+  ansible.builtin.command:
+    argv:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - ConnectTimeout=10
+      - -o
+      - UserKnownHostsFile={{ nr7101_sta_diagnose_known_hosts }}
+      - root@{{ nr7101_sta_diagnose_host }}
+      - iw dev {{ nr7101_sta_diagnose_iface }} link
+  delegate_to: localhost
+  register: nr7101_sta_link
+  changed_when: false
+  failed_when: false
+
 # Distinguish "we could not reach the unit" from "the scan failed". The first
 # version of this role conflated them: `iw scan` exits 237 on a perfectly
 # healthy unit, and the guard reported that as `Could not reach`. A diagnosis
@@ -112,6 +134,8 @@
       dest: "{{ nr7101_sta_dir.path }}/scan.txt"
     - content: "{{ nr7101_sta_log.stdout }}"
       dest: "{{ nr7101_sta_dir.path }}/log.txt"
+    - content: "{{ nr7101_sta_link.stdout }}"
+      dest: "{{ nr7101_sta_dir.path }}/link.txt"
   loop_control:
     label: "{{ item.dest }}"
 
@@ -119,5 +143,7 @@
   ansible.builtin.set_fact:
     nr7101_sta_scan_text: "{{ nr7101_sta_scan.stdout }}"
     nr7101_sta_log_text: "{{ nr7101_sta_log.stdout }}"
+    nr7101_sta_link_text: "{{ nr7101_sta_link.stdout }}"
     nr7101_sta_scan_path: "{{ nr7101_sta_dir.path }}/scan.txt"
     nr7101_sta_log_path: "{{ nr7101_sta_dir.path }}/log.txt"
+    nr7101_sta_link_path: "{{ nr7101_sta_dir.path }}/link.txt"
