@@ -490,7 +490,9 @@ def install_sysupgrade(ctx, openwrt_ip: str) -> bool:
     log(f"Uploading sysupgrade image ({size_mb:.1f} MB) via SCP...")
 
     scp_result = subprocess.run(
-        scp_cmd(openwrt_ip, sysupgrade_path, f"/tmp/{remote_name}", key=ctx.ssh_key_path),
+        # The destination names the unit (conwrt#1086): scp_cmd leaves that to
+        # the caller, and a bare path copies the image on the host instead.
+        scp_cmd(openwrt_ip, sysupgrade_path, f"root@{openwrt_ip}:/tmp/{remote_name}", key=ctx.ssh_key_path),
         capture_output=True, text=True, timeout=120, check=False,
     )
     if scp_result.returncode != 0:
@@ -553,7 +555,7 @@ def install_mtd_write(ctx, openwrt_ip: str) -> bool:
     if os.path.isfile(loader_path):
         log(f"Uploading loader.bin ({os.path.getsize(loader_path) / 1024 / 1024:.1f} MB) via SCP...")
         scp_loader = subprocess.run(
-            scp_cmd(openwrt_ip, loader_path, "/tmp/loader.bin", key=ctx.ssh_key_path),
+            scp_cmd(openwrt_ip, loader_path, f"root@{openwrt_ip}:/tmp/loader.bin", key=ctx.ssh_key_path),
             capture_output=True, text=True, timeout=120, check=False,
         )
         if scp_loader.returncode != 0:
@@ -563,7 +565,7 @@ def install_mtd_write(ctx, openwrt_ip: str) -> bool:
     remote_name = os.path.basename(sysupgrade_path)
     log(f"Uploading sysupgrade image ({os.path.getsize(sysupgrade_path) / 1024 / 1024:.1f} MB) via SCP...")
     scp_result = subprocess.run(
-        scp_cmd(openwrt_ip, sysupgrade_path, f"/tmp/{remote_name}", key=ctx.ssh_key_path),
+        scp_cmd(openwrt_ip, sysupgrade_path, f"root@{openwrt_ip}:/tmp/{remote_name}", key=ctx.ssh_key_path),
         capture_output=True, text=True, timeout=120, check=False,
     )
     if scp_result.returncode != 0:
