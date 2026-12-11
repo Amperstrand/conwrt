@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -65,6 +67,180 @@ def test_probe_and_set_commands():
     cmd = dc.set_password_cmd("abc123XYZ")
     assert cmd == "printf '%s\\n%s\\n' 'abc123XYZ' 'abc123XYZ' | passwd root"
     assert "address" in dc.mac_probe()
+
+
+# --- #1029: the record key must survive a reboot ---------------------------------
+# Invented test addresses. _random() ones are locally administered (U/L bit set:
+# second hex digit 2/6/a/e) — what a DSA CPU conduit port (eth0) gets anew on
+# every boot.
+
+_LABEL = "c0:ff:ee:00:11:01"         # the label MAC of the invented unit
+_LABEL_PLUS_3 = "c0:ff:ee:00:11:04"  # its WAN port (label + 3)
+_ZERO = "00:00:00:00:00:00"
+
+
+def _random(n: int) -> str:
+    return f"02:0f:ee:00:00:{n:02x}"
+
+
+# sh on every host, plus BusyBox ash where it is installed (the unit's own shell)
+_SHELLS = [s for s in (["sh"], ["busybox", "sh"]) if shutil.which(s[0])]
+_with_shell = pytest.mark.parametrize("sh", _SHELLS, ids=lambda s: " ".join(s))
+
+
+def _netfs(tmp_path: Path, ports: dict[str, str], *, bridges: tuple[str, ...] = (),
+           vlans: tuple[str, ...] = (), down: tuple[str, ...] = ()) -> Path:
+    """A fake /sys/class/net: ports = {interface: address}."""
+    for name, addr in ports.items():
+        dev = tmp_path / "net" / name
+        dev.mkdir(parents=True)
+        (dev / "address").write_text(addr + "\n")
+        (dev / "flags").write_text("0x1002\n" if name in down else "0x1003\n")  # IFF_UP = bit 0
+        (dev / "type").write_text("772\n" if name == "lo" else "1\n")  # ARPHRD_LOOPBACK / ETHER
+        uevent = f"INTERFACE={name}\nIFINDEX=3\n"
+        if name in bridges:
+            (dev / "bridge").mkdir()
+            uevent += "DEVTYPE=bridge\n"
+        if name in vlans:
+            uevent += "DEVTYPE=vlan\n"
+        (dev / "uevent").write_text(uevent)
+    return tmp_path / "net"
+
+
+def _probe(sh: list[str], net: Path) -> subprocess.CompletedProcess:
+    return subprocess.run([*sh, "-c", dc.mac_probe(str(net))],
+                          capture_output=True, text=True, timeout=10)
+
+
+@_with_shell
+def test_probe_prefers_labelled_port_over_random_eth0(tmp_path, sh):
+    """DSA board: eth0 is the random CPU conduit, lan1 carries the vendor address."""
+    out = _probe(sh, _netfs(tmp_path, {"lo": _ZERO, "eth0": _random(1),
+                                       "lan1": _LABEL, "wan": _LABEL_PLUS_3}))
+    assert out.stdout.split() == [_LABEL]
+    assert out.stderr.split() == ["lan1"]
+    assert dc.parse_mac_probe(out.stdout) == (_LABEL, "")
+
+
+# The interface list of #1029 (COVR-X1860 A1, mt7621, OpenWrt 25.12): eth0/eth1
+# are the CPU conduits, "ethernet" is the label-MAC user port, "internet" is
+# label + 3, br-lan/br-mgmt the bridges on them.
+def _x1860_ports(boot: int, br_lan: str = _LABEL) -> dict[str, str]:
+    return {"lo": _ZERO, "eth0": _random(boot), "eth1": _random(boot + 10),
+            "ethernet": _LABEL, "internet": _LABEL_PLUS_3,
+            "br-lan": br_lan, "br-mgmt": _LABEL}
+
+
+@_with_shell
+@pytest.mark.parametrize("br_lan", [_LABEL, _random(30)], ids=["br-lan-vendor", "br-lan-random"])
+def test_probe_issue_1029_interface_list_is_stable_across_boots(tmp_path, sh, br_lan):
+    """The bug: three boots, three eth0 addresses, three credential records."""
+    picks = []
+    for boot in (1, 2, 3):
+        net = _netfs(tmp_path / f"boot{boot}", _x1860_ports(boot, br_lan),
+                     bridges=("br-lan", "br-mgmt"))
+        picks.append(dc.parse_mac_probe(_probe(sh, net).stdout))
+    assert picks == [(_LABEL, "")] * 3
+
+
+@_with_shell
+def test_probe_only_eth0_random_is_last_resort_and_flagged(tmp_path, sh):
+    """Nothing else on the unit: eth0 is still used, and the result says so."""
+    out = _probe(sh, _netfs(tmp_path, {"lo": _ZERO, "eth0": _random(7)}))
+    assert out.stdout.split() == [_random(7), "random", "eth0"]
+    mac, warning = dc.parse_mac_probe(out.stdout)
+    assert mac == _random(7)
+    assert "random" in warning and "eth0" in warning
+
+
+@_with_shell
+def test_probe_only_eth0_vendor_address_is_used_unflagged(tmp_path, sh):
+    """swconfig board: eth0 carries the vendor address — same key as before, no warning."""
+    out = _probe(sh, _netfs(tmp_path, {"lo": _ZERO, "eth0": _LABEL}))
+    assert out.stdout.split() == [_LABEL]
+    assert dc.parse_mac_probe(out.stdout) == (_LABEL, "")
+
+
+@_with_shell
+def test_probe_ignores_loopback_and_prints_nothing_without_addresses(tmp_path, sh):
+    out = _probe(sh, _netfs(tmp_path, {"lo": _ZERO}))
+    assert out.stdout == ""
+    assert out.stderr == ""
+    assert dc.parse_mac_probe(out.stdout) == ("", "")
+
+
+@_with_shell
+def test_probe_uses_bridge_address_when_no_labelled_port(tmp_path, sh):
+    net = _netfs(tmp_path, {"lo": _ZERO, "eth0": _random(1), "wan": _LABEL_PLUS_3, "br-lan": _LABEL},
+                 bridges=("br-lan",))
+    out = _probe(sh, net)
+    assert out.stdout.split() == [_LABEL]
+    assert out.stderr.split() == ["br-lan"]
+    assert dc.parse_mac_probe(out.stdout) == (_LABEL, "")
+
+
+@_with_shell
+def test_probe_bridge_or_vlan_must_be_up_to_be_preferred(tmp_path, sh):
+    """Up = 'carrying traffic': an up VLAN outranks a down bridge; both up, the
+    bridge goes first. A down bridge still beats a random eth0."""
+    ports = {"lo": _ZERO, "eth0": _random(1), "br-lan": _LABEL, "wan.10": _LABEL_PLUS_3}
+    kinds = {"bridges": ("br-lan",), "vlans": ("wan.10",)}
+    up_vlan = _probe(sh, _netfs(tmp_path / "down-bridge", ports, down=("br-lan",), **kinds))
+    assert up_vlan.stdout.split() == [_LABEL_PLUS_3]
+    assert up_vlan.stderr.split() == ["wan.10"]
+    both_up = _probe(sh, _netfs(tmp_path / "both-up", ports, **kinds))
+    assert both_up.stdout.split() == [_LABEL]
+    assert both_up.stderr.split() == ["br-lan"]
+
+
+@_with_shell
+def test_probe_vendor_address_on_unlabelled_port_beats_random_eth0(tmp_path, sh):
+    """No labelled port and no bridge: stability still beats the name order."""
+    out = _probe(sh, _netfs(tmp_path, {"lo": _ZERO, "eth0": _random(1), "ens4": _LABEL}))
+    assert out.stdout.split() == [_LABEL]
+
+
+def test_parse_mac_probe_bare_address_is_a_plain_key():
+    """Output without the flag — a vendor address, or an older probe — is a plain key."""
+    assert dc.parse_mac_probe(f"{_LABEL}\n") == (_LABEL, "")
+    assert dc.parse_mac_probe("") == ("", "")
+
+
+def test_ensure_does_not_key_record_by_random_eth0(monkeypatch, tmp_path):
+    """Only a random address on the unit: the warning is logged and the record is
+    filed without a MAC key, not under an address that moves on the next boot."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    import conwrt.commands_configure as cc
+
+    replies = [_Resp(""), _Resp("2\n"), _Resp("ok"), _Resp("$6$h"),
+               _Resp(f"{_random(7)} random eth0\n")]
+    monkeypatch.setattr(cc, "run_ssh", lambda ip, cmd, key=None: replies.pop(0))
+    logs = []
+    ok = cc._ensure_root_password("192.0.2.10", ssh_key=None, provided=None,
+                                  model_id="m", log_fn=logs.append)
+    assert ok
+    entry = json.loads(credfile.read_text().splitlines()[0])
+    assert entry["mac"] == ""
+    assert entry["root_password"].isalnum()
+    assert any(_random(7) in line and "random" in line for line in logs)
+
+
+def test_ensure_explicit_password_record_skips_random_key(monkeypatch, tmp_path):
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    import conwrt.commands_configure as cc
+
+    replies = [_Resp("$6$hash"), _Resp(f"{_random(7)} random eth0\n")]
+    monkeypatch.setattr(cc, "run_ssh", lambda ip, cmd, key=None: replies.pop(0))
+    logs = []
+    assert cc._ensure_root_password("192.0.2.10", ssh_key=None, provided="op-chosen-pw",
+                                    model_id="m", log_fn=logs.append)
+    entry = json.loads(credfile.read_text().splitlines()[0])
+    assert entry["root_password"] == "op-chosen-pw"
+    assert entry["mac"] == ""
+    assert entry["source"] == "configure-explicit"
+    assert any("random" in line for line in logs)
 
 
 class _Resp:
