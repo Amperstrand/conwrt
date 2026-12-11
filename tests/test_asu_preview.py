@@ -158,9 +158,13 @@ class TestOffline:
         assert len(rows) == len(list(__import__("model_loader").list_models()))
         by_model = {r["model"]: r for r in rows}
         assert by_model[MODEL]["asu_version"] == "25.12.6"
-        # A model on the 24 branch bakes 24.10.x even though its
-        # openwrt.release says 25.12.6: the ASU path reads openwrt.version.
-        assert by_model["dlink-covr-x1860-a1"]["asu_version"] == "24.10.8"
+        # The ASU path reads openwrt.version and never the vanilla-image pin
+        # (openwrt.release). The COVR-X1860 A1 is qualified on 25 and bakes
+        # 25.12.6, the release its pin names; the two fields used to
+        # disagree (#1139). zyxel-gs1900-24e is qualified on 25 but pinned to
+        # 24.10.2 for its image, and bakes 25.12.6 all the same.
+        assert by_model["dlink-covr-x1860-a1"]["asu_version"] == "25.12.6"
+        assert by_model["zyxel-gs1900-24e"]["asu_version"] == "25.12.6"
         # The Pi carries a minor track, not a major one.
         assert by_model["raspberrypi-4b"]["asu_version"] == "24.10.8"
         assert by_model["zyxel-gs1920-24"]["asu_version"] == "SNAPSHOT"
