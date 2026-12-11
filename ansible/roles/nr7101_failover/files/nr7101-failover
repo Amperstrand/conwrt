@@ -185,11 +185,50 @@ pick() {
 
 current() { uci -q get "pbr.$POLICY.interface" 2>/dev/null; }
 
+# An EMPTY pbr table is not "no route" to the kernel: `ip rule ... lookup
+# pbr_<leg>` does not match an empty table, so the marked packet falls through
+# to the MAIN table. On this unit main's default is the metered cellular leg,
+# so a policy pointing at a leg with no route silently pays the carrier.
+# Measured 2026-12-11 before this guard: pbr_wwan EMPTY, rule 29999 present,
+# `ip route get 1.1.1.1 mark 0x20000` -> dev wwand0, and the pbr_mark_0x020000
+# counter at 35,306 packets / 4.5 MB. Fail closed by installing an
+# UNREACHABLE default, so the lookup drops the packet instead of leaking it.
+# This runs only when nothing is healthy: a leg that can supply a real default
+# is never blackholed, and the guard removes its own route once one exists.
+FAILCLOSED_METRIC="${NRF_FAILCLOSED_METRIC:-42760}"
+
+table_has_default() {
+	ip route show table "pbr_$1" 2>/dev/null | grep -q '^default '
+}
+
+table_fail_closed() {
+	_leg="${1:-}"
+	[ -n "$_leg" ] || return 0
+	table_has_default "$_leg" && return 0
+	ip route replace unreachable default table "pbr_$_leg" \
+		metric "$FAILCLOSED_METRIC" 2>/dev/null || {
+		log "table-guard: pbr_$_leg has no default and could not be failed closed"
+		return 1
+	}
+	log "table-guard: pbr_$_leg had no default route; installed unreachable default (marked traffic must not fall through to main)"
+	return 0
+}
+
+table_clear_fail_closed() {
+	_leg="${1:-}"
+	[ -n "$_leg" ] || return 0
+	table_has_default "$_leg" || return 0
+	ip route del unreachable default table "pbr_$_leg" \
+		metric "$FAILCLOSED_METRIC" 2>/dev/null || true
+	return 0
+}
+
 apply() {
 	_want="$1"
 	_mode="$2"
 	_cur="$(current)"
 	if [ "$_want" = "$_cur" ]; then
+		table_clear_fail_closed "$_want"
 		printf 'active=%s\nmode=%s\n' "$_want" "$_mode" > "$STATE"
 		return 0
 	fi
@@ -202,6 +241,9 @@ apply() {
 	if ! "$PBR_INIT" reload >/dev/null 2>&1; then
 		"$PBR_INIT" restart >/dev/null 2>&1 || return 1
 	fi
+	# pbr rebuilt the table for the new leg. If it now carries a real default,
+	# our previous blackhole (from an outage) must not outlive the outage.
+	table_clear_fail_closed "$_want"
 	log "switched uplink ${_cur:-none} -> $_want ($_mode)"
 	printf 'active=%s\nmode=%s\n' "$_want" "$_mode" > "$STATE"
 }
@@ -216,6 +258,12 @@ tick() {
 		# cannot carry it hides the outage behind a green service. Leaving
 		# the selection alone keeps the last known-good policy and makes
 		# --status/--once report the truth.
+		#
+		# But leaving it alone is not enough when the policy's table is
+		# EMPTY: the mark then falls through to the main table, and here
+		# main's default is the metered cellular leg. Fail that lookup
+		# closed instead of paying the carrier to blackhole it.
+		table_fail_closed "$(current)"
 		log "no healthy eligible leg (legs='${LEGS:-none}' target=$TARGET); selection left at '$(current)'"
 		return 1
 	fi

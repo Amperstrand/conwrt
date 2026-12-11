@@ -494,6 +494,29 @@
       - "'running' in failover_state.stdout"
     fail_msg: "nr7101-failover is not running. Check logread -e nr7101-failover."
 
+- name: Assert the policy leg cannot fall through an empty pbr table
+  # An empty table is NOT a closed door: `ip rule ... lookup pbr_<leg>` does
+  # not match it, so the marked packet continues into MAIN. On this unit main's
+  # default is the metered cellular leg — measured 2026-12-11: pbr_wwan empty,
+  # `ip route get 1.1.1.1 mark 0x20000` -> dev wwand0, 35,306 marked packets.
+  # The daemon installs an `unreachable default` in that case; this asserts the
+  # node really carries a decision (real default or explicit blackhole).
+  ansible.builtin.raw: |
+    leg="$(uci -q get 'pbr.{{ nr7101_failover_policy }}.interface')"
+    [ -n "$leg" ] || { echo "table-guard: no policy leg"; exit 1; }
+    tbl="pbr_$leg"
+    if ip route show table "$tbl" 2>/dev/null | grep -q '^default '; then
+      echo "table-guard:$tbl default=real"
+    elif ip route show table "$tbl" 2>/dev/null | grep -q '^unreachable default'; then
+      echo "table-guard:$tbl default=unreachable (fail-closed)"
+    else
+      echo "table-guard:$tbl EMPTY: marked traffic would fall through to main"
+      exit 1
+    fi
+  register: failover_table_guard
+  changed_when: false
+  failed_when: failover_table_guard.rc != 0
+
 - name: Report what the node measured
   ansible.builtin.debug:
     msg: "{{ failover_state.stdout_lines }}"

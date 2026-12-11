@@ -100,6 +100,41 @@ lesson: 1000 MB in three days with a LAN client forwarding through it.
 
 Turning it on is an explicit operator decision and requires N3's metering work.
 
+## An empty pbr table is a fail-open hole, not a closed door
+
+`ip rule ... lookup pbr_<leg>` only decides the lookup *table*. If that table is
+empty, the rule does not match and the packet **continues to the next rule** —
+`main`. On this unit `main`'s default is the metered cellular leg, so a policy
+pointing at a leg with no route does not drop traffic: it pays the carrier to
+blackhole it.
+
+Measured on the unit 2026-12-11, before the guard:
+
+```
+ip rule                29999  from all fwmark 0x20000/0xff0000 lookup pbr_wwan
+ip route show table pbr_wwan
+                       (nothing)
+ip route get 1.1.1.1 mark 0x20000
+                       1.1.1.1 dev wwand0 src 100.103.235.112
+nft ... pbr_mark_0x020000   counter packets 35306 bytes 4524465
+```
+
+The STA leg was down, its table had never been rebuilt, and 35,306 LAN packets
+were marked for it and then egressed the metered line.
+
+The daemon therefore fails this lookup **closed**. When no eligible leg is
+healthy and the policy leg's table has no default, it installs
+
+```
+ip route replace unreachable default table pbr_<leg> metric 42760
+```
+
+so the marked packet is dropped instead of falling through. It never touches a
+table that has a real default (a blocked probe target must not blackhole a
+working line), and it deletes its own route once a real default appears. The
+role asserts after converge that the policy leg's table carries either a real
+default or that explicit blackhole; an empty table fails the run.
+
 ## Verification standard
 
 The role's own convergence is not evidence. On the node it asserts:
@@ -130,6 +165,7 @@ It refuses to run with fewer than two healthy legs. One leg proves nothing.
 | p2p leg probed at `0.0.0.0` as if it were a gateway | live `default dev wwand0 ... scope link`; netifd nexthop `0.0.0.0` | `test_p2p_leg_with_no_first_hop_is_never_probed_at_0_0_0_0` |
 | dynamic `include_role` made `--syntax-check` vacuous | `make failover-check` green, first converge died on an unparseable `raw` block | `test_role_task_arguments_actually_parse` |
 | `uci set` on a never-converged unit: `Entry not found` | uci does not create `/etc/config/<name>` | `test_playbook_declares_the_role_statically_so_syntax_check_parses_it` |
+| an empty `pbr_<leg>` table fell through to `main` and leaked to the metered leg | `ip route get 1.1.1.1 mark 0x20000` -> `wwand0`; 35,306 marked packets; table empty | `test_empty_policy_table_is_failed_closed_instead_of_leaking_to_main` |
 
 ## Known limits
 

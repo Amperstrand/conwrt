@@ -109,21 +109,55 @@ STUB_IP = r"""#!/bin/sh
 # `ip route get <target> oif <dev>` -> the route the kernel would use.
 # $STUB/egress.<dev> names the device the kernel actually picks; absent means
 # "the device you asked about", which is the ordinary single-uplink case.
+#
+# Table state is a file per table ($STUB/table.<name>) so a test can express
+# the measured leak shape: rule present, table EMPTY, main default metered.
 [ "${1:-}" = "route" ] || exit 1
-[ "${2:-}" = "get" ] || exit 1
-target="$3"; oif=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    oif) oif="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-[ -n "$oif" ] || exit 1
-dev="$oif"
-[ -f "$STUB/egress.$oif" ] && dev="$(cat "$STUB/egress.$oif")"
-[ -n "$dev" ] || exit 1
-printf '%s via 10.0.0.1 dev %s src 10.0.0.2 uid 0\n' "$target" "$dev"
-exit 0
+cmd="${2:-}"
+shift 2 || true
+case "$cmd" in
+  get)
+    target="${1:-}"; oif=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        oif) oif="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    [ -n "$oif" ] || exit 1
+    dev="$oif"
+    [ -f "$STUB/egress.$oif" ] && dev="$(cat "$STUB/egress.$oif")"
+    [ -n "$dev" ] || exit 1
+    printf '%s via 10.0.0.1 dev %s src 10.0.0.2 uid 0\n' "$target" "$dev"
+    exit 0 ;;
+  show)
+    # $1 = table, $2 = <name>
+    [ "${1:-}" = "table" ] || exit 1
+    t="${2:-}"
+    [ -n "$t" ] || exit 1
+    [ -f "$STUB/table.$t" ] && cat "$STUB/table.$t"
+    exit 0 ;;
+  replace|del)
+    kind="${1:-}"; shift || true
+    t=""; m=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        table) t="$2"; shift 2 ;;
+        metric) m="$2"; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    [ -n "$t" ] || exit 1
+    printf '%s %s %s\n' "$cmd" "$kind" "$t" >> "$STUB/ip.mutations"
+    if [ "$cmd" = replace ]; then
+      printf '%s default metric %s\n' "$kind" "${m:-0}" > "$STUB/table.$t"
+    else
+      grep -v "^$kind default" "$STUB/table.$t" > "$STUB/table.$t.tmp" 2>/dev/null || true
+      mv "$STUB/table.$t.tmp" "$STUB/table.$t" 2>/dev/null || true
+    fi
+    exit 0 ;;
+  *) exit 1 ;;
+esac
 """
 
 
@@ -586,3 +620,75 @@ def test_no_healthy_leg_never_tears_anything_down(tmp_path):
     assert res.returncode == 1
     assert h["calls"]() == []
     assert h["value"](f"pbr.{POLICY}.interface") == "wwan"
+
+
+# --- the empty-table leak -------------------------------------------------
+#
+# Measured on the unit 2026-12-11: pbr_wwan existed as a NAME but had no
+# routes, while ip rule 29999 still sent mark 0x20000 there. The lookup did
+# not match an empty table, so the packet fell through to MAIN — whose default
+# is the metered cellular leg — and `ip route get 1.1.1.1 mark 0x20000` named
+# wwand0. The pbr_mark_0x020000 counter had 35,306 packets / 4.5 MB on it.
+# "No healthy leg, leave the selection alone" is therefore not enough: it
+# preserves a silent paid path. The daemon must fail the lookup CLOSED.
+
+def _table(h: dict, name: str, body: str) -> None:
+    (h["stub"] / f"table.{name}").write_text(body)
+
+
+def _mutations(h: dict) -> list[str]:
+    path = h["stub"] / "ip.mutations"
+    return path.read_text().splitlines() if path.exists() else []
+
+
+def test_empty_policy_table_is_failed_closed_instead_of_leaking_to_main(tmp_path):
+    """The policy leg is down; its table is EMPTY. The mark must not fall
+    through to the main table (which is the metered leg on this unit)."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=False, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, reach_ok=False)
+    _table(h, "pbr_wwan", "")          # the measured shape: name, no route
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 1
+    assert "unreachable default" in (h["stub"] / "table.pbr_wwan").read_text(), (
+        "an empty pbr table would fall through to main and leak to the metered leg"
+    )
+    assert _mutations(h) == ["replace unreachable pbr_wwan"], _mutations(h)
+
+
+def test_a_real_default_is_never_replaced_by_the_blackhole(tmp_path):
+    """A line that still has a route keeps it: the guard only fills an EMPTY
+    table, so a blocked probe target cannot blackhole a working uplink."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False)
+    real = "default via 10.2.0.1 dev phy0-sta0\n"
+    _table(h, "pbr_wwan", real)
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 1
+    assert (h["stub"] / "table.pbr_wwan").read_text() == real
+    assert _mutations(h) == [], _mutations(h)
+
+
+def test_blackhole_is_cleared_once_the_leg_supplies_a_real_default(tmp_path):
+    """A route injected during an outage must not outlive it."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=False, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, reach_ok=False)
+    _table(h, "pbr_wwan", "")
+    _run(h, "--once")
+    assert "unreachable default" in (h["stub"] / "table.pbr_wwan").read_text()
+
+    # The leg comes back and pbr rebuilds its table with a real default.
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True, gateway="10.2.0.1")
+    _table(h, "pbr_wwan", "default via 10.2.0.1 dev phy0-sta0\n")
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "unreachable default" not in (h["stub"] / "table.pbr_wwan").read_text()
+    assert "del unreachable pbr_wwan" in _mutations(h), _mutations(h)

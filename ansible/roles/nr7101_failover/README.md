@@ -91,6 +91,22 @@ the reload and the read-back as one unit:
 Turning the guard off is an explicit operator decision and requires the N3
 metering work first. This is a fail-closed default, not a preference.
 
+### The routing half: an empty table is not a closed door
+
+The zone is not the only way LAN traffic reaches the paid leg. `ip rule ...
+lookup pbr_<leg>` does not match an **empty** table, so the marked packet
+continues into `main` — whose default is the metered cellular leg. Measured on
+the unit 2026-12-11: `pbr_wwan` had no routes, rule 29999 still pointed there,
+`ip route get 1.1.1.1 mark 0x20000` named `wwand0`, and the
+`pbr_mark_0x020000` counter held 35,306 packets / 4.5 MB.
+
+When no eligible leg is healthy and the policy leg's table has no default, the
+daemon therefore installs `unreachable default` in that table (metric 42760).
+The packet is dropped instead of paid for. A table that has a real default is
+never touched, and the injected route is removed once a real default appears.
+The role asserts after converge that the table carries a decision — real
+default or explicit blackhole — and fails on an empty one.
+
 The guard is a role-time property. The daemon has no `metered` concept: if
 someone later writes an extra leg into `/etc/config/nr7101_failover`
 (`main.leg`), the daemon will probe and select it. That is a privileged

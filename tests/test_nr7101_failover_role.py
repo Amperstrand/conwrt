@@ -453,3 +453,38 @@ def test_restore_gate_proves_the_egress_belongs_to_the_restored_leg():
     tail = body.split("Assert the restored leg carries internet again", 1)[1]
     assert 'ip route get' in tail
     assert 'oif "$dev"' in tail
+
+
+# --- the empty-table leak (measured 2026-12-11) ---------------------------
+#
+# pbr's lookup rule for a leg whose table is EMPTY does not match, so the
+# marked packet falls through to MAIN. On this unit main's default is the
+# metered cellular leg: `ip route get 1.1.1.1 mark 0x20000` named wwand0 while
+# pbr_wwan had no routes at all. "No healthy leg, leave the selection alone"
+# therefore preserved a silent paid path. The daemon must fail it closed, and
+# the role must prove the node carries a decision after converge.
+
+
+def test_daemon_fails_an_empty_pbr_table_closed():
+    body = read(DAEMON)
+    assert "table_fail_closed" in body
+    assert "unreachable default" in body
+    assert "fall through to main" in body
+    # It must run in the no-healthy-leg branch, which is where the leak lives.
+    tail = body.split("no healthy eligible leg", 1)[0]
+    assert "table_fail_closed" in tail
+
+
+def test_daemon_never_replaces_a_real_default_with_a_blackhole():
+    body = read(DAEMON).split("table_fail_closed()", 1)[1]
+    head = body.split("table_clear_fail_closed()", 1)[0]
+    assert "table_has_default" in head
+    assert "return 0" in head
+
+
+def test_role_asserts_the_policy_table_is_never_left_empty():
+    body = read(TASKS)
+    assert "cannot fall through an empty pbr table" in body
+    assert 'table="pbr_$leg"' not in body
+    assert "unreachable default" in body
+    assert "default=unreachable" in body
