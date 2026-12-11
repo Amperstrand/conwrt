@@ -136,6 +136,18 @@ with **38.8 h** left. N1's traffic criterion is unmet and the plan is the only
 blocker. Record:
 [sixth read](../nr7101/NR7101-WWAND-ADOPTION.md#2026-12-11-sixth-read--the-gate-named-an-interface-the-image-no-longer-has).
 
+**Seventh read, 2026-12-11 — unchanged gate, and the fallback leg has a new
+failure shape.** `ping -I wwand0` is still 0 of 2 (line at 1000/1000 MB,
+**30.8 h** left, `rc 3`) and the `stable` trio is still installed; the on-unit
+`apk fetch` pin reproduction no longer runs because the unit has no uplink
+(`Operation not permitted`, exit 3). The doctor still PASSes the route with
+netifd `wwan0` up 5 h 47 m — the #1092 fix survives another reload. `phy0-sta0`
+went down at 05:33 after a host session's wireless reload, with **zero**
+`CONN_FAILED` since and `iw scan` returning `Resource busy (-16)` — a different
+shape from #1078, filed as [#1113](https://github.com/Amperstrand/conwrt/issues/1113).
+Record:
+[seventh read](../nr7101/NR7101-WWAND-ADOPTION.md#2026-12-11-seventh-read--the-plan-is-still-the-only-blocker-and-the-fallback-leg-went-down-with-a-reload).
+
 ---
 
 ## N2 — eSIM through wwand
