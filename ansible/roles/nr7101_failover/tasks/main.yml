@@ -212,6 +212,36 @@
   changed_when: false
   failed_when: failover_routes.rc != 0
 
+- name: Install the per-leg forward counters
+  # Two uses, one ruleset: it is the measurement the failover gate reads (the
+  # only thing that can distinguish "the policy names a leg" from "packets went
+  # through it"), and it is the shape roadmap N3 requires for the paid leg —
+  # counts in the forward path, per egress device. It is NOT billing: counters
+  # reset if the ruleset is rebuilt, and nothing here drops traffic.
+  ansible.builtin.raw: |
+    set -u
+    ok=1
+    for dev in {{ nr7101_failover_legs | map(attribute='device') | join(' ') }}; do
+      nft list chain inet nr7101_failover legfwd 2>/dev/null \
+        | grep -q "oifname \"$dev\" counter" || ok=0
+    done
+    if [ "$ok" = 1 ]; then echo unchanged; exit 0; fi
+    # The chain is legfwd, NOT fwd. "fwd" is a reserved token in the nft
+    # grammar: measured on this unit (nft 1.1.6), adding a chain named fwd
+    # fails with "syntax error, unexpected fwd, expecting string or last",
+    # and quoting the name does not help. The first live converge died here
+    # after pbr had already been rewritten.
+    nft delete table inet nr7101_failover 2>/dev/null || true
+    nft add table inet nr7101_failover || exit 1
+    nft add chain inet nr7101_failover legfwd '{ type filter hook forward priority 0; policy accept; }' || exit 1
+    {% for leg in nr7101_failover_legs %}
+    nft add rule inet nr7101_failover legfwd oifname "{{ leg.device }}" counter comment "nr7101-leg-{{ leg.name }}" || exit 1
+    {% endfor %}
+    echo written
+  register: failover_meter
+  changed_when: "'written' in failover_meter.stdout"
+  failed_when: failover_meter.rc != 0
+
 - name: Write the pbr policy (idempotent)
   ansible.builtin.raw: |
     set -e
@@ -257,36 +287,6 @@
   register: failover_pbr
   changed_when: "'written' in failover_pbr.stdout"
   failed_when: failover_pbr.rc != 0
-
-- name: Install the per-leg forward counters
-  # Two uses, one ruleset: it is the measurement the failover gate reads (the
-  # only thing that can distinguish "the policy names a leg" from "packets went
-  # through it"), and it is the shape roadmap N3 requires for the paid leg —
-  # counts in the forward path, per egress device. It is NOT billing: counters
-  # reset if the ruleset is rebuilt, and nothing here drops traffic.
-  ansible.builtin.raw: |
-    set -u
-    ok=1
-    for dev in {{ nr7101_failover_legs | map(attribute='device') | join(' ') }}; do
-      nft list chain inet nr7101_failover legfwd 2>/dev/null \
-        | grep -q "oifname \"$dev\" counter" || ok=0
-    done
-    if [ "$ok" = 1 ]; then echo unchanged; exit 0; fi
-    # The chain is legfwd, NOT fwd. "fwd" is a reserved token in the nft
-    # grammar: measured on this unit (nft 1.1.6), adding a chain named fwd
-    # fails with "syntax error, unexpected fwd, expecting string or last",
-    # and quoting the name does not help. The first live converge died here
-    # after pbr had already been rewritten.
-    nft delete table inet nr7101_failover 2>/dev/null || true
-    nft add table inet nr7101_failover || exit 1
-    nft add chain inet nr7101_failover legfwd '{ type filter hook forward priority 0; policy accept; }' || exit 1
-    {% for leg in nr7101_failover_legs %}
-    nft add rule inet nr7101_failover legfwd oifname "{{ leg.device }}" counter comment "nr7101-leg-{{ leg.name }}" || exit 1
-    {% endfor %}
-    echo written
-  register: failover_meter
-  changed_when: "'written' in failover_meter.stdout"
-  failed_when: failover_meter.rc != 0
 
 - name: Keep metered legs out of the forwarding zone, and PROVE it applied
   # The zone is what makes a leg usable for LAN clients at all (masquerade +

@@ -558,3 +558,19 @@ def test_no_uci_write_embeds_literal_single_quotes():
         "uci set argument holds literal single quotes inside double quotes; "
         "they will be stored in the value:\n" + "\n".join(offenders)
     )
+
+
+def test_the_failure_prone_ruleset_is_built_before_pbr_is_rewritten():
+    """Ordering is a safety property, not a style choice.
+
+    The first live converge died inside the nft task after the pbr policy had
+    already been rewritten, leaving pbr pointing at a leg with no forwarding
+    counters — half-applied. The step that can fail on grammar/tooling must run
+    first, so an abort leaves the previous policy untouched.
+    """
+    body = read(TASKS)
+    nft_at = body.index("- name: Install the per-leg forward counters")
+    pbr_at = body.index("- name: Write the pbr policy")
+    assert nft_at < pbr_at, (
+        "the per-leg ruleset must be built before the pbr policy is rewritten"
+    )
