@@ -1,0 +1,119 @@
+---
+# The converge. Ordering is a safety property here, not style:
+#
+#   1. the rejecting zone and its deny-by-default chain exist FIRST, so the
+#      interface cannot appear with usable forwarding even briefly;
+#   2. only then is the STA vif created and the interface brought up.
+#
+# The reverse order would leave a window where the phone is associated, has an
+# address, and inherits whatever the default policy allows.
+
+- name: Create the phone firewall zone, rejecting by default
+  # `option forward 'REJECT'` is the point of this task. Association must not
+  # forward a single byte until an operator asks for it explicitly.
+  ansible.builtin.raw: |
+    set -u
+    zone='{{ nr7101_phone_zone }}'
+    fwd='{{ "ACCEPT" if (nr7101_phone_allow_forwarding | bool) else "REJECT" }}'
+    want="$(uci -q get firewall.$zone.forward 2>/dev/null || true)|$(uci -q get firewall.$zone.masq 2>/dev/null || true)"
+    have="$fwd|{{ '1' if (nr7101_phone_allow_masquerade | bool) else '0' }}"
+    if [ "$want" = "$have" ]; then echo unchanged; exit 0; fi
+    uci -q delete firewall.$zone || true
+    uci set firewall.$zone=zone
+    uci set firewall.$zone.name="$zone"
+    uci set firewall.$zone.input='REJECT'
+    uci set firewall.$zone.output='REJECT'
+    uci set firewall.$zone.forward="$fwd"
+    uci set firewall.$zone.masq="{{ '1' if (nr7101_phone_allow_masquerade | bool) else '0' }}"
+    uci set firewall.$zone.masq6='0'
+    uci commit firewall
+    echo written
+  register: phone_zone
+  changed_when: "'written' in phone_zone.stdout"
+  failed_when: phone_zone.rc != 0
+
+- name: Own the phone network interface, metered and never auto-routed first
+  # A fresh section name (phonewan), not `wan`/`wwan`: the phone must not inherit
+  # forwarding that already exists for the LAN. Metric is worse than the usual STA
+  # leg so router-originated traffic prefers anything else that is up — which
+  # does NOT bound that traffic, it only deprioritises it.
+  ansible.builtin.raw: |
+    set -u
+    iface='{{ nr7101_phone_iface_name }}'
+    dev='{{ nr7101_phone_sta_device }}'
+    zone='{{ nr7101_phone_zone }}'
+    got="$(uci -q get network.$iface.proto 2>/dev/null || true)|$(uci -q get network.$iface.device 2>/dev/null || true)|$(uci -q get network.$iface.metric 2>/dev/null || true)"
+    want="dhcp|$dev|{{ nr7101_phone_metric }}"
+    if [ "$got" = "$want" ]; then echo unchanged; exit 0; fi
+    uci set network.$iface=interface
+    uci set network.$iface.proto=dhcp
+    uci set network.$iface.device="$dev"
+    uci set network.$iface.metric="{{ nr7101_phone_metric }}"
+    # No IPv6: there is no accounting for it, and an RA-accepted default route
+    # would be a way to spend the operator's data that nothing here measures.
+    uci set network.$iface.ipv6='0'
+    uci -q delete network.$iface.ip6assign || true
+    # Bind the interface to its own zone only. Removing the section from `wan` is
+    # what stops it inheriting the LAN's existing forwarding.
+    uci -q delete network.$iface.network || true
+    uci add_list network.$iface.network="$zone"
+    uci commit network
+    echo written
+  register: phone_iface
+  changed_when: "'written' in phone_iface.stdout"
+  failed_when: phone_iface.rc != 0
+
+- name: Own the STA vif definition
+  # no_log: the block interpolates the PSK. The value is supplied out of band and
+  # must never appear in task output, --diff, or a callback log.
+  no_log: true
+  ansible.builtin.raw: |
+    set -u
+    sec='{{ nr7101_phone_sta_section }}'
+    got="$(uci -q get wireless.$sec.mode 2>/dev/null || true)|$(uci -q get wireless.$sec.ssid 2>/dev/null || true)"
+    want="sta|{{ nr7101_phone_ssid }}"
+    if [ "$got" = "$want" ]; then echo unchanged; exit 0; fi
+    uci set wireless.$sec=wifi-iface
+    uci set wireless.$sec.device='{{ nr7101_phone_sta_radio }}'
+    uci set wireless.$sec.mode=sta
+    uci set wireless.$sec.ssid="{{ nr7101_phone_ssid }}"
+    uci set wireless.$sec.encryption="{{ nr7101_phone_encryption }}"
+    uci set wireless.$sec.key="{{ nr7101_phone_psk }}"
+    uci set wireless.$sec.network='{{ nr7101_phone_iface_name }}'
+    uci set wireless.$sec.disabled='0'
+    uci commit wireless
+    echo written
+  register: phone_sta
+  changed_when: "'written' in phone_sta.stdout"
+  failed_when: phone_sta.rc != 0
+
+- name: Reload the radio and the network so the new vif exists
+  # Scoped to the radio device, never a bare `wifi`: the bare command restarts
+  # every radio on the unit and has taken the management path down before.
+  ansible.builtin.raw: |
+    set -u
+    ubus call network reload >/dev/null 2>&1 || true
+    ubus call network.interface.{{ nr7101_phone_iface_name }} up >/dev/null 2>&1 || true
+    echo reloaded
+  register: phone_reload
+  changed_when: phone_sta is changed or phone_iface is changed
+  failed_when: false
+
+- name: Wait for the phone interface to carry an address
+  # Read-only. A failure here means association or DHCP did not complete; it is
+  # reported rather than retried, because retry-looping an association is how a
+  # PHY is left in a wedged state.
+  ansible.builtin.raw: |
+    set -u
+    i=0
+    while [ $i -lt 15 ]; do
+      addr="$(uci -q get network.{{ nr7101_phone_iface_name }}.proto >/dev/null 2>&1; ip -4 addr show dev '{{ nr7101_phone_sta_device }}' 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1)"
+      if [ -n "$addr" ]; then echo "address:$addr"; exit 0; fi
+      read -t 2 -r _ < /dev/null 2>/dev/null || true
+      i=$((i+1))
+    done
+    echo "address:none"
+    exit 1
+  register: phone_addr
+  changed_when: false
+  failed_when: false

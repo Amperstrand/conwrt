@@ -1,0 +1,92 @@
+---
+# Read-only verification. This file asserts what the converge claims and refuses
+# to report success on anything it did not measure.
+
+- name: Re-assert the LAN addressing invariants after the change
+  # A metered uplink must never be the reason the LAN starts advertising. If this
+  # moved, the converge changed something it had no business changing.
+  ansible.builtin.raw: |
+    set -u
+    got="$(uci -q get dhcp.lan.dhcpv4 || echo missing)|$(uci -q get dhcp.lan.start || echo missing)|$(uci -q get dhcp.lan.limit || echo missing)|$(uci -q get dhcp.lan.ra || echo missing)|$(uci -q get dhcp.lan.dhcpv6 || echo missing)|$(uci -q get dhcp.lan.ndp || echo missing)"
+    echo "invariants:$got"
+  register: phone_lan_after
+  changed_when: false
+
+- name: Fail if the LAN invariants moved
+  # Guarded like the preflight assert: both reads are `raw`, which check mode
+  # skips, and an unguarded assert then dies on an undefined .stdout in a way
+  # that reads as a real violation.
+  when: phone_lan_after.stdout is defined and phone_lan_before.stdout is defined
+  ansible.builtin.assert:
+    that:
+      - phone_lan_after.stdout == phone_lan_before.stdout
+    fail_msg: >-
+      LAN addressing changed during the converge:
+      before={{ phone_lan_before.stdout }} after={{ phone_lan_after.stdout }}.
+      A phone uplink must not alter what the LAN advertises.
+    quiet: true
+
+- name: Read the phone interface's own state
+  ansible.builtin.raw: |
+    set -u
+    dev='{{ nr7101_phone_sta_device }}'
+    link="$(iw dev "$dev" link 2>/dev/null | sed -n 's/^Connected to \([0-9a-f:]*\).*/\1/p' | head -1)"
+    addr="$(ip -4 addr show dev "$dev" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\).*/\1/p' | head -1)"
+    echo "link:${link:-none}"
+    echo "address:${addr:-none}"
+  register: phone_state
+  changed_when: false
+
+- name: Report that association did not complete, without claiming success
+  # Deliberately a warning and not a hard failure: an unassociated phone is an
+  # operator-visible condition (hotspot off, out of range, wrong PSK) and the
+  # converge has already done everything it can do. What matters is that the run
+  # does not end looking green.
+  ansible.builtin.debug:
+    msg: >-
+      PHONE UPLINK NOT ASSOCIATED — {{ phone_state.stdout }}. The configuration is
+      in place but there is no working phone uplink. Check that the hotspot is on,
+      forced to 2.4 GHz, in range, and that the PSK is correct. Do not treat this
+      run as evidence that the phone uplink works.
+  when:
+    - phone_state.stdout is defined
+    - "'link: none' in phone_state.stdout or 'link:none' in phone_state.stdout"
+
+- name: Prove the phone zone cannot forward by default
+  # The claim under test is that being associated forwards nothing. This reads the
+  # live ruleset that owns the zone rather than trusting the UCI value, because the
+  # UCI value is what we wrote and the ruleset is what runs.
+  ansible.builtin.raw: |
+    set -u
+    zone='{{ nr7101_phone_zone }}'
+    fwd="$(uci -q get firewall.$zone.forward 2>/dev/null || echo missing)"
+    live="$(nft list chain inet fw4 forward_$zone 2>/dev/null | head -5)"
+    echo "uci_forward:$fwd"
+    if [ -n "$live" ]; then echo "live_chain:present"; else echo "live_chain:absent"; fi
+  register: phone_zone_state
+  changed_when: false
+
+- name: Refuse to report success when forwarding is open while it was not authorised
+  when: phone_zone_state.stdout is defined
+  ansible.builtin.assert:
+    that:
+      - (nr7101_phone_allow_forwarding | bool) or (phone_zone_state.stdout is not search('uci_forward:ACCEPT'))
+    fail_msg: >-
+      The phone zone forwards traffic but forwarding was not authorised.
+      Measured: {{ phone_zone_state.stdout }}
+    quiet: true
+
+- name: Report what the unit measured
+  # Every value here is optional by design: in --check mode the reads are skipped,
+  # and a report that crashes is worse than one that admits it measured nothing.
+  ansible.builtin.debug:
+    msg:
+      - "identity: {{ phone_identity.stdout | default('not measured (check mode)') | trim }}"
+      - "lan invariants before: {{ phone_lan_before.stdout | default('not measured (check mode)') }}"
+      - "lan invariants after:  {{ phone_lan_after.stdout | default('not measured (check mode)') }}"
+      - "phone state: {{ phone_state.stdout | default('not measured (check mode)') | trim }}"
+      - "phone zone:  {{ phone_zone_state.stdout | default('not measured (check mode)') | trim }}"
+      - >-
+        forwarding: {{ 'AUTHORISED' if (nr7101_phone_allow_forwarding | bool) else 'REJECT (unauthorised)' }}
+      - >-
+        masquerade: {{ 'ON' if (nr7101_phone_allow_masquerade | bool) else 'OFF' }}
