@@ -268,7 +268,7 @@ def test_ensure_explicit_password_record_skips_random_key(monkeypatch, tmp_path)
     entry = json.loads(credfile.read_text().splitlines()[0])
     assert entry["root_password"] == "op-chosen-pw"
     assert entry["mac"] == ""
-    assert entry["source"] == "configure-explicit"
+    assert (entry["source"], entry["evidence"]) == ("configure-explicit", "assumed")
     assert any("random" in line for line in logs)
 
 
@@ -463,7 +463,8 @@ def test_ensure_records_explicit_password_when_set(monkeypatch, tmp_path):
     entry = _recorded(credfile)
     assert entry["root_password"] == "op-chosen-pw"
     assert entry["source"] == "configure-explicit"
-    # it was not (cannot be) verified over ssh: the log says it is assumed
+    # it was not (cannot be) verified over ssh: the record and the log say so
+    assert entry["evidence"] == "assumed"
     assert any("assumed to be the unit's; not verified" in line for line in logs)
 
 
@@ -1139,6 +1140,66 @@ def test_a_unit_with_none_of_our_keys_is_refused_as_before(monkeypatch, tmp_path
     assert not result.ok and result.left_blank
     assert "no SSH key this host can use is on 1.2.3.4" in result.reason
 
+
+
+# --- the recovery record says what the unit actually received (#1148 P2) -------
+
+def test_a_password_this_run_did_not_deliver_is_never_recorded_as_the_units(
+        monkeypatch, tmp_path):
+    """A prebuilt image plus `--password X`: nothing carried X to the unit. If
+    it came up with a password, that is the image's — recording X for it
+    put the wrong password in the recovery record (#1148)."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    monkeypatch.delenv("CONWRT_EXPECT_MAC", raising=False)
+    calls, inputs = [], []
+    logs = []
+    result = dc.ensure_root_password("1.2.3.4", None, "chosen", delivered=False,
+                                     runner=_runner([_Resp("len=63\n")], calls, inputs),
+                                     log_fn=logs.append)
+    assert result.ok and not result.changed, "the unit has a password: the policy holds"
+    assert calls == [dc.blank_password_probe()], "nothing else is dialled, nothing read"
+    assert not credfile.exists()
+    said = "\n".join(logs)
+    assert "this run did not give it" in said and "not recorded" in said
+    assert "chosen" not in said, "the password itself never enters a log line"
+
+
+def test_a_password_this_run_delivered_is_recorded_as_assumed(monkeypatch, tmp_path):
+    """Baked into the image, or set by the run itself: a password the unit
+    already has is probably that one — and the record says it is an
+    assumption, not a verification."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    replies = [_Resp("len=63\n"), _Resp(f"{_random(7)} random eth0\n")]
+    result = dc.ensure_root_password("1.2.3.4", None, "baked-pw", source="flash",
+                                     runner=_runner(replies, [], []))
+    assert result.ok
+    entry = _recorded(credfile)
+    assert (entry["root_password"], entry["source"], entry["evidence"]) == (
+        "baked-pw", "flash-explicit", "assumed")
+
+
+def test_an_issued_password_is_recorded_as_issued(monkeypatch, tmp_path):
+    """One conwrt set itself, over the key path, right after writing the line."""
+    credfile = tmp_path / "c.jsonl"
+    monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+    _this_host_offers(monkeypatch, HOST_KEY)
+    calls, inputs = [], []
+    result = dc.ensure_root_password("1.2.3.4", None, "op-chosen-pw",
+                                     runner=_runner(_blank_unit_that_takes_the_password(),
+                                                    calls, inputs))
+    assert result.changed and result.record_path == credfile
+    assert (_recorded(credfile)["root_password"], _recorded(credfile)["evidence"]) == (
+        "op-chosen-pw", "issued")
+
+
+def test_the_record_says_on_what_basis_it_claims_the_password(tmp_path):
+    path = tmp_path / "c.jsonl"
+    dc.record("pw", path=path)
+    dc.record("pw", path=path, evidence="assumed")
+    assert [json.loads(line)["evidence"] for line in path.read_text().splitlines()] == [
+        "issued", "assumed"]
 
 
 def test_the_dial_key_is_among_the_configured_identities(tmp_path, monkeypatch):

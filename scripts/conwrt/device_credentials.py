@@ -134,7 +134,19 @@ def record(
     ip: str = "",
     source: str = "",
     path: Path | None = None,
+    evidence: str = "issued",
 ) -> Path:
+    """Append one recovery record; ``evidence`` says on what basis it claims
+    the password is the unit's.
+
+    ``issued`` — conwrt chose this password and wrote this line right before
+    setting it (the run's log says whether the read-back confirmed it);
+    ``assumed`` — the run gave the unit that password by other means (it set
+    it itself, or asked an image build to bake it) and found a password
+    present: probably that one, not verified — that would need a password
+    login. A run that merely WANTED a password on the unit records nothing
+    for a unit that already has one.
+    """
     target = path or credentials_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     entry = {
@@ -144,6 +156,7 @@ def record(
         "ip": ip,
         "source": source,
         "root_password": password,
+        "evidence": evidence,
     }
     line = json.dumps(entry, sort_keys=True) + "\n"
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -455,6 +468,7 @@ def ensure_root_password(
     runner=None,
     hint: str = "",
     expect_mac: str = "",
+    delivered: bool = True,
 ) -> PasswordAudit:
     """No managed device left with a blank root password.
 
@@ -473,6 +487,15 @@ def ensure_root_password(
     keyed by the unit's most stable MAC — and written there BEFORE it is set:
     a password that exists only on the unit is a lockout. ``hint`` replaces
     the closing advice of the no-key refusal (``adopt`` has a better one).
+
+    ``provided`` is the password this run wants on the unit: set if the unit
+    is blank. ``delivered`` says whether this run also gave it to the unit by
+    other means — ``configure``'s own ``passwd``, an image build asked to bake
+    it — so that a password the unit already HAS is probably that one, and is
+    recorded as assumed. A run that only wanted it there (a prebuilt image
+    plus ``--password``) records nothing for a unit that came up with a
+    password of its own: that one is not this password, and saying so in the
+    recovery record is how a lockout gets written down (#1148).
 
     ``expect_mac`` is the specimen: a hardware address of THE unit this run
     may set a password on. When one is known — given here, else in the
@@ -549,12 +572,19 @@ def ensure_root_password(
     if stranger is not None:
         return stranger
     if current > 0:
-        if provided:
+        if provided and not delivered:
+            # Wanted on the unit, carried to it by nothing (a prebuilt image plus
+            # --password): the password it has is the image's own, not this one.
+            say(f"  ⚠ root password already set on {ip} — this run did not give it the password it "
+                "was asked for. An existing password is never replaced, and that one is not "
+                "recorded as the unit's")
+        elif provided:
             # Not verifiable over ssh (that would need a password login):
             # recorded as what THIS run gave the unit, and said to be assumed.
             mac = stable_mac()
             try:
-                record(provided, mac=mac, model=model_id, ip=ip, source=f"{source}-explicit")
+                record(provided, mac=mac, model=model_id, ip=ip, source=f"{source}-explicit",
+                       evidence="assumed")
             except OSError as exc:
                 return refused(f"root password already set, but the recovery record could not "
                                f"be written ({exc}) — fix CONWRT_CREDENTIALS_FILE, then re-run")

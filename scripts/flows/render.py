@@ -241,7 +241,7 @@ def _issue_password_lines(model: str) -> list[str]:
     """
     record = (
         '{"ip": "%s", "mac": "%s", "model": "%s", "root_password": "%s", '
-        '"source": "flow", "ts": "%s"}\\n'
+        '"source": "flow", "evidence": "issued", "ts": "%s"}\\n'
     )
     return [
         *_SPECIMEN_GATE_LINES,

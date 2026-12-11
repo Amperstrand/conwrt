@@ -116,6 +116,7 @@ def test_password_step_actually_records_what_it_sets(tmp_path):
     password = entry["root_password"]
     assert len(password) == 16 and password.isalnum()
     assert (entry["ip"], entry["source"], entry["mac"]) == ("192.0.2.7", "flow", "")
+    assert entry["evidence"] == "issued", "the record says on what basis it claims the password"
     assert entry["model"] == "dlink-covr-x1860-a1"
     assert stat.S_IMODE(creds.stat().st_mode) == 0o600
     assert seen.read_text() == f"{password}\n{password}\n"
@@ -355,6 +356,7 @@ def test_default_step_sets_a_blank_password_when_our_key_is_on_the_unit(tmp_path
     password = entry["root_password"]
     assert len(password) == 16 and password.isalnum()
     assert (entry["ip"], entry["source"], entry["model"]) == ("192.0.2.7", "flow", "dlink-covr-x1860-a1")
+    assert entry["evidence"] == "issued"
     assert stat.S_IMODE(creds.stat().st_mode) == 0o600
     assert (tmp_path / "unit" / "passwd-stdin").read_text() == f"{password}\n{password}\n"
     assert f"root password: {password} (was BLANK" in proc.stdout

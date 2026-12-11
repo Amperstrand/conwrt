@@ -150,6 +150,10 @@ class RecoveryContext:
     sha256_after: str = ""
     generated_password: str = ""
     password_set: bool = False
+    # A literal --password on the command line: what the operator asked the unit
+    # to end up with — baked into an ASU image, or set by the post-flash rung
+    # on a unit that came up blank. The command line wins where it speaks.
+    explicit_password: str = ""
     # The specimen the post-flash password rung may touch: --expect-mac, else
     # the router MAC the flash works with. The rung sets no password on a unit
     # that does not carry it (#1148).

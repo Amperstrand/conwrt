@@ -384,15 +384,24 @@ def _run_state_machine(
         # [password] mode = "key-only"), on every flash path: honoured, and
         # said out loud. The command line wins where it speaks: a flash that
         # carries an auth type decided there (--password bakes one into the
-        # image) is not overridden by the config; only a prebuilt --image
-        # flash, which carries none, defers to [password] mode.
-        if ctx.auth_type == "key-only" or (not ctx.auth_type and cfg.password_is_key_only):
+        # image) is not overridden by the config; a literal --password is not
+        # overridden by a key-only config either, on any path (#1148). Only a
+        # prebuilt --image flash, which carries none, defers to [password] mode.
+        explicit = ctx.explicit_password
+        key_only = ctx.auth_type == "key-only" or (not ctx.auth_type and cfg.password_is_key_only)
+        if key_only and not explicit:
             log("  root password: key-only requested — left as it is "
                 "(blank if the image carries none, and dropbear accepts it)")
         else:
             _harden_root_password_post_flash(
                 openwrt_ip, ssh_key=ctx.ssh_key_path, model_id=ctx.profile.name,
-                provided=ctx.generated_password or cfg.password_literal or None,
+                # what this run wants on the unit: a literal --password first,
+                # then what the build drew, then the config's literal
+                provided=explicit or ctx.generated_password or cfg.password_literal or None,
+                # `baked`: the image build was asked to carry it. A prebuilt
+                # image (--source-image, --image) bakes nothing, so a password
+                # the unit already has is not assumed to be this one.
+                baked=bool(ctx.password_set),
                 expect_mac=ctx.expect_mac,
             )
         return 0
@@ -406,11 +415,16 @@ def _run_state_machine(
 
 
 def _harden_root_password_post_flash(ip: str, ssh_key: str, model_id: str,
-                                     provided: str | None = None, expect_mac: str = "") -> bool:
+                                     provided: str | None = None, baked: bool = False,
+                                     expect_mac: str = "") -> bool:
     """Post-flash rung of the root-password policy (conwrt.device_credentials).
 
-    A password the image build was asked to bake arrives as ``provided``:
-    confirmed-and-recorded if it took, set if it did not. A blank password is
+    A password the image build was asked to bake arrives as ``provided`` with
+    ``baked`` set: confirmed-and-recorded if it took, set if it did not. A
+    literal ``--password`` on a prebuilt image arrives with ``baked`` clear:
+    the rung sets it on a unit that came up blank, and never records it as
+    the password of a unit that came up with one (#1148: the wrong password
+    in the recovery record). A blank password is
     replaced only once the audit has proven, from the unit's authorized_keys,
     that a key of this host works there (see conwrt.device_credentials: on a
     blank unit every dial gets in, so that is the only proof there is).
@@ -425,7 +439,7 @@ def _harden_root_password_post_flash(ip: str, ssh_key: str, model_id: str,
     try:
         result = ensure_root_password(ip, ssh_key or None, provided, model_id=model_id,
                                       source="flash", log_fn=log, runner=run_ssh,
-                                      expect_mac=expect_mac)
+                                      expect_mac=expect_mac, delivered=baked)
     except (subprocess.SubprocessError, OSError) as exc:
         log(f"  ⚠ root password not checked and not changed ({exc})")
         return False
@@ -1080,6 +1094,7 @@ def cmd_flash(args: argparse.Namespace) -> int:
         router_mac_uboot=args.uboot_mac,
         generated_password=generated_password,
         password_set=password_set,
+        explicit_password=getattr(args, "password", None) or "",
         # AGENTS.md's specimen rule for the last step of the chain: the unit
         # that comes up at the management address must be the one that was
         # flashed. --expect-mac names it; else the router MAC serves — given,
