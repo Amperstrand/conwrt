@@ -134,7 +134,10 @@ blocks the eSIM flow, fall back to the merged ECM role and revisit.
 
 1. **Which channel to adopt — `stable` (1.9.0-r1) or a pinned `main`
    pre-release?** Recommend `stable` for a unit expected to stay up; a
-   `main`-channel pin should name the fix it exists for.
+   `main`-channel pin should name the fix it exists for. **Answered
+   2026-12-09:** `stable` `1.9.0-r1` is installed and running; no `main`-channel
+   fix was required for adoption — see
+   [NR7101-WWAND-ADOPTION](../nr7101/NR7101-WWAND-ADOPTION.md).
 2. **Does the packaged `wwand-lpac` replace the pinned `Amperstrand/lpac`
    build** in PINNED-STACK, or do the two coexist? They serve different callers
    (wwand's bridge vs our role) and that needs one answer before the next

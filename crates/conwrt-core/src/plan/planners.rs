@@ -3030,6 +3030,28 @@ fn mesh11sd_wan_probe_block() -> String {
     .to_string()
 }
 
+/// `bridge_empty` on the bridge the mesh and gate interfaces join, when it
+/// has no configured ports: netifd deletes such a bridge when the last wifi
+/// interface leaves it, and after a `wifi` reload the interfaces come back
+/// on random subsets of it, or not at all. Only the bridge `network.lan`
+/// uses is touched. The section is looked up after the revert: an anonymous
+/// index (`@device[0]`) counts the staged sections too. Mirrors
+/// `_LAN_BRIDGE_BLOCK` in the Python builder byte for byte.
+fn mesh11sd_lan_bridge_block() -> String {
+    "dev=$(uci -q get network.lan.device || true)\n\
+ if [ -n \"$dev\" ]; then\n\
+ \tuci -q revert network 2>/dev/null || true\n\
+ \tfor s in $(uci -q show network 2>/dev/null | sed -n 's/^network\\.\\([^.]*\\)\\.type=.bridge.$/\\1/p'); do\n\
+ \t\t[ \"$(uci -q get network.$s.name)\" = \"$dev\" ] || continue\n\
+ \t\t[ -z \"$(uci -q get network.$s.ports)\" ] || continue\n\
+ \t\t[ \"$(uci -q get network.$s.bridge_empty)\" = 1 ] && continue\n\
+ \t\tuci set network.$s.bridge_empty='1'\n\
+ \t\t[ \"$(uci -q get network.$s.bridge_empty)\" = 1 ] && uci commit network && echo \"mesh11sd: bridge_empty='1' set on the lan bridge ($dev): a bridge with no ports stays in place when the wifi interfaces are torn down\"\n\
+ \tdone\n\
+fi"
+    .to_string()
+}
+
 /// The one-line fix for mesh11sd 7.3.1's leading-zero ULA match, as a
 /// block. The daemon derives the ULA base from the hashed mesh id and
 /// greps the kernel's address list for that text uncompressed; `ip -6 addr`
@@ -3059,10 +3081,52 @@ elif [ "$have" = 23480375ad3b0578ccb30d17985c1565e60d26d8f8b4cf46952e96a2914d15d
 		rm -f "$f.new"
 		echo "mesh11sd 7.3.1: the fix did not reproduce the known patched file ($now): daemon left untouched; a mesh id whose ULA base has a leading zero will not peer" >&2
 	fi
-elif [ "$have" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then
-	echo "mesh11sd 7.3.1: leading-zero ULA fix already installed"
+elif [ "$have" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ] || [ "$have" = 6267bf9468f75aff381ab5bedc02f876f6b5a2228604cd86d770d3f74a80723c ]; then
+		echo "mesh11sd 7.3.1: leading-zero ULA fix already installed"
 else
-	echo "mesh11sd: unknown build ($have): leading-zero ULA fix not applied"
+		echo "mesh11sd: unknown build ($have): leading-zero ULA fix not applied"
+fi"#
+        .to_string()
+}
+
+/// The fix for the stall rule of the same build, as a shell block: spliced
+/// by line number into the 7.3.1 file that already carries the ULA fix, and
+/// installed only when the result hashes to the known patched build. Mirrors
+/// `_daemon_stall_fix_block` in the Python builder byte for byte.
+fn mesh11sd_daemon_stall_fix_block() -> String {
+    r#"f=/usr/sbin/mesh11sd
+have=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)
+if [ ! -f "/usr/sbin/mesh11sd" ]; then
+	echo "mesh11sd: /usr/sbin/mesh11sd not found: stall-rule fix not applied (is mesh11sd installed?)"
+elif [ "$have" = d31b2735f1eb24f13d3740233be9c131bd28bc433a519c3e929e4af4b648231e ]; then
+	{
+		head -n 2243 "$f"
+		printf '	# Counter went backwards. The vif was replaced, so the old baseline is void.\n'
+		printf '	# Take this sample as the new baseline and judge the new vif on the next pass.\n'
+		printf '	mesh_ctr_if="$ifname"\n'
+		printf '	mesh_ctr_rx="$rx"\n'
+		printf '	mesh_ctr_tx="$tx"\n'
+		printf '	log_info "mesh radio counters went backwards, $ifname replaced, new baseline rx [ $rx ] tx [ $tx ]"\n'
+		printf '	write_to_watchdog_nonvolatile_log\n'
+		printf '	return 1\n'
+		tail -n +2248 "$f"
+	} > "$f.new"
+	sh -n "$f.new"
+	now=$(sha256sum < "$f.new" | cut -d' ' -f1)
+	if [ "$now" = 6267bf9468f75aff381ab5bedc02f876f6b5a2228604cd86d770d3f74a80723c ]; then
+		chmod 0755 "$f.new"
+		mv "$f.new" "$f"
+		echo "mesh11sd 7.3.1: stall-rule fix installed: a replaced mesh vif no longer counts as a stalled radio"
+	else
+		rm -f "$f.new"
+		echo "mesh11sd 7.3.1: the fix did not reproduce the known patched file ($now): daemon left untouched; a replaced mesh vif will still reboot the node" >&2
+	fi
+elif [ "$have" = 6267bf9468f75aff381ab5bedc02f876f6b5a2228604cd86d770d3f74a80723c ]; then
+		echo "mesh11sd 7.3.1: stall-rule fix already installed"
+elif [ "$have" = 23480375ad3b0578ccb30d17985c1565e60d26d8f8b4cf46952e96a2914d15d2 ]; then
+		echo "mesh11sd 7.3.1: the stall-rule fix rides on the leading-zero ULA fix: set daemon_ula_fix=1" >&2
+else
+	echo "mesh11sd: unknown build ($have): stall-rule fix not applied"
 fi"#
         .to_string()
 }
@@ -3155,6 +3219,11 @@ pub(super) fn plan_mesh11sd(
             command: mesh11sd_daemon_ula_fix_block(),
         });
     }
+    if mesh.daemon_stall_fix == "1" {
+        ops.push(PlanOp::Shell {
+            command: mesh11sd_daemon_stall_fix_block(),
+        });
+    }
     if mesh.fast_roaming == "1" {
         ops.push(PlanOp::Shell {
             command: mesh11sd_roaming_command(&mesh.encryption, &mesh.ssid),
@@ -3171,6 +3240,11 @@ pub(super) fn plan_mesh11sd(
         // Auto-detect probes network.wan.device: a unit with no wan needs one to be a peer.
         ops.push(PlanOp::Shell {
             command: mesh11sd_wan_probe_block(),
+        });
+    }
+    if mesh.keep_lan_bridge == "1" {
+        ops.push(PlanOp::Shell {
+            command: mesh11sd_lan_bridge_block(),
         });
     }
     ops.extend([
@@ -4676,6 +4750,80 @@ pub(super) fn plan_ssl(model: &DeviceModel, ssl: &SslProfile) -> Result<Plan, Un
         ops,
         verification,
         warnings: Vec::new(),
+    })
+}
+
+/// RADIUS NAS — Python-parity port of `scripts/use_cases/radius_nas.py`
+/// (kept equal by the golden assertion in `use_case_goldens.rs`).
+///
+/// The AP is the NAS; the server is elsewhere. Same seven keys the
+/// `tollgate-auth init` onboarding file uses, so the halves compose.
+pub(super) fn plan_radius_nas(
+    model: &DeviceModel,
+    r: &RadiusNasProfile,
+) -> Result<Plan, Unsupported> {
+    r.validate()?;
+
+    let sets = vec![
+        "ieee8021x='1'".to_string(),
+        format!("auth_server='{}'", r.auth_server),
+        format!("auth_port='{}'", r.effective_auth_port()),
+        format!("auth_secret='{}'", r.auth_secret),
+        format!("acct_server='{}'", r.effective_acct_server()),
+        format!("acct_port='{}'", r.effective_acct_port()),
+        format!("acct_secret='{}'", r.effective_acct_secret()),
+        // Without this the interface stays down and no AP appears at all.
+        "disabled='0'".to_string(),
+    ];
+    let mut sets = sets;
+    if !r.effective_encryption().is_empty() {
+        sets.push(format!("encryption='{}'", r.effective_encryption()));
+    }
+    if !r.nas_identifier.is_empty() {
+        sets.push(format!("nas_identifier='{}'", r.nas_identifier));
+    }
+
+    let body = sets
+        .iter()
+        .map(|s| format!("uci set wireless.$_s.{s}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    let ops = vec![
+        PlanOp::Shell {
+            // Counts what it configured and fails on zero: a `for` over an empty
+            // list succeeds, so a device with no AP-mode wifi-iface would
+            // otherwise fall through to the success line having done nothing.
+            command: "_n=0; for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface' | cut -d. -f2 | cut -d= -f1); do [ \"$(uci -q get wireless.$_s.mode)\" = \"ap\" ] || continue; ".to_string() + &body + "; _n=$((_n+1)); done; [ \"$_n\" -gt 0 ] || { echo \"radius-nas: no AP-mode wifi-iface found\" >&2; exit 1; }",
+        },
+        PlanOp::CommitUci {
+            config: "wireless".into(),
+        },
+        PlanOp::Shell {
+            command: "wifi reload 2>/dev/null || true".into(),
+        },
+        // Read back; never trust `uci set` echo (bench lesson: a single-quote
+        // bug wrote a literal string as the LAN IP).
+        PlanOp::Shell {
+            command: "_n=0; for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface' | cut -d. -f2 | cut -d= -f1); do [ \"$(uci -q get wireless.$_s.mode)\" = \"ap\" ] || continue; _v=$(uci -q get wireless.$_s.auth_server); [ -n \"$_v\" ] || { echo \"MISSING auth_server on $_s\"; exit 1; }; _n=$((_n+1)); done; [ \"$_n\" -gt 0 ] || { echo \"radius-nas: no AP-mode wifi-iface to verify\" >&2; exit 1; }; echo 'radius-nas: auth_* set on every AP-mode wifi-iface'".into(),
+        },
+    ];
+
+    let verification = vec![VerificationCheck {
+        description: "every AP-mode wifi-iface carries auth_server".into(),
+        command: "_n=0; for _s in $(uci show wireless 2>/dev/null | grep '=wifi-iface' | cut -d. -f2 | cut -d= -f1); do [ \"$(uci -q get wireless.$_s.mode)\" = \"ap\" ] || continue; _v=$(uci -q get wireless.$_s.auth_server); [ -n \"$_v\" ] || exit 1; _n=$((_n+1)); done; [ \"$_n\" -gt 0 ] && echo yes".into(),
+        expect_contains: "yes".into(),
+    }];
+
+    Ok(Plan {
+        profile_id: "radius-nas".into(),
+        model_id: model.id.clone(),
+        ops,
+        verification,
+        warnings: vec![
+            "the AP now requires the RADIUS server to be reachable at association time; if the server is down, clients cannot join this SSID".into(),
+            "wpad-basic-mbedtls cannot do 802.1X -- the plan swaps in wpad-mbedtls".into(),
+        ],
     })
 }
 

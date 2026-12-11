@@ -35,6 +35,13 @@ REQUIRED_PARAMS = {
         "uplink_password": "benchpass",
     },
     "ddns": {"domain": "home.example.org", "password": "tok123"},
+    # radius-nas: the two required keys are exactly the ones tollgate-auth init
+    # emits in ap-onboarding.txt. Placeholders here, never a real deployment's
+    # secret -- the sweep only builds the script, it never reaches a device.
+    "radius-nas": {
+        "auth_server": "radius.example.com",
+        "auth_secret": "TESTONLYsweep0123456789abcdef",
+    },
     "iot": {"key": "iotpass123"},
     "mesh11sd": {"mesh_id": "testmesh", "key": "meshpass123"},
     "fleet_identity": {"salt": "sweep-salt-0123456789"},

@@ -1,0 +1,97 @@
+---
+# Defaults for the NR7101 uplink failover role.
+#
+# Legs are listed in PREFERENCE ORDER: the first healthy eligible leg wins.
+# Metrics are still written because router-originated traffic (not covered by
+# the pbr policy, which matches forwarded LAN traffic) follows the main table.
+#
+# The list reflects the unit as measured on 2026-12-10:
+#   * the 2.4 GHz STA is `phy0-sta0` on UCI interface `wwan` at metric 20
+#     (measured 2026-12-09: 3/3 to 1.1.1.1, independent /16; on 2026-12-10 the
+#     StarGate BSS was off the air entirely — see conwrt#1078);
+#   * the cellular datapath is `wwand0` (ADR 0014, wwand proto `wwan0`). Until
+#     conwrt#1082 the default route on that netdev was installed by a LEFTOVER
+#     ECM-era DHCP client (`cellgw`) and `wwan0.defaultroute` was 0, so targeting
+#     `wwan0` gave pbr a table with no gateway. #1082 removed the leftover and
+#     `wwan0` owns the default route itself, so the leg is declared as `wwan0` —
+#     the section that actually owns the route today. The role still asserts
+#     route ownership on the node, because this is exactly the assumption that
+#     silently black-holed the unit before.
+# The pre-wwand ECM netdev (`usb0`) is still supported: declare it as a leg with
+# `name: cellular, device: usb0` and this role drives it instead. Do not run two
+# modem managers at once — ADR 0014's anti-goal.
+nr7101_failover_legs:
+  - name: wwan          # UCI network section (proto dhcp on phy0-sta0)
+    device: phy0-sta0
+    metric: 20
+    metered: false
+  - name: wwan0         # UCI network section (proto wwand on wwand0, conwrt#1082)
+    device: wwand0
+    metric: 30
+    metered: true
+
+# The firewall zone that owns forwarding + masquerade for LAN clients.
+nr7101_failover_lan_zone: wan
+
+# The LAN bridge device, used as the pbr policy's ingress selector.
+nr7101_failover_lan_device: br-lan
+
+# Where the controller keeps the unit's host key (override for another box).
+nr7101_failover_known_hosts: "~/.ssh/known_hosts_nr7101"
+
+# The pbr policy that steers LAN traffic. The daemon rewrites its `interface`
+# option, so it must be a policy this role owns.
+nr7101_failover_policy: nr7101_lan
+
+# Probe target: a public IP, never a name. A DNS failure must not look like a
+# dead uplink.
+nr7101_failover_probe_target: 1.1.1.1
+nr7101_failover_probe_count: 1
+nr7101_failover_interval: 15
+
+# N3 guard. The cellular leg is metered and its plan has already been burned
+# through once by LAN forwarding (1000 MB in 3 days via a LAN client). While
+# this is false, a metered leg is excluded from the pbr policy AND removed from
+# the forwarding zone. Turning it on is an explicit operator decision and
+# requires the N3 metering work first.
+nr7101_failover_allow_metered_lan: false
+
+# Own the STA vif definition (the config that was applied by hand on
+# 2026-12-09). The PSK is never stored here: the role reads the existing key
+# from the unit, and only writes one when `nr7101_failover_sta_psk` is passed
+# at run time (vault / -e). Every task that touches it is `no_log`.
+nr7101_failover_manage_sta: true
+nr7101_failover_sta_section: sta
+nr7101_failover_sta_radio: radio0
+nr7101_failover_sta_ssid: StarGate
+nr7101_failover_sta_encryption: psk2
+nr7101_failover_sta_network: wwan
+nr7101_failover_sta_leg: wwan
+nr7101_failover_sta_device: phy0-sta0
+nr7101_failover_sta_metric: 20
+nr7101_failover_sta_psk: ""
+
+# Off by default: a radio-scoped restart drops the only working uplink for a
+# few seconds. The role never uses the bare `wifi` command (conwrt#1061).
+nr7101_failover_recover_radio: false
+nr7101_failover_radio_wait: 20
+
+# Offline package bundle. An outdoor CPE is exactly the box that has no WAN
+# while you are installing its failover stack, and `apk add pbr` fails with
+# "unexpected end of file" in that state (measured). When this directory exists
+# on the unit, the role installs from it and verifies these sha256 pins first.
+# Empty pins mean "online install only".
+nr7101_failover_pkg_dir: ""
+nr7101_failover_pkg_sha256: {}
+# Pins measured against downloads.openwrt.org/releases/25.12.4 on 2026-12-09:
+#   pbr-1.2.2-r20.apk          594ba784d5d9c105b5f9185fcc820e226539e9c8bc15df17be4fd237f9cceb50
+#   ip-full-6.18.0-r2.apk      ee26e9adf38c4c347b3f6d387f5219879863c55a4cb145ec93c1344685dbfbfb
+#   libbpf1-1.6.2-r1.apk       f9c8dd4b2e3c193d10ad252e797bb502cd52b1a79def7422a6d5ce79ea8bb2ab
+#   libelf1-0.192-r1.apk       33026894a056bd855ecdb62b4a3bc6108e1deaa790743bddaa77b3439dfac562
+#   resolveip-2.apk            621c16b459d9da91083e5a69652b175958ca7f0b302d01723c43d0c3aafb8a16
+
+# Run the both-directions fault-injection gate (tasks/verify.yml). It takes the
+# currently selected device down and requires the daemon to move traffic to the
+# other leg, then restores it and requires the move back. It is destructive to
+# one uplink for ~2 intervals; never leave it on in a scheduled run.
+nr7101_failover_verify: false

@@ -940,6 +940,27 @@ def test_a_connected_context_without_an_address_or_without_a_route_is_a_fail(uni
     assert one_line(r, "NOTE", "netifd holds") == "netifd holds a default route for wwan0 and the kernel does not: the interface was reloaded and the route was lost"
 
 
+def test_a_default_route_the_daemon_does_not_hold_is_a_fail(unit):
+    """conwrt#1082: a leftover DHCP client on the netdev installs the default.
+
+    The kernel then has a default through the device while netifd, for the
+    wwand proto's own interface, holds none. A check that only asks "is there a
+    default through this device?" passes here and calls a path the daemon does
+    not carry normal — so a traffic test through the device would measure the
+    other manager's path instead of the context's.
+    """
+    unit.set_netifd(routes=(32,))
+    r = unit.run()
+    assert r.returncode == 1, r.stdout
+    assert one_line(r, "FAIL", "not the daemon's") == (
+        "a default route through wwand0 is not the daemon's: netifd holds no default for wwan0, "
+        "so another manager installed it and a traffic test through wwand0 would measure that "
+        "path, not the context's"
+    )
+    # The device has a default; the false pass must not be printed beside it.
+    assert [line for line in lines_of(r, "PASS") if line.startswith("route:")] == []
+
+
 def test_no_dns_server_is_a_warning(unit):
     unit.set_netifd(dns=0)
     r = unit.run()

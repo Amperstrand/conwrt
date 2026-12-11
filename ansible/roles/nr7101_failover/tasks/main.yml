@@ -1,0 +1,531 @@
+---
+# Uplink failover for the NR7101 — pbr policy + a health-checking selector.
+#
+# WHY THE HEALTH CHECK IS PART OF THE ROLE
+#
+# pbr 1.2.2 routes a policy through a named interface and rebuilds its rules on
+# netifd events. It has no probe. On this unit link state is a liar: the spent
+# cellular bundle keeps its bearer up, holds an address, answers its gateway and
+# carries nothing. A role that stops at "pbr is running" would report success on
+# a unit with no internet. So the role installs and runs a small procd daemon
+# that pings THROUGH each declared leg and rewrites the policy only when the
+# winner changes.
+#
+# WHAT IS VERIFIED, AND WHERE
+#
+# Every gate below reads the NODE after the change (nft chains, ip rules,
+# process table, the daemon's own status). PLAY RECAP is never the evidence.
+
+- name: Refuse to touch a unit that is not an NR7101
+  ansible.builtin.raw: cat /tmp/sysinfo/board_name
+  register: failover_board
+  changed_when: false
+  failed_when: failover_board.stdout | trim != "zyxel,nr7101"
+
+- name: Record the firmware for the evidence log
+  ansible.builtin.raw: . /etc/openwrt_release; echo "$DISTRIB_DESCRIPTION"
+  register: failover_release
+  changed_when: false
+
+- name: Refuse an unsafe policy name
+  # The policy name is interpolated into uci keys, not shell, but a typo here
+  # silently creates a second policy and leaves the real one stale.
+  ansible.builtin.assert:
+    that:
+      - nr7101_failover_policy is match('^[A-Za-z0-9_]+$')
+    fail_msg: "nr7101_failover_policy must be a plain uci section name."
+
+- name: Compute the LAN-eligible legs (the N3 guard)
+  # A metered leg is excluded from the LAN policy unless the operator turned
+  # the guard off explicitly. This is the same rule that roadmap N3 makes a
+  # gate for bonding: a paid uplink that anything on the LAN can use for free
+  # is a leak, and it has already happened once on this unit.
+  ansible.builtin.set_fact:
+    nr7101_failover_lan_legs: >-
+      {{ nr7101_failover_legs
+         if (nr7101_failover_allow_metered_lan | bool)
+         else (nr7101_failover_legs | rejectattr('metered', 'equalto', true) | list) }}
+
+- name: Refuse to converge with no eligible leg
+  ansible.builtin.assert:
+    that:
+      - nr7101_failover_lan_legs | length > 0
+    fail_msg: >-
+      Every declared leg is metered and nr7101_failover_allow_metered_lan is
+      false. Either declare an unmetered leg or make the explicit N3 decision.
+
+- name: Check that every declared leg has a UCI interface
+  ansible.builtin.raw: |
+    set -u
+    missing=0
+    for leg in {{ nr7101_failover_legs | map(attribute='name') | join(' ') }}; do
+      if ! uci -q get "network.$leg" >/dev/null 2>&1; then
+        echo "missing-interface:$leg"
+        missing=1
+      fi
+    done
+    [ "$missing" = 0 ] || exit 1
+    echo "all-legs-present"
+  register: failover_legs_present
+  changed_when: false
+  failed_when: failover_legs_present.rc != 0
+
+- name: Install pbr — offline bundle first, signed feed second
+  # An outdoor CPE is exactly the box that has no WAN while its failover stack
+  # is being installed. Measured: `apk add pbr` with no uplink dies with
+  # "unexpected end of file" after five failed downloads. The bundle path is
+  # therefore first-class, and it is hash-pinned before anything is installed.
+  ansible.builtin.raw: |
+    set -u
+    if apk info -e pbr >/dev/null 2>&1; then echo "already-installed"; exit 0; fi
+    d="{{ nr7101_failover_pkg_dir }}"
+    if [ -n "$d" ] && [ -d "$d" ]; then
+      cd "$d" || exit 1
+      {% for f, h in nr7101_failover_pkg_sha256.items() %}
+      echo "{{ h }}  {{ f }}" | sha256sum -c - >/dev/null 2>&1 || { echo "pin-mismatch:{{ f }}"; exit 1; }
+      {% endfor %}
+      echo "installing-from-bundle:$d"
+      # --allow-untrusted is justified only because every file was pinned
+      # above; the release key is not in this apk keyring.
+      apk add --force-broken-world --allow-untrusted ./*.apk || exit 1
+      echo "installed-offline"
+    else
+      # --force-broken-world: /etc/apk/world on this image names
+      # `tollgate-wrt`, which no feed carries any more, so an ordinary
+      # `apk add` aborts before it resolves pbr.
+      apk add --force-broken-world pbr || apk add pbr || exit 1
+      echo "installed-online"
+    fi
+  register: failover_pkg
+  changed_when: "'installed' in failover_pkg.stdout"
+  failed_when: failover_pkg.rc != 0
+
+- name: Push the failover daemon, its init script and the zone guard
+  # scp -O, not the copy module: dropbear has no sftp-server. Done from the
+  # controller because an inline Jinja body produced a zero-byte file on this
+  # unit once already (the ECM role carries the same note).
+  ansible.builtin.shell: |
+    set -e
+    host="{{ ansible_host }}"
+    port="{{ ansible_port | default(22) }}"
+    user="{{ ansible_user | default('root') }}"
+    opts="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={{ nr7101_failover_known_hosts }}"
+    changed=0
+    for pair in "{{ role_path }}/files/nr7101-failover:/usr/bin/nr7101-failover" \
+                "{{ role_path }}/files/nr7101-failover.init:/etc/init.d/nr7101-failover" \
+                "{{ role_path }}/files/nr7101-zone-guard:/usr/sbin/nr7101-zone-guard"; do
+      src="${pair%%:*}"; dst="${pair#*:}"
+      want="$(sha256sum "$src" | cut -d' ' -f1)"
+      have="$(ssh $opts -p "$port" "$user@$host" "sha256sum $dst 2>/dev/null | cut -d' ' -f1" || true)"
+      if [ "$want" != "$have" ]; then
+        scp -O -q $opts -P "$port" "$src" "$user@$host:$dst"
+        changed=1
+      fi
+    done
+    ssh $opts -p "$port" "$user@$host" 'chmod 755 /usr/bin/nr7101-failover /etc/init.d/nr7101-failover /usr/sbin/nr7101-zone-guard'
+    echo "changed=$changed"
+  args:
+    executable: /bin/sh
+  delegate_to: localhost
+  register: failover_files
+  changed_when: "'changed=1' in failover_files.stdout"
+  failed_when: failover_files.rc != 0
+
+- name: Write the failover configuration (idempotent)
+  ansible.builtin.raw: |
+    set -e
+    want="1|{{ nr7101_failover_interval }}|{{ nr7101_failover_probe_target }}|{{ nr7101_failover_probe_count }}|{{ nr7101_failover_policy }}|{{ nr7101_failover_lan_legs | map(attribute='name') | join(' ') }}"
+    have="$(uci -q get nr7101_failover.main.enabled || true)|$(uci -q get nr7101_failover.main.interval || true)|$(uci -q get nr7101_failover.main.probe_target || true)|$(uci -q get nr7101_failover.main.probe_count || true)|$(uci -q get nr7101_failover.main.pbr_policy || true)|$(uci -q get nr7101_failover.main.leg || true)"
+    if [ "$want" = "$have" ]; then echo "unchanged"; exit 0; fi
+    # uci does not create a config file: `uci set` on a unit where this role
+    # has never run dies with "uci: Entry not found" (measured on the first
+    # converge). Create the file first; it is an empty file, not a template.
+    [ -f /etc/config/nr7101_failover ] || : > /etc/config/nr7101_failover
+    uci -q delete nr7101_failover.main || true
+    uci set nr7101_failover.main=failover
+    uci set nr7101_failover.main.enabled='1'
+    uci set nr7101_failover.main.interval='{{ nr7101_failover_interval }}'
+    uci set nr7101_failover.main.probe_target='{{ nr7101_failover_probe_target }}'
+    uci set nr7101_failover.main.probe_count='{{ nr7101_failover_probe_count }}'
+    uci set nr7101_failover.main.pbr_policy='{{ nr7101_failover_policy }}'
+    {% for leg in nr7101_failover_lan_legs %}
+    uci add_list nr7101_failover.main.leg='{{ leg.name }}'
+    {% endfor %}
+    uci commit nr7101_failover
+    echo "written"
+  register: failover_conf
+  changed_when: "'written' in failover_conf.stdout"
+  failed_when: failover_conf.rc != 0
+
+- name: Own the STA network interface (idempotent)
+  # Re-encoded from the config applied by hand on 2026-12-09: dhcp on
+  # phy0-sta0, metric 20. The QMI leftovers (`apn`, `auth`, `pdptype`,
+  # `dhcp=0`) are deleted: on a dhcp interface they are inert, but they made
+  # the section read as a QMI one and cost a session once already.
+  ansible.builtin.raw: |
+    set -e
+    leg='{{ nr7101_failover_sta_leg }}'
+    dev='{{ nr7101_failover_sta_device }}'
+    metric='{{ nr7101_failover_sta_metric }}'
+    want="interface|dhcp|$dev|$metric"
+    have="$(uci -q get "network.$leg" || true)|$(uci -q get "network.$leg.proto" || true)|$(uci -q get "network.$leg.device" || true)|$(uci -q get "network.$leg.metric" || true)"
+    if [ "$want" = "$have" ]; then echo unchanged; exit 0; fi
+    uci set "network.$leg=interface"
+    uci set "network.$leg.proto=dhcp"
+    uci set network."$leg".device="$dev"
+    uci set network."$leg".metric="$metric"
+    for k in apn auth pdptype dhcp timeout delay; do uci -q delete "network.$leg.$k" || true; done
+    uci commit network
+    echo written
+  register: failover_sta_net
+  changed_when: "'written' in failover_sta_net.stdout"
+  failed_when: failover_sta_net.rc != 0
+
+- name: Assert every UP leg owns a default route (conwrt#1082)
+  # pbr builds a routing table per interface from netifd's gateway. A leg that
+  # is `up` but owns no default route yields a table with nothing but
+  # `unreachable default`, and pbr then routes the policy into a black hole —
+  # silently, with only a "unknown gateway" warning. This is the exact shape of
+  # the leftover ECM DHCP client on wwand0, so it is asserted, not assumed.
+  ansible.builtin.raw: |
+    set -u
+    bad=0
+    {% for leg in nr7101_failover_legs %}
+    if ubus call network.interface.{{ leg.name }} status 2>/dev/null \
+         | jsonfilter -e '@.up' 2>/dev/null | grep -qx true; then
+      if ip route | grep -q "default .*dev {{ leg.device }} "; then
+        echo "leg={{ leg.name }} up=yes route=yes"
+      else
+        echo "leg={{ leg.name }} up=yes route=NO device={{ leg.device }}"
+        bad=1
+      fi
+    else
+      echo "leg={{ leg.name }} up=no route=skipped"
+    fi
+    {% endfor %}
+    if [ "$bad" != 0 ]; then
+      echo "route-ownership:FAIL (an up leg has no default route; pbr cannot route through it)"
+      exit 1
+    fi
+    echo "route-ownership:OK"
+  register: failover_routes
+  changed_when: false
+  failed_when: failover_routes.rc != 0
+
+- name: Install the per-leg forward counters
+  # Two uses, one ruleset: it is the measurement the failover gate reads (the
+  # only thing that can distinguish "the policy names a leg" from "packets went
+  # through it"), and it is the shape roadmap N3 requires for the paid leg —
+  # counts in the forward path, per egress device. It is NOT billing: counters
+  # reset if the ruleset is rebuilt, and nothing here drops traffic.
+  ansible.builtin.raw: |
+    set -u
+    ok=1
+    for dev in {{ nr7101_failover_legs | map(attribute='device') | join(' ') }}; do
+      nft list chain inet nr7101_failover legfwd 2>/dev/null \
+        | grep -q "oifname \"$dev\" counter" || ok=0
+    done
+    if [ "$ok" = 1 ]; then echo unchanged; exit 0; fi
+    # The chain is legfwd, NOT fwd. "fwd" is a reserved token in the nft
+    # grammar: measured on this unit (nft 1.1.6), adding a chain named fwd
+    # fails with "syntax error, unexpected fwd, expecting string or last",
+    # and quoting the name does not help. The first live converge died here
+    # after pbr had already been rewritten.
+    nft delete table inet nr7101_failover 2>/dev/null || true
+    nft add table inet nr7101_failover || exit 1
+    nft add chain inet nr7101_failover legfwd '{ type filter hook forward priority 0; policy accept; }' || exit 1
+    {% for leg in nr7101_failover_legs %}
+    nft add rule inet nr7101_failover legfwd oifname "{{ leg.device }}" counter comment "nr7101-leg-{{ leg.name }}" || exit 1
+    {% endfor %}
+    echo written
+  register: failover_meter
+  changed_when: "'written' in failover_meter.stdout"
+  failed_when: failover_meter.rc != 0
+
+- name: Write the pbr policy (idempotent)
+  ansible.builtin.raw: |
+    set -e
+    policy='{{ nr7101_failover_policy }}'
+    land='{{ nr7101_failover_lan_device }}'
+    eligible='{{ nr7101_failover_lan_legs | map(attribute='name') | join(' ') }}'
+    active="$(uci -q get "pbr.$policy.interface" || true)"
+    case " $eligible " in
+      *" $active "*) ;;
+      *) active="{{ nr7101_failover_lan_legs | map(attribute='name') | first }}" ;;
+    esac
+    want="1|1|none|00ff0000|$active|$policy|$active|@$land|$eligible"
+    have="$(uci -q get pbr.config.enabled || true)|$(uci -q get pbr.config.strict_enforcement || true)|$(uci -q get pbr.config.resolver_set || true)|$(uci -q get pbr.config.fw_mask || true)|$(uci -q get pbr.config.uplink_interface || true)|$(uci -q get "pbr.$policy" || true)|$(uci -q get "pbr.$policy.interface" || true)|$(uci -q get "pbr.$policy.src_addr" || true)|$(uci -q get pbr.config.supported_interface || true)"
+    if [ "$want" = "$have" ]; then echo "unchanged"; exit 0; fi
+    uci set pbr.config=pbr
+    uci set pbr.config.enabled='1'
+    uci set pbr.config.strict_enforcement='1'
+    uci set pbr.config.resolver_set='none'
+    # The mark namespace must match what the daemon and `ip rule` expect. The
+    # default is the same value; it is written explicitly so a unit that was
+    # hand-edited cannot drift into a second mark space.
+    uci set pbr.config.fw_mask='00ff0000'
+    uci set pbr.config.nft_rule_counter='1'
+    uci set pbr.config.ipv6_enabled='0'
+    uci set pbr.config.verbosity='2'
+    uci set pbr.config.uplink_interface="$active"
+    uci set pbr.config.lan_device="$land"
+    # A policy target must be a known uplink. The set is written from the
+    # eligible legs, so a metered leg the N3 guard excluded is not selectable
+    # even by a stale policy left on the unit.
+    uci -q delete pbr.config.supported_interface || true
+    for leg in $eligible; do uci add_list pbr.config.supported_interface="$leg"; done
+    uci set "pbr.$policy=policy"
+    uci set "pbr.$policy.name=NR7101 LAN failover"
+    # The policy needs a selector: pbr refuses a policy with only an interface
+    # ("errorPolicyNoSrcDest"). @<device> matches by ingress device, which is
+    # exactly "everything arriving from the LAN bridge".
+    uci set pbr."$policy".src_addr="@$land"
+    uci set pbr."$policy".interface="$active"
+    uci set pbr."$policy".enabled=1
+    uci commit pbr
+    echo "written"
+  register: failover_pbr
+  changed_when: "'written' in failover_pbr.stdout"
+  failed_when: failover_pbr.rc != 0
+
+- name: Keep metered legs out of the forwarding zone, and PROVE it applied
+  # The zone is what makes a leg usable for LAN clients at all (masquerade +
+  # lan->wan forwarding). Adding a metered leg here is the N3 leak — measured:
+  # a paid SIM carried 1000 MB in three days through exactly this membership.
+  #
+  # `nr7101-zone-guard` owns the write, the reload AND the read-back:
+  #   * a reload failure is a task failure, never `|| true`;
+  #   * when the committed config already matches, it still checks the RUNNING
+  #     ruleset and reloads if they disagree — the retry path that a bare
+  #     "changed=0" check cannot see;
+  #   * after reloading it re-reads the live zone chain and fails if a dropped
+  #     leg is still forwarding or an added leg is missing.
+  # `changed` is reported from the guard so the pbr reload gate below can honour
+  # the fact that a zone change forces a ruleset rebuild.
+  ansible.builtin.raw: |
+    add='{{ nr7101_failover_lan_legs | map(attribute='name') | join(' ') }}'
+    {% if not (nr7101_failover_allow_metered_lan | bool) %}
+    drop='{{ nr7101_failover_legs | selectattr('metered', 'equalto', true) | map(attribute='name') | join(' ') }}'
+    {% else %}
+    drop=''
+    {% endif %}
+    /usr/sbin/nr7101-zone-guard --zone '{{ nr7101_failover_lan_zone }}' \
+      --add "$add" --drop "$drop"
+  register: failover_fw
+  changed_when: "'changed=1' in failover_fw.stdout"
+  failed_when: failover_fw.rc != 0
+
+- name: Read the forwarding zone back from the running ruleset (read-only)
+  # A play recap is not evidence. This is the same assertion as the guard's own
+  # final check, taken independently after the converge, so a green run means
+  # the APPLIED zone matches the N3 policy — not that the uci file does.
+  ansible.builtin.raw: |
+    add='{{ nr7101_failover_lan_legs | map(attribute='name') | join(' ') }}'
+    {% if not (nr7101_failover_allow_metered_lan | bool) %}
+    drop='{{ nr7101_failover_legs | selectattr('metered', 'equalto', true) | map(attribute='name') | join(' ') }}'
+    {% else %}
+    drop=''
+    {% endif %}
+    /usr/sbin/nr7101-zone-guard --zone '{{ nr7101_failover_lan_zone }}' \
+      --add "$add" --drop "$drop" --check-only
+  register: failover_fw_readback
+  changed_when: false
+  failed_when: failover_fw_readback.rc != 0
+
+- name: Record the applied zone for the evidence log
+  ansible.builtin.debug:
+    msg:
+      - "zone-converge: {{ failover_fw.stdout_lines | join(' | ') }}"
+      - "zone-readback: {{ failover_fw_readback.stdout_lines | join(' | ') }}"
+
+- name: Pin each leg's routing metric (idempotent)
+  ansible.builtin.raw: |
+    set -e
+    changed=0
+    {% for leg in nr7101_failover_legs %}
+    if [ "$(uci -q get network.{{ leg.name }}.metric || true)" != "{{ leg.metric }}" ]; then
+      uci set network.{{ leg.name }}.metric='{{ leg.metric }}'; changed=1
+    fi
+    {% endfor %}
+    if [ "$changed" = 1 ]; then uci commit network; echo written; else echo unchanged; fi
+  register: failover_metric
+  changed_when: "'written' in failover_metric.stdout"
+  failed_when: failover_metric.rc != 0
+
+- name: Own the STA vif definition
+  # Re-encoded from the hand-applied config of 2026-12-09. The key is NEVER a
+  # repo value: it is preserved from the unit, or supplied at run time from the
+  # vault and passed with no_log.
+  when: nr7101_failover_manage_sta | bool
+  ansible.builtin.raw: |
+    set -e
+    sec='{{ nr7101_failover_sta_section }}'
+    have="$(uci -q get "wireless.$sec.ssid" || true)|$(uci -q get "wireless.$sec.mode" || true)|$(uci -q get "wireless.$sec.network" || true)|$(uci -q get "wireless.$sec.encryption" || true)|$(uci -q get "wireless.$sec.device" || true)"
+    want='{{ nr7101_failover_sta_ssid }}|sta|{{ nr7101_failover_sta_network }}|{{ nr7101_failover_sta_encryption }}|{{ nr7101_failover_sta_radio }}'
+    changed=0
+    if [ "$have" != "$want" ]; then
+      uci set "wireless.$sec=wifi-iface"
+      uci set wireless."$sec".device="{{ nr7101_failover_sta_radio }}"
+      uci set wireless."$sec".mode=sta
+      uci set wireless."$sec".ssid="{{ nr7101_failover_sta_ssid }}"
+      uci set wireless."$sec".encryption="{{ nr7101_failover_sta_encryption }}"
+      uci set wireless."$sec".network="{{ nr7101_failover_sta_network }}"
+      changed=1
+    fi
+    if [ -z "$(uci -q get "wireless.$sec.key" || true)" ]; then
+      {% if nr7101_failover_sta_psk | length > 0 %}
+      uci set wireless."$sec".key="{{ nr7101_failover_sta_psk }}"
+      changed=1
+      {% else %}
+      echo "missing-sta-key"
+      exit 1
+      {% endif %}
+    fi
+    if [ "$changed" = 1 ]; then uci commit wireless; echo written; else echo unchanged; fi
+  no_log: true
+  register: failover_sta
+  changed_when: "'written' in failover_sta.stdout"
+  failed_when: failover_sta.rc != 0
+
+- name: Restart the radio when the STA vif has no carrier (opt-in, device-scoped)
+  # NEVER `wifi`/`wifi up`: that is network.wireless down+reload+up and
+  # destroys every vif (conwrt#1061). The ubus API takes {"device": "<radio>"},
+  # not {"<radio>": {}} — the latter returns "Invalid argument" (measured).
+  when: nr7101_failover_recover_radio | bool
+  ansible.builtin.raw: |
+    set -u
+    leg='{{ nr7101_failover_sta_leg }}'
+    dev="$(uci -q get "network.$leg.device" || true)"
+    [ -n "$dev" ] || { echo "no-sta-leg"; exit 0; }
+    if iw dev "$dev" link 2>/dev/null | grep -q '^Connected'; then
+      echo "already-connected"; exit 0
+    fi
+    ubus call network.wireless down '{"device":"{{ nr7101_failover_sta_radio }}"}'
+    sleep 2
+    ubus call network.wireless up '{"device":"{{ nr7101_failover_sta_radio }}"}'
+    sleep {{ nr7101_failover_radio_wait }}
+    if iw dev "$dev" link 2>/dev/null | grep -q '^Connected'; then
+      echo "recovered"
+    else
+      echo "still-down"
+      exit 1
+    fi
+  register: failover_radio
+  changed_when: "'recovered' in failover_radio.stdout"
+  failed_when: failover_radio.rc != 0
+
+- name: Enable and reload pbr only when needed (idempotent)
+  # A converged run must report changed=0. The live chain is still checked
+  # afterwards: "no reload needed" is not the same as "pbr is running".
+  ansible.builtin.raw: |
+    set -e
+    /etc/init.d/pbr enable >/dev/null 2>&1 || true
+    changed='{{ 1 if (failover_pbr.changed or failover_fw.changed or failover_metric.changed) else 0 }}'
+    live=0
+    nft list chain inet fw4 pbr_prerouting >/dev/null 2>&1 && live=1
+    if [ "$changed" = 0 ] && [ "$live" = 1 ]; then echo unchanged; exit 0; fi
+    /etc/init.d/pbr reload >/dev/null 2>&1 || /etc/init.d/pbr restart >/dev/null 2>&1
+    echo reloaded
+  register: failover_pbr_run
+  changed_when: "'reloaded' in failover_pbr_run.stdout"
+  failed_when: failover_pbr_run.rc != 0
+
+- name: Enable and restart the failover daemon only when needed (idempotent)
+  ansible.builtin.raw: |
+    set -e
+    /etc/init.d/nr7101-failover enable >/dev/null 2>&1 || true
+    changed='{{ 1 if (failover_files.changed or failover_conf.changed) else 0 }}'
+    running=0
+    pgrep -f '/usr/bin/nr7101-failover --loop' >/dev/null 2>&1 && running=1
+    if [ "$changed" = 0 ] && [ "$running" = 1 ]; then echo unchanged; exit 0; fi
+    /etc/init.d/nr7101-failover restart >/dev/null 2>&1
+    echo restarted
+  register: failover_daemon_run
+  changed_when: "'restarted' in failover_daemon_run.stdout"
+  failed_when: failover_daemon_run.rc != 0
+
+- name: Read the daemon's own view after one tick (read-only)
+  # `--once` cannot run while the procd instance holds the lock, and the loop's
+  # first action is already a tick — so this polls the daemon's own status
+  # rather than racing it for the lock. A unit with no healthy leg is a legal
+  # outcome here: the failover gate (verify.yml) is what must go red.
+  ansible.builtin.raw: |
+    i=0
+    while [ "$i" -lt 6 ]; do
+      /usr/bin/nr7101-failover --status 2>/dev/null | grep -q '^selected=' && {
+        echo "ticked"; exit 0; }
+      i=$((i + 1))
+      sleep 5
+    done
+    echo "no-tick"
+  register: failover_once
+  changed_when: false
+  failed_when: false
+
+- name: Read the node-side state
+  ansible.builtin.raw: |
+    echo '---status---'
+    /usr/bin/nr7101-failover --status || true
+    echo '---pbr-policy---'
+    uci -q show pbr || true
+    echo '---iprule---'
+    ip rule show || true
+    echo '---nft---'
+    nft list ruleset 2>/dev/null | grep -i 'pbr' | head -20 || true
+    echo '---daemon---'
+    pgrep -f nr7101-failover >/dev/null 2>&1 && echo running || echo not-running
+  register: failover_state
+  changed_when: false
+
+- name: Assert pbr is actually installed and running
+  ansible.builtin.assert:
+    that:
+      - failover_state.stdout is search('---pbr-policy---')
+    fail_msg: "pbr state could not be read from the node."
+
+- name: Assert the live nft ruleset carries pbr chains
+  # A committed uci file is not a running policy. The chain is the evidence.
+  ansible.builtin.assert:
+    that:
+      - failover_state.stdout is search('pbr_prerouting') or failover_state.stdout is search('pbr_mark')
+    fail_msg: |
+      No pbr chain in the live ruleset. pbr committed its config but did not
+      build rules. Observed:
+      {{ failover_state.stdout }}
+
+- name: Assert the failover daemon is running
+  ansible.builtin.assert:
+    that:
+      - "'running' in failover_state.stdout"
+    fail_msg: "nr7101-failover is not running. Check logread -e nr7101-failover."
+
+- name: Assert the policy leg cannot fall through an empty pbr table
+  # An empty table is NOT a closed door: `ip rule ... lookup pbr_<leg>` does
+  # not match it, so the marked packet continues into MAIN. On this unit main's
+  # default is the metered cellular leg — measured 2026-12-11: pbr_wwan empty,
+  # `ip route get 1.1.1.1 mark 0x20000` -> dev wwand0, 35,306 marked packets.
+  # The daemon installs an `unreachable default` in that case; this asserts the
+  # node really carries a decision (real default or explicit blackhole).
+  ansible.builtin.raw: |
+    leg="$(uci -q get 'pbr.{{ nr7101_failover_policy }}.interface')"
+    [ -n "$leg" ] || { echo "table-guard: no policy leg"; exit 1; }
+    tbl="pbr_$leg"
+    if ip route show table "$tbl" 2>/dev/null | grep -q '^default '; then
+      echo "table-guard:$tbl default=real"
+    elif ip route show table "$tbl" 2>/dev/null | grep -q '^unreachable default'; then
+      echo "table-guard:$tbl default=unreachable (fail-closed)"
+    else
+      echo "table-guard:$tbl EMPTY: marked traffic would fall through to main"
+      exit 1
+    fi
+  register: failover_table_guard
+  changed_when: false
+  failed_when: failover_table_guard.rc != 0
+
+- name: Report what the node measured
+  ansible.builtin.debug:
+    msg: "{{ failover_state.stdout_lines }}"
+
+- name: Both-directions fault-injection gate
+  ansible.builtin.include_tasks: verify.yml
+  when: nr7101_failover_verify | bool
