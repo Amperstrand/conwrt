@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import argparse
 
 from model_loader import list_models
@@ -6,6 +8,21 @@ from conwrt._version import __version__
 from flash.context import DEFAULT_IP, SILENCE_TIMEOUT_DEFAULT
 from conwrt.image_source import DEFAULT_RELEASE, DEPRECATION_DOC
 from bench_doctor import add_doctor_arguments
+
+
+class _StoreTrueIfGiven(argparse.Action):
+    """``store_true`` that also records the flag was given (``<dest>_explicit``):
+    ``--source-image`` is on by default, so its value alone cannot say the
+    operator asked for it — and ``--version`` is refused only when they did."""
+
+    def __init__(self, option_strings: list[str], dest: str, default: bool = True,
+                 required: bool = False, help: str | None = None) -> None:
+        super().__init__(option_strings, dest, nargs=0, default=default,
+                         required=required, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None) -> None:
+        setattr(namespace, self.dest, True)
+        setattr(namespace, self.dest + "_explicit", True)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -106,16 +123,24 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="Switch port to isolate into VLAN before flashing (e.g. lan5). "
                              "Requires running on OpenWrt with port_isolation in model JSON.")
     source_group = flash_parser.add_mutually_exclusive_group()
-    source_group.add_argument("--source-image", dest="source_image", action="store_true", default=True,
+    source_group.add_argument("--source-image", dest="source_image", action=_StoreTrueIfGiven, default=True,
                         help="Download the vanilla OpenWrt sysupgrade image for the model when "
                              "neither --image nor --request-image is given (default)")
     source_group.add_argument("--no-source-image", dest="source_image", action="store_false",
                         help="Do not download a vanilla OpenWrt image automatically")
+    # Set by --source-image itself (see _StoreTrueIfGiven); False otherwise.
+    flash_parser.set_defaults(source_image_explicit=False)
     flash_parser.add_argument("--release", default=None,
                         help="OpenWrt release for --source-image (e.g. 25.12.6). Defaults to "
                              "openwrt.release in the model, then the repo default "
                              f"({DEFAULT_RELEASE}). 24.10.x is deprecated: it still downloads, "
                              f"with a warning ({DEPRECATION_DOC}).")
+    flash_parser.add_argument("--version", default=None, metavar="X.Y.Z",
+                        help="With --request-image: ask ASU for this full OpenWrt release "
+                             "(e.g. 25.12.6) instead of the model's openwrt.version. Only "
+                             "the request's version field changes; announced before any "
+                             "request. Refused for a branch track or SNAPSHOT, without "
+                             "--request-image, or with --source-image (that path takes --release)")
     flash_parser.add_argument("--image-suffix", default=None,
                         help="Vanilla image flavour for --source-image (e.g. squashfs-sysupgrade.bin, "
                              "squashfs-factory.bin, initramfs-kernel.bin). Defaults to the model's "

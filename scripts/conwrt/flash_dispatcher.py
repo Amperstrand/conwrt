@@ -644,11 +644,36 @@ def _verify_fallback_specimen(args: argparse.Namespace, fp: Optional[dict],
     return True, f"specimen: {live}"
 
 
+def _announce_version_override(version: str, model_id: Optional[str]) -> None:
+    """Say what ``--version`` replaces — BEFORE the first probe or request,
+    so a wrong release is seen while Ctrl-C is still free and before ASU is
+    asked for a build it keeps for 30 minutes only."""
+    pinned = None
+    if model_id:
+        try:
+            pinned = load_model(model_id).get("openwrt", {}).get("version") or None
+        except (OSError, ValueError, AttributeError, KeyError):
+            pass  # an unknown model is reported by the profile build below
+    if model_id and pinned:
+        replaces = f"the model's openwrt.version \"{pinned}\" ({model_id})"
+    elif model_id:
+        replaces = f"the model's openwrt.version ({model_id})"
+    else:
+        replaces = "the model's openwrt.version"
+    log(f"ASU version override: {version} replaces {replaces} in the ASU request; "
+        f"nothing else in the request changes")
+
+
 def cmd_flash(args: argparse.Namespace) -> int:
     parser = _build_parser()
     validation_error = _validate_args(args)
     if validation_error:
         parser.error(validation_error)
+
+    # First line of output for a --version run; nothing above it touches the network.
+    version_override = getattr(args, "version", None)
+    if version_override:
+        _announce_version_override(version_override, args.model_id)
 
     # Platform detection — warn about missing deps on OpenWrt
     if detect_platform() == "openwrt":
@@ -800,6 +825,7 @@ def cmd_flash(args: argparse.Namespace) -> int:
             flash_method=effective_flash_method,
             say_fn=_say_fn,
             password_is_random=bool(generated_password),
+            version=version_override,
         )
         if not image_path:
             print("ERROR: Failed to obtain firmware image.", file=sys.stderr)

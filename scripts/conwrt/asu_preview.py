@@ -246,6 +246,12 @@ def build_preview(
     other_builds = _other_cached_builds(request["profile"], summary["cache_key"])
 
     flags = ["--model-id", model_id, "--request-image"]
+    # The flash's --version takes a full release only. A track or SNAPSHOT
+    # what-if therefore has no flash command: the one printed requests the
+    # model's own version, and `flash_command_requests_this` says so.
+    flash_version = version if version and firmware.is_full_release(version) else None
+    if flash_version:
+        flags += ["--version", flash_version]
     if wan_ssh:
         flags.append("--wan-ssh")
     if no_password:
@@ -260,6 +266,8 @@ def build_preview(
     return {
         "offline": True,
         "flash_command": "conwrt flash " + " ".join(flags),
+        "version_override": version,
+        "flash_command_requests_this": version is None or flash_version is not None,
         "model": model_id,
         "auth_type": auth.auth_type or "none",
         "password": (
@@ -309,6 +317,9 @@ def render(p: dict[str, Any]) -> str:
     w("conwrt asu-preview — OFFLINE: nothing is fetched, built or downloaded")
     w("")
     w(f"flash command:  {p['flash_command']}")
+    if not p["flash_command_requests_this"]:
+        w(f"                 (preview-only: the flash refuses --version {p['version_override']} —"
+          " a full release X.Y.Z only; the command above requests the model's own version)")
     w(f"auth:           {p['password']}")
     w("")
     w(f"ASU build request (POST {p['endpoint']}):")
@@ -395,8 +406,10 @@ def add_parser(subparsers) -> None:
                         "(default: the model's own default method)")
     p.add_argument("--version", default=None,
                    help="What-if: the OpenWrt version to request instead of the model's "
-                        "openwrt.version (a concrete release or a branch track). The flash "
-                        "itself has no such flag — the model JSON is the source.")
+                        "openwrt.version (a full release, a branch track or SNAPSHOT). "
+                        "The flash takes a full release only "
+                        "(conwrt flash --request-image --version X.Y.Z); a track or "
+                        "SNAPSHOT is preview-only here.")
     p.add_argument("--router-mac", default="",
                    help="The unit's LAN MAC, to print the mac-hash address it will boot on")
     p.add_argument("--json", action="store_true", dest="json_out",

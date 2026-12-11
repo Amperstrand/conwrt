@@ -282,10 +282,29 @@ def _validate_args(args: argparse.Namespace) -> Optional[str]:
             image_only_flags.append("--no-password")
         if args.wan_ssh:
             image_only_flags.append("--wan-ssh")
+        if getattr(args, "version", None) is not None:
+            image_only_flags.append("--version")
         if image_only_flags:
             return (
                 f"{', '.join(image_only_flags)} only valid with --request-image, "
                 f"not with --image."
             )
 
+    # --version is a --request-image flag and nothing else: an ignored one
+    # would flash the model's own version to an operator who asked for another.
+    version = getattr(args, "version", None)
+    if version is None:
+        return None
+    if not args.request_image:
+        return ("--version only valid with --request-image (it overrides the ASU "
+                "request's version); the vanilla --source-image download takes --release.")
+    # --source-image is on by default: only its being given conflicts (cli._StoreTrueIfGiven).
+    if getattr(args, "source_image_explicit", False):
+        return ("--version and --source-image are mutually exclusive: --version pins the "
+                "ASU request's version; the vanilla --source-image download takes --release.")
+    from conwrt.firmware import is_full_release
+    if not is_full_release(version):
+        return (f"--version takes a full OpenWrt release only (X.Y.Z, e.g. 25.12.6), "
+                f"not {version!r}: branch tracks and SNAPSHOT are preview-only "
+                "(conwrt asu-preview --version).")
     return None

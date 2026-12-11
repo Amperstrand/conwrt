@@ -7,7 +7,9 @@ Covers three things that each failed silently before:
 * offline parity — the preview must print the request the flash POSTs,
   without opening a socket;
 * redaction — a preview is pasted into issues, so no password (plain or
-  base64) and no cache key derived from one may leave the process.
+  base64) and no cache key derived from one may leave the process;
+* ``--version X.Y.Z`` — the flash's override must POST, byte for byte, the
+  document ``asu-preview --version`` prints, and change nothing else.
 
 No wire: every network seam is stubbed at module level.
 """
@@ -494,3 +496,195 @@ class TestCli:
         assert p["after_first_boot"]["address"] == "192.168.9.1/24"
         assert any(s["kind"] == "lan_ip" for s in p["steps"])
         assert "--request-image --no-password" in p["flash_command"]
+
+
+# ---------------------------------------------------------------------------
+# 5. --version X.Y.Z: the flash's override and the preview's what-if
+# ---------------------------------------------------------------------------
+
+VERSION = "24.10.8"      # a full release; MODEL pins the branch track "25"
+
+
+def _flat(text: str) -> str:
+    """argparse wraps help at any whitespace; compare word runs, not lines."""
+    return " ".join(text.split())
+
+
+class TestFullRelease:
+    """firmware.is_full_release — the flash flag's gate, stricter than ASU's."""
+
+    @pytest.mark.parametrize("v", ["25.12.6", "24.10.0", "23.05.5", "21.02.7", "19.07.10"])
+    def test_full_releases(self, v):
+        # 23.05.5 / 21.02.7: the middle number is the zero-padded MONTH.
+        assert firmware.is_full_release(v)
+
+    @pytest.mark.parametrize("v", [
+        "25", "24.10", "25.12", "SNAPSHOT", "snapshot",                 # ASU takes these
+        "25.12.0-rc1", "25.12.6-r1", "v25.12.6", "25.12.6-",            # ASU is handed these verbatim
+        "25.12.6.1", "25..6", "25.12.-6", "abc.def.ghi",                # malformed
+        "", " 25.12.6", "25.12.6 ", "25.12.6\n",
+    ])
+    def test_everything_else(self, v):
+        assert not firmware.is_full_release(v)
+
+    def test_why_the_flash_needs_its_own_gate(self):
+        # The resolver would pass each of these to the server as "explicit".
+        for v in ("25.12.0-rc1", "v25.12.6", "25.12.6-", "25..6"):
+            assert fm.resolve_asu_version(v, offline=True) == v
+            assert fm.version_source(v, v, offline=True) == "explicit"
+
+
+class TestVersionOverrideParity:
+    """``conwrt flash --request-image --version X.Y.Z`` and
+    ``conwrt asu-preview --model-id … --version X.Y.Z`` are one document."""
+
+    def _images(self, tmp_path, monkeypatch) -> tuple[list, list]:
+        monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
+        monkeypatch.setattr(firmware, "IMAGES_DIR", tmp_path / "images")
+        return _stub_network(monkeypatch, tmp_path / "images")
+
+    @staticmethod
+    def _same_bytes(a: dict, b: dict) -> None:
+        assert json.dumps(a, sort_keys=True).encode() == json.dumps(b, sort_keys=True).encode()
+
+    def test_flash_posts_what_the_preview_prints(self, tmp_path, monkeypatch):
+        _defaults(tmp_path, monkeypatch)
+        posts, _ = self._images(tmp_path, monkeypatch)
+        key = _key(tmp_path)
+
+        live_path, _meta = firmware._request_custom_image(
+            MODEL, key, None, True, "sysupgrade", lambda m: None, version=VERSION)
+        p = ap.build_preview(MODEL, ssh_key_path=key, no_password=True, wan_ssh=True,
+                             flash_method="sysupgrade", version=VERSION)
+
+        assert len(posts) == 1
+        self._same_bytes(p["request"], posts[0])
+        assert posts[0]["version"] == VERSION and p["version_source"] == "explicit"
+        # ... which means the same build: the cache key is the request.
+        assert p["cache_key"] == live_path.split("/")[-2]
+        assert p["image_selection"]["sysupgrade"]["would_upload"] == live_path
+
+    def test_literal_password_parity_up_to_the_redaction(self, tmp_path, monkeypatch):
+        _defaults(tmp_path, monkeypatch)
+        posts, _ = self._images(tmp_path, monkeypatch)
+        key = _key(tmp_path)
+        secret = "lit-S3cret"
+
+        firmware._request_custom_image(
+            MODEL, key, secret, False, "sysupgrade", lambda m: None, version=VERSION)
+        p = ap.build_preview(MODEL, ssh_key_path=key, password=secret,
+                             flash_method="sysupgrade", version=VERSION)
+
+        # The preview redacts the password by design; put it back and the bytes agree.
+        blob = base64.b64encode(secret.encode()).decode()
+        unredacted = dict(p["request"],
+                          defaults=p["request"]["defaults"].replace(ap._REDACTED_MARKER, blob))
+        self._same_bytes(unredacted, posts[0])
+        assert secret not in json.dumps(p) and blob not in json.dumps(p)
+
+    def test_random_password_differs_only_by_the_drawn_secret(self, tmp_path, monkeypatch):
+        _defaults(tmp_path, monkeypatch)                 # password_mode = "random"
+        posts, _ = self._images(tmp_path, monkeypatch)
+        key = _key(tmp_path)
+
+        firmware._request_custom_image(
+            MODEL, key, "flash-drew-this", False, "sysupgrade", lambda m: None,
+            password_is_random=True, version=VERSION)
+        p = ap.build_preview(MODEL, ssh_key_path=key, flash_method="sysupgrade", version=VERSION)
+
+        stand_in = base64.b64encode(ap.PREVIEW_STAND_IN.encode()).decode()
+        drawn = base64.b64encode(b"flash-drew-this").decode()
+        assert ap._STAND_IN_MARKER in p["request"]["defaults"] and stand_in not in json.dumps(p)
+        assert drawn in posts[0]["defaults"]
+        assert p["cache_key_basis"] == "stand-in"        # and so the key is not claimed
+        self._same_bytes(
+            dict(p["request"], defaults=p["request"]["defaults"].replace(ap._STAND_IN_MARKER, drawn)),
+            posts[0])
+
+    def test_only_the_version_field_changes(self, tmp_path, monkeypatch):
+        _defaults(tmp_path, monkeypatch)
+        posts, _ = _stub_network(monkeypatch, tmp_path / "images", poll=[
+            {"status": "pending"}, {"status": "done", "bin_dir": "bd",
+             "images": [{"name": IMG_NAME, "sha256": IMG_SHA, "size": len(IMG_BYTES)}]},
+            {"status": "pending"}, {"status": "done", "bin_dir": "bd",
+             "images": [{"name": IMG_NAME, "sha256": IMG_SHA, "size": len(IMG_BYTES)}]}])
+        key = _key(tmp_path)
+
+        pinned, _ = firmware._request_custom_image(
+            MODEL, key, None, False, "sysupgrade", lambda m: None)
+        over, _ = firmware._request_custom_image(
+            MODEL, key, None, False, "sysupgrade", lambda m: None, version=VERSION)
+
+        assert len(posts) == 2
+        assert posts[0]["version"] == "25.12.6" and posts[1]["version"] == VERSION
+
+        def without_version(body: dict) -> dict:
+            return {k: v for k, v in body.items() if k != "version"}
+
+        assert without_version(posts[0]) == without_version(posts[1])
+        assert "24.10" not in posts[1]["defaults"] and "25.12" not in posts[1]["defaults"]
+        # The build dir is the request: the override never lands in the pinned build's cache.
+        assert pinned.split("/")[-2] != over.split("/")[-2]
+
+    def test_preview_flash_command_carries_a_full_release(self, tmp_path, monkeypatch):
+        _defaults(tmp_path, monkeypatch)
+        attempts = _block_every_socket(monkeypatch)
+        monkeypatch.setattr(firmware, "IMAGES_DIR", tmp_path / "images")
+        monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
+
+        key = _key(tmp_path)
+        own = ap.build_preview(MODEL, ssh_key_path=key, no_password=True)
+        p = ap.build_preview(MODEL, ssh_key_path=key, no_password=True, version=VERSION)
+
+        # The what-if's flash command is the model's own, plus --version.
+        assert own["version_override"] is None and "--version" not in own["flash_command"]
+        assert p["flash_command"] == own["flash_command"].replace(
+            "--request-image", f"--request-image --version {VERSION}")
+        assert p["version_override"] == VERSION and p["flash_command_requests_this"] is True
+        assert attempts == []
+
+    def test_preview_only_version_says_the_flash_refuses_it(self, tmp_path, monkeypatch):
+        _defaults(tmp_path, monkeypatch)
+        attempts = _block_every_socket(monkeypatch)
+        monkeypatch.setattr(firmware, "IMAGES_DIR", tmp_path / "images")
+        monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
+        key = _key(tmp_path)
+
+        for what_if in ("25.12.0-rc1", "25", "SNAPSHOT"):
+            p = ap.build_preview(MODEL, ssh_key_path=key, no_password=True, version=what_if)
+
+            assert p["version_override"] == what_if and p["flash_command_requests_this"] is False
+            assert "--version" not in p["flash_command"]
+            lines = ap.render(p).splitlines()
+            assert lines[2] == f"flash command:  {p['flash_command']}"
+            assert f"preview-only: the flash refuses --version {what_if}" in lines[3]
+        assert attempts == []
+
+    def test_without_a_version_there_is_no_note(self, tmp_path, monkeypatch):
+        _defaults(tmp_path, monkeypatch)
+        attempts = _block_every_socket(monkeypatch)
+        monkeypatch.setattr(firmware, "IMAGES_DIR", tmp_path / "images")
+        monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
+
+        p = ap.build_preview(MODEL, ssh_key_path=_key(tmp_path), no_password=True)
+
+        assert p["version_override"] is None and p["flash_command_requests_this"] is True
+        assert "--version" not in p["flash_command"] and "preview-only" not in ap.render(p)
+        assert attempts == []
+
+    def test_help_tells_the_two_apart(self, capsys):
+        from conwrt.cli import _build_parser
+        parser = _build_parser()
+        with pytest.raises(SystemExit):
+            parser.parse_args(["flash", "--help"])
+        flash_help = _flat(capsys.readouterr().out)
+        assert "--version X.Y.Z" in flash_help
+        assert "With --request-image" in flash_help
+        assert "without --request-image, or with --source-image (that path takes --release)" in flash_help
+
+        with pytest.raises(SystemExit):
+            parser.parse_args(["asu-preview", "--help"])
+        preview_help = _flat(capsys.readouterr().out)
+        assert "has no such flag" not in preview_help          # the stale claim
+        assert "conwrt flash --request-image --version X.Y.Z" in preview_help
+        assert "preview-only" in preview_help

@@ -9,9 +9,11 @@ initramfs requirements, mode resolution, and cleanup invocation.
 """
 from __future__ import annotations
 
+import io
 import os
 import sys
 import tempfile
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
@@ -79,6 +81,7 @@ def _make_args(**overrides):
         yes=False,
         source_image=True,
         release=None,
+        version=None,
         image_suffix=None,
         suspend_wifi=False,
     )
@@ -388,6 +391,168 @@ class TestCmdFlashRequestImage(CmdFlashTestCase):
         self.assertEqual(
             self.mocks["_request_custom_image"].call_args.kwargs["flash_method"],
             "sysupgrade")
+
+
+class TestCmdFlashVersionOverride(CmdFlashTestCase):
+    """`conwrt flash --request-image --version X.Y.Z`: the override reaches the
+    ASU request, and is on stdout before the first probe or request."""
+
+    VERSION = "24.10.8"       # a full release
+
+    def _override_args(self, **overrides):
+        overrides.setdefault("request_image", True)
+        overrides.setdefault("image", None)
+        overrides.setdefault("ssh_key", "/tmp/key.pub")
+        overrides.setdefault("version", self.VERSION)
+        return _make_args(**overrides)
+
+    def test_override_reaches_the_request(self):
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        rc = self.run_cmd_flash(self._override_args())
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            self.mocks["_request_custom_image"].call_args.kwargs["version"], self.VERSION)
+
+    def test_without_the_flag_the_request_gets_no_version(self):
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        rc = self.run_cmd_flash(self._override_args(version=None))
+        self.assertEqual(rc, 0)
+        self.assertIsNone(
+            self.mocks["_request_custom_image"].call_args.kwargs["version"])
+
+    def test_override_is_announced_before_the_first_probe_and_request(self):
+        """Everything cmd_flash asks of the network comes after the announcement:
+        the router boot-state probe (ping/ARP) and the ASU request. Each mock
+        snapshots stdout at the moment it is called."""
+        seen = {}
+
+        def boot_state(*_a, **_k):
+            seen["boot_state"] = self.out.getvalue()
+            return "openwrt"
+
+        def request(**_kwargs):
+            seen["request"] = self.out.getvalue()
+            return (self.image_path, {})
+
+        self.mocks["_detect_boot_state"].side_effect = boot_state
+        self.mocks["_request_custom_image"].side_effect = request
+        rc = self._run_capturing_stdout(self._override_args())
+        self.assertEqual(rc, 0)
+        line = (f"ASU version override: {self.VERSION} replaces "
+                "the model's openwrt.version (test-model)")
+        first = self.out.getvalue().strip().splitlines()[0]
+        self.assertIn(line, first)          # the first line of the run
+        self.assertIn(line, seen["boot_state"])
+        self.assertIn(line, seen["request"])
+
+    def test_announcement_names_the_pin_it_replaces(self):
+        self.mocks["load_model"].return_value = {"openwrt": {"version": "25"}}
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        rc = self._run_capturing_stdout(self._override_args())
+        self.assertEqual(rc, 0)
+        self.assertIn(
+            "ASU version override: 24.10.8 replaces the model's openwrt.version "
+            '"25" (test-model)', self.out.getvalue())
+
+    def test_announcement_survives_an_unknown_model(self):
+        # The profile build reports an unknown model; the announcement must
+        # not be the thing that dies on it.
+        self.mocks["load_model"].side_effect = FileNotFoundError("no such model")
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        rc = self._run_capturing_stdout(self._override_args())
+        self.assertEqual(rc, 0)
+        self.assertIn("ASU version override: 24.10.8 replaces the model's openwrt.version "
+                      "(test-model)", self.out.getvalue())
+
+    def test_without_the_flag_nothing_is_announced(self):
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        rc = self._run_capturing_stdout(self._override_args(version=None))
+        self.assertEqual(rc, 0)
+        self.assertNotIn("ASU version override", self.out.getvalue())
+
+    def _run_capturing_stdout(self, args):
+        from conwrt.flash_dispatcher import cmd_flash
+        self.out = io.StringIO()
+        with redirect_stdout(self.out):
+            return cmd_flash(args)
+
+
+class TestCmdFlashVersionRefused(CmdFlashTestCase):
+    """The real parser and the real _validate_args, through cmd_flash (the
+    setUp patches are delegated to the real ones): a refused --version exits 2
+    with nothing printed and before any probe or request."""
+
+    def _run_real(self, argv):
+        import conwrt
+        from conwrt.flash_dispatcher import cmd_flash
+        from conwrt.infrastructure import _validate_args as real_validate
+        self.mocks["_validate_args"].side_effect = real_validate
+        args = conwrt._build_parser().parse_args(argv)
+        self.out = io.StringIO()
+        with redirect_stdout(self.out):
+            return cmd_flash(args)
+
+    def _refused(self, *argv):
+        with self.assertRaises(SystemExit) as exc:
+            self._run_real(["flash", *argv])
+        self.assertEqual(exc.exception.code, 2)
+        self.mocks["_build_parser"].return_value.error.assert_called_once()
+        for name in ("fingerprint_router", "_active_fingerprint", "_detect_boot_state",
+                     "_request_custom_image", "_fetch_image", "run_preflight_checks"):
+            self.mocks[name].assert_not_called()
+        self.assertEqual(self.out.getvalue(), "")       # no announcement, no probe output
+        return self.mocks["_build_parser"].return_value.error.call_args[0][0]
+
+    def test_branch_track_is_refused(self):
+        msg = self._refused("--request-image", "--version", "25")
+        self.assertIn("full OpenWrt release only", msg)
+        self.assertIn("'25'", msg)
+
+    def test_empty_version_is_refused_not_ignored(self):
+        # `--version "$UNSET_VAR"` must not quietly flash the model's own version.
+        msg = self._refused("--request-image", "--version", "")
+        self.assertIn("full OpenWrt release only", msg)
+        self.assertIn("''", msg)
+
+    def test_explicit_source_image_is_refused(self):
+        msg = self._refused("--request-image", "--source-image", "--version", "24.10.8")
+        self.assertIn("--version and --source-image are mutually exclusive", msg)
+
+    def test_vanilla_path_is_refused(self):
+        # No --request-image: --source-image is the default there.
+        msg = self._refused("--version", "24.10.8")
+        self.assertIn("--version only valid with --request-image", msg)
+        self.assertIn("--release", msg)
+
+    def test_local_image_is_refused(self):
+        msg = self._refused("--image", "/tmp/fw.bin", "--version", "24.10.8")
+        self.assertIn("--version only valid with --request-image, not with --image.", msg)
+
+    _OK = ("--model-id", "test-model", "--no-password", "--no-voice",
+           "--ssh-key", "/tmp/key.pub", "--capture", "/tmp/conwrt-version-test.pcap")
+
+    def test_full_release_passes_real_validation_and_is_announced_first(self):
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        rc = self._run_real(["flash", "--request-image", "--version", "24.10.8", *self._OK])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            self.mocks["_request_custom_image"].call_args.kwargs["version"], "24.10.8")
+        first = self.out.getvalue().strip().splitlines()[0]
+        self.assertIn("ASU version override: 24.10.8 replaces the model's openwrt.version "
+                      "(test-model)", first)
+
+    def test_default_subcommand_form_reaches_the_request(self):
+        # `conwrt --request-image --version X` (no `flash` word): main() inserts
+        # the subcommand, and the flag still lands on the flash parser.
+        import conwrt
+        from conwrt.infrastructure import _validate_args as real_validate
+        self.mocks["_validate_args"].side_effect = real_validate
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        argv = ["conwrt", "--request-image", "--version", "24.10.8", *self._OK]
+        with patch("sys.argv", argv), redirect_stdout(io.StringIO()):
+            self.assertEqual(conwrt.main(), 0)
+        self.assertEqual(
+            self.mocks["_request_custom_image"].call_args.kwargs["version"], "24.10.8")
 
 
 class TestCmdFlashSerialMode(CmdFlashTestCase):
