@@ -8,7 +8,8 @@
     "device": "zyxel,gs1900-24e",
     "default_ip": "192.168.1.1",
     "profile": "zyxel_gs1900-24e",
-    "version": "25"
+    "version": "25",
+    "release": "24.10.2"
   },
   "hardware": {
     "soc": "Realtek RTL8382M MIPS 4KEc @ 500MHz",

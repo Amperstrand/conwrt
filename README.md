@@ -105,7 +105,7 @@ Device flashing targets (these mutate real hardware):
 | `make recovery` | Generic recovery flash for any model: probe the recovery web server, then `conwrt flash` (`MODEL=`, optional `IFACE=`) |
 
 ```bash
-make source-image MODEL=glinet-mt3000 RELEASE=24.10.2   # cache + verify only
+make source-image MODEL=zyxel-nr7101   # cache + verify only (repo default release)
 make recovery MODEL=glinet-mt3000 IFACE=enp0s31f6       # any model, recovery mode
 ```
 
@@ -375,7 +375,7 @@ automatically when neither `--image` nor `--request-image` is given.
 
 ```bash
 cargo run -q -p conwrt-cli -- source-image --model-id glinet-mt3000
-cargo run -q -p conwrt-cli -- source-image --model-id glinet-mt3000 --release 25.12.5
+cargo run -q -p conwrt-cli -- source-image --model-id glinet-mt3000 --release 25.12.6
 cargo run -q -p conwrt-cli -- source-image --model-id dlink-covr-x1860-a1   # model's image_suffix (factory)
 cargo run -q -p conwrt-cli -- source-image --model-id glinet-mt3000 --image-suffix squashfs-factory.bin
 
@@ -385,6 +385,15 @@ queue #3; `conwrt source-image` is the cache-compatible successor.)
 
 The **release** comes from `openwrt.release` in the model (falling back to the
 repo default); override with `--release` / `CONWRT_OPENWRT_RELEASE`.
+
+**The default line is OpenWrt 25.12** (`DEFAULT_RELEASE` in
+`scripts/conwrt/image_source.py`, mirrored by
+`crates/conwrt-image/src/vanilla.rs`). **OpenWrt 24.10 is deprecated**: a
+24.10.x image still downloads, with a warning on every path that sources
+one. Species not yet requalified on 25.x carry an explicit
+`openwrt.release` pin so they keep the image they had; the list, what the
+warning looks like, and how a species moves are in
+[`docs/DEPRECATION-24.10.md`](docs/DEPRECATION-24.10.md).
 
 The **image flavour** comes from `openwrt.image_suffix` in the model (e.g.
 `squashfs-factory.bin` for OEM web recovery, `initramfs-kernel.bin`,
@@ -444,7 +453,7 @@ python3 scripts/router-fingerprint.py --ip 192.168.1.1 --output fingerprint.json
 | `--image PATH` | Path to firmware image |
 | `--request-image` | Request custom image from ASU with baked-in settings |
 | `--source-image` / `--no-source-image` | Download the vanilla OpenWrt image for the model when neither `--image` nor `--request-image` is given (default: on) |
-| `--release VERSION` | OpenWrt release for `--source-image` (e.g. `24.10.2`); defaults to `openwrt.release` in the model |
+| `--release VERSION` | OpenWrt release for `--source-image` (e.g. `25.12.6`); defaults to `openwrt.release` in the model, then the repo default. A 24.10.x release is deprecated and warns |
 | `--image-suffix SUFFIX` | Vanilla image flavour for `--source-image` (e.g. `squashfs-factory.bin`); defaults to `openwrt.image_suffix`, then `squashfs-sysupgrade.bin` |
 | `--suspend-wifi` | Temporarily disable host WiFi during U-Boot recovery to avoid subnet collisions (restored afterwards) |
 | `--ssh-key PATH` | SSH public key to embed (auto-detected: id_ed25519.pub or id_rsa.pub) |
@@ -492,10 +501,11 @@ conwrt doesn't just install OpenWrt — it installs OpenWrt **pre-configured for
 **Status: 14/15 use cases tested on OpenWrt 24.10.2** (QEMU/SHC). See [test results](https://tests.tollgate.me/) (conwrt tab). Use cases requiring WiFi (guest-wifi, travelmate, ap-nostr-id) need physical hardware. MPTCP bonding requires OpenWrt 25.12+ or SNAPSHOT.
 
 <!-- BEGIN generated:test-status -->
-**Test status (generated — do not edit; sources: `tests/integration/_pins.py`, `docs/roadmap/parity-matrix.md`, the use-case registry; refresh: `make gen-status`):**
+**Test status (generated — do not edit; sources: `tests/integration/_pins.py`, `docs/roadmap/parity-matrix.md`, `DEFAULT_RELEASE` (Python and Rust), the use-case registry; refresh: `make gen-status`):**
 - QEMU/oracle image: OpenWrt **25.12.5** (single pin: `tests/integration/_pins.py`)
 - §4 typed-ops: **? of 34** presets ported with golden parity
 - 1.x registry: **50** presets, **17** still 1.x-untested (ap-nostr-id, ddns, fleet_identity, iot, ipv6-wan, maas-portable-lab, openperf_client, openperf_server, radius-nas, rescue-watchdog, vpn-ivpn, vpn-mullvad, vpn-node, vpn-nordvpn-ikev2, vpn-openvpn, vpn-pia-openvpn, vpn-surfshark)
+- Vanilla image default (`conwrt flash --source-image`, `make source-image`): OpenWrt **25.12.6**, one literal in Python and Rust; OpenWrt 24.10 is deprecated — species not yet requalified pin `openwrt.release` (`docs/DEPRECATION-24.10.md`)
 - Policy: 24.x models plan with a deprecation warning (CVE-2026-98432 / EoS — #607); mptcp-bonding requires ≥ 25.12 and a kernel ≥ 6.12.113
 <!-- END generated:test-status -->
 

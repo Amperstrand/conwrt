@@ -5,7 +5,9 @@ The README carries hand-written status claims that go stale (the
 "tested on OpenWrt 24.10.2" line survived long after the oracle moved
 to 25.12.5). This script derives the block from the REAL sources —
 tests/integration/_pins.py (harness image), docs/roadmap/parity-matrix.md
-(§4 count), scripts/use_cases registry (preset census) — and a pytest
+(§4 count), scripts/use_cases registry (preset census), DEFAULT_RELEASE
+(vanilla-image default; the Python and Rust literals must agree) — and a
+pytest
 asserts the committed README matches regeneration exactly. Edit the
 SOURCES, never the block; run `make gen-status` to refresh.
 
@@ -36,6 +38,29 @@ def _matrix_count() -> str:
     return m.group(1) if m else "?"
 
 
+def _default_release() -> str:
+    """The vanilla-image default, read from BOTH constants.
+
+    Python (`scripts/conwrt/image_source.py`) and Rust
+    (`crates/conwrt-image/src/vanilla.rs`) each hold the literal; a README
+    bullet generated from both makes their disagreement a red test instead of
+    a silent drift.
+    """
+    py = REPO / "scripts" / "conwrt" / "image_source.py"
+    rs = REPO / "crates" / "conwrt-image" / "src" / "vanilla.rs"
+    py_m = re.search(r'^DEFAULT_RELEASE\s*=\s*"([^"]+)"', py.read_text(), re.M)
+    rs_m = re.search(
+        r'^pub const DEFAULT_RELEASE: &str = "([^"]+)";', rs.read_text(), re.M
+    )
+    if not py_m or not rs_m:
+        raise SystemExit(f"DEFAULT_RELEASE literal not found in {py} / {rs}")
+    if py_m.group(1) != rs_m.group(1):
+        raise SystemExit(
+            f"DEFAULT_RELEASE drift: Python {py_m.group(1)!r} vs Rust {rs_m.group(1)!r}"
+        )
+    return py_m.group(1)
+
+
 def _preset_census() -> tuple[int, list[str], int]:
     sys.path.insert(0, str(REPO / "scripts"))
     from use_cases import registry
@@ -48,17 +73,23 @@ def _preset_census() -> tuple[int, list[str], int]:
 def generate() -> str:
     version = _pins_version()
     count = _matrix_count()
+    default = _default_release()
     total, untested_list, untested_count = _preset_census()
     untested_names = f" ({', '.join(sorted(untested_list))})" if untested_list else ""
     return (
         f"**Test status (generated — do not edit; sources: "
         f"`tests/integration/_pins.py`, `docs/roadmap/parity-matrix.md`, "
-        f"the use-case registry; refresh: `make gen-status`):**\n"
+        f"`DEFAULT_RELEASE` (Python and Rust), the use-case registry; refresh: "
+        f"`make gen-status`):**\n"
         f"- QEMU/oracle image: OpenWrt **{version}** "
         f"(single pin: `tests/integration/_pins.py`)\n"
         f"- §4 typed-ops: **{count} of 34** presets ported with golden parity\n"
         f"- 1.x registry: **{total}** presets, "
         f"**{untested_count}** still 1.x-untested{untested_names}\n"
+        f"- Vanilla image default (`conwrt flash --source-image`, "
+        f"`make source-image`): OpenWrt **{default}**, one literal in Python "
+        f"and Rust; OpenWrt 24.10 is deprecated — species not yet requalified "
+        f"pin `openwrt.release` (`docs/DEPRECATION-24.10.md`)\n"
         f"- Policy: 24.x models plan with a deprecation warning "
         f"(CVE-2026-98432 / EoS — #607); mptcp-bonding requires ≥ 25.12 "
         f"and a kernel ≥ 6.12.113"

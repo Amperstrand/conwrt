@@ -291,17 +291,85 @@ write/destructive goform):
 
 ## Offline Device Package Installation
 
-When a router has no internet access (no WAN uplink yet), `opkg install` fails because it can't reach the package repository. Use `scp -O` (legacy SCP protocol — OpenWrt's dropbear lacks SFTP) to transfer `.ipk` files from the host machine:
+When a router has no internet access (no WAN uplink yet), installing from the
+online feeds fails. Transfer the packages from the host and install them from
+`/tmp`. **The files and the command depend on the line the unit runs, so read
+the unit first:**
 
 ```bash
-# 1. Download packages on the host (with dependencies)
-#    Use the router's OpenWrt release + arch to find the right repo
-#    e.g. OpenWrt 24.10.2, aarch64_cortex-a53, mediatek/filogic
+ssh root@<router-ip> "cat /etc/openwrt_release; command -v apk >/dev/null && echo apk || echo opkg"
+```
+
+- **OpenWrt 25.12 — the default line — uses `apk` and `.apk` files.** `opkg`
+  became `apk`: there is no `opkg` on it, and `.ipk` files do not install.
+- **OpenWrt 24.10 — deprecated — uses `opkg` and `.ipk` files.** It is not
+  gone: 17 species are still pinned to it (`docs/DEPRECATION-24.10.md`), so
+  check before choosing a procedure.
+
+The layout below the version is the same on both lines:
+`releases/<version>/packages/<arch>/<feed>/` for ordinary packages, and
+`releases/<version>/targets/<target>/<subtarget>/kmods/<kernel-dir>/` for
+`kmod-*` — NOT the arch feed. The unit names its own feeds:
+`cat /etc/apk/repositories.d/distfeeds.list` (25.12) or `cat
+/etc/opkg/distfeeds.conf` (24.10). The example paths are for OpenWrt 25.12.6 /
+24.10.2, `aarch64_cortex-a53`, `mediatek/filogic`; use what the unit reports.
+
+### 25.12 units: `apk`
+
+```bash
+# 1. Feed directories on the host
+REPO_BASE="https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic"
+PACKAGES_BASE="https://downloads.openwrt.org/releases/25.12.6/packages/aarch64_cortex-a53"
+# kmod-* : one directory under the TARGET, named after the running kernel
+#          (`uname -r` plus a hash — read the name from the index)
+KMODS_BASE="${REPO_BASE}/kmods/<kernel-dir>"     # e.g. kmods/6.12.112-1-<hash>/
+
+# 2. Download the .apk files (host has internet).
+#    Each directory index gives the exact versioned file names:
+curl -s "${PACKAGES_BASE}/base/" | grep -o 'href="dnsmasq-full[^"]*"'      # dnsmasq-full-2.93-r4.apk
+curl -O "${PACKAGES_BASE}/base/dnsmasq-full-<version>.apk"
+curl -s "${KMODS_BASE}/" | grep -o 'href="kmod-usb-net-rndis[^"]*"'        # kmod-usb-net-rndis-6.12.112-r1.apk
+curl -O "${KMODS_BASE}/kmod-usb-net-rndis-<version>.apk"
+# ... repeat for each package + its dependencies
+
+# 3. Transfer to router (keep the -O flag — see the key points)
+scp -O -i ~/.ssh/id_ed25519 *.apk root@<router-ip>:/tmp/
+
+# 4. Install on router: ALL the files in one call, so dependencies between
+#    local files resolve
+ssh root@<router-ip> "apk add --allow-untrusted --force-non-repository /tmp/*.apk"
+```
+
+- `--allow-untrusted` is required for any local file: `apk`, unlike `opkg`,
+  insists on a signature it trusts, and a downloaded file has none it knows
+- `--force-non-repository` is the form recorded in "AP3915i No-Serial Flash:
+  The Proven Recipe and Its Traps", item 4 (the package manager era map), for
+  local packages on a tmpfs root
+- On an air-gapped unit `apk add` first tries to refresh its repository
+  indexes and prints network errors. `--repositories-file /dev/null` stops
+  that (OpenWrt wiki, "apk package manager"). The two flags above are the
+  recorded form; the form with this third flag has not been run by us on a
+  unit
+- Check what is already there with `apk list -I | grep <package>`; remove
+  with `apk del <package>`
+- **Never run `apk upgrade`** to bring a unit up to date. The OpenWrt wiki
+  is explicit about it; a unit moves release by `sysupgrade` (identify the
+  unit and the image first — the sections above)
+
+### 24.10 units: `opkg`
+
+```bash
+# 1. Feed directories on the host
 REPO_BASE="https://downloads.openwrt.org/releases/24.10.2/targets/mediatek/filogic"
 PACKAGES_BASE="https://downloads.openwrt.org/releases/24.10.2/packages/aarch64_cortex-a53"
+KMODS_BASE="${REPO_BASE}/kmods/<kernel-dir>"     # e.g. kmods/6.6.93-1-<hash>/
 
-# 2. Download the .ipk files (host has internet)
-curl -O "${PACKAGES_BASE}/packages/kmod-usb-net-rndis_*.ipk"
+# 2. Download the .ipk files (host has internet).
+#    Each directory index gives the exact versioned file names:
+curl -s "${PACKAGES_BASE}/base/" | grep -o 'href="dnsmasq-full[^"]*"'      # dnsmasq-full_2.93-r1_aarch64_cortex-a53.ipk
+curl -O "${PACKAGES_BASE}/base/dnsmasq-full-<version>_<arch>.ipk"
+curl -s "${KMODS_BASE}/" | grep -o 'href="kmod-usb-net-rndis[^"]*"'        # kmod-usb-net-rndis_6.6.93-r1_aarch64_cortex-a53.ipk
+curl -O "${KMODS_BASE}/kmod-usb-net-rndis-<version>_<arch>.ipk"
 # ... repeat for each package + its dependencies
 
 # 3. Transfer to router (note: -O flag required — dropbear has no sftp-server)
@@ -311,12 +379,33 @@ scp -O -i ~/.ssh/id_ed25519 *.ipk root@<router-ip>:/tmp/
 ssh root@<router-ip> "opkg install /tmp/*.ipk"
 ```
 
-**Key points:**
-- Always use `scp -O` — OpenWrt dropbear lacks `/usr/libexec/sftp-server`, so default `scp` (which tries SFTP) fails with "Connection closed"
-- Download packages matching the exact OpenWrt version, target, and architecture from the device
-- Install dependencies before the packages that need them, or use `opkg install /tmp/*.ipk` which handles ordering
-- Kernel modules (`kmod-*`) must match the exact kernel version on the device (`uname -r`)
-- If the device already has the packages installed (e.g. from a previous firmware), skip this step — check with `opkg list-installed | grep <package>`
+On an initramfs root the kernel package is absent from `opkg`'s status
+database, so dependency checks fail on every `kmod-*`: use `opkg install
+--force-depends /tmp/*.ipk` there (same AP3915i era map).
+
+### Key points (both lines)
+
+- Always use `scp -O`. The legacy SCP protocol needs nothing on the device
+  beyond dropbear, which is all a 24.10 unit has (no
+  `/usr/libexec/sftp-server`, so default `scp` fails with "Connection
+  closed"). Whether plain `scp` (SFTP) works on a 25.12 image depends on what
+  the image ships — do not rely on it
+- Download packages matching the exact OpenWrt version, target, and
+  architecture from the device. The directory index gives the exact file
+  name; a guessed version is a 404
+- Kernel modules (`kmod-*`) must match the exact kernel version on the
+  device (`uname -r`): take them from the target's `kmods/<kernel-dir>/`
+- If the device already has the packages installed (e.g. from a previous
+  firmware), skip this step — check with `apk list -I | grep <package>` or
+  `opkg list-installed | grep <package>`
+- `/tmp` is only the staging area. On a normal squashfs unit the install
+  lands in the overlay and survives a reboot; on an initramfs or tmpfs root
+  it is gone after one. Reinstall there, or bake the packages into the image
+- A package install can enable and start a service (a default-config DHCP
+  server next to the real one, for example): after any install on network
+  gear, check `/etc/init.d/<svc> enabled` and disable what the profile did
+  not ask for — "Package installs auto-start services", under Escape-Hatch
+  Discipline
 
 ## External Repository Etiquette
 

@@ -7,6 +7,7 @@
     "device": "generic",
     "profile": "generic",
     "version": "24",
+    "release": "24.10.2",
     "board_name": "generic",
     "board_names": [
       "generic",

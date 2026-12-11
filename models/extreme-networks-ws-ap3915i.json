@@ -9,6 +9,7 @@
   "profile": "extreme-networks_ws-ap3915i",
   "board_name": "extreme-networks,ws-ap3915i",
   "version": "24",
+  "release": "24.10.2",
   "default_ip": "192.168.1.1"
  },
  "hardware": {

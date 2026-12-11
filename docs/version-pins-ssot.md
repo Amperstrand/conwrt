@@ -7,7 +7,8 @@ Anything else reading a version must derive from its layer, not re-pin.
 
 | Layer | Question it answers | Single source | Consumers |
 |---|---|---|---|
-| **Species qualification** | "What release is this MODEL family qualified/flashed on by default?" | `conwrt/models/*.json` → `openwrt.version` | flash defaults, `conwrt source-image`, plan-time floors/warnings (#606) |
+| **Species qualification** | "What release is this MODEL family qualified/flashed on by default?" | `conwrt/models/*.json` → `openwrt.version` | ASU build requests, plan-time floors/warnings (#606) |
+| **Vanilla image pin** | "Which full release does `--source-image` download for this species?" | `openwrt.release` in the model, else `DEFAULT_RELEASE` — one literal in `scripts/conwrt/image_source.py` and `crates/conwrt-image/src/vanilla.rs`, 25.12 since 2026-12-11 | `conwrt flash --source-image`, `make source-image`, `conwrt source-image` (`docs/DEPRECATION-24.10.md`) |
 | **Specimen reality** | "What is ACTUALLY flashed on THIS physical unit right now?" | `conwrt-bench/registry/inventory.jsonl` (+ `registry/devices/*.yaml`) | bench sessions, labgrid places, hardware lanes |
 | **Harness test image** | "What image does the QEMU/VM oracle boot?" | conwrt: `tests/integration/_pins.py` · prta: `configs/test-matrix.yaml` (one definition per repo — enforced, not duplicated) | integration suites, ring-2 apply tests |
 | **Policy floors** | "What is refused / warned at plan time?" | `conwrt/crates/conwrt-core/src/plan.rs` (`min_openwrt`, kernel 6.12.113 check, 24.x warning) | `conwrt plan` / `conwrt apply` |
@@ -21,7 +22,8 @@ Anything else reading a version must derive from its layer, not re-pin.
    that motivated this doc is gone).
 2. **Model parse check** — every `models/*.json` version parses; the
    24.x species (17 today) are listed as carrying the deprecation
-   warning (#607 stages their migration).
+   warning (#607 stages their migration), together with how many
+   species pin `openwrt.release` instead of inheriting the default.
 3. **Cross-repo visibility** (informational, skips if not checked out):
    prta's bench image family and the conwrt-bench specimen inventory.
 

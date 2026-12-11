@@ -1,0 +1,1 @@
+OpenWrt 24.10.2 is DEPRECATED: the 24.10 line is past end-of-support (September 2026) and its kernels carry unpatched CVEs. The default line is OpenWrt 25.12.6: pass --release 25.12.6 to source it instead, or lift the model's openwrt.release pin once the species is requalified on 25.x (docs/DEPRECATION-24.10.md).

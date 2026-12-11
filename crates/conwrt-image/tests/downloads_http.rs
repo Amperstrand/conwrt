@@ -12,6 +12,10 @@ use sha2::{Digest, Sha256};
 
 const IMAGE_BYTES: &[u8] = b"vanilla-openwrt-image-payload";
 
+/// The model under test pins no release, so every URL follows the repo
+/// default — mock that, never a literal release.
+const RELEASE: &str = conwrt_image::DEFAULT_RELEASE;
+
 fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     let mut out = String::with_capacity(64);
@@ -33,24 +37,26 @@ fn model() -> VanillaModel {
 }
 
 fn filename() -> String {
-    "openwrt-24.10.2-ramips-mt7621-dlink_covr-x1860-a1-squashfs-sysupgrade.bin".into()
+    format!("openwrt-{RELEASE}-ramips-mt7621-dlink_covr-x1860-a1-squashfs-sysupgrade.bin")
 }
 
 fn mock_downloads(server: &MockServer, sums_body: String) -> Vec<httpmock::Mock<'_>> {
     vec![
         server.mock(|when, then| {
-            when.method(GET)
-                .path("/releases/24.10.2/targets/ramips/mt7621/sha256sums");
+            when.method(GET).path(format!(
+                "/releases/{RELEASE}/targets/ramips/mt7621/sha256sums"
+            ));
             then.status(200).body(sums_body);
         }),
         server.mock(|when, then| {
-            when.method(GET)
-                .path("/releases/24.10.2/targets/ramips/mt7621/fw-factory.bin");
+            when.method(GET).path(format!(
+                "/releases/{RELEASE}/targets/ramips/mt7621/fw-factory.bin"
+            ));
             then.status(200).body(IMAGE_BYTES);
         }),
         server.mock(|when, then| {
             when.method(GET).path(format!(
-                "/releases/24.10.2/targets/ramips/mt7621/{}",
+                "/releases/{RELEASE}/targets/ramips/mt7621/{}",
                 filename()
             ));
             then.status(200).body(IMAGE_BYTES);
@@ -81,7 +87,7 @@ async fn fetches_verifies_and_caches_a_vanilla_image() {
         .expect("fetched");
 
     assert!(!fetched.already_cached);
-    assert_eq!(fetched.release, "24.10.2");
+    assert_eq!(fetched.release, RELEASE);
     assert_eq!(fetched.filename, filename());
     assert_eq!(
         fetched.sha256.as_deref(),
@@ -96,17 +102,20 @@ async fn fetches_verifies_and_caches_a_vanilla_image() {
 #[tokio::test]
 async fn image_suffix_override_selects_the_factory_artefact() {
     let server = MockServer::start();
-    let factory = "openwrt-24.10.2-ramips-mt7621-dlink_covr-x1860-a1-squashfs-factory.bin";
+    let factory =
+        format!("openwrt-{RELEASE}-ramips-mt7621-dlink_covr-x1860-a1-squashfs-factory.bin");
     let _sums = server.mock(|when, then| {
-        when.method(GET)
-            .path("/releases/24.10.2/targets/ramips/mt7621/sha256sums");
+        when.method(GET).path(format!(
+            "/releases/{RELEASE}/targets/ramips/mt7621/sha256sums"
+        ));
         then.status(200)
             .body(format!("{} *{factory}\n", sha256_hex(IMAGE_BYTES)));
     });
     // Exact-artefact matcher proves the suffix drove the URL.
     let factory_mock = server.mock(|when, then| {
-        when.method(GET)
-            .path(format!("/releases/24.10.2/targets/ramips/mt7621/{factory}"));
+        when.method(GET).path(format!(
+            "/releases/{RELEASE}/targets/ramips/mt7621/{factory}"
+        ));
         then.status(200).body(IMAGE_BYTES);
     });
 
@@ -153,8 +162,9 @@ async fn cached_image_short_circuits_the_download() {
 async fn checksum_index_miss_reports_the_url() {
     let server = MockServer::start();
     let _sums = server.mock(|when, then| {
-        when.method(GET)
-            .path("/releases/24.10.2/targets/ramips/mt7621/sha256sums");
+        when.method(GET).path(format!(
+            "/releases/{RELEASE}/targets/ramips/mt7621/sha256sums"
+        ));
         then.status(200).body("deadbeef *some-other-image.bin\n");
     });
     let root = tempfile::tempdir().expect("tempdir");
@@ -168,7 +178,9 @@ async fn checksum_index_miss_reports_the_url() {
             url,
         } => {
             assert_eq!(listed, filename());
-            assert!(url.contains("/releases/24.10.2/targets/ramips/mt7621/sha256sums"));
+            assert!(url.contains(&format!(
+                "/releases/{RELEASE}/targets/ramips/mt7621/sha256sums"
+            )));
         }
         other => panic!("expected NotInChecksumIndex, got {other:?}"),
     }
@@ -192,8 +204,9 @@ async fn sha_mismatch_clears_the_file() {
 async fn sums_fetch_failure_surfaces_status_and_body() {
     let server = MockServer::start();
     let _sums = server.mock(|when, then| {
-        when.method(GET)
-            .path("/releases/24.10.2/targets/ramips/mt7621/sha256sums");
+        when.method(GET).path(format!(
+            "/releases/{RELEASE}/targets/ramips/mt7621/sha256sums"
+        ));
         then.status(503).body("mirror maintenance");
     });
     let root = tempfile::tempdir().expect("tempdir");
@@ -215,7 +228,9 @@ async fn user_agent_matches_image_source() {
     let server = MockServer::start();
     let sums = server.mock(|when, then| {
         when.method(GET)
-            .path("/releases/24.10.2/targets/ramips/mt7621/sha256sums")
+            .path(format!(
+                "/releases/{RELEASE}/targets/ramips/mt7621/sha256sums"
+            ))
             .header("User-Agent", "conwrt/1.0");
         then.status(500).body("stop");
     });
