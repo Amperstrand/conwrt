@@ -117,6 +117,12 @@ branches and are in none of the four bundles: `536c9906`
 
 ## The wwand question (resolved 2026-12-01: the fork is upstream — pin upstream)
 
+**2026-12-06:** the production unit no longer runs the pin table and the
+"what the production unit runs" table below — both were moved to the
+`pre60` line on that day. They stay as the 2026-12-02 record; the current
+set, the bump procedure and its gate changes are in the dated section at
+the end of this chapter.
+
 wwand ships from **ddimension's own package feed** — not the official
 OpenWrt `packages` feed and not the 25.12.x release repositories (verified
 2026-12-02: no `net/wwand` on the feed's `openwrt-25.12` branch, no wwand
@@ -368,6 +374,160 @@ unit was six weeks behind).
 Upgrading the production unit's modem daemon bounces the real data session,
 so any *future* bump of this pin is owner-gated — this one is already in
 place.
+
+## 2026-12-06 — the wwand pin moved: the production unit runs the pre60 line
+
+**Status after 2026-12-09.** This section is the record of the 2026-12-06
+move and of what a bump changes on a unit. The set the NR7101 runs since
+2026-12-09 is the `stable` channel one, in "The stable pin the NR7101 runs
+now" at the top of this chapter and in
+[NR7101-WWAND-ADOPTION](NR7101-WWAND-ADOPTION.md).
+
+Owner-directed the same day; applied at 14:26Z and re-checked to T+335 min
+(20:02Z: same daemon pid throughout, no respawn; at T+88 min a 274 KB fetch
+through the modem was byte-identical to the host's copy; DNS answered
+and ICMP lost 0 % in every check that ran them, the last at T+335 min).
+The tables above are the 2026-12-02
+record and stay as written. This section is the state since then, plus the
+parts of a *bump* that the clean-unit procedure above never exercises.
+
+| Package | Was (12-02) | Now | apk sha256 |
+|---|---|---|---|
+| wwand | `1.10.0_pre35-r1` | `1.10.0_pre60-r1` | `2ebcdaecf63f34bd936cd08a173d55faa95214bf0d33a615cec20c72c0680fec` |
+| wwand-qmi | `1.10.0_pre35-r1` | `1.10.0_pre60-r1` | `76c20f1548ec2c587134c944ef544efee458eaca714aaa9574247b1cebf60de8` |
+| wwand-esim | `1.9.0_pre49-r1` | `1.10.0_pre60-r1` | `8771718d55cfe8179c94b18274c370fec416975b8a3321839401deae6ced8cde` |
+| wwand-ipa | `0.2.0_p3-r1` | `0.2.0_p4-r1` | `01da5050599caf03e8cf5a0a58844c62c99440a34ff79737bfb60797c9cc4246` |
+| wwand-ipad | `0.2.0_p2-r1` | unchanged | — |
+| wwand-lpac | `2.3.0-r4` | unchanged | — |
+
+Daemon, backend and eSIM plugin are on one line for the first time: wwand
+source `96360d5c9a0b2f9408c99ff899f3ffc3a10e19b0` — 25 commits after the
+`748ee4a3` of the pin table — and `wwand-ipa` source
+`451b7cc84e58a74bcd5b855e66836be21d0f70d8`, both from the feed's `main`
+index published 2026-12-06T11:31:31Z (feed commit
+`723556e18ef3e0e21fe30901eb37da1c34212391`). `/etc/apk/world` now carries
+the four `name=version` pins. The two untouched entries keep the meaning the
+12-02 table gives them: `wwand-lpac` is bookkeeping, and the lpac on the
+unit is the fork's bundle.
+
+What the 25 commits change for a single-card QMI unit: read from the diff,
+then watched on the wire — nothing in the data path (QMAP v5 over rmnet,
+same before and after) or the eSIM path (lpac as a stdio child of the QMI
+APDU bridge; same three profiles, `SGP.22 2.2.2`). The robustness fixes land
+on their own: a plugin's throw no longer ends the daemon (`f63ef05`), spawn
+children get SIGPIPE back (`344388d`), a partial upgrade is named as such
+(`08e11b0`). The rest is MBIM, MHI and PCIe work, LuCI role plumbing and
+docs.
+
+**The host suite, before and after.** Run on the host, the source suites of
+both lines end with one red suite: `test_fcc_fibocom: 16 checks, 4
+failures` (pre35: 70 suites, 8390 checks, 69 green; pre60: 72 suites,
+8662 checks, 71 green). It is the host, not the line: the suite reads the
+machine's own SMBIOS table and its checks assume one without a type-133
+entry (`tests/test_fcc_fibocom.uc:48`); a host that has one — this one
+does — fails four checks on both lines. Compare the *set* of red suites
+before and after a bump, not the exit code: it is non-zero on both.
+
+**Three things a bump has that a clean install does not.**
+
+1. **The transaction does not restart the daemon.** apk ran the four
+   `post-upgrade` hooks and left the old process alone — pid unchanged, old
+   code still serving — until an explicit `/etc/init.d/wwand restart` 36 s
+   later. The data session bounces at the restart, not inside the
+   transaction, so the restart is its own step and its own choice of
+   moment (not while `ipa: polling the eIM` is in the log).
+2. **The edited init script is carried over, not upgraded.** `/etc/init.d`
+   is a protected path: apk left the edited pre35 script in place and wrote
+   the package's new script as `/etc/init.d/wwand.apk-new`. The pre60 script
+   is not the pre35 one — it adds `_host_shutdown()` to the shutdown hook
+   (the modem is told last, inside one deadline under procd's 15 s) — so
+   keeping the old script would have run a pre35 hook against a pre60 daemon.
+   The anchor line is unchanged, so the CA line goes onto the NEW script:
+   take `wwand.apk-new`, insert the line after
+   `procd_set_param command /usr/sbin/wwand` (exactly one match), install
+   the result over `/etc/init.d/wwand`, remove `.apk-new`. Gate on hashes:
+   the package's script is `27c23a274ffc1cb9a192ac190c59f8026c822fa03cec542857cd415063a55f9c`,
+   the script with the line is
+   `8e4a193bd5b0f4b10ab8e8a0aaa0a10d0a1ed7d244b9f94581ab80145991f4ee`; then
+   the daemon's environment shows the variable after the restart.
+3. **Trust is in the index — and the way back is not.** On the feed,
+   `packages.adb` is signed (key id `5e3ddb99df9b4426373ee1de4991dac4`, the
+   `ddimension.pem` of step 1) and the `.apk` files are not. Three
+   consequences, each run on the unit in a RAM scratch root with a copy of
+   the package database:
+   - a loose file without `--allow-untrusted` is refused:
+     `ERROR: <file>: UNTRUSTED signature`;
+   - by index, apk checks each package file against the digest the signed
+     index records before it installs anything (apk-tools 3.0.x,
+     `src-database.c`: the install path passes the index record's digest to
+     `apk_extract_verify_identity()` before extracting). One flipped byte:
+     `ERROR: <pkg>: file integrity error`, exit 1, database unchanged. The
+     bump therefore needs no `--allow-untrusted` at all;
+   - the same flipped byte is refused as a loose file too:
+     `--allow-untrusted` forgives a missing signature, never a bad checksum.
+
+```sh
+# <repo> holds the feed's packages.adb and the apks beside it, under their feed names;
+# <keys> holds ddimension.pem — the unit does not need the feed in repositories.d for this
+apk --keys-dir <keys> --repository <repo>/packages.adb --no-network \
+    add wwand=1.10.0_pre60-r1 wwand-qmi=1.10.0_pre60-r1 \
+        wwand-esim=1.10.0_pre60-r1 wwand-ipa=0.2.0_p4-r1
+# gate: exit 0, four "Upgrading" lines, no UNTRUSTED line, the world's four pins
+# then step 2 above, then — as its own step — /etc/init.d/wwand restart
+```
+
+The previous set was staged beside it, sha256 recorded on the host before
+the transaction, and a watchdog on the unit held the rollback
+(`apk add --no-network --allow-untrusted --force-non-repository <the four
+old apks>`, then the old init script and a restart) until the checks passed
+and it was cancelled by hand. That path is file-based by necessity: the
+current index no longer lists `wwand-esim-1.9.0_pre49-r1`, so the mixed set
+has no index-trusted way back — one more reason the line-matched set is the
+one to keep.
+
+**The gate line is not what step 5 says.** The banner lists every *loadable*
+backend and prints `name (version)` for one that is not at the daemon's
+version; that suffix is the one-line test for a mixed line. Grep the prefix,
+not the whole list — `logread | grep 'wwand 1.10.0_pre60-r1; backends:'` —
+then check that no backend name carries ` (`.
+
+**Files with no owning package.** 32 files under `/usr/share/ucode/wwand/`
+on the unit belong to no package: a `main.uc` byte-identical to pre35's,
+`modem_mbim.uc`/`modem_ncm.uc` that are neither pre35's nor pre60's, with
+their codecs, apntest, gps, and the hand-copied rsim plugin. The entry
+points are the packages' compiled bytecode (`/usr/sbin/wwand`,
+`/usr/bin/wwandctl`), so the orphan `main.uc`
+is not what runs — but the orphan backends are why the banner reads
+`backends: qmi, mbim, ncm` with only `wwand-qmi` installed, and the rsim
+plugin is November code inside a pre60 daemon. `apk info -W <file>` names
+the owner or says there is none; the 12-02 audit hashed package files only,
+so add that check before the next bump (#1012).
+
+**What the first hour showed.**
+
+- **eIM poll:** `wwand-ipa`'s plugin polled six minutes after the daemon's
+  start (one observation), then after each failure retried later: 10
+  minutes, then 20, then 40 (failures at 14:35, 14:47 and 15:10Z; retries
+  at 14:45, 15:07 and 15:50Z; the next is due an hour after its failure).
+  `connect failed (-68)` is the eIM living on a network the unit
+  has no address on — the old daemon failed the same way at 13:55Z, an
+  hour before the bump. The daemon survives the failed polls; nothing
+  about them is a regression. Through T+335 min the cadence held at one
+  failed run an hour (eight in a row).
+- **The old daemon faults at exit.** Every `wwand restart` or `stop`
+  observed since at least 2026-12-05 logs one kernel line, `sending SIGSEGV
+  to ucode for invalid read access` with the program counter in
+  `libucode.so.20230711`, as the old process tears down. Fourteen in
+  `dmesg`, thirteen of them before the bump; the fourteenth is the bump's
+  own restart. It happens after shutdown, the new process is unaffected,
+  and it predates the bump. Not reproduced in standalone ucode (pending
+  timers, handles, 112K objects of churn, a published ubus object with a
+  request in flight): a reproducer is the open item (#1011), and what an
+  upstream report would need first.
+- **Config warnings:** the modem section carries `startup_delay` and `apn`;
+  pre60's parser reports both as `unknown option … (ignored)` at start.
+  Neither is a modem option in the pre35 source either, so the bump dropped
+  nothing — they are inert options in the unit's own configuration.
 
 ## Rule for every future run
 
