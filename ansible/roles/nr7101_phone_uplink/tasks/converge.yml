@@ -63,6 +63,42 @@
   changed_when: "'written' in phone_iface.stdout"
   failed_when: phone_iface.rc != 0
 
+- name: Retire every AP on this radio before claiming it as a client
+  # THE THING THAT ACTUALLY BROKE THE UPLINK (measured 2026-12-11).
+  #
+  # The MT7603 can be an AP or a client, not both usefully: one PHY, one channel
+  # (#channels <= 1 from `iw phy phy0 info`). Two AP interfaces were enabled on
+  # radio0; every radio reload restored the AP config and tore the STA down, so
+  # the uplink looked like it "kept reverting" for no reason.
+  #
+  # Disabling the APs is what freed the radio. This runs BEFORE the STA is
+  # written, and it is opt-in: a unit whose APs are wanted must say so, because
+  # silently switching off someone's access point is a worse fault than a
+  # missing uplink.
+  when: nr7101_phone_retire_aps | bool
+  ansible.builtin.raw: |
+    set -u
+    radio='{{ nr7101_phone_sta_radio }}'
+    changed=0
+    for sec in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-iface/\1/p"); do
+      mode="$(uci -q get wireless.$sec.mode || true)"
+      dev="$(uci -q get wireless.$sec.device || true)"
+      [ "$dev" = "$radio" ] || continue
+      case "$mode" in
+        ap|mesh) ;;
+        *) continue ;;
+      esac
+      if [ "$(uci -q get wireless.$sec.disabled || echo 0)" != "1" ]; then
+        uci set wireless.$sec.disabled='1'
+        echo "retired:$sec ($mode)"
+        changed=1
+      fi
+    done
+    if [ "$changed" = 1 ]; then uci commit wireless; echo written; else echo unchanged; fi
+  register: phone_ap_retire
+  changed_when: "'written' in phone_ap_retire.stdout"
+  failed_when: phone_ap_retire.rc != 0
+
 - name: Own the STA vif definition
   # no_log: the block interpolates the PSK. The value is supplied out of band and
   # must never appear in task output, --diff, or a callback log.

@@ -2,7 +2,7 @@ SHELL := /bin/bash
 SCRIPTS_DIR := scripts
 SCHEMAS_DIR := schemas
 
-.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests phone-uplink-tests phone-uplink-check
+.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests phone-uplink-tests phone-uplink-check phone-uplink-status phone-uplink-probe phone-uplink-world
 
 help: ## Show this help
 	@echo "Usage: make [target] [ARGS='...']"
@@ -449,6 +449,31 @@ phone-uplink-tests: ## NR7101: hardware-free tests for the phone-hotspot uplink 
 phone-uplink-check: ## NR7101: syntax-check the phone-uplink playbook (no unit touched)
 	@ansible-playbook -i 'localhost,' ansible/playbooks/nr7101-phone-uplink.yml --syntax-check
 ## Usage: make phone-uplink-check
+
+phone-uplink-status: ## NR7101: read the phone-uplink state (read-only)
+	@test -n "$(HOST)" || { echo "Usage: make phone-uplink-status HOST=<unit-ip>"; echo "Refusing to default: a default address is a default unit."; exit 1; }
+	@ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=10 root@$(HOST) '\
+	  echo "link:"; iw dev phy0-sta0 link 2>/dev/null | sed -n "s/.*SSID: /  ssid: /p;s/.*signal: /  signal: /p"; \
+	  echo "address:"; ip -4 addr show dev phy0-sta0 2>/dev/null | sed -n "s/.*inet \([0-9.]*\).*/  \1/p"; \
+	  echo "route:"; ip route show default | sed "s/^/  /"; \
+	  echo "aps_on_radio0:"; for s in $$(uci show wireless | sed -n "s/^wireless\.\([a-z0-9_]*\)=wifi-iface/\1/p"); do \
+	    [ "$$(uci -q get wireless.$$s.mode)" = "ap" ] && [ "$$(uci -q get wireless.$$s.disabled)" != "1" ] && echo "  $$s"; done; true'
+## Usage: make phone-uplink-status HOST=192.0.2.10
+
+phone-uplink-probe: ## NR7101: bounded end-to-end traffic proof through the phone leg (2 packets)
+	@test -n "$(HOST)" || { echo "Usage: make phone-uplink-probe HOST=<unit-ip>"; echo "Refusing to default: a default address is a default unit."; exit 1; }
+	@ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=10 root@$(HOST) '\
+	  ping -I phy0-sta0 -c 2 -W 3 1.1.1.1 2>&1 | tail -2; \
+	  echo "--- dns ---"; nslookup openwrt.org 2>/dev/null | tail -2'
+## Usage: make phone-uplink-probe HOST=192.0.2.10
+
+phone-uplink-world: ## NR7101: report unsatisfiable apk world entries (read-only)
+	@test -n "$(HOST)" || { echo "Usage: make phone-uplink-world HOST=<unit-ip>"; exit 1; }
+	@ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=10 root@$(HOST) '\
+	  missing=""; for n in $$(sed -n "s/^\([^<>~= ][^<>~= ]*\).*/\1/p" /etc/apk/world | sort -u); do \
+	    apk search --quiet --exact "$$n" 2>/dev/null | grep -qx "$$n" || missing="$$missing $$n"; done; \
+	  echo "unsatisfiable:$${missing:- none}"; apk list --installed >/dev/null 2>&1 && echo "apk:ok" || echo "apk:BROKEN"'
+## Usage: make phone-uplink-world HOST=192.0.2.10
 
 # ---- NR7101 bootstrap (from scratch, one command) -------------------------
 #

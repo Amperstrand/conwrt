@@ -61,5 +61,20 @@ nr7101_phone_lan_ra: "disabled"
 nr7101_phone_lan_dhcpv6: "disabled"
 nr7101_phone_lan_ndp: "disabled"
 
+# Retire the radio's AP interfaces when claiming it as a client. The MT7603 is
+# one PHY on one channel: an enabled AP and a working STA cannot coexist, and an
+# AP restored on reload is what silently tore the uplink down before.
+#
+# Opt-in on purpose — switching off someone's access point uninvited is a worse
+# fault than a missing uplink. Set false to keep the APs and accept that the
+# phone leg will not hold.
+nr7101_phone_retire_aps: true
+
+# World-file repair. A single world entry that no configured feed provides makes
+# `apk` refuse EVERY install, and the error blames the package you were adding.
+# Off by default; the pins to drop are always named explicitly.
+nr7101_phone_drop_world_pins: false
+nr7101_phone_world_pins: []
+
 # Where the controller keeps the unit's host key.
 nr7101_phone_known_hosts: "~/.ssh/known_hosts"

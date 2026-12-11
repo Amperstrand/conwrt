@@ -1,0 +1,111 @@
+---
+# Make `apk` usable again by removing world entries no configured feed provides.
+#
+# WHY THIS EXISTS (measured 2026-12-11 on the NR7101):
+#
+#   world[ tollgate-wrt><Q1mfb8vS8y/BuxAzCmHjkf3JZvfjs= ]
+#
+# apk refuses to solve ANY install while a single world entry is unsatisfiable —
+# not just the packages that depend on it. tollgate-wrt was never installed
+# here; the pin was orphaned debris pointing at tollgate-os's own signed
+# package index (v0.3.2), which was never configured as a feed on this unit
+# (`customfeeds.list` empty). The result: every `apk add` failed, including
+# `apk add wwand-rsim`, and the failure blamed the package being installed.
+#
+# This is a real trap for anyone replicating the setup, so it is a role instead
+# of a one-off `sed`.
+#
+# WHAT IT DOES NOT DO: it does not add the missing feed, does not downgrade a
+# package that IS installed, and does not touch entries provided by a
+# configured feed. A pin whose feed is reachable is a legitimate pin.
+
+- name: Read the world file and what the configured feeds can satisfy
+  ansible.builtin.raw: |
+    set -u
+    world=/etc/apk/world
+    [ -f "$world" ] || { echo "no-world-file"; exit 0; }
+    # Names only; the version/checksum suffix is not part of the feed lookup.
+    sed -n 's/^\([^<>~= ][^<>~= ]*\).*/\1/p' "$world" | sort -u
+  register: phone_world_names
+  changed_when: false
+  failed_when: false
+
+- name: Ask apk which of those names it still knows
+  # Guarded for check mode: `raw` is skipped there, so .stdout_lines is undefined
+  # and an unguarded loop dies on it — a confusing failure that looks like a real
+  # apk problem. Skipping is correct; check mode cannot measure the unit.
+  # `apk search` consults the configured indexes only. A name it cannot find is
+  # unsatisfiable, and one such entry is enough to block every install.
+  ansible.builtin.raw: |
+    set -u
+    missing=""
+    for n in {{ phone_world_names.stdout_lines | map('quote') | join(' ') }}; do
+      if ! apk search --quiet --exact "$n" 2>/dev/null | grep -qx "$n"; then
+        missing="$missing $n"
+      fi
+    done
+    echo "missing:${missing:-none}"
+  when: phone_world_names.stdout_lines is defined
+  register: phone_world_missing
+  changed_when: false
+  failed_when: false
+
+- name: Report the unsatisfiable world entries without changing anything
+  ansible.builtin.debug:
+    msg: >-
+      {{ 'not measured (check mode)'
+         if phone_world_missing.stdout is not defined
+         else ('All world entries resolve to a configured feed.'
+               if 'missing:none' in phone_world_missing.stdout
+               else 'Unsatisfiable world entries: ' ~ phone_world_missing.stdout | replace('missing:', '') ~
+                    ' — one of these blocks EVERY apk install. Set nr7101_phone_drop_world_pins=true to remove them.') }}
+
+- name: Refuse to drop pins that the operator has not named
+  # An automated "remove whatever apk cannot find" is how a legitimate pin
+  # disappears because a feed was briefly down. The set is explicit.
+  ansible.builtin.assert:
+    that:
+      - (not (nr7101_phone_drop_world_pins | bool)) or (nr7101_phone_world_pins | length > 0)
+    fail_msg: >-
+      nr7101_phone_drop_world_pins is true but nr7101_phone_world_pins is empty.
+      Name the pins to drop; this role will not guess which entries are debris.
+    quiet: true
+
+- name: Drop the named world entries that no configured feed provides
+  when: nr7101_phone_drop_world_pins | bool
+  ansible.builtin.raw: |
+    set -u
+    world=/etc/apk/world
+    changed=0
+    for n in {{ nr7101_phone_world_pins | map('quote') | join(' ') }}; do
+      # Only if it is actually unsatisfiable AND actually present.
+      if apk search --quiet --exact "$n" 2>/dev/null | grep -qx "$n"; then
+        echo "kept:$n (a configured feed provides it)"
+        continue
+      fi
+      if grep -q "^$n\\([<>~=]\|$\\)" "$world" 2>/dev/null; then
+        cp "$world" "$world.nr7101-phone.$(date +%s)"
+        grep -v "^$n\\([<>~=]\|$\\)" "$world" > "$world.new" && mv "$world.new" "$world"
+        echo "dropped:$n"
+        changed=1
+      fi
+    done
+    if [ "$changed" = 1 ]; then
+      echo written
+    else
+      echo unchanged
+    fi
+  register: phone_world_drop
+  changed_when: "'written' in phone_world_drop.stdout"
+  failed_when: phone_world_drop.rc != 0
+
+- name: Prove apk can solve again, rather than assuming the edit fixed it
+  # The whole point of the change is that `apk` answers. If it still refuses,
+  # the pin was not the cause and the operator must not be told it is fixed.
+  ansible.builtin.raw: |
+    set -u
+    if apk list --installed >/dev/null 2>&1; then echo "apk:ok"; else echo "apk:still-broken"; exit 1; fi
+  when: phone_world_missing.stdout is defined
+  register: phone_apk_solve
+  changed_when: false
+  failed_when: phone_apk_solve.rc != 0
