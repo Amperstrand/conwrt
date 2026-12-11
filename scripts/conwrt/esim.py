@@ -5,7 +5,7 @@ The supported SIM-mode workflow is ``conwrt sim`` plus
 MBIM one-shot flow and for AT-only status reads; it will be removed.
 
 Why deprecated: it switches the modem to MBIM, which is no longer the proven
-APDU transport on the NR7101 (``LPAC_APDU=at`` is), and it used to reset the
+APDU transport on the NR7101 (``LPAC_APDU=at_csim`` is), and it used to reset the
 modem with ``AT+CFUN=1,1``. A modem-only reset is not a host power cycle and
 can strand the wwand bring-up; the supported flows now ask for an explicit
 router power cycle instead.

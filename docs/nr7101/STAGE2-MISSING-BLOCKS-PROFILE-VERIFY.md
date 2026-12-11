@@ -22,6 +22,10 @@ The modem is healthy and fully enumerable (`cdc-wdm0`, `ttyUSB0-3`,
 on this image; attaching the resulting profile does not** — the data stack is
 simply not installed.
 
+The driver named here, `at`, is upstream's demo backend; the rule since
+2026-12-01 is `LPAC_APDU=at_csim`, and a read on either driver proves
+nothing about a download (`docs/NR7101-ESIM-PLAYBOOK.md` §"The driver rule").
+
 ## Why this matters before spending a paid profile
 
 The whole point of the free rehearsal in Stage 4 is to prove
