@@ -165,10 +165,17 @@ while true; do
 \t\t\t\tprintf '%s\\n' "$SECTION" > "$PERSIST_FILE"
 \t\t\tfi
 \t\t\tFAIL_LOG=0
+\t\telif [ -z "$STATE" ]; then
+\t\t\t# A 2xx body with no state is not a signal (a captive-portal
+\t\t\t# page, a broken answer): taking a working lease down needs an
+\t\t\t# explicit answer, so keep the redirect and say so once.
+\t\t\tif [ "$FAIL_LOG" = 0 ]; then
+\t\t\t\tlogger -t tollgate-ingress "lease answer without a state (HTTP $STATUS); keeping last redirect"
+\t\t\t\tFAIL_LOG=1
+\t\t\tfi
 \t\telse
-\t\t\t# Any other 2xx answer is definitive: the control plane was reached,
-\t\t\t# so a state other than active (or no state at all) removes the
-\t\t\t# redirect. Only an outage keeps it.
+\t\t\t# An explicit state other than active is definitive: the control
+\t\t\t# plane was reached and says the lease is no longer active.
 \t\t\tif [ -n "$ACTIVE" ]; then
 \t\t\t\tforget_redirect "$ACTIVE"
 \t\t\tfi

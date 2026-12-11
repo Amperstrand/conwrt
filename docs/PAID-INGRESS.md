@@ -33,7 +33,8 @@ Every poll sorts the answer into one of three outcomes:
 | Answer | Outcome |
 |---|---|
 | 2xx with `state=active` | ensure the redirect (install or update it, reload once) |
-| 2xx with any other state, or a body with no `state` | the control plane answered: remove the managed redirect |
+| 2xx with an explicit state other than `active` | the control plane answered and the lease is no longer active: remove the managed redirect |
+| 2xx with a body that has no `state` | **fail open**: not a signal (it may be a captive-portal page or a broken answer); keep the last applied redirect, one syslog line per outage |
 | HTTP 404 or 410 | the lease is gone: remove the managed redirect, one syslog line |
 | any other HTTP status, a transport error, a timeout | **fail open**: keep the last applied redirect, one syslog line per outage |
 
@@ -111,8 +112,8 @@ alone.
 
 ### Hardware verification (2026-12-09, MT6000)
 
-Live control plane on the LAN (`192.168.50.160:18088`), lease
-`lease-fd9702be0db94442`, public port `18099` → `192.168.50.160:18080`.
+Live control plane on the LAN (`<control-plane-ip>:18088`), lease
+`lease-fd9702be0db94442`, public port `18099` → `<lan-host-ip>:18080`.
 
 The MT6000 reaches the internet through the OMR `vpn` zone, not `wan`, so the
 preset was applied with `src=vpn`, `dest=private`. This exposed and fixed a real
@@ -122,13 +123,13 @@ bug: the agent used to hardcode `src=wan`/`dest=lan`; it now reads `src`,
 ```text
 nft dstnat_vpn:
   meta nfproto ipv4 tcp dport 18099 counter packets 0 bytes 0
-    dnat ip to 192.168.50.160:18080 comment "!fw4: Port-Forward-18099"
+    dnat ip to <lan-host-ip>:18080 comment "!fw4: Port-Forward-18099"
 ```
 
-From the OMR VPS (`10.255.220.7` is the router's tunnel address):
+From the OMR VPS (`<router-tunnel-ip>` is the router's tunnel address):
 
 ```text
-curl http://10.255.220.7:18099/  -> HTTP 200
+curl http://<router-tunnel-ip>:18099/  -> HTTP 200
 counter after: packets 1 bytes 60
 ```
 

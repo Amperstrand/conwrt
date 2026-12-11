@@ -426,19 +426,34 @@ class TestLeaseAgent:
         assert run.log_lines == [f"-t tollgate-ingress lease gone (HTTP {status}); removed redirect {_SECTION}"]
 
     @pytest.mark.parametrize(
-        "body",
-        ['json:{"lease": "lease-abc123"}', "http:200:<html>captive portal</html>", "http:204:"],
+        "body, status",
+        [
+            ('json:{"lease": "lease-abc123"}', "200"),
+            ("http:200:<html>captive portal</html>", "200"),
+            ("http:204:", "204"),
+        ],
         ids=["no-state", "not-json", "empty"],
     )
-    def test_2xx_without_an_active_state_removes_the_redirect(self, tmp_path, body):
-        # The control plane answered, so this is not an outage: only 2xx with
-        # state=active keeps the redirect up.
-        run = _run_agent(tmp_path, [ACTIVE, body], polls=3)
+    def test_2xx_without_a_state_keeps_the_redirect_and_logs_once(self, tmp_path, body, status):
+        # A 2xx body with no state is not a signal (a captive-portal page, a
+        # broken answer): taking a working lease down needs an explicit
+        # answer, so this fails open like an outage and says so once.
+        run = _run_agent(tmp_path, [ACTIVE, body, body], polls=4)
+        assert run.reloads == 1
+        assert run.sections() == {_SECTION: _OPTIONS}
+        assert run.log_lines == [
+            f"-t tollgate-ingress lease answer without a state (HTTP {status}); keeping last redirect"
+        ]
+
+    @pytest.mark.parametrize("state", ["revoked", "expired", "suspended"])
+    def test_2xx_with_an_explicit_non_active_state_removes_the_redirect(self, tmp_path, state):
+        # The control plane was reached and names a state that is not
+        # active: definitive, the redirect comes down.
+        run = _run_agent(tmp_path, [ACTIVE, f'json:{{"state": "{state}"}}'], polls=3)
         assert run.reloads == 2
         assert run.sections() == {}
         assert run.record(run.runtime) is None
         assert run.record(run.mirror) is None
-        assert run.log_lines == []
 
     def test_reboot_then_revoked_removes_the_committed_redirect(self, tmp_path):
         # The ownership record lives in /var/run, which is tmpfs: after a
