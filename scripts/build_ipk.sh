@@ -106,6 +106,12 @@ for skip in validate_models.py generate_matrix.py dlink_sge_sign.py \
             zycast_wire_check.py erx_device_schedule.py; do  # host-only, meaningless on a router
     rm -f "$DATA_DIR/usr/share/conwrt/$skip"
 done
+# conwrt/ package modules that are host-only. asu_preview.py previews an
+# ASU request for the operator's workstation; cli.py imports it tolerantly,
+# so the router CLI still builds its parser without it.
+for skip in asu_preview.py; do
+    rm -f "$DATA_DIR/usr/share/conwrt/conwrt/$skip"
+done
 
 # ── Control file ─────────────────────────────────────────────────────
 # opkg dependencies — matches openwrt-requirements.txt

@@ -45,12 +45,18 @@ ASU_BUILD_URL = f"{ASU_BASE}/api/v1/build"
 ASU_STORE_URL = f"{ASU_BASE}/store"
 LATEST_VERSIONS_URL = f"{ASU_BASE}/json/v1/latest.json"
 
-# ASU rejects bare branch tracks ("Unsupported branch: 24") — resolve via latest.json,
-# fall back to this pinned table when offline.
+# ASU rejects bare branch tracks ("Unsupported branch: 24") — resolve via
+# latest.json; this table is the offline mirror of it (latest.json served
+# ["25.12.6", "24.10.8"] on 2026-12-11). NOT a version policy: models/*.json
+# openwrt.version stays the single source (docs/version-pins-ssot.md).
 _BRANCH_FALLBACK: dict[str, str] = {
     "24": "24.10.8",
-    "25": "25.12.5",
+    "25": "25.12.6",
 }
+
+# Upstream ASU caps `defaults` at 20480 bytes (asu/config.py
+# max_defaults_length; self-hosted may differ). Warn only: the server decides.
+ASU_MAX_DEFAULTS_LENGTH = 20480
 
 POLL_INTERVAL = 10
 POLL_TIMEOUT = 600
@@ -178,12 +184,12 @@ def _fetch_latest_versions() -> list[str]:
     return _latest_versions_cache
 
 
-def resolve_asu_version(version: str) -> str:
+def resolve_asu_version(version: str, *, offline: bool = False) -> str:
     """Resolve a version alias to a concrete ASU-accepted version string.
 
-    Accepts branch tracks ("25", "24.10") and maps them to the newest concrete
-    release from ASU's latest.json ({"latest": ["25.12.5", "24.10.8"]}).
-    Concrete versions ("25.12.5", "SNAPSHOT", "24.10.2-rc1") pass through.
+    Branch tracks ("25", "24.10") map to the newest concrete release in
+    ASU's latest.json; concrete versions pass through. *offline* never
+    touches the network: a track resolves from _BRANCH_FALLBACK instead.
     """
     v = version.strip()
     if not v:
@@ -192,6 +198,17 @@ def resolve_asu_version(version: str) -> str:
         return "SNAPSHOT"
     base = v.split("-")[0]
     if "-" in v or len(base.split(".")) >= 3:
+        return v
+    if offline:
+        # Same prefix rule as the live lookup ("24.10" resolves like "24").
+        wanted = base.split(".")
+        for fallback in dict.fromkeys(_BRANCH_FALLBACK.values()):
+            if fallback.split("-")[0].split(".")[: len(wanted)] == wanted:
+                logger.warning(
+                    "%s not consulted (offline) — using pinned fallback %s -> %s",
+                    LATEST_VERSIONS_URL, v, fallback,
+                )
+                return fallback
         return v
     for candidate in _fetch_latest_versions():
         candidate_base = candidate.split("-")[0]
@@ -207,12 +224,56 @@ def resolve_asu_version(version: str) -> str:
     return v
 
 
+def version_source(requested: str, resolved: str, *, offline: bool = False) -> str:
+    """Where *resolved* came from: explicit | alias (SNAPSHOT) | asu-latest
+    | pinned-fallback (track resolved offline, or latest.json unreachable
+    live) | unresolved (a bare track ASU rejects)."""
+    req = requested.strip()
+    if req.upper() == "SNAPSHOT":
+        return "alias"
+    if resolved == requested:
+        base = req.split("-")[0]
+        if req and "-" not in req and len(base.split(".")) < 3:
+            return "unresolved"
+        return "explicit"
+    if offline:
+        return "pinned-fallback"
+    # Only a version latest.json listed came from ASU (cached; no connection).
+    return "asu-latest" if resolved in _fetch_latest_versions() else "pinned-fallback"
+
+
+def _resolve_packages(
+    plan: Any,
+    cfg: Any,
+    packages_str: Optional[str],
+    netconsole_target: Optional[str],
+) -> Optional[list[str]]:
+    """The exact `packages` list ASU gets — ONE definition for dry-run and
+    live (the dry-run used to drop kmod-netconsole). None = key omitted."""
+    extras = list(cfg.extra_packages)
+    if packages_str:
+        extras += [p.strip() for p in packages_str.split(",") if p.strip()]
+    if netconsole_target:
+        extras.append("kmod-netconsole")
+    combined = list(dict.fromkeys(plan.all_packages() + extras))
+    remove = plan.all_packages_remove()
+    if remove:
+        combined = [p for p in combined if p not in remove]
+    return combined or None
+
+
 def cmd_request(args: argparse.Namespace) -> int:
     profile: str = args.profile
     requested_version: str = args.version
-    version = resolve_asu_version(requested_version)
+    offline: bool = bool(getattr(args, "offline", False))
+    dry_run: bool = bool(getattr(args, "dry_run", False))
+    if offline and not dry_run:
+        logger.error("--offline only applies to --dry-run: a real build request has to reach ASU")
+        return 2
+    version = resolve_asu_version(requested_version, offline=offline)
     if version != requested_version:
-        logger.info("version %s resolves to %s", requested_version, version)
+        logger.info("version %s resolves to %s (%s)", requested_version, version,
+                    version_source(requested_version, version, offline=offline))
     target: Optional[str] = args.target
     packages_str: Optional[str] = args.packages
     ssh_key_path: Optional[str] = args.ssh_key
@@ -312,73 +373,13 @@ uci commit system
 """
         logger.info("remote log streaming baked: logd -> %s:514 (kernel+userspace)", netconsole_target)
 
-    if getattr(args, "dry_run", False):
-        print_plan(plan)
-        print()
-        extras = list(cfg.extra_packages)
-        if packages_str:
-            extras += [p.strip() for p in packages_str.split(",") if p.strip()]
-
-        packages_to_send = list(dict.fromkeys(plan.all_packages() + extras))
-        remove = plan.all_packages_remove()
-        for r in remove:
-            if r in packages_to_send:
-                packages_to_send.remove(r)
-        print("ASU build request (dry run):")
-        print(json.dumps({
-            "distro": "openwrt",
-            "version": version,
-            "target": target,
-            "profile": asu_profile,
-            "packages": packages_to_send or None,
-            "defaults_lines": len(defaults_script.splitlines()) if defaults_script else 0,
-        }, indent=2))
-        if defaults_script:
-            print()
-            print("--- defaults script ---")
-            print(defaults_script)
-        cache_key = _compute_cache_key(
-            "openwrt", version, target, asu_profile, packages_to_send or None, defaults_script,
-        )
-        print(f"\ncache_key={cache_key}")
-        return 0
-
-    if defaults_script:
-        logger.info(
-            "defaults script: %d lines%s",
-            len(defaults_script.splitlines()),
-            " (includes SSH key)" if ssh_key_cleaned else "",
-        )
-
-    packages_to_send: Optional[list[str]] = None
-    extras = list(cfg.extra_packages)
-    if packages_str:
-        extras += [p.strip() for p in packages_str.split(",") if p.strip()]
-    if netconsole_target:
-        extras.append("kmod-netconsole")
-    combined = list(dict.fromkeys(plan.all_packages() + extras))
-    remove = plan.all_packages_remove()
-    if remove:
-        combined = [p for p in combined if p not in remove]
-    if combined:
-        packages_to_send = combined
-        logger.info("extra packages (%d): %s", len(packages_to_send), packages_to_send)
-
-    cache_key = _compute_cache_key(
-        "openwrt",
-        version,
-        target,
-        asu_profile,
-        packages_to_send,
-        defaults_script,
-    )
-
-    cached = _find_cached_firmware(asu_profile, cache_key)
-    if cached:
-        logger.info("firmware already cached at %s (cache key=%s)", cached, cache_key[:12])
-        print(str(cached))
-        return 0
-
+    # One wire payload + cache key for dry-run AND live.
+    packages_to_send: Optional[list[str]] = _resolve_packages(
+        plan, cfg, packages_str, netconsole_target)
+    defaults_bytes = len(defaults_script.encode()) if defaults_script else 0
+    if defaults_bytes > ASU_MAX_DEFAULTS_LENGTH:
+        logger.warning("defaults script is %d bytes; ASU rejects more than %d",
+                       defaults_bytes, ASU_MAX_DEFAULTS_LENGTH)
     build_request: dict[str, Any] = {
         "distro": "openwrt",
         "version": version,
@@ -389,6 +390,68 @@ uci commit system
         build_request["packages"] = packages_to_send
     if defaults_script:
         build_request["defaults"] = defaults_script
+    cache_key = _compute_cache_key(
+        "openwrt", version, target, asu_profile, packages_to_send, defaults_script,
+    )
+    # The caller selects the image inside THIS build dir (conwrt/firmware.py).
+    args.asu_cache_key = cache_key
+
+    if dry_run:
+        print_plan(plan)
+        print()
+        cached = _find_cached_firmware(asu_profile, cache_key)
+        # Structured twin of the text below, for conwrt asu-preview: still
+        # ONE place that builds the request.
+        summary: dict[str, Any] = {
+            "endpoint": ASU_BUILD_URL,
+            "request": build_request,
+            "requested_version": requested_version,
+            "version_source": version_source(
+                requested_version, version, offline=offline),
+            "defaults_lines": len(defaults_script.splitlines()) if defaults_script else 0,
+            "defaults_bytes": defaults_bytes,
+            "defaults_sha256": hashlib.sha256(defaults_script.encode()).hexdigest()
+            if defaults_script else "",
+            "cache_key": cache_key,
+            "cache_dir": str(IMAGES_DIR / asu_profile / cache_key),
+            "cached": str(cached) if cached else None,
+            # A password drawn per flash => a new key every time: never cached.
+            "cache_key_deterministic": not bool(getattr(args, "password_is_random", False)),
+            "plan": plan,
+        }
+        args.dry_run_summary = summary
+        print("ASU build request (dry run):")
+        print(json.dumps({
+            **build_request,
+            "defaults_lines": summary["defaults_lines"],
+            "version_source": summary["version_source"],
+        }, indent=2))
+        if defaults_script:
+            print()
+            print("--- defaults script ---")
+            print(defaults_script)
+        print(f"\ncache_key={cache_key}")
+        if cached:
+            print(f"cached=yes — a verified build exists at {cached}; the live path "
+                  "would NOT contact ASU")
+        else:
+            print("cached=no — the live path would POST this build to ASU")
+        return 0
+
+    if defaults_script:
+        logger.info(
+            "defaults script: %d lines%s",
+            len(defaults_script.splitlines()),
+            " (includes SSH key)" if ssh_key_cleaned else "",
+        )
+    if packages_to_send:
+        logger.info("extra packages (%d): %s", len(packages_to_send), packages_to_send)
+
+    cached = _find_cached_firmware(asu_profile, cache_key)
+    if cached:
+        logger.info("firmware already cached at %s (cache key=%s)", cached, cache_key[:12])
+        print(str(cached))
+        return 0
 
     logger.info("submitting build request to ASU...")
     try:
@@ -783,7 +846,8 @@ def main() -> int:
     )
     p_request.add_argument(
         "--version", default="25",
-        help="OpenWrt version (default: 25.12.4)",
+        help="OpenWrt version: a branch track (default: '25', resolved to the newest "
+             "25.12.x via ASU's latest.json) or a concrete release (25.12.6, SNAPSHOT)",
     )
     p_request.add_argument(
         "--target", default=None,
@@ -826,6 +890,11 @@ def main() -> int:
     p_request.add_argument(
         "--dry-run", action="store_true",
         help="Print ASU payload and defaults script without submitting a build",
+    )
+    p_request.add_argument(
+        "--offline", action="store_true",
+        help="Never touch the network (dry-run only): branch tracks resolve from "
+             "the pinned fallback table instead of ASU's latest.json",
     )
     p_request.set_defaults(func=cmd_request)
 

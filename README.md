@@ -44,6 +44,7 @@ Other entry points:
 | `conwrt auto` | Deep 5-phase detection (passive listen, LLDP, DHCP, ARP, probing) with menu |
 | `python3 scripts/conwrt_tui.py` | Interactive discovery TUI (preview/dry-run by design) |
 | `conwrt flash --model-id ID --request-image` | Direct flash of a known model |
+| `conwrt asu-preview --model-id ID` | Offline: the ASU build `--request-image` would request — POST body, defaults script, cache key, first-boot steps; no network (docs/FAST-TEST-IMAGES.md) |
 
 Dark or just-flashed unit (the detection-and-recovery first moves, in order — see docs/DETECTION-RECOVERY-TOOLING.md):
 

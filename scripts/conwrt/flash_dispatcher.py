@@ -113,6 +113,7 @@ from conwrt.infrastructure import (
 
 from conwrt.firmware import (
     _request_custom_image,
+    resolve_request_auth,
 )
 
 from conwrt.image_source import fetch_image as _fetch_image
@@ -766,28 +767,19 @@ def cmd_flash(args: argparse.Namespace) -> int:
 
     if args.request_image:
         cfg = _load_config()
-        password = args.password
-        if not args.no_password and not args.password:
-            if cfg.password_is_key_only:
-                password = None
-                password_set = False
-                auth_type = "key-only"
-            elif cfg.password_is_random:
-                generated_password = _generate_random_password()
-                _say_fn("Random password generated. Check the console.")
-                password = generated_password
-                password_set = True
-                auth_type = "key-and-password"
-            elif cfg.password_literal:
-                password = cfg.password_literal
-                password_set = True
-                auth_type = "key-and-password"
-        elif args.password:
-            password_set = True
-            auth_type = "key-and-password"
-        elif args.no_password:
-            password_set = False
-            auth_type = "key-only"
+        # Same decision table the offline preview renders (conwrt asu-preview).
+        auth = resolve_request_auth(
+            password_flag=args.password,
+            no_password=args.no_password,
+            cfg=cfg,
+            random_password_fn=_generate_random_password,
+        )
+        password = auth.password
+        password_set = auth.password_set
+        auth_type = auth.auth_type
+        generated_password = auth.generated_password
+        if generated_password:
+            _say_fn("Random password generated. Check the console.")
 
         wan_ssh_enabled = args.wan_ssh or cfg.wan_ssh
 
@@ -807,6 +799,7 @@ def cmd_flash(args: argparse.Namespace) -> int:
             wan_ssh=wan_ssh_enabled,
             flash_method=effective_flash_method,
             say_fn=_say_fn,
+            password_is_random=bool(generated_password),
         )
         if not image_path:
             print("ERROR: Failed to obtain firmware image.", file=sys.stderr)

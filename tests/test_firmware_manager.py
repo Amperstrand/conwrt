@@ -150,7 +150,7 @@ class TestResolveAsuVersion:
 
     def test_unknown_track_uses_pinned_fallback(self, monkeypatch):
         self._set_latest(monkeypatch, [])
-        assert fm.resolve_asu_version("25") == "25.12.5"
+        assert fm.resolve_asu_version("25") == "25.12.6"
         assert fm.resolve_asu_version("24") == "24.10.8"
 
     def test_unknown_track_no_fallback_passthrough(self, monkeypatch):
