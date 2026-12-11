@@ -290,7 +290,7 @@ These approaches might eliminate the cable move for Batch 2 devices — none hav
 - Stock IP: 192.168.72.1 (on port FURTHEST from power — reversed from devices 1-2!)
 - Flash method: stock-ssh-mtd (curl SSH enable, no wizard)
 - OpenWrt: 24.10.4 r28959-29397011cc
-- Backups: `backups/asus-lyra-map-ac2200-mac-2c-fd-a1-12-f3-19-fw-384/`
+- Backups: `backups/asus-lyra-map-ac2200-mac-2c-fd-a1-<tail-1>-fw-384/`
 - Inventory: `data/inventory-asus-lyra-map-ac2200-003.json`
 
 ### Lessons learned (Device 3)
@@ -329,7 +329,7 @@ These approaches might eliminate the cable move for Batch 2 devices — none hav
 - Flash method: stock-ssh-mtd (curl SSH enable, no wizard)
 - OpenWrt: 24.10.4 r28959-29397011cc
 - Erase size: 0x1f000 (same as Device 3, different from Devices 1-2 at 0x20000)
-- Backups: `backups/asus-lyra-map-ac2200-mac-2c-fd-a1-12-f4-99-fw-384/`
+- Backups: `backups/asus-lyra-map-ac2200-mac-2c-fd-a1-<tail-2>-fw-384/`
 - Inventory: `data/inventory-asus-lyra-map-ac2200-004.json`
 
 ### Lessons learned (Device 4)

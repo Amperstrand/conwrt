@@ -16,6 +16,11 @@
 | A host (Linux/Mac/Windows) or the bench switch | **Option 2: split transport** | APDU on-router, HTTP relayed — the production-proven shape |
 | Nobody | you're stuck — get internet to something first (WiFi-STA is the fastest hack) | — |
 
+> **2026-12-06 — if the unit runs wwand, read this first.** Options 1 and
+> 2 assume lpac talks to the card itself. On a wwand unit the daemon owns
+> the card, and neither applies as written: see *Option 5*, last in "The
+> options in detail".
+
 ## The options in detail
 
 ### Option 1: Full on-router (at_csim + on-router HTTPS)
@@ -91,6 +96,65 @@ Host pcscd ← ifd-modemifd ← ssh:// ← router busybox relay ← AT tty
   removed from bench docs 2026-11-20 (structural byte-theft class).
   Kept in the playbook as a historical section for 24.10.x units.
 
+### Option 5: the daemon owns the card (wwand units — added 2026-12-06)
+
+```
+SM-DP+ ← HTTPS ← lpac (a child of the wwand daemon, LPAC_HTTP=curl)
+                      ⇅  JSON APDU frames on stdin/stdout (LPAC_APDU=stdio)
+                  wwand → its own card session on the modem → ISD-R
+          ↑ ubus `modem_esim` ← `wwandctl esim …`
+```
+
+- **When**: the unit runs [wwand](https://github.com/ddimension/wwand)
+  with its `wwand-esim` package (the Amperstrand production NR7101 does
+  — `docs/nr7101/PINNED-STACK.md`)
+- **Why options 1 and 2 do not apply there**: both put lpac's AT APDU
+  backend (`AT+CSIM` on the modem's AT tty) on a modem the daemon
+  already owns. Beside the running daemon that second path was
+  read-only and unreliable on our bench, and the conwrt gates refuse it
+  by design (`qmi_owners` / `at_owners` answer `held`)
+- **Router needs**: wwand + `wwand-esim` + an lpac at `/usr/bin/lpac`;
+  internet, for the SM-DP+ leg
+- **Host needs**: nothing (you ssh in and run `wwandctl esim …`)
+- **What it is** (wwand `96360d5c`, `src-ucode/esim_bridge.uc`): the
+  bridge starts lpac with `LPAC_APDU=stdio LPAC_HTTP=curl` and answers
+  every APDU request from the daemon's own card session — no second
+  process on the ISD-R. `wwandctl esim [modem]` takes `profiles`, `eid`,
+  `info`, `backend`, `enable`, `disable`, `delete <iccid>`, `download
+  <activation_code> [confirmation_code] [--no-notify]`,
+  `download-status`, `notifications`, `notify`, `discovery`
+- **Pros**: one owner of the card. A download acks the install to the
+  SM-DP+ by default (skipped with `--no-notify`). With the fork's lpac
+  the SM-DP+ certificate is verified (the TLS paragraph in
+  PINNED-STACK). The APDU leg is lpac's `stdio` backend, which has no
+  announced end date — the AT backend that options 1 and 2 ride on is
+  "planned for REMOVAL in 3.0" in lpac's own docs
+  (estkme-group/lpac#479; #472 asks whether it stays)
+- **Cons**: the chicken-and-egg is **not** solved. The bridge fixes
+  `LPAC_HTTP=curl` on lpac's command line, so the HTTPS leg cannot be
+  relayed to a host through the bridge: the router needs internet from
+  something else first (another profile with data, the other SIM slot,
+  WiFi-STA = option 3). And you are on wwand's release schedule
+- **Delete is not release**: `wwandctl esim delete` runs `profile
+  delete` and returns. It does **not** send the delete notification the
+  card queued, and an undelivered one can leave the provider's download
+  code closed (Amperstrand/lpac#20). `wwandctl esim notify` afterwards
+  sends every pending notice (`notification process -a`) but removes
+  none from the card — "still listed" then does not mean "not
+  delivered". For a delivery you must *know*, the ubus `notify` op
+  takes a `seq`: `notification process -r <seq>`, removed only once
+  the SM-DP+ acknowledged it. The `wwand-esim-transfer` plugin
+  (`wwandctl transfer release <iccid>`; not installed on our unit)
+  does the whole of it — disable, delete, deliver the notice until the
+  SM-DP+ acknowledges, persisted across restarts, retried on every new
+  data session and every 5 min — and its README (state of 2026-11-21)
+  still marks the release "host-tested; not yet run on hardware with a
+  real deletion"
+- **Tested**: ✅ reads on hardware (2026-12-06, wwand pre60:
+  `wwandctl esim profiles` and `wwandctl esim notifications`, both
+  `code=0`). **No write through the bridge is recorded on our side** —
+  not a download, not a delete, not a notify
+
 ## Host-OS matrix (for option 2 — the split transport)
 
 | Host OS | Relay works? | Notes |
@@ -116,8 +180,18 @@ Host pcscd ← ifd-modemifd ← ssh:// ← router busybox relay ← AT tty
 
 1. Flash the router (ZERO-TO-DATA Stages 1-2)
 2. Side-load the toolchain: `conwrt esim-bundle --artifact <tarball>`
-   (--push does it for you)
+   (--push does it for you). It refuses a bundle whose libraries do not
+   all resolve inside the tarball — every release before converge r3 fails
+   that check — and with `--push` it proves each driver loads on the unit
+   before it calls the install done.
 3. Verify card state (Gate 0): `lpac chip info` + `profile list`
 4. Free rehearsal: the Speedtest test profile through the split transport
    (`relay.py 'profile download -a LPA:1$rsp.truphone.com$QRF-SPEEDTEST'`)
 5. Paid profile (owner-gated): $0.99 nadanada or silent.link
+
+> **2026-12-06, for a unit that runs wwand**: steps 3–5 change. The card
+> is reached through the daemon, not through lpac's AT backend: reads are
+> `wwandctl esim profiles` / `wwandctl esim notifications`; a download is
+> `wwandctl esim download '<activation code>'` and needs the router to
+> have internet already; a delete must be followed by its notification
+> (Option 5, "Delete is not release").

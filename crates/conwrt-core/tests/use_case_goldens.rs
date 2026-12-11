@@ -36,7 +36,7 @@
 //! print(r["ssh-hardening"].build_configure({}))
 //! print(r["travelmate"].build_configure({}))
 //! print(r["adguard"].build_configure({}))
-//! print(r["mesh11sd"].build_configure({"mesh_id": "testmesh"}))
+//! print(r["mesh11sd"].build_configure({"mesh_id": "testmesh", "key": "meshpass123"}))
 //! print(r["rescue-watchdog"].build_configure({"target": "192.168.105.10"}))
 //! print(r["mwan3"].build_configure({}))
 //! print(r["pbr"].build_configure({}))
@@ -138,12 +138,12 @@ use conwrt_core::plan::{
     AdguardProfile, ApNostrIdProfile, AutoSqmProfile, ConfigurationWizzardProfile, DdnsProfile,
     DohProfile, FipsBluetoothRfcommProfile, GuestWifiProfile, IotProfile, Ipv6WanProfile,
     Mesh11sdProfile, MptcpBondingProfile, Mwan3Profile, NodnsProfile, OpenClashProfile,
-    OpenPerfClientProfile, OpenPerfServerProfile, PbrProfile, Profile, RescueWatchdogProfile,
-    SqmProfile, SshHardeningProfile, SslProfile, TetherProfile, TetherVariant, TollgateProfile,
-    TollgateSecurityProfile, TravelmateProfile, VpnIvpnProfile, VpnMullvadProfile, VpnNodeProfile,
-    VpnNordvpnIke2Profile, VpnNordvpnOpenvpnProfile, VpnNordvpnProfile, VpnOpenvpnProfile,
-    VpnPiaOpenvpnProfile, VpnPiaProfile, VpnSurfsharkProfile, WireguardClientProfile,
-    WireguardServerProfile, plan_profile, render_shell,
+    OpenPerfClientProfile, OpenPerfServerProfile, PbrProfile, Profile, RadiusNasProfile,
+    RescueWatchdogProfile, SqmProfile, SshHardeningProfile, SslProfile, TetherProfile,
+    TetherVariant, TollgateProfile, TollgateSecurityProfile, TravelmateProfile, VpnIvpnProfile,
+    VpnMullvadProfile, VpnNodeProfile, VpnNordvpnIke2Profile, VpnNordvpnOpenvpnProfile,
+    VpnNordvpnProfile, VpnOpenvpnProfile, VpnPiaOpenvpnProfile, VpnPiaProfile, VpnSurfsharkProfile,
+    WireguardClientProfile, WireguardServerProfile, plan_profile, render_shell,
 };
 use conwrt_core::state::DeviceState;
 use conwrt_types::DeviceModel;
@@ -217,7 +217,12 @@ fn command_lines(script: &str) -> Vec<String> {
 }
 
 fn assert_plan_matches_golden(profile: Profile, golden: &str) {
-    let model = model_with_capabilities(profile.requires().first().map(|cap| vec![(*cap).into()]));
+    // Supply ALL declared capabilities, not just the first. A profile that needs
+    // two (e.g. ethernet + wifi) otherwise fails to plan with
+    // "lacks required capability", which reads as a profile bug rather than a
+    // harness one. model_with_capabilities already accepts a list.
+    let needs: Vec<String> = profile.requires().iter().map(|c| (*c).into()).collect();
+    let model = model_with_capabilities(if needs.is_empty() { None } else { Some(needs) });
     let plan = plan_profile(&DeviceState::OpenWrt, &model, &profile)
         .unwrap_or_else(|e| panic!("plan must build: {e}"));
     let rendered = render_shell(&plan);
@@ -402,9 +407,13 @@ fn adguard_matches_1x_golden() {
 
 #[test]
 fn mesh11sd_matches_1x_golden() {
+    // The pure-default preset needs a key: encryption=1 is a SAE gate
+    // (mesh11sd drops keys under 8 characters, leaving a gate that
+    // cannot come up).
     assert_plan_matches_golden(
         Profile::Mesh11sd(Mesh11sdProfile {
             mesh_id: "testmesh".into(),
+            key: "meshpass123".into(),
             ..Mesh11sdProfile::default()
         }),
         include_str!("goldens/mesh11sd.sh"),
@@ -549,6 +558,48 @@ fn ap_nostr_id_matches_1x_golden() {
 }
 
 #[test]
+fn radius_nas_wpa2_only_validation() {
+    let mut profile = RadiusNasProfile {
+        auth_server: "radius.example.com".into(),
+        auth_secret: "GOLDENplaceholder0123456789abc".into(),
+        ..RadiusNasProfile::default()
+    };
+    assert_eq!(profile.effective_encryption(), "wpa2+ccmp");
+    assert!(profile.validate().is_ok());
+    profile.encryption = "wpa2+ccmp".into();
+    assert!(profile.validate().is_ok());
+    for mode in [
+        "wpa3",
+        "wpa3+ccmp",
+        "wpa3-ccmp",
+        "wpa3-mixed+ccmp",
+        "wpa2-mixed+ccmp",
+        "none",
+        "psk2",
+    ] {
+        profile.encryption = mode.into();
+        assert!(profile.validate().is_err(), "must reject {mode}");
+    }
+}
+
+#[test]
+fn radius_nas_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::RadiusNas(RadiusNasProfile {
+            auth_server: "radius.example.com".into(),
+            auth_port: "1812".into(),
+            auth_secret: "GOLDENplaceholder0123456789abc".into(),
+            acct_server: "radius.example.com".into(),
+            acct_port: "1813".into(),
+            acct_secret: "GOLDENplaceholder0123456789abc".into(),
+            encryption: String::new(),
+            nas_identifier: String::new(),
+        }),
+        include_str!("goldens/radius-nas.sh"),
+    );
+}
+
+#[test]
 fn tollgate_matches_1x_golden() {
     assert_plan_matches_golden(
         Profile::Tollgate(TollgateProfile {
@@ -572,6 +623,109 @@ fn tollgate_security_matches_1x_golden() {
     assert_plan_matches_golden(
         Profile::TollgateSecurity(TollgateSecurityProfile),
         include_str!("goldens/tollgate-security.sh"),
+    );
+}
+
+/// A shared secret is pasted into a single-quoted shell string, so a quote in it
+/// closes the value and the remainder runs as shell on the router.
+///
+/// The Python builder rejects such input (`radius_nas.py:82`). The Rust planner
+/// carries the same charset gate (`profiles.rs:1312`) but had no test proving it,
+/// so a refactor could drop it silently — the golden only exercises happy-path
+/// values, which never contain a quote.
+///
+/// This pins the rejection on the Rust side, so the two implementations agree on
+/// the failure case as well as the success case.
+#[test]
+fn radius_nas_rejects_shell_unsafe_secret() {
+    let bad = RadiusNasProfile {
+        auth_server: "radius.example.com".into(),
+        auth_port: "1812".into(),
+        auth_secret: "abc';touch /tmp/pwned;#".into(),
+        acct_server: "radius.example.com".into(),
+        acct_port: "1813".into(),
+        acct_secret: "GOLDENplaceholder0123456789abc".into(),
+        encryption: String::new(),
+        nas_identifier: String::new(),
+    };
+    let err = bad
+        .validate()
+        .expect_err("a secret containing a quote must be rejected, not escaped");
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("unsafe in a shell string"),
+        "rejection must say why; got: {msg}"
+    );
+}
+
+/// generate_site.py renders every flow with `{{name}}` tokens and substitutes
+/// them in the browser, so the preview path has to accept a whole-value
+/// placeholder on this side too -- otherwise the site bundle renders a script
+/// the CLI would refuse. Only whole: an embedded token still fails the gate.
+#[test]
+fn radius_nas_whole_value_placeholders_are_accepted_like_1x() {
+    let preview = RadiusNasProfile {
+        auth_server: "{{auth_server}}".into(),
+        auth_secret: "{{auth_secret}}".into(),
+        acct_server: "{{acct_server}}".into(),
+        acct_secret: "{{acct_secret}}".into(),
+        nas_identifier: "{{nas_identifier}}".into(),
+        ..RadiusNasProfile::default()
+    };
+    assert!(preview.validate().is_ok(), "{:?}", preview.validate());
+    for embedded in ["{{x}};reboot", "a'{{x}}", "{{x}}y", "{{}}"] {
+        let bad = RadiusNasProfile {
+            auth_server: embedded.into(),
+            acct_secret: embedded.into(),
+            nas_identifier: embedded.into(),
+            ..preview.clone()
+        };
+        assert!(bad.validate().is_err(), "must reject {embedded}");
+    }
+}
+
+/// 1.x `_SECRET_RE` is `{8,128}`; pin the same bounds so the two sides accept
+/// the same secrets (the 1.x test file bounds them, this side did not).
+#[test]
+fn radius_nas_secret_length_is_bounded_like_1x() {
+    let with = |secret: String| RadiusNasProfile {
+        auth_server: "radius.example.com".into(),
+        auth_secret: secret,
+        ..RadiusNasProfile::default()
+    };
+    assert!(with("abcdefgh".into()).validate().is_ok());
+    assert!(
+        with("abcdefg".into()).validate().is_err(),
+        "below the 1.x minimum"
+    );
+    assert!(with("a".repeat(128)).validate().is_ok());
+    assert!(
+        with("a".repeat(129)).validate().is_err(),
+        "above the 1.x maximum"
+    );
+}
+
+/// The verification must not pass on a device with no AP-mode wifi-iface:
+/// `for` over an empty list succeeds, so the check counts and prints its
+/// sentinel only after verifying at least one section. (The shell behaviour is
+/// exercised by tests/test_radius_nas_input_gates.py against a fake uci.)
+#[test]
+fn radius_nas_verification_fails_on_zero_ap_sections() {
+    let profile = Profile::RadiusNas(RadiusNasProfile {
+        auth_server: "radius.example.com".into(),
+        auth_secret: "GOLDENplaceholder0123456789abc".into(),
+        ..RadiusNasProfile::default()
+    });
+    let model = model_with_capabilities(profile.requires().first().map(|cap| vec![(*cap).into()]));
+    let plan = plan_profile(&DeviceState::OpenWrt, &model, &profile).expect("plan must build");
+    let check = &plan.verification[0];
+    assert_eq!(check.expect_contains, "yes");
+    assert!(
+        check
+            .command
+            .contains("_n=$((_n+1)); done; [ \"$_n\" -gt 0 ] && echo yes"),
+        "verification must gate its sentinel on a non-zero AP count; got: {}",
+        check.command
     );
 }
 
@@ -757,4 +911,31 @@ fn sqm_and_doh_renders_unchanged_shape() {
     assert!(script.contains(
         "uci set https-dns-proxy.main.resolver_url='https://cloudflare-dns.com/dns-query'"
     ));
+}
+
+/// Pin the harness fix directly.
+///
+/// `assert_plan_matches_golden` used to forward only `profile.requires().first()`
+/// as the model's capability. No profile in this tree requires more than one, so
+/// the golden sweep cannot catch a regression here - the mutation survives it.
+/// This test therefore exercises the helper with a genuinely multi-capability
+/// list, which is the only construction that fails if the helper reverts to
+/// forwarding a single tag.
+#[test]
+fn harness_forwards_every_capability_it_is_given() {
+    let wanted = vec!["ethernet".to_string(), "wifi".to_string()];
+    let model = model_with_capabilities(Some(wanted.clone()));
+    let declared = model.capabilities.as_deref().unwrap_or(&[]);
+
+    assert_eq!(
+        declared.len(),
+        wanted.len(),
+        "helper dropped capabilities: got {declared:?}, wanted {wanted:?}"
+    );
+    for cap in &wanted {
+        assert!(
+            declared.iter().any(|c| c == cap),
+            "helper lost capability {cap:?}; got {declared:?}"
+        );
+    }
 }

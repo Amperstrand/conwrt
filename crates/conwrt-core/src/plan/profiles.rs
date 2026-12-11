@@ -516,6 +516,21 @@ pub(super) fn is_ipv4(s: &str) -> bool {
         })
 }
 
+/// A whole-value site-bundle placeholder, e.g. `{{auth_secret}}` (1.x
+/// `_WHOLE_PLACEHOLDER_RE` parity). generate_site.py renders every flow with
+/// `{{name}}` tokens and the browser substitutes them, so the preview path has
+/// to accept one -- and ONLY whole: `{{x}};reboot` must still fail the charset
+/// gates, which is why this is a separate predicate and not a filter character.
+pub(super) fn whole_placeholder(s: &str) -> bool {
+    if !(s.starts_with("{{") && s.ends_with("}}")) || s.len() < 5 {
+        return false;
+    }
+    let body = &s[2..s.len() - 2];
+    let mut chars = body.chars();
+    matches!(chars.next(), Some(f) if f.is_ascii_alphabetic() || f == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// Hostname-or-IPv4 check (1.x `shell_safe::validate_host` parity).
 pub(super) fn valid_host(s: &str) -> bool {
     if s.is_empty() || s.len() > 253 {
@@ -799,52 +814,169 @@ impl Default for AdguardProfile {
     }
 }
 
-/// Automated 802.11s mesh networking — port of the tested 1.x
-/// `mesh11sd` preset (`scripts/use_cases/mesh11sd.py`). The plan swaps
-/// wpad-basic for full wpad (verbatim 1.x shell, opkg-era commands
-/// kept for parity — they no-op on apk systems), then shapes the
-/// daemon's `setup` section. Option order matters for byte parity:
-/// `mesh_gate_key` lands BETWEEN `mesh_gate_encryption` and
-/// `auto_config` (1.x dict insertion order).
+/// Automated 802.11s mesh networking via the mesh11sd daemon — port of
+/// `scripts/use_cases/mesh11sd.py`, written against OpenWrt 25.12.x /
+/// mesh11sd 7.3.x and verified on a WS-AP3915i (single node): the
+/// daemon reads `mesh11sd.setup` when it starts, so every option is
+/// committed before it is restarted, and a portal keeps
+/// `network.lan.ipaddr`. Option order matters for byte parity (the
+/// Python dict insertion order).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mesh11sdProfile {
-    /// Unique mesh network ID, required — must match on all nodes
-    /// (1.x required-param gate).
+    /// Unique mesh network ID, required — must match on all nodes.
     pub mesh_id: String,
-    /// Base SSID for the mesh gate AP (1.x default `MeshNet`).
-    /// WiFi uplink SSID (required for kind=wifi).
+    /// SAE key of the mesh backhaul itself (empty = derived from mesh_id).
+    pub mesh_key: String,
+    /// Base SSID for the mesh gate AP (default `MeshNet`; at most 30
+    /// bytes, 22 with the per-gate suffix enabled).
     pub ssid: String,
-    /// Mesh gate encryption: `0`=none, `1`=wpa3, `2`=wpa2, `3`=mixed
-    /// (1.x default `1`; kept a string for parity).
-    /// none | psk2 | sae | sae-mixed (1.x `_WIFI_ENCRYPTIONS`).
+    /// Mesh gate encryption: `0`=none, `1`=WPA3 (sae), `2`=WPA2+WPA3
+    /// mixed, `3`=WPA2 (psk2), `4`=OWE.
     pub encryption: String,
-    /// WiFi key for the mesh gate AP (empty = none).
-    /// WiFi PSK (required unless encryption=none).
+    /// WiFi key for the mesh gate AP: 8-63 characters, required for
+    /// encryption 1/2/3, unused for 0/4.
     pub key: String,
-    /// Auto-config mode: `0`=disabled, `1`=auto, `2`=auto+commit
-    /// (1.x default `0`).
+    /// Auto-config mode: `0`=off, `1`=mesh11sd configures mesh and gates,
+    /// `2`=configure and commit all.
     pub auto_config: String,
+    /// Radio band carrying the mesh backhaul (2g = 2.4 GHz at 20 MHz).
+    pub mesh_band: String,
+    /// 2.4 GHz mesh channel: 1-13, `auto` or `default`; empty keeps the
+    /// radio's (forced portals only).
+    pub portal_channel: String,
+    /// `1` = append the per-gate `-<band>-<mac>-<radio>` suffix to each
+    /// gate SSID.
+    pub ssid_suffix: String,
+    /// `1` = mesh11sd VTunnel guest network.
+    pub vtun_enable: String,
+    /// `0`=force portal on this node, `1`=auto detect upstream (a unit with
+    /// no wan gets a wan that never comes up, so it can be a peer).
+    pub portal_detect: String,
+    /// `1` = the portal keeps `network.lan.ipaddr` as configured; `0` =
+    /// mesh11sd replaces it with an address hashed from mesh_id.
+    pub keep_lan_ipv4: String,
+    /// ISO regulatory country for the mesh radios (e.g. `NO`); empty
+    /// leaves mesh11sd's default.
+    pub country: String,
+    /// `1` = stage 802.11k/v (+802.11r for PSK/SAE gates) on the gate APs.
+    pub fast_roaming: String,
+    /// `1` = when the LAN carries a static gateway (a one-armed portal),
+    /// set `network.lan.force_link='0'` so its default route survives the
+    /// br-lan bounce mesh11sd does at every start.
+    pub lan_follows_link: String,
+    /// `1` = when `/usr/sbin/mesh11sd` is exactly the known mesh11sd 7.3.1
+    /// build, install the one-line fix for its leading-zero ULA match
+    /// (sha256-gated, original kept); any other build is left alone.
+    pub daemon_ula_fix: String,
+    /// `1` = install the fix for the same build's stall rule on the ULA-fixed
+    /// daemon (sha256-gated); any other build is left alone.
+    pub daemon_stall_fix: String,
+    /// `1` = set `bridge_empty='1'` on the bridge `network.lan` uses when it
+    /// has no configured ports: netifd deletes such a bridge when the last
+    /// wifi interface leaves it, and the mesh and gate interfaces then come
+    /// back from a `wifi` reload unbridged.
+    pub keep_lan_bridge: String,
 }
 
 impl Default for Mesh11sdProfile {
     fn default() -> Self {
         Self {
             mesh_id: String::new(),
+            mesh_key: String::new(),
             ssid: "MeshNet".into(),
             encryption: "1".into(),
             key: String::new(),
-            auto_config: "0".into(),
+            auto_config: "1".into(),
+            mesh_band: "2g".into(),
+            portal_channel: String::new(),
+            ssid_suffix: "0".into(),
+            vtun_enable: "0".into(),
+            portal_detect: "1".into(),
+            keep_lan_ipv4: "1".into(),
+            country: String::new(),
+            fast_roaming: "0".into(),
+            lan_follows_link: "1".into(),
+            daemon_ula_fix: "1".into(),
+            daemon_stall_fix: "1".into(),
+            keep_lan_bridge: "1".into(),
         }
     }
 }
 
 impl Mesh11sdProfile {
-    /// 1.x has exactly one gate: `mesh_id` is a required param.
+    /// Mirrors `_resolve_params` in the Python builder field for field.
     pub fn validate(&self) -> Result<(), Unsupported> {
         if self.mesh_id.is_empty() {
             return Err(Unsupported::InvalidParams(
-                "mesh_id is required (must match on all mesh nodes)".into(),
+                "mesh_id is required (it must match on all nodes)".into(),
             ));
+        }
+        for (field, value, choices) in [
+            (
+                "encryption",
+                &self.encryption,
+                &["0", "1", "2", "3", "4"][..],
+            ),
+            ("auto_config", &self.auto_config, &["0", "1", "2"][..]),
+            (
+                "mesh_band",
+                &self.mesh_band,
+                &["2g", "2g40", "5g", "6g", "60g"][..],
+            ),
+            ("ssid_suffix", &self.ssid_suffix, &["0", "1"][..]),
+            ("vtun_enable", &self.vtun_enable, &["0", "1"][..]),
+            (
+                "portal_detect",
+                &self.portal_detect,
+                &["0", "1", "3", "4", "5"][..],
+            ),
+            ("keep_lan_ipv4", &self.keep_lan_ipv4, &["0", "1"][..]),
+            ("fast_roaming", &self.fast_roaming, &["0", "1"][..]),
+            ("lan_follows_link", &self.lan_follows_link, &["0", "1"][..]),
+            ("daemon_ula_fix", &self.daemon_ula_fix, &["0", "1"][..]),
+            ("daemon_stall_fix", &self.daemon_stall_fix, &["0", "1"][..]),
+            ("keep_lan_bridge", &self.keep_lan_bridge, &["0", "1"][..]),
+        ] {
+            if !choices.contains(&value.as_str()) {
+                return Err(Unsupported::InvalidParams(format!(
+                    "mesh11sd: {field} must be one of: {}",
+                    choices.join(", ")
+                )));
+            }
+        }
+        let ssid_max = if self.ssid_suffix == "1" { 22 } else { 30 };
+        if self.ssid.is_empty() || self.ssid.len() > ssid_max {
+            return Err(Unsupported::InvalidParams(format!(
+                "mesh11sd: ssid must be 1-{ssid_max} bytes when ssid_suffix is {}, got {:?}",
+                self.ssid_suffix, self.ssid
+            )));
+        }
+        if matches!(self.encryption.as_str(), "1" | "2" | "3")
+            && !(8..=63).contains(&self.key.len())
+        {
+            return Err(Unsupported::InvalidParams(format!(
+                "mesh11sd: key must be 8-63 characters when encryption is 1, 2 or 3, got {}",
+                self.key.len()
+            )));
+        }
+        let country_ok =
+            self.country.len() == 2 && self.country.bytes().all(|b| b.is_ascii_uppercase());
+        if !self.country.is_empty() && !country_ok {
+            return Err(Unsupported::InvalidParams(format!(
+                "mesh11sd: country must be two capital letters (ISO 3166-1), got {:?}",
+                self.country
+            )));
+        }
+        let channel_ok = matches!(self.portal_channel.as_str(), "auto" | "default")
+            || self
+                .portal_channel
+                .parse::<u8>()
+                .is_ok_and(|n| (1..=13).contains(&n) && n.to_string() == self.portal_channel);
+        if !self.portal_channel.is_empty() && !channel_ok {
+            return Err(Unsupported::InvalidParams(format!(
+                "mesh11sd: portal_channel must be auto, default or 1-13, got {:?}",
+                self.portal_channel
+            )));
         }
         Ok(())
     }
@@ -1234,6 +1366,194 @@ scripts/generate_nostr_keypair.py — the planner does not generate keys)"
             }
         }
         Ok(())
+    }
+}
+
+/// WPA2-Enterprise/CCMP only; WPA3 support awaits PMF research.
+pub const EAP_ENCRYPTION_MODES: [&str; 1] = ["wpa2+ccmp"];
+
+/// RADIUS NAS — configure this AP to authenticate clients against a RADIUS
+/// server set up by `tollgate-auth init`.
+///
+/// The AP is the NAS; the authorization server lives elsewhere. RADIUS's whole
+/// value is "use any WPA2-Enterprise AP", so this profile must never try to
+/// serve RADIUS itself — it only points hostapd at a server.
+///
+/// The field names mirror that tool's `ap-onboarding.txt` exactly. A second
+/// vocabulary would mean the two halves of the integration drift apart.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RadiusNasProfile {
+    /// RADIUS server hostname or IPv4 literal.
+    pub auth_server: String,
+    /// RADIUS auth port (default 1812).
+    pub auth_port: String,
+    /// Shared secret. Validated for shell safety: it is interpolated into a
+    /// single-quoted shell value, and a quote would run arbitrary shell on the
+    /// router.
+    pub auth_secret: String,
+    /// Accounting server; defaults to `auth_server` when empty.
+    pub acct_server: String,
+    /// RADIUS accounting port (default 1813).
+    pub acct_port: String,
+    /// Accounting secret; defaults to `auth_secret` when empty.
+    pub acct_secret: String,
+    /// 802.1X-capable encryption mode. Empty means 'not specified' and the
+    /// planner emits `wpa2+ccmp`. `'none'` and the PSK/SAE modes are rejected:
+    /// they would produce an AP that never contacts the RADIUS server, which
+    /// looks like it works while authenticating nobody.
+    pub encryption: String,
+    /// Optional nas_identifier. Empty by default because `ap-nostr-id` owns it.
+    pub nas_identifier: String,
+}
+
+impl RadiusNasProfile {
+    /// The same shell-safety gate `ApNostrIdProfile` applies to npub, for the
+    /// same reason: these values land inside single-quoted shell strings.
+    pub fn validate(&self) -> Result<(), Unsupported> {
+        if !self.encryption.is_empty() && !EAP_ENCRYPTION_MODES.contains(&self.encryption.as_str())
+        {
+            return Err(Unsupported::InvalidParams(format!(
+                "encryption {:?} is unsupported (WPA3 PMF behavior not verified); use one of {:?}",
+                self.encryption, EAP_ENCRYPTION_MODES
+            )));
+        }
+        if self.auth_server.trim().is_empty() {
+            return Err(Unsupported::InvalidParams(
+                "auth_server is required (take it from `tollgate-auth init`'s ap-onboarding.txt)"
+                    .into(),
+            ));
+        }
+        if self.auth_secret.trim().is_empty() {
+            return Err(Unsupported::InvalidParams(
+                "auth_secret is required (take it from `tollgate-auth init`'s ap-onboarding.txt)"
+                    .into(),
+            ));
+        }
+        // generate_site.py renders every flow with `{{name}}` tokens and the
+        // browser substitutes them, so the preview path must accept a
+        // whole-value placeholder -- exactly as the 1.x Python validator does.
+        for (name, value) in [
+            ("auth_server", &self.auth_server),
+            ("acct_server", &self.acct_server),
+        ] {
+            if value.is_empty() || whole_placeholder(value) {
+                continue;
+            }
+            if !value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            {
+                return Err(Unsupported::InvalidParams(format!(
+                    "{name} must be a plain hostname or IPv4 literal (letters, digits, '.', '-'); \
+                     no quotes or metacharacters"
+                )));
+            }
+        }
+        for (name, value) in [
+            ("auth_secret", &self.auth_secret),
+            ("acct_secret", &self.acct_secret),
+        ] {
+            if value.is_empty() || whole_placeholder(value) {
+                continue;
+            }
+            // 1.x `_SECRET_RE` is `{8,128}`: bound the length here too, or the
+            // two sides accept different secrets.
+            if !(8..=128).contains(&value.len()) {
+                return Err(Unsupported::InvalidParams(format!(
+                    "{name} must be 8-128 characters"
+                )));
+            }
+            if !value.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || c == '+'
+                    || c == '/'
+                    || c == '='
+                    || c == '_'
+                    || c == '-'
+            }) {
+                return Err(Unsupported::InvalidParams(format!(
+                    "{name} contains characters that are unsafe in a shell string; \
+                     a quote would break out of the single-quoted value"
+                )));
+            }
+        }
+        for (name, value) in [
+            ("auth_port", &self.auth_port),
+            ("acct_port", &self.acct_port),
+        ] {
+            if value.is_empty() {
+                continue;
+            }
+            if !value.chars().all(|c| c.is_ascii_digit()) {
+                return Err(Unsupported::InvalidParams(format!(
+                    "{name} must be numeric, got {value:?}"
+                )));
+            }
+        }
+        if !self.nas_identifier.is_empty() && !whole_placeholder(&self.nas_identifier) {
+            let body = &self.nas_identifier;
+            if !body
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+            {
+                return Err(Unsupported::InvalidParams(
+                    "nas_identifier must be alphanumeric (or '_', '-', '.'); no quotes".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Effective accounting values: both default to the auth pair.
+    pub fn effective_acct_server(&self) -> &str {
+        if self.acct_server.is_empty() {
+            &self.auth_server
+        } else {
+            &self.acct_server
+        }
+    }
+
+    /// Accounting secret, defaulting to the authentication secret.
+    ///
+    /// Most APs use one shared secret for both auth and accounting, so an empty
+    /// `acct_secret` means "same as auth" rather than "no accounting password".
+    pub fn effective_acct_secret(&self) -> &str {
+        if self.acct_secret.is_empty() {
+            &self.auth_secret
+        } else {
+            &self.acct_secret
+        }
+    }
+
+    /// Authentication port, defaulting to 1812 (RFC 2865).
+    pub fn effective_auth_port(&self) -> &str {
+        if self.auth_port.is_empty() {
+            "1812"
+        } else {
+            &self.auth_port
+        }
+    }
+
+    /// Accounting port, defaulting to 1813 (RFC 2866).
+    pub fn effective_acct_port(&self) -> &str {
+        if self.acct_port.is_empty() {
+            "1813"
+        } else {
+            &self.acct_port
+        }
+    }
+
+    /// Effective encryption mode: defaults to `wpa2+ccmp` when unset.
+    ///
+    /// Always 802.1X-capable. There is deliberately no "leave the mode alone"
+    /// state: a NAS that configures RADIUS but serves a PSK or open network is
+    /// the exact bug this field exists to prevent.
+    pub fn effective_encryption(&self) -> &str {
+        if self.encryption.is_empty() {
+            "wpa2+ccmp"
+        } else {
+            &self.encryption
+        }
     }
 }
 

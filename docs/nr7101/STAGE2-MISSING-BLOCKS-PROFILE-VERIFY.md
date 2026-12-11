@@ -1,7 +1,7 @@
 # Stage 2 was never run on this unit — so a profile could not be verified here
 
 Field record, 2026-11-27. Read-only inventory of the same NR7101 (MAC
-`d4:1a:d1:d2:1a:78`, OpenWrt 25.12.4) that reached Gate 0.
+`d4:1a:d1:xx:xx:xx`, OpenWrt 25.12.4) that reached Gate 0.
 
 ## Measured state
 
@@ -21,6 +21,10 @@ The modem is healthy and fully enumerable (`cdc-wdm0`, `ttyUSB0-3`,
 `LPAC_APDU=at LPAC_APDU_AT_DEVICE=/dev/ttyUSB2`. So **card provisioning works
 on this image; attaching the resulting profile does not** — the data stack is
 simply not installed.
+
+The driver named here, `at`, is upstream's demo backend; the rule since
+2026-12-01 is `LPAC_APDU=at_csim`, and a read on either driver proves
+nothing about a download (`docs/NR7101-ESIM-PLAYBOOK.md` §"The driver rule").
 
 ## Why this matters before spending a paid profile
 

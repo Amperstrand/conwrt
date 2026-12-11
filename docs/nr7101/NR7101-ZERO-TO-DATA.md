@@ -106,7 +106,7 @@ is provisioned. Three options, pick by situation:
 | Option | When | How |
 |---|---|---|
 | **Bake it** (fleet) | you control the image | ASU/imagebuilder `PACKAGES=` + `FILES=` carries the toolchain; the conwrt ASU request path supports this |
-| **Side-load bundle** (recommended default) | stock image, no internet | host builds a tarball with the per-arch lpac + deps + install script; `scp -O` + one `ash install.sh`. Artifacts come from the lpac-openwrt repo; the driver is `conwrt esim-bundle` — **shipped** (`scripts/conwrt/cmd_esim_bundle.py`, tests in `tests/test_esim_bundle.py`): verify sha256 + runtime fingerprints, then generate or perform the side-load |
+| **Side-load bundle** (recommended default) | stock image, no internet | host builds a tarball with the per-arch lpac + deps + install script; `scp -O` + one `ash install.sh`. Artifacts come from the lpac-openwrt repo; the driver is `conwrt esim-bundle` — **shipped** (`scripts/conwrt/cmd_esim_bundle.py`, tests in `tests/test_esim_bundle.py`): verify sha256 + runtime fingerprints, then generate or perform the side-load. It also checks **dynamic closure** — every ELF in the tarball must find each library it needs inside the tarball or in the base image — and, with `--push`, proves each driver loads on the unit before reporting the install done. Use a release that passes it: today that is converge **r3** only; every earlier release is refused (`docs/NR7101-ESIM-PLAYBOOK.md` §0) |
 | **WiFi-STA bridge** (works, hacky) | any interneted AP reachable | the QUICKSTART Phase-1 shape; unpinned checks ride WiFi — only wwan-pinned checks are truth |
 
 Do these **in order**; each has a gate:
@@ -197,6 +197,11 @@ dependence, and the modem reset rules (`docs/NR7101-SIM-MODES.md`
 documented gentle ladder is in the wedge research notes).
 
 ## Where each deep doc lives
+
+> **New here? Start with `docs/nr7101/ONBOARDING-TUTORIAL.md` instead.** It is the
+> one-page path from a bare router to working internet, written for someone with
+> the same hardware, with the exact `make` targets to type and the traps that
+> cost us real money. This document is the deeper reference behind it.
 
 | Topic | Doc |
 |---|---|

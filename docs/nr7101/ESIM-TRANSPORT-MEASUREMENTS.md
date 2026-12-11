@@ -33,6 +33,30 @@ The QMI UIM service is not reachable in the current modem state, although
 `/dev/cdc-wdm0` exists and `cdc_wdm` is loaded. So the QMI APDU route
 (`--uim-apdu-send`) is present in the `uqmi` binary but unusable here.
 
+> **Correction, 2026-12-04 (#970).** That message has a second cause, and it
+> is not a harmless one. With a daemon (wwand) holding `/dev/cdc-wdm0`, the
+> same command printed exactly this — `Request timed out` / `Failed to
+> connect to service` — and was still not harmless. **One reader per QMI
+> control device.** `uqmi` and a daemon both open the device directly, and
+> the driver hands each reply to whichever reader reads first: a `uqmi` next
+> to a running daemon loses its own replies and takes the daemon's (that day
+> it most likely cost wwand two UIM channel opens, and the eUICC answered
+> `6A81` to every MANAGE CHANNEL until the SIM slot was toggled). Whether the
+> 2026-11-28 readings above were that or a modem that was really down was not
+> recorded. Before any `uqmi` on a unit that may run wwand:
+> `sh nr7101-esim-gates.sh qmi_owners` — and the gates refuse `uqmi`
+> themselves when there is a holder. The "Net" below still holds for the unit
+> as it was configured that day.
+
+> **Second cause, same state (2026-12-04, evening; #977).** `6A81` at every
+> MANAGE CHANNEL was reached again that evening with no `uqmi` anywhere in
+> the path. On a unit that runs wwand, lpac and the daemon share the AT port
+> (`at_tty: /dev/ttyUSB2`): a session that overlapped a daemon poll starved
+> after its channel open and leaked it, a read loop did it a second time, and
+> with two channels leaked none was free. They were closed on the basic
+> channel (`AT+CSIM=10,"0070800NN00"`), with no slot toggle and no QMI. The cheap fix is
+> first in `NR7101-ESIM-PLAYBOOK.md` §5.
+
 - No `libmbim`, no `libqmi-glib`, no `umbim`, no `mbimcli` on the image.
 - No package index on the device (`apk list` returns nothing), so these cannot
   be installed offline.
@@ -129,3 +153,21 @@ lpac reports this stage as `es9p_authenticate_client ... Profile Download
 Cancelled by End-User`, which misattributes the failure to client
 authentication. That misattribution is the same class of defect as the
 `unknown,unknown` ambiguity: the reported stage is not the failing stage.
+
+## Driver timings, same port (2026-12-04, measured)
+
+Same unit, one evening, `LPAC_APDU_AT_DEBUG=1` stamps (seconds from the
+driver start; nanoseconds unpadded, so `0.130290992` is 130 ms). Fork build at
+`b3b9789`, 25.12.x:
+
+| command | `at_csim` | `at` (CGLA) | slowest single AT command |
+|---|---|---|---|
+| `chip info` | 0.129 s | 0.119 s | 31 ms / 34 ms |
+| `profile list` (3 profiles) | 0.149 s | 0.147 s | 109 ms / 112 ms |
+| `notification list` | 0.035 s | 0.042 s | 12 ms / 15 ms |
+| `profile download -b`, a 184-byte block the card signs a result for | 0.225 s | not run | 190 ms |
+
+The two drivers are equivalent for reads on this unit. A replicator's unit
+reported `at_csim` "close to a 120 s wrapper budget" for `chip info`
+(conwrt #933, 2026-12-01): three orders of magnitude apart, unexplained, and
+the reason the playbook asks for a stamped trace before anything else.

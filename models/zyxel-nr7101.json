@@ -262,7 +262,7 @@
       }
     },
     "uqmi_commands": {
-      "note": "Only works after modem WAN interface is configured (uci set network.wan.proto=qmi). Returns 'Failed to connect to service' on fresh sysupgrade -n.",
+      "note": "Only works after modem WAN interface is configured (uci set network.wan.proto=qmi). Returns 'Failed to connect to service' on fresh sysupgrade -n. ONE reader per QMI device: never run uqmi while a daemon (wwand) holds /dev/cdc-wdm0 - the two take each other's replies, the likely cause of the eUICC wedge on 2026-12-04 (conwrt#970); tools/nadanada/nr7101-esim-gates.sh qmi_owners lists the holders and the gates refuse uqmi when there is one.",
       "device": "/dev/cdc-wdm0",
       "imei": "uqmi -s -d /dev/cdc-wdm0 --get-imei",
       "iccid": "uqmi -s -d /dev/cdc-wdm0 --get-iccid",
@@ -401,7 +401,7 @@
         "carrier_profile": "silentlink_roaming_no",
         "requires": [
           "9eSIM (ECP3 eUICC) in the modem SIM slot; the desired profile installed and enabled",
-          "lpac APDU transport over AT (LPAC_APDU=at LPAC_APDU_AT_DEVICE=/dev/ttyUSB2); MBIM is deprecated",
+          "lpac APDU transport over AT+CSIM (LPAC_APDU=at_csim LPAC_APDU_AT_DEVICE=/dev/ttyUSB2); MBIM is deprecated, the demo `at` driver is not the proven path",
           "wwand stack installed; network.wwan0 present"
         ],
         "uci": {
@@ -490,7 +490,7 @@
         "mbim-uicc",
         "at"
       ],
-      "proven_transport": "at (LPAC_APDU=at LPAC_APDU_AT_DEVICE=/dev/ttyUSB2)",
+      "proven_transport": "at_csim (LPAC_APDU=at_csim LPAC_APDU_AT_DEVICE=/dev/ttyUSB2); the demo `at` driver passes reads only - docs/NR7101-ESIM-PLAYBOOK.md, The driver rule",
       "layout": "/usr/local/lib/lpac/driver/ + RPATH (flat /usr/lib copies break the loader)",
       "card_as_state": "profile nickname carries provider creds (sl|T=<token>)"
     },

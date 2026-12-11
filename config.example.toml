@@ -118,11 +118,26 @@ wan_ssh = false
 # wg_interface = "wg0"                   # WireGuard interface on the server
 #
 # [use_cases.mesh11sd]
-# mesh_id = "MyMeshID"       # required — must match on all mesh nodes
-# ssid = "MeshNet"            # AP SSID broadcast by mesh gate
-# encryption = "1"            # 0=none, 1=wpa3, 2=wpa2, 3=mixed
-# key = "MySecretKey"         # WiFi password for mesh gate AP
-# auto_config = "0"           # 0=disabled, 1=auto, 2=auto+commit
+# mesh_id = "MyMeshID"       # required — must match on all nodes
+# ssid = "MeshNet"            # AP SSID broadcast by the mesh gates (max 30 bytes)
+# encryption = "1"            # 0=none, 1=WPA3, 2=WPA2+WPA3, 3=WPA2, 4=OWE
+# key = "MySecretKey"         # gate WiFi key: 8-63 characters, required for 1/2/3
+# mesh_band = "2g"            # radio band carrying the mesh backhaul
+# portal_channel = "11"       # mesh channel 1-13, auto or default (forced portals only)
+# portal_detect = "1"         # 1=auto-detect upstream (default), 0=force a portal on this node
+# keep_lan_ipv4 = "1"         # 1 = a portal keeps network.lan.ipaddr as configured (default)
+# country = "NO"              # ISO country for the mesh radios (two capital letters)
+# fast_roaming = "1"          # 1 = stage 802.11k/v (+802.11r on WPA2/WPA3 gates) on the gates
+# auto_config = "1"           # 0=off, 1=mesh11sd configures mesh and gates (default), 2=also commit
+# lan_follows_link = "1"      # 1 = a one-armed portal's LAN follows its link, so it keeps its default route (default)
+# daemon_ula_fix = "1"       # 1 = install the known one-line fix when mesh11sd is exactly the 7.3.1 build: without it about
+#                             #     one mesh id in eight never peers and the node reboots every ~10 min (default)
+# daemon_stall_fix = "1"    # 1 = install the stall-rule fix when mesh11sd is exactly the 7.3.1 build with the ULA fix:
+#                             #     without it a mesh vif replaced by `wifi` reads as a stalled radio and the node reboots (default)
+# keep_lan_bridge = "1"     # 1 = set bridge_empty on the bridge the LAN uses when it has no ports: without it a `wifi`
+#                             #     reload leaves the mesh and gate interfaces unbridged (default)
+#                             #     (a netifd from openwrt/master, 680cf6b of 2026-12-09, does not need it; the
+#                             #      25.12 releases ship the one that does)
 #
 # [use_cases.mwan3]
 # primary = "wan"             # primary WAN interface

@@ -58,19 +58,22 @@ is expected here (the session was already dead, so the challenge no longer
 matches) and is **not** evidence of a card fault — but it is exactly the kind of
 secondary error that gets misread as one.
 
-**`rsp-eu.redteamobile.com`** — `5901981126831169` gets *further* (it is not
+**`rsp-eu.redteamobile.com`** — `<id>` gets *further* (it is not
 EID-locked) and then fails at `authenticateClient`:
 
 ```json
 {"functionExecutionStatus":{"status":"Failed","statusCodeData":{
   "subjectCode":"9.4","reasonCode":"10.1",
   "message":"campaign resource pool is empty",
-  "subjectIdentifier":"5901981126831169"}}}
+  "subjectIdentifier":"<id>"}}}
 ```
 
 A completely different failure class: **the promotional pool is exhausted
 server-side**. Not a card problem, not a tooling problem, and not something any
-client change can fix.
+client change can fix. Seen 2026-11-21, 2026-11-27 and again 2026-12-04 (the
+same answer through the relay, after the card had accepted the server
+signature at `authenticateServer`): three refusals in two weeks, so it is
+the pool's steady state, not a bad hour.
 
 ## What this means
 
@@ -97,3 +100,49 @@ from `lpac`, into `8.1.1/3.8 subjectIdentifier=EID` and then into
 `9.4/10.1 campaign resource pool is empty`. **Log the transport bodies.** A
 client's summarized error string is not diagnostic; the server's own status
 block is.
+
+That relay was the bench one. The public `tools/nadanada/esim-http-relay/relay.py`
+prints one status line per exchange (`[relay] …/authenticateClient -> 200 (1382B)`)
+and no bodies. The bodies are lpac's own, printed as `[lpac]` lines when
+`LPAC_HTTP_DEBUG=1` is set — the relay forwards that switch. Same rule, other
+switch (2026-12-07).
+
+## Correction, 2026-12-05: the QRF codes are not one order — `8.2.6 / 3.8 "Matching ID"` follows the notifications
+
+Two statuses were folded into one paragraph above. The `8.1.1 / 3.8 / EID`
+block belongs to codes bound to another eUICC. The four QRF codes were refused
+with a different block:
+
+```json
+{"functionExecutionStatus":{"status":"Failed","statusCodeData":{
+  "subjectCode":"8.2.6","reasonCode":"3.8",
+  "subjectIdentifier":"Matching ID","message":"Refused"}}}
+```
+
+and that one is a statement about the record the SM-DP+ keeps for the EID, not
+about the code. Field record from one eUICC:
+
+| when | BetterRoaming profile on the card | answer to a QRF-BETTERROAMING code |
+|---|---|---|
+| 2026-11-27, 2026-12-04 | present | `8.2.6 / 3.8 "Matching ID"`, three different codes |
+| 2026-12-05, after `profile delete` **and** after the card's delete notification was delivered | absent | `authenticateClient` Executed-Success for all three codes; a full download then completed |
+
+So "Matching ID / Refused" from this SM-DP+ means "my records say this EID
+still has this profile", and the record follows the notifications: an install
+notice closes the code for that EID, a delivered delete notice reopens it. The
+record is per product — the Speedtest code was refused again the same day,
+while the BetterRoaming codes were open. It changes only when the server is
+told:
+
+- after every delete, deliver the notice: `lpac notification list`, then
+  `lpac notification process -r <seq>`. Put `-r` BEFORE the number: on a musl
+  build, options after an operand are ignored and the notice is delivered but
+  left on the card.
+- a profile removed without its delete notice being delivered leaves the code
+  closed for that EID. Nothing on the card can regenerate the signed notice
+  afterwards.
+
+This supersedes item 1 of "What this means" for the QRF codes (item 2, the
+SGP.26 point, is unchanged): a free profile IS obtainable for a card whose
+record says the profile is absent, and the code is reusable once the deletion
+has been reported.
