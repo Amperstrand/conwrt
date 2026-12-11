@@ -19,6 +19,7 @@ PREFLIGHT = ROLE / "tasks/preflight.yml"
 MAIN = ROLE / "tasks/converge.yml"
 ENTRY = ROLE / "tasks/main.yml"
 VERIFY = ROLE / "tasks/verify.yml"
+WORLD = ROLE / "tasks/world.yml"
 PLAYBOOK = REPO / "ansible/playbooks/nr7101-phone-uplink.yml"
 DOC = REPO / "docs/nr7101/PHONE-TETHER-UPLINK.md"
 
@@ -28,7 +29,7 @@ def read(path: Path) -> str:
 
 
 def test_role_files_exist():
-    for path in (DEFAULTS, PREFLIGHT, MAIN, VERIFY, ENTRY, PLAYBOOK, DOC):
+    for path in (DEFAULTS, PREFLIGHT, MAIN, VERIFY, ENTRY, PLAYBOOK, DOC, WORLD):
         assert path.is_file(), path
 
 
@@ -50,7 +51,7 @@ def test_playbook_declares_the_role_statically():
 
 def test_role_task_arguments_actually_parse():
     """Parse every task file the way ansible does, without needing a host."""
-    for path in (PREFLIGHT, MAIN, VERIFY, ENTRY):
+    for path in (PREFLIGHT, MAIN, VERIFY, ENTRY, WORLD):
         result = subprocess.run(
             ["python3", "-c", "import sys, yaml; list(yaml.safe_load_all(open(sys.argv[1])))", str(path)],
             capture_output=True, text=True,
@@ -73,7 +74,7 @@ def test_no_uci_write_embeds_literal_single_quotes():
     on the unit against the sibling role. This role must not repeat it.
     """
     offenders = []
-    for path in (PREFLIGHT, MAIN, VERIFY, ENTRY):
+    for path in (PREFLIGHT, MAIN, VERIFY, ENTRY, WORLD):
         for lineno, line in enumerate(read(path).splitlines(), 1):
             stripped = line.strip()
             if not stripped.startswith("uci set"):
@@ -174,7 +175,68 @@ def test_entry_point_actually_includes_preflight_and_verify():
     code that reads like a safety gate — the role would converge with no identity
     check and report success with no verification."""
     body = read(ENTRY)
-    for phase in ("preflight.yml", "converge.yml", "verify.yml"):
+    for phase in ("world.yml", "preflight.yml", "converge.yml", "verify.yml"):
         assert f"include_tasks: {phase}" in body, phase
-    # And the gate must run BEFORE the converge.
-    assert body.index("preflight.yml") < body.index("converge.yml") < body.index("verify.yml")
+    # And the gates must run BEFORE the converge.
+    assert (body.index("world.yml") < body.index("preflight.yml")
+            < body.index("converge.yml") < body.index("verify.yml"))
+
+
+def test_aps_are_retired_before_the_sta_is_claimed():
+    """The measured cause of the "uplink keeps reverting" fault.
+
+    One PHY, one channel (#channels <= 1): an enabled AP on the same radio and a
+    working STA cannot coexist, and the AP config came back on every reload. The
+    retire step must therefore run BEFORE the STA is written.
+    """
+    body = read(MAIN)
+    retire = body.index("Retire every AP on this radio")
+    sta = body.index("Own the STA vif definition")
+    assert retire < sta
+
+
+def test_retiring_the_aps_is_opt_in_and_stated():
+    """Turning off someone's access point uninvited is a worse fault than no uplink."""
+    defaults = read(DEFAULTS)
+    assert re.search(r"nr7101_phone_retire_aps:\s*true", defaults)
+    body = read(MAIN)
+    assert "nr7101_phone_retire_aps | bool" in body
+    # It must only touch AP/mesh interfaces on the SAME radio, never other vifs.
+    retire = read(MAIN)[read(MAIN).index("Retire every AP on this radio"):read(MAIN).index("Own the STA vif definition")]
+    assert "ap|mesh" in retire
+    assert '[ "$dev" = "$radio" ]' in retire
+
+
+def test_world_repair_runs_before_anything_installs():
+    """One unsatisfiable world entry makes apk refuse EVERY install, blaming the
+    package being added. The check has to come first, and be read-only by default."""
+    body = read(ENTRY)
+    assert body.index("world.yml") < body.index("preflight.yml") < body.index("converge.yml") < body.index("verify.yml")
+    defaults = read(DEFAULTS)
+    assert re.search(r"nr7101_phone_drop_world_pins:\s*false", defaults)
+
+
+def test_world_repair_refuses_to_guess_which_pins_to_drop():
+    """An automated "remove whatever apk cannot find" deletes a legitimate pin
+    the moment a feed is briefly down. The set must be named."""
+    body = read(WORLD)
+    assert "nr7101_phone_world_pins | length > 0" in body
+    assert "will not guess" in body
+
+
+def test_world_repair_keeps_pins_a_feed_still_provides():
+    body = read(WORLD)
+    assert 'apk search --quiet --exact' in body
+    assert "kept:" in body
+
+
+def test_world_repair_backs_up_the_world_file_before_editing():
+    body = read(WORLD)
+    assert "cp \"$world\"" in body or "cp $world" in body
+
+
+def test_world_repair_proves_apk_answers_afterwards():
+    """Claiming "fixed" without asking apk again is how a wrong diagnosis ships."""
+    body = read(WORLD)
+    assert "apk list --installed" in body
+    assert "still-broken" in body

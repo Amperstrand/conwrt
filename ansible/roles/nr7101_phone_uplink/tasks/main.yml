@@ -2,6 +2,13 @@
 # Role entry point. Ansible runs tasks/main.yml, so this file must exist and must
 # include the other phases — a role whose preflight lives in an unreferenced file
 # simply never runs it.
+#
+# world.yml runs FIRST: if a world entry is unsatisfiable, every later apk call
+# fails and the error blames the wrong package. It is read-only unless
+# nr7101_phone_drop_world_pins is set.
+
+- name: Check whether apk can solve at all
+  ansible.builtin.include_tasks: world.yml
 
 - name: Import the preflight invariants
   ansible.builtin.include_tasks: preflight.yml
