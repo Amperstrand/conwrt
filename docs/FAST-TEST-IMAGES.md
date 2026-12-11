@@ -37,7 +37,7 @@ profile, packages and the defaults script — the request **is** the directory.
 
 | In the image | Comes from | Default (no config.toml) |
 |---|---|---|
-| `version` | `models/<id>.json` → `openwrt.version` — **no flash flag overrides it** | the branch (`"25"`) resolved to the newest release ASU's `latest.json` lists |
+| `version` | `models/<id>.json` → `openwrt.version`; with `--request-image`, `--version X.Y.Z` replaces it for one flash ([§4](#4-the-one-command-bench-flash-openwrt-25x)) | the branch (`"25"`) resolved to the newest release ASU's `latest.json` lists |
 | `target`, `profile` | the model | — |
 | SSH key (required) | `--ssh-key` > `[ssh].key` | — |
 | root password | `--password` > `--no-password` > `[password].mode` | `random`, printed once to the console |
@@ -153,6 +153,21 @@ that only for scripted re-runs of a combination already proven once):
 python3 scripts/conwrt.py flash --model-id zyxel-nr7101 --request-image --no-password
 ```
 
+**Pinning one flash to a full release.** `--version X.Y.Z` — with `--request-image` only,
+e.g. `python3 scripts/conwrt.py flash --model-id zyxel-nr7101 --request-image --no-password --version 24.10.8`
+— replaces the request's `version` field and nothing else: `target`, `profile`, `packages` and the
+defaults script are byte-identical to the same command without it, so the build gets its own cache
+directory (the version is part of the cache key) and a cached build of the model's own version is never
+uploaded in its place. The override is the first line of output (`ASU version override: 24.10.8 replaces …`),
+printed before the first router probe or ASU request, so a wrong release is caught while Ctrl-C is still
+free. It is refused — exit 2, before anything else happens — for anything that is not a full release (a
+branch track such as `25` or `24.10`, `SNAPSHOT`, a pre-release such as `25.12.0-rc1`), without
+`--request-image`, or together with `--source-image` (the vanilla download has its own `--release`).
+`conwrt asu-preview --model-id zyxel-nr7101 --no-password --version 24.10.8` prints the exact document
+that flash POSTs, byte for byte (a password is redacted in the preview by design); with a track or
+`SNAPSHOT` the preview is a what-if and says the flash refuses it. Write the flag after `flash`: as the
+first word, `--version` is still conwrt's own version.
+
 What happens, in order:
 
 1. The request is built as previewed; a cached verified build is reused,
@@ -216,3 +231,8 @@ only ever the vehicle for recovery methods, never the target.
   code, not a measurement).
 - The public ASU server's effective `max_defaults_length` and
   `allow_defaults` (20480 / enabled are the upstream defaults).
+- That a `--version X.Y.Z` flash builds and boots end to end: the request it
+  POSTs is unit-tested against a stubbed ASU (`tests/test_asu_preview.py`,
+  `tests/test_cmd_flash.py`) and nothing else in it changes, but no build of
+  an overridden release was requested from ASU, and no unit was flashed with
+  one.

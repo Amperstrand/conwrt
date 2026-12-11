@@ -13,6 +13,7 @@ import argparse
 import io
 import json
 import os
+import re
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +48,21 @@ INITRAMFS_FLASH_METHODS = frozenset({
 # Only for a model JSON without openwrt.version — unreachable (the schema
 # requires it); the ASU major the firmware-manager CLI also defaults to.
 _DEFAULT_ASU_VERSION = "25"
+
+# A full OpenWrt release as ASU names it: three dot-separated numbers, no
+# prefix, suffix, letters or whitespace ("25.12.6", "23.05.5"). The middle
+# number is the zero-padded MONTH — never demand canonical numbers here
+# (21.02.x, 19.07.x are real releases). Stricter than resolve_asu_version's
+# "concrete", which passes a pre-release ("25.12.0-rc1") or "25..6" to ASU.
+_FULL_RELEASE_RE = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+
+
+def is_full_release(version: str) -> bool:
+    """True for a full release, ``X.Y.Z`` — the only version
+    ``conwrt flash --request-image --version`` accepts. False for a branch
+    track ("25"), SNAPSHOT, a pre-release, a "v" prefix, an empty string.
+    The shape, not a list: whether the release exists is ASU's to say."""
+    return _FULL_RELEASE_RE.fullmatch(version) is not None
 
 
 @dataclass(frozen=True)
@@ -111,9 +127,11 @@ def build_asu_request_args(
 ) -> argparse.Namespace:
     """The Namespace ``cmd_request`` consumes: every attribute it reads is
     set here, so flash and preview cannot diverge. No knobs beyond the
-    flash's own (tofb/lan_ip stay config-only); *version* is a what-if
-    override of the model's openwrt.version; *password_is_random* marks a
-    password drawn for this flash, which makes the cache key unique."""
+    flash's own (tofb/lan_ip stay config-only); *version* is the flash's
+    ``--version`` or the preview's what-if, in place of the model's
+    openwrt.version — it changes the request's ``version`` field only;
+    *password_is_random* marks a password drawn for this flash, which makes
+    the cache key unique."""
     model = load_model(model_id)
     openwrt = model.get("openwrt", {})
     return argparse.Namespace(

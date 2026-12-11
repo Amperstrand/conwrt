@@ -455,6 +455,7 @@ python3 scripts/router-fingerprint.py --ip 192.168.1.1 --output fingerprint.json
 | `--request-image` | Request custom image from ASU with baked-in settings |
 | `--source-image` / `--no-source-image` | Download the vanilla OpenWrt image for the model when neither `--image` nor `--request-image` is given (default: on) |
 | `--release VERSION` | OpenWrt release for `--source-image` (e.g. `25.12.6`); defaults to `openwrt.release` in the model, then the repo default. A 24.10.x release is deprecated and warns |
+| `--version X.Y.Z` | With `--request-image`: ask ASU for this full OpenWrt release instead of the model's `openwrt.version`. Only the request's version field changes; announced before any request. Refused for a branch track or SNAPSHOT, without `--request-image`, or with `--source-image` (docs/FAST-TEST-IMAGES.md §4) |
 | `--image-suffix SUFFIX` | Vanilla image flavour for `--source-image` (e.g. `squashfs-factory.bin`); defaults to `openwrt.image_suffix`, then `squashfs-sysupgrade.bin` |
 | `--suspend-wifi` | Temporarily disable host WiFi during U-Boot recovery to avoid subnet collisions (restored afterwards) |
 | `--ssh-key PATH` | SSH public key to embed (auto-detected: id_ed25519.pub or id_rsa.pub) |
