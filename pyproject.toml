@@ -17,6 +17,7 @@ dev = [
   "pyyaml>=6.0",
   "pyright>=1.1",
   "pycryptodome>=3.20",  # zte_cfg_decrypt tests (3DES round-trips); RE tool dep
+  "jinja2>=3.1",  # nr7101 failover zone-guard tests render the role task's Jinja
 ]
 
 [tool.setuptools]
