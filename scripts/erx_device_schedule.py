@@ -1363,7 +1363,7 @@ def cmd_sync(args, rt: Router, log=print) -> int:
     return 0
 
 
-def cmd_status(args, rt: Router, log=print) -> int:
+def cmd_status(args, rt: Router, log=print, unit_dir: str = UNIT_DIR) -> int:
     now = utcnow()
     offset = rt.offset()
     log(f"router {rt.addr}: clock offset {offset} (nftables parses `meta hour` in this clock)")
@@ -1395,7 +1395,7 @@ def cmd_status(args, rt: Router, log=print) -> int:
         for packets, label in live:
             if label.startswith(block.name + " "):
                 log(f"     {label:10s} {packets} packet(s) hit since the last reload")
-    if Path(f"{UNIT_DIR}/{TIMER}.timer").exists():
+    if Path(unit_dir, f"{TIMER}.timer").exists():
         log(f"DST re-render timer ({TIMER}.timer): installed")
     elif change is None:
         log(f"DST re-render timer ({TIMER}.timer): NOT installed, and not needed yet: {tz_name} keeps this offset for a year")
