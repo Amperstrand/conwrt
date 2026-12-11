@@ -1,0 +1,133 @@
+---
+# Lend a phone's SIM to the NR7101's modem, with the phone's Bluetooth end on
+# another machine (a laptop) reached over SSH.
+#
+# WHY THE LAPTOP: the NR7101 has no Bluetooth stack and no external USB socket
+# (measured 2026-12-11: /sys/class/bluetooth absent, no bnep module, the only USB
+# device is the internal modem). The Bluetooth end is therefore the laptop. It
+# pairs with the phone and runs `rsim-card bt:<addr>`; the router reaches it over
+# SSH. The router's own side is only wwand-rsim.
+#
+# WHAT THIS IS NOT: this lends the SIM, it does not share the phone's internet.
+# The modem authenticates on the phone's subscription and registers itself, and
+# the phone has no network of its own while the card is lent. For the phone's
+# *data*, use nr7101_phone_uplink (Wi-Fi hotspot) instead.
+
+- name: Refuse to touch a unit that is not an NR7101
+  ansible.builtin.raw: |
+    set -u
+    board="$(cat /tmp/sysinfo/board_name 2>/dev/null || true)"
+    if [ "$board" != "zyxel,nr7101" ]; then
+      echo "identity:FAIL ($board)"; exit 1
+    fi
+    echo "identity:OK"
+  register: rsim_identity
+  changed_when: false
+  failed_when: rsim_identity.rc != 0
+
+- name: Require the phone's Bluetooth address and the SIM host
+  ansible.builtin.assert:
+    that:
+      - nr7101_rsim_phone_address | length > 0
+      - nr7101_rsim_host | length > 0
+    fail_msg: >-
+      Supply -e nr7101_rsim_phone_address=AA:BB:CC:DD:EE:FF (the phone's
+      Bluetooth address, from `bluetoothctl devices` on the laptop) and
+      -e nr7101_rsim_host=user@laptop. Not credentials, so not secret — but unit
+      specific, so they are never committed.
+    quiet: true
+
+- name: Read what the modem can do before changing anything
+  # UIM Remote is the gate: without it the modem will not ask for a remote card
+  # at all, and every later step would fail in a way that looks like a reader
+  # fault. Read-only.
+  ansible.builtin.raw: |
+    set -u
+    if ! command -v wwandctl >/dev/null 2>&1; then echo "wwandctl:absent"; exit 0; fi
+    echo "--- switch ---"
+    wwandctl rsim {{ nr7101_rsim_modem }} switch 2>&1 | head -3
+    echo "--- status ---"
+    wwandctl rsim {{ nr7101_rsim_modem }} 2>&1 | head -5
+  register: rsim_pre
+  changed_when: false
+  failed_when: false
+
+- name: Report the UIM Remote state, and stop if it is off and not authorised
+  # Switching UIM Remote on writes an EFS item and RESETS THE MODEM. That drops
+  # the cellular interface for a minute and, on this unit, has previously left
+  # the logical APDU channel wedged (SW 6985 on the first STORE DATA while reads
+  # still succeed). It is never done implicitly.
+  when: rsim_pre.stdout is defined
+  ansible.builtin.assert:
+    that:
+      - (nr7101_rsim_enable_uim_remote | bool) or ('UIM Remote   off' not in rsim_pre.stdout)
+    fail_msg: >-
+      UIM Remote is OFF in the modem firmware, so the modem will never ask for a
+      remote card: {{ rsim_pre.stdout | trim | truncate(300) }}.
+      Switching it on writes an EFS item and RESETS THE MODEM, dropping cellular
+      for about a minute. Set nr7101_rsim_enable_uim_remote=true to authorise
+      that, and know that the cellular leg goes away while it happens.
+    quiet: true
+
+- name: Switch UIM Remote on in the modem firmware, when authorised
+  when: nr7101_rsim_enable_uim_remote | bool
+  ansible.builtin.raw: |
+    set -u
+    if wwandctl rsim {{ nr7101_rsim_modem }} switch 2>&1 | grep -q 'UIM Remote   offered'; then
+      echo unchanged; exit 0
+    fi
+    wwandctl rsim {{ nr7101_rsim_modem }} enable --reset 2>&1 | head -5
+    echo written
+  register: rsim_enable
+  changed_when: "'written' in rsim_enable.stdout"
+  failed_when: rsim_enable.rc != 0
+
+- name: Install the remote-SIM reader configuration
+  # The card source is a phone behind the laptop: type bt, the phone's address,
+  # and the SIM host it is reachable through. Written to a NAMED reader so
+  # `wwandctl rsim <modem> use <name>` can switch to it and back.
+  ansible.builtin.raw: |
+    set -u
+    name='{{ nr7101_rsim_reader_name }}'
+    got="$(uci -q get network.$name.type 2>/dev/null || true)|$(uci -q get network.$name.device 2>/dev/null || true)|$(uci -q get network.$name.host 2>/dev/null || true)"
+    want="bt|{{ nr7101_rsim_phone_address }}|{{ nr7101_rsim_host }}"
+    if [ "$got" = "$want" ]; then echo unchanged; exit 0; fi
+    uci set network.$name=wwand_simreader
+    uci set network.$name.type=bt
+    uci set network.$name.device="{{ nr7101_rsim_phone_address }}"
+    uci set network.$name.host="{{ nr7101_rsim_host }}"
+    uci commit network
+    echo written
+  register: rsim_reader
+  changed_when: "'written' in rsim_reader.stdout"
+  failed_when: rsim_reader.rc != 0
+
+- name: Show the SSH line the laptop must authorise
+  # The router's key is restricted to the readers it may serve. Printing it is
+  # the point: it has to be pasted on the other machine, and it is a public key.
+  ansible.builtin.raw: |
+    set -u
+    wwandctl rsim ssh-key {{ nr7101_rsim_host }} 2>&1 | head -12
+  register: rsim_sshkey
+  changed_when: false
+  failed_when: false
+
+- name: Report what the operator still has to do on the laptop
+  ansible.builtin.debug:
+    msg:
+      - "Modem: {{ nr7101_rsim_modem }} — {{ rsim_pre.stdout | default('not measured') | trim | truncate(200) }}"
+      - "Reader '{{ nr7101_rsim_reader_name }}': {{ nr7101_rsim_phone_address }} via {{ nr7101_rsim_host }}"
+      - >-
+        On the laptop, once: pair and trust the phone
+        (bluetoothctl pair/trust {{ nr7101_rsim_phone_address }}), install
+        rsim-card, then paste the restricted authorized_keys line printed above.
+        Then on the router: wwandctl rsim {{ nr7101_rsim_modem }} use {{ nr7101_rsim_reader_name }} --wait 120
+      - >-
+        The phone must expose the SIM Access Profile. Many vendors ship it off;
+        Samsung and car-oriented phones usually have it on. While the card is
+        lent, the phone has no network of its own.
+      - >-
+        SLOT HAZARD: this modem serves a remote card only while it runs on
+        physical slot 1. On slot 2 it powers the remote card down permanently
+        (7 s after the first SELECT). Do not configure a remote reader while the
+        modem is on slot 2.

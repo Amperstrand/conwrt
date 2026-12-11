@@ -20,6 +20,8 @@ MAIN = ROLE / "tasks/converge.yml"
 ENTRY = ROLE / "tasks/main.yml"
 VERIFY = ROLE / "tasks/verify.yml"
 WORLD = ROLE / "tasks/world.yml"
+RSIM = ROLE / "tasks/rsim.yml"
+RSIM_PLAY = REPO / "ansible/playbooks/nr7101-rsim-phone.yml"
 PLAYBOOK = REPO / "ansible/playbooks/nr7101-phone-uplink.yml"
 DOC = REPO / "docs/nr7101/PHONE-TETHER-UPLINK.md"
 
@@ -29,7 +31,7 @@ def read(path: Path) -> str:
 
 
 def test_role_files_exist():
-    for path in (DEFAULTS, PREFLIGHT, MAIN, VERIFY, ENTRY, PLAYBOOK, DOC, WORLD):
+    for path in (DEFAULTS, PREFLIGHT, MAIN, VERIFY, ENTRY, PLAYBOOK, DOC, WORLD, RSIM, RSIM_PLAY):
         assert path.is_file(), path
 
 
@@ -51,7 +53,7 @@ def test_playbook_declares_the_role_statically():
 
 def test_role_task_arguments_actually_parse():
     """Parse every task file the way ansible does, without needing a host."""
-    for path in (PREFLIGHT, MAIN, VERIFY, ENTRY, WORLD):
+    for path in (PREFLIGHT, MAIN, VERIFY, ENTRY, WORLD, RSIM, RSIM_PLAY):
         result = subprocess.run(
             ["python3", "-c", "import sys, yaml; list(yaml.safe_load_all(open(sys.argv[1])))", str(path)],
             capture_output=True, text=True,
@@ -74,7 +76,7 @@ def test_no_uci_write_embeds_literal_single_quotes():
     on the unit against the sibling role. This role must not repeat it.
     """
     offenders = []
-    for path in (PREFLIGHT, MAIN, VERIFY, ENTRY, WORLD):
+    for path in (PREFLIGHT, MAIN, VERIFY, ENTRY, WORLD, RSIM, RSIM_PLAY):
         for lineno, line in enumerate(read(path).splitlines(), 1):
             stripped = line.strip()
             if not stripped.startswith("uci set"):
@@ -240,3 +242,70 @@ def test_world_repair_proves_apk_answers_afterwards():
     body = read(WORLD)
     assert "apk list --installed" in body
     assert "still-broken" in body
+
+
+# ---- SIM lending: phone -> Bluetooth -> laptop -> SSH -> router -------------
+
+
+def test_sim_lending_does_not_claim_to_be_the_internet():
+    """The two paths are constantly confused: lending a card vs sharing data.
+
+    A reader who thinks `bt:` gives the router the phone's internet will do the
+    wrong thing and be surprised when the phone goes dark. Say it in both files.
+    """
+    body = read(RSIM)
+    assert "does not share the phone's internet" in body
+    assert "no network of its own" in body
+    play = read(RSIM_PLAY)
+    assert "NOT the phone's internet" in play
+
+
+def test_sim_lending_never_includes_the_hotspot_role():
+    """Including the role would converge the Wi-Fi uplink as a side effect.
+
+    A SIM-lending run must not silently rewrite the router's Wi-Fi.
+    """
+    play = read(RSIM_PLAY)
+    code = [ln for ln in play.splitlines() if not ln.lstrip().startswith("#")]
+    assert not any(re.match(r"\s*-\s*\.\./roles/nr7101_phone_uplink\s*$", ln) for ln in code), code
+    assert "vars_files:" in play
+
+
+def test_uim_remote_is_never_switched_on_implicitly():
+    """Enabling it writes an EFS item and RESETS THE MODEM.
+
+    On this unit that drops cellular for ~a minute and has previously left the
+    APDU channel wedged. It must be an explicit operator decision.
+    """
+    defaults = read(DEFAULTS)
+    assert re.search(r"nr7101_rsim_enable_uim_remote:\s*false", defaults)
+    body = read(RSIM)
+    assert "nr7101_rsim_enable_uim_remote | bool" in body
+    # And the refusal must name the consequence, not just fail.
+    assert "RESETS THE MODEM" in body or "resets the modem" in body.lower()
+
+
+def test_the_slot_hazard_is_stated_where_the_operator_will_read_it():
+    """On slot 2 this modem powers a remote card down for good, 7 s after the
+    first SELECT. Configuring a reader while on slot 2 destroys the session."""
+    for path in (RSIM, RSIM_PLAY):
+        body = read(path)
+        assert "slot 1" in body
+        assert "slot 2" in body
+
+
+def test_sim_lending_requires_the_phone_address_and_host_explicitly():
+    """Unit-specific values are never committed and never defaulted."""
+    defaults = read(DEFAULTS)
+    assert re.search(r'nr7101_rsim_phone_address:\s*""', defaults)
+    assert re.search(r'nr7101_rsim_host:\s*""', defaults)
+    body = read(RSIM)
+    assert "nr7101_rsim_phone_address | length > 0" in body
+    assert "nr7101_rsim_host | length > 0" in body
+
+
+def test_sim_lending_writes_a_named_reader_so_it_can_be_switched_back():
+    """`use <name>` / `use off` is how the modem returns to its own SIM."""
+    body = read(RSIM)
+    assert "wwand_simreader" in body
+    assert "nr7101_rsim_reader_name" in body

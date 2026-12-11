@@ -78,3 +78,23 @@ nr7101_phone_world_pins: []
 
 # Where the controller keeps the unit's host key.
 nr7101_phone_known_hosts: "~/.ssh/known_hosts"
+
+# ---- SIM lending over Bluetooth (phone -> laptop -> this router) -------------
+#
+# This lends the phone's SIM to the modem. It is NOT the phone's internet; for
+# that use the hotspot path above. See tasks/rsim.yml for why the Bluetooth end
+# is the laptop and not the router.
+
+nr7101_rsim_modem: wwmodem_auto
+nr7101_rsim_reader_name: phone_sim
+# The phone's Bluetooth address, from `bluetoothctl devices` on the laptop.
+nr7101_rsim_phone_address: ""
+# The laptop: <user>@<host>, reachable by SSH from the router with the key
+# `wwandctl rsim ssh-key` prints.
+nr7101_rsim_host: ""
+
+# Switching UIM Remote on writes a modem EFS item and RESETS THE MODEM, dropping
+# the cellular leg for about a minute. Measured on this unit: UIM Remote reads
+# `off` in the firmware, so nothing remote works until this is done once.
+# Never implicit — the cellular leg going away is the operator's call.
+nr7101_rsim_enable_uim_remote: false

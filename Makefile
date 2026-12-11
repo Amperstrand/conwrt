@@ -2,7 +2,10 @@ SHELL := /bin/bash
 SCRIPTS_DIR := scripts
 SCHEMAS_DIR := schemas
 
-.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests phone-uplink-tests phone-uplink-check phone-uplink-status phone-uplink-probe phone-uplink-world sta-diagnose sta-tests
+.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests phone-uplink-tests phone-uplink-check phone-uplink-status phone-uplink-probe phone-uplink-world sta-diagnose sta-tests rsim-status rsim-key rsim-check
+
+# Modem section name for the rsim targets.
+MODEM ?= wwmodem_auto
 
 help: ## Show this help
 	@echo "Usage: make [target] [ARGS='...']"
@@ -466,6 +469,24 @@ phone-uplink-probe: ## NR7101: bounded end-to-end traffic proof through the phon
 	  ping -I phy0-sta0 -c 2 -W 3 1.1.1.1 2>&1 | tail -2; \
 	  echo "--- dns ---"; nslookup openwrt.org 2>/dev/null | tail -2'
 ## Usage: make phone-uplink-probe HOST=192.0.2.10
+
+rsim-status: ## NR7101: read the remote-SIM state (read-only; never toggles UIM Remote)
+	@test -n "$(HOST)" || { echo "Usage: make rsim-status HOST=<unit-ip>"; echo "Refusing to default: a default address is a default unit."; exit 1; }
+	@ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=10 root@$(HOST) '\
+	  echo "switch:"; wwandctl rsim $(MODEM) switch 2>&1 | head -3; \
+	  echo "status:"; wwandctl rsim $(MODEM) 2>&1 | head -4; \
+	  echo "sims:"; wwandctl sims 2>&1 | head -4'
+## Usage: make rsim-status HOST=192.0.2.10 [MODEM=wwmodem_auto]
+
+rsim-key: ## NR7101: print the restricted authorized_keys line for the SIM host
+	@test -n "$(SIMHOST)" || { echo "Usage: make rsim-key HOST=<unit-ip> SIMHOST=<user>@<laptop>"; exit 1; }
+	@ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=10 root@$(HOST) \
+	  'wwandctl rsim ssh-key $(SIMHOST) 2>&1 | head -14'
+## Usage: make rsim-key HOST=192.0.2.10 SIMHOST=user@laptop
+
+rsim-check: ## NR7101: syntax-check the SIM-lending playbook (no unit touched)
+	@ansible-playbook -i 'localhost,' ansible/playbooks/nr7101-rsim-phone.yml --syntax-check
+## Usage: make rsim-check
 
 phone-uplink-world: ## NR7101: report unsatisfiable apk world entries (read-only)
 	@test -n "$(HOST)" || { echo "Usage: make phone-uplink-world HOST=<unit-ip>"; exit 1; }
