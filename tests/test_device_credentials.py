@@ -182,7 +182,7 @@ def test_probe_uses_bridge_address_when_no_labelled_port(tmp_path, sh):
 @_with_shell
 def test_probe_bridge_or_vlan_must_be_up_to_be_preferred(tmp_path, sh):
     """Up = 'carrying traffic': an up VLAN outranks a down bridge; both up, the
-    bridge goes first. A down bridge still beats a random eth0."""
+    bridge goes first. A down bridge still outranks a random eth0."""
     ports = {"lo": _ZERO, "eth0": _random(1), "br-lan": _LABEL, "wan.10": _LABEL_PLUS_3}
     kinds = {"bridges": ("br-lan",), "vlans": ("wan.10",)}
     up_vlan = _probe(sh, _netfs(tmp_path / "down-bridge", ports, down=("br-lan",), **kinds))
@@ -191,6 +191,37 @@ def test_probe_bridge_or_vlan_must_be_up_to_be_preferred(tmp_path, sh):
     both_up = _probe(sh, _netfs(tmp_path / "both-up", ports, **kinds))
     assert both_up.stdout.split() == [_LABEL]
     assert both_up.stderr.split() == ["br-lan"]
+    down_only = {n: a for n, a in ports.items() if n != "wan.10"}
+    down_bridge = _probe(sh, _netfs(tmp_path / "down-only", down_only, down=("br-lan",), **kinds))
+    assert down_bridge.stdout.split() == [_LABEL]
+    assert down_bridge.stderr.split() == ["br-lan"]
+
+
+@_with_shell
+def test_probe_random_bridge_address_does_not_shadow_a_vendor_one(tmp_path, sh):
+    """As measured on the #1029 unit: a bridge takes its lowest member's address
+    and that member is an AP with a random one. With no labelled port in the
+    list, the bridge that carries a vendor address wins."""
+    net = _netfs(tmp_path, {"lo": _ZERO, "eth0": _random(1), "br-lan": _random(2),
+                            "br-mgmt": _LABEL, "internet": _LABEL_PLUS_3},
+                 bridges=("br-lan", "br-mgmt"))
+    out = _probe(sh, net)
+    assert out.stdout.split() == [_LABEL]
+    assert out.stderr.split() == ["br-mgmt"]
+    assert dc.parse_mac_probe(out.stdout) == (_LABEL, "")
+
+
+@_with_shell
+def test_probe_swconfig_unit_keeps_a_vendor_key(tmp_path, sh):
+    """swconfig board: eth0 carries the vendor address and LAN is a bridge on a
+    VLAN of it — one vendor key, no warning."""
+    net = _netfs(tmp_path, {"lo": _ZERO, "eth0": _LABEL, "eth0.1": _LABEL, "eth0.2": _LABEL,
+                            "br-lan": _LABEL, "wlan0": _LABEL_PLUS_3, "phy0-ap0": _random(5)},
+                 bridges=("br-lan",), vlans=("eth0.1", "eth0.2"))
+    out = _probe(sh, net)
+    assert out.stdout.split() == [_LABEL]
+    assert out.stderr.split() == ["br-lan"]
+    assert dc.parse_mac_probe(out.stdout) == (_LABEL, "")
 
 
 @_with_shell
