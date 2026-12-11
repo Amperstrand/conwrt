@@ -36,7 +36,7 @@ REQUIRED_PARAMS = {
     },
     "ddns": {"domain": "home.example.org", "password": "tok123"},
     "iot": {"key": "iotpass123"},
-    "mesh11sd": {"mesh_id": "testmesh"},
+    "mesh11sd": {"mesh_id": "testmesh", "key": "meshpass123"},
     "fleet_identity": {"salt": "sweep-salt-0123456789"},
     "mptcp-bonding": {
         "server_ipv4": "192.0.2.10",
@@ -64,6 +64,7 @@ REQUIRED_PARAMS = {
         "password": "sspass",
         "upstream_gateway": "192.168.1.1",
     },
+    "port-forward": {"public_port": 8080, "target_ip": "192.168.1.10"},
 }
 
 PRESETS = sorted(registry())

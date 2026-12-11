@@ -4,6 +4,33 @@ from __future__ import annotations
 from profile.plan import ProfilePlan, StepKind
 
 
+def _apk_swap_branch(packages: list[str], remove: list[str]) -> str:
+    """apk branch of a package swap (install `packages`, drop `remove`).
+
+    `apk add` runs FIRST so an offline device keeps its working package.
+    The removal is attempted only when the real `apk add` failure names a
+    package we were told to remove AND is a conflict: ``conflicts`` /
+    ``breaks`` between packages, or ``trying to overwrite`` (an apk v3
+    file conflict, which `--simulate` does not report). Verified on a
+    25.12.6 ws-ap3915i: wpad-basic -> wpad-mbedtls is the first kind,
+    kmod-ath10k-ct -> kmod-ath10k the second. Every other failure
+    (offline, unknown package) is re-printed and fails the script.
+    """
+    pkgs = " ".join(packages)
+    rm = " ".join(remove)
+    show = "printf '%s\\n' \"$_cw_out\""
+    hit = f'for _cw_r in {rm}; do case "$_cw_out" in *"$_cw_r"*) _cw_hit=1;; esac; done'
+    swap = f'[ -n "$_cw_hit" ] && apk del {rm} && apk add {pkgs}'
+    return (
+        f"{{ _cw_out=$(apk add {pkgs} 2>&1) && {show}"
+        f" || {{ _cw_out=$(apk update 2>&1 && apk add {pkgs} 2>&1) && {show}; }}"
+        f" || {{ _cw_hit=; {hit};"
+        " case \"$_cw_out\" in *conflicts*|*breaks*|*\"trying to overwrite\"*)"
+        f" {swap};;"
+        " *) printf '%s\\n' \"$_cw_out\" >&2; false;; esac; }; }"
+    )
+
+
 def opkg_install_script(packages: list[str], remove: list[str] | None = None) -> str:
     """Shell script to install packages — apk on OpenWrt >= 25.x, opkg older.
 
@@ -11,7 +38,12 @@ def opkg_install_script(packages: list[str], remove: list[str] | None = None) ->
     a11bfd6): the apk branch self-heals a missing index (a fresh 25.x
     boot may lack the adb index until `apk update`) and the opkg branch
     short-circuits when every package is already installed so an
-    offline device stays usable (AGENTS.md package rules)."""
+    offline device stays usable (AGENTS.md package rules).
+
+    A swap (install + remove) on apk cannot add first and succeed: apk
+    refuses to select packages that conflict with installed ones
+    (wpad-basic-mbedtls -> wpad-mbedtls on 25.12.6). See
+    `_apk_swap_branch` for how the removal is gated."""
     if remove:
         remove_sfx = (
             f"if command -v apk >/dev/null; then apk del {' '.join(remove)} 2>/dev/null || true; "
@@ -24,10 +56,16 @@ def opkg_install_script(packages: list[str], remove: list[str] | None = None) ->
         installed_checks = " && ".join(
             f'[ -n "$(opkg list-installed {p} 2>/dev/null)" ]' for p in packages
         )
-        install = (
-            f"if command -v apk >/dev/null 2>&1; then apk add {pkgs} || {{ apk update && apk add {pkgs}; }}; "
-            f"else {installed_checks} || {{ opkg update && opkg install {pkgs}; }}; fi"
-        )
+        if remove:
+            install = (
+                f"if command -v apk >/dev/null 2>&1; then {_apk_swap_branch(packages, remove)}; "
+                f"else {installed_checks} || {{ opkg update && opkg install {pkgs}; }}; fi"
+            )
+        else:
+            install = (
+                f"if command -v apk >/dev/null 2>&1; then apk add {pkgs} || {{ apk update && apk add {pkgs}; }}; "
+                f"else {installed_checks} || {{ opkg update && opkg install {pkgs}; }}; fi"
+            )
     else:
         install = ""
     parts = [p for p in (install, remove_sfx) if p]

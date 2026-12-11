@@ -394,4 +394,86 @@ def _build_parser() -> argparse.ArgumentParser:
     discover_parser.add_argument("--json", default="", help="write ladder+results as JSON")
     discover_parser.set_defaults(func=discover_mod.cmd_discover)
 
+    from conwrt import seat as seat_mod
+    seat_mod.add_parser(subparsers)
+
+    from conwrt import initramfs_bake as bake_mod
+    bake_parser = subparsers.add_parser(
+        "initramfs-bake", help="emit the profile-baked overlay for a zycast stage-1 boot (#784)")
+    bake_parser.add_argument("--model-id", required=True, help="registry model id")
+    bake_parser.add_argument("--out", default="initramfs-overlay")
+    bake_parser.add_argument("--ssh-key", default=None)
+    bake_parser.add_argument("--hostname", default="")
+    bake_parser.add_argument("--lan-ip", default="")
+    bake_parser.add_argument("--self-install", default="", metavar="URL",
+                             help="bake the #910 self-installer: stage-1 fetches URL "
+                                  "and runs sysupgrade -n on it autonomously")
+    bake_parser.add_argument("--self-install-sha256", default="", metavar="SHA",
+                             help="the pinned sha256 of the self-install image (the "
+                                  "safety contract — required with --self-install)")
+    bake_parser.set_defaults(func=bake_mod.cmd_initramfs_bake)
+
+    from conwrt import initramfs_splice as splice_mod
+    splice_parser = subparsers.add_parser(
+        "initramfs-splice",
+        help="bake an overlay INTO a stock initramfs image without a toolchain (#910 2a)")
+    splice_parser.add_argument("--stock", required=True,
+                               help="the known-good stock initramfs-recovery image")
+    splice_parser.add_argument("--overlay", required=True,
+                               help="initramfs-bake output directory (its files/ tree), or a files/ tree itself")
+    splice_parser.add_argument("--out", required=True, help="output image path (written only on success)")
+    splice_parser.add_argument("--sdk-host-tools", default=None,
+                               help="the OpenWrt SDK's staging_dir/host/bin (needs the LZMA SDK `lzma`); "
+                                    "default: $CONWRT_SDK_HOST_TOOLS")
+    splice_parser.add_argument("--expect-stock-sha256", default="",
+                               help="refuse unless --stock has this sha256 (the proven-artifact pin)")
+    splice_parser.set_defaults(func=splice_mod.cmd_initramfs_splice)
+
+    from conwrt import esim_preflight as esim_pf_mod
+    esim_pf_parser = subparsers.add_parser(
+        "esim-preflight",
+        help="the stage-gated checklist driver: flash -> configure -> eSIM (#835)")
+    esim_pf_parser.add_argument("--stage", required=True,
+                              choices=["flash", "configure", "esim"])
+    esim_pf_parser.add_argument("--image", default=None)
+    esim_pf_parser.add_argument("--expect-model", default="7101")
+    esim_pf_parser.add_argument("--specimen-mac", default=None)
+    esim_pf_parser.add_argument("--staging-iface", default="enp2s0.999")
+    esim_pf_parser.add_argument("--poe-verified", action="store_true")
+    esim_pf_parser.add_argument("--unit", default=None)
+    esim_pf_parser.add_argument("--preset", default=None)
+    esim_pf_parser.add_argument("--card-diff-path", default=None)
+    esim_pf_parser.add_argument("--modem-stable", action="store_true")
+    esim_pf_parser.add_argument("--activation-code", default=None)
+    esim_pf_parser.add_argument("--json", action="store_true")
+    esim_pf_parser.set_defaults(func=esim_pf_mod.cmd_esim_preflight)
+
+    from conwrt import cmd_esim_bundle as esim_bundle_mod
+    esim_bundle_parser = subparsers.add_parser(
+        "esim-bundle",
+        help="verify + side-load the eSIM toolchain onto a no-internet router (#856)")
+    esim_bundle_parser.add_argument("--artifact", required=True,
+                                    help="path to the lpac-openwrt bundle tarball")
+    esim_bundle_parser.add_argument("--verify-only", action="store_true",
+                                    help="verify the artifact, print the manifest, exit")
+    esim_bundle_parser.add_argument("--push", default=None, metavar="IP",
+                                    help="side-load onto the router at IP (scp -O + tar)")
+    esim_bundle_parser.set_defaults(func=esim_bundle_mod.cmd_esim_bundle)
+
+    from conwrt import cmd_overlay as overlay_mod
+    overlay_parser = subparsers.add_parser(
+        "overlay",
+        help="build the post-flash identity overlay tarball for sysupgrade -f (#828)")
+    overlay_parser.add_argument("--out", default=None, metavar="PATH",
+                                help="write the tarball to PATH (default: mkstemp, printed)")
+    overlay_parser.add_argument("--lan-ip", default=None, metavar="IP",
+                                help="pin the first-boot LAN IPv4 (flag > config)")
+    overlay_parser.add_argument("--authorized-keys", default=None, metavar="KEY_OR_PATH",
+                                help="public key text or path to a .pub file")
+    overlay_parser.add_argument("--keep-dhcp", action="store_true",
+                                help="do NOT suppress LAN DHCP/RA (isolated-bay tests only)")
+    overlay_parser.add_argument("--print-command", action="store_true",
+                                help="also print the scp+sysupgrade lines to paste")
+    overlay_parser.set_defaults(func=overlay_mod.cmd_overlay)
+
     return parser

@@ -94,15 +94,10 @@ def build_local_form(endpoint: str, field: str = "firmware") -> str:
     )
 
 
-# The device responds with "Upgrade successfully!" only when it can — most
-# POSTs end mid-navigation because flashing starts immediately. A hung
-# navigation is therefore NOT proof of acceptance: an idle-dead recovery
-# server (window > ~5-8 min since arming) ACCEPTS THE TCP CONNECTION and
-# never responds, which looks identical from the browser side (seen live
-# 2026-10-19: two "page is navigating" verdicts while the recovery server
-# stayed ARP-present — the POSTs never consumed). The only in-band proof
-# is a real response body; everything else is PENDING until the caller
-# verifies the recovery server VANISHED (ARP for the recovery IP).
+# A hung navigation is NOT proof of acceptance: an idle-dead recovery server
+# ACCEPTS THE TCP CONNECTION and never responds (2026-10-19). Idle-dead is a
+# class, not a clock (2026-12-07: an arming >2 h old consumed the POST). Only
+# a real response body is proof; all else is PENDING until it VANISHES (ARP).
 _ACCEPTED_MARKERS = (
     "upgrade successfully",
 )
@@ -195,8 +190,13 @@ def upload(image_path: str, endpoint: str, field: str = "firmware",
                         page.wait_for_selector("input[type=file]", timeout=10000)
                         log(f"attempt {attempt}: form ready ({target})")
                         break
-                    except Exception as e:  # noqa: BLE001 — retry ladder is the point
-                        transcript.append(str(e).splitlines()[0])
+                    except Exception as e:
+                        # an exception whose str() is empty would crash
+                        # splitlines()[0] (found by the fake-playwright
+                        # driver tests: bare TimeoutError()) — degrade to
+                        # the exception class name instead.
+                        transcript.append(str(e).splitlines()[0] if str(e)
+                                          else type(e).__name__)
                         log(f"attempt {attempt} failed: {str(e)[:110]}")
                 else:
                     transcript.append("recovery page never loaded")
@@ -213,7 +213,7 @@ def upload(image_path: str, endpoint: str, field: str = "firmware",
                     page.wait_for_load_state("load", timeout=timeout * 1000)
                     body = page.content()[:200].replace("\n", " ")
                     transcript.append(f"page: {body}")
-                except Exception as e:  # noqa: BLE001 — mid-flash endings land here
+                except Exception as e:
                     transcript.append(f"post-upload wait: {str(e)[:110]}")
                 return classify_outcome("\n".join(transcript))
             finally:

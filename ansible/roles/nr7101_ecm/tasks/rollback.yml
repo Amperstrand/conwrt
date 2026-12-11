@@ -1,0 +1,55 @@
+# Rollback the ECM composition switch.
+#
+# The composition switch is the only destructive step in the ECM role, so it
+# gets an explicit way back. This restores the value recorded in the marker and
+# re-enumerates the modem. It does not touch any other configuration.
+#
+# Usage:
+#   ansible-playbook -i ansible/inventory/nr7101.yml \
+#     ansible/playbooks/nr7101-ecm.yml -e ansible_host=... -e nr7101_ecm_rollback=true
+
+- name: Read the recorded previous composition
+  ansible.builtin.raw: cat {{ nr7101_ecm_marker }}.prev 2>/dev/null || echo "none"
+  register: ecm_prev
+  changed_when: false
+
+- name: Refuse to roll back without a recorded value
+  ansible.builtin.assert:
+    that:
+      - ecm_prev.stdout | trim != "none"
+    fail_msg: |
+      No previous composition recorded at {{ nr7101_ecm_marker }}.prev.
+      The role has not been run on this unit, or the marker was removed.
+      Nothing to restore — do not guess a value.
+    quiet: true
+
+- name: Restore the previous composition
+  ansible.builtin.raw: |
+    set -e
+    prev="$(cat {{ nr7101_ecm_marker }}.prev)"
+    for d in /sys/bus/usb/devices/*; do
+      [ -f "$d/idVendor" ] || continue
+      [ "$(cat $d/idVendor)" = "{{ nr7101_ecm_usb_vendor }}" ] || continue
+      [ "$(cat $d/idProduct)" = "{{ nr7101_ecm_usb_product }}" ] || continue
+      for f in $d/*/usbnet $d/usbnet; do
+        [ -f "$f" ] && echo "$prev" > "$f"
+      done
+      break
+    done
+    echo "restored usbnet=$prev"
+  register: ecm_restore
+  changed_when: true
+
+- name: Remove the interface so netifd stops trying to use it
+  ansible.builtin.raw: |
+    uci -q delete network.{{ nr7101_ecm_iface }}
+    zone="$(uci show firewall | sed -n "s/^firewall\.\([^.]*\)\.name='wan'$/\1/p" | head -1)"
+    [ -n "$zone" ] && uci -q del_list firewall.$zone.network={{ nr7101_ecm_iface }}
+    uci commit network
+    uci commit firewall
+    echo "config removed"
+  changed_when: true
+
+- name: Report
+  ansible.builtin.debug:
+    msg: "{{ ecm_restore.stdout }} — config removed. Re-enumerate the modem or power-cycle to complete."

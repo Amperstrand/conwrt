@@ -2,7 +2,7 @@ SHELL := /bin/bash
 SCRIPTS_DIR := scripts
 SCHEMAS_DIR := schemas
 
-.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check
+.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests
 
 help: ## Show this help
 	@echo "Usage: make [target] [ARGS='...']"
@@ -14,15 +14,15 @@ help: ## Show this help
 lint: ## Run ruff, severity-gated shellcheck (when installed), and shell syntax checks
 	@echo "Running ruff..."
 	@ruff check scripts tests
-	@echo "Running shellcheck (severity=error) over scripts/*.sh..."
+	@echo "Running shellcheck (severity=error) over scripts/ + recipes/ + tests/smoke.sh + tools/nadanada/..."
 	@if command -v shellcheck >/dev/null 2>&1; then \
-		shellcheck --severity=error $(SCRIPTS_DIR)/*.sh $(SCRIPTS_DIR)/lib/*.sh 2>/dev/null \
+		shellcheck --severity=error $(SCRIPTS_DIR)/*.sh $(SCRIPTS_DIR)/lib/*.sh $(SCRIPTS_DIR)/conwrt-lite/lib/*.sh recipes/*/*.sh recipes/*/*/*.sh tests/smoke.sh tools/nadanada/*.sh 2>/dev/null \
 			|| { echo "FAIL: shellcheck findings at severity=error (see above)"; exit 1; }; \
 		echo "  OK: no severity=error findings"; \
 	else \
 		echo "  SKIP: shellcheck not installed (CI installs it; local boxes may not have it)"; \
 	fi
-	@echo "Linting shell scripts..."
+	@echo "Linting shell scripts (scripts/ with bash -n; tools/nadanada/ with the shell each one names)..."
 	@FAIL=0; \
 	for f in $(SCRIPTS_DIR)/*.sh $(SCRIPTS_DIR)/lib/*.sh; do \
 		if [ -f "$$f" ]; then \
@@ -32,6 +32,15 @@ lint: ## Run ruff, severity-gated shellcheck (when installed), and shell syntax 
 			else \
 				echo "  OK: $$f"; \
 			fi; \
+		fi; \
+	done; \
+	for f in tools/nadanada/*.sh; do \
+		case "$$(head -n 1 "$$f")" in *bash*) sh=bash ;; *) sh=sh ;; esac; \
+		if ! "$$sh" -n "$$f"; then \
+			echo "FAIL: $$f ($$sh -n)"; \
+			FAIL=1; \
+		else \
+			echo "  OK: $$f ($$sh -n)"; \
 		fi; \
 	done; \
 	if [ "$$FAIL" -ne 0 ]; then exit 1; fi
@@ -221,6 +230,102 @@ parity-check: ## #118: Python(jsonschema) and Rust(types) must agree on corpus +
 rust-test: ## Run Rust workspace tests only
 	cargo test --workspace
 
+##
+## NR7101 eSIM (Ansible) — see ansible/roles/nr7101_esim/README.md
+##
+## Every target below wraps ansible/playbooks/nr7101-esim.yml; none of them
+## reimplements a gate. HOST= is the only required variable and has no default,
+## because a default address is a default unit — the wrong one on a bench with
+## several identical boxes. Inventory lives at ansible/inventory/nr7101.yml and
+## carries no unit identifiers (AGENTS.md: MACs, serials and bench addresses are
+## operator-private).
+##
+## Free vs paid: nothing here purchases or holds an activation code, and the
+## paid download is not reachable from any target. `esim-gates` and
+## `esim-cold-reset` cost nothing and are the two steps to run before spending
+## one.
+
+ESIM_PLAYBOOK := ansible/playbooks/nr7101-esim.yml
+ESIM_INVENTORY := ansible/inventory/nr7101.yml
+ESIM_RUN = ansible-playbook -i $(ESIM_INVENTORY) $(ESIM_PLAYBOOK) $(if $(HOST),-e ansible_host=$(HOST),) $(if $(LIMIT),--limit $(LIMIT),) $(ARGS)
+
+esim-check: ## NR7101: prove the Ansible role is wired (syntax + inventory, no network)
+	@ansible-playbook -i $(ESIM_INVENTORY) $(ESIM_PLAYBOOK) --syntax-check
+	@echo "OK: playbook and role parse; nothing was contacted."
+## Usage: make esim-check
+
+esim-gates: ## NR7101: run every read gate on the unit (FREE — no card mutation, no code spent)
+	@test -n "$(HOST)" || { echo "Usage: make esim-gates HOST=<unit-ip>"; echo "Refusing to guess a default: a default address is a default unit."; exit 1; }
+	@echo "NOTE: installs the pinned bundle + gates script if absent (writes to the unit)."
+	@echo "      For a pure dry run that writes nothing: make esim-gates-dry-run HOST=$(HOST)"
+	@$(ESIM_RUN)
+## Usage: make esim-gates HOST=192.0.2.10
+
+esim-gates-dry-run: ## NR7101: read gates only, writes nothing (--check; needs the bundle already installed)
+	@test -n "$(HOST)" || { echo "Usage: make esim-gates-dry-run HOST=<unit-ip>"; exit 1; }
+	@echo "NOTE: --check writes nothing, so it cannot install the bundle. On a unit with"
+	@echo "      nothing installed the play says so and stops — that is the correct answer."
+	@$(ESIM_RUN) --check
+## Usage: make esim-gates-dry-run HOST=192.0.2.10
+
+esim-cold-reset: ## NR7101: gates INCLUDING the cold re-power (FREE — REQUIRED before any paid download)
+	@test -n "$(HOST)" || { echo "Usage: make esim-cold-reset HOST=<unit-ip>"; exit 1; }
+	@echo "NOTE: this re-powers the eUICC. It is a card-power event, not a profile"
+	@echo "      operation — no activation code is involved — but do not remove the card."
+	@$(ESIM_RUN) -e nr7101_esim_run_repower=true
+## Usage: make esim-cold-reset HOST=192.0.2.10
+
+esim-preflight: ## NR7101: the free SM-DP+ reachability + transport preflight (scripts/esim-preflight.py)
+	@test -n "$(HOST)" || { echo "Usage: make esim-preflight HOST=<unit-ip> [DP=rsp-3104.idemia.io]"; exit 1; }
+	@echo "NOTE: --collect-cold-reset re-powers the card. Pass COLLECT_COLD_RESET=0 to skip."
+	@python3 scripts/esim-preflight.py --host "$(HOST)" \
+		$(if $(DP),--dp $(DP),) \
+		--gates tools/nadanada/nr7101-esim-gates.sh \
+		--relay-path "$$PWD/tools/nadanada/esim-http-relay/relay.py" \
+		$(if $(filter 0,$(COLLECT_COLD_RESET)),,--collect-cold-reset)
+## Usage: make esim-preflight HOST=192.0.2.10 DP=rsp-3104.idemia.io
+
+esim-dp-reach: ## NR7101: prove the SM-DP+ answers from THIS host (FREE — any HTTP status passes)
+	@test -n "$(DP)" || { echo "Usage: make esim-dp-reach DP=rsp-3104.idemia.io [CA=tools/nadanada/gsma-ci-bundle.pem]"; exit 1; }
+	@printf 'DP %s -> HTTP ' "$(DP)"; \
+	code=$$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 \
+		--cacert "$(or $(CA),tools/nadanada/gsma-ci-bundle.pem)" "https://$(DP)/" 2>/dev/null); \
+	echo "$$code"; \
+	if [ "$$code" = "000" ]; then \
+		echo "FAIL: no HTTP status. TLS, CA chain or routing is wrong — a code would be wasted."; exit 1; \
+	fi; \
+	echo "PASS: any HTTP status proves TLS + routing. 403/405 from a production DP is normal."
+## Usage: make esim-dp-reach DP=rsp-3104.idemia.io
+
+esim-relay: ## NR7101: run lpac on the unit THROUGH the host-side relay (ARGS='chip info')
+	@test -n "$(HOST)" || { echo "Usage: make esim-relay HOST=<unit-ip> ARGS='chip info'"; exit 1; }
+	@echo "NOTE: the relay is HOST-side by design — a unit with no profile has no WAN,"
+	@echo "      so the SM-DP+ request must come from a machine that has one."
+	@NADANADA_ROUTER=root@$(HOST) \
+		NADANADA_CA_BUNDLE=tools/nadanada/gsma-ci-bundle.pem \
+		python3 tools/nadanada/esim-http-relay/relay.py -- $(ARGS)
+## Usage: make esim-relay HOST=192.0.2.10 ARGS='profile list'
+
+esim-bogus-proof: ## NR7101: prove the pre-BPP protocol end-to-end with a BOGUS id (FREE, expected to be Refused)
+	@test -n "$(HOST)" || { echo "Usage: make esim-bogus-proof HOST=<unit-ip>"; exit 1; }
+	@echo "This spends NOTHING: the matching ID is fabricated, so the DP refuses it."
+	@echo "Success is 'Refused' at the end. 'HTTP transport failed' means STOP."
+	@NADANADA_ROUTER=root@$(HOST) \
+		NADANADA_CA_BUNDLE=tools/nadanada/gsma-ci-bundle.pem \
+		python3 tools/nadanada/esim-http-relay/relay.py -- \
+		profile download -a 'LPA:1$$rsp-3104.idemia.io$$BOGUS-BOGUS-BOGUS-BOGUS'
+## Usage: make esim-bogus-proof HOST=192.0.2.10
+## The matching ID must stay bogus: the DP address is fixed and not a knob, so
+## this target cannot be pointed at a real code by accident. A real code passed
+## here would be consumed at the load stage.
+## Quoting is load-bearing: `$$` becomes a literal `$` for make, and the shell
+## single quotes stop it expanding that away to nothing. With double quotes the
+## activation code silently loses its `$` separators and lpac reports
+## activation_code "invalid" — a green-looking run that proved nothing.
+
+esim-tests: ## NR7101: the hardware-free test suites for the gates and the role
+	@python3 -m pytest tests/test_nr7101_esim_gates.py tests/test_nr7101_ansible_role.py -q
+
 ipk: ## Build conwrt ipk for OpenWrt
 	@$(SCRIPTS_DIR)/build_ipk.sh --output dist $(ARGS)
 
@@ -228,3 +333,129 @@ clean: ## Remove .tmp files from runs/
 	@echo "Cleaning .tmp directories..."
 	@find runs/ -type d -name '.tmp' -exec rm -rf {} + 2>/dev/null || true
 	@echo "Done."
+
+## ---------------------------------------------------------------------------
+## Cellular WAN (ECM) on the NR7101
+##
+## These targets configure the data path that actually carries traffic on this
+## hardware. They are separate from the eSIM targets above: those provision a
+## profile onto the card, these turn a provisioned card into a working WAN.
+##
+## Order: esim-* first (the profile), then ecm-* (the data path).
+##
+## `ecm-wan` re-enumerates the modem's USB interface, which drops the WAN link
+## for a few seconds. It does not touch the eSIM card and cannot spend a code.
+## ---------------------------------------------------------------------------
+
+ECM_PLAYBOOK := ansible/playbooks/nr7101-ecm.yml
+ECM_RUN = ansible-playbook -i $(ESIM_INVENTORY) $(ECM_PLAYBOOK) $(if $(HOST),-e ansible_host=$(HOST),) $(if $(LIMIT),--limit $(LIMIT),) $(ARGS)
+ECM_REQUIRE_HOST = test -n "$(HOST)" || { echo "Usage: make $(1) HOST=<unit-ip>"; echo "Refusing to guess a default: a default address is a default unit."; exit 1; }
+
+ecm-check: ## NR7101: prove the ECM playbook parses (no network, contacts nothing)
+	@ansible-playbook -i $(ESIM_INVENTORY) $(ECM_PLAYBOOK) --syntax-check
+	@echo "OK: ECM playbook and role parse; nothing was contacted."
+## Usage: make ecm-check
+
+ecm-wan: ## NR7101: configure the ECM cellular WAN and ASSERT it carries traffic
+	@$(call ECM_REQUIRE_HOST,ecm-wan)
+	@echo "NOTE: this switches the modem's USB composition to ECM and re-enumerates it."
+	@echo "      The WAN link drops for a few seconds. No card operation, no code spent."
+	@echo "      It asserts on the node that an address, a default route and real"
+	@echo "      traffic exist — the play's own report is not the evidence."
+	@$(ECM_RUN)
+## Usage: make ecm-wan HOST=192.0.2.10
+
+ecm-status: ## NR7101: read the cellular WAN state from the node (read-only)
+	@$(call ECM_REQUIRE_HOST,ecm-status)
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) '\
+		echo "== netdev"; ip -4 addr show usb0 2>/dev/null | grep "inet " || echo "  no address"; \
+		echo "== route"; ip route | grep "^default" || echo "  no default route"; \
+		echo "== zone"; uci show firewall | grep -i "network" | grep -c cellular || echo "  not in a zone"; \
+		echo "== probe"; ping -c 2 -W 3 -I usb0 1.1.1.1 2>&1 | tail -2'
+## Usage: make ecm-status HOST=192.0.2.10
+
+nr7101-storage-report: ## NR7101: read the real flash/UBI budget from the node (read-only)
+	@test -n "$(HOST)" || { echo "Usage: make nr7101-storage-report HOST=<unit-ip>"; echo "Refusing to default: a default address is a default unit."; exit 1; }
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) '\
+		echo "== mtd layout"; cat /proc/mtd; \
+		echo "== ubi volumes"; for v in /sys/class/ubi/ubi0_*; do \
+			printf "  %-14s data_bytes=%s reserved_ebs=%s\n" "$$(cat $$v/name)" "$$(cat $$v/data_bytes)" "$$(cat $$v/reserved_ebs)"; done; \
+		echo "== eraseblock"; cat /sys/class/ubi/ubi0/eraseblock_size; \
+		echo "== squashfs (/rom)"; df -h /rom | tail -1; \
+		echo "== overlay"; df -h /overlay | tail -1; \
+		echo "== rootfs_data cap (empty = auto-fill)"; fw_printenv -n rootfs_data_max 2>&1 | tail -1'
+## Usage: make nr7101-storage-report HOST=192.0.2.10
+
+nr7101-image-size-check: ## NR7101: gate image(s) on the UBI fit + overlay invariants
+	@test -n "$(IMAGE)" || { echo "Usage: make nr7101-image-size-check IMAGE=<path.bin>"; echo "Budget: make nr7101-image-size-check IMAGE="; exit 1; }
+	@python3 scripts/nr7101-image-size-check.py $(IMAGE)
+## Usage: make nr7101-image-size-check IMAGE=out/...squashfs-sysupgrade.bin
+
+nr7101-image-budget: ## NR7101: print the storage budget ceiling (no network)
+	@python3 scripts/nr7101-image-size-check.py --print-budget
+## Usage: make nr7101-image-budget
+
+nr7101-image-tests: ## NR7101: the storage-gate test suite (hardware-free)
+	@python3 -m pytest tests/test_nr7101_image_size_gate.py -q
+
+ecm-rollback: ## NR7101: restore the modem's previous USB composition and remove the WAN config
+	@$(call ECM_REQUIRE_HOST,ecm-rollback)
+	@echo "NOTE: restores the composition recorded by the role and deletes the WAN"
+	@echo "      interface. Does not touch the eSIM profile."
+	@$(ECM_RUN) -e nr7101_ecm_rollback=true
+## Usage: make ecm-rollback HOST=192.0.2.10
+# ---- NR7101 bootstrap (from scratch, one command) -------------------------
+#
+# Two targets by design: the read-only one is the DEFAULT, because a
+# from-scratch command that mutates a unit the first time you run it is a
+# command you cannot safely try. `bootstrap` proves the toolchain and the unit;
+# `bootstrap-apply` then does the bring-up it just proved is possible.
+
+bootstrap: ## NR7101: from scratch, ONE command — prove toolchain + unit (read-only; then says what to run)
+	@test -n "$(HOST)" || { echo "Usage: make bootstrap HOST=<unit-ip>"; echo "Refusing to guess a default: a default address is a default unit."; exit 1; }
+	@echo "== 1/6 toolchain"
+	@command -v python3 >/dev/null || { echo "FAIL: python3 missing"; exit 1; }
+	@command -v ansible-playbook >/dev/null || { echo "FAIL: ansible-playbook missing (pip install ansible-core)"; exit 1; }
+	@command -v ssh >/dev/null || { echo "FAIL: ssh missing"; exit 1; }
+	@command -v curl >/dev/null || { echo "OK: python3, ansible-playbook, ssh, curl"; }
+	@echo "== 2/6 playbooks parse"
+	@ansible-playbook -i $(ESIM_INVENTORY) $(ECM_PLAYBOOK) --syntax-check >/dev/null && echo "OK: ECM playbook"
+	@ansible-playbook -i $(ESIM_INVENTORY) $(ESIM_PLAYBOOK) --syntax-check >/dev/null && echo "OK: eSIM playbook"
+	@echo "== 3/6 unit reachable + identified"
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) 'echo "OK: ssh answered"' || { echo "FAIL: cannot ssh to $(HOST)"; echo "     keys must work (BatchMode); see docs/nr7101/ONBOARDING-FROM-SCRATCH.md"; exit 1; }
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) 'b=$$(cat /tmp/sysinfo/board_name); [ "$$b" = "zyxel,nr7101" ] && echo "OK: board $$b" || { echo "FAIL: board is $$b, expected zyxel,nr7101 — STOP, wrong unit"; exit 1; }'
+	@echo "== 4/6 flash headroom"
+	@ssh -o BatchMode=yes root@$(HOST) 'df -k /overlay | tail -1 | awk "{printf \"     overlay: %s MB free (%s used)\\n\", int(\$$4/1024), \$$5}"'
+	@echo "== 5/6 modem + SIM"
+	@$(MAKE) --no-print-directory _bootstrap_sim HOST=$(HOST)
+	@echo "== 6/6 hardware-free test suites"
+	@$(MAKE) --no-print-directory esim-tests
+## Usage: make bootstrap HOST=192.0.2.10
+
+# Helper: stream tools/nadanada/nr7101-bootstrap-sim.sh to the unit over ssh.
+# The script lives in a file because the nested quoting of AT+QCFG="usbnet"
+# inside a make recipe printed the command echo instead of the reply and
+# looked like success.
+_bootstrap_sim:
+	@test -n "$(HOST)" || { echo "Usage: make _bootstrap_sim HOST=<unit-ip>"; exit 1; }
+	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) 'sh -s' < tools/nadanada/nr7101-bootstrap-sim.sh
+	@echo ""
+	@echo "PROVEN. Nothing was changed on the unit."
+	@echo "Next, one command to bring it up:"
+	@echo "    make bootstrap-apply HOST=$(HOST)"
+## Usage: make bootstrap HOST=192.0.2.10
+
+bootstrap-apply: ## NR7101: from scratch, ONE command — bring up the ECM cellular WAN and assert traffic
+	@test -n "$(HOST)" || { echo "Usage: make bootstrap-apply HOST=<unit-ip>"; exit 1; }
+	@$(MAKE) --no-print-directory bootstrap HOST=$(HOST)
+	@echo ""
+	@echo "== configuring the ECM cellular WAN (re-enumerates the modem; WAN drops a few seconds)"
+	@$(ECM_RUN)
+	@echo ""
+	@echo "== independent read-back from the node (not the play's own report)"
+	@$(MAKE) --no-print-directory ecm-status HOST=$(HOST)
+	@echo ""
+	@echo "If an address, a default route and 0% loss are above, the unit is a gateway."
+	@echo "Next: a paid eSIM profile, if the SIM is empty — docs/nr7101/ONBOARDING-FROM-SCRATCH.md"
+## Usage: make bootstrap-apply HOST=192.0.2.10
+

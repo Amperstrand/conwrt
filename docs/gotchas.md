@@ -544,3 +544,89 @@ must answer within seconds. Exactly ONE announcer per segment is the invariant
 (here: the ERX only — verified post-fix). Fix on a production AP is
 odhcpd-only (never touches hostapd/netifd wireless): WiFi associations and
 IPv4 are outside the blast radius.
+
+## First flash runs from RAM — nothing persists until the sysupgrade to a permanent image
+
+(Motivating incident: 2026-11-24 remote NR7101 bring-up — a freshly
+zycast'd unit was diagnosed as "OpenWrt running entirely from RAM, no
+overlay mounted, no UBI attached; config disappears on reboot". That is
+not a fault — it is stage 1 of the two-stage flash flow working exactly
+as designed. Full mechanism: `docs/zycast.md` §1c.)
+
+**What happens:** the recovery flash path (zycast on Zyxel, and
+initramfs-recovery images generally) writes a self-contained
+kernel+ramdisk into the kernel slot(s). The boot environment copies it
+to RAM and jumps in: root filesystem = ramdisk → no flash rootfs → no
+overlay → **nothing persists across reboot** (`uci commit`, installed
+keys, DHCP suppression all die), and dropbear host keys regenerate every
+boot.
+
+**How to tell which stage you are on (read-only):**
+
+```sh
+mount | grep -E 'overlay|ubi'   # empty output = RAM-only stage
+cat /tmp/sysinfo/board_name     # confirm model anyway
+```
+
+**What to do:** don't repair "broken persistence" — finish the flow.
+`sysupgrade -n` the PERMANENT image from the running initramfs; its
+first boot creates the overlay and persistence begins. Ship identity
+atomically with that sysupgrade: conwrt's flash path already attaches a
+`-f` overlay tarball with the rogue-DHCP triple, and
+`build_overlay_tarball(lan_ip="192.168.X.Y")` additionally pins the LAN
+address via a first-boot uci-defaults script — so the permanent image
+comes up on your IP with DHCP already quiet (never competing with
+another 192.168.1.1). Until that boot: keep the unit on an isolated
+port/VLAN — a stage-1 unit re-arms its DHCP server on every reboot
+(your runtime suppression does not survive).
+
+**Do NOT confuse with:** the octeon initramfs-sysupgrade breakage
+(§above) — that is a *different* failure (sysupgrade FROM initramfs
+broken on that target); on ramips/mt7621 sysupgrade-from-initramfs is
+the proven path.
+
+## firewall4 time windows and a full /tmp (EdgeRouter X, OpenWrt 25.12, 2026-12-07)
+
+Learned while building `scripts/erx_device_schedule.py` (wall-clock
+"no internet" windows for LAN devices). All three were measured on the
+device, not read from documentation.
+
+### Traffic-rule time restrictions never cut a running flow
+
+fw4's `chain forward` starts with
+`ct state vmap { established : accept, related : accept }`, so every UCI
+traffic rule — including one with *Time Restrictions* — is evaluated for
+NEW connections only. A video, game or download already open at the
+window's start keeps going. Measured: a reject placed where a `lan -> wan`
+rule lands let an already-running ping continue; the same reject in a base
+chain with `priority -1` cut it on its next packet.
+
+**What to do:** put time rules in a raw include with its own chain
+(`type filter hook forward priority -1`), e.g. under `/etc/nftables.d/`.
+
+### `meta hour "HH:MM:SS"` is parsed in the nft process's own timezone
+
+The hours in a rule are converted using the LOCAL timezone of the `nft`
+process that loads the ruleset (`"20:00:00"` was stored as 19:00 under
+`TZ=CET`). A router without zoneinfo — `/etc/localtime` dangling, no
+`/usr/share/zoneinfo` — runs `nft` and `fw4` in UTC, so the rule means UTC
+hours, whatever the owner intended. The range end is INCLUSIVE (render
+`end - 1s`), weekdays must be full names (`Monday`; `Mon` is rejected),
+and numeric hours are not ms-of-day.
+
+**What to do:** render the hours for the router's actual clock (`date +%z`)
+and re-render after a DST change; the tool's `sync` does both.
+
+### A long-lived router's /tmp fills up, and services notice before you do
+
+/tmp is a tmpfs shared by dnsmasq (lease file), odhcpd (`/tmp/hosts`),
+uci staging (`/tmp/.uci`), TFTP-boot staging and every watcher log a
+session forgets. At 100 % the first symptoms are in `logread`
+(`odhcpd: Error flushing tmpfile: No space left on device`) and in
+"impossible" failures: a pidfile that cannot be written, a `touch` that
+fails. `fw4` keeps its lock and state under `/var/run` (→ `/tmp`), so a
+reload on such a box is a gamble.
+
+**What to do:** `df -k /tmp` is part of the pre-change readback on any
+router with months of uptime; clear stale staging (never another lane's
+live capture) before touching the firewall.

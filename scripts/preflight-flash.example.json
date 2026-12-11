@@ -1,5 +1,5 @@
 {
-  "_notice": "TEMPLATE — replace every value with YOUR campaign's specifics. Never commit real unit MACs/bench identifiers (species-level only; keep unit data in your private inventory). Linux-only tool (ip/ss/ethtool//proc).",
+  "_notice": "TEMPLATE — replace every value with YOUR campaign's specifics. Never commit real unit MACs/bench identifiers (species-level only; keep unit data in your private inventory). Linux-only tool (ip/ss/ethtool//proc). For a U-Boot recovery-page flash (host = HTTP client) set \"transport\": \"http-recovery\" and \"server_ip\": \"<unit recovery address>\"; recovery_ip is then the HOST's address on the recovery subnet.",
   "nic": "enx<your-usb-adapter>",
   "recovery_ip": "192.0.0.1",
   "device_ip": "192.168.32.1",

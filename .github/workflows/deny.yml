@@ -1,0 +1,49 @@
+name: Deny
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'deny.toml'
+      - '**/Cargo.toml'
+      - '.github/workflows/deny.yml'
+  pull_request:
+    paths:
+      - 'Cargo.lock'
+      - 'Cargo.toml'
+      - 'deny.toml'
+      - '**/Cargo.toml'
+      - '.github/workflows/deny.yml'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  deny:
+    runs-on: ubuntu-latest
+    # 2026-11-25: the self-hosted runner has no default cap — a starved
+    # cargo install/cargo deny leg ran 24h0m1s before failing (PR #702's
+    # deny check). Same class #802 capped for ci.yml/rust.yml. 20 min is
+    # ~3x the healthy install+check time.
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # Follows rust-toolchain.toml (pinned 1.99.0 since #149), same as
+      # rust.yml — avoids the @stable-vs-pin mismatch called out there.
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: 1.99.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-deny
+        # Pinned (issue #898): an unpinned install floated 0.20.2 -> 0.22.2
+        # mid-November and silently changed the lane's semantics — 0.22
+        # stopped surfacing unmaintained informational advisories entirely
+        # (the deny.toml ignore entries went inert as "not encountered"
+        # warnings, no red build ever fired). Same rationale as the
+        # toolchain pin in rust-toolchain.toml: bump DELIBERATELY, with the
+        # cargo-deny changelog checked for advisory-handling and config
+        # schema changes (e.g. the removed [advisories] unmaintained field).
+        run: cargo install cargo-deny --version 0.22.2 --locked
+      - run: cargo deny check

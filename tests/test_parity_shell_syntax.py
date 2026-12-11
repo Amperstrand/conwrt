@@ -20,33 +20,46 @@ from pathlib import Path
 
 import pytest
 
-from test_parity_rust_plan import _fixtures, REPO
+from test_parity_rust_plan import (
+    _fixtures,
+    plan_render_bin,  # noqa: F401,F811 — pytest discovers cross-module fixtures via the import
+)
 
 
 class TestCorpusShellSyntax:
-    def test_every_fixture_renders_shell_clean(self):
-        bin_path = Path(os.environ.get("CARGO_TARGET_DIR", str(REPO / "target"))) / "debug" / "conwrt-plan-render"
-        if not bin_path.exists():
-            build = subprocess.run(
-                [shutil.which("cargo") or "cargo", "build", "-q",
-                 "-p", "conwrt-cli", "--bin", "conwrt-plan-render"],
-                cwd=str(REPO), capture_output=True, text=True,
-            )
-            assert build.returncode == 0, f"render bin build failed: {build.stderr[-300:]}"
+    # the render binary resolves through the SAME stamped, stale-guarded
+    # path as the parity harness (#432 + follow-up): this file's old
+    # inline resolution was a second, un-fixed copy of the hazard.
+    def test_every_fixture_renders_shell_clean(
+        self, plan_render_bin,  # noqa: F811 — param lookup, not a redefinition
+    ):
+        bin_path = Path(plan_render_bin)
         checked = 0
         failures: list[str] = []
         for fixture in _fixtures():
             name = fixture["stem"]
             path = Path(fixture["path"])
-            proc = subprocess.run(
-                [str(bin_path), str(path)],
-                capture_output=True, text=True, timeout=120,
-            )
-            assert proc.returncode == 0, (
-                f"{name}: render failed: {proc.stderr[:300]}"
-            )
+            # Plan-side-only use cases (documented no-Rust-arm GAPs, e.g.
+            # maas-portable-lab #768) have no Profile to render through —
+            # their PYTHON render is the shell this gate exists to check.
+            # Use it directly instead of skipping: the syntax gate must
+            # cover every fixture in the corpus.
+            no_arm = any("no Rust Profile arm" in r
+                         for r in (fixture["entry"] or {}).get("gap_reasons") or [])
+            if no_arm:
+                from test_parity_rust_plan import _python_render
+                script = _python_render(fixture["fixture"])
+            else:
+                proc = subprocess.run(
+                    [str(bin_path), str(path)],
+                    capture_output=True, text=True, timeout=120,
+                )
+                assert proc.returncode == 0, (
+                    f"{name}: render failed: {proc.stderr[:300]}"
+                )
+                script = proc.stdout
             syntax = subprocess.run(
-                ["sh", "-n"], input=proc.stdout,
+                ["sh", "-n"], input=script,
                 capture_output=True, text=True, timeout=60,
             )
             if syntax.returncode != 0:

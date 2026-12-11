@@ -15,7 +15,7 @@ Per-model status:
 
 | Model | Modem | Appendix | Status |
 |---|---|---|---|
-| Zyxel NR7101 | Quectel RG502Q-EA | A (filled) | production-proven (download, enable, rollback, silent.link) |
+| Zyxel NR7101 | Quectel RG502Q-EA | A (filled) | production-proven (download, enable, rollback, silent.link) — **specimen note (2026-11): the org's 9eSIM profile store was wiped by modem-driven deletes during a modem death (paid profile lost; card healthy and re-proven end-to-end since — see NR7101-ESIM-PLAYBOOK.md Gate 0)** |
 | GL.iNet GL-E750 | Quectel EM060K-GL | B (stub → #619) | in progress |
 | ZTE MF286D | ZTE cat.12 mPCIe | C (filled) | negative species result (closed 2026-11-07 — no eUICC/SAP; classic reader only) |
 | Zyxel NR7302-class | Quectel RG520F (+soldered eUICC on some SKUs) | D (stub → ZYXEL-ESIM-RESEARCH.md) | research candidate — no unit owned |
@@ -31,12 +31,17 @@ links; it does not duplicate — when the two disagree, the ifd-modemifd doc win
         → lpac (SGP.22) ──────────────────────────────► 9eSIM (ECP3 eUICC)
             path A: host pcscd → ifd-modemifd → ssh://  seated in the modem's
                     dropbear exec relay → AT+CSIM        SIM slot
+                    (24.10-era; BROKEN on 25.12.x — #856)
             path B: lpac ON the router, LPAC_APDU=at_csim,
                     own modem tty directly
 
 ## Two paths, when to use which
 
 **Path A — host-side reader** (`ifd-modemifd` README + NR7101-ESIM-PLAYBOOK).
+> 24.10.x only: the ssh:// relay requires stty/timeout, absent on
+> 25.12.x default images (#856). For 25.12.x use path B.
+> **See "ifd-modemifd's ongoing role" below** — the project is not
+> deprecated, just not the recommended path for this workflow.
 Zero router-side software (dropbear + busybox relay only). Formally reasoned
 no-resend transport semantics (typed `AtOutcome`, retry only for provably
 undelivered lines) — the conservative choice for a **one-shot paid activation**.
@@ -45,6 +50,34 @@ Enables PC/SC tooling (pySim, OpenSC) against the seated card.
 **Path B — on-device lpac** (`KNOWN-GOOD-ONDEVICE-PROVISIONING.md`). lpac
 cross-compiled for the router's arch, `LPAC_APDU=at_csim`, the modem's own AT
 tty. No network in the card path at all; fastest proven download (~24 s).
+
+### ifd-modemifd's ongoing role (not deprecated — repurposed)
+
+**What it was used for**: the original NR7101 eSIM provisioning chain (2026-10 era) —
+a host-side PC/SC IFD driver that turned the NR7101's modem into a smartcard
+reader over SSH, allowing lpac, pySim, and other PC/SC tools to talk to the
+seated eUICC from the host. Hardware-proven end-to-end (v4.0, full SGP.22
+download + enable through the modem reader).
+
+**What replaced it for THIS workflow**: on-device lpac with `LPAC_APDU=at_csim`
+(path B above) — simpler, faster, no host-side tooling, no network in the card
+path, and critically: works on 25.12.x where the ifd-modemifd relay's stty/
+timeout/socat prerequisites are absent from default images.
+
+**Where ifd-modemifd is still useful** (the reason it stays a separate, active
+project at Amperstrand/ifd-modemifd):
+
+| Use case | Why ifd-modemifd |
+|---|---|
+| pySim / OpenSC / other PC/SC tools | These tools require a PC/SC reader; ifd-modemifd turns any modem with an AT port into one |
+| Non-eSIM smartcards | The driver is card-agnostic — it provides the APDU transport, not the eSIM logic |
+| Other modem species (non-Quectel, non-OpenWrt) | The AT-based reader works on any modem with AT+CSIM support, not just the RG502Q |
+| 24.10.x targets | The ssh:// transport still works on 24.10.x images that carry the busybox applets |
+| Formal no-resend semantics | The typed AtOutcome / duplicate-APDU elimination is valuable for one-shot operations where a duplicate APDU is catastrophic |
+
+**The boundary**: for NR7101 + 9eSIM + OpenWrt 25.12.x provisioning specifically,
+use path B (on-device lpac). For everything else — other modems, other cards,
+PC/SC tooling, pySim forensics — ifd-modemifd remains the tool.
 Costs: a per-arch artifact + a router-side deploy footprint (see the
 non-invasive bundle in `lpac-openwrt`). Hardware-proven for the full download
 (T-A) and free rehearsals; the paid one-shot has also been executed and
@@ -55,6 +88,20 @@ whichever path has two clean rehearsals — A if in doubt.
 
 ## Universal gates — run in this order, never reordered
 
+0. **Card-state gate (read-only):** before any other gate, diff the seated
+   card's state against expectation — `lpac chip info` must return an EID
+   and `lpac profile list` must match the expected profile map (or
+   `validate-esimgate.sh` ESG-001..004 green). Two failure classes this
+   catches, both field-proven: (a) **an abnormal session termination can
+   leave the card wiped** — a modem dying mid-UIM-session drove valid
+   ES10c DeleteProfile ops and the eUICC executed them (2026-11 incident;
+   paid profile lost, activation code consumed) — so the map can be
+   silently empty while everything else looks healthy; (b) a genuinely
+   unresponsive ISD-R (channel opens hang/refused). In BOTH cases: STOP,
+   do not retry-loop, do not "refresh" hoping it clears. (a) means
+   re-provision, not card repair; (b) means the card needs a physical
+   PCSC reader before any verdict. Specimen-level records live in the
+   operator's private bench repo.
 1. **Dry gate (no hardware):** `tests/hardware/validate.sh` in ifd-modemifd —
    defaults to a local mock-modem dry run. Encodes every failure class that has
    actually burned a one-shot activation code.
@@ -71,9 +118,16 @@ whichever path has two clean rehearsals — A if in doubt.
 5. **eSIM gate (read-only):** `validate-esimgate.sh` (ISD-R readiness, EID,
    chipInfo) before any write-class operation.
 6. **Free rehearsal:** the osmocom known-test-profiles Speedtest profile
-   (`LPA:1$rsp.truphone.com$QRF-SPEEDTEST`) — free-failure, additive,
-   deletable. SINGLE-QUOTE the LPA string (`$` expands under double quotes).
-   Download → list → enable → delete is the full rehearsal cycle.
+   (e.g. the BetterRoaming activation string from betterroaming.com/
+   esim-installation) — free production profiles (connect to real tower,
+   data blocked until plan purchase; NOT SGP.22 test infrastructure).
+   SINGLE-QUOTE the LPA string (`$` expands under double quotes).
+   Download → list → enable → verify-attach → delete is the full
+   rehearsal cycle. **Matching-ID caution**: the short `QRF-SPEEDTEST`
+   is a retired legacy format (server-side dead); use the live-format
+   IDs from the providers' own QR pages. Per-EID download policies
+   apply — first download to a new card works; re-downloads to the
+   same EID may be refused.
 7. **Paid provisioning (owner-gated):** silentlink-lib `checkout.sh` →
    `parse_order.sh` → lpac download. Real money, one-shot discipline, explicit
    owner sign-off first. Sequence the post-enable refresh per the ladder below.

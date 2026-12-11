@@ -138,6 +138,12 @@ def normalize(script: str) -> list[list[str]]:
             else:
                 heredoc_lines.append(line.rstrip())
             continue
+        # A whole comment line opens nothing: an apostrophe in prose
+        # ("netifd's default") must not read as an unterminated quote that
+        # swallows the rest of the script. Only when no continuation is
+        # open — inside a quoted literal a `#` line is data.
+        if not buf and line.lstrip().startswith("#"):
+            continue
         candidate = (buf + line) if buf else line
         if _opens_shell_continuation(candidate):
             # either a trailing backslash (line wrap) or an unterminated
@@ -232,7 +238,57 @@ def plan_render_bin() -> Path:
                 f"{build.stderr.strip()}"
             )
     assert bin_path.exists(), f"{bin_path} missing after cargo build"
+    # #432 consequence 2: a stale-but-present binary (shared global
+    # target dir, built by an older checkout) produced false 'no Rust
+    # profile' reds. The binary carries its build HEAD; mismatch with
+    # the live HEAD = rebuild once and re-verify.
+    _rebuild_if_stale(cargo, bin_path)
     return bin_path
+
+
+def _current_head(repo: Path) -> str:
+    proc = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo,
+                          capture_output=True, text=True, timeout=30)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def _rebuild_if_stale(cargo: str, bin_path: Path) -> None:
+    import subprocess as sp
+    stamp_proc = sp.run([str(bin_path), "--stamp"], capture_output=True, text=True, timeout=60)
+    stamp = stamp_proc.stdout.strip()
+    if stamp == "unknown":
+        return  # hermetic no-git build: stamped, trusted as-is
+    head = _current_head(REPO)
+    if not head:
+        return  # no git context to compare against
+    if not stamp:
+        # PRE-STAMP binary (built before the flag existed): unverifiable,
+        # and the shared-cache hazard class itself — rebuild.
+        print("parity render bin predates --stamp (unverifiable) — rebuilding")
+    elif stamp != head:
+        print(f"parity render bin is stale (built {stamp[:12]}, HEAD {head[:12]}) — rebuilding")
+    else:
+        return
+    # cargo does not rerun build scripts when only HEAD moved (it caches on
+    # rerun-if-changed inputs = build.rs itself): touch build.rs so the
+    # stamp refreshes, otherwise the rebuild would re-emit the OLD stamp
+    # and the guard would false-fail on its own post-check.
+    build_rs = REPO / "apps" / "conwrt-cli" / "build.rs"
+    try:
+        import time as _t
+        build_rs.touch(exist_ok=True)
+    except OSError:
+        pass
+    build = sp.run([cargo, "build", "-q", "-p", "conwrt-cli", "--bin", "conwrt-plan-render"],
+                   cwd=REPO, capture_output=True, text=True, timeout=600)
+    if build.returncode != 0:
+        pytest.fail(f"stale render bin rebuild failed: {build.stderr.strip()[:400]}")
+    stamp2 = sp.run([str(bin_path), "--stamp"], capture_output=True, text=True, timeout=60).stdout.strip()
+    if stamp2 not in (head, "unknown"):
+        pytest.fail(
+            f"render bin still stale after rebuild: built {stamp2[:12]}, HEAD {head[:12]} "
+            f"(shared target dir thrash?)"
+        )
 
 
 def _load_manifest() -> dict:
@@ -261,9 +317,14 @@ def _fixtures() -> list[dict]:
 def _python_render(fixture: dict) -> str:
     uc = use_cases.get(fixture["use_case"])
     assert uc is not None, f"use case {fixture['use_case']} not registered"
-    assert uc.build_configure_ops is not None, (
-        f"use case {fixture['use_case']} has no ops builder"
-    )
+    # String-script builders (firstboot-class use cases like
+    # maas-portable-lab) carry build_configure returning the script
+    # directly — no ops builder exists by design (#768: plan-side-only).
+    if uc.build_configure_ops is None:
+        assert uc.build_configure is not None, (
+            f"use case {fixture['use_case']} has neither ops nor script builder"
+        )
+        return uc.build_configure(fixture["params"])
     # Credless vpn-provider rendering: the provider presets fetch
     # credentials / resolve servers over the network at BUILD time. The
     # canonical offline recipe (same values as the Rust-side
@@ -303,17 +364,39 @@ _VPN_PROVIDER_STUBS = {
 }
 
 
-def _rust_render(bin_path: Path, fixture_path: Path) -> str:
+NO_RUST_ARM_MARKER = "no Rust Profile arm"
+
+
+def _rust_render(bin_path: Path, fixture_path: Path,
+                 *, allow_missing_arm: bool = False) -> str | None:
     proc = subprocess.run(
         [str(bin_path), str(fixture_path)],
         capture_output=True,
         text=True,
         timeout=120,
     )
-    assert proc.returncode == 0, (
-        f"Rust renderer failed for {fixture_path.name}: {proc.stderr}"
-    )
+    if proc.returncode != 0:
+        # A fixture whose manifest entry documents the no-Rust-arm GAP may
+        # legitimately fail here (the renderer has no Profile for the use
+        # case); every OTHER failure stays a hard assert — the gate must
+        # not learn to swallow real render errors.
+        if allow_missing_arm:
+            return None
+        raise AssertionError(
+            f"Rust renderer failed for {fixture_path.name}: {proc.stderr}"
+        )
     return proc.stdout
+
+
+class TestNormalize:
+    def test_comment_apostrophe_does_not_swallow_the_script(self):
+        # a whole comment line opens no quoted literal (the Rust render
+        # carries no comments, so only the Python side got swallowed)
+        assert normalize("# netifd's default\nuci commit network\n") == [["uci", "commit", "network"]]
+
+    def test_quoted_literal_still_spans_lines(self):
+        # inside a quoted literal a `#` line is data: two commands, not three
+        assert len(normalize("printf 'a\n#b\n' file\nuci commit network\n")) == 2
 
 
 class TestParityManifest:
@@ -353,8 +436,20 @@ class TestPlanRendererParity:
             except AssertionError as err:
                 return None, str(err)[:120]
 
-        py, py_err = _safe_norm(_python_render(fx["fixture"]))
-        rs, rs_err = _safe_norm(_rust_render(plan_render_bin, fx["path"]))
+        py_script = _python_render(fx["fixture"])
+        py, py_err = _safe_norm(py_script)
+        documented_no_arm = any(NO_RUST_ARM_MARKER in r
+                                for r in (fx["entry"] or {}).get("gap_reasons") or [])
+        rs_script = _rust_render(plan_render_bin, fx["path"],
+                                 allow_missing_arm=documented_no_arm)
+        if rs_script is None:
+            # recorded GAP with the no-arm reason: the Rust renderer
+            # refusing the use case IS the recorded parity status
+            assert fx["expect"] == "GAP", (
+                f"{fx['stem']}: Rust renderer has no arm but manifest says EQUAL"
+            )
+            return
+        rs, rs_err = _safe_norm(rs_script)
         if py_err or rs_err:
             actual = "GAP"
             detail = f"(normalizer cannot tokenize: {py_err or rs_err})"
@@ -417,3 +512,52 @@ class TestTargetDirResolution:
         assert _resolve_target_dir(str(bad), REPO) == Path("/tmp/env-target")
         monkeypatch.delenv("CARGO_TARGET_DIR")
         assert _resolve_target_dir(str(bad), REPO) == REPO / "target"
+
+
+class TestRenderBinStampGuard:
+    """#432 consequence 2: unverifiable/stale render binaries rebuild."""
+
+    def _shim(self, path, body, chmod=0o755):
+        path.write_text(body)
+        path.chmod(chmod)
+
+    def test_matching_stamp_does_not_rebuild(self, tmp_path, monkeypatch):
+        from test_parity_rust_plan import _rebuild_if_stale, _current_head
+        head = _current_head(REPO)
+        assert head  # requires git context
+        bin_shim = tmp_path / "render-bin"
+        self._shim(bin_shim, f"#!/bin/sh\necho {head}\n")
+        boom = tmp_path / "cargo"
+        self._shim(boom, "#!/bin/sh\necho 'cargo must not run' >&2\nexit 9\n")
+        monkeypatch.setattr("shutil.which", lambda n: str(boom))
+        # must not raise and must not invoke cargo
+        _rebuild_if_stale(str(boom), bin_shim)
+
+    def test_unknown_stamp_skips_rebuild(self, tmp_path, monkeypatch):
+        from test_parity_rust_plan import _rebuild_if_stale
+        bin_shim = tmp_path / "render-bin"
+        self._shim(bin_shim, "#!/bin/sh\necho unknown\n")
+        boom = tmp_path / "cargo"
+        self._shim(boom, "#!/bin/sh\nexit 9\n")
+        _rebuild_if_stale(str(boom), bin_shim)
+
+    def test_stale_stamp_rebuilds_until_current(self, tmp_path, monkeypatch):
+        import subprocess as sp
+        from test_parity_rust_plan import _rebuild_if_stale, _current_head
+        head = _current_head(REPO)
+        assert head
+        bin_shim = tmp_path / "render-bin"
+        # first --stamp prints stale; the fake cargo REWRITES the shim
+        # to the current head (simulating the rebuild)
+        self._shim(bin_shim, "#!/bin/sh\necho 0000000000000000000000000000000000000000\n")
+        cargo = tmp_path / "cargo"
+        self._shim(
+            cargo,
+            "#!/bin/sh\n"
+            f"printf '#!/bin/sh\\necho {head}\\n' > {bin_shim}\n"
+            f"chmod +x {bin_shim}\nexit 0\n",
+        )
+        _rebuild_if_stale(str(cargo), bin_shim)
+        # the rebuild actually flipped the shim's stamp
+        now = sp.run([str(bin_shim)], capture_output=True, text=True).stdout.strip()
+        assert now == head

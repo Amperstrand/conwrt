@@ -22,6 +22,15 @@ from __future__ import annotations
 
 import subprocess
 from dataclasses import dataclass
+from conwrt.sshbench import ssh_opts
+
+# Both doors fold ssh's stderr into the reply: the unit's own error text is
+# what names a failed gate. The bench opts point UserKnownHostsFile at
+# /dev/null, so ssh ALSO announces "Permanently added ... known hosts" on every
+# dial, at log level info, and a gate that parses a readback chokes on those
+# words (`adopt` failed its rogue gate on a correct readback, 2026-12-05).
+# Errors only: a real ssh failure logs at error level or sets a non-zero rc.
+_DOOR_SSH_OPTS: tuple[str, ...] = (*ssh_opts(timeout=8, batch=True), "-o", "LogLevel=ERROR")
 
 
 def derive_linklocal(mac: str) -> str:
@@ -69,8 +78,7 @@ class SwitchDoor(Door):
             f"{_shquote(cmd)} </dev/null 2>&1 | grep -v Caution"
         )
         proc = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-             f"root@{self.switch}", remote],
+            ["ssh", *_DOOR_SSH_OPTS, f"root@{self.switch}", remote],
             capture_output=True, text=True, timeout=timeout + 15,
         )
         return DoorResult(proc.returncode, (proc.stdout + proc.stderr).strip())
@@ -84,9 +92,7 @@ class LocalDoor(Door):
     def run(self, cmd: str, timeout: int = 30) -> DoorResult:
         target = f"root@{derive_linklocal(self.mac)}%{self.iface}"
         proc = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-             target, cmd],
+            ["ssh", *_DOOR_SSH_OPTS, target, cmd],
             capture_output=True, text=True, timeout=timeout,
         )
         return DoorResult(proc.returncode, (proc.stdout + proc.stderr).strip())
@@ -101,7 +107,7 @@ def probe_alive(switch: str, vlan: int, mac: str, timeout: int = 10) -> bool:
     """Ping the derived link-local from the on-link switch."""
     target = derive_linklocal(mac)
     proc = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+        ["ssh", *ssh_opts(timeout=8, batch=True),
          f"root@{switch}", f"ping -c 1 -W {timeout} {target}"],
         capture_output=True, text=True, timeout=timeout + 15,
     )

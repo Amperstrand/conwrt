@@ -6,6 +6,10 @@ on:
   push:
     branches: [master]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     runs-on: ubuntu-latest
@@ -75,6 +79,16 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install OS tools
         run: sudo apt-get update && sudo apt-get install -y jq shellcheck
+      - name: Clear stale rustup clippy state (reused-runner conflict, #892)
+        # make ci reaches cargo/clippy via the rust parity/model tests;
+        # reused runners carry a stale clippy-preview that conflicts with
+        # the rust-toolchain.toml install ('detected conflict: bin/cargo-clippy'
+        # — reproduced on clean master, #889). Remove-then-add before any
+        # cargo invocation; a fresh runner is a no-op.
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          rustup component remove clippy 2>/dev/null || true
+          rustup component add clippy
       - name: Install dev dependencies
         run: python -m pip install --upgrade pip && python -m pip install -e '.[dev]'
       - name: Run non-hardware CI

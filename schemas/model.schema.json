@@ -206,6 +206,10 @@
             },
             "uniqueItems": true,
             "description": "Safety preconditions that must hold BEFORE the risky step (AGENTS.md discipline, machine-checkable). A transition without its envelope refuses to run."
+          },
+          "one_request_recovery": {
+            "type": "boolean",
+            "description": "The recovery HTTP stack serves exactly ONE request (D-Link COVR x1860 class): detection goes ARP-only and the firmware POST must be that request — any GET burns the arming window (#241, runbook §2 rule 1)."
           }
         }
       }
@@ -215,7 +219,7 @@
     },
     "signatures": {
       "type": "object",
-      "description": "Evidence-shaped boot/traffic signatures: categories map to prose, scalars, or nested evidence objects. Deliberately loose (corpus-honest, 2026-10-15 audit: bare ints, nested dicts, bools all occur) \u2014 preserved-extra in the Rust projection, never dropped (#118).",
+      "description": "Evidence-shaped boot/traffic signatures: categories map to prose, scalars, or nested evidence objects. Deliberately loose (corpus-honest, 2026-10-15 audit: bare ints, nested dicts, bools all occur) — preserved-extra in the Rust projection, never dropped (#118). Known contract key: signatures.recovery.recovery_soft_mac — full lowercase colon-MAC; when present, flash-recovery's ARP arming verdict REQUIRES the neighbor MAC to match it (#242; populate from bench observation only, gated by #240).",
       "additionalProperties": true
     },
     "hardware": {
@@ -259,28 +263,6 @@
       ],
       "additionalProperties": true
     },
-    "serial_configuration": {
-      "type": "object",
-      "description": "Serial-based configuration procedure evidence (loose; preserved-extra in Rust).",
-      "properties": {
-        "verified": {
-          "type": "boolean"
-        },
-        "date": {
-          "type": "string"
-        },
-        "method": {
-          "type": "string"
-        },
-        "operations": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        }
-      },
-      "additionalProperties": true
-    },
     "partition_layout": {
       "type": "object",
       "description": "Flash partition layout evidence (loose; preserved-extra in Rust).",
@@ -291,7 +273,9 @@
       "description": "Operator-facing hard warnings (dual-typed with the Rust projection, #118).",
       "items": {
         "type": "string",
-        "minLength": 1
+        "minLength": 1,
+        "pattern": "\\S",
+        "description": "At least one non-whitespace character — aligns the schema with the Rust validator's trim-empty rejection (#338 gap 4)."
       },
       "minItems": 1
     },
@@ -334,6 +318,11 @@
         }
       },
       "additionalProperties": false
+    },
+    "serial_configuration": {
+      "type": "object",
+      "description": "Serial-based configuration procedure evidence — DELIBERATELY loose on BOTH sides (the Rust projection keeps it as unconstrained extras, so typing it here split the validators; #338 gap 5, the signatures-block precedent). Tighten together when it earns a typed home (#118).",
+      "additionalProperties": true
     }
   }
 }

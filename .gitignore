@@ -103,10 +103,20 @@ config.toml
 .env*
 # pi_image break-glass password files (mode 0600, never commit)
 *.credentials.txt
-tests/integration/.openwrt.img.sha256
+# per-checkout derived state; keyed by release since 062b7949 (the unversioned
+# pattern went stale and left the sidecar as untracked residue — #942)
+tests/integration/.openwrt.img.sha256*
+
+# The nadanada tools write their evidence bundle to a cwd-relative dir by
+# default, and `activation-code.txt` is a secret. Tests pin cwd +
+# NADANADA_EVIDIR (tests/test_nadanada_tools.py); this is the backstop for a
+# harness that forgets (#942).
+nadanada-lpac-*/
+nadanada-buy/
 
 # Test fixtures are real device-derived bytes, not build artifacts.
 !crates/conwrt-core/tests/fixtures/*.bin
+!crates/conwrt-protocols/tests/fixtures/*.bin
 
 # Rust VM-test build artifacts (accidentally tracked since #429)
 .target-rustvm/

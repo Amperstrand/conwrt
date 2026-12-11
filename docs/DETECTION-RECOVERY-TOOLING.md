@@ -13,6 +13,7 @@ the design choices with their rationale.
 | 1. `conwrt probe` — L2 alias probing, MAC-matched | **Landed** (as `conwrt discover`) | scripts/conwrt/discover.py wrapping scripts/bench_discover.py |
 | 2. `conwrt listen` — boot-capture classifier, JSON verdict + next action | **Landed** | scripts/conwrt/bootlisten.py (`conwrt listen`) |
 | 3. `conwrt adopt-door` — MAC-pinned lease seat | Superseded by the v6 door | `conwrt v6door` + `conwrt adopt` (PR #751) |
+| — `conwrt seat` — switch-side seat census (PoE, link, frames, access VLAN → `off/dark/l2-alive/alive/unprobed`); `--poe` verified by re-read | **Landed** (2026-12-05) | scripts/conwrt/seat.py (`conwrt seat`), tests/test_seat.py |
 | 4. Model-JSON detection hints | **Landed (schema + first species)** | schemas/model.schema.json `detection`, models/extreme-networks-ws-ap3915i.json |
 
 ## Choice A — the door is v6-first; the dnsmasq lease seat is the fallback
@@ -65,7 +66,9 @@ invariants (control gate, never-auto-exec credentials) are the parts
 worth keeping verbatim. Naming: the existing `conwrt probe`
 (cmd_probe.py, the active v4 model-IP prober) keeps its name and
 behavior; the ladder ships as `conwrt discover` so no script breaks
-and the first-move chain reads listen -> discover -> v6door/adopt.
+and the first-move chain reads seat -> listen -> discover -> v6door/adopt
+(`seat` first: PoE/link/VLAN from the switch decide whether a capture is
+even worth running).
 
 ## Choice D — model hints are an OPTIONAL schema'd `detection` block
 
@@ -86,6 +89,13 @@ exists to feed.
 ## Verification ladder (how this stays honest)
 
 - classifier: fixture tests per verdict path (tests/test_bootlisten.py)
+- seat: scripted-door tests on the real probe shapes, identities
+  neutralized (tests/test_seat.py); live: `conwrt seat --via <switch>
+  --window 180 --control-port lan2 lan6 lan7`
+- seat design (2026-12-05, both from false live readings): a short window
+  never calls a cycling port `dark` (`--window 120`+ for that), and a quiet
+  PoE snapshot is `unknown`, never `frozen` — idle PDs are indistinguishable
+  from the 2026-09-25 wedge until a commanded change fails its re-read.
 - schema: existing model validation suite picks up the new optional block
 - live behavior: `conwrt listen --pcap-text <netlog slice> --json` runs
   against real bench captures with zero hardware setup

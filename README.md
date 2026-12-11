@@ -45,6 +45,18 @@ Other entry points:
 | `python3 scripts/conwrt_tui.py` | Interactive discovery TUI (preview/dry-run by design) |
 | `conwrt flash --model-id ID --request-image` | Direct flash of a known model |
 
+Dark or just-flashed unit (the detection-and-recovery first moves, in order — see docs/DETECTION-RECOVERY-TOOLING.md):
+
+| Command | What it does |
+|---------|--------------|
+| `conwrt listen` | Classify a boot/PoE-cycle capture into a JSON verdict + next action (kernel-up → v6door, ARP leak → alias-probe, vendor beacon → model hints) |
+| `conwrt discover` | The dark-unit ladder: positive control → v6 link-local → v4 archaeology → banners; credentials printed, never executed |
+| `conwrt v6door` | Dial a unit's derived `fe80::` link-local through an on-link host (survives every v4 failure mode) |
+| `conwrt adopt` | Post-flash adoption as one gate ladder: rogue-DHCP disarm, mgmt IP, SSH key — every value read back |
+| `conwrt initramfs-bake --model-id ID` | Emit the profile-baked overlay (uci-defaults identity + SDK build recipe) for a zycast stage-1 boot — DHCP-off forced, empty fragment refused (#784) |
+| EAD raw-L2 shell (see docs/EAD-EMERGENCY-ACCESS.md) | Deploy-on-demand root shell over broadcast Ethernet for bench troubleshooting — six upstream fixes required, fork branch `ead-bench-fixes`; **not recommended for production units** |
+| `conwrt felix-preflight --stage {flash,configure,esim} …` | The stage-gated checklist driver for the flash → configure → eSIM chain: machine-checkable gates with evidence, verdicts READY/BLOCKED/PENDING (#853, #876) |
+
 Device in a weird state (wrong IP, no recovery mode)? Put it in recovery first — for most models hold reset while powering on. `conwrt watch` will find it once the U-Boot recovery server answers.
 
 ## Requirements
@@ -483,7 +495,7 @@ conwrt doesn't just install OpenWrt — it installs OpenWrt **pre-configured for
 **Test status (generated — do not edit; sources: `tests/integration/_pins.py`, `docs/roadmap/parity-matrix.md`, the use-case registry; refresh: `make gen-status`):**
 - QEMU/oracle image: OpenWrt **25.12.5** (single pin: `tests/integration/_pins.py`)
 - §4 typed-ops: **? of 34** presets ported with golden parity
-- 1.x registry: **46** presets, **16** still 1.x-untested (ap-nostr-id, ddns, fleet_identity, iot, ipv6-wan, maas-portable-lab, openperf_client, openperf_server, rescue-watchdog, vpn-ivpn, vpn-mullvad, vpn-node, vpn-nordvpn-ikev2, vpn-openvpn, vpn-pia-openvpn, vpn-surfshark)
+- 1.x registry: **48** presets, **16** still 1.x-untested (ap-nostr-id, ddns, fleet_identity, iot, ipv6-wan, maas-portable-lab, openperf_client, openperf_server, rescue-watchdog, vpn-ivpn, vpn-mullvad, vpn-node, vpn-nordvpn-ikev2, vpn-openvpn, vpn-pia-openvpn, vpn-surfshark)
 - Policy: 24.x models plan with a deprecation warning (CVE-2026-98432 / EoS — #607); mptcp-bonding requires ≥ 25.12 and a kernel ≥ 6.12.113
 <!-- END generated:test-status -->
 

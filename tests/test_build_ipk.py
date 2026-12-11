@@ -106,7 +106,12 @@ class TestBuildIpk(unittest.TestCase):
         ipk_path = _build_ipk(self.output_dir)
         _extract_ipk(ipk_path, self.extract_dir)
         share = os.path.join(self.extract_dir, "data", "usr", "share", "conwrt")
-        for skip in ("validate_models.py", "generate_matrix.py", "dlink_sge_sign.py"):
+        for skip in (
+            "validate_models.py",
+            "generate_matrix.py",
+            "dlink_sge_sign.py",
+            "erx_device_schedule.py",  # host-only: drives the router over ssh (2026-12-07, it also broke the size gate)
+        ):
             self.assertFalse(
                 os.path.exists(os.path.join(share, skip)),
                 f"Dev script should be excluded: {skip}",
@@ -117,10 +122,14 @@ class TestBuildIpk(unittest.TestCase):
         size_kb = os.path.getsize(ipk_path) // 1024
         # 650KB budget (2026-11-23): 600 tripped on the second consecutive
         # legitimate feature (four use-case presets + the listen classifier,
-        # ~25KB compressed, gzip -9n deterministic). The gate exists to
-        # catch bloat, not to force docstring-stripping on every feature;
-        # re-tighten if the router ipk regains headroom.
-        self.assertLess(size_kb, 650, f"ipk too large: {size_kb}KB")
+        # ~25KB compressed, gzip -9n deterministic). 675KB (2026-12-05): the
+        # seat census (`conwrt seat`, ~12KB compressed) landed on top at 657.
+        # The gate exists to catch bloat, not to force docstring-stripping on
+        # every feature; re-tighten if the router ipk regains headroom.
+        # 700KB (2026-12-08): the usteer preset (~5KB compressed) landed on
+        # top at 675 on CI (672 locally; CI builds ~3KB larger, #1023). The
+        # boundary had no margin left: master content alone is 668 / ~671.
+        self.assertLess(size_kb, 700, f"ipk too large: {size_kb}KB")
         self.assertGreater(size_kb, 50, f"ipk suspiciously small: {size_kb}KB")
 
     def test_postinst_exists(self) -> None:

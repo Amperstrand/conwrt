@@ -18,12 +18,40 @@ bench devices (switch + DUTs)
   │         ├─ alerts.jsonl (always, durable)
   │         ├─ ntfy phone push   (config-gated, staged)
   │         └─ osascript + say   (config-gated, local)
-  ├─ remote syslog UDP:514 → rsyslog on ai-legion     ← STAGED (config ready,
-  │    per-device/day files                              deploy coordinated with
-  │                                                      the fleet session)
+  ├─ remote syslog UDP:514 → rsyslog on ai-legion     ← LIVE (deployed +
+  │    per-device/day files                              E2E-proven 2026-11-27:
+  │                                                      scripts/bench_rsyslog_deploy.sh)
   └─ pytest runs via bench_run.py / make labgrid-test  ← per-run evidence:
        runs/<ts>-<name>/{manifest.json, pytest.log, report.xml, console_*}
 ```
+
+CORRECTION (2026-11-28, live evidence): the netconsole claims above were
+FALSE POSITIVES — the /dev/kmsg verification lines arrived via the
+logd→logread syslog forwarder (logd consumes /dev/kmsg, so kernel lines
+ride the syslog stream), not via netconsole. On this species (mt7621 +
+DSA: br-lan over the `lan` DSA port), netconsole is genuinely MUTE: the
+module loads, targets parse, "network logging started" prints, and ZERO
+packets ever hit the wire (proven with wire captures across br-lan/lan/
+eth0 sources, ARP resolved, firewall open — the DSA netpoll xmit class).
+The baked `--netconsole` modules.d line additionally uses the `+`
+dynamic-config form, which requires configfs (not mounted) — doubly
+inert. Two real gotchas found while proving this: the UFW receiver rules
+must cover the MAC-HASH source subnets (10/8 — the profile's first-boot
+LAN is 10.<mac-hash>.x.1, not 192.168.1.x), and UDP 514 sends silently
+fail until the target's ARP entry is warm.
+
+Wire-verified bench-wide (2026-11-28): the bench SWITCH (rtl838x, also a
+DSA stack) is the same mute class — its "netconsole markers" also arrived
+via its syslog forwarder. Netconsole is mute on BOTH live bench devices;
+the logd→logread forwarder is the kernel-line path everywhere here.
+
+The WORKING kernel-line path on this bench: the logd→logread forwarder
+(`uci set system.@system[0].log_ip=<host>; uci set ...log_port='514';
+uci commit system; /etc/init.d/log restart`) — logd reads /dev/kmsg, so
+userspace AND kernel lines stream to the same per-device files (proven
+on both the initramfs and the flash-rooted ASU image). Coverage starts
+at the network stage (~10-15 s in); the pre-network window (bootloader
+→ first printks) is serial-only on this species.
 
 Division of coverage (do not blur): **remote syslog = userspace after network
 init; serial/console (`--lg-log`, serial bridges) = bootloader + early boot;
