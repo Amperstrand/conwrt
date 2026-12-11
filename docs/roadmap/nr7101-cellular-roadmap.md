@@ -36,6 +36,16 @@ PINNED-STACK.
 
 ## N1 — Adopt wwand on the unit
 
+**Installed 2026-12-09, NOT met.** `wwand 1.9.0-r1` (the `stable` pin), NCM
+datapath up as `wwand0`, `CONNECTED` with the named SIM, survives a cold boot,
+`/overlay` at 49% after reclaim. `ping -I wwand0` is 100% loss because the line
+has no entitlement (1006.9 MB of 1000 MB, `bundleActive: false`) — see
+[NR7101-WWAND-ADOPTION](../nr7101/NR7101-WWAND-ADOPTION.md) for the record and
+the pin. One defect came out of it: the proto's default route arrived at
+metric 0 and blackholed the unit while a healthy STA leg sat at metric 20; the
+unit now runs the cellular leg at metric 30 (backup), tracked in
+[#1068](https://github.com/Amperstrand/conwrt/issues/1068).
+
 Install from the pinned feed and bring up a cellular data session.
 
 - Reclaim flash first: the hand-built lpac trees (`/opt/converge-r3` 6.3 MB,
@@ -44,12 +54,23 @@ Install from the pinned feed and bring up a cellular data session.
 - Install `wwand` + `wwand-qmi` + (or `wwand-ncm`) + `ucode`. **Prefer the
   `stable` channel** (`1.9.0-r1`) unless a specific `main` fix is required —
   see ADR 0014 Q1.
-- Bring up a context with APN `data.esim` (in modem NVM as PDP context 1).
-- Keep the ECM role installed and documented as the way back.
+- Bring up a context: context 1's APN is **empty** in NVM and the carrier
+  negotiated `mobile.sky` (a `262/03` roaming line with a blank APN reaches the
+  network default). The `data.esim` APN the card named is **not** what carries
+  the session — measured, see
+  [Finding 1](../nr7101/NR7101-WWAND-ADOPTION.md#finding-1--the-apn-in-the-card-was-not-the-apn-carrying-the-session).
+  Keep the ECM role installed and documented as the way back.
 
 **Exit:** `wwandctl status` reports `CONNECTED` with a named SIM, **and**
-`ping -I wwand0` returns 0% loss, **and** the session survives a cold reboot.
-One of those three is not the milestone.
+traffic passes over the context's **own** route (`tools/nadanada/wwand-doctor.sh`
+says `PASS route: a default route goes through wwand0`, and a ping over that
+route is 0% loss), **and** the session survives a cold reboot. One of those
+three is not the milestone.
+
+`ping -I wwand0` alone is **not** that test: it resolves through whatever
+default the device carries, and on this unit that is a leftover DHCP client's.
+The doctor's route check is the discriminator — it fails a unit whose default
+through the netdev is not the daemon's ([#1082](https://github.com/Amperstrand/conwrt/issues/1082)).
 
 **Why this matters more than it looks:** the QMI bearer that dropped after
 ~5 s in the ECM work did so because nothing held the WDS client. wwand *is*
@@ -59,6 +80,61 @@ observation that justifies the whole adoption** — and it is cheap to test.
 **Blocked by:** SIM balance. The line is at 0/1000 MB with `bundleActive:
 false` (measured 2026-12-09), so "connected" and "no balance" are
 indistinguishable today. Top up before claiming N1 either way.
+
+**Re-measured 2026-12-10 — still blocked, and the fallback leg is now down
+too.** The `stable` trio is still installed and the daemon still comes up
+unattended (`wwandctl sims` sees the card; `data down 0 up 0`), and the line is
+still `bundleActive: false` at 1000/1000 MB with 62.7 h left on the window. New
+since 12-09: `phy0-sta0` has not associated once since the reboot — 97
+`CONN_FAILED` cycles, auth timeouts against a StarGate BSS that reports
+`channel utilisation 254/255` on ch1 ([#1078](https://github.com/Amperstrand/conwrt/issues/1078)).
+So the unit has **no working uplink on either leg**, and the N1 traffic check
+must be run with `ping -I wwand0` once the line is entitled. Also recorded
+there: `AT+QGDCNT` reads `0,0` after a reboot and is not a spend meter — the
+nadanada API is ([NR7101-WWAND-ADOPTION](../nr7101/NR7101-WWAND-ADOPTION.md#2026-12-10-re-measurement--still-no-traffic-and-now-no-fallback-either)).
+
+**Third read, 2026-12-10 — the acceptance test itself does not measure wwand.**
+A leftover ECM-era DHCP client (`network.cellgw`, proto `dhcp` on netdev
+`wwand0`) still holds `192.168.225.51/24` from the modem's internal DHCP server
+and installs the default route that `network.wwan0.defaultroute='0'` was meant
+to suppress — the wwand proto owns no route at all
+([#1082](https://github.com/Amperstrand/conwrt/issues/1082)). So
+`ping -I wwand0` resolves via the modem's internal gateway and sources the DHCP
+address: on an entitled line it could pass on the ECM path while wwand carries
+nothing. The fix is one `uci set` and a reload, deliberately **not** applied
+while the line is unentitled — there is nothing to validate it against. The
+entitlement verdict is unchanged (`bundleActive:false`, 1000/1000 MB, 58.8 h
+left), and `ping -I wwand0 192.168.225.1` is 2/2 at 3.2 ms while `1.1.1.1` is
+100% loss — link and modem work; only the carrier refuses to forward.
+
+**Fourth read, 2026-12-10 — both defects closed, so the plan is the only
+blocker left.** [#1082](https://github.com/Amperstrand/conwrt/issues/1082) is
+fixed and merged (#1092, `5b97cd06`): `network.cellgw` is gone, no
+`192.168.225.x` address exists, `wwand0` carries the PDP's `/32`, and netifd
+holds the default (`mask: 0`, `nexthop: 0.0.0.0`) — the doctor now prints
+`PASS route: a default route goes through wwand0`.
+[#1078](https://github.com/Amperstrand/conwrt/issues/1078) is closed too:
+`phy0-sta0` is back (2/2, 23.8 ms) and the STA default sits at metric 20. The
+line is still unentitled (`bundleActive: false`, 1000/1000 MB, 42.8 h left,
+`rc 3`); `-I wwand0` stays 100% loss and a route-forced ping is 0 of 3 with the
+netdev's tx counter moving. **The trap this read added:** `ping -I <context
+address>` passes 3 of 3 at ~27 ms because the address binds the *source* and the
+STA's router NATs it — only `-I <netdev>` measures the context, and the
+doctor's `--probe` resolver leg has the same wrong-path hole
+([#1097](https://github.com/Amperstrand/conwrt/issues/1097)). Record in the
+[fifth read](../nr7101/NR7101-WWAND-ADOPTION.md#2026-12-10-fifth-read--both-defects-closed-the-entitlement-is-not-and-a-source-bound-ping-passes-on-the-wrong-path).
+
+**Re-read 2026-12-11 — the gate itself was probing an interface that no longer
+exists.** The pre-migration form `ping -I usb0` now returns `ping: bad address
+'usb0'` (exit 1), the same exit status as a dead line, because #1092 removed
+the ECM netdev; the gate for this unit is `ping -I wwand0`. Filed as
+[#1103](https://github.com/Amperstrand/conwrt/issues/1103). Over the real
+netdev: `ping -I wwand0 1.1.1.1` 0 of 2; the `stable` trio re-fetched by bare
+name and byte-identical to PINNED-STACK; the doctor PASS on route with netifd
+`wwan0` up **3 h 47 m**; the line still `bundleActive: false` at 1000/1000 MB
+with **38.8 h** left. N1's traffic criterion is unmet and the plan is the only
+blocker. Record:
+[sixth read](../nr7101/NR7101-WWAND-ADOPTION.md#2026-12-11-sixth-read--the-gate-named-an-interface-the-image-no-longer-has).
 
 ---
 

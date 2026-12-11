@@ -81,8 +81,11 @@ Vendor-stack gotchas (all bench-proven):
   broken per community — use patched builds or build from source).
 - **APDU transport choice is the whole game** (wwand pattern:
   QMI UIM → MBIM UICC → AT fallback). On this firmware: QMI/uqmi
-  transports dead; **AT driver works** (`LPAC_APDU=at
-  LPAC_APDU_AT_DEVICE=/dev/ttyUSB2`). Loader requires the
+  transports dead; **AT works** — proven on the `at` driver
+  (`LPAC_APDU=at LPAC_APDU_AT_DEVICE=/dev/ttyUSB2`), which is upstream's
+  demo backend. Card operations run on `at_csim`
+  (`LPAC_APDU=at_csim LPAC_APDU_AT_DEVICE=/dev/ttyUSB2`): the driver rule
+  in `docs/NR7101-ESIM-PLAYBOOK.md` §"The driver rule". Loader requires the
   `/usr/local/lib/lpac/driver/` layout with RPATH baked — flat
   copies into /usr/lib break driver discovery.
 - Proven ops: profile list, nickname read/write. Card-as-state
