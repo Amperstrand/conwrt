@@ -338,11 +338,20 @@ check_netifd() {
       bad "no IPv4 address on $dev: the context is CONNECTED and the address did not arrive. $INIT restart asks for it again"
     fi
     if default_route "$dev"; then
-      ok "route: a default route goes through $dev"
+      # A default through the device is not by itself the daemon's: the ECM
+      # recipe's leftover DHCP client installs one on the same netdev and the
+      # wwand proto, told defaultroute='0', holds none (conwrt#1082). Ask who
+      # owns it before calling the shape normal, or the traffic test this
+      # doctor exists to support measures the other manager's path.
+      if [ "$(nf '@.route[*].mask' | grep -c '^0$')" -eq 0 ]; then
+        bad "a default route through $dev is not the daemon's: netifd holds no default for $if, so another manager installed it and a traffic test through $dev would measure that path, not the context's"
+      else
+        ok "route: a default route goes through $dev"
+      fi
     else
       bad "no default route through $dev: the context is up and nothing leaves the unit. $INIT restart sets it again"
     fi
-    if [ "$(nf '@.route[*].mask' | grep -c -x 0)" -gt 0 ] && ! default_route "$dev"; then
+    if [ "$(nf '@.route[*].mask' | grep -c '^0$')" -gt 0 ] && ! default_route "$dev"; then
       note "netifd holds a default route for $if and the kernel does not: the interface was reloaded and the route was lost"
     fi
     d="$(nf '@["dns-server"][*]' | grep -c .)"
