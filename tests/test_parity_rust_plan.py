@@ -138,6 +138,12 @@ def normalize(script: str) -> list[list[str]]:
             else:
                 heredoc_lines.append(line.rstrip())
             continue
+        # A whole comment line opens nothing: an apostrophe in prose
+        # ("netifd's default") must not read as an unterminated quote that
+        # swallows the rest of the script. Only when no continuation is
+        # open — inside a quoted literal a `#` line is data.
+        if not buf and line.lstrip().startswith("#"):
+            continue
         candidate = (buf + line) if buf else line
         if _opens_shell_continuation(candidate):
             # either a trailing backslash (line wrap) or an unterminated
@@ -380,6 +386,17 @@ def _rust_render(bin_path: Path, fixture_path: Path,
             f"Rust renderer failed for {fixture_path.name}: {proc.stderr}"
         )
     return proc.stdout
+
+
+class TestNormalize:
+    def test_comment_apostrophe_does_not_swallow_the_script(self):
+        # a whole comment line opens no quoted literal (the Rust render
+        # carries no comments, so only the Python side got swallowed)
+        assert normalize("# netifd's default\nuci commit network\n") == [["uci", "commit", "network"]]
+
+    def test_quoted_literal_still_spans_lines(self):
+        # inside a quoted literal a `#` line is data: two commands, not three
+        assert len(normalize("printf 'a\n#b\n' file\nuci commit network\n")) == 2
 
 
 class TestParityManifest:

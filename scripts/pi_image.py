@@ -434,7 +434,7 @@ def verify_written(host: str, device: str, size: int, expect_sha: str) -> None:
     dd success is NOT byte correctness: on the silently-corrupting
     VL711/JMS578 USB bridges and marginal cables documented in the recipe,
     the write pipeline reports dd's status while the disk holds wrong
-    bytes. \`blockdev --flushbufs\` evicts the page cache FIRST (review of
+    bytes. `blockdev --flushbufs` evicts the page cache FIRST (review of
     #381: buffered dd leaves its own writes cached, and a cached read-back
     would hash the bytes we SENT, not the bytes the media holds). Fails
     closed (SystemExit) on eviction failure, ssh failure, missing target

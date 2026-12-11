@@ -1,0 +1,19 @@
+{
+  "use_case": "usteer",
+  "params": {
+    "network": "lan",
+    "ssids": "Bench-Net, Bench-Net-IoT",
+    "ipv6": true,
+    "local_mode": false,
+    "debug_level": 4,
+    "load_kick_enabled": true,
+    "load_kick_threshold": 80,
+    "load_kick_delay": 15000,
+    "load_kick_min_clients": 4,
+    "load_kick_reason_code": 5,
+    "remote_update_interval": 2000,
+    "remote_node_timeout": 20,
+    "roam_trigger_snr": -72,
+    "signal_diff_threshold": 8
+  }
+}

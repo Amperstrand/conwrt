@@ -1,0 +1,27 @@
+# Cellular WAN for the NR7101 over ECM.
+#
+# This is the path that carries traffic on this hardware. See the role's
+# tasks/main.yml for why ECM rather than QMI.
+#
+# Usage:
+#   ansible-playbook -i inventory/nr7101.yml playbooks/nr7101-ecm.yml \
+#     -e ansible_host=192.0.2.10
+#
+# Roll back the composition switch:
+#   ansible-playbook -i inventory/nr7101.yml playbooks/nr7101-ecm.yml \
+#     -e ansible_host=192.0.2.10 -e nr7101_ecm_rollback=true
+
+- name: Configure the ECM cellular WAN on an NR7101
+  hosts: nr7101
+  gather_facts: false
+  tasks:
+    - name: Roll back the composition switch
+      ansible.builtin.include_role:
+        name: ../roles/nr7101_ecm
+        tasks_from: rollback.yml
+      when: nr7101_ecm_rollback | default(false) | bool
+
+    - name: Configure the ECM cellular WAN
+      ansible.builtin.include_role:
+        name: ../roles/nr7101_ecm
+      when: not (nr7101_ecm_rollback | default(false) | bool)

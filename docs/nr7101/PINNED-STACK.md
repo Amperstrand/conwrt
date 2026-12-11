@@ -11,18 +11,18 @@ reproducible result — pin it before claiming it.
 |---|---|---|
 | OpenWrt (eSIM bench unit) | **25.12.6, r33311-981c978eff**, ramips/mt7621, mipsel_24kc | `/etc/openwrt_release` on the live unit (the eSIM test bed — unit identity in the private inventory) |
 | OpenWrt image (flash target) | 25.12.6 sysupgrade sha256 `4a5cc305…` (the campaign's E2/E4 image) | #841 E2; verified sha at transfer |
-| lpac (what the role installs) | **Amperstrand/lpac @ `a78a498712fa3e16413db0a7afaae5ea06facb75`**, release `v2.3.0-amperstrand-converge-a78a498-r3` on **Amperstrand/lpac** (the public fork) — asset `lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz`, sha256 `4b88e2d9…`; no-cancel gate + `-b` replay + MSS 250, self-contained, non-invasive bundle layout. The four values the `nr7101_esim` role verifies are its defaults (`ansible/roles/nr7101_esim/defaults/main.yml`); the two other bundles of the same line are in "lpac bundles" below | r3's release notes (the closure fix for #933) and the self-containment row below. It replaces `b8f921b4` / `v2.3.0-amperstrand-r484` (`da92ec79…`), an ancestor of the same line whose bundle cannot load its curl driver |
-| lpac build toolchain | OpenWrt SDK 25.12.4 ramips/mt7621 — the script hash-checks the SDK tarball, the `libatomic1` apk and the file inside it before it builds; musl ABI compatible with 25.12.6 runtime | `build-lpac-openwrt-25.12.sh` in **Amperstrand/lpac-openwrt**, `main` at `60de4245eee9b78f4728fa18d037fd377b2894ae` (sha256 `25ff42a2…`). The three published bundles were built with its `5ce81f72ff6f1f5043af90e2ade94fe031ca723a` version (sha256 `5f6a8535…`) |
-| lpac bundle self-containment | every bundle published before converge **r3** (r483 `91de1216…`, r484 `da92ec79…`, the three 11-02 cuts, converge r1/r2) ships a curl HTTP driver that cannot load on a clean unit — dangling `libcurl.so.4`/`libnghttp2.so.14` symlinks (the five oldest: r483, r484 and the 11-02 cuts) and no `libatomic.so.1` (all of them). Harmless for this stack (driven through the `LPAC_HTTP=stdio` relay, which never loads the curl driver), fatal for on-router direct HTTPS (`No HTTP driver found`, #933). First self-contained bundle: **converge r3**, `lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz`, sha256 `4b88e2d9…`; the two bundles published after it are self-contained too | the closure gate in `build-lpac-openwrt-25.12.sh` (lpac-openwrt) run against each published artifact; live A/B on a clean 25.12.6 unit (as shipped → driver fails to relocate; + `libatomic.so.1` → TLS 200, verification passing) |
+| lpac (what the role installs) | **Amperstrand/lpac @ `a78a498712fa3e16413db0a7afaae5ea06facb75`**, release `v2.3.0-amperstrand-converge-a78a498-r3` on **Amperstrand/lpac** (the public fork) — asset `lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz`, sha256 `4b88e2d9…`; no-cancel gate + `-b` replay + MSS 250, self-contained, non-invasive bundle layout. The four values the `nr7101_esim` role verifies are its defaults (`ansible/roles/nr7101_esim/defaults/main.yml`); the three other bundles of the same line are in "lpac bundles" below | r3's release notes (the closure fix for #933) and the self-containment row below. It replaces `b8f921b4` / `v2.3.0-amperstrand-r484` (`da92ec79…`), an ancestor of the same line whose bundle cannot load its curl driver |
+| lpac build toolchain | OpenWrt SDK 25.12.4 ramips/mt7621 — the script hash-checks the SDK tarball, the `libatomic1` apk and the file inside it before it builds; musl ABI compatible with 25.12.6 runtime | `build-lpac-openwrt-25.12.sh` in **Amperstrand/lpac-openwrt**, `main` at `60de4245eee9b78f4728fa18d037fd377b2894ae` (sha256 `25ff42a2…`). The first three published bundles were built with its `5ce81f72ff6f1f5043af90e2ade94fe031ca723a` version (sha256 `5f6a8535…`); r5 with the `60de4245` one, which also checks the feed pins the SDK carries and the lpac source pin (lpac-openwrt#18) |
+| lpac bundle self-containment | every bundle published before converge **r3** (r483 `91de1216…`, r484 `da92ec79…`, the three 11-02 cuts, converge r1/r2) ships a curl HTTP driver that cannot load on a clean unit — dangling `libcurl.so.4`/`libnghttp2.so.14` symlinks (the five oldest: r483, r484 and the 11-02 cuts) and no `libatomic.so.1` (all of them). Harmless for this stack (driven through the `LPAC_HTTP=stdio` relay, which never loads the curl driver), fatal for on-router direct HTTPS (`No HTTP driver found`, #933). First self-contained bundle: **converge r3**, `lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz`, sha256 `4b88e2d9…`; the three bundles published after it are self-contained too | the closure gate in `build-lpac-openwrt-25.12.sh` (lpac-openwrt) run against each published artifact; live A/B on a clean 25.12.6 unit (as shipped → driver fails to relocate; + `libatomic.so.1` → TLS 200, verification passing) |
 | AT-tty resolver | `lpac-at-tty` (conwrt-bench, deployed /usr/bin/lpac-at-tty on the bench shape — the distill into public conwrt is tracked) | the dry-run's shuffle gate |
 | eSIM flow harness | `esim-dryrun.sh` + `esim-http-relay/relay.py` + `lpac-at-tty` (conwrt-bench a151869) | 7/7 gates + the expected-outcome debrief |
 | SM-DP+ TLS trust | the GSMA RSP2 CI bundle (`/root/vpcd-nr7101/ci-bundle.pem` — the relay's `CTX`) | the TLS gate; the default CA store CANNOT verify the SM-DP+ chain (8.1.1's sibling lesson) |
 | 9eSIM card | EID `89086030…62` (the full EID lives in the private inventory), production GSMA CI (euiccCiPKId `81370f51…`) — no free/public code is obtainable for it (EID-locked family + empty pools + SGP.26 PKI mismatch: see FREE-PROFILE-AVAILABILITY.md) | felixfelix-bot #868 |
 
-## lpac bundles: which is which, and which one is pinned (2026-12-05)
+## lpac bundles: which is which, and which one is pinned (2026-12-05; r5 added 2026-12-06)
 
-Three bundles of the `converge/no-cancel-plus-replay` line are published on
-Amperstrand/lpac. All three are in the non-invasive layout (`usr/bin/lpac`,
+Four bundles of the `converge/no-cancel-plus-replay` line are published on
+Amperstrand/lpac. All four are in the non-invasive layout (`usr/bin/lpac`,
 `usr/lib/lpac/…`), 17 files and 3 symlinks each, built with the SDK and the
 script of the toolchain row above:
 
@@ -31,9 +31,12 @@ script of the toolchain row above:
 | `v2.3.0-amperstrand-converge-a78a498-r3` | `a78a498712fa3e16413db0a7afaae5ea06facb75` | `lpac-25.12.4-ramips-mt7621-mipsel-r3.tar.gz` (2,348,014 B) | `4b88e2d922e0d5551c5902a0a85cc627310bbbaf08ab4f6722bae95a3b4abdba` | **What the role installs.** Its exact tarball has not been rebuilt from source |
 | `v2.3.0-amperstrand-converge-a78a498-r4` | the same commit | `lpac-25.12.4-ramips-mt7621-mipsel-r4.tar.gz` (2,345,908 B) | `8b855f0b348502a1fbd7bcb5830cf06e4ac5fa995662ba346cf1aa502760bc4c` | The content of r3, rebuilt from source: all 20 manifest entries equal. The "latest" release. The role does not install it |
 | `v2.3.0-amperstrand-converge-b3b9789-r1` | `b3b9789fbc3fb96b3979cc437d04d42b7f1d8735` | `lpac-25.12.4-ramips-mt7621-mipsel-b3b9789-r1.tar.gz` (2,345,033 B) | `e3889be8c017a9f7e9e661c1e06d892eb5dca5cd4a024a4aef085bcd71365250` | Pre-release. One file differs from r4: `usr/bin/lpac`, 44,352 B, `1f2a65ae650e78967b249da69e860b7545fd611faf6475d6cc26eb4c66f3e653` — `--help` without a card (#857). Nothing is installed from it |
+| `v2.3.0-amperstrand-converge-568ca9e-r5` | `568ca9e778e2cd9827a4552cb1d3d87bb55808a5` | `lpac-25.12.4-ramips-mt7621-mipsel-r5.tar.gz` (2,347,737 B) | `6ab9095441f4746863239d51b60eb658a6bc1c1efcbdbe4141c8299051affac5` | Pre-release. The line's tip: r3 plus four code changes — the AT driver ends a command on a modem's final result (Amperstrand/lpac#25), `--help` without a card (#857), the class-guard cleanup, es10b keeping its response on an error (#17). Four of the 20 entries differ from r4: `usr/bin/lpac`, both AT drivers, `libeuicc.so.2`. Built twice to the same bytes. Proven on the built bytes, host-side only: qemu-user against a fake modem. No unit runs it. The role does not install it |
 
 `usr/bin/lpac` in r3 and r4 is `61d5162e7f6702ff945e6f2fc386299a2a97bd8193be34f1e9cd8376aa068df3`
-(42,160 B).
+(42,160 B). In r5 it is
+`a4c1ac9d8767d0d3e4d8ddaade1c79404ca253f558fe5e52c00709b9867f9276`
+(44,352 B).
 
 **What is proven for each** — each release's notes carry the detail:
 
@@ -47,8 +50,16 @@ script of the toolchain row above:
   after extraction, every driver loaded by the unit's own loader, `lpac
   version`, 21 of 21 help forms; with the same content on a unit with a live
   eUICC — `chip info` and `profile list`.
+- r5: nothing on a router. Under qemu-user, on the published bytes, against a
+  fake modem: with no card seated, r4 exits after 10.02 s on `AT command
+  timeout (10000 ms)` and r5 after 0.02 s on `AT final result: +CME ERROR: 0`;
+  with a card seated, `chip info` and `profile list` print the same output; the
+  r3 kit's 34-cell load-path matrix gives 32 cells equal and the two
+  `cme-error` cells no longer waiting; `lpac --help` exits 0 without an APDU.
+  The published tarball was downloaded back and compared with the build:
+  identical. No cell exercises #17 on a card.
 
-None of the three notes records a download, enable, disable or delete as run.
+None of the four notes records a download, enable, disable or delete as run.
 Read the notes before relying on a write to a card that they do not list.
 
 **The pins the role enforces** (`ansible/roles/nr7101_esim/defaults/main.yml`):
@@ -84,19 +95,25 @@ not load on a clean unit.
 `…-r4.tar.gz` asset, the `8b855f0b…` tarball sha256 — and the two documents
 that repeat them. The installed files do not change. It still waits for one
 run of the role on a unit with the r4 asset staged, because the values the
-role verifies against change (AGENTS.md, "Test Before You Commit").
+role verifies against change (AGENTS.md, "Test Before You Commit"). Moving it
+to r5 is those three plus the binary's own sha256 (`nr7101_esim_lpac_sha256`:
+the installed `usr/bin/lpac` changes), so the same rule applies: one run on a
+unit with the r5 asset staged first. What r5 changes is in its row.
 
 **The source line, past the bundles.** The line's tip is
-`b790592f5da428b308058aa032f83799806a0281`: `b3b9789` plus Amperstrand/lpac#17.
-When a STORE DATA fails mid-stream, the response accumulated so far is kept,
-and a complete ProfileInstallationResult in it is reported instead of
-`unknown,unknown` (Amperstrand/lpac#12). That commit is host-tested only —
-unit tests, and the suite under ASan/UBSan. **No bundle exists for it**: no
-unit runs this fix, and none should be said to. Four at-driver fixes sit on
-their own unmerged branches and are in none of the three bundles:
-`536c9906` (`fix/at-csim-close-on-init-failure`), `4122a8a7`
-(`fix/at-csim-uppercase-hex`), `aeb4951` (`fix/at-channel-table-20`),
-`9ec586cb` (`fix/pcsc-uint8-truncation`).
+`568ca9e778e2cd9827a4552cb1d3d87bb55808a5`: `b790592` plus Amperstrand/lpac#25,
+the AT driver ending a command on a modem's final result, `+CME ERROR` and
+`+CMS ERROR`. Before it, the driver took the line for data and waited to its
+deadline — ten seconds on the NR7101. `b790592` is `b3b9789` plus
+Amperstrand/lpac#17: when a STORE DATA fails mid-stream, the response
+accumulated so far is kept, and a complete ProfileInstallationResult in it is
+reported instead of `unknown,unknown` (Amperstrand/lpac#12). Bundle r5 is built
+from the tip, so both fixes are in a published bundle. **No unit runs either**:
+what is proven is host-side (r5's row above), and none of it should be said to
+have silicon behind it. Four at-driver fixes sit on their own unmerged
+branches and are in none of the four bundles: `536c9906`
+(`fix/at-csim-close-on-init-failure`), `4122a8a7` (`fix/at-csim-uppercase-hex`),
+`aeb4951` (`fix/at-channel-table-20`), `9ec586cb` (`fix/pcsc-uint8-truncation`).
 
 ## The wwand question (resolved 2026-12-01: the fork is upstream — pin upstream)
 
@@ -199,6 +216,53 @@ ddd7f18cb64331a8f030fcd4ac93e2b0b1754f2f28c4cf7f239fef95bdb1883b  wwand-qmi-1.10
 3382cfb94176197a44f4618d9cb26bd6e230ea2938203b0e4272d7ef88ec68d2  wwand-ipad-0.2.0_p2-r1.apk    306476
 1321fd1c84be1d72c366cb0e11605c1e98c392a08581ee22df81e6fc828bbb4f  wwand-lpac-2.3.0-r4.apk      471291
 ```
+
+**The stable pin the NR7101 runs now (2026-12-09) — ADR 0014 Q1 answered.**
+The bench unit was moved from the from-source `1.10.0_pre35` tree to the
+`stable` channel: no `main`-channel fix is required for adoption, so it does
+not take a pre-release. Installed from
+`https://ddimension.github.io/openwrt-repo/stable/openwrt-25.12/mipsel_24kc/packages.adb`
+(already in `/etc/apk/repositories.d/ddimension.list`), fetched with `apk fetch`
+and hashed on the unit:
+
+| Package | Version | Bytes | sha256 |
+|---|---|---|---|
+| `wwand` | `1.9.0-r1` | 306,197 | `9aff62b21029f9ac9386d3ee6295db1ab83a8506ab6c0bdbfdff59df9b0849f4` |
+| `wwand-ncm` | `1.9.0-r1` | 21,606 | `fc990ae33217bac7adf09738dc361e09bd72da80eb95764262642c4440aec7a3` |
+| `wwand-qmi` | `1.9.0-r1` | 42,117 | `b0f4fd5e0b89dce233bf21d794ff37dad25ea98ae610bed1019977f6bba0b30c` |
+
+`wwand-esim` is not installed on this unit (that is N2). The install record,
+the boot trace and the two defects it exposed are in
+[NR7101-WWAND-ADOPTION](NR7101-WWAND-ADOPTION.md). Note that the feed's apk
+index is `packages.adb`; `apk fetch` fails until `apk update` populates it.
+
+**A version pin cannot be fetched on the unit (measured 2026-12-10).** With the
+index populated, `apk fetch wwand=1.9.0-r1` fails on apk-tools 3.0.5
+(`wwand: unable to select package (or its dependencies)`), and so does
+`apk fetch wwand=1.8.0-r1` — a version that is *not* installed — while
+`apk fetch wwand` (bare, no `=version`) downloads `1.9.0-r1`. So the pin-form
+fetch above is history, not a procedure ([#1088](https://github.com/Amperstrand/conwrt/issues/1088)).
+What reproduces the pin is the artifact URL, hashed off the unit:
+
+```text
+https://ddimension.github.io/openwrt-repo/stable/openwrt-25.12/mipsel_24kc/wwand-1.9.0-r1.apk
+  9aff62b2…49f4   306197 B
+…/wwand-ncm-1.9.0-r1.apk   fc990ae3…aec7a3    21606 B
+…/wwand-qmi-1.9.0-r1.apk   b0f4fd5e…0b30c     42117 B
+```
+
+Re-downloaded 2026-12-10: all three byte-identical to the table above. The
+same rule as `main`, then — fetch the URL, check the hash — and the version
+selector is not an option on this unit.
+
+**A `main`-channel pin is fetched by exact URL, never by package name
+(measured 2026-12-09).** `stable` serves `wwand 1.9.0-r1`; `main` has moved to
+`1.10.0_pre61-r1` and its `index.json` no longer lists `pre35`. The artifact
+is still there and still hash-identical (re-downloaded:
+`e2bc145a…162c`, 340,614 bytes), but `apk add wwand=1.10.0_pre35-r1` fails,
+and an install that trusts the index silently gets a different build than
+this pin. Fetch the URL, check the hash. For a unit that must stay up, prefer
+`stable` — see [ADR 0014](../adr/ADR-0014-wwand-cellular-layer.md) Q1.
 
 **The line the packages do not carry.** In `/etc/init.d/wwand`, inside
 `start_service`, right after `procd_set_param command /usr/sbin/wwand`:
@@ -314,6 +378,7 @@ only evidence for THIS machine, TODAY.
 
 A bundle is "the same" when its content manifest says so, line by line —
 not when its name is one letter on. r4 against r3: 20 of 20 entries equal.
-`…-b3b9789-r1` against r4: 19 equal, `usr/bin/lpac` different. And a source
-commit is not a bundle: the line's tip `b790592f…` has no artifact, so no
-unit can be said to run it.
+`…-b3b9789-r1` against r4: 19 equal, `usr/bin/lpac` different. r5 against r4:
+16 equal, four different. And a source commit is not a bundle: a unit can be
+said to run only what a published artifact's manifest shows. The line's tip
+`568ca9e…` has one, r5 — and no unit runs it.

@@ -195,3 +195,13 @@ def test_no_arguments_is_a_usage_error(monkeypatch, capsys):
         mod.main()
     assert stopped.value.code == 2
     assert "usage:" in capsys.readouterr().out
+
+
+def test_relay_is_executable_as_committed():
+    """The provisioner refuses a relay it cannot run (``[ -x "$RELAY" ]``, Phase 2).
+
+    relay.py was committed as 100644 while every other entry point in
+    tools/nadanada is 100755, so a fresh checkout stopped the provisioner
+    before any card session with ``missing relay tool`` (2026-12-07).
+    """
+    assert os.access(RELAY, os.X_OK), "relay.py must carry the executable bit in git"

@@ -24,7 +24,8 @@ Inputs (offline; nothing is sent anywhere):
                      It belongs to the first session in the input.
 
 Exit status:
-  0  every command was answered
+  0  every command was answered (a modem error is an answer: the report
+     names it)
   1  at least one command got no reply
   2  cannot say: the trace has no AT_DEBUG line and shows no timeout (lpac ran
      without LPAC_APDU_AT_DEBUG=1), or it ends inside a command
@@ -48,6 +49,12 @@ How to read it:
   - `shifted`: a reply that belongs to an earlier command was read while lpac
     waited for this one. lpac takes the first +CSIM line it sees, so its result
     for this command may be the answer to another.
+  - `MODEM ERROR +CME ERROR: 13`: the modem's final result for that command,
+    an error with a cause where the answer was to be. It is an answer, so it is
+    not a lost reply. With `the driver read it and waited N ms to its deadline`
+    in brackets, lpac's AT driver took the line for data and waited to its
+    deadline before giving up; without it, the driver ended the command there
+    (Amperstrand/lpac#24).
 
 The stamp. `AT_DEBUG_TX(30.14810768)` is 30 s and 14810768 ns: 30.015 s. The
 part after the dot is nanoseconds printed without its leading zeros
@@ -73,6 +80,11 @@ RE_BODY = re.compile(r"^\s*(?:\[(?:lpac|relay)\]\s?)?(.*)$")
 RE_TX = re.compile(r"^AT_DEBUG_TX\((\d+)\.(\d+)\):\s?(.*)$")
 RE_RX = re.compile(r"^AT_DEBUG_RX\((\d+)\.(\d+)\):\s?(.*)$")
 RE_TIMEOUT = re.compile(r"^AT command timeout \((\d+) ms\)$")
+# The modem's final results, where ERROR would be (ETSI TS 127 007). The
+# whole word: a line the modem prefixes that way carries data.
+RE_MODEM_ERROR = re.compile(r"^\+CM[ES] ERROR(?::|\s|$)")
+# What the AT driver prints when it ends a command on one (Amperstrand/lpac#24).
+RE_FINAL = re.compile(r"^AT final result: (\+CM[ES] ERROR.*)$")
 RE_AT_CSIM = re.compile(r'^AT\+CSIM=(\d+),"([0-9A-Fa-f]*)"\s*$')
 RE_CSIM = re.compile(r'^\+CSIM:\s*(\d+),"([0-9A-Fa-f]*)"\s*$', re.I)
 RE_LPA_CODE = re.compile(r'"code":(-?\d+),"message":"([^"]*)"')
@@ -100,6 +112,8 @@ class Cmd:
         self.rx: list[str] = []
         self.outcome = "open"  # open | ok | error | timeout
         self.waited_ms: int | None = None
+        self.modem_error: str | None = None  # the final result the modem gave
+        self.waited_past_final = False  # ...which the driver read and waited past
         self.notes: list[str] = []
 
 
@@ -257,12 +271,32 @@ def parse_trace(text: str) -> list[Session]:
                 cmd.outcome = "ok"
             elif line == "ERROR":
                 cmd.outcome = "error"
+            elif RE_MODEM_ERROR.match(line):
+                # An answer. The next lines say what the driver made of it:
+                # `AT final result:` ends the command; a timeout means the
+                # driver took it for data and waited.
+                cmd.modem_error = line
+            continue
+        m = RE_FINAL.match(body)
+        if m:
+            if cmd is not None and cmd.outcome == "open":
+                cmd.outcome = "error"
+                cmd.modem_error = m.group(1)
+            else:
+                # A line that arrived while lpac waited for nothing.
+                session().orphan_rx += 1
             continue
         m = RE_TIMEOUT.match(body)
         if m:
             if cmd is not None and cmd.outcome == "open":
-                cmd.outcome = "timeout"
                 cmd.waited_ms = int(m.group(1))
+                if cmd.modem_error:
+                    # The modem had answered. The reply was not lost: the
+                    # driver read it as data and waited to its deadline.
+                    cmd.outcome = "error"
+                    cmd.waited_past_final = True
+                else:
+                    cmd.outcome = "timeout"
             else:
                 session().orphan_timeouts.append(int(m.group(1)))
             continue
@@ -359,11 +393,13 @@ def analyze(sessions: list[Session], taken: list[Taken] = (), start: dt.datetime
         rep: dict[str, Any] = {"n": index, "command": s.command, "exit_rc": s.exit_rc,
                                "result_code": s.result_code, "result_message": s.result_message,
                                "commands": [], "orphan_timeouts": list(s.orphan_timeouts),
+                               "modem_errors": sum(1 for c in s.cmds if c.modem_error),
                                "unsolicited_lines": s.orphan_rx, "clock_dips": list(s.clock_dips),
                                "split_at_dip": s.split_at_dip, "no_commands": not s.cmds and s.banner}
         opened: list[int] = []
         closed: list[int] = []
         open_unconfirmed = False
+        refused_open: str | None = None  # the modem's error on a MANAGE CHANNEL open
         unfinished = 0
         echoes = any(c.text in c.rx for c in s.cmds if c.outcome in ("ok", "error"))
         for c in s.cmds:
@@ -373,11 +409,19 @@ def analyze(sessions: list[Session], taken: list[Taken] = (), start: dt.datetime
                                     "sw": sw, "flags": reply_flags(c, echoes), "notes": list(c.notes)}
             if channel is not None:
                 item["channel"] = channel
+            if c.modem_error:
+                item["modem_error"] = c.modem_error
+            if c.waited_past_final:
+                item["waited_ms"] = c.waited_ms
+                item["waited_past_final"] = True
             if hx:
                 item["reply"] = f'+CSIM: "{short_hex(hx, full_hex)}"'
             saw = _shorten(c.rx, c.text, full_hex)
-            if saw and (c.outcome in ("timeout", "open") or item["flags"]):
+            if saw and (c.outcome in ("timeout", "open") or item["flags"] or c.modem_error):
                 item["saw"] = saw
+            if c.waited_past_final:
+                # How many lines reached lpac before the modem's answer.
+                item["reached_lpac"] = len(c.rx)
             if c.outcome == "timeout":
                 item["waited_ms"] = c.waited_ms
                 item["reached_lpac"] = len(c.rx)
@@ -398,8 +442,14 @@ def analyze(sessions: list[Session], taken: list[Taken] = (), start: dt.datetime
                 if c.outcome == "ok" and hx and len(hx) == 6 and hx.endswith("9000"):
                     opened.append(int(hx[1:2], 16))
                     item["opened"] = opened[-1]
-                elif c.outcome in ("timeout", "open"):
+                elif c.outcome in ("timeout", "open") or c.modem_error:
+                    # No number came back: the open went unanswered, was cut
+                    # off, or the modem refused it with a final result. lpac
+                    # never learned whether a channel is open. (A plain ERROR
+                    # keeps its reading of 2026-12-05: not marked.)
                     open_unconfirmed = True
+                    if c.modem_error:
+                        refused_open = c.modem_error
             if kind == "MANAGE CHANNEL close" and c.outcome == "ok" and sw == "9000" and channel:
                 closed.append(channel)
             rep["commands"].append(item)
@@ -412,6 +462,8 @@ def analyze(sessions: list[Session], taken: list[Taken] = (), start: dt.datetime
         left = [ch for ch in opened if ch not in closed]
         rep["channels"] = {"opened": opened, "closed": closed, "left_open": left,
                            "open_unconfirmed": open_unconfirmed}
+        if refused_open:
+            rep["channels"]["refused_open"] = refused_open
         if rep["lost"]:
             rep["verdict"] = "lost"
         elif rep["unreadable"] or unfinished:
@@ -461,6 +513,10 @@ def _command_line(item: dict[str, Any]) -> str:
         tail = f"OK   SW {item['sw']}" + (f"   channel {item['opened']}" if item.get("opened") else "")
     elif outcome == "ok":
         tail = "OK"
+    elif item.get("modem_error"):
+        tail = f"MODEM ERROR {item['modem_error']}"
+        if item.get("waited_past_final"):
+            tail += f"   (the driver read it and waited {item['waited_ms']} ms to its deadline)"
     elif outcome == "error":
         tail = "ERROR"
     else:
@@ -469,6 +525,8 @@ def _command_line(item: dict[str, Any]) -> str:
 
 
 def _channel_state(ch: dict[str, Any]) -> str:
+    if ch.get("refused_open"):
+        return f"unknown: the modem refused an open ({ch['refused_open']}), so lpac never learned its number"
     if ch["open_unconfirmed"]:
         return "unknown: an open got no reply, so lpac never learned its number"
     if ch["left_open"]:
@@ -486,6 +544,10 @@ def _verdict_text(s: dict[str, Any], report: dict[str, Any]) -> str:
         return "no AT command was sent: lpac did not reach the card, and nothing could be lost"
     state = _channel_state(s["channels"])
     if s["verdict"] == "clean" and not s["no_commands"]:
+        causes = sorted({c["modem_error"] for c in s["commands"] if c.get("modem_error")})
+        if causes:
+            return (f"clean: every command was answered, {_plural(s['modem_errors'], 'with a modem error')}"
+                    f" ({', '.join(causes)}); channel state: {state}")
         return f"clean: every command was answered; channel state: {state}"
     if s["unfinished"] and not s["lost"]:
         return (f"cannot say: {_plural(s['unfinished'], 'command')} with no end in the trace "
@@ -522,6 +584,7 @@ def render(report: dict[str, Any], source: str | None = None) -> str:
             answered = sum(1 for c in s["commands"] if c["outcome"] in ("ok", "error"))
             lines.append(f"   commands {len(s['commands'])}: answered {answered}, "
                          f"timed out {sum(1 for c in s['commands'] if c['outcome'] == 'timeout')}"
+                         + (f", with a modem error {s['modem_errors']}" if s["modem_errors"] else "")
                          + (f", no end in the trace {s['unfinished']}" if s["unfinished"] else ""))
             for c in s["commands"]:
                 lines.append(_command_line(c))

@@ -5,6 +5,10 @@ Depends on: [architecture overview](../architecture/conwrt-2.0-overview.md),
 [ADRs](../adr/). Milestones are dependency-ordered; each names its exit
 criterion. Adjust after every milestone retro.
 
+> **Separate programme:** the NR7101 cellular and multi-WAN track lives at
+> [nr7101-cellular-roadmap.md](nr7101-cellular-roadmap.md) (N0–N5). It is not a
+> Conwrt 2.0 milestone; the two schedules are independent.
+
 ```
 M0 design ──► M1 foundation ──► M2 native CLI ──► M3 agent ──► M4 openwrt agent
                     │                                          └──────────► M5 mcu agents ──► M6 standalone mcu

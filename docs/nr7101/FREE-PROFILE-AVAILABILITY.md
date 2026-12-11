@@ -101,6 +101,12 @@ from `lpac`, into `8.1.1/3.8 subjectIdentifier=EID` and then into
 client's summarized error string is not diagnostic; the server's own status
 block is.
 
+That relay was the bench one. The public `tools/nadanada/esim-http-relay/relay.py`
+prints one status line per exchange (`[relay] …/authenticateClient -> 200 (1382B)`)
+and no bodies. The bodies are lpac's own, printed as `[lpac]` lines when
+`LPAC_HTTP_DEBUG=1` is set — the relay forwards that switch. Same rule, other
+switch (2026-12-07).
+
 ## Correction, 2026-12-05: the QRF codes are not one order — `8.2.6 / 3.8 "Matching ID"` follows the notifications
 
 Two statuses were folded into one paragraph above. The `8.1.1 / 3.8 / EID`
