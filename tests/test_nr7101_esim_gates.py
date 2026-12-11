@@ -109,6 +109,7 @@ def gate_env(tmp_path):
         "lpac",
         """
 printf '%s\\n' "${LPAC_DRIVER_HOME:-}" >> "$STUB_DIR/driver-home.log"
+printf 'APDU_DEBUG=[%s] ES10B=[%s]\\n' "${LPAC_APDU_DEBUG-unset}" "${LPAC_DEBUG_ES10B-unset}" >> "$STUB_DIR/lpac-debug.log"
 sub="$1"; shift
 case "$sub" in
   version)      cat "$STUB_DIR/version.out" 2>/dev/null ;;
@@ -200,6 +201,10 @@ fi
             "GATE_DRIVER_LOADABLE": "1" if loadable else "0",
         }
     )
+    # The diagnostic switches are the subject of gate_diagnostics: a developer's
+    # shell that happens to carry them must not decide any test's verdict.
+    for name in ("LPAC_APDU_DEBUG", "LPAC_DEBUG_ES10B"):
+        env.pop(name, None)
 
     def set_out(name: str, text: str) -> None:
         (respond / name).write_text(text)
@@ -1134,20 +1139,27 @@ exit 0
             "NADANADA_EVIDIR": str(evidence),
             "NADANADA_GATES": str(GATES),
             "RELAY_SETTLE": "0",
+            # The provisioner requires both diagnostic switches (Phase 2c), as
+            # the relay requires them to forward them. A test that needs one
+            # OFF takes it away itself.
+            "LPAC_APDU_DEBUG": "1",
+            "LPAC_DEBUG_ES10B": "1",
         }
     )
     for k in ("NADANADA_SKIP_REPOWER", "WDM_DEV"):
         env.pop(k, None)
 
     class Runner:
-        """Callable: run([code], env_extra={...}) -> (CompletedProcess, stdout+stderr)."""
+        """Callable: run([code], env_extra={...}, env_unset=(...)) -> (CompletedProcess, stdout+stderr)."""
 
         shim_dir = shim
         evidence_dir = evidence
 
-        def __call__(self, code="LPA:1$smdp.example$ABC123", timeout=60, env_extra=None):
+        def __call__(self, code="LPA:1$smdp.example$ABC123", timeout=60, env_extra=None, env_unset=()):
             run_env = dict(env)
             run_env.update(env_extra or {})
+            for name in env_unset:
+                run_env.pop(name, None)
             r = subprocess.run(
                 ["bash", str(PROVISION), code], env=run_env, capture_output=True, text=True, timeout=timeout
             )
@@ -1482,3 +1494,219 @@ def test_provisioner_settles_between_the_gate0_reads(provisioner):
     first_notification = next(i for i, step in enumerate(steps) if "notification list" in step)
     assert first_profile < first_notification, calls
     assert any(step.startswith("sleep") for step in steps[first_profile + 1 : first_notification]), calls
+
+
+# --------------------------------------------------------------------------
+# class 7: the diagnostic switches (the blind paid step)
+#
+# relay.py forwards LPAC_APDU_DEBUG and LPAC_DEBUG_ES10B to the unit's lpac only
+# when they are set on ITS host, and without them the lpac trace carries no APDU
+# lines. An activation code was lost that way: the driver was dead and nothing
+# in the transcript showed it. No other gate failed. gate_diagnostics is the
+# gate for exactly that, and it runs where the relay reads — the host — so it
+# is not part of the unit-side run_all.
+# --------------------------------------------------------------------------
+RELAY = REPO / "tools" / "nadanada" / "esim-http-relay" / "relay.py"
+SWITCHES = ("LPAC_APDU_DEBUG", "LPAC_DEBUG_ES10B")
+DIAG_PASS = "[gate] PASS  diagnostics on: LPAC_APDU_DEBUG=1 LPAC_DEBUG_ES10B=1\n"
+CHIP_OK = '{"type":"lpa","payload":{"code":0,"message":"success","data":{"eidValue":"0"}}}'
+
+
+def _switches(env, **values):
+    """Put both switches on; a keyword of None removes that variable, any other value sets it."""
+    for name in SWITCHES:
+        value = values.get(name, "1")
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
+
+
+def _debug_seen(stub_file):
+    """What the stub lpac was given for the two switches, one pair per call; "unset" = not at all."""
+    log = stub_file("lpac-debug.log")
+    return re.findall(r"APDU_DEBUG=\[(.*?)\] ES10B=\[(.*?)\]", log.read_text() if log.exists() else "")
+
+
+def test_gate_diagnostics_passes_with_both_switches_set(gate_env):
+    env, _, _ = gate_env
+    _switches(env)
+    r = run_gate(env, "gate_diagnostics")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout == DIAG_PASS
+    assert not _lpac_ran(gate_env) and not _uqmi_ran(gate_env), "the gate must call nothing"
+
+
+@pytest.mark.parametrize("name", SWITCHES)
+@pytest.mark.parametrize("value", [None, "", " ", "\t"], ids=["unset", "empty", "blank", "tab"])
+def test_gate_diagnostics_fails_when_one_switch_is_missing_or_blank(gate_env, name, value):
+    """Each switch alone decides the verdict. The FAIL line names it, says whether it is unset or blank, and does not name the one that is on."""
+    env, _, _ = gate_env
+    _switches(env, **{name: value})
+    r = run_gate(env, "gate_diagnostics")
+    assert r.returncode != 0, f"{name}={value!r} passed the gate"
+    assert "FAIL" in r.stdout and "PASS" not in r.stdout
+    how = "unset" if value is None else "blank"
+    # The list of switches that are off: exactly the one under test, with its state.
+    named = r.stdout.split("diagnostics off — ", 1)[1].split(" — ", 1)[0]
+    assert named == f"{name} ({how})", r.stdout
+    assert "no APDU lines" in r.stdout
+    assert not _lpac_ran(gate_env) and not _uqmi_ran(gate_env), "the gate must call nothing"
+
+
+def test_gate_diagnostics_names_every_switch_that_is_off(gate_env):
+    env, _, _ = gate_env
+    _switches(env, LPAC_APDU_DEBUG=None, LPAC_DEBUG_ES10B="")
+    r = run_gate(env, "gate_diagnostics")
+    assert r.returncode != 0
+    assert "LPAC_APDU_DEBUG (unset), LPAC_DEBUG_ES10B (blank)" in r.stdout
+
+
+def test_gate_diagnostics_shows_the_values_it_passed_with(gate_env):
+    """The PASS line is the evidence of what the paid step will run with."""
+    env, _, _ = gate_env
+    env["LPAC_APDU_DEBUG"] = "2"
+    env["LPAC_DEBUG_ES10B"] = "on"
+    r = run_gate(env, "gate_diagnostics")
+    assert r.returncode == 0
+    assert "LPAC_APDU_DEBUG=2 LPAC_DEBUG_ES10B=on" in r.stdout
+
+
+def test_gate_diagnostics_is_dispatched_by_name_and_documented():
+    text = GATES.read_text()
+    dispatch = text[text.index('\ncase "${1:-}" in') :]
+    assert re.search(r"^\s+gate_diagnostics\)\s+gate_diagnostics\s*;;$", dispatch, re.M), "no dispatch entry"
+    usage = text[text.index("cat <<'USAGE'") :]
+    assert "gate_diagnostics" in usage
+    assert "relay HOST" in usage, "the usage must say where the gate runs"
+
+
+def test_run_all_does_not_run_the_diagnostics_gate_on_the_unit():
+    """run_all is streamed to the unit, where the relay's host environment is invisible. There the gate would fail a good run, or pass on a login environment the relay never reads."""
+    text = GATES.read_text()
+    i = text.index("\nrun_all() {\n")
+    body = text[i : text.index("\n}\n", i)]
+    assert "gate_diagnostics" not in body
+
+
+def test_the_gate_requires_switches_the_relay_actually_forwards():
+    """The gate's PASS is a promise about the paid step: it holds only if relay.py forwards these two names."""
+    text = RELAY.read_text()
+    forwarded = re.search(r"PASSTHROUGH_ENV = \((.*?)\)", text, re.S)
+    assert forwarded, "relay.py's PASSTHROUGH_ENV was not found"
+    for name in SWITCHES:
+        assert f'"{name}"' in forwarded.group(1)
+
+
+def test_the_gates_card_reads_run_with_the_diagnostics_the_environment_has(gate_env):
+    """The lpac wrapper hands both switches on as they are — one word each, whatever they contain."""
+    env, set_out, stub_file = gate_env
+    set_out("chip.out", CHIP_OK)
+    _switches(env, LPAC_APDU_DEBUG="1", LPAC_DEBUG_ES10B="on and on")
+    r = run_gate(env, "gate_transport")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _debug_seen(stub_file) == [("1", "on and on")]
+
+
+def test_the_gates_wrapper_never_invents_a_diagnostic_switch(gate_env):
+    """An unset switch reaches lpac as not set at all, an empty one as the empty value it is — never as "on".
+
+    A default of "on" in the wrapper would show APDU lines in a gates run while the paid step ran blind: the accident the gate exists to rule out.
+    """
+    env, set_out, stub_file = gate_env
+    set_out("chip.out", CHIP_OK)
+    _switches(env, LPAC_APDU_DEBUG=None, LPAC_DEBUG_ES10B=None)
+    assert run_gate(env, "gate_transport").returncode == 0
+    assert _debug_seen(stub_file) == [("unset", "unset")]
+    # Set but empty: the wrapper still adds nothing. The empty value reaches lpac
+    # only because a child inherits its parent's environment, exactly as it is.
+    _switches(env, LPAC_APDU_DEBUG="", LPAC_DEBUG_ES10B="")
+    assert run_gate(env, "gate_transport").returncode == 0
+    assert _debug_seen(stub_file) == [("unset", "unset"), ("", "")]
+
+
+def test_the_wrapper_carries_no_default_for_a_diagnostic_switch():
+    text = GATES.read_text()
+    i = text.index("\nlpac() {\n")
+    wrapper = text[i : text.index("\n}\n", i)]
+    for name in SWITCHES:
+        assert name in wrapper
+        assert re.search(name + r":-[^}]", wrapper) is None, f"{name} has a default in the lpac wrapper"
+
+
+# --------------------------------------------------------------------------
+# the provisioner: the diagnostic switches come before the first card read
+# --------------------------------------------------------------------------
+def _diag_file(run):
+    return run.evidence_dir / "diagnostics.txt"
+
+
+@pytest.mark.parametrize("name", SWITCHES)
+@pytest.mark.parametrize("value", [None, "", " "], ids=["unset", "empty", "blank"])
+def test_provisioner_stops_when_a_diagnostic_switch_is_missing_or_blank(provisioner, name, value):
+    """Everything else in this rig would pass; the only thing off is the switch."""
+    _green_before_repower(provisioner)
+    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    if value is None:
+        r, out = provisioner(env_unset=[name])
+    else:
+        r, out = provisioner(env_extra={name: value})
+    assert r.returncode != 0, out
+    how = "unset" if value is None else "blank"
+    assert f"{name} ({how})" in out, "the gate's line must reach the operator"
+    assert "do NOT spend the code" in out
+    assert "PHASE 5" not in out
+    assert not (provisioner.shim_dir / "relay.args").exists(), "a card read ran with the trace blind"
+    assert "gate_cold_repower" not in _ssh_calls(provisioner), "the SIM slot was cycled for a run that could not spend"
+    assert "FAIL" in _diag_file(provisioner).read_text()
+
+
+def test_provisioner_runs_the_diagnostics_gate_before_the_first_card_read(provisioner):
+    _reaches_the_paid_step(provisioner, EMPTY_QUEUE + "\n")
+    r, out = provisioner()
+    assert "RESULT:" in out, out
+    run_log = (provisioner.evidence_dir / "run.log").read_text()
+    i_diag = run_log.index("PHASE 2c")
+    assert i_diag < run_log.index("PHASE 0/3"), "an lpac transcript was taken before the switches were proven"
+    assert i_diag < run_log.index("PHASE 4b") < run_log.index("PHASE 5: profile download")
+    assert _diag_file(provisioner).read_text() == DIAG_PASS
+    assert "PHASE 2c: diagnostics on — [gate] PASS  diagnostics on: LPAC_APDU_DEBUG=1 LPAC_DEBUG_ES10B=1" in out
+
+
+def test_provisioner_does_not_stream_the_diagnostics_gate_to_the_unit(provisioner):
+    """Over ssh the gate would read the unit's login environment, not the one relay.py forwards from."""
+    _reaches_the_paid_step(provisioner, EMPTY_QUEUE + "\n")
+    r, out = provisioner()
+    assert "PHASE 5" in out, out
+    assert "gate_diagnostics" not in _ssh_calls(provisioner)
+
+
+def test_the_diagnostics_gate_precedes_the_paid_step_in_the_source():
+    """Structural pin: one call, after the AT-port refusal and before the re-power and the download."""
+    text = PROVISION.read_text()
+    call = 'sh "$GATES" gate_diagnostics'
+    assert text.count(call) == 1
+    i = text.index(call)
+    assert text.index("sh -s -- at_owners") < i, "the AT-port refusal is the first thing the gates decide"
+    assert i < text.index("PHASE 4b:") < text.index("PHASE 5:")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "#!/bin/sh\necho 'usage: no such gate'\nexit 2\n",  # an older gates script
+        "#!/bin/sh\nexit 0\n",  # status 0 and no verdict
+        "#!/bin/sh\necho '[gate] FAIL  diagnostics off — LPAC_APDU_DEBUG (unset)'\nexit 0\n",  # status 0, a FAIL line
+    ],
+    ids=["older-script-usage-exit-2", "silent-exit-0", "fail-line-exit-0"],
+)
+def test_provisioner_refuses_a_gates_script_that_does_not_prove_the_switches(provisioner, tmp_path, body):
+    _green_before_repower(provisioner)
+    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    other = tmp_path / "other-gates.sh"
+    other.write_text(body)
+    r, out = provisioner(env_extra={"NADANADA_GATES": str(other)})
+    assert r.returncode != 0, out
+    assert "do NOT spend the code" in out
+    assert "PHASE 5" not in out
+    assert not (provisioner.shim_dir / "relay.args").exists()

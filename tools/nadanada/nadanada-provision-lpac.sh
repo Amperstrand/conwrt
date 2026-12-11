@@ -20,6 +20,11 @@
 #      holder scan must report it free BEFORE the first card read. A daemon
 #      on that port takes whichever reply it reads first; the run stops here
 #      otherwise, before anything touches the card.
+#   2c. The diagnostic switches: relay.py forwards LPAC_APDU_DEBUG and
+#      LPAC_DEBUG_ES10B to the unit's lpac only when they are set HERE, and
+#      without them the lpac trace shows no APDU lines. The gates'
+#      gate_diagnostics runs locally before the first card read; a run
+#      without both stops here — a failed download must not be spent blind.
 #   3. Gate 0 BEFORE via relay: profile list + notification list (each read
 #      must answer code:0 — a failed read is not an empty queue).
 #   4. Who holds the QMI device (the one-reader law, conwrt#970), then IMEI
@@ -131,6 +136,31 @@ case "$AT_OWNERS" in
     die "the AT port is not reported free by the gates, and a second reader takes whichever reply it reads first (conwrt#977). Stop the holder for the session — arm its restart FIRST — and run again"
     ;;
 esac
+
+# ---------- Phase 2c: the diagnostic switches (THIS host's environment) ----------
+# relay.py forwards LPAC_APDU_DEBUG and LPAC_DEBUG_ES10B to the unit's lpac only
+# when they are set in the environment IT runs in — this one. Without them the
+# lpac trace carries no APDU lines, and a download whose driver is dead reports
+# a bare error: an activation code was spent that way once, with nothing in the
+# transcript to show why. No other gate in this script fails when they are unset.
+#
+# So the gates' gate_diagnostics runs HERE, locally, before the first card
+# read: this is the environment the relay reads, and the same gates script
+# decides what "on" means. It is deliberately NOT streamed to the unit with the
+# other gates (sh -s --): over ssh it would read the unit's login environment,
+# which is not the one the relay forwards from. It calls nothing — no lpac, no
+# port — so it costs one sh.
+# The status AND the proof line are the verdict, as for the re-power: an older
+# gates script answers with its usage and exits 2, and anything that exits 0
+# without the PASS line is no verdict either.
+DIAG_RC=0
+DIAG_OUT="$(sh "$GATES" gate_diagnostics 2>&1)" || DIAG_RC=$?
+printf '%s\n' "$DIAG_OUT" > "$EVIDIR/diagnostics.txt"
+if [ "$DIAG_RC" -ne 0 ] || ! grep -q 'PASS  diagnostics on' "$EVIDIR/diagnostics.txt"; then
+  tail -5 "$EVIDIR/diagnostics.txt" | sed 's/^/    /' | tee -a "$EVIDIR/run.log"
+  die "the lpac diagnostic switches are not both on — do NOT spend the code blind: export LPAC_APDU_DEBUG=1 and LPAC_DEBUG_ES10B=1 in this shell and run again (see diagnostics.txt)"
+fi
+log "PHASE 2c: diagnostics on — $(head -1 "$EVIDIR/diagnostics.txt")"
 
 # ---------- Phases 0+3: environment + Gate 0 BEFORE (through the SAME relay path) ----------
 log "PHASE 0/3: environment + Gate 0 BEFORE via relay (cheap read proves the transport)"
