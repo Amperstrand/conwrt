@@ -21,7 +21,7 @@ Anything else reading a version must derive from its layer, not re-pin.
    `_pins.py` in the integration suite (the flash-lifecycle duplicate
    that motivated this doc is gone).
 2. **Model parse check** — every `models/*.json` version parses; the
-   24.x species (17 today) are listed as carrying the deprecation
+   24.x species (16 today) are listed as carrying the deprecation
    warning (#607 stages their migration), together with how many
    species pin `openwrt.release` instead of inheriting the default.
 3. **Cross-repo visibility** (informational, skips if not checked out):

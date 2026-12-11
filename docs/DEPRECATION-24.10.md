@@ -64,10 +64,17 @@ profile to `zyxel_gs1900-24e-a1`, so without the pin `source-image` would ask
 for a file that no longer exists. It moves when profile and version move
 together in its own PR.
 
-**2 species pin a 25.12.x release** and are unchanged: `comfast-cf-wr632ax`
-and `glinet-gl-e750` (`25.12.5`). `dlink-covr-x1860-a1` and `zte-mf286d` pin
-`25.12.6` while their `openwrt.version` still says `24` or `25`; they are not on
-the deprecated line.
+**4 species pin a 25.12.x release** and none is on the deprecated line:
+`comfast-cf-wr632ax` and `glinet-gl-e750` (`25.12.5`), `dlink-covr-x1860-a1`
+and `zte-mf286d` (`25.12.6`). All four declare `openwrt.version` `25`.
+`dlink-covr-x1860-a1` is the first species to have left 24.10 by the
+procedure below. Its flash-and-apply runs on 25.12 were already on file — a
+25.12.5 recovery flash with the configuration applied (2026-10-08), a
+25.12.6 recovery flash (2026-12-07), and 25.12.6 sysupgrades after which the
+mesh came back (#1139; `docs/FAST-TEST-IMAGES.md`, section 8) — while
+`openwrt.version` still said `24`. That disagreement had a cost: the ASU path
+bakes the `version` branch, so `conwrt flash --request-image` would have built
+this species a 24.10 image (#1139).
 
 **5 species follow the default** and moved with it, from `24.10.2` to
 `25.12.6`. All four with a `25` qualification had been sourcing an image from
@@ -121,7 +128,9 @@ of qualification, not a preference.
 - `tests/test_default_release.py`: the default is on the 25.12 line; a model
   without `openwrt.release` is qualified inside the default's family; every
   model resolves to its pin or the default; a 24.10 pin on a species declared
-  off 24.x matches the documented exceptions.
+  off 24.x matches the documented exceptions; a `release` pin is on the line
+  the species is qualified on, so `version` and `release` cannot disagree
+  (#1139).
 - `tests/test_image_source.py` and the Rust tests in
   `crates/conwrt-image/src/vanilla.rs`: the warning predicate and its text,
   held to one golden (`tests/fixtures/parity/deprecation_warning_24.10.2.txt`).

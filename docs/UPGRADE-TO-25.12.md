@@ -1,10 +1,12 @@
 # Moving to OpenWrt 25.12: what it takes
 
-Written 2026-12-11 for the 17 species still pinned to 24.x. Scope: what has
-to be true before a unit, or a whole species, moves from 24.10.x to 25.12.x,
-in which order, and what has already caught us. No upgrade was performed for
-this page and no version pin was changed: a species pin moves in its own
-per-model PR, after a real 25.x flash and apply (#607).
+Written 2026-12-11 for the 17 species then pinned to 24.x; one has moved
+since (`dlink-covr-x1860-a1`, see "Moved off 24.x" below), which leaves 16.
+Scope: what has to be true before a unit, or a whole species, moves from
+24.10.x to 25.12.x, in which order, and what has already caught us. No
+upgrade was performed for this page and no version pin was changed by it: a
+species pin moves in its own per-model PR, after a real 25.x flash and apply
+(#607).
 
 ## Short version
 
@@ -12,7 +14,7 @@ per-model PR, after a real 25.x flash and apply (#607).
   stable line, 25.12.6 as of 2026-12-11. The planner warns on every 24.x
   model. Its only refusals today are profile floors, such as MPTCP bonding,
   which needs 25.12 (#606, #607).
-- All 17 species still pinned to 24.x have images in the official 25.12.6
+- All 16 species still pinned to 24.x have images in the official 25.12.6
   tree (table below). None is waiting for an image. What is missing is a
   verified 25.x flash and apply, per species.
 - Two moves get confused. The **species pin** is `openwrt.version` in
@@ -68,7 +70,6 @@ flash and apply on real hardware, then the pin PR.
 | Species | Target | Documented path | 25.12.6 images | Still needed |
 |---|---|---|---|---|
 | `asus-lyra-map-ac2200` | ipq40xx/generic | stock SSH (initramfs, then mtd), sysupgrade | initramfs, sysupgrade | Nothing recorded |
-| `dlink-covr-x1860-a1` | ramips/mt7621 | U-Boot recovery HTTP, HNAP, sysupgrade | factory, recovery, sysupgrade | Already exercised on 25.12: the model file records a full recovery flash to a 25.12.5 build, and the 2026-10-12 sysupgrade is the postmortem above. Only the pin is still `24` (its `release` field already says 25.12.6) |
 | `extreme-networks-ws-ap3915i` | ipq40xx/generic | stock tools: CFG1 environment and `boot_openwrt`, initramfs over TFTP, sysupgrade | initramfs, sysupgrade | Re-verify flash-boot on 25.12. Our records show 6.12 images booting via `tftpboot` and failing via `sf read` + `bootm`; a later correction (2026-11-18) blamed the load address (0x83600000), and the corrected recipe is in the model file. A 25.12 flash-boot with that recipe is not recorded there. `fw_setenv` is unavailable on this species and `kmod-mtd-rw` is fetched with `opkg` today |
 | `glinet-gl-ar150` | ath79/generic | sysupgrade from OpenWrt | sysupgrade | Nothing recorded |
 | `glinet-gl-ar300m-lite` | ath79/generic | U-Boot HTTP recovery (pepe2k), sysupgrade | sysupgrade | Nothing recorded |
@@ -83,6 +84,12 @@ flash and apply on real hardware, then the pin PR.
 | `virtual-x86-64` | x86/64 | sysupgrade | combined images, ext4 and squashfs, BIOS and EFI | Pin only: the oracle already boots 25.12.5 |
 | `zyxel-ex5700-telenor` | mediatek/filogic | sysupgrade from OpenWrt | sysupgrade | Nothing recorded |
 | `zyxel-wx5600-t0` | mediatek/filogic | serial and TFTP (`-ubootmod` variant), sysupgrade; a stock-restore path is recorded | sysupgrade, initramfs factory and recovery, preloader, BL31/U-Boot | Bootloader writes are part of the path: brick-zone audit before anything (AGENTS.md) |
+
+### Moved off 24.x
+
+| Species | Now | Evidence on file |
+|---|---|---|
+| `dlink-covr-x1860-a1` | `openwrt.version` `25`, `openwrt.release` pinned to `25.12.6` | Its model file: a 25.12.5 recovery flash with the configuration applied (2026-10-08) and a 25.12.6 recovery flash (2026-12-07). On 2026-12-11 a unit was sysupgraded to 25.12.6 through `conwrt flash` and came back as a mesh peer (#1139), and an ASU bake at 25.12.6 passed the first-boot run of `docs/FAST-TEST-IMAGES.md` (section 8) |
 
 ## Procedure for one unit
 
@@ -118,14 +125,16 @@ flash and apply on real hardware, then the pin PR.
    "Rogue-DHCP Discipline").
 10. **Record**: the unit's new version in the bench registry. A species that
     passed becomes a per-model PR that bumps `openwrt.version`, run through
-    `make validate-models` and `make check-pins`. No test pins a model's
-    version today, so the model file is the whole change.
+    `make validate-models`, `make check-pins` and
+    `pytest tests/test_default_release.py`. No test pins a model's version,
+    so the model file is the whole change when `openwrt.release` moves with
+    it; a pin left on another line fails that suite.
 
 ## Suggested order
 
-1. **The two with 25.12 evidence already on file**: `virtual-x86-64` (the
-   oracle already boots 25.12.5) and `dlink-covr-x1860-a1` (a 25.12.5 flash
-   and apply is recorded in its model file).
+1. **The one with 25.12 evidence already on file**: `virtual-x86-64` (the
+   oracle already boots 25.12.5). `dlink-covr-x1860-a1` was the other and
+   has moved.
 2. **Units already on OpenWrt, sysupgrade path, no bootloader step**: the
    GL.iNet, Linksys WHW03 and Zyxel EX5700 species.
 3. **Paths that touch the bootloader or carry an open question**: AP3915i
@@ -134,8 +143,8 @@ flash and apply on real hardware, then the pin PR.
 
 ## What this page does not do
 
-- No upgrade and no pin change. #607 sets the rule: one per-model PR per
-  species, after a real 25.x flash and apply.
+- No upgrade, and no pin change by this page. #607 sets the rule: one
+  per-model PR per species, after a real 25.x flash and apply.
 - No unit identifiers. Which physical units run which version is in the
   private bench registry; `make check-pins` prints the species census.
 - Not a changelog. `docs/version-testing-strategy.md` has the release table
@@ -148,7 +157,8 @@ flash and apply on real hardware, then the pin PR.
   `docs/version-testing-strategy.md` (release table, use-case matrix)
 - `docs/postmortem-2026-10-12-x1860-sysupgrade.md`
 - #606 (OpenWrt floors, 24.x deprecation warning), #607 (deprecation plan)
-- `models/*.json` for the 17 species above
+- `models/*.json` for the species above: the 16 still on 24.x, and the
+  one that moved
 - Image types: the `profiles.json` of each target under
   `https://downloads.openwrt.org/releases/25.12.6/targets/`, read on
   2026-12-11
