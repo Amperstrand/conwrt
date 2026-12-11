@@ -9,6 +9,17 @@ It composes three pieces that can also be applied separately:
 3. **Lease agent** — a procd service that reconciles the redirect from the
    control plane's lease state.
 
+## Static and agent mode
+
+- `lease_agent=true` (default): the builder emits **no** static port forward.
+  The agent installs the redirect on its first poll, within one poll interval
+  of the service starting, and removes it when the lease is no longer active.
+- `lease_agent=false`: the `port-forward` preset is applied directly and no
+  agent runs. The redirect stays until it is removed by hand.
+
+A static forward alongside the agent would be committed with no ownership
+record, so nothing would ever remove it while the lease is inactive.
+
 ## Control-plane contract
 
 The agent polls:
@@ -17,40 +28,68 @@ The agent polls:
 GET {control_plane_url}/v1/leases/{lease_id}
 ```
 
-It reads `state` and `port_start` with `jsonfilter`. Only `state=active`
-installs the redirect. `released`, `expired`, or any other state removes the
-managed redirect.
+Every poll sorts the answer into one of three outcomes:
 
-A fetch failure (control plane down, DNS, timeout) **fails open**: the last
-applied redirect is kept, and a single syslog line is emitted per outage. This
-avoids taking a working paid service down during a control-plane blip.
+| Answer | Outcome |
+|---|---|
+| 2xx with `state=active` | ensure the redirect (install or update it, reload once) |
+| 2xx with any other state, or a body with no `state` | the control plane answered: remove the managed redirect |
+| HTTP 404 or 410 | the lease is gone: remove the managed redirect, one syslog line |
+| any other HTTP status, a transport error, a timeout | **fail open**: keep the last applied redirect, one syslog line per outage |
 
-The agent tracks the section it owns in
-`/var/run/tollgate-ingress-agent.section`, so a lease port change removes the
-old redirect before installing the new one.
+A 2xx answer is read from the body with `jsonfilter`, a 404/410 from the
+status code. The agent calls `curl` without `-f`: with it, those two answers
+look like a transport failure and a deleted lease would fail open forever.
+The fail-open branch is reserved for outages (control plane down, DNS,
+timeout, 5xx), so a control-plane blip does not take a working paid service
+down.
+
+`port_start` is used only when it is an integer within 1..65535; otherwise
+the redirect uses `public_port`.
+
+## Ownership records
+
+The agent owns exactly one redirect section, `pf_{proto}_{port}`, and records
+its name in two places:
+
+- `/var/run/tollgate-ingress-agent.section` — tmpfs, rewritten on every
+  active poll;
+- `/etc/tollgate-ingress-agent.section` — the persistent mirror, rewritten
+  only when the owned section changes (a port change) or when the mirror is
+  missing. Never per poll: `/etc` is flash.
+
+On every poll the agent takes the `/var/run` record when present, otherwise
+the mirror. A committed redirect therefore survives a reboot without becoming
+an orphan: if the lease expired or was revoked while the router was off, the
+first definitive answer after boot removes the redirect. Until the control
+plane is reachable the agent fails open and the redirect stays. A port change
+deletes the old section and moves both records to the new one; removing the
+section removes both records. A redirect the agent has no record of is left
+alone.
 
 ## Parameters
 
-| Param | Default | Notes |
-|---|---|---|
-| `public_port` | required | Initial lease port |
-| `target_ip` | required | LAN IPv4 target |
-| `target_port` | `0` | `0` = same as public port |
-| `proto` | `tcp` | `tcp` or `udp` |
-| `ddns_enabled` | `true` | Publish the WAN address |
-| `ddns_provider` | `cloudflare` | `cloudflare`, `duckdns`, `noip`, `dynu`, `desec`, `custom` |
-| `ddns_domain` | — | Required when DDNS is enabled |
-| `ddns_password` | — | Required when DDNS is enabled |
-| `ddns_ip_version` | `ipv4` | `ipv4` (A) or `ipv6` (AAAA) |
-| `ddns_ip_network` | auto | `wan` for IPv4, `wan6` for IPv6 |
-| `lease_agent` | `true` | Run the poller |
-| `control_plane_url` | — | Required when the agent is enabled; `http(s)` |
-| `lease_id` | — | Required when the agent is enabled |
-| `agent_interval` | `60` | Poll seconds, floor 15 |
+|| Param | Default | Notes |
+||---|---|---|
+|| `public_port` | required | Initial lease port |
+|| `target_ip` | required | LAN IPv4 target |
+|| `target_port` | `0` | `0` = same as public port |
+|| `proto` | `tcp` | `tcp` or `udp` |
+|| `ddns_enabled` | `true` | Publish the WAN address |
+|| `ddns_provider` | `cloudflare` | `cloudflare`, `duckdns`, `noip`, `dynu`, `desec`, `custom` |
+|| `ddns_domain` | — | Required when DDNS is enabled |
+|| `ddns_password` | — | Required when DDNS is enabled |
+|| `ddns_ip_version` | `ipv4` | `ipv4` (A) or `ipv6` (AAAA) |
+|| `ddns_ip_network` | auto | `wan` for IPv4, `wan6` for IPv6 |
+|| `lease_agent` | `true` | Run the poller |
+|| `control_plane_url` | — | Required when the agent is enabled; `http(s)` |
+|| `lease_id` | — | Required when the agent is enabled |
+|| `agent_interval` | `60` | Poll seconds, floor 15 |
 
 ## Generated state
 
-- firewall redirect `pf_{proto}_{port}` (also the section the agent manages);
+- firewall redirect `pf_{proto}_{port}`: installed statically in static mode,
+  by the agent's first poll in agent mode;
 - `/etc/config/ddns` `myddns` service (when DDNS is enabled);
 - `/etc/config/tollgate_ingress` `main` service;
 - `/etc/init.d/tollgate-ingress-agent` + `/usr/bin/tollgate-ingress-agent`;
@@ -58,9 +97,14 @@ old redirect before installing the new one.
 
 ## Verification
 
-- `tests/test_paid_ingress_ops.py`: composition, static mode, custom
-  `src`/`dest` propagation, IPv6 propagation, target-port default, fail-open
-  text, and invalid-input rejection.
+- `tests/test_paid_ingress_ops.py`: composition (no static forward in agent
+  mode, one in static mode), custom `src`/`dest` propagation, IPv6
+  propagation, target-port default, and invalid-input rejection.
+- `tests/test_paid_ingress_agent.py`: the generated agent, extracted from
+  the builder's output and executed under BusyBox `sh` with stubbed `curl`,
+  `jsonfilter`, `uci` and the firewall init script — install, port change,
+  revoke, outage, HTTP 404/410, a 2xx body without `state`, the `port_start`
+  bound, the flash-wear guard, and the reboot-then-revoked case.
 - `tests/test_use_case_transport_sweep.py`: the generated payload is valid
   shell over both transports.
 - `tests/test_config_matrix.py`: every model builds a plan with the preset.
@@ -95,3 +139,8 @@ Cleanup: agent stopped/disabled, `/etc/init.d/tollgate-ingress-agent`,
 `/usr/bin/tollgate-ingress-agent` and `/etc/config/tollgate_ingress` removed,
 firewall reloaded. Router health after cleanup: `token_error=0`,
 `omr.server=up`, default via `tun0`.
+
+That run predates three agent changes made in review: the static forward is no
+longer emitted in agent mode, ownership is mirrored under `/etc`, and HTTP
+404/410 is read from the status code. Those are covered by the executed
+BusyBox tests only and still need an on-device pass before merge.
