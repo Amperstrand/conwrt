@@ -82,6 +82,25 @@ class Lab:
         self.merge(name)
         self.git("push", "-q", "origin", f":{name}/feat")
 
+    def squash(self, name: str) -> None:
+        """What GitHub's squash merge leaves on origin/master: the lane's
+        changes as ONE new commit. The lane's own commits are then not
+        ancestors of origin/master, and never become them."""
+        self.git("checkout", "-q", "-b", "squashing", "origin/master")
+        self.git("merge", "-q", "--squash", f"{name}/feat")
+        self.git("commit", "-q", "-m", f"squash {name}")
+        self.git("push", "-q", "origin", "squashing:master")
+        self.git("checkout", "-q", "master")
+        self.git("branch", "-q", "-D", "squashing")
+        self.git("fetch", "-q", "origin")
+
+    def land_by_squash(self, name: str, keep_remote: bool = False) -> None:
+        """`land`, for a pull request merged with the squash button."""
+        self.git("push", "-q", "-u", "origin", f"{name}/feat", cwd=self.lane(name))
+        self.squash(name)
+        if not keep_remote:
+            self.git("push", "-q", "origin", f":{name}/feat")
+
     def hand_made(self, session: str, dirname: str) -> Path:
         """A lane made by hand, the way AGENTS.md says not to (#999): the worktree
         sits where `git worktree add` was told, and the ledger row says so under
@@ -225,6 +244,71 @@ def test_stop_deletes_a_merged_branch_whose_remote_is_gone(lab):
     assert "old/feat" not in lab.branches()
 
 
+def test_stop_deletes_a_branch_merged_by_squash(lab):
+    """A squash merge is how a pull request lands: the lane's changes reach
+    origin/master as ONE new commit, so the lane's own commits are not its
+    ancestors. That test alone read such a lane as unmerged and kept its
+    branch (#1017). Its changes are in origin/master all the same."""
+    lab.start("s")
+    lab.commit(lab.lane("s"), "work")
+    lab.land_by_squash("s")
+    assert lab.git("rev-list", "--count", "origin/master..s/feat") == "1"
+    r = lab.run("stop", "s")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "branch s/feat deleted (its changes are in origin/master)" in r.stdout
+    assert "s/feat" not in lab.branches()
+    assert not lab.lane("s").exists()
+    assert "s" not in lab.sessions()
+
+
+def test_stop_keeps_a_branch_with_a_commit_its_squash_merge_does_not_carry(lab):
+    """A commit made after the pull request merged is in no squash."""
+    lab.start("t")
+    lab.commit(lab.lane("t"), "work")
+    lab.land_by_squash("t")
+    lab.commit(lab.lane("t"), "work after the merge")
+    r = lab.run("stop", "t")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "branch t/feat kept (not merged into origin/master)" in r.stdout
+    assert "t/feat" in lab.branches()
+
+
+def test_stop_keeps_a_branch_whose_changes_conflict_with_origin_master(lab):
+    """Changes that are not in origin/master, and no longer merge into it
+    cleanly, are somebody's work: kept."""
+    lab.start("k")
+    lane = lab.lane("k")
+    (lane / "README").write_text("the lane's README\n")
+    lab.git("add", "README", cwd=lane)
+    lab.git("commit", "-q", "-m", "the lane edits README", cwd=lane)
+    lab.git("checkout", "-q", "-b", "other", "origin/master")
+    (lab.hub / "README").write_text("someone else's README\n")
+    lab.git("add", "README")
+    lab.git("commit", "-q", "-m", "someone else edits README")
+    lab.git("push", "-q", "origin", "other:master")
+    lab.git("checkout", "-q", "master")
+    lab.git("branch", "-q", "-D", "other")
+    lab.git("fetch", "-q", "origin")
+    r = lab.run("stop", "k")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "branch k/feat kept (not merged into origin/master)" in r.stdout
+    assert "k/feat" in lab.branches()
+
+
+def test_stop_deletes_a_squash_merged_branch_whose_remote_is_gone(lab):
+    """The batch at the end of `stop`: a lane that landed by squash is as
+    merged as one that landed by merge commit."""
+    lab.start("old")
+    lab.commit(lab.lane("old"), "old work")
+    lab.land_by_squash("old")
+    shutil.rmtree(lab.lane("old"))
+    lab.start("q")
+    r = lab.run("stop", "q")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "branch old/feat deleted (its changes are in origin/master, remote gone)" in r.stdout
+    assert "old/feat" not in lab.branches()
+
+
 def test_a_stop_that_refuses_on_leftover_pidfiles_keeps_the_row(lab):
     """The row is the claim on the lane. A stop that refuses leaves both."""
     lab.start("w")
@@ -234,6 +318,26 @@ def test_a_stop_that_refuses_on_leftover_pidfiles_keeps_the_row(lab):
     assert r.returncode == 1 and "leftover pidfiles" in r.stdout
     assert "w" in lab.sessions()
     assert lab.lane("w").exists()
+
+
+def test_a_stop_names_an_empty_or_malformed_pidfile_and_no_process_for_it(lab):
+    """An empty pidfile made /proc/$pid the /proc directory, and the kernel
+    boot line was reported as a live process (#1062)."""
+    lab.start("e")
+    pids = lab.root / "tmp" / "opencode" / "conwrt-e" / "pids"
+    (pids / "race.pid").write_text("")
+    (pids / "junk.pid").write_text("not a pid\n")
+    (pids / "live.pid").write_text(f"{os.getpid()}\n")
+    (pids / "stale.pid").write_text("999999999\n")
+    r = lab.run("stop", "e")
+    assert r.returncode == 1 and "leftover pidfiles" in r.stdout
+    assert "race.pid: empty or malformed pidfile" in r.stdout
+    assert "junk.pid: empty or malformed pidfile" in r.stdout
+    assert f"pid {os.getpid()}: " in r.stdout
+    assert "pid 999999999: dead (stale pidfile)" in r.stdout
+    assert "pid : " not in r.stdout
+    assert "e" in lab.sessions()
+    assert lab.lane("e").exists()
 
 
 def test_a_stop_that_cannot_remove_the_worktree_keeps_the_row(lab):
@@ -259,6 +363,55 @@ def test_sweep_retires_a_merged_lane_whose_branch_the_hub_head_has_not_seen(lab)
     assert "z" not in lab.sessions()
     # Nothing in these tests may reach GitHub: the fake gh only ever answers `pr list`.
     assert all(call.startswith("gh pr list") for call in lab.gh_calls()), lab.gh_calls()
+
+
+def test_sweep_retires_a_lane_merged_by_squash(lab):
+    """The same test as `stop`, for a lane that landed by squash (#1017)."""
+    lab.start("s")
+    lab.commit(lab.lane("s"), "work")
+    lab.land_by_squash("s")
+    r = lab.run("sweep", "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    line = next(l for l in r.stdout.splitlines() if l.startswith("conwrt-s "))
+    assert "MERGED" in line and "RETIRED (worktree removed, branch deleted)" in line, line
+    assert not lab.lane("s").exists()
+    assert "s/feat" not in lab.branches()
+    assert "s" not in lab.sessions()
+
+
+def test_sweep_retires_a_squash_merged_lane_whose_remote_branch_is_still_there(lab):
+    """The remote head is tested the same way as the local one: it carries no
+    change that origin/master lacks."""
+    lab.start("s")
+    lab.commit(lab.lane("s"), "work")
+    lab.land_by_squash("s", keep_remote=True)
+    r = lab.run("sweep", "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    line = next(l for l in r.stdout.splitlines() if l.startswith("conwrt-s "))
+    assert "MERGED" in line and "RETIRED (worktree removed, branch deleted)" in line, line
+    assert not lab.lane("s").exists()
+
+
+def test_sweep_reports_a_squash_merged_lane_whose_remote_branch_moved_on(lab):
+    """The local tip is merged while the remote branch carries more: nothing
+    is retired."""
+    lab.start("s")
+    lab.commit(lab.lane("s"), "work")
+    lab.land_by_squash("s", keep_remote=True)
+    lab.git("checkout", "-q", "-b", "ahead", "s/feat")
+    (lab.hub / "later").write_text("pushed from elsewhere\n")
+    lab.git("add", "later")
+    lab.git("commit", "-q", "-m", "the remote branch moves on")
+    lab.git("push", "-q", "origin", "ahead:s/feat")
+    lab.git("checkout", "-q", "master")
+    lab.git("branch", "-q", "-D", "ahead")
+    lab.git("fetch", "-q", "origin")
+    r = lab.run("sweep", "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    line = next(l for l in r.stdout.splitlines() if l.startswith("conwrt-s "))
+    assert "MERGED" in line and "report only (remote branch ahead of merged local tip)" in line, line
+    assert lab.lane("s").exists()
+    assert "s/feat" in lab.branches()
 
 
 def test_sweep_reports_a_branch_it_could_not_delete_apart_from_the_worktree(lab):

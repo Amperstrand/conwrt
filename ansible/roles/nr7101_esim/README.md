@@ -80,6 +80,28 @@ bundle nor the base image provides. r3 carries the same `lpac` binary and ships
 
 ## Run it
 
+The same three runs are available as Make targets, so nobody has to recall the
+`-i`/`-e` incantation:
+
+```bash
+make esim-check                            # parse playbook + role, contact nothing
+make esim-gates-dry-run HOST=<your-unit>   # read gates, writes nothing
+make esim-gates        HOST=<your-unit>    # install if absent, then every read gate
+make esim-cold-reset   HOST=<your-unit>    # ...plus the cold re-power (paid-download precondition)
+make esim-preflight    HOST=<your-unit> DP=<smdp-host>   # SM-DP+ reachability + transport
+make esim-dp-reach     DP=<smdp-host>      # free: any HTTP status proves TLS + routing
+make esim-bogus-proof  HOST=<your-unit>    # free: full pre-BPP exchange, expected to end "Refused"
+make esim-relay        HOST=<your-unit> ARGS='profile list'
+make esim-tests                            # the hardware-free suites
+```
+
+`HOST=` has no default on purpose: a default address is a default unit, which
+is the wrong one on a bench with several identical boxes. No target can reach
+the paid download, and `esim-bogus-proof` hard-codes a fabricated matching ID so
+it cannot be pointed at a real code.
+
+Raw invocations, identical in effect:
+
 ```bash
 # install the bundle + the gates script, verify both where they landed, run
 # every read gate. No card mutation.
@@ -96,6 +118,12 @@ ansible-playbook -i ansible/inventory/nr7101.yml ansible/playbooks/nr7101-esim.y
 ansible-playbook -i ansible/inventory/nr7101.yml ansible/playbooks/nr7101-esim.yml \
   -e ansible_host=<your-unit> -e nr7101_esim_run_repower=true
 ```
+
+If the slot gate reports `SW=6999` on channel open while
+`card_application_state` reads `ready`, the card has a **stale logical channel
+from an earlier killed or refused run** — not damage. Power-cycle the slot
+(`--uim-power-off --uim-slot=N`, wait, `--uim-power-on --uim-slot=N`); an
+installed profile survives it.
 
 A non-22 port or a dedicated key goes where every other Ansible ssh variable
 goes (`ansible_port`, `ansible_ssh_private_key_file`, `ansible_ssh_common_args`

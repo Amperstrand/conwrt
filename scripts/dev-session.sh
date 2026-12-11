@@ -89,6 +89,25 @@ lane_session() { # worktree
     if [ "$rc" = 0 ] && [ -n "$found" ]; then echo "$found"; else echo "${1##*/}" | sed 's/^conwrt-//'; fi
 }
 
+# How is a branch in origin/master? "ancestor": its commits are ancestors of
+# origin/master (a merge, a fast-forward). "content": they are not, but
+# merging the branch into origin/master writes origin/master's own tree —
+# what a squash merge leaves. The lane's changes are on origin/master as one
+# new commit, its own commits never become ancestors, and the ancestry test
+# alone read every squash-merged lane as unmerged: `stop` kept its branch and
+# `sweep` never retired it (#1017). Nothing — keep the branch — when it adds
+# anything to origin/master, conflicts with it, or git is older than the
+# `merge-tree --write-tree` of 2.38.
+in_master() { # branch -> ancestor | content | nothing
+    local want got
+    git -C "$REPO_ROOT" merge-base --is-ancestor "$1" origin/master 2>/dev/null \
+        && { printf 'ancestor\n'; return 0; }
+    want="$(git -C "$REPO_ROOT" rev-parse --verify --quiet 'origin/master^{tree}')" || return 0
+    got="$(git -C "$REPO_ROOT" merge-tree --write-tree origin/master "$1" 2>/dev/null)" || return 0
+    [ "$(printf '%s\n' "$got" | head -n 1)" = "$want" ] && printf 'content\n'
+    return 0
+}
+
 ledger_drop_worktree() {
     # The canonical form and the pre-#213 legacy form
     # ($REPO_ROOT/../conwrt-<name>) recorded by older `start` runs.
@@ -183,12 +202,15 @@ EOF
     if compgen -G "$pids/*.pid" >/dev/null; then
         echo "WARNING: leftover pidfiles in $pids — verify and kill before removing:"
         for f in "$pids"/*.pid; do
-            pid="$(cat "$f")"
-            if [ -d "/proc/$pid" ]; then
-                echo "  pid $pid: $(tr '\0' ' ' < "/proc/$pid/cmdline" | cut -c1-100)"
-            else
-                echo "  pid $pid: dead (stale pidfile)"
-            fi
+            pid="$(head -n 1 "$f" | tr -d '[:space:]')"
+            case "$pid" in
+              ''|*[!0-9]*) echo "  $(basename "$f"): empty or malformed pidfile" ;;
+              *) if [ -d "/proc/$pid" ]; then
+                     echo "  pid $pid: $(tr '\0' ' ' < "/proc/$pid/cmdline" | cut -c1-100)"
+                 else
+                     echo "  pid $pid: dead (stale pidfile)"
+                 fi ;;
+            esac
         done
         exit 1
     fi
@@ -214,10 +236,10 @@ EOF
     # `git branch -d` asks whether the branch is in the hub's HEAD, which is
     # never advanced on purpose, unless the branch's own upstream still exists
     # to vouch for it (#988). The test that matters is the one in the `if`.
-    if [ -n "$branch" ] \
-        && git -C "$REPO_ROOT" merge-base --is-ancestor "$branch" origin/master 2>/dev/null; then
+    if [ -n "$branch" ] && how="$(in_master "$branch")" && [ -n "$how" ]; then
+        case "$how" in content) how="its changes are in origin/master" ;; *) how="merged into origin/master" ;; esac
         git -C "$REPO_ROOT" branch -D "$branch" 2>/dev/null \
-            && echo "branch $branch deleted (merged into origin/master)" \
+            && echo "branch $branch deleted ($how)" \
             || echo "branch $branch kept (git refused: checked out somewhere?)"
     elif [ -n "$branch" ]; then
         echo "branch $branch kept (not merged into origin/master)"
@@ -230,9 +252,10 @@ EOF
         --format='%(refname:short) %(upstream:track)' refs/heads \
         | awk '$2 == "[gone]" {print $1}' \
         | while IFS= read -r br; do
-            if git -C "$REPO_ROOT" merge-base --is-ancestor "$br" origin/master 2>/dev/null; then
+            if how="$(in_master "$br")" && [ -n "$how" ]; then
+                case "$how" in content) why="its changes are in origin/master" ;; *) why=merged ;; esac
                 git -C "$REPO_ROOT" branch -D "$br" >/dev/null 2>&1 \
-                    && echo "branch $br deleted (merged, remote gone)" \
+                    && echo "branch $br deleted ($why, remote gone)" \
                     || echo "branch $br kept (git refused: checked out somewhere?)"
             else
                 echo "branch $br kept (remote gone, not merged into origin/master)"
@@ -332,15 +355,15 @@ for pr in json.load(sys.stdin):
             state=DIRTY; action="PROTECTED (uncommitted work)"
         elif [ "$branch" = "master" ] || [ "$(git -C "$REPO_ROOT" rev-parse "$branch" 2>/dev/null)" = "$(git -C "$REPO_ROOT" rev-parse origin/master 2>/dev/null)" ]; then
             state=NO-COMMITS; action="PROTECTED (fresh lane, no unique commits)"
-        elif git -C "$REPO_ROOT" merge-base --is-ancestor "$branch" origin/master 2>/dev/null; then
+        elif how="$(in_master "$branch")" && [ -n "$how" ]; then
             state=MERGED
             # The local tip may be merged while the remote branch moved on
-            # with unmerged work: verify the remote head too.
+            # with unmerged work: verify the remote head the same way.
             remote_merged=yes
             if printf '%s\n' "$remote_branches" | grep -qxF "origin/$branch"; then
                 git -C "$REPO_ROOT" fetch origin "$branch" >/dev/null 2>&1 || true
-                git -C "$REPO_ROOT" merge-base --is-ancestor "origin/$branch" origin/master 2>/dev/null \
-                    || remote_merged=no
+                remote_how="$(in_master "origin/$branch")"
+                [ -n "$remote_how" ] || remote_merged=no
             fi
             if [ "$remote_merged" = no ]; then
                 action="report only (remote branch ahead of merged local tip)"
@@ -359,7 +382,7 @@ for pr in json.load(sys.stdin):
                         retired=1
                         # The worktree and the branch are two outcomes (#988):
                         # `-d` asks the hub's HEAD, which is never advanced; the
-                        # ancestry check above is the test that matters.
+                        # `in_master` test above is the one that matters.
                         if git -C "$REPO_ROOT" branch -D "$branch" 2>/dev/null; then
                             action="RETIRED (worktree removed, branch deleted)"
                         else

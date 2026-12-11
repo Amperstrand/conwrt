@@ -279,18 +279,30 @@ def test_an_open_that_got_no_reply_leaves_the_channel_number_unknown():
     assert "VERDICT lost 1 reply: no daemon log was read; channel state: unknown" in out
 
 
-def test_open_that_timed_out_but_left_lines_is_still_unconfirmed():
-    # A +CME ERROR reaches lpac; the command runs to its deadline anyway.
+def test_an_open_the_modem_refused_is_still_unconfirmed():
+    """Read again on 2026-12-06. Until then this trace (a +CME ERROR reaches
+    lpac, the command runs to its deadline anyway) counted as a lost reply:
+    nothing was lost, the driver took the answer for data. No channel number
+    was learned, so the channel state is still unknown."""
     tr = Trace()
     tr.tx(OPEN)
     tr.rx(OPEN)
     tr.rx("+CME ERROR: 0")
     tr.raw("[lpac] AT command timeout (3000 ms)")
-    rep = V.analyze(V.parse_trace(tr.text()))["sessions"][0]
+    sessions = V.parse_trace(tr.text())
+    rep = V.analyze(sessions)["sessions"][0]
     item = rep["commands"][0]
-    assert item["outcome"] == "timeout" and item["reached_lpac"] == 2
+    assert item["outcome"] == "error" and item["modem_error"] == "+CME ERROR: 0"
+    assert (item["waited_ms"], item["waited_past_final"], item["reached_lpac"]) == (3000, True, 2)
     assert item["saw"] == ["+CME ERROR: 0"]
-    assert rep["channels"]["open_unconfirmed"] is True and rep["lost"] == 1
+    assert rep["channels"]["open_unconfirmed"] is True and rep["channels"]["refused_open"] == "+CME ERROR: 0"
+    assert (rep["verdict"], rep["lost"], rep["modem_errors"]) == ("clean", 0, 1)
+    out = V.render(V.analyze(V.parse_trace(tr.text())))
+    assert ("MANAGE CHANNEL open -> MODEM ERROR +CME ERROR: 0   "
+            "(the driver read it and waited 3000 ms to its deadline)") in out
+    assert ("VERDICT clean: every command was answered, 1 with a modem error (+CME ERROR: 0); "
+            "channel state: unknown: the modem refused an open (+CME ERROR: 0), "
+            "so lpac never learned its number") in out
 
 
 def test_a_reply_that_belongs_to_an_earlier_command_is_flagged_shifted():
@@ -361,6 +373,139 @@ def test_error_ends_a_command_as_answered_with_error():
     tr.rx("ERROR")
     rep = V.analyze(V.parse_trace(tr.text()))["sessions"][0]
     assert rep["commands"][0]["outcome"] == "error" and rep["verdict"] == "clean"
+
+
+# ------------------------------------------- the modem's final result
+def refused(echo: bool = True, driver_end: str = "timeout") -> Trace:
+    """A command the modem refuses: `+CME ERROR: 13` where the answer was to
+    be. `driver_end` is how the driver ended it: `final` names the line and
+    ends at once (Amperstrand/lpac#24); `timeout` read it as data and waited
+    to the deadline, as every bundle before that did."""
+    tr = Trace()
+    tr.answered("AT", echo=echo)
+    tr.tx(select(3))
+    if echo:
+        tr.rx(select(3))
+    tr.rx("+CME ERROR: 13")
+    if driver_end == "final":
+        tr.raw("[lpac] AT final result: +CME ERROR: 13")
+    else:
+        tr.raw("[lpac] AT command timeout (10000 ms)")
+        tr.raw("[lpac] at_csim logic_channel_open: SELECT by AID: no +CSIM response (AT-level failure)")
+    tr.result(-1, "euicc_init", 255)
+    return tr
+
+
+@pytest.mark.parametrize("driver_end", ["final", "timeout"])
+def test_a_modem_final_result_is_an_answer_not_a_lost_reply(driver_end):
+    rep = V.analyze(V.parse_trace(refused(driver_end=driver_end).text()))["sessions"][0]
+    cmd = rep["commands"][1]
+    assert cmd["outcome"] == "error" and cmd["modem_error"] == "+CME ERROR: 13"
+    assert (rep["verdict"], rep["lost"], rep["unfinished"]) == ("clean", 0, 0)
+    if driver_end == "timeout":
+        # The driver read the line and still waited: said, and dated.
+        assert (cmd["waited_ms"], cmd["waited_past_final"]) == (10000, True)
+    else:
+        assert "waited_ms" not in cmd and "waited_past_final" not in cmd
+
+
+def test_a_modem_final_result_ends_the_command_at_once_and_the_session_goes_on():
+    tr = Trace()
+    tr.answered(OPEN, f'+CSIM: 6,"039000"', echo=False)
+    tr.tx(select(3))
+    tr.rx("+CME ERROR: 13")
+    tr.raw("[lpac] AT final result: +CME ERROR: 13")
+    # Whatever lpac did next is the next command: nothing is left open.
+    tr.answered(close(3), '+CSIM: 4,"9000"', echo=False)
+    rep = V.analyze(V.parse_trace(tr.text()))["sessions"][0]
+    assert [c["outcome"] for c in rep["commands"]] == ["ok", "error", "ok"]
+    assert rep["commands"][1]["modem_error"] == "+CME ERROR: 13"
+    assert (rep["verdict"], rep["unfinished"], rep["channels"]["left_open"]) == ("clean", 0, [])
+
+
+def test_a_cms_error_is_a_final_result_too():
+    tr = Trace()
+    tr.tx("AT")
+    tr.rx("+CMS ERROR: 500")
+    tr.raw("[lpac] AT final result: +CMS ERROR: 500")
+    cmd = V.analyze(V.parse_trace(tr.text()))["sessions"][0]["commands"][0]
+    assert (cmd["outcome"], cmd["modem_error"]) == ("error", "+CMS ERROR: 500")
+
+
+def test_a_line_that_only_starts_like_a_final_result_is_data():
+    """The match is on the whole word: a line the modem prefixes that way
+    carries data, and must not end the command."""
+    tr = Trace()
+    tr.tx("AT")
+    tr.rx("+CME ERRORS: 2")
+    tr.rx("OK")
+    cmd = V.analyze(V.parse_trace(tr.text()))["sessions"][0]["commands"][0]
+    assert cmd["outcome"] == "ok"
+    assert "modem_error" not in cmd
+
+
+def test_a_named_final_result_with_no_command_open_is_counted_not_crashed_on():
+    tr = Trace()
+    tr.answered("AT")
+    tr.raw("[lpac] AT final result: +CME ERROR: 13")
+    rep = V.analyze(V.parse_trace(tr.text()))["sessions"][0]
+    assert rep["commands"][0]["outcome"] == "ok" and rep["unsolicited_lines"] == 1
+    assert rep["verdict"] == "clean"
+
+
+def test_a_final_result_line_alone_ends_the_command():
+    """The debug line of the answer was lost from the trace; the driver's own
+    line is still there and says what it ended on."""
+    tr = Trace()
+    tr.tx(select(3))
+    tr.raw("[lpac] AT final result: +CME ERROR: 13")
+    cmd = V.analyze(V.parse_trace(tr.text()))["sessions"][0]["commands"][0]
+    assert (cmd["outcome"], cmd["modem_error"]) == ("error", "+CME ERROR: 13")
+
+
+def test_the_text_report_names_a_modem_final_result():
+    for end, tail in [("timeout", "   (the driver read it and waited 10000 ms to its deadline)"),
+                      ("final", "")]:
+        code, out = run_text(refused(driver_end=end).text())
+        assert code == 0, end
+        assert "commands 2: answered 2, timed out 0, with a modem error 1" in out, end
+        assert f"SELECT ISD-R (channel 3) -> MODEM ERROR +CME ERROR: 13{tail}" in out, end
+        assert ("VERDICT clean: every command was answered, 1 with a modem error "
+                "(+CME ERROR: 13); channel state: none left open") in out, end
+        assert "NO REPLY" not in out and "lost" not in out.lower(), end
+
+
+def test_a_plain_error_on_an_open_is_not_marked_unconfirmed_as_before():
+    """Not changed on 2026-12-06, and pinned so that it is a choice: a plain
+    ERROR to a MANAGE CHANNEL open leaves `open_unconfirmed` False, as it has
+    since 2026-12-05. A refused open (`+CME ERROR`) is marked. The two are
+    alike in what lpac knows; if they are to read the same, change it here."""
+    tr = Trace()
+    tr.answered("AT")
+    tr.tx(OPEN)
+    tr.rx(OPEN)
+    tr.rx("ERROR")
+    tr.result(-1, "euicc_init", 255)
+    rep = V.analyze(V.parse_trace(tr.text()))["sessions"][0]
+    assert rep["commands"][1]["outcome"] == "error" and "modem_error" not in rep["commands"][1]
+    assert rep["channels"]["open_unconfirmed"] is False and "refused_open" not in rep["channels"]
+
+
+def test_a_lost_reply_and_a_modem_error_in_one_session_are_told_apart():
+    """The starved command is still lost; the refused one is not."""
+    tr = Trace()
+    tr.answered("AT")
+    tr.starved(OPEN, 30000)
+    tr.tx("AT")
+    tr.rx("+CME ERROR: 13")
+    tr.raw("[lpac] AT final result: +CME ERROR: 13")
+    rep = V.analyze(V.parse_trace(tr.text()))["sessions"][0]
+    assert [(c["outcome"], c.get("modem_error")) for c in rep["commands"]] == [
+        ("ok", None), ("timeout", None), ("error", "+CME ERROR: 13")]
+    assert (rep["verdict"], rep["lost"]) == ("lost", 1)
+    code, out = run_text(tr.text())
+    assert code == 1 and "NO REPLY within 30000 ms (no line reached lpac)" in out
+    assert "AT -> MODEM ERROR +CME ERROR: 13" in out
 
 
 # ------------------------------------------------- sessions and their edges

@@ -521,6 +521,47 @@ def test_slot_identity_refuses_a_slot_that_is_not_a_euicc(gate_env):
     assert "did not answer the ISD-R AID" in r.stdout
 
 
+def test_slot_identity_accepts_uqmi_pretty_printed_output(gate_env):
+    """Real ``uqmi`` prints one field per line with tabs — not compact JSON.
+
+    The gate stripped spaces only, so on a real unit the separator between the
+    two fields was a newline, the pattern never matched, and it reported "did
+    not answer the ISD-R AID with 9000" while printing ``"sw1": 144,
+    "sw2": 0`` in the same message — its own evidence contradicting its verdict.
+    The single-line fixture above hid this for the whole of the first live run.
+    """
+    env, set_out, _ = gate_env
+    set_out(
+        "open.out",
+        '{\n\t"channel_id": 3,\n\t"sw1": 144,\n\t"sw2": 0\n}\n',
+    )
+    r = run_gate(env, "gate_slot_identity")
+    assert r.returncode == 0, (
+        "pretty-printed uqmi output (sw1 144 / sw2 0 = 9000) was rejected:\n"
+        + r.stdout
+    )
+    assert "is the eUICC" in r.stdout
+
+
+def test_slot_identity_closes_its_channel_before_it_fails(gate_env):
+    """A FAIL must not leave the channel the gate has just opened behind.
+
+    The ISD-R applet takes one logical channel. One left open makes every
+    later session's SELECT of the applet answer 6999 until it is closed
+    (2026-12-07: seven minutes of that on the production unit, after a
+    false FAIL). Channel 2, because the gate closes channel 1 by design
+    before it opens anything.
+    """
+    env, set_out, stub_file = gate_env
+    set_out("open.out", '{"channel_id": 2, "sw1": 144, "sw2": 100}\n')
+    r = run_gate(env, "gate_slot_identity")
+    assert r.returncode != 0
+    assert "did not answer the ISD-R AID" in r.stdout
+    calls = stub_file("uqmi.calls").read_text()
+    assert "--uim-channel-close" in calls and "--uim-channel-id=2" in calls, calls
+
+
+
 def test_transport_gate_rejects_the_demo_driver(gate_env):
     """``at`` is upstream's demo backend and slated for removal."""
     env, set_out, _ = gate_env

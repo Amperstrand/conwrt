@@ -1,6 +1,12 @@
 from __future__ import annotations
 
 import base64
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
 
 from config import ConwrtConfig, UseCaseConfig, WifiSTAConfig
 from profile import build_plan, print_plan
@@ -50,6 +56,97 @@ def test_opkg_install_script_apk_selfheal_and_offline_guard() -> None:
 def test_opkg_install_script_offline_guard_covers_every_package() -> None:
     script = opkg_install_script(["a-pkg", "b-pkg"])
     assert '[ -n "$(opkg list-installed a-pkg 2>/dev/null)" ] && [ -n "$(opkg list-installed b-pkg 2>/dev/null)" ]' in script
+
+
+def test_opkg_install_script_apk_swap_adds_before_removing() -> None:
+    """A conflicting swap on apk (wpad-basic-mbedtls -> wpad-mbedtls on
+    25.12.6) still tries `apk add` first and removes only after a
+    conflict that names the package to remove."""
+    script = opkg_install_script(["wpad-mbedtls", "mesh11sd"], ["wpad-basic-mbedtls"])
+    first_add = script.index("apk add wpad-mbedtls mesh11sd 2>&1")
+    swap = script.index("apk del wpad-basic-mbedtls && apk add wpad-mbedtls mesh11sd")
+    assert first_add < swap
+    assert '*conflicts*|*breaks*|*"trying to overwrite"*' in script
+    assert '*"$_cw_r"*) _cw_hit=1' in script
+    # the non-conflict path still removes afterwards
+    assert "apk del wpad-basic-mbedtls 2>/dev/null || true" in script
+
+
+# Stub apk: behaviour picked by $STUB_SCENARIO, every call logged. Once
+# something was removed, `add` succeeds — the state after a real swap.
+_APK_STUB = """#!/bin/sh
+echo "$1 $2" >> "$STUB_LOG"
+case "$1" in
+update)
+    [ "$STUB_SCENARIO" = offline ] && { echo "ERROR: network unreachable" >&2; exit 1; }
+    exit 0 ;;
+del)
+    : > "$STUB_LOG.removed"
+    exit 0 ;;
+add)
+    [ -e "$STUB_LOG.removed" ] && exit 0
+    case "$STUB_SCENARIO" in
+    offline) echo "ERROR: network unreachable" >&2; exit 1 ;;
+    missing) echo "ERROR: unable to select packages:"; echo "  no-such-pkg (no such package):"; exit 1 ;;
+    conflict) echo "ERROR: unable to select packages:"; echo "  wpad-basic-mbedtls-1.0-r6 conflicts wpad-mbedtls-1.0-r7"; exit 1 ;;
+    overwrite) echo "ERROR: kmod-ath10k-1.0: trying to overwrite lib/a.ko owned by kmod-ath10k-ct-1.0"; exit 1 ;;
+    foreign) echo "ERROR: unable to select packages:"; echo "  some-other-pkg-1.0 conflicts wpad-mbedtls-1.0-r7"; exit 1 ;;
+    esac ;;
+esac
+exit 0
+"""
+
+_WPAD = ["wpad-mbedtls"]
+_BASIC = ["wpad-basic-mbedtls"]
+_RETRIED = [["add", "wpad-mbedtls"], ["update"], ["add", "wpad-mbedtls"]]
+_REMOVED = ["del", "wpad-basic-mbedtls"]
+# scenario -> (packages, remove, exits ok, expected apk calls)
+_SWAP_CASES = {
+    "ok": (_WPAD, _BASIC, True, [["add", "wpad-mbedtls"], _REMOVED]),
+    "conflict": (_WPAD, _BASIC, True, [*_RETRIED, _REMOVED, ["add", "wpad-mbedtls"], _REMOVED]),
+    "overwrite": (
+        ["kmod-ath10k"], ["kmod-ath10k-ct"], True,
+        [["add", "kmod-ath10k"], ["update"], ["add", "kmod-ath10k"],
+         ["del", "kmod-ath10k-ct"], ["add", "kmod-ath10k"], ["del", "kmod-ath10k-ct"]],
+    ),
+    # never strip the working package on a dead feed or a bad name
+    "offline": (_WPAD, _BASIC, False, [["add", "wpad-mbedtls"], ["update"]]),
+    "missing": (_WPAD, _BASIC, False, _RETRIED),
+    "foreign": (_WPAD, _BASIC, False, _RETRIED),
+}
+
+
+def _shells() -> list[list[str]]:
+    sh = shutil.which("sh")
+    assert sh is not None
+    shells = [[sh, "-c"]]
+    busybox = shutil.which("busybox")
+    if busybox:
+        shells.append([busybox, "sh", "-c"])
+    return shells
+
+
+@pytest.mark.parametrize("shell", _shells(), ids=lambda s: s[0].rsplit("/", 1)[-1])
+@pytest.mark.parametrize("scenario", sorted(_SWAP_CASES))
+def test_opkg_install_script_apk_swap_guard(tmp_path: Path, shell: list[str], scenario: str) -> None:
+    """Executes the generated swap line under a real shell against a stub
+    apk: add first, remove only on a conflict that names the removal,
+    fail loudly otherwise."""
+    packages, remove, exits_ok, want = _SWAP_CASES[scenario]
+    log = tmp_path / "apk.log"
+    stub = tmp_path / "apk"
+    stub.write_text(_APK_STUB)
+    stub.chmod(0o755)
+    env = {
+        "PATH": f"{tmp_path}:{os.environ.get('PATH', '')}",
+        "STUB_LOG": str(log),
+        "STUB_SCENARIO": scenario,
+    }
+    proc = subprocess.run([*shell, opkg_install_script(packages, remove)], env=env,
+                          capture_output=True, text=True)
+    calls = [line.split() for line in log.read_text().splitlines()] if log.exists() else []
+    assert (proc.returncode == 0) is exits_ok, proc.stderr
+    assert calls == want
 
 
 def test_build_plan_wan_ssh_explicit_false_ignores_cfg() -> None:

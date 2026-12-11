@@ -51,7 +51,7 @@ SCRIPT = (
 VERDICT = REPO / "tools" / "nadanada" / "at-session-verdict.py"
 AID = "A0000005591010FFFFFFFF8900000100"
 OPEN = 'AT+CSIM=10,"0070000001"'
-CLOSE = 'AT+CSIM=10,"0070800101"'
+CLOSE = 'AT+CSIM=10,"0070800100"'  # what the driver sends: 00 70 80 <channel> 00
 SELECT = f'AT+CSIM=42,"02A4040010{AID}"'  # the shape the unit's driver sent: 42 hex characters
 STAMPED = re.compile(r"^(AT_DEBUG_TX|AT_DEBUG_RX)\((\d+)\.(\d{9})\): (.*)$")
 
@@ -224,6 +224,21 @@ def test_the_card_knows_what_a_session_starts_with(fake):
 def test_the_card_opens_the_next_channel_each_time(fake):
     for n, want in ((1, "01"), (2, "02"), (3, "03"), (4, "01")):
         assert talk(fake, OPEN)[1] == f'+CSIM: 6,"{want}9000"', n
+
+
+def test_the_card_closes_whatever_channel_it_opened(fake):
+    # The driver closes channel N as 007080NN00 (at_etsi_csim.c, manage_close:
+    # 00 70 80 N 00). Channel 1's close used to be the only one answered: a close
+    # of 2 or 3 got 6D00, and the reader called that a channel left open.
+    seen = []
+    for _ in range(3):
+        reply = talk(fake, OPEN)[1]  # '+CSIM: 6,"NN9000": NN is the channel the card opened
+        opened = re.search(r'\+CSIM: 6,"([0-9A-F]{2})9000"', reply)
+        assert opened is not None, reply
+        seen.append(int(opened[1], 16))
+        close = f'AT+CSIM=10,"007080{seen[-1]:02X}00"'
+        assert talk(fake, close) == [close, '+CSIM: 4,"9000"', "OK"], seen[-1]
+    assert len(set(seen)) == 3  # three different channels were opened, and closed
 
 
 def test_anything_else_is_not_an_instruction(fake):
@@ -457,9 +472,17 @@ def verdict_on(trace: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_lpac_967_the_modems_error_is_read_and_then_waited_out(tmp_path):
-    """What the unit did with no SIM seated: the error reaches lpac at once, and the
-    driver still waits out its deadline (conwrt#967)."""
+def test_lpac_the_modems_final_result_is_an_answer_on_both_generations(tmp_path):
+    """A modem that answers +CME ERROR: 0 to every command (what the unit did
+    with no SIM seated, conwrt#967), run through the fork's real at_csim driver.
+
+    Two generations of build share the run, and each is held to its own facts:
+      - before Amperstrand/lpac#24 (a78a498: the r3 and r4 bundles; b790592:
+        the line's tip before the fix, same AT driver source): the error
+        reaches lpac at once, and the driver still takes it for data and
+        waits out its deadline.
+      - from 568ca9e on: the driver ends the command on it and says so.
+    The verdict is the same on both: the modem answered, nothing was lost."""
     lpac = fork_lpac()
     f = Fake(tmp_path, "--no-card", idle=60)
     try:
@@ -472,13 +495,22 @@ def test_lpac_967_the_modems_error_is_read_and_then_waited_out(tmp_path):
     assert sent == ["AT", "AT+CSIM=?", OPEN]
     assert said[-2:] == [OPEN, "+CME ERROR: 0"]  # the echo, then the modem's error: the last line said
     assert rc == 255, trace[-600:]
-    assert f"AT command timeout ({DEADLINE_MS} ms)" in trace, trace[-600:]
-    assert took >= int(DEADLINE_MS) / 1000, took
-    # and the verdict on that session names the command and what lpac saw
+    waited = f"AT command timeout ({DEADLINE_MS} ms)" in trace
+    if "AT final result: +CME ERROR: 0" in trace:
+        assert not waited, trace[-600:]
+        assert took < int(DEADLINE_MS) / 1000, took
+    else:
+        assert waited, trace[-600:]
+        assert took >= int(DEADLINE_MS) / 1000, took
+    # and the verdict on that session says what became of the command
     verdict = verdict_on(trace_file)
-    assert verdict.returncode == 1, verdict.stdout + verdict.stderr
-    assert f"MANAGE CHANNEL open -> NO REPLY within {DEADLINE_MS} ms" in verdict.stdout, verdict.stdout
+    assert verdict.returncode == 0, verdict.stdout + verdict.stderr
+    tail = f"   (the driver read it and waited {DEADLINE_MS} ms to its deadline)" if waited else ""
+    assert f"MANAGE CHANNEL open -> MODEM ERROR +CME ERROR: 0{tail}" in verdict.stdout, verdict.stdout
     assert "lpac saw: +CME ERROR: 0" in verdict.stdout, verdict.stdout
+    assert ("VERDICT clean: every command was answered, 1 with a modem error (+CME ERROR: 0); "
+            "channel state: unknown: the modem refused an open (+CME ERROR: 0)") in verdict.stdout, verdict.stdout
+    assert "NO REPLY" not in verdict.stdout, verdict.stdout
 
 
 def test_lpac_977_a_reply_that_went_to_another_reader_leaves_no_line(tmp_path):

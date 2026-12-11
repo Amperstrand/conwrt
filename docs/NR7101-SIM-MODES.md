@@ -125,8 +125,9 @@ conwrt sim render remote_android_sap --json
   [NR7101-ESIM-PLAYBOOK.md](NR7101-ESIM-PLAYBOOK.md) §"Gate 0".
 - The profile installed and enabled. Use
   [NR7101-ESIM-PLAYBOOK.md](NR7101-ESIM-PLAYBOOK.md): the proven APDU
-  transport on this modem is **AT** (`LPAC_APDU=at
-  LPAC_APDU_AT_DEVICE=/dev/ttyUSB2`), not MBIM.
+  transport on this modem is **AT+CSIM** (`LPAC_APDU=at_csim
+  LPAC_APDU_AT_DEVICE=/dev/ttyUSB2`), not MBIM and not the demo `at`
+  driver (playbook §"The driver rule").
 - The wwand stack installed; `network.wwan0` present.
 
 ### Plan

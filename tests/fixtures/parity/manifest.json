@@ -65,6 +65,18 @@
       "use_case": "mesh11sd",
       "expect": "EQUAL"
     },
+    "mesh11sd_psk2_roaming": {
+      "use_case": "mesh11sd",
+      "expect": "EQUAL"
+    },
+    "mesh11sd_lan_keep_up": {
+      "use_case": "mesh11sd",
+      "expect": "EQUAL"
+    },
+    "mesh11sd_daemon_fix_off": {
+      "use_case": "mesh11sd",
+      "expect": "EQUAL"
+    },
     "travelmate_default": {
       "use_case": "travelmate",
       "expect": "EQUAL"
@@ -317,6 +329,20 @@
       "expect": "GAP",
       "gap_reasons": [
         "no Rust Profile arm: intentionally plan-side-only — string firstboot builder (configure_via=ssh), Rust support lives in conwrt-maas workflows, not plan profiles (#768 verification)"
+      ]
+    },
+    "usteer_default": {
+      "use_case": "usteer",
+      "expect": "GAP",
+      "gap_reasons": [
+        "no Rust Profile arm: Python-only spike of the 802.11k/v steering preset — ubus readback gates (hostapd.* method census, usteer local_info/get_config) are shell-only ops; Rust planner to follow once the preset is hardware-validated"
+      ]
+    },
+    "usteer_local": {
+      "use_case": "usteer",
+      "expect": "GAP",
+      "gap_reasons": [
+        "no Rust Profile arm: Python-only spike of the 802.11k/v steering preset — ubus readback gates (hostapd.* method census, usteer local_info/get_config) are shell-only ops; Rust planner to follow once the preset is hardware-validated"
       ]
     }
   },
