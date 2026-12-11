@@ -1,27 +1,14 @@
 #!/usr/bin/env python3
-"""route-ownership-check.py — exactly one manager may own the cellular netdev.
+"""Offline config/route and optional netifd ownership observation screen.
 
-Why this exists
-    conwrt#1082: a leftover `network.cellgw` (proto dhcp, device wwand0) holds
-    the ONLY IPv4 default route, while the wwand interface is configured with
-    `defaultroute=0`. The daemon reports CONNECTED and owns no route at all.
-
-    That is not a cosmetic misconfiguration. It makes every downstream
-    measurement a lie: `ping -I wwand0` egresses via the modem's internal DHCP
-    gateway, so a green ping is evidence for the ECM path, not for wwand
-    holding a data session. The N1 exit criterion was measuring the wrong path.
-
-    This check runs BEFORE the traffic test and refuses to let a measurement
-    proceed while more than one manager holds the netdev, or while the route
-    that exists does not belong to the interface that claims to own the link.
-
-Exit: 0 clean · 1 more than one manager on the netdev · 2 no default route on
-      the intended interface · 3 the intended interface does not exist · 4 usage
+UCI plus a kernel default cannot identify its writer. Netifd evidence can
+pass this screen, but never establishes full deployment or traffic proof.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import ipaddress
 import sys
 
 
@@ -60,9 +47,85 @@ def default_routes(ip_route_output: str) -> list[dict]:
     return rows
 
 
+def netifd_owner(status_dump: object, intended_iface: str = "wwan0",
+                 device: str = "wwand0") -> list[str]:
+    """Validate a decoded `ubus call network.interface dump` snapshot.
+
+    Empty means netifd reports sole ownership, not that the snapshot is fresh,
+    processes agree, traffic works, or deployment/reboot gates have passed.
+    Down interfaces claiming the device are conservatively competing owners.
+    Unknown ubus fields are allowed; malformed evidence is never ignored.
+    """
+    if not isinstance(status_dump, dict) or not isinstance(status_dump.get("interface"), list):
+        return ["netifd dump must contain an interface array"]
+    problems: list[str] = []
+    seen: set[str] = set()
+    canonical = []
+    for index, row in enumerate(status_dump["interface"]):
+        if not isinstance(row, dict):
+            problems.append(f"netifd interface[{index}] is not an object")
+            continue
+        name = row.get("interface")
+        if not isinstance(name, str) or not name.strip():
+            problems.append(f"netifd interface[{index}] has no valid interface name")
+            continue
+        if name in seen:
+            problems.append(f"netifd duplicate interface: {name}")
+        seen.add(name)
+        if type(row.get("up")) is not bool:
+            problems.append(f"netifd {name}: up must be a boolean")
+        if not isinstance(row.get("proto"), str) or not row["proto"]:
+            problems.append(f"netifd {name}: missing or malformed proto")
+        for field in ("device", "l3_device"):
+            if field in row and (not isinstance(row[field], str) or not row[field]):
+                problems.append(f"netifd {name}: malformed {field}")
+        if name != intended_iface and (row.get("device") == device or row.get("l3_device") == device):
+            problems.append(f"netifd competing interface {name} holds {device}")
+        if name == intended_iface:
+            canonical.append(row)
+        # Validate all supplied route arrays, including irrelevant interfaces:
+        # a malformed snapshot cannot establish absence of competitors.
+        routes = row.get("route", [])
+        if not isinstance(routes, list):
+            problems.append(f"netifd {name}: route must be an array")
+            continue
+        for route in routes:
+            try:
+                if not isinstance(route, dict) or not isinstance(route.get("target"), str):
+                    raise ValueError
+                target = ipaddress.ip_address(route["target"])
+                mask = route.get("mask")
+                if type(mask) is not int or not 0 <= mask <= target.max_prefixlen:
+                    raise ValueError
+                if "nexthop" in route:
+                    hop = route["nexthop"]
+                    if not isinstance(hop, str) or ipaddress.ip_address(hop).version != target.version:
+                        raise ValueError
+            except ValueError:
+                problems.append(f"netifd {name}: malformed route evidence")
+    if len(canonical) != 1:
+        problems.append(f"netifd requires exactly one {intended_iface} status")
+        return problems
+    owner = canonical[0]
+    if owner.get("up") is not True:
+        problems.append(f"netifd {intended_iface} is not up")
+    if owner.get("proto") != "wwand":
+        problems.append(f"netifd {intended_iface} proto must be wwand")
+    if owner.get("l3_device") != device or ("device" in owner and owner["device"] != device):
+        problems.append(f"netifd {intended_iface} must own {device}")
+    routes = owner.get("route")
+    if not isinstance(routes, list) or not any(
+        isinstance(route, dict) and route.get("target") == "0.0.0.0"
+        and type(route.get("mask")) is int and route["mask"] == 0
+        for route in routes
+    ):
+        problems.append(f"netifd {intended_iface} has no attributable IPv4 default route")
+    return problems
+
+
 def check(uci_network: dict, ip_route_output: str, intended_iface: str,
-          device: str) -> dict:
-    """Return a verdict dict. Never raises — a broken input is a FAIL."""
+          device: str, netifd_status: object = None) -> dict:
+    """Screen saved inputs; clean is NOT full runtime/traffic qualification."""
     mgrs = managers_for_device(uci_network, device)
     routes = [r for r in default_routes(ip_route_output) if r["dev"] == device]
     intended_present = intended_iface in uci_network and \
@@ -87,10 +150,29 @@ def check(uci_network: dict, ip_route_output: str, intended_iface: str,
     if intended.get("defaultroute") in ("0", 0, False):
         problems.append(
             f"{intended_iface}.defaultroute is 0, so the daemon installs no "
-            "default — any route present belongs to someone else"
+            "default — a route present alone cannot establish its owner"
         )
 
+    if mgrs != [intended_iface] or intended.get("proto") != "wwand":
+        problems.append("intended interface must be the sole configured wwand manager")
+    config_clean = not problems
+    observed = False
+    if netifd_status is None:
+        problems.append("runtime ownership unverified: collect netifd status, wwand context/PDP "
+                        "and process/route evidence before qualifying traffic")
+    else:
+        runtime_problems = netifd_owner(netifd_status, intended_iface, device)
+        observed = not runtime_problems
+        problems.extend(runtime_problems)
     return {
+        "config_clean": config_clean,
+        "netifd_owner_observed": observed,
+        "runtime_owner_verified": False,
+        "traffic_qualified": False,
+        "evidence_scope": "Offline configuration/kernel-route consistency and optional "
+                          "netifd observation only; not full deploy or traffic proof. "
+                          "Freshness, wwand PDP/context, process holders, matching routes, "
+                          "management recovery, reboot and funded traffic remain unverified.",
         "device": device,
         "intended_iface": intended_iface,
         "managers": mgrs,
@@ -108,6 +190,8 @@ def main() -> int:
                     help="output of `ip route show default`, or a file with it")
     ap.add_argument("--intended", required=True, help="e.g. wwan0")
     ap.add_argument("--device", default="wwand0")
+    ap.add_argument("--netifd-json", help="saved ubus network.interface dump JSON, or a file; "
+                    "observation only, not deploy/traffic proof")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -123,7 +207,14 @@ def main() -> int:
         print(f"ERROR: uci input is not JSON: {exc}", file=sys.stderr)
         return 4
 
-    v = check(uci, load(args.routes), args.intended, args.device)
+    netifd = None
+    if args.netifd_json is not None:
+        try:
+            netifd = json.loads(load(args.netifd_json))
+        except json.JSONDecodeError as exc:
+            print(f"ERROR: netifd input is not JSON: {exc}", file=sys.stderr)
+            return 4
+    v = check(uci, load(args.routes), args.intended, args.device, netifd_status=netifd)
     if args.json:
         print(json.dumps(v, indent=1))
     else:
@@ -131,7 +222,8 @@ def main() -> int:
         print(f"  managers          : {', '.join(v['managers']) or 'none'}")
         print(f"  default routes    : {len(v['default_routes_on_device'])}")
         if v["clean"]:
-            print("  VERDICT: clean — one manager, and the route is its own")
+            print("  VERDICT: configuration consistent; netifd ownership observed")
+            print(f"  Scope: {v['evidence_scope']}")
         else:
             print("  VERDICT: BLOCKED")
             for p in v["problems"]:

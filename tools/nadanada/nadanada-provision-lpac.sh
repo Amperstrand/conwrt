@@ -42,6 +42,17 @@
 # unproven load session.
 set -euo pipefail
 
+# Separate explicit modes: never reached from the paid activation path.
+# Apply is experimental and requires local-target safety acknowledgements.
+if [ "${1:-}" = --route-owner-apply ]; then
+  exec python3 "$(dirname "$0")/route-owner-transaction.py" "$@"
+fi
+# Offline review needs neither target access nor an activation code.
+if [ "${1:-}" = --route-owner-plan ]; then
+  shift
+  exec python3 "$(dirname "$0")/plan-nr7101-route-owner.py" "$@"
+fi
+
 ROUTER="${NADANADA_ROUTER:-}"
 RELAY="${NADANADA_RELAY:-$(dirname "$0")/esim-http-relay/relay.py}"
 CTX="${NADANADA_CA_BUNDLE:-$(dirname "$0")/gsma-ci-bundle.pem}"
