@@ -48,8 +48,9 @@ pub use types::{
     BuildManifest, BuildRequest, BuildStatus, ImageType, ManifestImage, StatusValue, SubmitResponse,
 };
 pub use vanilla::{
-    DEFAULT_DOWNLOADS_BASE, DEFAULT_IMAGE_SUFFIX, DEFAULT_RELEASE, ReleaseOverrides,
-    SuffixOverrides, VanillaModel, image_filename, image_url, is_full_release, parse_sha256sums,
+    DEFAULT_DOWNLOADS_BASE, DEFAULT_IMAGE_SUFFIX, DEFAULT_RELEASE, DEPRECATED_RELEASE_FAMILY,
+    DEPRECATION_DOC, ReleaseOverrides, SuffixOverrides, VanillaModel, deprecation_warning,
+    image_filename, image_url, is_deprecated_release, is_full_release, parse_sha256sums,
     resolve_image_suffix, resolve_release, target_dir_url,
 };
 pub use workflow::{RequestExtras, RequestOutcome, request_and_cache};

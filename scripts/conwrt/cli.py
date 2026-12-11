@@ -4,6 +4,7 @@ from model_loader import list_models
 from conwrt import sim_modes
 from conwrt._version import __version__
 from flash.context import DEFAULT_IP, SILENCE_TIMEOUT_DEFAULT
+from conwrt.image_source import DEFAULT_RELEASE, DEPRECATION_DOC
 from bench_doctor import add_doctor_arguments
 
 
@@ -111,8 +112,10 @@ def _build_parser() -> argparse.ArgumentParser:
     source_group.add_argument("--no-source-image", dest="source_image", action="store_false",
                         help="Do not download a vanilla OpenWrt image automatically")
     flash_parser.add_argument("--release", default=None,
-                        help="OpenWrt release for --source-image (e.g. 24.10.2). Defaults to "
-                             "openwrt.release in the model, then the repo default.")
+                        help="OpenWrt release for --source-image (e.g. 25.12.6). Defaults to "
+                             "openwrt.release in the model, then the repo default "
+                             f"({DEFAULT_RELEASE}). 24.10.x is deprecated: it still downloads, "
+                             f"with a warning ({DEPRECATION_DOC}).")
     flash_parser.add_argument("--image-suffix", default=None,
                         help="Vanilla image flavour for --source-image (e.g. squashfs-sysupgrade.bin, "
                              "squashfs-factory.bin, initramfs-kernel.bin). Defaults to the model's "

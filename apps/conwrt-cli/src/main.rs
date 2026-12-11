@@ -357,7 +357,9 @@ enum Command {
         /// Model id from `conwrt models`.
         #[arg(long)]
         model_id: String,
-        /// Full X.Y.Z release; defaults to the model's `openwrt.release`.
+        /// Full X.Y.Z release; defaults to the model's `openwrt.release`,
+        /// then the repo default (25.12.6). A 24.10.x release is
+        /// deprecated: it still downloads, with a warning.
         #[arg(long)]
         release: Option<String>,
         /// Image flavour (e.g. squashfs-factory.bin); defaults to the
@@ -3474,7 +3476,9 @@ struct SourceImageArgs<'a> {
 
 fn cmd_source_image(args: &SourceImageArgs<'_>, dir: &Path) -> ExitCode {
     use conwrt_image::downloads::{FetchOptions, ReqwestDownloadsClient, fetch_image};
-    use conwrt_image::vanilla::{ReleaseOverrides, SuffixOverrides, VanillaModel};
+    use conwrt_image::vanilla::{
+        ReleaseOverrides, SuffixOverrides, VanillaModel, deprecation_warning, resolve_release,
+    };
 
     let (registry, _) = load_registry(dir);
     let Some(model) = registry.models().iter().find(|m| m.id == args.model_id) else {
@@ -3528,6 +3532,19 @@ fn cmd_source_image(args: &SourceImageArgs<'_>, dir: &Path) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Resolve up front so a deprecated 24.10.x release is announced BEFORE
+    // anything is fetched — same inputs as `fetch_image`, same answer.
+    // image_source.py logs the identical line from `fetch_image`.
+    let release = match resolve_release(&vanilla_model, &options.release) {
+        Ok(release) => release,
+        Err(e) => {
+            eprintln!("source-image failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(warning) = deprecation_warning(&release) {
+        eprintln!("WARNING: {warning}");
+    }
     match runtime.block_on(fetch_image(
         &client,
         args.images_root,

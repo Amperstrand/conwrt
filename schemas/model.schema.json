@@ -71,7 +71,7 @@
         "release": {
           "type": "string",
           "pattern": "^\\d+\\.\\d+\\.\\d+$",
-          "description": "Optional full OpenWrt release (e.g. 24.10.2) for vanilla image downloads; defaults to the repo-wide release"
+          "description": "Optional full OpenWrt release (e.g. 25.12.6) pinning the vanilla image download. A model without it inherits the repo default (DEFAULT_RELEASE); a species qualified on another line must pin it (docs/DEPRECATION-24.10.md)"
         },
         "image_suffix": {
           "type": "string",

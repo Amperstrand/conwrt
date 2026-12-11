@@ -13,11 +13,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from conwrt import image_source
 from conwrt.image_source import (
+    DEPRECATION_DOC,
     DEFAULT_IMAGE_SUFFIX,
     DEFAULT_RELEASE,
+    deprecation_warning,
     fetch_image,
     image_filename,
     image_suffix,
+    is_deprecated_release,
     parse_sha256sums,
     resolve_image_url,
     resolve_release,
@@ -41,7 +44,7 @@ class TestResolveRelease(TestCase):
         self.assertEqual(resolve_release(_MT3000), "24.10.2")
 
     def test_override_wins_over_model(self):
-        self.assertEqual(resolve_release(_MT3000, override="25.12.5"), "25.12.5")
+        self.assertEqual(resolve_release(_MT3000, override="25.12.6"), "25.12.6")
 
     def test_env_wins_over_model(self):
         with patch.dict("os.environ", {"CONWRT_OPENWRT_RELEASE": "25.12.5"}):
@@ -55,6 +58,32 @@ class TestResolveRelease(TestCase):
         model = {"id": "x", "openwrt": {"target": "a/b", "profile": "p", "release": "24"}}
         with self.assertRaises(ValueError):
             resolve_release(model)
+
+
+class TestDeprecationWarning(TestCase):
+    def test_2410_family_is_deprecated(self):
+        for release in ("24.10.0", "24.10.2", "24.10.8"):
+            self.assertTrue(is_deprecated_release(release), release)
+
+    def test_other_lines_are_not_deprecated(self):
+        for release in ("23.05.5", "24.9.9", "24.11.0", "25.12.6", "26.1.0"):
+            self.assertFalse(is_deprecated_release(release), release)
+
+    def test_non_releases_are_not_deprecated(self):
+        # Majors, snapshots and junk never match: the predicate is only
+        # meaningful for a release resolve_release accepted.
+        for release in ("24", "24.10", "SNAPSHOT", "", "24.x.2"):
+            self.assertFalse(is_deprecated_release(release), release)
+
+    def test_warning_names_the_release_the_default_and_the_doc(self):
+        warning = deprecation_warning("24.10.2")
+        self.assertIn("OpenWrt 24.10.2 is DEPRECATED", warning)
+        self.assertIn(f"--release {DEFAULT_RELEASE}", warning)
+        self.assertIn(DEPRECATION_DOC, warning)
+
+    def test_no_warning_off_the_deprecated_line(self):
+        self.assertIsNone(deprecation_warning(DEFAULT_RELEASE))
+        self.assertIsNone(deprecation_warning("23.05.5"))
 
 
 class TestImageFilenameAndUrl(TestCase):
@@ -137,10 +166,18 @@ class TestParseSha256sums(TestCase):
         self.assertEqual(parse_sha256sums(text, "openwrt-foo.bin"), "abc")
 
 
+_SUMS_2410 = "deadbeef *openwrt-24.10.2-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin\n"
+
+
+def _quiet(_msg):
+    """fetch_image's logger for tests that do not look at its output."""
+    return None
+
+
 class TestFetchImage(TestCase):
-    def _run(self, tmp, sums_text="deadbeef *openwrt-24.10.2-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin\n",
-             content=b"FIRMWARE"):
+    def _run(self, tmp, sums_text=_SUMS_2410, content=b"FIRMWARE"):
         captured = {}
+        logs = []
 
         def fake_download(url, dest, timeout=300.0):
             captured["url"] = url
@@ -149,15 +186,56 @@ class TestFetchImage(TestCase):
         with patch.object(image_source, "_http_get_text", return_value=sums_text), \
              patch.object(image_source, "_download_file", side_effect=fake_download), \
              patch.object(image_source, "sha256_file", return_value="deadbeef"):
-            path = fetch_image(_MT3000, dest_dir=str(tmp))
-        return path, captured
+            path = fetch_image(_MT3000, dest_dir=str(tmp), log_fn=logs.append)
+        return path, captured, logs
 
     def test_downloads_and_verifies(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
-            path, captured = self._run(tmp)
+            path, captured, _logs = self._run(tmp)
             self.assertTrue(path.endswith("openwrt-24.10.2-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin"))
             self.assertIn("releases/24.10.2/targets/mediatek/filogic", captured["url"])
+
+    def test_deprecated_release_warns_before_any_download(self):
+        # _MT3000 pins 24.10.2: the warning is logged FIRST, ahead of the
+        # checksum fetch and the download, whatever way the release was chosen.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            _path, _captured, logs = self._run(tmp)
+        self.assertEqual(logs[0], f"WARNING: {deprecation_warning('24.10.2')}")
+        self.assertEqual(
+            [line.split(":")[0] for line in logs[:3]],
+            ["WARNING", "Fetching checksums", "Downloading"],
+            logs,
+        )
+        self.assertEqual(sum(line.startswith("WARNING") for line in logs), 1)
+
+    def test_explicit_deprecated_override_warns_too(self):
+        import tempfile
+        sums = "deadbeef *openwrt-24.10.8-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin\n"
+        logs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(image_source, "_http_get_text", return_value=sums), \
+                 patch.object(image_source, "_download_file"), \
+                 patch.object(image_source, "sha256_file", return_value="deadbeef"):
+                fetch_image({"id": "x", "openwrt": {"target": "mediatek/filogic",
+                                                        "profile": "glinet_gl-mt3000"}},
+                            release="24.10.8", dest_dir=str(tmp), log_fn=logs.append)
+        self.assertEqual(logs[0], f"WARNING: {deprecation_warning('24.10.8')}")
+
+    def test_default_line_downloads_silently(self):
+        import tempfile
+        sums = f"deadbeef *openwrt-{DEFAULT_RELEASE}-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin\n"
+        logs = []
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(image_source, "_http_get_text", return_value=sums), \
+                 patch.object(image_source, "_download_file"), \
+                 patch.object(image_source, "sha256_file", return_value="deadbeef"):
+                path = fetch_image({"id": "x", "openwrt": {"target": "mediatek/filogic",
+                                                           "profile": "glinet_gl-mt3000"}},
+                                   dest_dir=str(tmp), log_fn=logs.append)
+        self.assertIn(f"openwrt-{DEFAULT_RELEASE}-", path)
+        self.assertEqual([line for line in logs if line.startswith("WARNING")], [])
 
     def test_missing_from_sha256sums_raises(self):
         import tempfile
@@ -165,7 +243,7 @@ class TestFetchImage(TestCase):
             with patch.object(image_source, "_http_get_text", return_value="abc *other.bin\n"), \
                  patch.object(image_source, "_download_file"):
                 with self.assertRaises(RuntimeError):
-                    fetch_image(_MT3000, dest_dir=str(tmp))
+                    fetch_image(_MT3000, dest_dir=str(tmp), log_fn=_quiet)
 
     def test_sha_mismatch_raises_and_removes(self):
         import tempfile
@@ -174,20 +252,20 @@ class TestFetchImage(TestCase):
             Path(dest).write_bytes(b"FIRMWARE")
 
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(image_source, "_http_get_text", return_value="deadbeef *openwrt-24.10.2-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin\n"), \
+            with patch.object(image_source, "_http_get_text", return_value=_SUMS_2410), \
                  patch.object(image_source, "_download_file", side_effect=fake_download), \
                  patch.object(image_source, "sha256_file", return_value="cafebabe"):
                 with self.assertRaises(RuntimeError):
-                    fetch_image(_MT3000, dest_dir=str(tmp))
+                    fetch_image(_MT3000, dest_dir=str(tmp), log_fn=_quiet)
 
     def test_cached_file_reused(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
-            first, _ = self._run(tmp)
+            first, _, _logs = self._run(tmp)
             # Second call: no download should occur when the cached hash matches.
-            with patch.object(image_source, "_http_get_text", return_value="deadbeef *openwrt-24.10.2-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin\n"), \
+            with patch.object(image_source, "_http_get_text", return_value=_SUMS_2410), \
                  patch.object(image_source, "_download_file") as mock_dl, \
                  patch.object(image_source, "sha256_file", return_value="deadbeef"):
-                second = fetch_image(_MT3000, dest_dir=str(tmp))
+                second = fetch_image(_MT3000, dest_dir=str(tmp), log_fn=_quiet)
             mock_dl.assert_not_called()
             self.assertEqual(first, second)
