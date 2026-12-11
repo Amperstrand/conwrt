@@ -36,7 +36,7 @@ def test_conwrt_configure_applies_sqm(openwrt_vm, ssh_cmd, tmp_path):
     config_toml = tmp_path / "config.toml"
     config_toml.write_text(textwrap.dedent("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "keep"

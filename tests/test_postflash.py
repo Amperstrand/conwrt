@@ -481,6 +481,14 @@ class TestResolveConfigureOptions:
         pw, *_ = _resolve_configure_options(args, cfg)
         assert pw == ""
 
+    def test_mode_none_is_not_a_password(self):
+        """``[password] mode = "none"`` used to resolve to the literal password "none"."""
+        from conwrt.postflash import _resolve_configure_options
+        cfg = _make_cfg(password_mode="none")
+        args = _make_args()
+        pw, *_ = _resolve_configure_options(args, cfg)
+        assert pw == ""
+
 
 # ---------------------------------------------------------------------------
 # _apply_sticker_credentials_post_flash

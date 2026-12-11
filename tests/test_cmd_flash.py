@@ -338,6 +338,21 @@ class TestCmdFlashRequestImage(CmdFlashTestCase):
         self.assertEqual(ctx.auth_type, "key-only")
         self.assertFalse(ctx.password_set)
 
+    def test_config_mode_none_is_key_only_not_a_baked_password(self):
+        """``[password] mode = "none"`` is not a password to bake: until
+        2026-12-11 an image requested with that config carried the root
+        password "none"."""
+        from config import ConwrtConfig
+        self.mocks["_load_config"].return_value = ConwrtConfig(password_mode="none")
+        self.mocks["_request_custom_image"].return_value = (
+            self.image_path, {"request_hash": "h"})
+        ctx = self.captured_ctx()
+        rc = self.run_cmd_flash(self._request_args())
+        self.assertEqual(rc, 0)
+        self.assertIsNone(self.mocks["_request_custom_image"].call_args.kwargs["password"])
+        self.assertEqual(ctx.auth_type, "key-only")
+        self.assertFalse(ctx.password_set)
+
     def test_random_password_auth(self):
         cfg = _make_cfg(password_is_random=True)
         self.mocks["_load_config"].return_value = cfg

@@ -33,7 +33,7 @@ VM_SSH = [
 
 CONFIG = """\
     [password]
-    mode = "none"
+    mode = "key-only"
     [network]
     lan_ip_mode = "keep"
     [use_cases]
