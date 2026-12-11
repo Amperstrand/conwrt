@@ -336,6 +336,19 @@ def test_a_result_line_with_quotes_stays_one_valid_json_row(sweep):
     s.assert_no_worktree_left()
 
 
+def test_a_result_line_is_found_after_a_control_byte(sweep):
+    """An agent's log can carry NUL and escape bytes: a terminal UI writes
+    them. Paid for on 2026-12-11: a unit that finished, posted its verdict
+    and CLOSED an issue was ledgered FAILED 'no RESULT line', so the closure
+    was invisible to the closure audit. The log is read as text."""
+    s = sweep
+    s.reply(7, "\x1b[1mworking\x1b[0m\x00still here\nRESULT issue=7 verdict=SUPERSEDED action=none closed=yes\n")
+    r = s.run([7])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert s.row(7)["verdict"] == "SUPERSEDED" and "closed=yes" in s.row(7)["raw"]
+    assert re.search(r"^\s+1 SUPERSEDED$", r.stdout, re.M)
+
+
 def test_a_malformed_result_line_is_not_passed_off_as_a_verdict(sweep):
     """RESULT without a verdict word is recorded as UNKNOWN, next to the raw
     line, where the closing tally shows it."""
