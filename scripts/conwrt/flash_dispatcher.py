@@ -393,6 +393,7 @@ def _run_state_machine(
             _harden_root_password_post_flash(
                 openwrt_ip, ssh_key=ctx.ssh_key_path, model_id=ctx.profile.name,
                 provided=ctx.generated_password or cfg.password_literal or None,
+                expect_mac=ctx.expect_mac,
             )
         return 0
 
@@ -405,7 +406,7 @@ def _run_state_machine(
 
 
 def _harden_root_password_post_flash(ip: str, ssh_key: str, model_id: str,
-                                     provided: str | None = None) -> bool:
+                                     provided: str | None = None, expect_mac: str = "") -> bool:
     """Post-flash rung of the root-password policy (conwrt.device_credentials).
 
     A password the image build was asked to bake arrives as ``provided``:
@@ -413,6 +414,8 @@ def _harden_root_password_post_flash(ip: str, ssh_key: str, model_id: str,
     replaced only once the audit has proven, from the unit's authorized_keys,
     that a key of this host works there (see conwrt.device_credentials: on a
     blank unit every dial gets in, so that is the only proof there is).
+    ``expect_mac`` is the specimen: the unit that came up at ``ip`` must carry
+    that hardware address or the rung sets nothing there (#1148).
     Reported, never fatal: the flash itself succeeded, and the cases that
     return False (no key of this host on the unit; a dial that timed out or
     could not start) leave a reachable unit exactly as it is. It is the
@@ -421,7 +424,8 @@ def _harden_root_password_post_flash(ip: str, ssh_key: str, model_id: str,
     """
     try:
         result = ensure_root_password(ip, ssh_key or None, provided, model_id=model_id,
-                                      source="flash", log_fn=log, runner=run_ssh)
+                                      source="flash", log_fn=log, runner=run_ssh,
+                                      expect_mac=expect_mac)
     except (subprocess.SubprocessError, OSError) as exc:
         log(f"  ⚠ root password not checked and not changed ({exc})")
         return False
@@ -1076,6 +1080,11 @@ def cmd_flash(args: argparse.Namespace) -> int:
         router_mac_uboot=args.uboot_mac,
         generated_password=generated_password,
         password_set=password_set,
+        # AGENTS.md's specimen rule for the last step of the chain: the unit
+        # that comes up at the management address must be the one that was
+        # flashed. --expect-mac names it; else the router MAC serves — given,
+        # or read off the unit before the flash.
+        expect_mac=(getattr(args, "expect_mac", "") or args.router_mac or ""),
         keep_config=bool(getattr(args, "keep_config", False)),
         auth_type=auth_type,
         wan_ssh_enabled=wan_ssh_enabled,

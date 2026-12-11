@@ -160,6 +160,45 @@ def _apply_use_case_ops(step: Step, flow_params: dict[str, Any] | None = None) -
 # test pins the two together.
 _DEFAULT_CREDENTIALS_FILE = "data/device-credentials.jsonl"
 
+# The specimen gate, in front of every password a flow step sets — the Python
+# audit's rule too (conwrt.device_credentials.ensure_root_password, which
+# reads the same variable): `CONWRT_EXPECT_MAC=<a hardware address of THE
+# unit>` names the unit the step may set a password on. The unit's addresses
+# are read over the key path right here — before anything is generated,
+# recorded or set — and a unit that does not carry the address, or whose
+# addresses cannot be read, is left exactly as it is, loudly. A name that is
+# not a MAC address names no unit. POSIX sh: dash, BusyBox ash, bash, macOS.
+# The address as the unit itself prints it goes into the recovery record.
+_SPECIMEN_GATE_LINES = [
+    "# the specimen gate (AGENTS.md: verify the SPECIMEN): with CONWRT_EXPECT_MAC set to an",
+    "# address of THE unit, nothing is generated, recorded or set on a unit that lacks it",
+    "CONWRT_UNIT_MAC=",
+    'if [ -n "${CONWRT_EXPECT_MAC:-}" ]; then',
+    "  CONWRT_WANT=$(printf '%s\\n' \"$CONWRT_EXPECT_MAC\" | tr -d ':.-' | tr 'A-F' 'a-f')",
+    "  case \"$CONWRT_WANT\" in *[!0-9a-f]*) CONWRT_WANT= ;; esac",
+    '  if [ "${#CONWRT_WANT}" -ne 12 ]; then',
+    '    echo "conwrt flow: CONWRT_EXPECT_MAC ($CONWRT_EXPECT_MAC) is not a MAC address — '
+    'not touching $IP" >&2; exit 1',
+    "  fi",
+    "  CONWRT_MACS=$(ssh root@\"$IP\" "
+    "'for i in /sys/class/net/*; do cat \"$i/address\" 2>/dev/null; done' 2>/dev/null) \\",
+    '    || { echo "conwrt flow: could not read the hardware addresses on $IP — '
+    'not touching it" >&2; exit 1; }',
+    "  for CONWRT_A in $CONWRT_MACS; do",
+    '    if [ "$(printf \'%s\\n\' "$CONWRT_A" | tr -d \':.-\' | tr \'A-F\' \'a-f\')" = "$CONWRT_WANT" ]; then',
+    "      CONWRT_UNIT_MAC=$CONWRT_A; break",
+    "    fi",
+    "  done",
+    '  if [ -z "$CONWRT_UNIT_MAC" ]; then',
+    '    { echo "conwrt flow: wrong unit at $IP — CONWRT_EXPECT_MAC names $CONWRT_EXPECT_MAC, "',
+    '      echo "conwrt flow: and this unit carries:";',
+    "      printf '%s\\n' \"$CONWRT_MACS\" | sed 's/^/conwrt flow:   /';",
+    '      echo "conwrt flow: nothing was set on it — the rest of this flow aims at the specimen too."; } >&2',
+    "    exit 1",
+    "  fi",
+    "fi",
+]
+
 
 def _issue_password_lines(model: str) -> list[str]:
     """Generate, record, set — shared by both password steps (no echo).
@@ -170,13 +209,15 @@ def _issue_password_lines(model: str) -> list[str]:
     lockout waiting to happen. The script runs under ``set -e``, so a record
     that cannot be written aborts the run before anything is set. An empty
     generated value is refused — setting it would produce exactly the blank
-    password this is about.
+    password this is about. And it is all done on THE unit or on none: the
+    specimen gate (``CONWRT_EXPECT_MAC``) comes first.
     """
     record = (
-        '{"ip": "%s", "mac": "", "model": "%s", "root_password": "%s", '
+        '{"ip": "%s", "mac": "%s", "model": "%s", "root_password": "%s", '
         '"source": "flow", "ts": "%s"}\\n'
     )
     return [
+        *_SPECIMEN_GATE_LINES,
         # LC_ALL=C: BSD tr (macOS) stops with "Illegal byte sequence" on raw
         # bytes under a UTF-8 locale — and an empty password is the thing to avoid
         "PW=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 16)",
@@ -185,7 +226,7 @@ def _issue_password_lines(model: str) -> list[str]:
         'CONWRT_CREDS="${CONWRT_CREDENTIALS_FILE:-$CONWRT_CREDS}"',
         'mkdir -p "$(dirname "$CONWRT_CREDS")"',
         f"( umask 077; printf {sh_quote(record)} \\",
-        f'    "$IP" {sh_quote(model)} "$PW" "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" >> "$CONWRT_CREDS" )',
+        f'    "$IP" "$CONWRT_UNIT_MAC" {sh_quote(model)} "$PW" "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" >> "$CONWRT_CREDS" )',
         # `set -e` would end the script here without a word — but the password
         # is on record, and it may have taken: say so
         'printf \'%s\\n%s\\n\' "$PW" "$PW" | ssh root@"$IP" passwd root \\',

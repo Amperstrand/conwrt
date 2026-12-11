@@ -477,6 +477,8 @@ A successful flash ends with a root-password audit. A unit that came up with a b
 
 Two rules keep this from locking anyone out. (1) A blank unit lets every login in — dropbear accepts a keyless login there, with any key or none — so a login that worked is no proof of a key. Before a blank password is replaced, a key this host can use must be present in the unit's `authorized_keys`; otherwise the unit is left blank and the log says why (install a key first, then re-run). (2) The flow's default step only fills a blank: an existing password — yours included — is never touched. `--addon random-password` is the explicit way to force a new one.
 
+The password is also only ever set on THE unit (AGENTS.md: verify the specimen). Wherever conwrt knows a hardware address of the unit — `adopt`'s `--mac`, `flash`'s `--expect-mac` or router MAC — it is read back over the key path before anything is set, and a unit that does not carry it is left alone with a loud `specimen mismatch` (on a shared bench, another unit can hold the management address; `adopt` then goes on to the specimen's own link-local address). Any rung, `configure` and the flow scripts included, takes the address from `CONWRT_EXPECT_MAC=<mac>` in the environment when nothing else names it.
+
 ## Data Model
 
 `models/` holds **species-level** data: what a COVR-X1860 is, how to flash it, what its boot signatures look like. Static, checked into git.

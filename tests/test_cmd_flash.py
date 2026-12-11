@@ -209,6 +209,7 @@ class CmdFlashTestCase(TestCase):
             captured.auth_type = c.auth_type
             captured.password_set = c.password_set
             captured.wan_ssh_enabled = c.wan_ssh_enabled
+            captured.expect_mac = c.expect_mac
             return 0
 
         self.mocks["_run_state_machine"].side_effect = capture
@@ -760,6 +761,38 @@ class TestCmdFlashFingerprintLog(CmdFlashTestCase):
         self.assertEqual(rc, 0)
         # br-lan MAC adopted as router_mac when not explicitly given
         self.assertEqual(args.router_mac, "AA:BB:CC:DD:EE:FF")
+
+
+class TestCmdFlashSpecimenForThePasswordRung(CmdFlashTestCase):
+    """#1148: the post-flash password rung may only touch THE unit. cmd_flash
+    hands it the specimen's address: `--expect-mac`, else the router MAC the
+    flash already works with (given, or read off the unit before the flash)."""
+
+    def test_an_expected_mac_is_handed_to_the_rung(self):
+        ctx = self.captured_ctx()
+        self.run_cmd_flash(_make_args(image=self.image_path,
+                                      expect_mac="aa:bb:cc:00:11:22", router_mac="11:22:33:44:55:66"))
+        self.assertEqual(ctx.expect_mac, "aa:bb:cc:00:11:22")
+
+    def test_the_router_mac_stands_in_when_no_expected_mac_is_given(self):
+        ctx = self.captured_ctx()
+        self.run_cmd_flash(_make_args(image=self.image_path, router_mac="11:22:33:44:55:66"))
+        self.assertEqual(ctx.expect_mac, "11:22:33:44:55:66")
+
+    def test_a_br_lan_mac_read_before_the_flash_stands_in_too(self):
+        """The fingerprint's br-lan address becomes router_mac when none was
+        given: a live read of the unit that is about to be flashed is the
+        specimen as far as this run knows it."""
+        self.mocks["fingerprint_router"].return_value = {
+            "network": {"macs": {"br-lan": "AA:BB:CC:DD:EE:FF"}}}
+        ctx = self.captured_ctx()
+        self.run_cmd_flash(_make_args(image=self.image_path))
+        self.assertEqual(ctx.expect_mac, "AA:BB:CC:DD:EE:FF")
+
+    def test_nothing_known_no_gate(self):
+        ctx = self.captured_ctx()
+        self.run_cmd_flash(_make_args(image=self.image_path))
+        self.assertEqual(ctx.expect_mac, "")
 
 
 class TestCmdFlashSourceImage(CmdFlashTestCase):

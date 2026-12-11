@@ -17,9 +17,10 @@ installed SSH keys keep working, so a recorded password cannot lock
 us out.
 
 One audit for every conwrt path that ends with a configured device
-(`configure`, `adopt`, the post-flash chain): :func:`ensure_root_password`. Six properties of it
-are load-bearing and were learned on the bench (2026-12-06, two mesh units
-left with a blank root hash after `adopt` + a use-case apply):
+(`configure`, `adopt`, the post-flash chain): :func:`ensure_root_password`. Seven properties of it
+are load-bearing — six learned on the bench (2026-12-06, two mesh units
+left with a blank root hash after `adopt` + a use-case apply), the seventh in
+the adversarial review of that fix (#1148):
 
 - a successful dial PROVES NOTHING about the key. On a blank unit dropbear
   accepts a keyless `none` login, so every probe gets in — with a wrong key
@@ -39,7 +40,13 @@ left with a blank root hash after `adopt` + a use-case apply):
   lists, transport logs);
 - an existing password is never replaced;
 - the recovery record is written BEFORE the password is set — a password
-  that exists nowhere but on the unit is a lockout.
+  that exists nowhere but on the unit is a lockout;
+- the unit is THE unit. Wherever a specimen's address is known — adopt's
+  dossier MAC, flash's ``--expect-mac`` or router MAC, the ``CONWRT_EXPECT_MAC``
+  variable for any rung — the hardware addresses are read over the key path
+  before anything else, and a unit that does not carry that address is left
+  exactly as it is (#1148: on a shared bench the management address can be
+  another unit's, and it used to get the password and the recovery record).
 
 The recovery record is local (gitignored). The bench's own secret store is
 where an issued password has to be documented — the audit says so in its log
@@ -86,12 +93,17 @@ class PasswordAudit:
     changed  — a password was set by this call
     left_blank — the unit is still blank because no key of this host is on
                it (the pre-adoption state; nothing was changed)
+    not_the_specimen — the unit that answered is not proven to be the one this
+               run may touch: it carries none of the expected hardware
+               addresses, or they could not be read. Nothing was changed, and
+               the unit may well be another one on a shared bench
     """
 
     ok: bool
     reached: bool = True
     changed: bool = False
     left_blank: bool = False
+    not_the_specimen: bool = False
     reason: str = ""
     mac: str = ""
     record_path: Path | None = None
@@ -170,6 +182,31 @@ def set_password_cmd() -> str:
 def set_password_input(password: str) -> str:
     """What to feed :func:`set_password_cmd` over stdin: the password, twice."""
     return f"{password}\n{password}\n"
+
+
+# The specimen gate. A rung that sets a password names the unit it may set it
+# on; this is the one place the address is read (AGENTS.md: "Verify the
+# SPECIMEN, Not Just the Model" — model identity is not enough on a bench with
+# several identical units). Every hardware address the unit has, on one line
+# each; read-only; POSIX sh (BusyBox ash).
+_ADDRESSES_CMD = 'for i in /sys/class/net/*; do cat "$i/address" 2>/dev/null; done'
+# The same name the flow step reads (flows/render.py — that module must not
+# import this one): a caller that knows no specimen (configure) still gets the
+# gate from the environment.
+_EXPECT_MAC_ENV = "CONWRT_EXPECT_MAC"
+
+
+def hardware_addresses_cmd() -> str:
+    """SSH command printing every interface address of the unit, one per line."""
+    return _ADDRESSES_CMD
+
+
+def mac_digits(mac: str) -> str:
+    """A MAC as its 12 lower-case hex digits, in whichever notation a dossier
+    keeps it (``aa:bb:cc:00:11:22``, ``AA-BB-CC-00-11-22``, ``aabb.cc00.1122``);
+    ``''`` for anything that is not a MAC address."""
+    stripped = re.sub(r"[:.\-]", "", mac)
+    return stripped.lower() if re.fullmatch(r"[0-9a-fA-F]{12}", stripped) else ""
 
 
 def _default_runner(ip, command, key=None, **kwargs):
@@ -349,6 +386,7 @@ def ensure_root_password(
     log_fn=None,
     runner=None,
     hint: str = "",
+    expect_mac: str = "",
 ) -> PasswordAudit:
     """No managed device left with a blank root password.
 
@@ -367,14 +405,53 @@ def ensure_root_password(
     keyed by the unit's most stable MAC — and written there BEFORE it is set:
     a password that exists only on the unit is a lockout. ``hint`` replaces
     the closing advice of the no-key refusal (``adopt`` has a better one).
+
+    ``expect_mac`` is the specimen: a hardware address of THE unit this run
+    may set a password on. When one is known — given here, else in the
+    ``CONWRT_EXPECT_MAC`` environment — the unit's addresses are read over
+    the key path right after the probe answered, before the key proof, the
+    record or ``passwd``; a unit that carries none of it, or whose addresses
+    cannot be read, is refused whole (``not_the_specimen``). The dossier's
+    notation does not matter (:func:`mac_digits`); any of the unit's
+    interfaces may carry the address. Without an expected address nothing is
+    read: the rung cannot tell units apart it was never told apart.
     """
     say = log_fn or (lambda _msg: None)
     run = runner or _default_runner
 
     def refused(reason: str, ok: bool = False, reached: bool = True,
-                left_blank: bool = False) -> PasswordAudit:
+                left_blank: bool = False, stranger: bool = False) -> PasswordAudit:
         say(f"  ⚠ {reason}")
-        return PasswordAudit(ok=ok, reached=reached, reason=reason, left_blank=left_blank)
+        return PasswordAudit(ok=ok, reached=reached, reason=reason, left_blank=left_blank,
+                             not_the_specimen=stranger)
+
+    def specimen() -> PasswordAudit | None:
+        """The refusal when the unit that answered is not proven to be the
+        specimen; None when it is, or when none was named."""
+        named = expect_mac or os.environ.get(_EXPECT_MAC_ENV, "")
+        if not named:
+            return None
+        want = mac_digits(named)
+        if not want:
+            return refused(f"root password not checked and not changed: {named!r} is not a MAC "
+                           "address — the unit this run may set a password on could not be "
+                           "named", stranger=True)
+        try:
+            resp = run(ip, hardware_addresses_cmd(), key=ssh_key)
+        except (subprocess.SubprocessError, OSError) as exc:
+            return refused(f"root password not checked and not changed: {ip} stopped answering "
+                           f"while its hardware addresses were read ({type(exc).__name__}) — the "
+                           f"specimen {named} could not be verified", stranger=True)
+        shown = [token for token in resp.stdout.split() if mac_digits(token)]
+        if resp.returncode != 0 or not shown:
+            return refused(f"root password not checked and not changed: no hardware address "
+                           f"readable on {ip} — the specimen {named} is not verified", stranger=True)
+        if want not in {mac_digits(token) for token in shown}:
+            return refused(f"root password not checked and not changed: specimen mismatch at {ip} — "
+                           f"expected {named}, the unit carries {' '.join(shown)}: another unit "
+                           "holds that address (AGENTS.md: verify the SPECIMEN) — wrong unit, STOP",
+                           stranger=True)
+        return None
 
     def stable_mac() -> str:
         """The unit's most stable MAC; '' (after saying why) when it may be random
@@ -400,6 +477,9 @@ def ensure_root_password(
         return refused(f"root password not checked and not changed: the probe on {ip} did not answer "
                        f"in {_PROBE_ATTEMPTS} attempts (last: {why}) — device unreachable, no key "
                        "of ours accepted, or /etc/shadow unreadable", reached=False)
+    stranger = specimen()
+    if stranger is not None:
+        return stranger
     if current > 0:
         if provided:
             # Not verifiable over ssh (that would need a password login):

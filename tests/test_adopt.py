@@ -78,9 +78,12 @@ class FakeKeyRunner:
     """
 
     def __init__(self, shadow: str = "len=0\n", mac: str | None = None,
-                 authorized: str | None = None):
+                 authorized: str | None = None, addresses: str | None = None):
         self.shadow = shadow
         self.mac = mac if mac is not None else PLAN.mac + "\n"
+        # what the hardware-address read answers (`/sys/class/net/*/address`):
+        # every address the unit carries — the specimen's by default
+        self.addresses = self.mac if addresses is None else addresses
         self.authorized = authorized if authorized is not None else PLAN.ssh_key + "\n"
         self.calls: list[tuple[str, str]] = []
         self.inputs: list[str | None] = []
@@ -92,6 +95,8 @@ class FakeKeyRunner:
         self.keys.append(key)
         if "shadow" in cmd:
             return _Resp(self.shadow)
+        if "/sys/class/net/*" in cmd:
+            return _Resp(self.addresses)
         if "authorized_keys" in cmd:
             return _Resp(self.authorized)
         if cmd == "passwd root":
@@ -321,6 +326,106 @@ class TestPasswordRung:
         assert any("shadow" in cmd for _, cmd in runner.calls), "the probe got in anyway"
         assert not any(cmd == "passwd root" for _, cmd in runner.calls)
         assert not credfile.exists()
+
+    # --- the specimen gate (#1148 P2): the rung must be talking to THE unit ---
+
+    def test_the_specimen_is_verified_over_the_key_path_before_anything_is_set(
+            self, monkeypatch, tmp_path) -> None:
+        credfile = tmp_path / "c.jsonl"
+        monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+        plan = A.AdoptPlan(**{**vars(PLAN), "key_path": "/the/key"})
+        runner = FakeKeyRunner()
+        assert A.gate_password(plan, runner).ok
+        commands = [cmd for _, cmd in runner.calls]
+        read = next(i for i, c in enumerate(commands) if "/sys/class/net/*" in c)
+        keys = next(i for i, c in enumerate(commands) if "authorized_keys" in c)
+        passwd = commands.index("passwd root")
+        assert read < keys < passwd, "identity first, then the key proof, then the password"
+        assert runner.keys[read] == "/the/key", "read over the key-authenticated path"
+        assert json.loads(credfile.read_text().splitlines()[0])["mac"] == PLAN.mac
+
+    def test_refuses_to_set_a_password_on_a_unit_that_is_not_the_specimen(
+            self, monkeypatch, tmp_path) -> None:
+        """AGENTS.md's specimen rule, applied one rung earlier than the flash.
+        The management address is dialled and whatever answers is compared — by
+        hardware address, read over the key path — with the dossier's MAC
+        BEFORE anything is set. Another blank unit that happens to carry our
+        key used to get the password, and the recovery record was filed under
+        ITS address while the report said `adopted=true`."""
+        credfile = tmp_path / "c.jsonl"
+        monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+        runner = FakeKeyRunner(addresses="00:11:22:33:44:55\n00:11:22:33:44:56\n")
+        report = A.run_adoption(PLAN, FakeDoor(), v4_timeout=0, password_runner=runner)
+        last = report.gates[-1]
+        assert last.name == "password" and not last.ok
+        assert "specimen mismatch" in last.detail
+        assert PLAN.mac in last.detail and "00:11:22:33:44:55" in last.detail
+        assert not any(cmd == "passwd root" for _, cmd in runner.calls)
+        assert not any("authorized_keys" in cmd for _, cmd in runner.calls), "no key proof on a stranger"
+        assert not credfile.exists()
+        assert json.loads(report.to_json())["adopted"] is False
+
+    def test_the_specimen_may_be_named_in_any_mac_notation(self, monkeypatch, tmp_path) -> None:
+        credfile = tmp_path / "c.jsonl"
+        monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+        dashed = PLAN.mac.upper().replace(":", "-")
+        plan = A.AdoptPlan(**{**vars(PLAN), "mac": dashed})
+        runner = FakeKeyRunner(addresses="00:11:22:33:44:55\n" + PLAN.mac + "\n")
+        assert A.gate_password(plan, runner).ok
+        assert any(cmd == "passwd root" for _, cmd in runner.calls)
+
+    def test_a_specimen_that_is_not_a_mac_refuses(self, monkeypatch, tmp_path) -> None:
+        credfile = tmp_path / "c.jsonl"
+        monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+        plan = A.AdoptPlan(**{**vars(PLAN), "mac": "the-ap-on-the-shelf"})
+        runner = FakeKeyRunner()
+        with pytest.raises(A.AdoptError, match="not a MAC address"):
+            A.gate_password(plan, runner)
+        assert not any(cmd == "passwd root" for _, cmd in runner.calls)
+        assert not credfile.exists()
+
+    def test_a_specimen_that_cannot_be_read_refuses(self, monkeypatch, tmp_path) -> None:
+        """No hardware address, no password: an unverifiable unit is not the
+        specimen as far as this rung is concerned."""
+        credfile = tmp_path / "c.jsonl"
+        monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+        inner = FakeKeyRunner()
+
+        def runner(ip, cmd, key=None, **kwargs):
+            if "/sys/class/net/*" in cmd:
+                inner.calls.append((ip, cmd))
+                return _Resp("", 255)
+            return inner(ip, cmd, key=key, **kwargs)
+
+        with pytest.raises(A.AdoptError, match="no hardware address readable"):
+            A.gate_password(PLAN, runner)
+        assert not any(cmd == "passwd root" for _, cmd in inner.calls)
+        assert not credfile.exists()
+
+    def test_another_unit_at_the_management_address_the_specimen_is_finished_over_link_local(
+            self, monkeypatch, tmp_path) -> None:
+        """A shared bench: something else holds the management IP. The rung
+        does not set a password there — it goes on to the specimen's own
+        link-local address (derived from the dossier MAC, so it names one unit)
+        and finishes THERE, and the report says what sits at the other address."""
+        credfile = tmp_path / "c.jsonl"
+        monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(credfile))
+        plan = A.AdoptPlan(**{**vars(PLAN), "iface": "enp2s0.1006", "key_path": "/k"})
+        link_local = V.derive_linklocal(PLAN.mac) + "%enp2s0.1006"
+        stranger = FakeKeyRunner(addresses="00:11:22:33:44:55\n")
+        specimen = FakeKeyRunner()
+
+        def runner(ip, cmd, key=None, **kwargs):
+            unit = stranger if ip == PLAN.mgmt_ip.split("/")[0] else specimen
+            return unit(ip, cmd, key=key, **kwargs)
+
+        gate = A.gate_password(plan, runner)
+        assert gate.ok and "random root password set" in gate.detail
+        assert PLAN.mgmt_ip.split("/")[0] in gate.detail and "another unit" in gate.detail
+        assert not any(cmd == "passwd root" for _, cmd in stranger.calls)
+        assert specimen.calls[0][0] == link_local
+        entry = json.loads(credfile.read_text().splitlines()[0])
+        assert entry["mac"] == PLAN.mac, "recorded under the specimen's address"
 
     def test_tries_the_link_local_address_second_with_the_key(self) -> None:
         plan = A.AdoptPlan(**{**vars(PLAN), "iface": "enp2s0.1006", "key_path": "/k"})

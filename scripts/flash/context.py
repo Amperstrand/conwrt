@@ -150,6 +150,10 @@ class RecoveryContext:
     sha256_after: str = ""
     generated_password: str = ""
     password_set: bool = False
+    # The specimen the post-flash password rung may touch: --expect-mac, else
+    # the router MAC the flash works with. The rung sets no password on a unit
+    # that does not carry it (#1148).
+    expect_mac: str = ""
     keep_config: bool = False
     auth_type: str = ""
     wireguard_pubkey: str = ""

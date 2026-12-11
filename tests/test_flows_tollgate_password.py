@@ -223,6 +223,9 @@ case " $* " in
   *" -G "*) printf '%s\n' "$STUB_SSH_G"; exit 0 ;;
 esac
 case "$*" in
+  *"/sys/class/net/"*)
+    if [ -f "$STUB_STATE/addresses" ]; then cat "$STUB_STATE/addresses"; exit 0; fi
+    exit 1 ;;
   *"cat /etc/dropbear/authorized_keys"*)
     if [ -f "$STUB_STATE/authorized_keys" ]; then cat "$STUB_STATE/authorized_keys"; exit 0; fi
     exit 1 ;;
@@ -271,12 +274,15 @@ def _ensure_step_script():
     return render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version="24.10.7")
 
 
-def _run_ensure_step(tmp_path, *, shell="sh", unit_keys=_UNSET, shadow_len="0", key_mode=0o600,
-                     private_key=True, agent_keys=None, passwd_takes=True, probe_fails=False,
-                     creds=None, ssh_g=None, passwd_fails=False):
-    """Run a script holding ONLY the default password step against a stub unit.
+def _run_step_script(tmp_path, script, *, shell="sh", unit_keys=_UNSET, shadow_len="0",
+                     key_mode=0o600, private_key=True, agent_keys=None, passwd_takes=True,
+                     probe_fails=False, creds=None, ssh_g=None, passwd_fails=False,
+                     expect_mac=None, addresses=_UNSET):
+    """Run a script holding a password step against a stub unit.
 
-    `ssh_g` replaces the client configuration the step reads with `ssh -G`."""
+    `ssh_g` replaces the client configuration the step reads with `ssh -G`;
+    `expect_mac` sets CONWRT_EXPECT_MAC and `addresses` what the unit answers
+    to the hardware-address read (None: the read fails)."""
     import subprocess
     state = tmp_path / "unit"
     state.mkdir(exist_ok=True)
@@ -284,6 +290,8 @@ def _run_ensure_step(tmp_path, *, shell="sh", unit_keys=_UNSET, shadow_len="0", 
         (state / "len").write_text(shadow_len + "\n")
     if unit_keys is not _UNSET and unit_keys is not None:
         (state / "authorized_keys").write_text(unit_keys)
+    if addresses is not _UNSET and addresses is not None:
+        (state / "addresses").write_text(addresses)
     if not passwd_takes:
         (state / "passwd-no-effect").write_text("")
     if passwd_fails:
@@ -300,8 +308,8 @@ def _run_ensure_step(tmp_path, *, shell="sh", unit_keys=_UNSET, shadow_len="0", 
     for name, text in (("ssh", STUB_SSH), ("ssh-add", STUB_SSH_ADD)):
         (bin_ / name).write_text(text)
         (bin_ / name).chmod(0o755)
-    script = tmp_path / "step.sh"
-    script.write_text(_ensure_step_script())
+    step = tmp_path / "step.sh"
+    step.write_text(script)
     creds = creds or tmp_path / "creds" / "device-credentials.jsonl"
     env = {
         "PATH": f"{bin_}:{os.environ['PATH']}",
@@ -312,10 +320,21 @@ def _run_ensure_step(tmp_path, *, shell="sh", unit_keys=_UNSET, shadow_len="0", 
                            "identityagent /run/user/1000/agent\n",
         "CONWRT_CREDENTIALS_FILE": str(creds),
     }
+    if expect_mac is not None:
+        env["CONWRT_EXPECT_MAC"] = expect_mac
     if agent_keys is not None:
         env["SSH_AUTH_SOCK"] = "/run/user/1000/agent"
         env["STUB_AGENT_KEYS"] = agent_keys
-    return subprocess.run([shell, str(script)], env=env, capture_output=True, text=True, check=False)
+    return subprocess.run([shell, str(step)], env=env, capture_output=True, text=True, check=False)
+
+
+def _run_ensure_step(tmp_path, **why):
+    """The DEFAULT password step alone, against a stub unit."""
+    return _run_step_script(tmp_path, _ensure_step_script(), **why)
+
+
+def _calls(tmp_path) -> list[str]:
+    return (tmp_path / "unit" / "calls").read_text().splitlines()
 
 
 def _our_pub(key) -> str:
@@ -497,3 +516,112 @@ def test_default_step_runs_under_bash_too(tmp_path):
     proc = _run_ensure_step(tmp_path, unit_keys=ours, shell="bash")
     assert proc.returncode == 0, proc.stderr
     assert (tmp_path / "unit" / "len").read_text().strip() == "63"
+
+
+# --- the specimen gate (#1148 P2): a password only ever on THE unit ---------
+# `CONWRT_EXPECT_MAC=<the unit's address>` names the unit the step may set a
+# password on. The same variable the Python audit reads, the same rule: the
+# hardware addresses are read over the key path before anything is set, and a
+# unit that does not carry the address is left exactly as it is.
+
+SPECIMEN = "b4:2d:56:25:79:b1"
+STRANGER = "00:11:22:33:44:55\n00:11:22:33:44:56\n"
+
+
+def test_with_an_expected_address_the_step_records_it_and_sets_the_password(tmp_path):
+    ours = _our_pub(_throwaway_key(tmp_path))
+    creds = tmp_path / "creds.jsonl"
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, creds=creds, expect_mac=SPECIMEN,
+                            addresses=f"lo\n00:00:00:00:00:00\nbr-lan\n{SPECIMEN}\n")
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "unit" / "passwd-stdin").exists()
+    assert _records(creds)[0]["mac"] == SPECIMEN, "a verified address is worth recording"
+    calls = _calls(tmp_path)
+    read = next(i for i, c in enumerate(calls) if "/sys/class/net/" in c)
+    # the gate guards what the step SETS: read after the key proof (read-only
+    # dials), before the password — and over the same key path
+    assert read < next(i for i, c in enumerate(calls) if "passwd root" in c)
+    assert calls[read].startswith("root@192.0.2.7 for i in /sys/class/net/*; do cat"), calls[read]
+
+
+def test_the_expected_address_takes_the_dossier_notation(tmp_path):
+    ours = _our_pub(_throwaway_key(tmp_path))
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, expect_mac=SPECIMEN.upper().replace(":", "-"),
+                            addresses=f"{SPECIMEN}\n")
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+def test_a_unit_that_is_not_the_specimen_gets_nothing(tmp_path):
+    """Another unit holds the address (a shared bench): no password on it, no
+    record under ITS address — and the step stops, because the flow's next
+    steps are aimed at the specimen too."""
+    ours = _our_pub(_throwaway_key(tmp_path))
+    creds = tmp_path / "creds.jsonl"
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, creds=creds, expect_mac=SPECIMEN,
+                            addresses=STRANGER)
+    assert proc.returncode == 1
+    assert "wrong unit at 192.0.2.7" in proc.stderr and SPECIMEN in proc.stderr
+    assert "00:11:22:33:44:55" in proc.stderr, "the operator is shown what answered"
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+    assert not creds.exists()
+
+
+def test_an_expected_address_that_cannot_be_read_refuses(tmp_path):
+    ours = _our_pub(_throwaway_key(tmp_path))
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, expect_mac=SPECIMEN, addresses=None)
+    assert proc.returncode == 1
+    assert "could not read the hardware addresses on 192.0.2.7" in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+@pytest.mark.parametrize("bad", ["", "  ", "ap-lan4", "b4:2d:56"])
+def test_an_expected_address_that_is_not_a_mac_refuses(tmp_path, bad):
+    """The empty variable is the unset one (no gate). Anything else that is
+    not a MAC address — a name, half an address, even blanks — names no unit,
+    so nothing is set: the Python audit refuses the same values."""
+    ours = _our_pub(_throwaway_key(tmp_path))
+    proc = _run_ensure_step(tmp_path, unit_keys=ours, expect_mac=bad,
+                            addresses=f"{SPECIMEN}\n")
+    assert proc.returncode == (0 if bad == "" else 1), proc.stderr
+    if bad:
+        assert "is not a MAC address" in proc.stderr
+        assert not (tmp_path / "unit" / "passwd-stdin").exists()
+    else:
+        assert (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+def test_without_an_expected_address_nothing_is_read(tmp_path):
+    ours = _our_pub(_throwaway_key(tmp_path))
+    proc = _run_ensure_step(tmp_path, unit_keys=ours)
+    assert proc.returncode == 0, proc.stderr
+    assert not any("/sys/class/net/" in c for c in _calls(tmp_path))
+    assert _records(tmp_path / "creds" / "device-credentials.jsonl")[0]["mac"] == ""
+
+
+def test_a_unit_that_already_has_a_password_is_left_alone_whoever_it_is(tmp_path):
+    """The gate guards what the step SETS; a password that exists is never
+    touched, so the specimen is not even read."""
+    _throwaway_key(tmp_path)
+    proc = _run_ensure_step(tmp_path, shadow_len="63", expect_mac=SPECIMEN, addresses=None)
+    assert proc.returncode == 0, proc.stderr
+    assert "already set" in proc.stdout
+    assert not any("/sys/class/net/" in c for c in _calls(tmp_path))
+
+
+def test_the_explicit_password_step_refuses_a_stranger_too(tmp_path):
+    """The random-password add-on replaces whatever password the unit had:
+    on a unit that is not the specimen, that is the last thing it may do."""
+    _throwaway_key(tmp_path)
+    creds = tmp_path / "creds.jsonl"
+    proc = _run_step_script(tmp_path, _password_step_script(), shadow_len="63", creds=creds,
+                            expect_mac=SPECIMEN, addresses=STRANGER)
+    assert proc.returncode == 1
+    assert "wrong unit at 192.0.2.7" in proc.stderr
+    assert not (tmp_path / "unit" / "passwd-stdin").exists()
+    assert not creds.exists()
+    # the specimen itself: replaced, as asked
+    proc = _run_step_script(tmp_path, _password_step_script(), shadow_len="63", creds=creds,
+                            expect_mac=SPECIMEN, addresses=f"{SPECIMEN}\n")
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "unit" / "passwd-stdin").exists()
