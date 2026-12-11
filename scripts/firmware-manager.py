@@ -27,7 +27,7 @@ from model_loader import resolve_model_any as _resolve_registry_model
 from config import load_config as _load_config
 from flash.context import sha256_file
 from profile.builder import build_plan
-from profile.render import print_plan
+from profile.render import print_plan, without_root_password
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -420,19 +420,32 @@ uci commit system
             "plan": plan,
         }
         args.dry_run_summary = summary
+        # Never print the root password: not here, not in the request, not
+        # in the defaults script (the wizard's preview has done the same
+        # since it exists).
         print("ASU build request (dry run):")
-        print(json.dumps({
-            **build_request,
-            "defaults_lines": summary["defaults_lines"],
-            "version_source": summary["version_source"],
-        }, indent=2))
+        shown = {**build_request,
+                 "defaults_lines": summary["defaults_lines"],
+                 "version_source": summary["version_source"]}
+        if build_request.get("defaults"):
+            shown["defaults"] = without_root_password(build_request["defaults"])
+        print(json.dumps(shown, indent=2))
         if defaults_script:
             print()
             print("--- defaults script ---")
-            print(defaults_script)
-        print(f"\ncache_key={cache_key}")
+            print(without_root_password(defaults_script))
+        # The cache key is a hash over the defaults script. With a literal
+        # password in it the key is an offline guess oracle for that password,
+        # and the cached path contains the key: both are withheld.
+        literal_password = bool(password) and not getattr(args, "password_is_random", False)
+        if literal_password:
+            print("\ncache_key=<withheld: derived from the defaults script, which "
+                  "carries the password>")
+        else:
+            print(f"\ncache_key={cache_key}")
         if cached:
-            print(f"cached=yes — a verified build exists at {cached}; the live path "
+            where = Path(cached).name if literal_password else cached
+            print(f"cached=yes — a verified build exists at {where}; the live path "
                   "would NOT contact ASU")
         else:
             print("cached=no — the live path would POST this build to ASU")

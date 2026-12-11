@@ -1,7 +1,19 @@
 """Render ProfilePlan for display, ASU, or SSH."""
 from __future__ import annotations
 
+import re
+
 from profile.plan import ProfilePlan, StepKind
+
+_ROOT_PASSWORD_LINE = re.compile(r"^[^\n]*\|\s*passwd root\s*$", re.M)
+_WITHHELD = "printf '(root password withheld)' | passwd root"
+
+
+def without_root_password(script: str) -> str:
+    """``script`` the way it may be shown: the line that sets the root
+    password keeps its shape and loses the password. Base64 is not a
+    disguise — until 2026-12-11 the dry run printed it three times over."""
+    return _ROOT_PASSWORD_LINE.sub(_WITHHELD, script)
 
 
 def _apk_swap_branch(packages: list[str], remove: list[str]) -> str:
@@ -93,7 +105,7 @@ def print_plan(plan: ProfilePlan) -> None:
             n = len(step.firstboot_script.splitlines())
             print(f"       firstboot: {n} lines")
         if step.configure_script and step.include_in_post_install:
-            preview = step.configure_script.replace("\n", " ")[:120]
+            preview = without_root_password(step.configure_script).replace("\n", " ")[:120]
             print(f"       ssh: {preview}{'...' if len(step.configure_script) > 120 else ''}")
         if step.wifi_detect_band:
             print(f"       wifi: detect {step.wifi_detect_band} → {step.wifi_role}")
@@ -116,7 +128,7 @@ def ssh_steps_preview(plan: ProfilePlan) -> list[str]:
             lines.append(f"# {step.label}")
             for ln in step.configure_script.strip().splitlines():
                 if ln.strip() and not ln.strip().startswith("#"):
-                    lines.append(ln.strip())
+                    lines.append(without_root_password(ln.strip()))
         if step.wifi_detect_band:
             lines.append(f"# {step.label}: detect radio for {step.wifi_detect_band}")
     return lines

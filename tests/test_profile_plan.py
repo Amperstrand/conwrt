@@ -478,3 +478,22 @@ def test_build_plan_tofb_fragment_in_defaults_script() -> None:
     # so assert on the last BLOCK's content, not the literal suffix.)
     last_block = defaults.rstrip().rsplit("\n(", 1)[-1]
     assert "/etc/init.d/tofb enabled" in last_block
+
+
+@pytest.mark.parametrize("mode", ["post_install", "preview", "asu_build"])
+def test_the_plan_never_shows_the_root_password(capsys, mode) -> None:
+    """Base64 is not a disguise. The plan summary and the dry-run step list
+    printed the password line exactly as it runs on the unit."""
+    from profile import ssh_steps_preview
+
+    plan = build_plan(ConwrtConfig(), mode=mode, password="Fleet-Passw0rd-1")
+    print_plan(plan)
+    shown = capsys.readouterr().out + "\n".join(ssh_steps_preview(plan))
+
+    assert "Fleet-Passw0rd-1" not in shown
+    assert base64.b64encode(b"Fleet-Passw0rd-1").decode() not in shown
+    assert "root password withheld" in shown
+    # what runs on the unit is untouched
+    (step,) = [s for s in plan.steps if s.kind == StepKind.PASSWORD]
+    assert "Fleet-Passw0rd-1" not in step.configure_script  # base64 there, as it must be
+    assert base64.b64encode(b"Fleet-Passw0rd-1").decode() in step.configure_script
