@@ -286,16 +286,29 @@ class TestPinnedArtifacts:
 
 
 def _vm_ssh(vm, command, timeout=30):
-    r = subprocess.run(
-        ["ssh",
-         "-o", "StrictHostKeyChecking=no",
-         "-o", "UserKnownHostsFile=/dev/null",
-         "-o", "ConnectTimeout=5",
-         "-i", vm["key"],
-         "-p", str(vm["port"]),
-         f"root@{vm['host']}", command],
-        capture_output=True, text=True, timeout=timeout,
+    # A dial that lands in a dropbear or network restart is refused for a
+    # moment — the recipes restart both, and in a session that had already
+    # run `configure` a few times, one dial in ~25 met it. That is no answer
+    # about the unit, so it is asked again; what a command answered comes
+    # back as it came.
+    refused_in_transit = (
+        "Connection reset", "Connection refused", "Connection closed",
+        "Connection timed out", "kex_exchange_identification", "Operation timed out",
     )
+    for _ in range(6):
+        r = subprocess.run(
+            ["ssh",
+             "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null",
+             "-o", "ConnectTimeout=5",
+             "-i", vm["key"],
+             "-p", str(vm["port"]),
+             f"root@{vm['host']}", command],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        if not (r.returncode == 255 and any(mark in r.stderr for mark in refused_in_transit)):
+            return r
+        time.sleep(2)
     return r
 
 
