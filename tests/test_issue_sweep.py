@@ -1,0 +1,495 @@
+"""`scripts/issue_sweep.sh`, run for real against a throwaway repository.
+
+The sweep cuts a worktree per issue, stages the issue and its thread in
+`_issue/`, hands ONE agent unit the rendered prompt on stdin and records
+its last `RESULT` line in a ledger. An issue already in the ledger is
+skipped, so an interrupted sweep resumes where it stopped.
+
+Here the repository is a clone of a bare remote next to it, a fake `gh`
+answers from JSON files (the real `jq` renders the script's filters), a
+fake `sleep` logs instead of waiting, and a fake agent keeps what it was
+given instead of thinking. The ledger, the logs and the worktrees land
+under the test's own SWEEP_ROOT. Nothing here touches the network, the
+real repository or a real agent.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+SCRIPT = SCRIPTS / "issue_sweep.sh"
+TEMPLATE = ROOT / "prompts" / "issue-sweep-unit.md"
+# Not this project's: the sweep must take its repository from ISSUE_REPO.
+REPO = "example/project"
+
+pytestmark = pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed (the fake gh renders the script's jq filters with it)")
+
+# A fake `gh`: the issues and comment threads in FAKE_GH_DIR/issues.json and
+# comments.json, each answer rendered by the real jq. A file `failing` holds
+# the issue numbers the API refuses. Every invocation is logged.
+FAKE_GH = r'''#!/usr/bin/env python3
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+state = Path(os.environ["FAKE_GH_DIR"])
+args = sys.argv[1:]
+with (state / "calls.log").open("a") as log:
+    log.write("gh " + " ".join(args) + "\n")
+
+if args[0] != "api":
+    sys.exit(f"fake gh: unexpected command {args}")
+endpoint = args[1]
+expr = args[args.index("--jq") + 1]
+m = re.fullmatch(r"repos/[^/]+/[^/]+/issues/(\d+)(/comments)?", endpoint)
+if not m:
+    sys.exit(f"fake gh: unexpected endpoint {endpoint}")
+number, thread = m.group(1), m.group(2)
+failing = state / "failing"
+if failing.exists() and number in failing.read_text().split():
+    sys.exit(f"fake gh: API error on issue {number}")
+issues = json.loads((state / "issues.json").read_text())
+if number not in issues:
+    sys.exit(f"fake gh: issue {number} was not found")
+data = json.loads((state / "comments.json").read_text()).get(number, []) if thread else issues[number]
+r = subprocess.run(["jq", "-r", expr], input=json.dumps(data), text=True)
+sys.exit(r.returncode)
+'''
+
+# A fake agent: it keeps what it was given (stdin, the whole `_issue/`
+# directory, its own working directory) and answers from a file instead of
+# thinking. `$SWEEP_REPLIES/N.out` is printed, `N.hang` makes it run until
+# the sweep's timeout, `N.rc` is its exit status.
+FAKE_AGENT = r'''#!/usr/bin/env bash
+set -u
+ARGV="$*"
+N=''
+while [ $# -gt 0 ]; do
+    [ "$1" = --title ] && N="${2#sweep-}"
+    shift
+done
+echo "call title=sweep-$N cwd=$PWD argv=$ARGV" >> "$SWEEP_AGENT_LOG"
+mkdir -p "$SWEEP_CAPTURE/iss-$N"
+cat > "$SWEEP_CAPTURE/iss-$N/stdin.md"
+[ -d _issue ] && cp -r _issue "$SWEEP_CAPTURE/iss-$N/"
+[ -e "$SWEEP_REPLIES/$N.hang" ] && command -p sleep 60
+if [ -e "$SWEEP_REPLIES/$N.out" ]; then
+    cat "$SWEEP_REPLIES/$N.out"
+else
+    echo "RESULT issue=$N verdict=UNDETERMINED action=none closed=no"
+fi
+[ -e "$SWEEP_REPLIES/$N.rc" ] && exit "$(cat "$SWEEP_REPLIES/$N.rc")"
+exit 0
+'''
+
+ISSUES = {
+    "7": {
+        "number": 7, "title": "Wizard forgets the DNS setting after a reboot",
+        "user": {"login": "someone"}, "created_at": "2026-10-02T10:00:00Z", "labels": [{"name": "bug"}],
+        "body": "Steps:\n1. run the wizard\n2. reboot\n\nThe upstream DNS is back to the provider default.",
+    },
+    "8": {
+        # A deleted account: the API gives no user for it.
+        "number": 8, "title": "Signal graph is empty on the status page",
+        "user": None, "created_at": "2026-10-09T09:30:00Z", "labels": [],
+        "body": "The page loads, the graph stays empty.",
+    },
+    "9": {"number": 9, "title": "Third", "user": {"login": "whoever"}, "created_at": "2026-11-01T00:00:00Z",
+          "labels": [], "body": "Body of the third."},
+    "10": {"number": 10, "title": "Fourth", "user": {"login": "whoever"}, "created_at": "2026-11-02T00:00:00Z",
+           "labels": [], "body": "Body of the fourth."},
+}
+COMMENTS = {
+    "7": [{"user": {"login": "someone-else"}, "created_at": "2026-10-03T08:00:00Z", "body": "Still the case on the current build."}],
+    "8": [],
+}
+
+
+class Sweep:
+    """A throwaway repository with the tool in it, a fake GitHub, and a fake agent."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.bare = root / "remote.git"
+        self.hub = root / "hub"
+        self.state = root / "gh"
+        self.bin = root / "bin"
+        self.sweep_root = root / "sweep"
+        self.ledger_path = self.sweep_root / "sweep-ledger.jsonl"
+        self.replies = root / "replies"
+        self.env = {
+            **{k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")},
+            "PATH": f"{self.bin}:{os.environ.get('PATH', '')}",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_ALLOW_PROTOCOL": "file",  # the remote is a local path; nothing can leave
+            "SWEEP_ROOT": str(self.sweep_root),
+            "OPENCODE": str(self.bin / "opencode"),
+            "ISSUE_REPO": REPO,
+            "SWEEP_RATE_LIMIT_SLEEP": "7",
+            "FAKE_GH_DIR": str(self.state),
+            "SWEEP_AGENT_LOG": str(root / "agent.log"),
+            "SWEEP_CAPTURE": str(root / "captured"),
+            "SWEEP_REPLIES": str(self.replies),
+            "SWEEP_SLEEP_LOG": str(root / "sleep.log"),
+        }
+
+    def git(self, *args: str, cwd: Path | None = None) -> str:
+        r = subprocess.run(["git", *args], cwd=cwd or self.hub, env=self.env, capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, f"git {' '.join(args)}: {r.stderr}"
+        return r.stdout.strip()
+
+    def build(self) -> None:
+        self.bin.mkdir()
+        self.state.mkdir()
+        self.replies.mkdir()
+        for name, text in (("gh", FAKE_GH), ("opencode", FAKE_AGENT)):
+            fake = self.bin / name
+            fake.write_text(text)
+            fake.chmod(0o755)
+        sleep = self.bin / "sleep"
+        sleep.write_text('#!/usr/bin/env bash\necho "sleep $*" >> "$SWEEP_SLEEP_LOG"\n')
+        sleep.chmod(0o755)
+        (self.state / "issues.json").write_text(json.dumps(ISSUES))
+        (self.state / "comments.json").write_text(json.dumps(COMMENTS))
+        self.git("init", "-q", "--bare", "-b", "master", str(self.bare), cwd=self.root)
+        self.git("clone", "-q", str(self.bare), str(self.hub), cwd=self.root)
+        self.git("config", "user.name", "sweep tests")
+        self.git("config", "user.email", "sweep@example.invalid")
+        # The tool as the worktrees will see it: the script and its prompt, on master.
+        (self.hub / "scripts").mkdir()
+        shutil.copy(SCRIPT, self.hub / "scripts" / SCRIPT.name)
+        (self.hub / "prompts").mkdir()
+        shutil.copy(TEMPLATE, self.hub / "prompts" / TEMPLATE.name)
+        (self.hub / "README").write_text("the repository\n")
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "the repository, with the sweep in it")
+        self.git("push", "-q", "origin", "master")
+
+    def run(self, issues: list[int] | None, conc: str = "1", max_units: int | None = None, **overrides) -> subprocess.CompletedProcess[str]:
+        """The sweep over a list file of `issues` (None: no list file at all)."""
+        args: list[str] = []
+        if issues is not None:
+            lst = self.root / "list.txt"
+            lst.write_text("".join(f"{n}\n" for n in issues))
+            args.append(str(lst))
+        else:
+            args.append(str(self.root / "no-such-list"))
+        args.append(conc)
+        if max_units is not None:
+            args.append(str(max_units))
+        env = {k: v for k, v in {**self.env, **overrides}.items() if v is not None}
+        script = self.hub / "scripts" / SCRIPT.name
+        assert script.exists(), "the copy in the throwaway repository, never the real script"
+        return subprocess.run(["bash", str(script), *args], cwd=self.hub, env=env, capture_output=True, text=True, timeout=120)
+
+    def reply(self, n: int, text: str) -> None:
+        (self.replies / f"{n}.out").write_text(text)
+
+    def hang(self, n: int) -> None:
+        (self.replies / f"{n}.hang").write_text("")
+
+    def ledger(self) -> list[dict]:
+        """Every row, parsed: a row that is not JSON fails the test here."""
+        if not self.ledger_path.exists():
+            return []
+        return [json.loads(line) for line in self.ledger_path.read_text().splitlines() if line.strip()]
+
+    def row(self, n: int) -> dict:
+        rows = [row for row in self.ledger() if row.get("issue") == n]
+        assert len(rows) == 1, f"exactly one ledger row for {n}, got {rows}"
+        return rows[0]
+
+    def titles(self) -> list[str]:
+        """The units that ran, in the order they started."""
+        log = self.root / "agent.log"
+        calls = re.findall(r"call title=(\S+) cwd=(\S+)", log.read_text()) if log.exists() else []
+        for title, cwd in calls:
+            assert cwd == str(self.sweep_root / "worktrees" / f"issue-{title.removeprefix('sweep-')}"), calls
+        return [title for title, _ in calls]
+
+    def gh_calls(self, pattern: str) -> list[str]:
+        log = self.state / "calls.log"
+        return [line for line in log.read_text().splitlines() if re.search(pattern, line)] if log.exists() else []
+
+    def captured(self, n: int) -> dict[str, str]:
+        folder = self.root / "captured" / f"iss-{n}"
+        return {str(p.relative_to(folder)): p.read_text() for p in folder.rglob("*") if p.is_file()}
+
+    def git_worktrees(self) -> list[str]:
+        return [l.removeprefix("worktree ") for l in self.git("worktree", "list", "--porcelain").splitlines() if l.startswith("worktree ")]
+
+    def assert_no_worktree_left(self) -> None:
+        parent = self.sweep_root / "worktrees"
+        assert [p.name for p in parent.iterdir()] == [], "every per-issue worktree is removed"
+        assert self.git_worktrees() == [str(self.hub)], "git knows none either"
+
+
+@pytest.fixture()
+def sweep(tmp_path):
+    s = Sweep(tmp_path)
+    s.build()
+    return s
+
+
+def test_runs_one_unit_per_issue_with_the_prompt_rendered_for_it(sweep):
+    """The round trip the rest of the tests stand on, two issues at a time."""
+    s = sweep
+    result7 = "RESULT issue=7 verdict=OPEN-WITH-NEXT-STEP action=none closed=no"
+    s.reply(7, f"Read the thread and the wizard code.\n{result7}\n")
+    # A first verdict that the unit revised: the last RESULT line is the one.
+    s.reply(8, "A first verdict, revised below.\nRESULT issue=8 verdict=UNDETERMINED action=none closed=no\n"
+               "  RESULT issue=8 verdict=LANDED action=none closed=yes\n")
+    r = s.run([7, 8], conc="2")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "SWEEP_DONE" in r.stdout and "2 ledger lines" in r.stdout
+    assert re.search(r"^\s+1 LANDED$", r.stdout, re.M) and re.search(r"^\s+1 OPEN-WITH-NEXT-STEP$", r.stdout, re.M)
+    assert sorted(s.titles()) == ["sweep-7", "sweep-8"]
+
+    assert s.row(7) == {"ts": s.row(7)["ts"], "issue": 7, "verdict": "OPEN-WITH-NEXT-STEP", "raw": result7}
+    assert s.row(8) == {"ts": s.row(8)["ts"], "issue": 8, "verdict": "LANDED",
+                        "raw": "RESULT issue=8 verdict=LANDED action=none closed=yes"}
+
+    # What the unit of issue 7 was given, inside its worktree.
+    got = s.captured(7)
+    assert got["stdin.md"] == TEMPLATE.read_text().replace("__ISSUE__", "7").replace("__REPO__", REPO)
+    assert "__ISSUE__" not in got["stdin.md"] and "__REPO__" not in got["stdin.md"]
+    issue = ISSUES["7"]
+    assert got["_issue/prompt.md"] == got["stdin.md"]
+    assert got["_issue/body.md"] == (
+        f"# #7: {issue['title']}\n\n"
+        f"author: someone | created: {issue['created_at']} | labels: bug\n\n"
+        f"{issue['body']}\n"
+    )
+    assert got["_issue/comments.md"] == f"---\ncomment by someone-else at 2026-10-03T08:00:00Z:\n{COMMENTS['7'][0]['body']}\n\n"
+    # An issue whose author is gone is staged with a name, not lost.
+    assert "author: unknown" in s.captured(8)["_issue/body.md"]
+
+    # What was asked of GitHub: the repository from ISSUE_REPO, the issue
+    # before its thread, and nothing else.
+    for n in (7, 8):
+        assert [c.split(" --jq")[0] for c in s.gh_calls(rf"/issues/{n}(/comments)?( |$)")] == [
+            f"gh api repos/{REPO}/issues/{n}",
+            f"gh api repos/{REPO}/issues/{n}/comments --paginate",
+        ]
+    assert len(s.gh_calls("")) == 4
+    assert all(f"repos/{REPO}/" in c for c in s.gh_calls(""))
+
+    log = (s.sweep_root / "logs" / "iss-7.log").read_text()
+    assert result7 in log and log.rstrip().endswith("LANE_EXIT=0")
+    assert (s.hub / ".git" / "info" / "exclude").read_text().splitlines()[-1] == "_issue/"
+    s.assert_no_worktree_left()
+
+
+def test_skips_an_issue_the_ledger_already_has(sweep):
+    """Resume is the ledger: an issue with a row is neither staged nor run,
+    and its row is left as it was (here in the older shape, verdict in raw)."""
+    s = sweep
+    old = '{"ts":"2026-12-11T13:41:23Z", "issue": 7, "raw": "RESULT issue=7 verdict=NEEDS-OWNER action=none closed=no"}\n'
+    s.ledger_path.parent.mkdir()
+    s.ledger_path.write_text(old)
+    r = s.run([7, 8])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert s.titles() == ["sweep-8"]
+    assert s.gh_calls(r"/issues/7(/comments)?( |$)") == []
+    assert s.ledger_path.read_text().startswith(old)
+    assert [row["issue"] for row in s.ledger()] == [7, 8]
+    s.assert_no_worktree_left()
+
+
+def test_records_failed_when_the_unit_prints_no_result_line(sweep):
+    """A unit that worked but never said RESULT is a FAILED row with why,
+    not silence and not a guess."""
+    s = sweep
+    s.reply(7, "I looked at the issue and at the wizard code.\n")
+    r = s.run([7])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert s.row(7) == {"ts": s.row(7)["ts"], "issue": 7, "verdict": "FAILED", "why": "no RESULT line", "lane_exit": "LANE_EXIT=0"}
+    assert re.search(r"^\s+1 FAILED$", r.stdout, re.M)
+    s.assert_no_worktree_left()
+
+
+def test_a_result_line_with_quotes_stays_one_valid_json_row(sweep):
+    """An agent may put anything on its RESULT line. The ledger is JSONL:
+    the row must still parse, quotes and backslashes cost it their shape."""
+    s = sweep
+    s.reply(7, 'RESULT issue=7 verdict=NEEDS-OWNER action=none closed=no "which rig? \\\n')
+    r = s.run([7])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert s.row(7) == {
+        "ts": s.row(7)["ts"], "issue": 7, "verdict": "NEEDS-OWNER",
+        "raw": "RESULT issue=7 verdict=NEEDS-OWNER action=none closed=no 'which rig? /",
+    }
+    assert len(s.ledger_path.read_text().splitlines()) == 1
+    s.assert_no_worktree_left()
+
+
+def test_a_malformed_result_line_is_not_passed_off_as_a_verdict(sweep):
+    """RESULT without a verdict word is recorded as UNKNOWN, next to the raw
+    line, where the closing tally shows it."""
+    s = sweep
+    s.reply(7, "RESULT issue=7 done, probably\n")
+    r = s.run([7])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert s.row(7)["verdict"] == "UNKNOWN" and s.row(7)["raw"] == "RESULT issue=7 done, probably"
+    assert re.search(r"^\s+1 UNKNOWN$", r.stdout, re.M)
+
+
+def test_removes_the_worktree_when_the_unit_times_out(sweep):
+    s = sweep
+    s.hang(7)
+    r = s.run([7], SWEEP_UNIT_TIMEOUT="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert s.row(7)["verdict"] == "FAILED"
+    assert s.row(7)["lane_exit"] == "LANE_EXIT=124"
+    assert (s.sweep_root / "logs" / "iss-7.log").read_text().rstrip().endswith("LANE_EXIT=124")
+    s.assert_no_worktree_left()
+
+
+def test_removes_the_worktree_when_the_unit_crashes(sweep):
+    s = sweep
+    (s.replies / "7.rc").write_text("3")
+    r = s.run([7])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert s.row(7)["verdict"] == "UNDETERMINED", "a RESULT line is recorded even after a bad exit"
+    assert "raw" in s.row(7)
+    s.assert_no_worktree_left()
+
+
+def test_stops_the_sweep_on_a_usage_limit(sweep):
+    """A usage limit ends the sweep: the units still queued never start, and
+    the same command resumes later from the ledger."""
+    s = sweep
+    s.reply(7, "Usage limit reached. Wait for the quota.\n")
+    r = s.run([7, 8, 9])
+    assert r.returncode == 99, r.stdout + r.stderr
+    assert "SWEEP_STOPPED" in r.stdout and "SWEEP_DONE" not in r.stdout
+    assert "SWEEP_USAGE_LIMIT after #7" in r.stdout
+    assert s.titles() == ["sweep-7"]
+    assert [row["issue"] for row in s.ledger()] == [7]
+    assert s.row(7)["verdict"] == "FAILED" and s.row(7)["why"] == "Usage limit reached"
+    assert not (s.sweep_root / "stop").exists()
+    s.assert_no_worktree_left()
+
+
+def test_backs_off_after_a_rate_limit_and_goes_on(sweep):
+    s = sweep
+    s.reply(7, "Rate limit reached for requests. Waiting.\nRESULT issue=7 verdict=UNDETERMINED action=none closed=no\n")
+    r = s.run([7, 8])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "SWEEP_BACKOFF after #7: rate limit, sleeping 7s" in r.stdout
+    assert (s.root / "sleep.log").read_text().splitlines() == ["sleep 7"]
+    assert s.row(7)["verdict"] == "UNDETERMINED", "the RESULT line it did print is the record"
+    assert s.titles() == ["sweep-7", "sweep-8"]
+
+
+def test_no_unit_runs_blind_when_the_issue_cannot_be_read(sweep):
+    """gh refusing the issue is a FAILED row. An agent told to triage an
+    empty page might close anything."""
+    s = sweep
+    (s.state / "failing").write_text("8\n")
+    r = s.run([7, 8])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert s.row(8) == {"ts": s.row(8)["ts"], "issue": 8, "verdict": "FAILED", "why": "stage: gh api failed"}
+    assert s.titles() == ["sweep-7"]
+    assert s.gh_calls(r"/issues/8/comments") == []
+    s.assert_no_worktree_left()
+
+
+def test_max_units_bounds_the_list_and_only_digit_lines_count(sweep):
+    s = sweep
+    lst = s.root / "list.txt"
+    lst.write_text("7\n# 8 comes next\n\n8\n9\n10\n")
+    r = subprocess.run(["bash", str(s.hub / "scripts" / SCRIPT.name), str(lst), "1", "3"], cwd=s.hub, env=s.env,
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert s.titles() == ["sweep-7", "sweep-8", "sweep-9"]
+    assert [row["issue"] for row in s.ledger()] == [7, 8, 9]
+
+
+@pytest.mark.parametrize("args, overrides, message", [
+    ([], {}, "SWEEP_ABORT usage:"),
+    (["/no/such/list"], {}, "SWEEP_ABORT usage:"),
+    (["LIST", "0"], {}, "SWEEP_ABORT concurrency must be a positive number"),
+    (["LIST", "1", "x"], {}, "SWEEP_ABORT max-units must be a number"),
+    (["LIST"], {"TEMPLATE": "/no/such/template.md"}, "SWEEP_ABORT no template"),
+    (["LIST"], {"OPENCODE": "/no/such/agent"}, "SWEEP_ABORT agent not found"),
+    (["LIST"], {"REPO_CHECKOUT": "/no/such/checkout"}, "SWEEP_ABORT fetch failed"),
+], ids=["no-args", "no-list", "concurrency", "max-units", "template", "agent", "checkout"])
+def test_bad_setup_is_refused_before_any_unit_runs(sweep, args, overrides, message):
+    s = sweep
+    (s.root / "list.txt").write_text("7\n")
+    argv = [str(s.root / "list.txt") if a == "LIST" else a for a in args]
+    env = {k: v for k, v in {**s.env, **overrides}.items() if v is not None}
+    r = subprocess.run(["bash", str(s.hub / "scripts" / SCRIPT.name), *argv], cwd=s.hub, env=env, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert message in r.stderr, r.stderr
+    assert s.titles() == [] and s.ledger() == []
+
+
+def test_defaults_hold_no_path_of_one_machine(sweep):
+    """The sweep is run from other machines too: no default may name a home
+    directory, and the root follows TMPDIR when SWEEP_ROOT is not set."""
+    s = sweep
+    source = SCRIPT.read_text()
+    for path in ("/root", "/home/", "/Users/"):
+        assert path not in source, path
+    r = s.run([7], SWEEP_ROOT=None, TMPDIR=str(s.root / "tmp"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (s.root / "tmp" / "conwrt-issue-sweep" / "sweep-ledger.jsonl").is_file()
+
+
+def test_the_script_parses():
+    assert subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True).returncode == 0
+
+
+# ---- the prompt the units run -------------------------------------------------
+
+VERDICTS = {"LANDED", "SUPERSEDED", "STALE-INVALID", "OPEN-WITH-NEXT-STEP", "NEEDS-OWNER", "UNDETERMINED", "ALREADY-CLOSED"}
+
+
+def test_prompt_contract_lists_every_verdict_once():
+    text = TEMPLATE.read_text()
+    contract = [line for line in text.splitlines() if line.startswith("RESULT issue=")]
+    assert len(contract) == 1
+    offered = re.search(r"verdict=<([^>]+)>", contract[0]).group(1).split("|")
+    assert len(offered) == len(VERDICTS) and set(offered) == VERDICTS
+    assert re.fullmatch(r"RESULT issue=__ISSUE__ verdict=<[^>]+> action=<[^>]+> closed=<yes\|no>", contract[0])
+
+
+def test_prompt_is_rendered_per_issue_and_keeps_its_safety_rules():
+    text = TEMPLATE.read_text()
+    assert re.search(r"Issue\s+number: __ISSUE__", text), "the prompt names the issue it was rendered for"
+    assert text.count("__REPO__") >= 5, "every gh call in the prompt names the repository"
+    assert "Amperstrand/conwrt" not in text, "the repository is a placeholder, rendered by the sweep"
+    for rule in (
+        "Never close an issue on its age alone",
+        "Never close an issue whose ask you could not",
+        "No hardware, no ssh",
+        "No IP addresses, MAC addresses",
+        "secrets in anything you post",
+        "Close only when the read-back prints",
+    ):
+        assert rule in text, rule
+
+
+def test_prompt_holds_no_address_or_secret_itself():
+    text = TEMPLATE.read_text()
+    assert not re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", text), "an IPv4 address in the prompt"
+    assert not re.search(r"\b(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}\b", text), "a MAC address in the prompt"
+
+
+def test_prompt_is_in_the_index():
+    assert "(issue-sweep-unit.md)" in (ROOT / "prompts" / "INDEX.md").read_text()

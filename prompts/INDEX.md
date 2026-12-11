@@ -55,6 +55,12 @@ lesson to the matching CONTEXT file rather than forking the prompt.
 | nr7101-batch-flash | batch flash + inventory + burn-in of multiple units |
 | recovery-01-flash-via-rig | token-lean recovery flashing through the bench rig |
 
+## Issue triage
+
+| Prompt | Use when |
+|---|---|
+| [issue-sweep-unit](issue-sweep-unit.md) | one bounded unit per issue in a ledger-driven sweep: a verdict with evidence (merged PR or commit), never a close on age; the driver is `scripts/issue_sweep.sh` |
+
 (If a new prompt is added, add its row here and its transferable lessons
 to a CONTEXT file — the INDEX is the catalog, the CONTEXT files are the
 memory.)
