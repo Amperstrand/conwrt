@@ -37,6 +37,31 @@ class TestDdnsOps:
     def test_default_params(self):
         assert render_shell(_build_ddns_ops(DEFAULT_PARAMS)) == EXPECTED_DEFAULT
 
+    def test_ipv6_selects_aaaa_path(self):
+        rendered = render_shell(_build_ddns_ops(dict(DEFAULT_PARAMS, ip_version="ipv6")))
+        assert "ddns.myddns.force_ipversion='2'" in rendered
+        assert "ddns.myddns.ip_source='network'" in rendered
+        assert "ddns.myddns.ip_network='wan6'" in rendered
+        assert "service_name='cloudflare.com/v4'" in rendered
+
+    def test_ipv6_custom_network(self):
+        rendered = render_shell(_build_ddns_ops(dict(
+            DEFAULT_PARAMS, ip_version="ipv6", ip_network="wan6b",
+        )))
+        assert "ddns.myddns.ip_network='wan6b'" in rendered
+
+    def test_ipv4_direct_second_wan(self):
+        rendered = render_shell(_build_ddns_ops(dict(
+            DEFAULT_PARAMS, ip_network="wan2",
+        )))
+        assert "ddns.myddns.ip_source='network'" in rendered
+        assert "ddns.myddns.ip_network='wan2'" in rendered
+        assert "force_ipversion" not in rendered
+
+    def test_invalid_ip_version_rejected(self):
+        with pytest.raises(ValueError):
+            _build_ddns_ops(dict(DEFAULT_PARAMS, ip_version="ipx"))
+
     def test_custom_provider_takes_update_url(self):
         rendered = render_shell(_build_ddns_ops({
             "provider": "custom", "domain": "a.io", "username": "u",
