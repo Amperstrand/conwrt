@@ -1,0 +1,13 @@
+---
+# Role entry point. Ansible runs tasks/main.yml, so this file must exist and must
+# include the other phases — a role whose preflight lives in an unreferenced file
+# simply never runs it.
+
+- name: Import the preflight invariants
+  ansible.builtin.include_tasks: preflight.yml
+
+- name: Apply the phone uplink
+  ansible.builtin.include_tasks: converge.yml
+
+- name: Verify what the converge claims
+  ansible.builtin.include_tasks: verify.yml

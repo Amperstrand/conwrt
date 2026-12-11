@@ -2,7 +2,7 @@ SHELL := /bin/bash
 SCRIPTS_DIR := scripts
 SCHEMAS_DIR := schemas
 
-.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests
+.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE ?= detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests phone-uplink-tests phone-uplink-check
 
 help: ## Show this help
 	@echo "Usage: make [target] [ARGS='...']"
@@ -441,6 +441,14 @@ failover-verify: ## NR7101: both-directions fault-injection gate (needs two heal
 failover-tests: ## NR7101: hardware-free tests for the failover role
 	@python3 -m pytest tests/test_nr7101_failover_role.py -q
 ## Usage: make failover-tests
+
+phone-uplink-tests: ## NR7101: hardware-free tests for the phone-hotspot uplink role
+	@python3 -m pytest tests/test_nr7101_phone_uplink_role.py -q
+## Usage: make phone-uplink-tests
+
+phone-uplink-check: ## NR7101: syntax-check the phone-uplink playbook (no unit touched)
+	@ansible-playbook -i 'localhost,' ansible/playbooks/nr7101-phone-uplink.yml --syntax-check
+## Usage: make phone-uplink-check
 
 # ---- NR7101 bootstrap (from scratch, one command) -------------------------
 #

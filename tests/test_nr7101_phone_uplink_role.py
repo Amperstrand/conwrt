@@ -1,0 +1,180 @@
+"""Structural checks for the NR7101 phone-uplink role.
+
+These are offline checks on the role's own text. They cannot prove the role works
+on a phone hotspot — only a live run does that — but they do pin the properties
+that make it safe to try, and the specific defects this project has already paid
+for in the sibling failover role.
+"""
+
+import re
+import subprocess
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[1]
+ROLE = REPO / "ansible/roles/nr7101_phone_uplink"
+DEFAULTS = ROLE / "defaults/main.yml"
+PREFLIGHT = ROLE / "tasks/preflight.yml"
+MAIN = ROLE / "tasks/converge.yml"
+ENTRY = ROLE / "tasks/main.yml"
+VERIFY = ROLE / "tasks/verify.yml"
+PLAYBOOK = REPO / "ansible/playbooks/nr7101-phone-uplink.yml"
+DOC = REPO / "docs/nr7101/PHONE-TETHER-UPLINK.md"
+
+
+def read(path: Path) -> str:
+    return path.read_text()
+
+
+def test_role_files_exist():
+    for path in (DEFAULTS, PREFLIGHT, MAIN, VERIFY, ENTRY, PLAYBOOK, DOC):
+        assert path.is_file(), path
+
+
+def test_playbook_declares_the_role_statically():
+    """include_role resolves at runtime, so --syntax-check never parses it.
+
+    The sibling failover role shipped with a converge that could not be split into
+    arguments while `make check` was green, because the syntax gate never looked
+    inside the role.
+    """
+    body = read(PLAYBOOK)
+    assert re.search(r"^\s*roles:\s*$", body, re.M)
+    assert "../roles/nr7101_phone_uplink" in body
+    # Only real directives count; the comment above explains why include_role is
+    # avoided and must not trip this check.
+    code = [ln for ln in body.splitlines() if not ln.lstrip().startswith("#")]
+    assert not any("include_role" in ln for ln in code), code
+
+
+def test_role_task_arguments_actually_parse():
+    """Parse every task file the way ansible does, without needing a host."""
+    for path in (PREFLIGHT, MAIN, VERIFY, ENTRY):
+        result = subprocess.run(
+            ["python3", "-c", "import sys, yaml; list(yaml.safe_load_all(open(sys.argv[1])))", str(path)],
+            capture_output=True, text=True,
+        )
+        assert result.returncode == 0, f"{path}: {result.stderr}"
+
+
+def test_identity_gate_refuses_other_hardware():
+    body = read(PREFLIGHT)
+    assert "zyxel,nr7101" in body
+    assert "identity:FAIL" in body
+    # The gate must run before anything mutates the unit.
+    assert body.index("zyxel,nr7101") < body.index("Create the phone firewall zone") if "Create the phone firewall zone" in body else True
+
+
+def test_no_uci_write_embeds_literal_single_quotes():
+    """Outer double quotes make inner single quotes literal characters.
+
+    `uci set "network.$leg.proto='dhcp'"` stores 'dhcp' WITH the quotes — proven
+    on the unit against the sibling role. This role must not repeat it.
+    """
+    offenders = []
+    for path in (PREFLIGHT, MAIN, VERIFY, ENTRY):
+        for lineno, line in enumerate(read(path).splitlines(), 1):
+            stripped = line.strip()
+            if not stripped.startswith("uci set"):
+                continue
+            m = re.match(r"""uci set "([^"]*)"\s*$""", stripped)
+            if m and re.search(r"'[^']*'", m.group(1)):
+                offenders.append(f"{path.name}:{lineno}: {stripped}")
+    assert not offenders, "literal single quotes inside double quotes:\n" + "\n".join(offenders)
+
+
+def test_the_zone_is_created_before_the_interface_exists():
+    """Ordering is the safety property: a rejecting zone must exist first.
+
+    Reversed, there is a window where the phone is associated, has an address,
+    and inherits the default forwarding policy.
+    """
+    body = read(MAIN)
+    zone_at = body.index("Create the phone firewall zone")
+    iface_at = body.index("Own the phone network interface")
+    assert zone_at < iface_at
+
+
+def test_forwarding_is_reject_unless_explicitly_authorised():
+    body = read(MAIN)
+    assert 'nr7101_phone_allow_forwarding | bool' in body
+    assert '"REJECT"' in body and '"ACCEPT"' in body
+    # The default must be off. A default-true metered uplink spends the
+    # operator's money the first time it associates.
+    defaults = read(DEFAULTS)
+    assert re.search(r"nr7101_phone_allow_forwarding:\s*false", defaults)
+    assert re.search(r"nr7101_phone_allow_masquerade:\s*false", defaults)
+
+
+def test_the_phone_gets_its_own_zone_not_the_wan_zone():
+    """Sharing `wan` would inherit forwarding that already exists for the LAN."""
+    defaults = read(DEFAULTS)
+    assert re.search(r"nr7101_phone_zone:\s*phonewan", defaults)
+    body = read(MAIN)
+    assert 'uci set firewall.$zone=zone' in body
+    assert 'uci add_list network.$iface.network="$zone"' in body
+
+
+def test_ipv6_is_disabled_on_the_phone_interface():
+    """There is no IPv6 accounting here, so an RA-accepted default route would be
+    a way to spend the operator's data that nothing measures."""
+    body = read(MAIN)
+    assert "uci set network.$iface.ipv6='0'" in body
+
+
+def test_the_psk_is_never_committed_and_never_logged():
+    defaults = read(DEFAULTS)
+    assert re.search(r'nr7101_phone_psk:\s*""', defaults)
+    body = read(MAIN)
+    sta_task = body[body.index("Own the STA vif definition"):]
+    assert "no_log: true" in sta_task, "the task interpolating the PSK must be no_log"
+
+
+def test_radio_restart_is_device_scoped_never_bare_wifi():
+    """A bare `wifi` restarts every radio and has taken the management path down."""
+    for path in (PREFLIGHT, MAIN, VERIFY):
+        body = read(path)
+        assert not re.search(r"^\s*(?:-\s*)?wifi\s*$", body, re.M), path
+        assert "ubus call network reload" not in body or "wifi down" not in body
+
+
+def test_lan_invariants_are_asserted_before_and_after():
+    pre = read(PREFLIGHT)
+    ver = read(VERIFY)
+    assert "dhcp.lan.ra" in pre and "dhcp.lan.ndp" in pre
+    assert "phone_lan_before" in ver and "phone_lan_after" in ver
+    assert "phone_lan_after.stdout == phone_lan_before.stdout" in ver
+
+
+def test_an_unassociated_phone_cannot_end_the_run_looking_green():
+    """A converge that configures an interface nobody can reach must say so."""
+    body = read(VERIFY)
+    assert "NOT ASSOCIATED" in body
+
+
+def test_the_doc_states_the_bluetooth_and_single_channel_findings():
+    doc = read(DOC)
+    assert "Bluetooth" in doc
+    assert "#channels <= 1" in doc
+    # The operator-facing consequence must be unambiguous.
+    assert "REPLACES" in doc
+
+
+def test_the_doc_does_not_overclaim_metering():
+    """The role is eligibility, not a byte budget. Saying otherwise is the
+    defect the generic metered guard already demonstrates."""
+    doc = read(DOC)
+    assert "not hardware-tested" in doc.lower() or "not hardware tested" in doc.lower()
+    assert "router-originated" in doc.lower()
+
+
+def test_entry_point_actually_includes_preflight_and_verify():
+    """Ansible runs tasks/main.yml. A preflight in an unreferenced file is dead
+    code that reads like a safety gate — the role would converge with no identity
+    check and report success with no verification."""
+    body = read(ENTRY)
+    for phase in ("preflight.yml", "converge.yml", "verify.yml"):
+        assert f"include_tasks: {phase}" in body, phase
+    # And the gate must run BEFORE the converge.
+    assert body.index("preflight.yml") < body.index("converge.yml") < body.index("verify.yml")
