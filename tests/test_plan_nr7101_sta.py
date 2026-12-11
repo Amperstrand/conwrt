@@ -349,5 +349,54 @@ class TestAssociatedButInvisible(unittest.TestCase):
         self.assertTrue(any("not in the scan" in p for p in r["problems"]))
 
 
+class TestLiveStateBeatsLog(unittest.TestCase):
+    """A CONNECTED line in the log is history; `iw link` is state.
+
+    Measured 2026-12-11 on the bench unit: the log's last CTRL-EVENT-CONNECTED
+    was at 20:25, while `iw dev phy0-sta0 link` said "Not connected" and the
+    interface held no IPv4 address. A log-only verdict reported ASSOCIATED for a
+    link that did not exist — the exact false-negative class that makes an
+    operator stop trusting a diagnosis tool.
+    """
+
+    LOG = ("phy0-sta0: Trying to authenticate with 0e:f2:86:b8:c6:c5 "
+           "(SSID='hermes-lan-phone' freq=2442 MHz)\n"
+           "phy0-sta0: CTRL-EVENT-CONNECTED - Connection to 0e:f2:86:b8:c6:c5 "
+           "completed")
+
+    NOT_CONNECTED = "Not connected.\n"
+    CONNECTED = ("Connected to 0e:f2:86:b8:c6:c5 (on phy0-sta0)\n"
+                 "\tSSID: hermes-lan-phone\n\tfreq: 2442.0\n")
+
+    def test_stale_connected_line_does_not_claim_associated(self):
+        r = sta.analyse("", self.LOG, "hermes-lan-phone", link_text=self.NOT_CONNECTED)
+        self.assertNotEqual(r["class"], "ASSOCIATED")
+        self.assertFalse(r["clean"])
+
+    def test_stale_case_is_explained(self):
+        r = sta.analyse("", self.LOG, "hermes-lan-phone", link_text=self.NOT_CONNECTED)
+        joined = " ".join(r["notes"])
+        self.assertIn("history, not state", joined)
+
+    def test_live_link_confirms_associated(self):
+        r = sta.analyse("", self.LOG, "hermes-lan-phone", link_text=self.CONNECTED)
+        self.assertEqual(r["class"], "ASSOCIATED")
+        self.assertTrue(r["clean"])
+
+    def test_live_link_outranks_a_silent_log(self):
+        # No log evidence at all, but the interface IS connected.
+        r = sta.analyse("", "nothing here", "hermes-lan-phone", link_text=self.CONNECTED)
+        self.assertEqual(r["class"], "ASSOCIATED")
+
+    def test_empty_link_read_falls_back_to_log(self):
+        # An unreadable link is not evidence of absence; the log still counts.
+        r = sta.analyse("", self.LOG, "hermes-lan-phone", link_text="")
+        self.assertEqual(r["class"], "ASSOCIATED")
+
+    def test_no_link_argument_keeps_old_behaviour(self):
+        r = sta.analyse("", self.LOG, "hermes-lan-phone")
+        self.assertEqual(r["class"], "ASSOCIATED")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
