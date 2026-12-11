@@ -1,0 +1,285 @@
+---
+# Both-directions fault-injection gate.
+#
+# A gate that cannot go red is not evidence. This takes the leg the daemon
+# currently trusts OUT of service, requires the selection to move to another
+# eligible leg, and requires REAL forwarded packets to follow it — then restores
+# the leg and requires the move back with internet working again.
+#
+# WHAT "MOVED" IS MEASURED AS
+#
+#   selection  — `nr7101-failover --status` says the other leg is selected
+#   policy     — the live pbr policy names it AND the marked route for the probe
+#                target egresses its device (uci alone is not a ruleset; a table
+#                with no default is exactly conwrt#1082)
+#   packets    — a per-leg forward counter (inet nr7101_failover) moves by the
+#                number of packets a real LAN client sent
+#
+# This unit can only close the internet half in ONE direction: the cellular line
+# answers its own gateway and refuses 1.1.1.1 at the carrier (bundle spent,
+# measured). The gate therefore requires the far leg to be REACHABLE (steerable)
+# and reports internet separately instead of averaging the two into a green.
+#
+# CONSENT: failing over to the metered leg spends money on a paid line. N3
+# forbids that as a silent default, so the gate refuses to run unless
+# nr7101_failover_allow_metered_lan is true for this run. The forward counters
+# report exactly what the run cost.
+
+- name: Read the pre-fault selection
+  ansible.builtin.raw: /usr/bin/nr7101-failover --status
+  register: fo_before
+  changed_when: false
+
+- name: Count the legs that can PROVE an own-path, and the internet-capable ones
+  # "Two reachable legs" was the old bar, and on this unit it is unsatisfiable:
+  # the cellular leg is point-to-point, so its reach is undefined by physics and
+  # `reach=yes` is false however well the line works. A gate that can never go
+  # green is not a gate — it just stops the run from ever being honest.
+  #
+  # The bar is now: two legs each able to prove a path OF ITS OWN. That is
+  # `egress=own` (the kernel would send the probe out of this device) AND a
+  # selection level of net or reach. A leg whose probe only passed because the
+  # kernel chose another door does not count, which is the failure mode that
+  # made `healthy=yes` meaningless on a p2p default route.
+  ansible.builtin.raw: |
+    out="$(/usr/bin/nr7101-failover --status)"
+    own=0
+    while IFS= read -r line; do
+      case "$line" in
+        leg=*)
+          printf '%s\n' "$line" | grep -q 'egress=own' || continue
+          printf '%s\n' "$line" | grep -qE 'reach=yes|healthy=yes' || continue
+          own=$((own + 1)) ;;
+      esac
+    done <<EOF
+    $out
+    EOF
+    echo "own_path=$own"
+    echo "reach=$(printf '%s\n' "$out" | grep -c 'reach=yes')"
+    echo "net=$(printf '%s\n' "$out" | grep -c 'healthy=yes')"
+    echo "p2p=$(printf '%s\n' "$out" | grep -c 'p2p=yes')"
+  register: fo_counts
+  changed_when: false
+
+- name: Refuse to claim failover without two independently steerable legs
+  ansible.builtin.assert:
+    that:
+      - fo_counts.stdout is search('(?m)^own_path=([2-9]|[1-9][0-9])$')
+    fail_msg: |
+      This gate needs at least TWO legs that can prove a path of their own —
+      one to break, one to move to. Measured:
+      {{ fo_before.stdout }}
+      {{ fo_counts.stdout }}
+      One steerable leg proves nothing about failover. `reach=no` on a p2p leg
+      is expected and is not the reason this fails; `egress=other` is.
+
+- name: Refuse to spend a metered line without the explicit N3 decision
+  ansible.builtin.assert:
+    that:
+      - (nr7101_failover_legs | selectattr('metered', 'equalto', true) | list | length) == 0
+        or (nr7101_failover_allow_metered_lan | bool)
+    fail_msg: >-
+      The failover target is metered and nr7101_failover_allow_metered_lan is
+      false. Run with -e nr7101_failover_allow_metered_lan=true to make the
+      spend decision explicitly; the forward counters report what it cost.
+
+- name: Identify the trusted leg and the fallback
+  ansible.builtin.raw: |
+    sel="$(/usr/bin/nr7101-failover --status | sed -n 's/^selected=//p' | head -1)"
+    other=""
+    for leg in {{ nr7101_failover_lan_legs | map(attribute='name') | join(' ') }}; do
+      [ "$leg" = "$sel" ] || { other="$leg"; break; }
+    done
+    echo "selected=$sel"
+    echo "other=$other"
+  register: fo_legs
+  changed_when: false
+
+- name: Fail when the trusted leg cannot be identified
+  ansible.builtin.assert:
+    that:
+      - fo_legs.stdout is search('(?m)^selected=\S+')
+      - fo_legs.stdout is search('(?m)^other=\S+')
+    fail_msg: "Could not identify a trusted leg and a distinct fallback from {{ fo_legs.stdout }}"
+
+- name: Read the per-leg forward counters before the fault
+  ansible.builtin.raw: |
+    for dev in {{ nr7101_failover_legs | map(attribute='device') | join(' ') }}; do
+      n="$(nft list chain inet nr7101_failover legfwd 2>/dev/null \
+           | grep "oifname \"$dev\"" | sed -n 's/.*counter packets \([0-9]*\).*/\1/p' | head -1)"
+      echo "before.$dev=${n:-0}"
+    done
+  register: fo_counters_before
+  changed_when: false
+
+- name: Take the trusted leg out of service
+  ansible.builtin.raw: |
+    sel="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^selected=//p')"
+    ifdown "$sel"
+    echo "downed=$sel"
+  register: fo_down
+  changed_when: true
+
+- name: Wait for the daemon to move to the fallback leg
+  ansible.builtin.raw: |
+    other="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^other=//p')"
+    i=0
+    while [ "$i" -lt 20 ]; do
+      sel="$(/usr/bin/nr7101-failover --status | sed -n 's/^selected=//p' | head -1)"
+      [ "$sel" = "$other" ] && { echo "moved-to=$sel"; exit 0; }
+      i=$((i + 1))
+      sleep 5
+    done
+    echo "did-not-move expected=$other observed=$sel"
+    exit 1
+  register: fo_moved
+  changed_when: false
+  failed_when: fo_moved.rc != 0
+
+- name: Assert the live policy and the marked route use the fallback device
+  # The selection is uci. This is the ruleset plus the route a marked packet
+  # actually takes. A policy that names the leg but whose table has no default
+  # (conwrt#1082) passes a uci check and blackholes the unit.
+  ansible.builtin.raw: |
+    policy='{{ nr7101_failover_policy }}'
+    other="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^other=//p')"
+    dev=""
+    for leg in {{ nr7101_failover_lan_legs | map(attribute='name') | join(' ') }}; do
+      [ "$leg" = "$other" ] && dev="$(ubus call network.interface.$leg status 2>/dev/null | jsonfilter -e '@.l3_device')"
+    done
+    [ -n "$dev" ] || { echo "no-device-for=$other"; exit 1; }
+    cur="$(uci -q get "pbr.$policy.interface")"
+    [ "$cur" = "$other" ] || { echo "policy-not-moved: $cur"; exit 1; }
+    mark="$(nft -a list chain inet fw4 pbr_prerouting 2>/dev/null \
+            | sed -n 's/.*goto pbr_mark_\(0x[0-9a-f]*\).*/\1/p' | head -1)"
+    [ -n "$mark" ] || { echo "no-policy-mark"; exit 1; }
+    route="$(ip route get {{ nr7101_failover_probe_target }} mark "$mark" 2>/dev/null)"
+    echo "$route" | grep -q "dev $dev " || {
+      echo "marked-route-does-not-use-$dev: $route"; exit 1; }
+    echo "fallback-device=$dev mark=$mark"
+    echo "marked-route=$route"
+  register: fo_route
+  changed_when: false
+  failed_when: fo_route.rc != 0
+
+- name: Find the controller interface on the unit's LAN
+  # A client packet is the only way to move a FORWARD counter. The interface
+  # used to reach the unit is exactly the LAN client interface.
+  ansible.builtin.shell: |
+    set -e
+    dev="$(ip -4 route get {{ ansible_host }} | sed -n 's/.*dev \([^ ]*\).*/\1/p' | head -1)"
+    [ -n "$dev" ] || { echo "no-local-route-to-the-unit"; exit 1; }
+    ip -4 addr show dev "$dev" | grep -q 'inet ' || { echo "no-address-on-$dev"; exit 1; }
+    echo "$dev"
+  args:
+    executable: /bin/sh
+  delegate_to: localhost
+  register: fo_client_dev
+  changed_when: false
+  failed_when: fo_client_dev.rc != 0
+
+- name: Send real client traffic for the fallback leg to forward
+  ansible.builtin.shell: |
+    set -e
+    dev="$(echo '{{ fo_client_dev.stdout }}' | tr -d '[:space:]')"
+    target='{{ nr7101_failover_probe_target }}'
+    sudo -n ip route replace "$target/32" via {{ ansible_host }} dev "$dev" metric 5
+    trap 'sudo -n ip route del "$target/32" via {{ ansible_host }} dev "$dev" 2>/dev/null || true' EXIT INT TERM
+    ping -c 3 -W 2 "$target" >/dev/null 2>&1 || true
+  args:
+    executable: /bin/sh
+  delegate_to: localhost
+  register: fo_client_traffic
+  changed_when: false
+  failed_when: fo_client_traffic.rc != 0
+
+- name: Read the per-leg forward counters after the fault traffic
+  ansible.builtin.raw: |
+    for dev in {{ nr7101_failover_legs | map(attribute='device') | join(' ') }}; do
+      n="$(nft list chain inet nr7101_failover legfwd 2>/dev/null \
+           | grep "oifname \"$dev\"" | sed -n 's/.*counter packets \([0-9]*\).*/\1/p' | head -1)"
+      echo "after.$dev=${n:-0}"
+    done
+  register: fo_counters_after
+  changed_when: false
+
+- name: Require the fallback leg to have forwarded the client packets
+  vars:
+    fo_other_dev: >-
+      {{ (nr7101_failover_legs | selectattr('name', 'equalto',
+            (fo_legs.stdout | regex_search('(?m)^other=(\\S+)', '\\1') | first))
+          | map(attribute='device') | first) }}
+    fo_before_n: >-
+      {{ fo_counters_before.stdout | regex_search('(?m)^before\\.' ~ fo_other_dev ~ '=(\\d+)$', '\\1')
+         | first | default('0') | int }}
+    fo_after_n: >-
+      {{ fo_counters_after.stdout | regex_search('(?m)^after\\.' ~ fo_other_dev ~ '=(\\d+)$', '\\1')
+         | first | default('0') | int }}
+  ansible.builtin.assert:
+    that:
+      - (fo_after_n - fo_before_n) >= 3
+    fail_msg: |
+      The policy moved but the fallback device {{ fo_other_dev }} forwarded
+      {{ fo_after_n | int - fo_before_n | int }} packets (need >= 3).
+      before: {{ fo_counters_before.stdout }}
+      after:  {{ fo_counters_after.stdout }}
+    success_msg: >-
+      {{ fo_other_dev }} forwarded {{ fo_after_n | int - fo_before_n | int }}
+      packets of real LAN client traffic while the trusted leg was down.
+
+- name: Restore the original leg
+  ansible.builtin.raw: |
+    sel="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^selected=//p')"
+    ifup "$sel"
+    echo "upped=$sel"
+  register: fo_up
+  changed_when: true
+
+- name: Wait for the daemon to move back
+  ansible.builtin.raw: |
+    sel="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^selected=//p')"
+    i=0
+    while [ "$i" -lt 40 ]; do
+      now="$(/usr/bin/nr7101-failover --status | sed -n 's/^selected=//p' | head -1)"
+      [ "$now" = "$sel" ] && { echo "moved-back-to=$now"; exit 0; }
+      i=$((i + 1))
+      sleep 5
+    done
+    echo "did-not-move-back expected=$sel observed=$now"
+    exit 1
+  register: fo_back
+  changed_when: false
+  failed_when: fo_back.rc != 0
+
+- name: Assert the restored leg carries internet again
+  # The direction that CAN be closed end-to-end on this unit: the leg that has
+  # internet must have it back, measured from the node through that device.
+  ansible.builtin.raw: |
+    sel="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^selected=//p')"
+    dev="$(ubus call network.interface.$sel status 2>/dev/null | jsonfilter -e '@.l3_device')"
+    /usr/bin/nr7101-failover --status | grep -q '^mode=net$' || {
+      echo "restored but mode is not net"; /usr/bin/nr7101-failover --status; exit 1; }
+    # The probe must leave by the restored leg, not merely succeed. Reading the
+    # route the kernel would use is the difference between "internet works" and
+    # "internet works through this door"; the latter is what failover claims.
+    ip route get {{ nr7101_failover_probe_target }} oif "$dev" 2>/dev/null \
+      | grep -q "dev $dev " || {
+      echo "restored leg does not own the egress for the probe target"; exit 1; }
+    ping -c 3 -W 2 -I "$dev" {{ nr7101_failover_probe_target }} >/dev/null 2>&1 || {
+      echo "no-internet-through-$dev after restore"; exit 1; }
+    echo "internet-restored-via=$dev (egress=own)"
+  register: fo_internet
+  changed_when: false
+  failed_when: fo_internet.rc != 0
+
+- name: Record the two-direction evidence
+  ansible.builtin.debug:
+    msg:
+      - "pre-fault: {{ fo_before.stdout_lines | join(' | ') }}"
+      - "fault: {{ fo_down.stdout | trim }}"
+      - "direction A->B: {{ fo_moved.stdout | trim }}"
+      - "policy: {{ fo_route.stdout_lines | join(' | ') }}"
+      - "packets: {{ fo_counters_before.stdout_lines | join(' ') }} -> {{ fo_counters_after.stdout_lines | join(' ') }}"
+      - "restore: {{ fo_up.stdout | trim }}"
+      - "direction B->A: {{ fo_back.stdout | trim }}"
+      - "internet: {{ fo_internet.stdout | trim }}"

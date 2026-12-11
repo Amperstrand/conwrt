@@ -1,0 +1,576 @@
+"""Regressions for the NR7101 uplink failover role.
+
+The role runs against real hardware, so these tests pin the parts that can be
+checked without a unit. Each one encodes a defect that either cost a run or
+would have — the same rule the ECM role's suite follows.
+
+They are deliberately textual: the failure modes here are *shape* failures
+(a bare `wifi`, a policy with no selector, a secret in a file, a gate that
+cannot go red), and a YAML round-trip would hide exactly the text that matters.
+"""
+import pathlib
+import re
+import shutil
+import subprocess
+
+import pytest
+
+REPO = pathlib.Path(__file__).parents[1]
+ROLE = REPO / "ansible/roles/nr7101_failover"
+TASKS = ROLE / "tasks/main.yml"
+VERIFY = ROLE / "tasks/verify.yml"
+DEFAULTS = ROLE / "defaults/main.yml"
+README = ROLE / "README.md"
+DAEMON = ROLE / "files/nr7101-failover"
+INIT = ROLE / "files/nr7101-failover.init"
+PLAYBOOK = REPO / "ansible/playbooks/nr7101-failover.yml"
+MAKEFILE = REPO / "Makefile"
+
+
+def read(path: pathlib.Path) -> str:
+    assert path.is_file(), f"missing {path}"
+    return path.read_text()
+
+
+def test_role_playbook_and_docs_exist():
+    for path in (TASKS, VERIFY, DEFAULTS, README, DAEMON, INIT, PLAYBOOK):
+        read(path)
+
+
+def test_playbook_uses_the_relative_role_path():
+    """`role: nr7101_failover` does not resolve from the playbooks dir."""
+    body = read(PLAYBOOK)
+    assert "../roles/nr7101_failover" in body
+    assert not re.search(r"name:\s*nr7101_failover\s*$", body, re.M)
+
+
+def test_playbook_declares_the_role_statically_so_syntax_check_parses_it():
+    """A dynamic `include_role` makes `--syntax-check` report OK without ever
+    parsing the role's task arguments — the gate was green while the role was
+    unparseable (an apostrophe in a `raw` comment reads as an open quote)."""
+    body = read(PLAYBOOK)
+    assert not re.search(r"(?m)^\s*ansible\.builtin\.include_role:", body)
+    assert re.search(r"(?m)^\s*roles:\s*$", body)
+
+
+def test_role_task_arguments_actually_parse():
+    """Run the same syntax check the Makefile gate runs, and require that it
+    really parses the role. Hardware-free: --syntax-check contacts nothing."""
+    if shutil.which("ansible-playbook") is None:
+        pytest.skip("ansible-playbook not installed")
+    result = subprocess.run(
+        ["ansible-playbook", "-i", "ansible/inventory/nr7101.yml",
+         str(PLAYBOOK.relative_to(REPO)), "--syntax-check"],
+        cwd=REPO, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr[-2000:]
+    assert "failed at splitting arguments" not in result.stderr
+
+
+def test_identity_gate_is_first_and_refuses_other_hardware():
+    body = read(TASKS)
+    first_task = body.split("- name:")[1]
+    assert "board_name" in first_task
+    assert "zyxel,nr7101" in first_task
+    assert "failed_when" in first_task
+
+
+# --- the #1061 lesson: never bare `wifi` ----------------------------------
+
+
+def test_role_never_calls_bare_wifi():
+    """`wifi` is network.wireless down+reload+up and destroys every vif.
+
+    It produced *no interface at all* on this unit (conwrt#1061). Recovery must
+    be a device-scoped ubus call or `ifup <iface>`.
+    """
+    for path in (TASKS, VERIFY, DAEMON):
+        for line in read(path).splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            assert not re.match(r"wifi(\s+(up|down|reload))?(\s|$)", stripped), (
+                f"{path.name}: bare wifi command: {stripped}"
+            )
+
+
+def test_radio_recovery_uses_the_device_scoped_message():
+    """The ubus API takes {"device": "<radio>"}; {"radio0": {}} is invalid.
+
+    Measured on the unit: the latter returns `Invalid argument` and does
+    nothing, which looks like "the radio is broken" rather than "the call is
+    wrong".
+    """
+    body = read(TASKS)
+    assert "network.wireless down '{\"device\"" in body
+    assert "network.wireless up '{\"device\"" in body
+    assert '{"radio0":{}}' not in body.replace(" ", "")
+
+
+def test_radio_recovery_is_opt_in():
+    """It drops the only working uplink for seconds; never on a scheduled run."""
+    body = read(DEFAULTS)
+    assert re.search(r"nr7101_failover_recover_radio:\s*false", body)
+    assert "when: nr7101_failover_recover_radio | bool" in read(TASKS)
+
+
+# --- pbr is a policy router, not a failover engine ------------------------
+
+
+def test_role_ships_a_health_checking_daemon():
+    """pbr 1.2.2 has no probe. A role that stops at "pbr enabled" reports
+    success on a unit whose only uplink is a spent SIM with a live bearer."""
+    script = read(DAEMON)
+    assert "ping" in script
+    assert "-I" in script
+    assert "leg_healthy" in script
+
+
+def test_daemon_probes_through_the_device_not_by_name():
+    script = read(DAEMON)
+    assert re.search(r"ping -c \"\$COUNT\" -W 2 -I \"\$_dev\"", script)
+
+
+def test_daemon_does_not_fall_back_to_a_dead_leg():
+    """Moving traffic onto a dead link hides the outage behind a green unit."""
+    script = read(DAEMON)
+    assert "no healthy eligible leg" in script
+    assert "selection left at" in script
+
+
+def test_daemon_is_idempotent_on_the_policy():
+    """A converged unit must not rewrite uci and reload pbr every 15 s."""
+    script = read(DAEMON)
+    assert '_want" = "$_cur"' in script or "[ \"$_want\" = \"$_cur\" ]" in script
+
+
+def test_daemon_status_mode_never_mutates():
+    script = read(DAEMON)
+    status_case = script.split("--status)", 1)[1].split(";;", 1)[0]
+    assert "uci set" not in status_case
+    assert "uci commit" not in status_case
+
+
+def test_init_script_is_procd_managed_after_network():
+    body = read(INIT)
+    assert "USE_PROCD=1" in body
+    assert "procd_set_param respawn" in body
+    assert re.search(r"START=(\d+)", body)
+    assert int(re.search(r"START=(\d+)", body).group(1)) >= 90
+
+
+def test_shell_scripts_parse():
+    for path in (DAEMON, INIT):
+        result = subprocess.run(
+            ["sh", "-n", str(path)], capture_output=True, text=True
+        )
+        assert result.returncode == 0, f"{path.name}: {result.stderr}"
+
+
+# --- the pbr policy must be valid ----------------------------------------
+
+
+def test_policy_has_a_selector():
+    """pbr refuses a policy with only an interface (errorPolicyNoSrcDest)."""
+    body = read(TASKS)
+    # The section name is interpolated and the value is @<lan device>; the two
+    # were once written as one double-quoted word with literal inner quotes.
+    assert re.search(r'\.src_addr="@\$land"', body)
+    assert "nr7101_failover_lan_device" in read(DEFAULTS)
+
+
+def test_policy_and_uplink_are_written_together():
+    """pbr only accepts a policy interface that is a known uplink
+    (is_supported_interface); `uplink_interface` is what makes it one."""
+    body = read(TASKS)
+    assert "pbr.config.uplink_interface" in body
+    assert "pbr." + "$policy.interface" in body
+
+
+def test_role_refuses_to_converge_with_no_eligible_leg():
+    body = read(TASKS)
+    assert "nr7101_failover_lan_legs | length > 0" in body
+
+
+# --- the N3 guard --------------------------------------------------------
+
+
+def test_metered_leg_is_excluded_from_lan_by_default():
+    defaults = read(DEFAULTS)
+    assert re.search(r"nr7101_failover_allow_metered_lan:\s*false", defaults)
+    body = read(TASKS)
+    assert "rejectattr('metered', 'equalto', true)" in body
+
+
+def test_metered_leg_is_removed_from_the_forwarding_zone():
+    """Zone membership is what makes a leg usable by LAN clients; the paid leg
+    burned 1000 MB in 3 days through exactly this path.
+
+    The removal lives in the guard now, because the write, the reload and the
+    read-back have to be one unit — a membership written by one task and a
+    reload fired by another is how the failure got discarded."""
+    guard = read(ROLE / "files/nr7101-zone-guard")
+    assert "uci del_list" in guard
+    assert "firewall.$section.network=$leg" in guard
+    body = read(TASKS)
+    assert "selectattr('metered', 'equalto', true)" in body
+    assert "--drop" in body
+
+
+# --- the secret ----------------------------------------------------------
+
+
+def test_psk_default_is_empty():
+    assert re.search(r'nr7101_failover_sta_psk:\s*""', read(DEFAULTS))
+
+
+def test_psk_is_never_a_literal_in_the_role():
+    """The only assignment to the STA key must interpolate the runtime var."""
+    body = read(TASKS)
+    # Tolerate either quoting shape now that values are no longer wrapped in
+    # literal single quotes; what matters is that the KEY is interpolated, never
+    # hardcoded.
+    assignments = re.findall(r'\.key="([^"]*)"', body)
+    assert assignments, "the STA key is never written — the role cannot own it"
+    for value in assignments:
+        assert value == "{{ nr7101_failover_sta_psk }}", value
+
+
+def test_psk_touching_task_is_no_log():
+    body = read(TASKS)
+    task = body.split("- name: Own the STA vif definition", 1)[1]
+    task = task.split("- name:", 1)[0]
+    assert "no_log: true" in task
+
+
+def test_psk_is_preserved_from_the_unit_when_not_supplied():
+    body = read(TASKS)
+    assert 'uci -q get "wireless.$sec.key"' in body
+    assert "missing-sta-key" in body
+
+
+# --- package install on a unit with no WAN -------------------------------
+
+
+def test_offline_bundle_is_hash_pinned_before_install():
+    body = read(TASKS)
+    assert "sha256sum -c" in body
+    assert "pin-mismatch" in body
+    assert "--allow-untrusted" in body
+
+
+def test_apk_install_survives_the_broken_world():
+    """This image's /etc/apk/world names `tollgate-wrt`, which no feed carries;
+    an ordinary `apk add` aborts before resolving pbr (measured)."""
+    assert "--force-broken-world" in read(TASKS)
+
+
+# --- verification is node-side, both directions --------------------------
+
+
+def test_verification_reads_the_live_ruleset_not_the_play_result():
+    body = read(TASKS)
+    assert "nft list ruleset" in body
+    assert "pbr_prerouting" in body or "pbr_mark" in body
+    assert "pgrep -f nr7101-failover" in body
+
+
+def test_verify_gate_requires_two_legs_that_prove_an_own_path():
+    """Reach, not net: the unit's second leg answers its gateway (or, on a p2p
+    bearer, has no first hop at all) and not the internet, so a gate that
+    demanded two *internet* legs could never run here — while one that accepted
+    one leg would prove nothing.
+
+    The bar is two legs that each prove a path OF THEIR OWN: `egress=own` plus a
+    selection level. That accepts a healthy p2p leg without weakening the
+    two-path requirement or counting a probe that left by another door."""
+    body = read(VERIFY)
+    assert "own_path=" in body
+    assert "TWO legs that can prove a path of their own" in body
+    assert "reach=yes" in body
+
+
+def test_verify_gate_requires_the_metered_consent():
+    """Failing over to a paid line is a spend decision, not a default."""
+    body = read(VERIFY)
+    assert "allow_metered_lan" in body
+    assert "explicit" in body.lower()
+
+
+def test_verify_gate_proves_forwarded_packets_not_just_the_selection():
+    """The selection is uci; the counter is packets. Without the second the gate
+    would pass a unit whose policy names a leg it cannot route through."""
+    body = read(VERIFY)
+    assert "inet nr7101_failover" in body
+    assert "counter packets" in body
+    assert "fo_after_n - fo_before_n) >= 3" in body or ">= 3" in body
+    assert "ip route get" in body, (
+        "the marked route must be read; a policy with an empty table is the "
+        "conwrt#1082 black hole"
+    )
+
+
+def test_role_installs_the_per_leg_forward_counters():
+    body = read(TASKS)
+    assert "inet nr7101_failover" in body
+    assert 'comment "nr7101-leg-' in body
+    assert "type filter hook forward" in body
+
+
+def test_verify_gate_is_both_directions():
+    body = read(VERIFY)
+    assert "ifdown" in body and "ifup" in body
+    assert "moved-to=" in body
+    assert "moved-back-to=" in body
+
+
+def test_verify_gate_restores_before_failing():
+    """A failed move must not leave the unit's trusted leg down."""
+    body = read(VERIFY)
+    restore_at = body.index("Restore the original leg")
+    move_at = body.index("Wait for the daemon to move to the fallback leg")
+    assert move_at < restore_at
+
+
+# --- route ownership (conwrt#1082) ---------------------------------------
+
+
+def test_role_asserts_that_an_up_leg_owns_a_default_route():
+    """pbr builds each leg's table from netifd's gateway. `network.wwan0` is up
+    and has `defaultroute=0`; the default route on that netdev belongs to a
+    leftover ECM DHCP client (`cellgw`). Targeting the wrong one gives pbr a
+    table with only `unreachable default` and no error beyond a warning."""
+    body = read(TASKS)
+    assert "route-ownership:FAIL" in body
+    assert 'ip route | grep -q "default .*dev {{ leg.device }} "' in body
+    # It has to run before the policy is written: a policy validated against a
+    # routeless leg is exactly the silent black hole this pins.
+    assert body.index("route-ownership:FAIL") < body.index("Write the pbr policy")
+
+
+def test_role_owns_the_sta_network_interface():
+    """The STA vif was applied by hand; a role that only owns the wireless
+    section leaves the interface half of the leg unmanaged."""
+    body = read(TASKS)
+    assert re.search(r'network\.\$leg\.proto=dhcp', body)
+    assert re.search(r'network\."\$leg"\.device="\$dev"', body)
+    assert "nr7101_failover_sta_device" in read(DEFAULTS)
+
+
+def test_role_declares_the_cellular_leg_that_owns_the_route():
+    """Not an aesthetic choice: the declared section must be the one that owns
+    the default route. Until conwrt#1082 that was a leftover ECM DHCP client
+    (`cellgw`); #1082 removed it and `wwan0` now owns the route itself, so the
+    declaration follows the route, not the history."""
+    defaults = read(DEFAULTS)
+    assert "name: wwan0" in defaults
+    assert "device: wwand0" in defaults
+    assert "conwrt#1082" in defaults
+
+
+# --- wiring --------------------------------------------------------------
+
+
+def test_makefile_exposes_the_lifecycle():
+    body = read(MAKEFILE)
+    for target in ("failover-check", "failover-converge", "failover-status",
+                   "failover-verify"):
+        assert f"{target}:" in body, target
+
+
+def test_makefile_never_guesses_a_default_unit():
+    body = read(MAKEFILE)
+    assert "Refusing to guess a default" in body
+
+
+# --- B3: the zone write is proven applied, not assumed --------------------
+
+
+def test_role_ships_a_zone_guard_that_owns_write_reload_and_readback():
+    """The defect was three lines of `raw`: write, `fw4 reload || true`, claim
+    success. The guard is the only place a reload happens, so the failure has
+    one home and the read-back has one implementation."""
+    guard = ROLE / "files/nr7101-zone-guard"
+    assert guard.is_file(), "the zone guard is missing"
+    body = guard.read_text()
+    assert "reload-failed" in body
+    assert "applied-mismatch" in body
+    assert "--check-only" in body
+    # It must read the LIVE ruleset, and now does so in the structured form:
+    # a text grep cannot tell an anonymous brace-set from a negated match from
+    # a device-shaped comment string (D3).
+    assert "list chain inet fw4" in body
+    assert "-j list chain inet fw4" in body
+    assert "unsupported" in body, "an unreadable ruleset must fail closed, not pass"
+
+
+def test_role_installs_the_zone_guard_executable():
+    body = read(TASKS)
+    assert "nr7101-zone-guard:/usr/sbin/nr7101-zone-guard" in body
+    assert "/usr/sbin/nr7101-zone-guard" in body.split("chmod 755")[1][:200]
+
+
+def test_role_never_discards_a_firewall_reload():
+    """`fw4 reload >/dev/null 2>&1 || true` is the fail-open shape B3 names."""
+    for path in (TASKS, VERIFY):
+        code = [l for l in read(path).splitlines() if not l.strip().startswith("#")]
+        offenders = [l for l in code if "fw4 reload" in l]
+        assert not offenders, f"{path.name}: reload must live in the guard: {offenders}"
+
+
+def test_role_reads_the_applied_zone_back_after_writing_it():
+    body = read(TASKS)
+    assert "Read the forwarding zone back from the running ruleset" in body
+    assert body.index("Read the forwarding zone back") > body.index(
+        "Keep metered legs out of the forwarding zone"
+    )
+    readback = body.split("Read the forwarding zone back", 1)[1]
+    assert "--check-only" in readback.split("- name:", 1)[0]
+
+
+# --- O2: two-path acceptance that a p2p leg can actually satisfy ----------
+
+
+def test_two_path_gate_requires_own_egress_not_a_reach_count():
+    """"Two reachable legs" is unsatisfiable on a unit whose cellular leg is
+    p2p: reach is undefined by physics, so reach=yes can never be 2. The bar
+    must be "two legs that can prove a path of their own" — and a leg whose
+    probe merely left by another door must not count."""
+    body = read(VERIFY)
+    assert "own_path=" in body
+    assert "egress=own" in body
+    assert "search('(?m)^own_path=([2-9]|[1-9][0-9])$')" in body
+    assert "search('(?m)^reach=([2-9]|[1-9][0-9])$')" not in body, (
+        "the reach count gate is the unsatisfiable one O2 identified"
+    )
+    assert "TWO legs that can prove a path of their own" in body
+
+
+def test_two_path_gate_still_requires_TWO_legs():
+    """Not weakened: one steerable leg proves nothing about failover."""
+    body = read(VERIFY)
+    assert "one to break, one to move to" in body
+    assert "own_path=0" not in body and "own_path=1" not in body
+
+
+def test_restore_gate_proves_the_egress_belongs_to_the_restored_leg():
+    body = read(VERIFY)
+    tail = body.split("Assert the restored leg carries internet again", 1)[1]
+    assert 'ip route get' in tail
+    assert 'oif "$dev"' in tail
+
+
+# --- the empty-table leak (measured 2026-12-11) ---------------------------
+#
+# pbr's lookup rule for a leg whose table is EMPTY does not match, so the
+# marked packet falls through to MAIN. On this unit main's default is the
+# metered cellular leg: `ip route get 1.1.1.1 mark 0x20000` named wwand0 while
+# pbr_wwan had no routes at all. "No healthy leg, leave the selection alone"
+# therefore preserved a silent paid path. The daemon must fail it closed, and
+# the role must prove the node carries a decision after converge.
+
+
+def test_daemon_fails_an_empty_pbr_table_closed():
+    body = read(DAEMON)
+    assert "table_fail_closed" in body
+    assert "unreachable default" in body
+    assert "fall through to main" in body
+    # It must run in the no-healthy-leg branch, which is where the leak lives.
+    tail = body.split("no healthy eligible leg", 1)[0]
+    assert "table_fail_closed" in tail
+
+
+def test_daemon_never_replaces_a_real_default_with_a_blackhole():
+    body = read(DAEMON).split("table_fail_closed()", 1)[1]
+    head = body.split("table_clear_fail_closed()", 1)[0]
+    assert "table_has_default" in head
+    assert "return 0" in head
+
+
+def test_role_asserts_the_policy_table_is_never_left_empty():
+    body = read(TASKS)
+    assert "cannot fall through an empty pbr table" in body
+    assert 'table="pbr_$leg"' not in body
+    assert "unreachable default" in body
+    assert "default=unreachable" in body
+
+
+def test_the_forward_counter_chain_is_not_named_fwd():
+    """`fwd` is a reserved token in nft's grammar, so the chain cannot exist.
+
+    Measured on the unit 2026-12-11: `nft add chain inet nr7101_failover fwd
+    '{ type filter hook forward priority 0; policy accept; }'` fails with
+    `syntax error, unexpected fwd, expecting string or last` — and quoting the
+    name does not help. The role therefore converged pbr and then died at the
+    counter task, leaving the run half-applied. A textual test is the right
+    shape: the defect is the identifier, not the mechanism.
+    """
+    body = read(TASKS) + read(VERIFY)
+    assert not re.search(r"nr7101_failover\s+fwd\b", body), (
+        "`fwd` is an nft keyword; a chain with that name cannot be created"
+    )
+
+
+def test_counter_chain_name_matches_where_it_is_created_and_read():
+    """Creation and both counter reads must name the SAME chain.
+
+    Renaming one side only would leave verify.yml reading a chain that does
+    not exist, silently reporting 0 packets for every leg — a gate that can't
+    see traffic is a gate that can't go red.
+    """
+    tasks = read(TASKS)
+    created = re.search(r"nft add chain inet nr7101_failover (\w+)", tasks)
+    assert created, "the role no longer creates the forward counter chain"
+    name = created.group(1)
+    refs = re.findall(
+        r"nft (?:list chain inet nr7101_failover|add rule inet nr7101_failover) (\w+)",
+        tasks + "\n" + read(VERIFY),
+    )
+    assert refs, "no counter chain reads found"
+    assert set(refs) == {name}, f"counter chain named {sorted(set(refs))}, created as {name}"
+
+
+def test_no_uci_write_embeds_literal_single_quotes():
+    """A value inside outer double quotes cannot be quoted with single quotes.
+
+    `uci set "network.$leg.proto='dhcp'"` needs the double quotes for $leg to
+    expand, so the single quotes are literal characters: the option is stored as
+    'dhcp' WITH quotes. Proven on the unit (nft 1.1.6, busybox ash): the buggy
+    form writes `'1'` and `uci get` returns `'1'`; the fixed form writes `1`.
+
+    This is a guard, not a proof of correct quoting in every context: it flags the
+    specific shape that bit us, where a single-quoted word sits inside a
+    double-quoted assignment.
+    """
+    body = read(TASKS)
+    offenders = []
+    for lineno, line in enumerate(body.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped.startswith("uci set"):
+            continue
+        # Only lines whose whole argument is double-quoted are at risk.
+        m = re.match(r"""uci set "([^"]*)"\s*$""", stripped)
+        if not m:
+            continue
+        if re.search(r"'[^']*'", m.group(1)):
+            offenders.append(f"{lineno}: {stripped}")
+    assert not offenders, (
+        "uci set argument holds literal single quotes inside double quotes; "
+        "they will be stored in the value:\n" + "\n".join(offenders)
+    )
+
+
+def test_the_failure_prone_ruleset_is_built_before_pbr_is_rewritten():
+    """Ordering is a safety property, not a style choice.
+
+    The first live converge died inside the nft task after the pbr policy had
+    already been rewritten, leaving pbr pointing at a leg with no forwarding
+    counters — half-applied. The step that can fail on grammar/tooling must run
+    first, so an abort leaves the previous policy untouched.
+    """
+    body = read(TASKS)
+    nft_at = body.index("- name: Install the per-leg forward counters")
+    pbr_at = body.index("- name: Write the pbr policy")
+    assert nft_at < pbr_at, (
+        "the per-leg ruleset must be built before the pbr policy is rewritten"
+    )
