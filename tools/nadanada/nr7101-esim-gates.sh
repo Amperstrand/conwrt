@@ -30,6 +30,7 @@
 #   ssh root@<router> 'sh /usr/libexec/nr7101-esim-gates.sh gate_cold_repower'
 #   ssh root@<router> 'sh /usr/libexec/nr7101-esim-gates.sh qmi_owners'
 #   ssh root@<router> 'sh /usr/libexec/nr7101-esim-gates.sh at_owners'
+#   sh nr7101-esim-gates.sh gate_diagnostics     # on the host relay.py runs on
 #
 # The gates are deliberately POSIX sh + BusyBox only: this image has no bash,
 # no `stat`, no `readelf`, no `timeout` applet and no fractional `sleep`.
@@ -84,6 +85,14 @@ lpac_env() {
 # The only way this script runs lpac. The one-reader law for the AT port is
 # consulted HERE, so that no gate can forget it (see "the one-reader law (AT)");
 # the reason goes to stderr, and a caller that captures it sees it in the reply.
+#
+# The two diagnostic switches (LPAC_APDU_DEBUG, LPAC_DEBUG_ES10B) go through on
+# the same terms as the backend settings above, with ONE difference: they get
+# no default. relay.py, which runs the paid step, forwards each only when it is
+# set in its own environment, so a read here must show exactly the APDU lines
+# the download will show — a default of "on" on this line would make a gates
+# run look diagnosed while the paid step ran blind. gate_diagnostics is the
+# gate for them; this line only keeps the two honest with each other.
 # shellcheck disable=SC2046
 lpac() {
   at_check FAIL >&2 || return 1
@@ -91,6 +100,8 @@ lpac() {
       LPAC_APDU="${LPAC_APDU:-at_csim}" \
       LPAC_APDU_AT_HEX="${LPAC_APDU_AT_HEX:-UPPER}" \
       LPAC_APDU_AT_DEVICE="$APDU_DEV" \
+      ${LPAC_APDU_DEBUG:+LPAC_APDU_DEBUG="$LPAC_APDU_DEBUG"} \
+      ${LPAC_DEBUG_ES10B:+LPAC_DEBUG_ES10B="$LPAC_DEBUG_ES10B"} \
       "$LPAC_BIN" "$@"
 }
 
@@ -247,6 +258,49 @@ gate_transport() {
     *) fail "chip info: $out"; return 1 ;;
   esac
 }
+
+# ---------------------------------------------------------- G1b: diagnostics
+# Gate 1b: both lpac diagnostic switches are set — and not blank.
+#
+# WHY THIS IS A GATE. relay.py forwards LPAC_APDU_DEBUG and LPAC_DEBUG_ES10B to
+# the unit's lpac only when they are set in ITS OWN environment, and without
+# them the lpac trace carries no APDU lines. A download whose driver is dead
+# then reports a bare error and nothing shows why. That is how an activation
+# code was lost once: the driver was dead and nobody could see it. No other
+# gate in this file fails when they are unset, so a run that passes every
+# other gate can still spend its code blind.
+#
+# WHERE IT RUNS: in the environment relay.py reads — the host the provisioner
+# runs on (`sh nr7101-esim-gates.sh gate_diagnostics` there). Streamed to the
+# unit with `sh -s --` it would read the unit's login environment, which is
+# not the one the relay forwards from. That is why it is not part of run_all:
+# run_all is a unit-side sequence.
+#
+# Blank is as good as unset. relay.py forwards a value only when it is
+# non-empty, so an empty switch never reaches lpac, and a value of blanks only
+# is one the relay refuses to forward. Neither shows an APDU line.
+#
+# It calls nothing: no lpac, no uqmi, no port. Every switch that is off is
+# named, as unset or as blank.
+gate_diagnostics() {
+  bad=""
+  if ! diag_on "${LPAC_APDU_DEBUG:-}"; then
+    [ -n "${LPAC_APDU_DEBUG+x}" ] && how="blank" || how="unset"
+    bad="$bad${bad:+, }LPAC_APDU_DEBUG ($how)"
+  fi
+  if ! diag_on "${LPAC_DEBUG_ES10B:-}"; then
+    [ -n "${LPAC_DEBUG_ES10B+x}" ] && how="blank" || how="unset"
+    bad="$bad${bad:+, }LPAC_DEBUG_ES10B ($how)"
+  fi
+  [ -z "$bad" ] || {
+    fail "diagnostics off — $bad — without both the lpac trace shows no APDU lines and a failed download is spent blind; export LPAC_APDU_DEBUG=1 and LPAC_DEBUG_ES10B=1 in the environment of the run"
+    return 1
+  }
+  pass "diagnostics on: LPAC_APDU_DEBUG=$LPAC_APDU_DEBUG LPAC_DEBUG_ES10B=$LPAC_DEBUG_ES10B"
+}
+
+# 0 when the diagnostic switch whose value is $1 is on (see gate_diagnostics).
+diag_on() { [ -n "$(printf '%s' "$1" | tr -d ' \t\r\n')" ]; }
 
 # ------------------------------------------------------------ G2: card empty/known
 # Gate 2: the profile list is readable AND parseable.
@@ -665,6 +719,7 @@ case "${1:-}" in
   gate_at_port)       gate_at_port ;;
   at_owners)          at_owners ;;
   gate_transport)     gate_transport ;;
+  gate_diagnostics)    gate_diagnostics ;;
   gate_card_readable) gate_card_readable ;;
   gate_notifications) gate_notifications ;;
   gate_imei)          gate_imei ;;
@@ -680,6 +735,7 @@ nr7101-esim-gates.sh — pre-flight gates for the NR7101 eSIM install path
   gate_at_port          nobody else holds APDU_DEV (one reader per AT port, conwrt#977)
   at_owners             free / held / unknown, then whoever holds the AT port
   gate_transport        chip info code:0 over at_csim
+  gate_diagnostics      both diagnostic switches set (run it on the relay HOST)
   gate_card_readable    profile list code:0 (EMPTY CARD IS VALID)
   gate_notifications    notification list code:0
   gate_imei             IMEI via uqmi DMS (warning if absent or the device is held)
@@ -693,8 +749,12 @@ per AT port, conwrt#977). There is no override for either: stop the holder.
 On a wwand unit that means stopping the daemon for the session, with its
 restart armed first: tools/nadanada/wwand-window.sh is that as one command.
 
+gate_diagnostics is the one gate outside run_all: relay.py forwards
+LPAC_APDU_DEBUG and LPAC_DEBUG_ES10B from the environment of ITS OWN host, so
+that gate is run in the shell the relay runs in, not streamed to the unit.
+
 Env: LPAC_HOME LPAC_BIN APDU_DEV WDM_DEV PROC_ROOT SIM_SLOT REPOWER_SECS
-     LPAC_SHA256_EXPECTED TRUE_BIN
+     LPAC_SHA256_EXPECTED TRUE_BIN LPAC_APDU_DEBUG LPAC_DEBUG_ES10B
 USAGE
      exit 2 ;;
 esac
