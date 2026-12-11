@@ -22,6 +22,7 @@ import socket
 import argparse
 import re
 import datetime
+import time
 from typing import Dict, Any, Optional
 from pathlib import Path
 
@@ -102,6 +103,18 @@ def extract_all_macs(text: str) -> Dict[str, str]:
 
     return macs
 
+# A dial that lands in a dropbear or network restart is refused for a moment
+# (`configure` fingerprints right after ssh-hardening restarted dropbear).
+# Such an answer says nothing about the unit, so it is asked again. An answer
+# about the key or the account ("Permission denied") is final and is not.
+_REFUSED_IN_TRANSIT = (
+    "Connection reset", "Connection refused", "Connection closed", "Connection timed out",
+    "kex_exchange_identification", "Operation timed out", "No route to host",
+)
+_DIAL_ATTEMPTS = 4
+_DIAL_PAUSE = 2
+
+
 def run_ssh_command(ip: str, quiet: bool = False, key: Optional[str] = None) -> tuple[bool, str]:
     """Run SSH command to router and return (success, raw_output).
 
@@ -147,7 +160,13 @@ def run_ssh_command(ip: str, quiet: bool = False, key: Optional[str] = None) -> 
             "else echo 'no_modem_port'; fi"
         )
 
-        result = run_ssh(ip, commands, key=key, connect_timeout=5, timeout=40)
+        for attempt in range(_DIAL_ATTEMPTS):
+            result = run_ssh(ip, commands, key=key, connect_timeout=5, timeout=40)
+            if not (result.returncode == 255
+                    and any(mark in result.stderr for mark in _REFUSED_IN_TRANSIT)):
+                break
+            if attempt < _DIAL_ATTEMPTS - 1:
+                time.sleep(_DIAL_PAUSE)
 
         if result.returncode != 0:
             if not quiet:

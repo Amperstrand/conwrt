@@ -196,6 +196,49 @@ class TestRunSshCommandFailure(TestCase):
             rf.run_ssh_command("192.168.1.1")
         self.assertIn("connection refused", err.getvalue())
 
+    @patch("router_fingerprint.time.sleep")
+    @patch("router_fingerprint.run_ssh")
+    def test_a_dial_refused_in_a_restart_is_asked_again(self, mock_run_ssh, mock_sleep):
+        """`configure` fingerprints right after ssh-hardening restarted dropbear,
+        and a dial that lands in the restart is refused. That is no answer
+        about the unit: without this the inventory entry was silently skipped."""
+        mock_run_ssh.side_effect = [
+            _completed(returncode=255,
+                       stderr="kex_exchange_identification: Connection reset by peer\r\n"),
+            _completed(returncode=255,
+                       stderr="ssh: connect to host 192.168.1.1 port 22: Connection refused"),
+            _completed(stdout="===HOSTNAME===\nrouter\n"),
+        ]
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            ok, output = rf.run_ssh_command("192.168.1.1", quiet=True)
+        self.assertTrue(ok)
+        self.assertIn("router", output)
+        self.assertEqual(mock_run_ssh.call_count, 3)
+        self.assertEqual(mock_sleep.call_count, 2)
+        self.assertEqual(err.getvalue(), "")
+
+    @patch("router_fingerprint.run_ssh")
+    def test_an_answer_about_the_key_is_final(self, mock_run_ssh):
+        """A refused key is not asked for again and again."""
+        mock_run_ssh.return_value = _completed(
+            returncode=255, stderr="root@192.168.1.1: Permission denied (publickey).\n")
+        ok, output = rf.run_ssh_command("192.168.1.1", quiet=True, key="/keys/id")
+        self.assertFalse(ok)
+        self.assertIn("Permission denied", output)
+        self.assertEqual(mock_run_ssh.call_count, 1)
+
+    @patch("router_fingerprint.time.sleep")
+    @patch("router_fingerprint.run_ssh")
+    def test_a_unit_that_stays_silent_is_given_up_and_said_so(self, mock_run_ssh, mock_sleep):
+        refused = _completed(returncode=255, stderr="ssh: connect to host port 22: Connection refused")
+        mock_run_ssh.return_value = refused
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            ok, output = rf.run_ssh_command("192.168.1.1")
+        self.assertFalse(ok)
+        self.assertIn("Connection refused", output)
+        self.assertEqual(mock_run_ssh.call_count, rf._DIAL_ATTEMPTS)
+        self.assertEqual(err.getvalue().count("SSHing into"), 1, "said once, not per attempt")
+
 
 class TestParseOutputBasicSections(TestCase):
     def test_hostname_section(self):
