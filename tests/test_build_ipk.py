@@ -117,6 +117,16 @@ class TestBuildIpk(unittest.TestCase):
                 f"Dev script should be excluded: {skip}",
             )
 
+    def test_data_excludes_host_only_conwrt_modules(self) -> None:
+        # asu_preview.py previews an ASU request from the operator's
+        # workstation and broke the size gate; the CLI imports it tolerantly.
+        ipk_path = _build_ipk(self.output_dir)
+        _extract_ipk(ipk_path, self.extract_dir)
+        pkg = os.path.join(self.extract_dir, "data", "usr", "share", "conwrt", "conwrt")
+        self.assertFalse(os.path.exists(os.path.join(pkg, "asu_preview.py")))
+        for kept in ("firmware.py", "cli.py", "flash_dispatcher.py"):
+            self.assertTrue(os.path.exists(os.path.join(pkg, kept)), kept)
+
     def test_ipk_size_reasonable(self) -> None:
         ipk_path = _build_ipk(self.output_dir)
         size_kb = os.path.getsize(ipk_path) // 1024

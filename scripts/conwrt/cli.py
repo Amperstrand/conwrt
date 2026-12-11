@@ -476,4 +476,13 @@ def _build_parser() -> argparse.ArgumentParser:
                                 help="also print the scp+sysupgrade lines to paste")
     overlay_parser.set_defaults(func=overlay_mod.cmd_overlay)
 
+    # Host-only module, stripped from the router ipk (scripts/build_ipk.sh):
+    # the parser must still build where it is absent.
+    try:
+        from conwrt import asu_preview as asu_preview_mod
+    except ImportError:
+        asu_preview_mod = None
+    if asu_preview_mod is not None:
+        asu_preview_mod.add_parser(subparsers)
+
     return parser
