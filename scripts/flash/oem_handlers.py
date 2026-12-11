@@ -10,7 +10,7 @@ import time
 from typing import Optional
 
 from flash.context import log, sha256_file, ts
-from flash.context import State
+from flash.context import State, _note_boot_id_before_flash
 from flash.detect import check_ssh
 from ssh_utils import scp_cmd, ssh_cmd
 
@@ -75,6 +75,10 @@ def oem_reboot_wait_and_install(ctx, openwrt_ip: str, install_fn) -> Optional[St
         install_fn: callable(ctx, openwrt_ip) that does the SCP + install.
                     Returns True on success, False on failure.
 
+    The install reboots a system that is answering on SSH right now, so the
+    boot it is started from is recorded first: OPENWRT_BOOTING then waits
+    for a boot other than that one (#1080).
+
     Returns:
         State.OPENWRT_BOOTING on success, State.FAILED on failure,
         None if still waiting (caller should stay in current state).
@@ -95,6 +99,7 @@ def oem_reboot_wait_and_install(ctx, openwrt_ip: str, install_fn) -> Optional[St
                 log("No sysupgrade image found — initramfs only, skipping permanent install")
                 return State.COMPLETE
 
+            _note_boot_id_before_flash(ctx, openwrt_ip)
             success = install_fn(ctx, openwrt_ip)
             if success:
                 return State.OPENWRT_BOOTING
@@ -460,6 +465,19 @@ def oem_ftp_upload(stock_ip: str, username: str, password: str,
 # ─── Install functions ─────────────────────────────────────────
 
 
+def _run_install_command(command: list, timeout: int, label: str) -> None:
+    """Run the install command over SSH; a timeout leaves it running.
+
+    sysupgrade and mtd write hold the session until the unit reboots, so the
+    command can outlive its timeout. The flash goes on without us: the
+    caller moves on to the wait for the new boot instead of crashing (#1080).
+    """
+    try:
+        subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        log(f"{label} did not return within {timeout}s — still running on the unit.")
+
+
 def install_sysupgrade(ctx, openwrt_ip: str) -> bool:
     """SCP sysupgrade image to device and run sysupgrade -n. (GS1900-8HP style)"""
     sysupgrade_path = ctx.image_path
@@ -512,10 +530,7 @@ def install_sysupgrade(ctx, openwrt_ip: str) -> bool:
                 pass
 
     log(f"Running {cmd}...")
-    subprocess.run(
-        ssh_cmd(openwrt_ip, cmd, key=ctx.ssh_key_path),
-        capture_output=True, text=True, timeout=30, check=False,
-    )
+    _run_install_command(ssh_cmd(openwrt_ip, cmd, key=ctx.ssh_key_path), 30, "sysupgrade")
     return True
 
 
@@ -563,10 +578,7 @@ def install_mtd_write(ctx, openwrt_ip: str) -> bool:
 
     install_cmd = " && ".join(commands)
     log(f"Running: {install_cmd}")
-    subprocess.run(
-        ssh_cmd(openwrt_ip, install_cmd, key=ctx.ssh_key_path),
-        capture_output=True, text=True, timeout=120, check=False,
-    )
+    _run_install_command(ssh_cmd(openwrt_ip, install_cmd, key=ctx.ssh_key_path), 120, "mtd write")
     return True
 
 

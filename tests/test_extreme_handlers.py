@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 
+import contextlib
 import json
 import queue
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -14,7 +16,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-from flash.context import State
+from flash.context import State, Timeline
 from conwrt.extreme import (
     _resolve_extreme_uboot_value,
     _extreme_tftp_server_ip,
@@ -22,6 +24,251 @@ from conwrt.extreme import (
     _setup_interface_ips,
     _write_json_file,
 )
+
+
+NO_SUCH_DIR = "/nonexistent/conwrt-extreme-test"
+"""A directory that never exists, so the handler's cleanup cannot remove a real file."""
+
+
+def _unit(rc=0, out="", err=""):
+    """What the initramfs answers to the flash command."""
+    return MagicMock(returncode=rc, stdout=out, stderr=err)
+
+
+def _mock_answering(answer):
+    """A mock that returns *answer*, or raises it when it is an exception."""
+    if isinstance(answer, BaseException):
+        return MagicMock(side_effect=answer)
+    return MagicMock(return_value=answer)
+
+
+class TestExtremeSysupgradeFlashing(TestCase):
+    DO_NOT_UNPLUG = "Flashing firmware. Do not unplug."
+
+    def _make_ctx(self, openwrt_ip="192.168.1.1", **members):
+        defaults = dict(
+            profile=SimpleNamespace(openwrt_ip=openwrt_ip),
+            image_path="/tmp/sysupgrade.bin",
+            timeline=Timeline(),
+            _say_fn=MagicMock(),
+        )
+        defaults.update(members)
+        return SimpleNamespace(**defaults)
+
+    def _flash(self, host="linux", answer=None, ctx=None, overlay_dir=None, upload=None,
+               build_error=None, identity_error=None):
+        """Run the flashing handler with every network call replaced.
+
+        *answer* is what the initramfs gives the flash command: a result, or
+        an exception to raise. With *overlay_dir* the host is an OpenWrt box
+        that builds the identity overlay in it and uploads it; *upload*
+        scripts that upload the same way, and *build_error* /
+        *identity_error* make the overlay step raise.
+        Returns what the run used and said, also when the handler raised:
+        ctx, error, flash (the mock given the flash command), upload and
+        build (the overlay mocks), and the handler's log lines.
+        """
+        from conwrt.extreme import _handle_extreme_sysupgrade_flashing
+        overlay = str(Path(overlay_dir) / "overlay.tar.gz") if overlay_dir else None
+        identity = _mock_answering(identity_error or ("10.0.0.9", "ssh-ed25519 AAAAIDENTITY"))
+        build = MagicMock(return_value=overlay, side_effect=build_error)
+        upload_mock = _mock_answering(upload or _unit())
+        seen = SimpleNamespace(ctx=ctx or self._make_ctx(), logs=[], build=build, upload=upload_mock)
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("platform_utils.detect_platform",
+                                      return_value="openwrt" if overlay_dir else host))
+            stack.enter_context(patch("flash.context._read_boot_id", return_value="boot-a"))
+            stack.enter_context(patch("flash.context.log"))
+            seen.flash = stack.enter_context(
+                patch("conwrt.extreme._extreme_openwrt_ssh", new=_mock_answering(answer or _unit())))
+            stack.enter_context(patch("conwrt.extreme.log", side_effect=seen.logs.append))
+            if overlay_dir:
+                stack.enter_context(patch("profile.overlay.resolve_overlay_identity", new=identity))
+                stack.enter_context(patch("profile.overlay.build_overlay_tarball", new=build))
+                stack.enter_context(patch("conwrt.extreme._extreme_openwrt_scp_to_remote", new=upload_mock))
+            try:
+                _handle_extreme_sysupgrade_flashing(seen.ctx, queue.Queue())
+                seen.error = None
+            except Exception as exc:
+                seen.error = exc
+        return seen
+
+    @patch("platform_utils.detect_platform", return_value="linux")
+    @patch("flash.context._read_boot_id", return_value="boot-a")
+    @patch("conwrt.extreme._extreme_openwrt_ssh",
+           return_value=MagicMock(returncode=0, stdout="Commencing upgrade", stderr=""))
+    def test_the_boot_is_noted_before_the_flash_command(self, mock_ssh, mock_read, mock_platform):
+        """The flash reboots the initramfs answering now (#1080): its boot is recorded first."""
+        from conwrt.extreme import _handle_extreme_sysupgrade_flashing
+        order = MagicMock()
+        order.attach_mock(mock_read, "read_boot_id")
+        order.attach_mock(mock_ssh, "ssh")
+        ctx = self._make_ctx(openwrt_ip="10.0.0.5")
+        _handle_extreme_sysupgrade_flashing(ctx, queue.Queue())
+        self.assertEqual([c[0] for c in order.mock_calls], ["read_boot_id", "ssh"])
+        mock_read.assert_called_once_with("10.0.0.5")
+        self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
+        self.assertTrue(ctx.flash_from_running_boot)
+        self.assertEqual(mock_ssh.call_args[0][0], ctx)
+        self.assertEqual(mock_ssh.call_args[0][1], "sysupgrade -n /tmp/sysupgrade.bin")
+        self.assertEqual(ctx.state, State.OPENWRT_BOOTING)
+        self.assertIsNotNone(ctx.timeline.flash_triggered)
+
+    @patch("platform_utils.detect_platform", return_value="linux")
+    @patch("flash.context._read_boot_id", return_value="boot-a")
+    @patch("conwrt.extreme._extreme_openwrt_ssh", side_effect=subprocess.TimeoutExpired("ssh", 60))
+    def test_a_flash_command_that_outlives_its_timeout_still_waits_for_the_reboot(self, mock_ssh, mock_read,
+                                                                                  mock_platform):
+        from conwrt.extreme import _handle_extreme_sysupgrade_flashing
+        ctx = self._make_ctx()
+        _handle_extreme_sysupgrade_flashing(ctx, queue.Queue())
+        self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
+        self.assertEqual(ctx.state, State.OPENWRT_BOOTING)
+
+    @patch("platform_utils.detect_platform", return_value="openwrt")
+    @patch("profile.overlay.resolve_overlay_identity", return_value=("10.0.0.9", ["key"]))
+    @patch("conwrt.extreme._extreme_openwrt_scp_to_remote", return_value=MagicMock(returncode=0))
+    @patch("flash.context._read_boot_id", return_value="boot-a")
+    @patch("conwrt.extreme._extreme_openwrt_ssh", return_value=MagicMock(returncode=0, stdout="", stderr=""))
+    def test_the_overlay_is_uploaded_before_the_boot_is_noted(
+        self, mock_ssh, mock_read, mock_scp, mock_identity, mock_platform,
+    ):
+        from conwrt.extreme import _handle_extreme_sysupgrade_flashing
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("profile.overlay.build_overlay_tarball", return_value=str(Path(tmpdir) / "overlay.tar.gz")),
+        ):
+            order = MagicMock()
+            order.attach_mock(mock_scp, "scp")
+            order.attach_mock(mock_read, "read_boot_id")
+            order.attach_mock(mock_ssh, "ssh")
+            ctx = self._make_ctx()
+            _handle_extreme_sysupgrade_flashing(ctx, queue.Queue())
+        self.assertEqual([c[0] for c in order.mock_calls], ["scp", "read_boot_id", "ssh"])
+        self.assertEqual(mock_ssh.call_args[0][1], "sysupgrade -n -f /tmp/overlay.tar.gz /tmp/sysupgrade.bin")
+        self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
+        self.assertEqual(ctx.state, State.OPENWRT_BOOTING)
+
+    def test_a_rejected_image_is_logged_and_left_to_the_reboot_wait(self):
+        """sysupgrade can refuse the image outright.
+
+        Pins the current behaviour (conwrt#1083): the refusal is only logged
+        here. The run goes on to the reboot wait, which fails after its full
+        900 s because the unit never leaves this boot.
+        """
+        seen = self._flash(answer=_unit(rc=1, err="Image check failed"))
+        self.assertIn("Extreme sysupgrade output (exit 1): Image check failed", seen.logs)
+        self.assertEqual(seen.ctx.state, State.OPENWRT_BOOTING)
+
+    def test_a_closed_connection_counts_as_a_started_flash(self):
+        """The unit kills the session once the upgrade starts, with nothing printed."""
+        seen = self._flash(answer=_unit(rc=255))
+        self.assertIn("Extreme sysupgrade initiated (connection closed by remote — expected).", seen.logs)
+        self.assertEqual(seen.ctx.state, State.OPENWRT_BOOTING)
+
+    def test_the_upgrade_banner_counts_as_started_on_a_nonzero_exit(self):
+        seen = self._flash(answer=_unit(rc=255, out="Commencing upgrade"))
+        self.assertIn("Extreme sysupgrade initiated successfully.", seen.logs)
+        self.assertEqual(seen.ctx.state, State.OPENWRT_BOOTING)
+
+    def test_the_image_path_is_quoted_in_the_flash_command(self):
+        seen = self._flash(ctx=self._make_ctx(image_path="/tmp/upgrade image (1).bin"))
+        self.assertEqual(seen.flash.call_args[0][1], "sysupgrade -n '/tmp/upgrade image (1).bin'")
+
+    def test_every_outcome_waits_for_the_reboot_and_stops_the_tftp_server(self):
+        """The TFTP root held the initramfs. Once the flash is started it is not needed."""
+        outcomes = {
+            "banner": _unit(rc=0, out="Commencing upgrade"),
+            "closed connection": _unit(rc=255),
+            "refused image": _unit(rc=1, err="Image check failed"),
+        }
+        for name, answer in outcomes.items():
+            with self.subTest(name):
+                tftp = MagicMock()
+                ctx = self._make_ctx(_extreme_tftp_manager=tftp, _extreme_tftp_root="")
+                seen = self._flash(answer=answer, ctx=ctx)
+                self.assertIsNone(seen.error)
+                self.assertEqual(ctx.state, State.OPENWRT_BOOTING)
+                self.assertIsNotNone(ctx.timeline.flash_triggered)
+                tftp.stop.assert_called_once()
+                self.assertIsNone(ctx._extreme_tftp_manager)
+                ctx._say_fn.assert_called_once_with(self.DO_NOT_UNPLUG)
+
+    def test_the_overlay_silences_dhcp_and_carries_the_identity(self):
+        """The overlay is what keeps the next boot from serving DHCP.
+
+        It is also what gives the unit its address and its key.
+        """
+        seen = self._flash(overlay_dir=NO_SUCH_DIR)
+        self.assertIsNone(seen.error)
+        self.assertEqual(seen.build.call_args.kwargs,
+                         {"disable_dhcp": True, "lan_ip": "10.0.0.9",
+                          "authorized_keys": "ssh-ed25519 AAAAIDENTITY"})
+        self.assertEqual(seen.upload.call_args[0][2], "/tmp/overlay.tar.gz")
+
+    def test_a_failed_overlay_upload_still_flashes_without_it(self):
+        """Pins conwrt#1085.
+
+        When the overlay upload fails, the image is flashed with plain
+        `sysupgrade -n`. On its next boot the unit serves DHCP and RA and has
+        neither the address nor the key the overlay carries. The fallback is
+        deliberate (f2c283aa); whether it should stay is an open decision.
+        """
+        seen = self._flash(overlay_dir=NO_SUCH_DIR, upload=_unit(rc=1, err="scp: refused"))
+        self.assertIsNone(seen.error)
+        self.assertIn("Overlay upload failed, falling back to sysupgrade -n without overlay.", seen.logs)
+        self.assertEqual(seen.flash.call_args[0][1], "sysupgrade -n /tmp/sysupgrade.bin")
+        self.assertEqual(seen.ctx.state, State.OPENWRT_BOOTING)
+
+    def test_an_overlay_upload_that_cannot_run_also_flashes_without_it(self):
+        """Pins conwrt#1085: the run goes on, and the log blames the build step."""
+        seen = self._flash(overlay_dir=NO_SUCH_DIR,
+                           upload=OSError(2, "No such file or directory"))
+        self.assertIsNone(seen.error)
+        self.assertIn("Overlay generation failed, falling back to sysupgrade -n without overlay.", seen.logs)
+        self.assertEqual(seen.flash.call_args[0][1], "sysupgrade -n /tmp/sysupgrade.bin")
+
+    def test_an_overlay_upload_that_times_out_ends_the_run(self):
+        """Pins conwrt#1085: a slow upload is not a failed one.
+
+        `except OSError` does not catch `TimeoutExpired`, so the run ends
+        here with a traceback and nothing is flashed.
+        """
+        seen = self._flash(overlay_dir=NO_SUCH_DIR,
+                           upload=subprocess.TimeoutExpired("scp", 30))
+        self.assertIsInstance(seen.error, subprocess.TimeoutExpired)
+        seen.flash.assert_not_called()
+        self.assertIsNone(seen.ctx.timeline.flash_triggered)
+        self.assertFalse(hasattr(seen.ctx, "state"))
+
+    def test_an_overlay_that_cannot_be_built_ends_the_run(self):
+        """Pins conwrt#1085: nothing is flashed, but not on purpose.
+
+        The overlay is built outside the `try` that promises a fallback, so
+        the error escapes. Not flashing is the safe half of the outcome.
+        """
+        failures = {
+            "identity lookup": (dict(identity_error=ValueError("lan_ip must be an IPv4 literal")),
+                                ValueError),
+            "tarball build": (dict(build_error=OSError(28, "No space left on device")), OSError),
+        }
+        for name, (failure, error_type) in failures.items():
+            with self.subTest(name):
+                seen = self._flash(overlay_dir=NO_SUCH_DIR, **failure)
+                self.assertIsInstance(seen.error, error_type)
+                seen.upload.assert_not_called()
+                seen.flash.assert_not_called()
+
+    def test_the_local_overlay_tarball_is_removed_after_the_run(self):
+        """The tarball carries the key. It is a temporary file the run owns."""
+        uploads = {"uploaded": None, "refused": _unit(rc=1)}
+        for name, upload in uploads.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as overlay_dir:
+                tarball = Path(overlay_dir, "overlay.tar.gz")
+                tarball.write_bytes(b"")
+                seen = self._flash(overlay_dir=overlay_dir, upload=upload)
+                self.assertIsNone(seen.error)
+                self.assertFalse(tarball.exists())
 
 
 class TestResolveExtremeUbootValue(TestCase):

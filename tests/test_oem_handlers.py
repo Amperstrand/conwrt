@@ -1,15 +1,18 @@
 """Tests for OEM flash method support (oem-http for GS1900-8HP, oem-ftp for GS1920-24)."""
+import itertools
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from flash.device_profile import build_profile_from_model, find_recovery_flash_method
-from flash.context import State
+from flash.context import RecoveryContext, State
 from flash.oem_handlers import (
     zyxel_encode_password,
     OEM_METHOD_CONFIG,
@@ -22,7 +25,9 @@ from flash.oem_handlers import (
     oem_http_accept_reboot,
     install_sysupgrade,
     install_mtd_write,
+    oem_reboot_wait_and_install,
     _read_xssid_cookie,
+    _run_install_command,
 )
 from model_loader import load_model
 
@@ -551,6 +556,74 @@ class TestOemHttpAcceptReboot(TestCase):
         self.assertIn("reboot=1", call_args)
 
 
+class TestRunInstallCommand(TestCase):
+    @patch("flash.oem_handlers.log")
+    @patch("flash.oem_handlers.subprocess.run", side_effect=subprocess.TimeoutExpired("ssh", 30))
+    def test_a_timeout_does_not_raise(self, mock_run, mock_log):
+        _run_install_command(["ssh", "root@192.168.1.1", "sysupgrade -n"], 30, "sysupgrade")
+        self.assertIn("still running", mock_log.call_args[0][0])
+
+    @patch("flash.oem_handlers.subprocess.run")
+    def test_the_command_runs_with_its_timeout(self, mock_run):
+        mock_run.return_value = _mock_run(returncode=1)
+        _run_install_command(["ssh", "x"], 30, "sysupgrade")
+        mock_run.assert_called_once_with(["ssh", "x"], capture_output=True, text=True, timeout=30, check=False)
+
+
+class TestOemRebootWaitAndInstall(TestCase):
+    def setUp(self):
+        image = tempfile.NamedTemporaryFile(suffix=".bin", delete=False)
+        image.write(b"\x00" * 1024)
+        image.close()
+        self.addCleanup(os.unlink, image.name)
+        self.ctx = RecoveryContext(profile=MagicMock(flash_time_seconds=120), image_path=image.name,
+                                   interface="en0", pcap_path="/tmp/test.pcap")
+
+    def _wait_and_install(self, install_fn, boot_id="boot-a", ssh_up=True):
+        clock = itertools.count(0, 5)
+        with (
+            patch("flash.oem_handlers.check_ssh", return_value=ssh_up),
+            patch("flash.oem_handlers.time.sleep"),
+            patch("flash.oem_handlers.ts", side_effect=lambda: next(clock)),
+            patch("flash.context._read_boot_id", return_value=boot_id) as read,
+        ):
+            result = oem_reboot_wait_and_install(self.ctx, "192.168.1.1", install_fn)
+        return result, read
+
+    def test_the_boot_is_noted_before_the_install(self):
+        """The install reboots the initramfs answering now (#1080): its boot is recorded first."""
+        seen = {}
+
+        def install(ctx, ip):
+            seen["boot_id"] = ctx.pre_flash_boot_id
+            seen["from_running_boot"] = ctx.flash_from_running_boot
+            return True
+
+        result, read = self._wait_and_install(install)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(seen, {"boot_id": "boot-a", "from_running_boot": True})
+        self.assertEqual(result, State.OPENWRT_BOOTING)
+
+    def test_a_failed_install_fails(self):
+        result, _read = self._wait_and_install(MagicMock(return_value=False))
+        self.assertEqual(result, State.FAILED)
+
+    def test_initramfs_only_completes_without_an_install(self):
+        self.ctx.image_path = "/nonexistent/sysupgrade.bin"
+        install = MagicMock()
+        result, read = self._wait_and_install(install)
+        self.assertEqual(result, State.COMPLETE)
+        install.assert_not_called()
+        read.assert_not_called()
+
+    def test_no_ssh_within_the_flash_time_fails(self):
+        install = MagicMock()
+        result, read = self._wait_and_install(install, ssh_up=False)
+        self.assertEqual(result, State.FAILED)
+        install.assert_not_called()
+        read.assert_not_called()
+
+
 class TestInstallSysupgrade(TestCase):
     @patch("flash.oem_handlers.subprocess.run", return_value=_mock_run())
     def test_install_scp_and_sysupgrade(self, mock_run):
@@ -568,6 +641,22 @@ class TestInstallSysupgrade(TestCase):
             os.unlink(tmp_path)
 
     @patch("flash.oem_handlers.subprocess.run")
+    def test_an_install_command_that_outlives_its_timeout_still_succeeds(self, mock_run):
+        mock_run.side_effect = [_mock_run(), subprocess.TimeoutExpired("ssh", 30)]
+        with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
+            f.write(b"\x00" * 1024)
+            tmp_path = f.name
+        try:
+            ctx = MagicMock()
+            ctx.image_path = tmp_path
+            ctx.ssh_key_path = ""
+            self.assertTrue(install_sysupgrade(ctx, "192.168.1.1"))
+            self.assertEqual(mock_run.call_count, 2)
+            self.assertEqual(mock_run.call_args.kwargs["timeout"], 30)
+        finally:
+            os.unlink(tmp_path)
+
+    @patch("flash.oem_handlers.subprocess.run")
     def test_install_fails_on_scp_error(self, mock_run):
         mock_run.return_value = _mock_run(stderr="Permission denied", returncode=1)
         with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
@@ -581,6 +670,137 @@ class TestInstallSysupgrade(TestCase):
             self.assertFalse(result)
         finally:
             os.unlink(tmp_path)
+
+    @patch("flash.oem_handlers.subprocess.run", return_value=_mock_run())
+    def test_the_image_upload_names_no_host(self, mock_run):
+        """Pins conwrt#1086: the image is copied on the host, not uploaded.
+
+        `scp_cmd` leaves the destination to the caller, and this one is a
+        bare path. scp copies the image from one place on the host to another
+        and exits 0, and the install then tells the unit to flash a file
+        nothing has put there.
+        """
+        with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
+            f.write(b"\x00" * 1024)
+            tmp_path = f.name
+        try:
+            ctx = MagicMock()
+            ctx.image_path = tmp_path
+            ctx.ssh_key_path = ""
+            self.assertTrue(install_sysupgrade(ctx, "192.168.1.1"))
+            upload = mock_run.call_args_list[0].args[0]
+            self.assertEqual(upload[-2:], [tmp_path, "/tmp/" + os.path.basename(tmp_path)])
+        finally:
+            os.unlink(tmp_path)
+
+
+NO_SUCH_OVERLAY = "/nonexistent/conwrt-oem-install/overlay.tar.gz"
+"""A path that never exists, so the install's cleanup cannot remove a real file."""
+
+UNIT = "192.0.2.10"
+
+
+class TestInstallSysupgradeOnOpenwrtHost(TestCase):
+    """The same install, run from an OpenWrt host: it attaches the identity overlay.
+
+    The overlay is what keeps the next boot from serving DHCP and RA, and
+    what gives the unit its address and its key. Four tests below pin what
+    happens when it fails (conwrt#1085).
+    """
+
+    def setUp(self):
+        image = tempfile.NamedTemporaryFile(suffix=".bin", delete=False)
+        image.write(b"\x00" * 1024)
+        image.close()
+        self.addCleanup(os.unlink, image.name)
+        self.ctx = MagicMock()
+        self.ctx.image_path = image.name
+        self.ctx.ssh_key_path = ""
+
+    def _install(self, overlay=None, build_error=None):
+        """Run the install with every call replaced.
+
+        *overlay* is what the overlay upload returns or raises, and
+        *build_error* is what the overlay build raises. The image upload and
+        the install command succeed. Returns the result, the commands
+        `subprocess.run` was given, the overlay build, and the log lines.
+        """
+        answers = [_mock_run(), overlay if overlay is not None else _mock_run(), _mock_run()]
+        with (
+            patch("platform_utils.detect_platform", return_value="openwrt"),
+            patch("profile.overlay.resolve_overlay_identity",
+                  return_value=("10.0.0.9", "ssh-ed25519 AAAAIDENTITY")),
+            patch("profile.overlay.build_overlay_tarball",
+                  return_value=NO_SUCH_OVERLAY, side_effect=build_error) as build,
+            patch("flash.oem_handlers.subprocess.run", side_effect=answers) as run,
+            patch("flash.oem_handlers.log") as log,
+        ):
+            result = install_sysupgrade(self.ctx, UNIT)
+        commands = [call.args[0] for call in run.call_args_list]
+        return SimpleNamespace(result=result, commands=commands, build=build,
+                               logs=[call.args[0] for call in log.call_args_list])
+
+    def _assert_installed_without_the_overlay(self, seen):
+        self.assertTrue(seen.result)
+        name = os.path.basename(self.ctx.image_path)
+        self.assertEqual(seen.commands[-1][-1], f"sysupgrade -n /tmp/{name}")
+
+    def test_with_nothing_failing_the_overlay_is_attached(self):
+        """The control for the pins below: the same run, with nothing failing."""
+        seen = self._install()
+        self.assertTrue(seen.result)
+        self.assertEqual(seen.build.call_args.kwargs,
+                         {"disable_dhcp": True, "lan_ip": "10.0.0.9",
+                          "authorized_keys": "ssh-ed25519 AAAAIDENTITY"})
+        self.assertEqual(seen.commands[1][-2:],
+                         [NO_SUCH_OVERLAY, f"root@{UNIT}:/tmp/overlay.tar.gz"])
+        name = os.path.basename(self.ctx.image_path)
+        self.assertEqual(seen.commands[2][-1],
+                         f"sysupgrade -n -f /tmp/overlay.tar.gz /tmp/{name}")
+
+    def test_a_failed_overlay_upload_still_installs_without_it(self):
+        """Pins conwrt#1085.
+
+        When the overlay upload fails, the image is installed without the
+        overlay. On its next boot the unit serves DHCP and RA and has neither
+        the address nor the key the overlay carries. The fallback is
+        deliberate (f2c283aa); whether it should stay is an open decision.
+        """
+        seen = self._install(overlay=_mock_run(returncode=1, stderr="scp: refused"))
+        self._assert_installed_without_the_overlay(seen)
+        self.assertIn("Overlay upload failed, falling back to sysupgrade -n.", seen.logs)
+
+    def test_an_overlay_upload_that_cannot_run_also_installs_without_it(self):
+        """Pins conwrt#1085: the install goes on, and the log blames the build step."""
+        seen = self._install(overlay=OSError(2, "No such file or directory"))
+        self._assert_installed_without_the_overlay(seen)
+        self.assertIn("Overlay generation failed ([Errno 2] No such file or directory), "
+                      "falling back to sysupgrade -n.", seen.logs)
+
+    def test_an_overlay_upload_that_times_out_also_installs_without_it(self):
+        """Pins conwrt#1085.
+
+        The other two sysupgrade starters end the run when the overlay upload
+        times out. This one installs without the overlay instead, and the log
+        blames the overlay build for it.
+        """
+        seen = self._install(overlay=subprocess.TimeoutExpired("scp", 30))
+        self._assert_installed_without_the_overlay(seen)
+        self.assertIn("Overlay generation failed (Command 'scp' timed out after 30 seconds), "
+                      "falling back to sysupgrade -n.", seen.logs)
+
+    def test_an_overlay_that_cannot_be_built_also_installs_without_it(self):
+        """Pins conwrt#1085.
+
+        The other two sysupgrade starters end the run when the overlay cannot
+        be built. This one installs without it. Not installing would be the
+        safe half of that outcome.
+        """
+        seen = self._install(build_error=OSError(28, "No space left on device"))
+        self._assert_installed_without_the_overlay(seen)
+        self.assertEqual(len(seen.commands), 2)
+        self.assertIn("Overlay generation failed ([Errno 28] No space left on device), "
+                      "falling back to sysupgrade -n.", seen.logs)
 
 
 class TestInstallMtdWrite(TestCase):
@@ -622,6 +842,47 @@ class TestInstallMtdWrite(TestCase):
             last_call_args = " ".join(mock_run.call_args_list[-1][0][0])
             self.assertNotIn("loader.bin", last_call_args)
             self.assertIn("mtd -r write /tmp/sysupgrade.bin firmware", last_call_args)
+
+    @patch("flash.oem_handlers.subprocess.run")
+    def test_an_install_command_that_outlives_its_timeout_still_succeeds(self, mock_run):
+        mock_run.side_effect = [_mock_run(), _mock_run(), subprocess.TimeoutExpired("ssh", 120)]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sysupgrade = os.path.join(tmpdir, "sysupgrade.bin")
+            loader = os.path.join(tmpdir, "loader.bin")
+            with open(sysupgrade, "wb") as f:
+                f.write(b"\x00" * 1024)
+            with open(loader, "wb") as f:
+                f.write(b"\x00" * 512)
+
+            ctx = MagicMock()
+            ctx.image_path = sysupgrade
+            ctx.ssh_key_path = ""
+            self.assertTrue(install_mtd_write(ctx, "192.168.1.1"))
+            self.assertEqual(mock_run.call_count, 3)
+            self.assertEqual(mock_run.call_args.kwargs["timeout"], 120)
+
+    @patch("flash.oem_handlers.subprocess.run", return_value=_mock_run())
+    def test_both_uploads_name_no_host(self, mock_run):
+        """Pins conwrt#1086: the loader and the image are copied on the host, not uploaded.
+
+        `scp_cmd` leaves the destination to the caller, and both here are
+        bare paths. scp copies each file from one place on the host to
+        another and exits 0. The unit is then told to write files that
+        nothing has put there.
+        """
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sysupgrade = os.path.join(tmpdir, "sysupgrade.bin")
+            loader = os.path.join(tmpdir, "loader.bin")
+            with open(sysupgrade, "wb") as f:
+                f.write(b"\x00" * 1024)
+            with open(loader, "wb") as f:
+                f.write(b"\x00" * 512)
+            ctx = MagicMock()
+            ctx.image_path = sysupgrade
+            ctx.ssh_key_path = ""
+            self.assertTrue(install_mtd_write(ctx, "192.168.1.1"))
+        uploads = [call.args[0][-2:] for call in mock_run.call_args_list[:2]]
+        self.assertEqual(uploads, [[loader, "/tmp/loader.bin"], [sysupgrade, "/tmp/sysupgrade.bin"]])
 
 
 class TestOemHttpStateTransitions(TestCase):
