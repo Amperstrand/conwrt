@@ -316,8 +316,11 @@ esim-bogus-proof: ## NR7101: prove the pre-BPP protocol end-to-end with a BOGUS 
 	@NADANADA_ROUTER=root@$(HOST) \
 		NADANADA_CA_BUNDLE=tools/nadanada/gsma-ci-bundle.pem \
 		python3 tools/nadanada/esim-http-relay/relay.py -- \
-		profile download -a 'LPA:1$$rsp-3104.idemia.io$$BOGUS-BOGUS-BOGUS-BOGUS'
+		profile download -a 'LPA:1$$rsp-3104.idemia.io$$BOGUS-BOGUS-BOGUS-BOGUS' || true
 ## Usage: make esim-bogus-proof HOST=192.0.2.10
+## SM-DP+ refusal causes lpac (and relay.py) to exit non-zero on the expected
+## "Refused" outcome; `|| true` keeps make from failing on that expected refusal
+## while the operator reads the transcript.
 ## The matching ID must stay bogus: the DP address is fixed and not a knob, so
 ## this target cannot be pointed at a real code by accident. A real code passed
 ## here would be consumed at the load stage.

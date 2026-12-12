@@ -142,6 +142,7 @@ def main():
         p.stdin.flush()
     p.wait()
     print(f"[relay] lpac exited rc={p.returncode}", flush=True)
+    sys.exit(p.returncode)
 
 
 if __name__ == "__main__":

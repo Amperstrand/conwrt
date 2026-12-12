@@ -1100,10 +1100,11 @@ esac
 exit 0
 """,
     )
-    # python3: the relay. relay.py does NOT propagate lpac's exit status, which
-    # is exactly why the provisioner has to verdict on the transcript.
+    # python3: the relay. relay.py propagates lpac/ssh's exit status (#961),
+    # and the provisioner checks both exit status and transcript.
     # <stem>.seq (one transcript per line) answers a different transcript per
-    # call; without it every call answers from <stem>.out.
+    # call; without it every call answers from <stem>.out. Optional <stem>.rc
+    # sets the exit status for that command.
     _write_stub(
         shim,
         "python3",
@@ -1118,11 +1119,14 @@ answer() {
     cat "$SHIM/$1.out" 2>/dev/null
   fi
 }
+rc_for() {
+  [ ! -f "$SHIM/$1.rc" ] || exit "$(cat "$SHIM/$1.rc")"
+}
 case "$*" in
-  *"profile list"*)        answer profile-list ;;
-  *"notification list"*)   answer notification-list ;;
-  *"notification process"*) echo '{"type":"lpa","payload":{"code":0,"message":"success"}}' ;;
-  *"profile download"*)    echo '{"type":"lpa","payload":{"code":-1,"message":"stub"}}' ;;
+  *"profile list"*)        answer profile-list; rc_for profile-list ;;
+  *"notification list"*)   answer notification-list; rc_for notification-list ;;
+  *"notification process"*) echo '{"type":"lpa","payload":{"code":0,"message":"success"}}'; rc_for notification-process ;;
+  *"profile download"*)    if [ -f "$SHIM/download.seq" ] || [ -f "$SHIM/download.out" ]; then answer download; else echo '{"type":"lpa","payload":{"code":-1,"message":"stub"}}'; fi; rc_for download ;;
 esac
 exit 0
 """,
@@ -1851,3 +1855,50 @@ def test_provisioner_does_not_read_a_failed_power_off_sample_as_a_reset(provisio
     assert "carries no 'card ready again' proof" in out
     assert "uim-power-off refused" in out, "the gate's reason must reach the operator"
     assert "PHASE 5" not in out
+
+
+def test_provisioner_survives_nonzero_relay_exit_on_download_and_reaches_gate0_after(provisioner):
+    """Under set -euo pipefail, a non-zero download exit from relay.py must not abort before Phase 7 Gate 0 AFTER (#961)."""
+    _reaches_the_paid_step(provisioner, EMPTY_QUEUE + "\n")
+    (provisioner.shim_dir / "download.rc").write_text("255")
+    r, out = provisioner()
+    assert r.returncode != 0
+    assert "download finished rc=255" in out, out
+    assert "PHASE 7: Gate 0 AFTER" in out, out
+    assert "RESULT: failed" in out, out
+
+
+def test_provisioner_retries_euicc_init_timeout_when_relay_exits_nonzero(provisioner):
+    """When the download and its retry both exit non-zero on euicc_init AT timeout, both waits must be guarded (#961)."""
+    _reaches_the_paid_step(provisioner, EMPTY_QUEUE + "\n")
+    (provisioner.shim_dir / "download.out").write_text(AT_TIMEOUT + "\n")
+    (provisioner.shim_dir / "download.rc").write_text("255")
+    r, out = provisioner()
+    assert r.returncode != 0
+    assert "download finished rc=255" in out, out
+    assert "retrying the download once" in out, out
+    assert "retry finished rc=255" in out, out
+    assert "PHASE 7: Gate 0 AFTER" in out, out
+    assert "RESULT: failed" in out, out
+    relay_calls = (provisioner.shim_dir / "relay.args").read_text().splitlines()
+    assert sum("profile download" in line for line in relay_calls) == 2, relay_calls
+
+
+def test_provisioner_gate0_before_rejects_nonzero_relay_exit(provisioner):
+    """A non-zero relay exit on BEFORE profile list must stop Gate 0 BEFORE even if output looks benign (#961)."""
+    _green_before_repower(provisioner)
+    (provisioner.shim_dir / "profile-list.rc").write_text("255")
+    r, out = provisioner()
+    assert r.returncode != 0
+    assert "relay exited 255 on profile list" in out, out
+    assert "PHASE 4" not in out
+
+
+def test_provisioner_count_notifications_rejects_nonzero_relay_exit(provisioner):
+    """A non-zero relay exit on BEFORE notification list is a failed read, never a valid baseline (#961)."""
+    _green_before_repower(provisioner)
+    (provisioner.shim_dir / "notification-list.rc").write_text("255")
+    r, out = provisioner()
+    assert r.returncode != 0
+    assert "no notification baseline" in out, out
+    assert "PHASE 4" not in out
