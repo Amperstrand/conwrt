@@ -8,6 +8,7 @@ Requires: qemu-system-x86_64, losetup, mount
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -17,6 +18,7 @@ import sys
 import time
 from collections.abc import Iterable
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -47,16 +49,27 @@ VM_OVERLAY = REPO_ROOT / "tests" / "integration" / ".openwrt-session.qcow2"
 # would let a CONWRT_TEST_OPENWRT_VERSION override boot the previously
 # cached image — the sidecar must miss when the release changes
 DIGEST_SIDECAR = VM_IMAGE.with_name(VM_IMAGE.name + f".sha256-{OPENWRT_VERSION}")
+# #1009 item 7: digest of the downloaded .img.gz archive verified against the
+# published OpenWrt sha256sums before unpacking. Distinct from DIGEST_SIDECAR
+# (which records the prepped, unpacked VM_IMAGE after _prepare_image mutates it).
+ARCHIVE_DIGEST_SIDECAR = VM_IMAGE.with_name(VM_IMAGE.name + f".sha256-archive-{OPENWRT_VERSION}")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _image_digest() -> str:
-    import hashlib
+class ImageDigestError(RuntimeError):
+    """The downloaded VM image archive failed SHA-256 verification."""
 
+
+def _file_sha256(path: Path) -> str:
     h = hashlib.sha256()
-    with VM_IMAGE.open("rb") as fh:
+    with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _image_digest() -> str:
+    return _file_sha256(VM_IMAGE)
 
 
 def _image_cache_valid() -> bool:
@@ -65,6 +78,133 @@ def _image_cache_valid() -> bool:
     if not DIGEST_SIDECAR.exists():
         return False
     return DIGEST_SIDECAR.read_text().strip() == _image_digest()
+
+
+def _image_sums_url(image_url: str) -> tuple[str, str]:
+    base_url, _, filename = image_url.rpartition("/")
+    if not base_url or not filename:
+        raise ValueError(f"cannot derive sha256sums URL from image URL: {image_url!r}")
+    return f"{base_url}/sha256sums", filename
+
+
+def _parse_sha256sums(text: str, filename: str) -> str | None:
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, listed = parts
+        listed = listed.lstrip("*").strip()
+        if listed == filename:
+            lowered = digest.lower()
+            if _SHA256_HEX_RE.match(lowered):
+                return lowered
+    return None
+
+
+def _fetch_sha256sums(sums_url: str) -> str:
+    try:
+        r = subprocess.run(
+            ["curl", "-sfL", "--retry", "3", "--retry-delay", "2", sums_url],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise RuntimeError(f"could not fetch {sums_url}: {exc}") from exc
+    if r.returncode != 0 or not r.stdout.strip():
+        detail = r.stderr.strip() or f"rc={r.returncode}"
+        raise RuntimeError(f"could not fetch {sums_url}: {detail}")
+    return r.stdout
+
+
+def _archive_cache_digest(gz_path: Path, sidecar: Path, archive_name: str) -> str | None:
+    if not gz_path.is_file() or not sidecar.is_file():
+        return None
+    recorded = _parse_sha256sums(sidecar.read_text(encoding="utf-8", errors="replace"), archive_name)
+    if recorded is None:
+        return None
+    return recorded if _file_sha256(gz_path) == recorded else None
+
+
+def _verify_image_archive(
+    gz_path: Path,
+    image_url: str | None = None,
+    sidecar: Path | None = None,
+) -> str:
+    url = IMAGE_URL if image_url is None else image_url
+    sums_url, archive_name = _image_sums_url(url)
+    if sidecar is not None:
+        cached = _archive_cache_digest(gz_path, sidecar, archive_name)
+        if cached is not None:
+            return cached
+
+    def _fail(expected: str, found: str, detail: str = "") -> NoReturn:
+        gz_path.unlink(missing_ok=True)
+        if sidecar is not None:
+            sidecar.unlink(missing_ok=True)
+        suffix = f" ({detail})" if detail else ""
+        raise ImageDigestError(
+            f"image digest check failed for {archive_name} ({gz_path}): "
+            f"expected {expected}, found {found}{suffix}"
+        )
+
+    if not gz_path.is_file():
+        _fail(f"published sha256 in {sums_url}", "missing file")
+
+    actual = _file_sha256(gz_path)
+    try:
+        sums_text = _fetch_sha256sums(sums_url)
+    except RuntimeError as exc:
+        _fail(f"unavailable ({sums_url})", actual, str(exc))
+
+    expected = _parse_sha256sums(sums_text, archive_name)
+    if expected is None:
+        _fail(f"missing from {sums_url}", actual)
+
+    if actual != expected:
+        _fail(expected, actual)
+
+    if sidecar is not None:
+        sidecar.write_text(f"{expected}  {archive_name}\n")
+    return actual
+
+
+def _download_and_verify_archive(
+    gz_path: Path | None = None,
+    image_url: str | None = None,
+    sidecar: Path | None = None,
+) -> Path:
+    target = VM_IMAGE.with_suffix(".img.gz") if gz_path is None else gz_path
+    url = IMAGE_URL if image_url is None else image_url
+    record = ARCHIVE_DIGEST_SIDECAR if sidecar is None else sidecar
+    _, archive_name = _image_sums_url(url)
+
+    if _archive_cache_digest(target, record, archive_name) is None:
+        target.unlink(missing_ok=True)
+        record.unlink(missing_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        print("Downloading OpenWrt x86_64 image...", flush=True)
+        try:
+            r = subprocess.run(
+                ["curl", "-fL", "--retry", "3", "--retry-delay", "2", "-o", str(target), url],
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            target.unlink(missing_ok=True)
+            pytest.fail(f"curl download failed: {exc}")
+        if r.returncode != 0:
+            target.unlink(missing_ok=True)
+            pytest.fail(f"curl download failed: {r.stderr}")
+        try:
+            _verify_image_archive(target, url, record)
+        except ImageDigestError as exc:
+            pytest.fail(str(exc))
+    return target
 
 
 VM_PIDFILE = REPO_ROOT / "tests" / "integration" / ".openwrt-session-vm.pid"
@@ -450,26 +590,17 @@ def openwrt_vm():
         # derived state so nothing derived from the dirty image survives.
         for stale in (
             VM_IMAGE,
-            VM_IMAGE.with_suffix(".img.gz"),
             VM_IMAGE.with_name(VM_IMAGE.name + f".prepped-{OPENWRT_VERSION}"),
             VM_BASE,
             DIGEST_SIDECAR,
         ):
             stale.unlink(missing_ok=True)
-        print("Downloading OpenWrt x86_64 image...", flush=True)
-        VM_IMAGE.parent.mkdir(parents=True, exist_ok=True)
-        gz_path = VM_IMAGE.with_suffix(".img.gz")
-        r = subprocess.run(
-            ["curl", "-fL", "--retry", "3", "--retry-delay", "2", "-o", str(gz_path), IMAGE_URL],
-            capture_output=True,
-            text=True,
-        )
-        if r.returncode != 0:
-            pytest.fail(f"curl download failed: {r.stderr}")
+        gz_path = _download_and_verify_archive()
         # gunzip exit 2 = warning (e.g. "trailing garbage ignored"), not a real failure
         r = subprocess.run(["gunzip", "-f", str(gz_path)], capture_output=True, text=True)
         if r.returncode not in (0, 2) or not VM_IMAGE.exists():
             pytest.fail(f"gunzip failed (exit {r.returncode}): {r.stderr}")
+        ARCHIVE_DIGEST_SIDECAR.unlink(missing_ok=True)
         print(f"OpenWrt image ready: {VM_IMAGE} ({VM_IMAGE.stat().st_size} bytes)", flush=True)
         _download_prebake_packages()
         _prepare_image(VM_IMAGE)
