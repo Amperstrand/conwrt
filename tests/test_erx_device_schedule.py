@@ -1173,8 +1173,8 @@ class TestBridgeRender:
         assert f"\tchain {BCHAIN} {{\n\t\ttype filter hook forward priority -1; policy accept;\n\n" in text
         assert text.endswith("\t}\n}\n")
         to, back = brules(text)
-        assert to == f'ether saddr {MAC} meta hour "20:00:00"-"22:59:59" counter drop comment "!sched: kid-pc to-wan"'
-        assert back == f'ether daddr {MAC} meta hour "20:00:00"-"22:59:59" counter drop comment "!sched: kid-pc from-wan"'
+        assert to == f'ether saddr {MAC} meta hour "20:00:00"-"22:59:59" counter drop comment "!sched: kid-pc to-any"'
+        assert back == f'ether daddr {MAC} meta hour "20:00:00"-"22:59:59" counter drop comment "!sched: kid-pc from-any"'
         assert "oifname" not in text and "iifname" not in text and "reject" not in text
         spec = next(line for line in text.splitlines() if line.startswith(sched.SPEC_PREFIX))
         spec = json.loads(spec[len(sched.SPEC_PREFIX) :])
@@ -1184,17 +1184,45 @@ class TestBridgeRender:
 
     def test_hours_are_router_clock_time_exactly_as_in_router_mode(self):
         [to], [router_to] = brules(bridge([block()], offset="-0500"))[:1], rules(include([block()], offset="-0500"))[0]
-        assert to.split(" meta ")[1] == router_to.split(" meta ")[1].replace("counter reject", "counter drop")
+        assert to.split(" meta ")[1] == router_to.split(" meta ")[1].replace("counter reject", "counter drop").replace("to-wan", "to-any")
         assert 'meta hour "15:00:00"-"17:59:59"' in to
 
     def test_weekdays_pause_and_bonus_render_like_router_mode_on_the_mac(self):
         text = bridge([block(days=("mon", "fri"), allow_until="2026-12-07T21:30:00+00:00", paused=True)])
         to = [line for line in brules(text) if " saddr " in line]
         assert to == [
-            f'ether saddr {MAC} counter drop comment "!sched: kid-pc paused to-wan"',
-            f'ether saddr {MAC} meta time "2000-01-01 00:00:00"-"2026-12-07 21:30:00" counter accept comment "!sched: kid-pc bonus to-wan"',
-            f'ether saddr {MAC} meta day {{ Monday, Friday }} meta hour "20:00:00"-"22:59:59" counter drop comment "!sched: kid-pc to-wan"',
+            f'ether saddr {MAC} counter drop comment "!sched: kid-pc paused to-any"',
+            f'ether saddr {MAC} meta time "2000-01-01 00:00:00"-"2026-12-07 21:30:00" counter accept comment "!sched: kid-pc bonus to-any"',
+            f'ether saddr {MAC} meta day {{ Monday, Friday }} meta hour "20:00:00"-"22:59:59" counter drop comment "!sched: kid-pc to-any"',
         ]
+
+    def test_the_comments_say_to_any_in_bridge_mode_and_to_wan_in_router_mode(self):
+        """A bridge has no WAN to match on and cuts LAN traffic too; the rule
+        comments say so instead of reading to-wan / from-wan (#1051)."""
+        paused = block(allow_until="2026-12-07T21:30:00+00:00", paused=True)
+        bridge_labels = sorted(line.rsplit("comment ", 1)[1] for line in brules(bridge([paused])))
+        router_labels = sorted(line.rsplit("comment ", 1)[1] for line in sum(rules(include([paused])), []))
+        assert bridge_labels == [
+            '"!sched: kid-pc bonus from-any"',
+            '"!sched: kid-pc bonus to-any"',
+            '"!sched: kid-pc from-any"',
+            '"!sched: kid-pc paused from-any"',
+            '"!sched: kid-pc paused to-any"',
+            '"!sched: kid-pc to-any"',
+        ]
+        assert router_labels == [label.replace("to-any", "to-wan").replace("from-any", "from-wan") for label in bridge_labels]
+        assert "to-wan" not in bridge([block()]) and "from-wan" not in bridge([block()])
+
+    def test_the_file_itself_says_the_lan_is_cut_too(self):
+        """The file on the box is what whoever opens it has: its device line
+        and the table's comment say what a bridge cuts (#1051)."""
+        text = bridge([block()])
+        assert f"# kid-pc ({MAC}): nothing through this box 21:00-00:00 {TZ}, every day" in text
+        assert "# In a window every frame the box bridges for a device is dropped, whatever its destination:" in text
+        assert "# the internet and the LAN alike — a bridge has no WAN interface to tell them apart." in text
+        router = include([block()])
+        assert f"# kid-pc ({MAC}): no internet 21:00-00:00 {TZ}, every day" in router
+        assert "the LAN alike" not in router and "nothing through this box" not in router
 
     def test_router_mode_still_needs_a_wan_interface_and_an_unknown_mode_is_refused(self):
         with pytest.raises(sched.ScheduleError, match="bad WAN interface name"):
@@ -1295,11 +1323,26 @@ class TestBridgeModes:
         out = []
         sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC, "--dry-run"), fake.rt, log=out.append)
         assert f"mode router: {F}, WAN interface eth0" in "\n".join(out)
+        assert not any("cuts the device off" in line for line in out)
 
     def test_a_device_without_one_goes_to_the_bridge(self, ap):
         out = []
         sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC, "--dry-run"), ap.rt, log=out.append)
         assert f"mode bridge: {B}" in "\n".join(out)
+
+    def test_set_in_bridge_mode_says_the_lan_is_cut_too(self, ap):
+        """A bridge has no WAN to match on: in a window the device reaches
+        nothing through the box, the LAN included. `set` says so (#1051)."""
+        out = []
+        assert sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC, "--dry-run"), ap.rt, log=out.append) == 0
+        assert "  note: bridge mode cuts the device off from the LAN too, not only from the internet" in out
+        assert f"kid-pc ({MAC}): nothing through this box 21:00-00:00 {TZ}, every day" in out
+
+    def test_status_in_bridge_mode_says_nothing_through_this_box(self, ap):
+        ap.bfile = ap.blive = bridge([block()])
+        out = []
+        assert sched.cmd_status(args("status"), ap.rt, log=out.append) == 0
+        assert f"  kid-pc ({MAC}): nothing through this box 21:00-00:00 {TZ}, every day" in out
 
     def test_mode_says_which_and_router_mode_still_needs_a_wan_interface(self, fake, ap):
         out = []
@@ -1313,11 +1356,11 @@ class TestBridgeModes:
         ap.bfile = ap.blive = bridge([block()])
         out = []
         assert sched.cmd_extend(args("extend", "--device", "kid-pc", "--minutes", "15"), ap.rt, log=out.append) == 0
-        assert any("bonus to-wan" in line for line in ap.blive.splitlines())
+        assert any("bonus to-any" in line for line in ap.blive.splitlines())
         assert sched.cmd_sync(args("sync"), ap.rt, log=out.append) == 0
         assert "in sync" in "\n".join(out)
         assert sched.cmd_pause(args("pause", "--device", "kid-pc"), ap.rt, log=out.append) == 0
-        assert "PAUSED" in "\n".join(out) and "paused to-wan" in ap.blive
+        assert "PAUSED" in "\n".join(out) and "paused to-any" in ap.blive
         assert sched.cmd_status(args("status"), ap.rt, log=out.append) == 0
         text = "\n".join(out)
         assert f"mode bridge: {B}" in text and "IN SYNC" in text
@@ -1326,10 +1369,10 @@ class TestBridgeModes:
 
     def test_status_reads_the_counters_of_the_bridge_chain(self, ap):
         ap.bfile = ap.blive = bridge([block()])
-        ap.hook = lambda cmd, stdin: (0, '\t\tether saddr 02:00:00:aa:bb:01 meta hour "20:00:00"-"22:59:59" counter packets 7 bytes 294 drop comment "!sched: kid-pc to-wan"\n') if cmd == BLIST else None
+        ap.hook = lambda cmd, stdin: (0, '\t\tether saddr 02:00:00:aa:bb:01 meta hour "20:00:00"-"22:59:59" counter packets 7 bytes 294 drop comment "!sched: kid-pc to-any"\n') if cmd == BLIST else None
         out = []
         assert sched.cmd_status(args("status"), ap.rt, log=out.append) == 0
-        assert "     kid-pc to-wan 7 packet(s) hit since the last reload" in out
+        assert "     kid-pc to-any 7 packet(s) hit since the last reload" in out
 
     def test_a_sync_after_the_clock_moved_reloads_through_the_bridge_path(self, ap):
         ap.bfile = ap.blive = bridge([block()])
