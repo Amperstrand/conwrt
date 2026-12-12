@@ -154,6 +154,18 @@ def cmd_check() -> int:
         return 1
 
 
+def _count_answered(text: str) -> int | None:
+    """A remote count as an int, or None when the router did not answer one.
+
+    A probe that cannot be read is a failed check, not a traceback and not a
+    zero: the caller says so and `check` fails closed.
+    """
+    try:
+        return int(text.strip() or "0")
+    except ValueError:
+        return None
+
+
 def _check_probe() -> int:
     errors: list[str] = []
     proc = ssh("pgrep dnsmasq | head -1")
@@ -171,15 +183,23 @@ def _check_probe() -> int:
         errors.append(f"DNS NOT resolving: {dns[:100]}")
 
     leases = ssh("wc -l < /tmp/dhcp.leases 2>/dev/null || echo 0")
-    count = int(leases.strip() or "0")
-    if count > 0:
+    count = _count_answered(leases)
+    if count is None:
+        errors.append(f"DHCP lease count unreadable: {leases.strip()[:80]!r}")
+    elif count > 0:
         print(f"  ✓ DHCP leases active ({count})")
     else:
         errors.append("DHCP lease file EMPTY — no clients have addresses")
 
-    log = ssh("logread | grep -c 'dnsmasq.*FAILED\\|dnsmasq.*crash' 2>/dev/null || echo 0")
-    crashes = int(log.strip() or "0")
-    if crashes == 0:
+    # BusyBox `grep -c` prints the count itself and exits 1 when nothing
+    # matched. The `|| echo 0` this line carried added a second `0` on every
+    # healthy router, `int()` raised on '0\n0', and the check could never say
+    # HEALTHY (#1036).
+    log = ssh("logread 2>/dev/null | grep -c 'dnsmasq.*FAILED\\|dnsmasq.*crash' || true")
+    crashes = _count_answered(log)
+    if crashes is None:
+        errors.append(f"dnsmasq crash count unreadable: {log.strip()[:80]!r}")
+    elif crashes == 0:
         print(f"  ✓ No dnsmasq crash entries in log")
     else:
         errors.append(f"dnsmasq has {crashes} crash log entries")
