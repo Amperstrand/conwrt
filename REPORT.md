@@ -64,4 +64,26 @@ Only local stub-based tests were run. No router/phone operations, deployment,
 network configuration changes, purchases, or live measurements were performed.
 No merge, force-push, reset, or deletion was performed.
 
-Publication and document privacy-check evidence will be appended after read-back.
+## Publication and privacy checks
+
+During recovery, another publisher added documentation commit `6929dd68` and
+opened #1182 on this same branch. That surviving findings document at
+`docs/nr7101/N2-FAILOVER-FOLLOWUP.md` was preserved, read, and checked; it contains
+no implementation. The existing PR was reused and converted to draft, not
+replaced with another PR.
+
+Recovery commit: `3fae5a2df88c891e89a4d220cc39ee7bcf165c87`.
+Verified fork remote SHA after that push:
+`3fae5a2df88c891e89a4d220cc39ee7bcf165c87`.
+PR: https://github.com/Amperstrand/conwrt/pull/1182 (base: `master`).
+These hashes identify the recovery payload; the subsequent report-only commit
+records this read-back without claiming its own recursive commit hash.
+
+`git diff --check`: exit 0. `gitleaks stdin --redact` on each changed document:
+exit 0, no leaks found. A document privacy-pattern check on this report exited
+0; manual review of both documents found no specimen identifiers, private
+addresses or SSIDs. The commit credential gate also passed.
+
+The initial attempt to create a PR exited 1 because #1182 already existed.
+`gh pr ready --undo` successfully converted it to draft. `gh pr edit` encountered
+a deprecated Projects API error; metadata update is handled through the REST API.
