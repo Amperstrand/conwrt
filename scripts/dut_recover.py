@@ -225,7 +225,6 @@ def main():
     else:
         print(f"  WARNING: {dut_ip} not serving HTTP yet — check manually")
     adopt = run(["ssh", "-J", args.rig, *ssh_opts(batch=True),
-                 "-o", "StrictHostKeyChecking=accept-new",
                  f"root@{dut_ip}",
                  "ubus call system board | grep -E '\"model\"|\"version\"'; "
                  "uci set dhcp.lan.ignore='1'; uci set dhcp.lan.ra='disabled'; "
