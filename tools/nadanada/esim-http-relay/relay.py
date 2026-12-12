@@ -2,6 +2,24 @@
 """lpac http-stdio relay (generic): relay.py -- <lpac args...>
 Runs lpac ON the router (at_csim) and serves its SM-DP+ HTTP requests locally.
 
+Where this runs / when it can't:
+  - Host-side by design: a unit with no installed profile has no WAN, so SM-DP+
+    HTTP/TLS must terminate on a host that has WAN. Running relay.py on the
+    router itself cannot reach the SM-DP+.
+  - Wrong-side failure: `es9p_initiate_authentication: HTTP transport failed`
+    reads like a server bug, but is a prerequisite / wrong-side (or TLS/routing)
+    fault before BPP creation.
+  - Two free proofs to run before spending an activation code:
+      1. Bare GET to the SM-DP+ from the relay host (e.g. `make esim-dp-reach`):
+         any HTTP status passes (403/405 is normal); a TLS error or timeout does not.
+      2. Full pre-BPP exchange with a bogus matching ID (e.g. `make esim-bogus-proof`)
+         that must end in `Refused`.
+  - Stdio wire protocol (one JSON line each way):
+    `{"type":"http","payload":{"url","tx","headers"}} -> {"type":"http","payload":{"rcode","rx"}}`
+    so a relay that parses but never replies is distinguishable from one on the wrong side.
+  - SSH host key note: the router hop passes `StrictHostKeyChecking=no` (not changed
+    here; keep this in mind before pointing it at a shared L2).
+
 Host variables: NADANADA_ROUTER (ssh destination), NADANADA_AT_DEVICE (the router-side
 AT port), NADANADA_CA_BUNDLE (PEM for the SM-DP+ TLS check), NADANADA_RELAY_STOP_BEFORE
 (an ES9+ function the relay answers itself instead of sending it to the SM-DP+). The lpac
