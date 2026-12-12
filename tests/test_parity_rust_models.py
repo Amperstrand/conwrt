@@ -41,7 +41,7 @@ def conwrt_bin() -> Path:
     # THIRD copy of the #432 hazard class (2026-11-24 audit): the hardcoded
     # CARGO_TARGET_DIR-or-./target guess missed the global-config redirect;
     # resolve through cargo metadata like the parity harnesses.
-    from test_parity_rust_plan import _resolve_target_dir
+    from test_parity_rust_plan import _require_built, _resolve_target_dir
 
     target_dir = _resolve_target_dir(cargo, REPO)
     bin_path = target_dir / "debug" / "conwrt"
@@ -58,7 +58,7 @@ def conwrt_bin() -> Path:
             f"conwrt build failed (exit {build.returncode}):\n"
             f"{build.stderr.strip()}"
         )
-    assert bin_path.exists(), f"{bin_path} missing after cargo build"
+    _require_built(cargo, bin_path, REPO)
     return bin_path
 
 

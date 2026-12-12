@@ -23,6 +23,11 @@
 #                                                     # update that lane's ledger row;
 #                                                     # an empty value removes the key.
 #                                                     # Not by hand (#988).
+#                                                     # The rows live in
+#                                                     # <hub>/data/active-sessions.jsonl.
+#                                                     # CONWRT_SESSION_LEDGER=<path>
+#                                                     # is how to point a command at a
+#                                                     # copy; a bare LEDGER is not read.
 #   scripts/dev-session.sh sweep [--apply] [--days N] [name ...]
 #                                                     # classify every worktree:
 #                                                     # retire merged, reap idle
@@ -46,17 +51,27 @@ if _hub="$(git -C "$REPO_ROOT" worktree list --porcelain 2>/dev/null \
    && [ -n "$_hub" ] && [ -d "$_hub" ]; then
     REPO_ROOT="$_hub"
 fi
-LEDGER="$REPO_ROOT/data/active-sessions.jsonl"
+# #1046: `LEDGER=<copy>` in the environment was ignored, and a note meant for
+# the copy edited the real rows. The override has its own name. A bare LEDGER
+# is still not read — issue_sweep.sh exports one into every unit it runs —
+# but it is no longer silent about it.
+if [ -z "${CONWRT_SESSION_LEDGER:-}" ] && [ -n "${LEDGER:-}" ]; then
+    echo "dev-session.sh: LEDGER is set in the environment and is not read. Rows are written" \
+         "to $REPO_ROOT/data/active-sessions.jsonl. To try a command against a copy, set" \
+         "CONWRT_SESSION_LEDGER=<path>." >&2
+fi
+LEDGER="${CONWRT_SESSION_LEDGER:-$REPO_ROOT/data/active-sessions.jsonl}"
 pid_dir() { echo "${TMPDIR:-/tmp}/opencode/conwrt-$1/pids"; }
 
 cmd="${1:-}"; shift || true
 
-ledger_lock() { echo "$REPO_ROOT/data/.sessions.lock"; }
+# The lock sits next to the ledger it guards: the hub's own, or a copy's.
+ledger_lock() { echo "$(dirname "$LEDGER")/.sessions.lock"; }
 
 # All ledger rewrites run under an flock so a concurrent `start` append
 # can never be lost to a filter-rewrite (lost-update race, review finding).
 ledger_add() { # name worktree ports
-    mkdir -p "$REPO_ROOT/data"
+    mkdir -p "$(dirname "$LEDGER")"
     (
       flock 9
       printf '{"session":"%s","worktree":"%s","ports":"%s","started":"%s"}\n' \
@@ -72,7 +87,7 @@ ledger_add() { # name worktree ports
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ledger_rewrite() { # arguments for dev_session_ledger.py
     [ -f "$LEDGER" ] || [ "$1" = note ] || return 0 # no ledger: nothing to drop
-    mkdir -p "$REPO_ROOT/data"
+    mkdir -p "$(dirname "$LEDGER")"
     (
       flock 9
       python3 "$HERE/dev_session_ledger.py" "$@"
