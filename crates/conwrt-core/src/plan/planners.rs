@@ -4835,6 +4835,21 @@ pub(super) fn plan_ap_nostr_id(
     let npub24: String = ap.npub.chars().take(24).collect();
     let ops = vec![
         PlanOp::Shell {
+            // 1.x `_foreign_key_guard`: a key already on the unit is never
+            // replaced, and the supplied npub is never stamped beside another
+            // one. First, so a refusal writes nothing. Golden-compared
+            // byte-for-byte with 1.x.
+            command: format!(
+                "_other=''; \
+                 [ -f /etc/tollgate/ap-npub ] && [ \"$(cat /etc/tollgate/ap-npub)\" != '{}' ] \
+                 && _other=\"$_other /etc/tollgate/ap-npub\"; \
+                 [ -f /etc/tollgate/ap-nsec ] && [ \"$(cat /etc/tollgate/ap-nsec)\" != '{}' ] \
+                 && _other=\"$_other /etc/tollgate/ap-nsec\"; \
+                 if [ -n \"$_other\" ]; then echo \"ap-nostr-id: another key is already on this unit:$_other. Remove it to replace it; nothing was changed.\" >&2; exit 1; fi",
+                ap.npub, ap.nsec
+            ),
+        },
+        PlanOp::Shell {
             command: "mkdir -p /etc/tollgate".into(),
         },
         PlanOp::Shell {

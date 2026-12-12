@@ -2838,6 +2838,43 @@ fn ap_nostr_id_gates_match_1x_plus_charset() {
 }
 
 #[test]
+fn ap_nostr_id_refuses_a_key_already_on_the_unit_before_writing() {
+    // 1.x `_foreign_key_guard` (#1133): the first op compares both key files
+    // with the pair supplied and exits, writing nothing, on a difference.
+    // Byte-identical to 1.x (golden above); what this pins is the position:
+    // first, ahead of every write and of the `uci set` that stamps the npub.
+    let ap = ApNostrIdProfile {
+        npub: "npub1qqv9p7wq3zq5x2swp3jv4tdd6syr8whs".into(),
+        nsec: "nsec1qqv9p7wq3zq5x2swp3jv4tdd6syr8whs".into(),
+    };
+    let plan = plan_for(Profile::ApNostrId(ap.clone()));
+    let PlanOp::Shell { command: first } = &plan.ops[0] else {
+        panic!("the guard must be the first op, so a refusal writes nothing");
+    };
+    assert!(first.starts_with(&format!(
+        "_other=''; [ -f /etc/tollgate/ap-npub ] && [ \"$(cat /etc/tollgate/ap-npub)\" != '{}' ]",
+        ap.npub
+    )));
+    assert!(first.contains(&format!(
+        "[ -f /etc/tollgate/ap-nsec ] && [ \"$(cat /etc/tollgate/ap-nsec)\" != '{}' ]",
+        ap.nsec
+    )));
+    assert!(first.ends_with("nothing was changed.\" >&2; exit 1; fi"));
+    assert!(
+        !first.contains('\n'),
+        "one line: a `sh -c` runner gets the whole guard"
+    );
+    let stamp = plan
+        .ops
+        .iter()
+        .position(
+            |op| matches!(op, PlanOp::Shell { command } if command.contains(".nas_identifier=")),
+        )
+        .expect("the plan stamps nas_identifier");
+    assert!(stamp > 0);
+}
+
+#[test]
 fn mptcp_bonding_shape_and_gates_match_1x() {
     let mp = MptcpBondingProfile {
         server_ipv4: "203.0.113.7".into(),
