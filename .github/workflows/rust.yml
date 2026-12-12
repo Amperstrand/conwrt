@@ -13,9 +13,13 @@ on:
       - "rust-toolchain.toml"
       - "Makefile"
       - "models/**"
+      - "schemas/**"
       - "scripts/rust_nostd_parity.py"
+      - "scripts/parity_negative_check.py"
       - "scripts/sdk_rust_version.py"
       - "scripts/openwrt-toolchain.json"
+      - "tests/test_model_schema_parity.py"
+      - "tests/fixtures/schema-negative/**"
   push:
     branches: [master]
     paths:
@@ -26,9 +30,14 @@ on:
       - "Cargo.lock"
       - ".github/workflows/rust.yml"
       - "rust-toolchain.toml"
+      - "models/**"
+      - "schemas/**"
       - "scripts/rust_nostd_parity.py"
+      - "scripts/parity_negative_check.py"
       - "scripts/sdk_rust_version.py"
       - "scripts/openwrt-toolchain.json"
+      - "tests/test_model_schema_parity.py"
+      - "tests/fixtures/schema-negative/**"
 
 permissions:
   contents: read

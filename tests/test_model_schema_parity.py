@@ -85,3 +85,71 @@ def test_negative_manifest_stays_in_sync():
         f"schema-negative manifest out of sync — fixtures: {sorted(dirs)}, "
         f"recorded: {sorted(manifest)}"
     )
+
+
+def _workflow_event_paths(text: str, event: str) -> list[str]:
+    """Extract `on.<event>.paths` entries without requiring PyYAML.
+
+    The Rust CI job runs `make parity-check` with only pytest + jsonschema
+    installed, so this test stays dependency-free.
+    """
+    in_on = False
+    in_event = False
+    in_paths = False
+    event_indent = 0
+    paths_indent = 0
+    paths: list[str] = []
+
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        stripped = line.strip()
+
+        if indent == 0:
+            in_on = stripped == "on:"
+            in_event = False
+            in_paths = False
+            continue
+        if not in_on:
+            continue
+
+        if in_event and indent <= event_indent:
+            in_event = False
+            in_paths = False
+        if not in_event:
+            if stripped == f"{event}:":
+                in_event = True
+                event_indent = indent
+            continue
+
+        if in_paths and indent <= paths_indent:
+            in_paths = False
+        if not in_paths:
+            if stripped == "paths:":
+                in_paths = True
+                paths_indent = indent
+            continue
+
+        if stripped.startswith("- "):
+            paths.append(stripped[2:].strip().strip("\"'"))
+
+    return paths
+
+
+@pytest.mark.parametrize("event", ["pull_request", "push"])
+def test_rust_workflow_triggers_on_parity_paths(event):
+    workflow = (ROOT / ".github" / "workflows" / "rust.yml").read_text()
+    paths = set(_workflow_event_paths(workflow, event))
+    required = {
+        "models/**",
+        "schemas/**",
+        "scripts/parity_negative_check.py",
+        "tests/test_model_schema_parity.py",
+        "tests/fixtures/schema-negative/**",
+    }
+    missing = sorted(required - paths)
+    assert not missing, (
+        f".github/workflows/rust.yml on.{event}.paths omits parity inputs: {missing}"
+    )

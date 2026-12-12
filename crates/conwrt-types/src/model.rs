@@ -38,9 +38,8 @@ pub struct SerialConsole {
     /// Bootloader identification string, when documented.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootloader: Option<String>,
-    /// Where the values were verified from (evidence trail).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub verified_from: Option<String>,
+    /// Where the values were verified from (required non-empty evidence trail, #339).
+    pub verified_from: String,
     /// Free-form operator note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -344,6 +343,7 @@ mod tests {
             "openwrt":{"target":"t/t","device":"d","profile":"p","version":"1"},
             "flash_methods":{"m":{"description":"x"}},
             "serial_console":{"baud":57600,"console_device":"ttyS0",
+                              "verified_from":"live unit /proc/consoles",
                               "voltage":"3.3","connector":"RJ45"}}"#;
         let value: serde_json::Value = serde_json::from_str(json).unwrap();
         let model: DeviceModel = serde_json::from_value(value.clone()).unwrap();
