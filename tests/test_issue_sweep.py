@@ -593,6 +593,10 @@ def test_worktree_lock_is_not_held_while_the_agent_runs(sweep):
     sync_dir = s.root / "agent-sync"
     sync_dir.mkdir()
     agent = s.bin / "opencode"
+    # Barrier before probing flock: checking before the sibling finishes stage()
+    # races its legitimate worktree add, and letting the sibling exit early races
+    # its worktree remove. Unit 8 parks inside its agent until unit 7 finishes
+    # the flock check, so neither unit is in git worktree when flock -n runs.
     agent.write_text(
         f"""#!/usr/bin/env bash
 set -u
@@ -603,23 +607,37 @@ while [ $# -gt 0 ]; do
 done
 cat >/dev/null
 echo "call title=sweep-$N cwd=$PWD" >> "$SWEEP_AGENT_LOG"
-if [ ! -f "$SWEEP_WORKTREE_PARENT/.worktree.lock" ]; then
-    echo "LOCK_FILE_MISSING_UNDER_WORKTREE_PARENT"
-    exit 1
-fi
-if ! flock -n "$SWEEP_WORKTREE_PARENT/.worktree.lock" true; then
-    echo "LOCK_WAS_HELD_IN_AGENT"
-    exit 1
-fi
 touch "{sync_dir}/started-$N"
-other=$([ "$N" = 7 ] && echo 8 || echo 7)
-for _ in $(seq 1 120); do
-    [ -e "{sync_dir}/started-$other" ] && break
-    command -p sleep 0.05
-done
-if [ ! -e "{sync_dir}/started-$other" ]; then
-    echo "SIBLING_NEVER_ENTERED_AGENT"
-    exit 1
+if [ "$N" = 7 ]; then
+    for _ in $(seq 1 200); do
+        [ -e "{sync_dir}/started-8" ] && break
+        command -p sleep 0.05
+    done
+    if [ ! -e "{sync_dir}/started-8" ]; then
+        echo "SIBLING_NEVER_ENTERED_AGENT"
+        touch "{sync_dir}/done-7"
+        exit 1
+    fi
+    if [ ! -f "$SWEEP_WORKTREE_PARENT/.worktree.lock" ]; then
+        echo "LOCK_FILE_MISSING_UNDER_WORKTREE_PARENT"
+        touch "{sync_dir}/done-7"
+        exit 1
+    fi
+    if ! flock -n "$SWEEP_WORKTREE_PARENT/.worktree.lock" true; then
+        echo "LOCK_WAS_HELD_IN_AGENT"
+        touch "{sync_dir}/done-7"
+        exit 1
+    fi
+    touch "{sync_dir}/done-7"
+else
+    for _ in $(seq 1 200); do
+        [ -e "{sync_dir}/done-7" ] && break
+        command -p sleep 0.05
+    done
+    if [ ! -e "{sync_dir}/done-7" ]; then
+        echo "SIBLING_NEVER_FINISHED_LOCK_CHECK"
+        exit 1
+    fi
 fi
 echo "RESULT issue=$N verdict=LANDED action=none closed=yes"
 """
