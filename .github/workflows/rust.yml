@@ -20,6 +20,7 @@ on:
       - "scripts/openwrt-toolchain.json"
       - "tests/test_model_schema_parity.py"
       - "tests/fixtures/schema-negative/**"
+      - "requirements-dev.lock"
   push:
     branches: [master]
     paths:
@@ -38,6 +39,7 @@ on:
       - "scripts/openwrt-toolchain.json"
       - "tests/test_model_schema_parity.py"
       - "tests/fixtures/schema-negative/**"
+      - "requirements-dev.lock"
 
 permissions:
   contents: read
@@ -86,9 +88,12 @@ jobs:
           # Same cross-check for the executor's embassy-net TcpHttpIo
           # (#226 slice 3) — the F746 app builds it, host CI must too.
           cargo check -p conwrt-executor --no-default-features --features embassy-net --target thumbv7em-none-eabihf
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
       - name: Model-schema parity (#118)
         run: |
-          python3 -m pip install --quiet pytest jsonschema
+          python3 -m pip install --quiet --require-hashes --only-binary :all: -r requirements-dev.lock
           make parity-check
       # Tier-C firmware (apps/conwrt-stm32, excluded from the workspace).
       # Must run with CWD inside the app: its .cargo/config.toml carries the
