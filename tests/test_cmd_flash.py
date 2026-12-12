@@ -163,6 +163,9 @@ class CmdFlashTestCase(TestCase):
                 return_value="rand-pw"),
             "_fetch_image": patch(
                 "conwrt.flash_dispatcher._fetch_image"),
+            "_declared_image_suffix": patch(
+                "conwrt.flash_dispatcher._declared_image_suffix",
+                return_value="squashfs-sysupgrade.bin"),
             "suspend_wifi": patch(
                 "conwrt.flash_dispatcher.suspend_wifi"),
             "restore_wifi": patch(
@@ -885,6 +888,49 @@ class TestCmdFlashSourceImage(CmdFlashTestCase):
         self.assertEqual(
             self.mocks["_fetch_image"].call_args.kwargs.get("suffix"), "squashfs-factory.bin")
 
+    def test_a_unit_that_runs_openwrt_is_given_the_sysupgrade_flavour(self):
+        """#1125: a model's `openwrt.image_suffix` is its recovery artefact (for
+        the COVR-X1860 a factory image for the D-Link upload). On a unit that
+        runs OpenWrt the flash is a `sysupgrade`, and that is not its image."""
+        self.mocks["_detect_boot_state"].return_value = "openwrt"
+        self.run_cmd_flash(_make_args(image=None, request_image=False))
+        self.assertEqual(
+            self.mocks["_fetch_image"].call_args.kwargs.get("suffix"), "squashfs-sysupgrade.bin")
+
+    def test_a_recovery_flash_keeps_the_models_declared_flavour(self):
+        for boot_state, extra in (("unknown", {}), ("openwrt", {"force_uboot": True})):
+            with self.subTest(boot_state=boot_state, **extra):
+                self.mocks["_detect_boot_state"].return_value = boot_state
+                self.mocks["_fetch_image"].reset_mock()
+                self.run_cmd_flash(_make_args(image=None, request_image=False, **extra))
+                self.assertEqual(self.mocks["_fetch_image"].call_args.kwargs.get("suffix"), None)
+
+    def test_mtd_write_keeps_the_models_declared_flavour(self):
+        self.mocks["_detect_boot_state"].return_value = "openwrt"
+        self.mocks["_build_profile_from_model"].return_value = _make_profile(
+            flash_method="mtd-write")
+        self.run_cmd_flash(_make_args(image=None, request_image=False))
+        self.assertEqual(self.mocks["_fetch_image"].call_args.kwargs.get("suffix"), None)
+
+    def test_the_env_decides_the_flavour_on_a_unit_that_runs_openwrt(self):
+        self.mocks["_detect_boot_state"].return_value = "openwrt"
+        with patch.dict("os.environ", {"CONWRT_IMAGE_SUFFIX": "squashfs-factory.bin"}):
+            self.run_cmd_flash(_make_args(image=None, request_image=False))
+        self.assertEqual(
+            self.mocks["_fetch_image"].call_args.kwargs.get("suffix"), "squashfs-factory.bin")
+
+    def test_the_flavour_change_is_said(self):
+        """The model declares a factory image and the unit runs OpenWrt: the
+        operator is told which flavour was sourced and why."""
+        self.mocks["_detect_boot_state"].return_value = "openwrt"
+        self.mocks["_declared_image_suffix"].return_value = "squashfs-factory.bin"
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_cmd_flash(_make_args(image=None, request_image=False))
+        self.assertEqual(rc, 0)
+        self.assertIn("squashfs-sysupgrade.bin (written by sysupgrade; squashfs-factory.bin "
+                      "is the model's recovery image)", out.getvalue())
+
     def test_suspend_wifi_wraps_and_restores(self):
         self.mocks["suspend_wifi"].return_value = "nmcli"
         rc = self.run_cmd_flash(_make_args(suspend_wifi=True))
@@ -896,6 +942,34 @@ class TestCmdFlashSourceImage(CmdFlashTestCase):
         self.run_cmd_flash(_make_args(suspend_wifi=False))
         self.mocks["suspend_wifi"].assert_not_called()
         self.mocks["restore_wifi"].assert_not_called()
+
+
+class TestCmdFlashNothingAnswered(CmdFlashTestCase):
+    """#1144: with no --ip the probe asks the model's default address. A unit
+    that runs elsewhere never hears it, and the operator was told only that a
+    router needs recovery."""
+
+    def _saying_nothing_answers(self, **overrides):
+        self.mocks["_detect_boot_state"].return_value = "unknown"
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_cmd_flash(_make_args(image=self.image_path, **overrides))
+        self.assertEqual(rc, 0)
+        return out.getvalue()
+
+    def test_the_address_asked_is_named_with_the_hint(self):
+        self.mocks["_build_profile_from_model"].return_value = _make_profile(
+            openwrt_ip="192.168.1.1")
+        said = self._saying_nothing_answers()
+        self.assertIn("No router answered at 192.168.1.1, the model's default address", said)
+        self.assertIn("If the unit runs elsewhere, pass --ip <addr>. Nothing was written yet.", said)
+        self.assertNotIn("No running router detected at this IP", said)
+
+    def test_with_an_explicit_address_there_is_no_hint(self):
+        said = self._saying_nothing_answers(ip="10.0.0.9", force_uboot=True)
+        self.assertIn("No router answered at 10.0.0.9 (--ip; expected", said)
+        self.assertNotIn("pass --ip <addr>", said)
+        self.assertNotIn("the model's default address", said)
 
 
 class TestCmdFlashRealValidation(CmdFlashTestCase):

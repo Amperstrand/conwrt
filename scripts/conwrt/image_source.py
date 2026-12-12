@@ -175,6 +175,18 @@ def image_suffix(model: ModelLike, override: Optional[str] = None) -> str:
     )
 
 
+def sysupgrade_image_suffix(override: Optional[str] = None) -> str:
+    """The flavour for an image that ``sysupgrade`` will write (#1125).
+
+    A unit that runs OpenWrt is flashed over ``sysupgrade`` and takes the
+    sysupgrade image. ``openwrt.image_suffix`` is declared for the model's
+    recovery path (a factory image for an OEM upload, an initramfs kernel)
+    and is not what ``sysupgrade`` is given. An explicit ``override`` and
+    ``CONWRT_IMAGE_SUFFIX`` decide either way, as for every other flavour.
+    """
+    return override or _env_suffix() or DEFAULT_IMAGE_SUFFIX
+
+
 def image_filename(model: ModelLike, release: str, suffix: Optional[str] = None) -> str:
     """Return the vanilla image basename for *model*.
 

@@ -119,6 +119,8 @@ from conwrt.firmware import (
 )
 
 from conwrt.image_source import fetch_image as _fetch_image
+from conwrt.image_source import image_suffix as _declared_image_suffix
+from conwrt.image_source import sysupgrade_image_suffix as _sysupgrade_image_suffix
 
 from conwrt.device_inventory import _print_timeline, _record_inventory, auto_detect_interface
 from conwrt.cli import _build_parser
@@ -915,10 +917,22 @@ def cmd_flash(args: argparse.Namespace) -> int:
     if not image_path and getattr(args, "source_image", True):
         try:
             _say_fn("Sourcing vanilla OpenWrt image...")
+            # The flavour follows the path the image takes (#1125). On a unit
+            # that runs OpenWrt every flash method but mtd-write is a
+            # `sysupgrade`, and the model's `openwrt.image_suffix` is its
+            # recovery artefact (a factory image for an OEM upload): wrong
+            # for that path. A recovery flash keeps the declared flavour.
+            source_suffix = getattr(args, "image_suffix", None)
+            if use_sysupgrade and profile.flash_method != "mtd-write":
+                declared = _declared_image_suffix(args.model_id)
+                source_suffix = _sysupgrade_image_suffix(source_suffix)
+                if source_suffix != declared:
+                    log(f"Image flavour: {source_suffix} (written by sysupgrade; "
+                        f"{declared} is the model's recovery image)")
             image_path = _fetch_image(
                 args.model_id,
                 release=getattr(args, "release", None),
-                suffix=getattr(args, "image_suffix", None),
+                suffix=source_suffix,
                 log_fn=log,
             )
             log(f"Sourced image: {image_path}")
@@ -1031,7 +1045,16 @@ def cmd_flash(args: argparse.Namespace) -> int:
             log(f"Uptime:     {uptime}")
         print()
     else:
-        log("No running router detected at this IP (expected — device needs recovery)")
+        # #1144: say which address was asked. Without --ip that is the model's
+        # default address, not the unit's: a router that runs elsewhere is up
+        # and healthy the whole time, and the operator is about to be asked
+        # for a power pull.
+        if getattr(args, "ip", None):
+            log(f"No router answered at {openwrt_ip} (--ip; expected — device needs recovery)")
+        else:
+            log(f"No router answered at {openwrt_ip}, the model's default address "
+                f"(expected — device needs recovery)")
+            log("            If the unit runs elsewhere, pass --ip <addr>. Nothing was written yet.")
         print()
 
     # AGENTS.md "Always Identify Before Flashing": with an --ip override we are

@@ -144,7 +144,8 @@ def _build_parser() -> argparse.ArgumentParser:
     flash_parser.add_argument("--image-suffix", default=None,
                         help="Vanilla image flavour for --source-image (e.g. squashfs-sysupgrade.bin, "
                              "squashfs-factory.bin, initramfs-kernel.bin). Defaults to the model's "
-                             "openwrt.image_suffix, then squashfs-sysupgrade.bin.")
+                             "openwrt.image_suffix on a recovery flash, and to squashfs-sysupgrade.bin "
+                             "on a unit that runs OpenWrt (it is flashed over sysupgrade).")
     flash_parser.add_argument("--suspend-wifi", action="store_true",
                         help="Temporarily disable host WiFi radios during U-Boot recovery to avoid "
                              "subnet collisions with the recovery address (restored afterwards)")
