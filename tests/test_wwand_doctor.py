@@ -37,13 +37,17 @@ Pinned classes:
    because the harm is a matter of luck otherwise: dash and ash read the
    script in chunks, and an input-eating command takes only what is still
    unread — often nothing.
-7. UNDER THE SHELL OF THE UNIT. The script runs on BusyBox ash. Ubuntu's
-   BusyBox ash runs its own applets whatever PATH says (seen 2026-12-05), so
-   there the ``ip``, ``logread`` and ``date`` stubs are bypassed and those
-   lines are real reads of the host. One test runs it under both shells and
-   compares every line that does not read them: argument parsing, the /proc
-   scans, every jsonfilter flow, the loops. What the applets answer is read
-   on the unit itself (the script's PR records that run).
+7. UNDER THE SHELL OF THE UNIT. The script runs on BusyBox ash. Whether ash
+   there runs an applet before anything on PATH is a build option
+   (``FEATURE_SH_STANDALONE``), not a version: the Ubuntu build read on
+   2026-12-05 does, so there the ``ip``, ``logread`` and ``date`` stubs are
+   bypassed and those lines are real reads of the host; the same version
+   built without it reads the stubs exactly as dash does (#1087, #1104). One
+   probe says which build this host has. The test that runs the script under
+   both shells asserts the behaviour the host has, and in both compares every
+   line that does not read those applets: argument parsing, the /proc scans,
+   every jsonfilter flow, the loops. What the applets answer is read on the
+   unit itself (the script's PR records that run).
 
 ``jsonfilter`` here is a fake that answers by the rules read on the unit's
 BusyBox (2026-12-05): ``[*]`` walks an object in document order; a null or a
@@ -62,6 +66,7 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -1162,6 +1167,26 @@ def test_streamed_and_as_a_file_say_the_same_thing(unit):
 # --------------------------------------------------------------------------
 # 15. under the shell of the unit
 # --------------------------------------------------------------------------
+def busybox_ash_takes_its_applets(busybox: str = "busybox") -> bool:
+    """Does this host's BusyBox ash run an applet before anything on PATH?
+
+    A build option answers that (``FEATURE_SH_STANDALONE``), not the version:
+    the Ubuntu 1.36.1 read on 2026-12-05 does, and the same version built
+    without it does not (#1087, #1104). One probe per host: a stub ``ip``
+    first on PATH. If ash answers with it, the applets do not win.
+    """
+    with tempfile.TemporaryDirectory() as folder:
+        stub = Path(folder) / "ip"
+        stub.write_text("#!/bin/sh\necho STUB\n")
+        stub.chmod(0o755)
+        env = {**os.environ, "PATH": f"{folder}:{os.environ.get('PATH', os.defpath)}"}
+        try:
+            r = subprocess.run([busybox, "sh", "-c", "ip"], env=env, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return "STUB" not in r.stdout
+
+
 @pytest.mark.skipif(not shutil.which("busybox"), reason="busybox is not installed")
 def test_under_busybox_ash_what_does_not_read_an_applet_is_said_as_under_dash(unit):
     unit.env["TZ"] = "UTC0"  # the date applet is the host's there: POSIX form, no zone tables needed
@@ -1170,14 +1195,20 @@ def test_under_busybox_ash_what_does_not_read_an_applet_is_said_as_under_dash(un
     unit.shell = ["busybox", "sh"]
     (unit.stubs / "calls").unlink()
     ash = unit.run()
-    # The host's `ip` has no wwand0 and the host's logread has no syslog buffer.
-    assert lines_of(ash, "FAIL") == [
-        "no IPv4 address on wwand0: the context is CONNECTED and the address did not arrive. /tmp/fake-etc-init.d/wwand restart asks for it again",
-        "no default route through wwand0: the context is up and nothing leaves the unit. /tmp/fake-etc-init.d/wwand restart sets it again",
-    ]
-    assert one_line(ash, "UNKNOWN", "log:") == "log: logread returns nothing"
-    assert one_line(ash, "VERDICT", "") == "not normal: 2 failed (failed 2, unknown 1, warnings 0)"
-    assert ash.returncode == 1 and ash.stderr == "", ash.stderr
+    if busybox_ash_takes_its_applets():
+        # The host's `ip` has no wwand0 and the host's logread has no syslog buffer.
+        assert lines_of(ash, "FAIL") == [
+            "no IPv4 address on wwand0: the context is CONNECTED and the address did not arrive. /tmp/fake-etc-init.d/wwand restart asks for it again",
+            "no default route through wwand0: the context is up and nothing leaves the unit. /tmp/fake-etc-init.d/wwand restart sets it again",
+        ]
+        assert one_line(ash, "UNKNOWN", "log:") == "log: logread returns nothing"
+        assert one_line(ash, "VERDICT", "") == "not normal: 2 failed (failed 2, unknown 1, warnings 0)"
+        assert ash.returncode == 1 and ash.stderr == "", ash.stderr
+    else:
+        # This build's ash reads the stubs as dash does: the unit is the fake one under both shells.
+        assert ash.returncode == 0 and ash.stdout == dash.stdout, ash.stdout + ash.stderr
+        assert "ip -4 -o addr show dev wwand0" in unit.calls() and "logread" in unit.calls()
+        assert ash.stderr == "", ash.stderr
 
     def read_lines(result):
         kept = []
@@ -1188,8 +1219,34 @@ def test_under_busybox_ash_what_does_not_read_an_applet_is_said_as_under_dash(un
         return kept
 
     assert read_lines(ash) == read_lines(dash)
-    # And nothing was sent: the only stubs that record are the ones ash does not take over.
-    assert "ping" not in " ".join(unit.calls()) and "nslookup" not in " ".join(unit.calls())
+    if busybox_ash_takes_its_applets():
+        # And nothing was sent: the only stubs that record are the ones ash does not take over.
+        assert "ping" not in " ".join(unit.calls()) and "nslookup" not in " ".join(unit.calls())
+
+
+def _fake_busybox(folder: Path, applets_win: bool) -> str:
+    """A busybox whose ash answers the probe one way or the other, whatever the host's own build."""
+    shim = folder / "busybox"
+    if applets_win:
+        shim.write_text(
+            "#!/bin/sh\n"
+            '[ "$1" = sh ] && shift\n'
+            'case "$1 $2" in "-c ip") echo "ip: applet answered"; exit 1;; esac\n'
+            'exec /bin/sh "$@"\n'
+        )
+    else:
+        shim.write_text('#!/bin/sh\n[ "$1" = sh ] && shift\nexec /bin/sh "$@"\n')
+    shim.chmod(0o755)
+    return str(shim)
+
+
+def test_the_probe_tells_a_busybox_whose_ash_takes_its_applets(tmp_path):
+    assert busybox_ash_takes_its_applets(_fake_busybox(tmp_path, applets_win=True))
+
+
+def test_the_probe_tells_a_busybox_whose_ash_reads_path_first(tmp_path):
+    """The build that made the class-7 comparison fail (#1087, #1104)."""
+    assert not busybox_ash_takes_its_applets(_fake_busybox(tmp_path, applets_win=False))
 
 
 def script_lines():

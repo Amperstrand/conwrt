@@ -1,11 +1,17 @@
 # OpenWrt Version Testing Strategy
 
-## Current Releases (July 2026)
+## Current Releases (read 2026-12-11)
+
+The patch releases named here are what was newest on that date (ASU's
+`latest.json`, `docs/DEPRECATION-24.10.md`). They are a dated reading, not a
+standing fact: the current one is on <https://downloads.openwrt.org/releases/>,
+and which versions conwrt itself pins and tests against is governed by
+`docs/version-pins-ssot.md`.
 
 | Version | Package Manager | Kernel | MPTCP | Status | Use For |
 |---------|----------------|--------|-------|--------|---------|
-| **24.10.x** (e.g. 24.10.2) | `opkg` | 6.6 | `CONFIG_MPTCP=n` | EOL Sept 2026 | Legacy production, migration testing |
-| **25.12.x** (e.g. 25.12.5) | `apk` | 6.12.71 | `CONFIG_MPTCP=y` | Current stable | Production, MPTCP bonding, all use cases |
+| **24.10.x** (24.10.8, the last release of the line) | `opkg` | 6.6 | `CONFIG_MPTCP=n` | EOL Sept 2026 | Legacy production, migration testing |
+| **25.12.x** (25.12.6) | `apk` | 6.12 | `CONFIG_MPTCP=y` | Current stable | Production, MPTCP bonding, all use cases |
 | **SNAPSHOT** | `apk` | 6.18+ | `CONFIG_MPTCP=y` | Bleeding edge | Catch breaking changes, latest packages |
 
 > **OpenWrt 24.10 goes end-of-life September 2026.** Migrate to 25.12 before then.
@@ -14,7 +20,7 @@
 
 - **Package manager**: `opkg` → `apk` (apk is faster, better dependency resolution)
 - **MPTCP**: Disabled → Enabled by default (CONFIG_MPTCP=y since Oct 2024, PR openwrt/openwrt#16786)
-- **Kernel**: 6.6 → 6.12.71 (newer hardware support, better DSA, BPF improvements)
+- **Kernel**: 6.6 → 6.12 (newer hardware support, better DSA, BPF improvements)
 - **Config migration**: Most UCI config is transparent; a few edge cases need manual fixup
 - **Interface renames**: Some devices (BPI-R4) renamed interfaces to match physical labels
 
@@ -23,8 +29,10 @@
 ### OpenWrt 24.10.x (Legacy Stable — EOL Sept 2026)
 
 ```bash
-wget 'https://downloads.openwrt.org/releases/24.10.2/targets/x86/64/openwrt-24.10.2-x86-64-generic-squashfs-combined.img.gz'
-gunzip openwrt-24.10.2-x86-64-generic-squashfs-combined.img.gz
+# V is the newest patch release of the line: https://downloads.openwrt.org/releases/
+V=24.10.8   # the last 24.10 release, as of 2026-12-11
+wget "https://downloads.openwrt.org/releases/$V/targets/x86/64/openwrt-$V-x86-64-generic-squashfs-combined.img.gz"
+gunzip "openwrt-$V-x86-64-generic-squashfs-combined.img.gz"
 
 python3 conwrt/run_use_case_tests.py \
   --openwrt-img /tmp/openwrt.img \
@@ -39,8 +47,10 @@ python3 conwrt/run_use_case_tests.py \
 ### OpenWrt 25.12.x (Current Stable)
 
 ```bash
-wget 'https://downloads.openwrt.org/releases/25.12.5/targets/x86/64/openwrt-25.12.5-x86-64-generic-squashfs-combined.img.gz'
-gunzip openwrt-25.12.5-x86-64-generic-squashfs-combined.img.gz
+# V is the newest 25.12.x patch release: https://downloads.openwrt.org/releases/
+V=25.12.6   # as of 2026-12-11
+wget "https://downloads.openwrt.org/releases/$V/targets/x86/64/openwrt-$V-x86-64-generic-squashfs-combined.img.gz"
+gunzip "openwrt-$V-x86-64-generic-squashfs-combined.img.gz"
 
 python3 conwrt/run_use_case_tests.py \
   --openwrt-img /tmp/openwrt-2512.img \
@@ -48,7 +58,7 @@ python3 conwrt/run_use_case_tests.py \
 ```
 
 - Package manager: `apk update && apk add <pkg>`
-- **MPTCP bonding WORKS** (CONFIG_MPTCP=y, kernel 6.12.71)
+- **MPTCP bonding WORKS** (CONFIG_MPTCP=y, kernel 6.12)
 - All use cases should work
 
 ### OpenWrt SNAPSHOT
