@@ -15,6 +15,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -87,6 +88,18 @@ PREBAKE_PACKAGES = [
     "luci-proto-wireguard",
     "qrencode",
 ]
+PREBAKE_DIR = Path("/tmp/conwrt-prebake")
+# apk feeds split packages across subfeeds (base/luci/packages/...), and apk
+# file names are `name-version.arch.apk` (DASH before the version — the opkg
+# `name_version.ipk` convention is gone). A single-feed listing with an
+# underscore matcher finds nothing on 25.x: wireguard-tools lives in base/,
+# luci-app-sqm in luci/, sqm-scripts in packages/ (bench-verified 2026-10-31, #607 caveat).
+PREBAKE_FEEDS = ("base", "luci", "packages", "routing")
+# A feed that is being republished answers the listing and then refuses the
+# file for a moment (curl rc 22): the nightly went red on that and was green
+# on a rerun fifteen hours later (#956).
+PREBAKE_ATTEMPTS = 3
+PREBAKE_RETRY_WAIT = 3
 
 
 def pytest_collection_modifyitems(config, items):
@@ -232,7 +245,7 @@ INSTALL
         # Pre-bake: inject .apk files into image — QEMU guest can't reach apk repos
         sudo mkdir -p /mnt/owrt/tmp/prebake
         for pkg in {" ".join(PREBAKE_PACKAGES)}; do
-            apk_file=$(ls /tmp/conwrt-prebake/$pkg*.apk 2>/dev/null | head -1)
+            apk_file=$(ls {PREBAKE_DIR}/$pkg*.apk 2>/dev/null | head -1)
             if [ -n "$apk_file" ]; then
                 sudo cp "$apk_file" /mnt/owrt/tmp/prebake/
             fi
@@ -261,76 +274,145 @@ PREBAKE
     stamp.touch()
 
 
+class PrebakeFetchError(Exception):
+    """A package that a feed lists could not be fetched whole."""
+
+    def __init__(self, name: str, rc: int | None, size: int) -> None:
+        super().__init__(name)
+        self.name = name
+        self.rc = rc
+        self.size = size
+
+
+def _prebake_name(pkg: str, available: Iterable[str]) -> str | None:
+    """The apk the feeds give `pkg`: the exact package (`pkg-<digit>...`,
+    iperf3 and not iperf3-ssl — both start with `iperf3-`), else anything
+    that carries its name; None when nothing does."""
+    names = list(available)
+    exact = [
+        n for n in names if n.startswith(pkg + "-") and len(n) > len(pkg) + 1 and n[len(pkg) + 1].isdigit()
+    ]
+    candidates = exact or [n for n in names if n.startswith(pkg + "-")]
+    return sorted(candidates)[0] if candidates else None
+
+
+def _prebake_listing(feed: str) -> tuple[dict[str, str], str]:
+    """The feed's {apk filename: URL} and ''; or {} and the reason it could not be read."""
+    try:
+        listing = subprocess.run(["curl", "-sfL", feed + "/"], capture_output=True, text=True, timeout=60)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {}, type(exc).__name__
+    if listing.returncode != 0:
+        return {}, listing.stderr.strip()[:80]
+    found: dict[str, str] = {}
+    for name in re.findall(r'href="([^"]+\.apk)"', listing.stdout):
+        found.setdefault(name, feed + "/" + name)
+    return found, ""
+
+
+def _prebake_feeds(feed_urls: list[str], tries: int = PREBAKE_ATTEMPTS) -> dict[str, dict[str, str]]:
+    """{feed URL: {apk filename: URL}}; a feed that refuses is read again,
+    up to *tries* times, and is absent when it never answers."""
+    feeds: dict[str, dict[str, str]] = {}
+    for feed in feed_urls:
+        why = ""
+        for attempt in range(1, tries + 1):
+            found, why = _prebake_listing(feed)
+            if found:
+                feeds[feed] = found
+                break
+            if attempt < tries:
+                time.sleep(PREBAKE_RETRY_WAIT)
+        if feed not in feeds:
+            print(f"  Warning: could not fetch feed listing {feed} "
+                  f"({PREBAKE_ATTEMPTS} tries): {why}", flush=True)
+    return feeds
+
+
+def _prebake_fetch(
+    pkg: str, feeds: dict[str, dict[str, str]], feed_urls: list[str], prebake_dir: Path,
+) -> str | None:
+    """Fetch `pkg`'s apk into *prebake_dir* and name it; None when no feed has it.
+
+    Each later try reads the feeds again, so a file that a publish replaced
+    while the feed refused is followed to its new name. PrebakeFetchError when
+    a package the feeds listed could not be fetched whole in PREBAKE_ATTEMPTS
+    tries."""
+    rc: int | None = None
+    size = 0
+    refused = None
+    for attempt in range(1, PREBAKE_ATTEMPTS + 1):
+        if attempt > 1:
+            time.sleep(PREBAKE_RETRY_WAIT)
+            feeds = _prebake_feeds(feed_urls, tries=1)
+        available = {name: url for apks in feeds.values() for name, url in apks.items()}
+        match = _prebake_name(pkg, available)
+        if match is None:
+            if refused is None:
+                return None
+            continue
+        refused = match
+        out = prebake_dir / match
+        try:
+            download = subprocess.run(
+                ["curl", "-sfL", "-o", str(out), available[match]],
+                capture_output=True, timeout=120,
+            )
+            rc = download.returncode
+        except (subprocess.TimeoutExpired, OSError):
+            rc = -1
+        size = out.stat().st_size if out.exists() else 0
+        if rc == 0 and size > 0:
+            return match
+        out.unlink(missing_ok=True)
+        print(f"  {match}: refused (rc={rc}, size={size or 'absent'}) — "
+              f"try {attempt} of {PREBAKE_ATTEMPTS}", flush=True)
+    if refused is None:
+        return None
+    raise PrebakeFetchError(refused, rc, size)
+
+
 def _download_prebake_packages() -> None:
-    prebake_dir = Path("/tmp/conwrt-prebake")
+    prebake_dir = PREBAKE_DIR
     prebake_dir.mkdir(parents=True, exist_ok=True)
-    if any(prebake_dir.glob("*.apk")):
+
+    def have(pkg: str) -> bool:
+        return _prebake_name(pkg, [p.name for p in prebake_dir.glob("*.apk")]) is not None
+
+    if all(have(pkg) for pkg in PREBAKE_PACKAGES):
         return
     print("Downloading pre-bake packages...", flush=True)
-    import re
 
-    # apk feeds split packages across subfeeds (base/luci/packages/...),
-    # and apk file names are `name-version.arch.apk` (DASH before the
-    # version — the opkg `name_version.ipk` convention is gone). A
-    # single-feed listing with an underscore matcher finds nothing on
-    # 25.x: wireguard-tools lives in base/, luci-app-sqm in luci/,
-    # sqm-scripts in packages/ (bench-verified 2026-10-31, #607 caveat).
-    feed_urls = [PACKAGES_URL.rsplit("/", 1)[0] + "/" + feed for feed in ("base", "luci", "packages", "routing")]
-    available: dict[str, str] = {}  # apk filename -> full URL
-    feeds_reachable = 0
-    for feed in feed_urls:
-        listing = subprocess.run(
-            ["curl", "-sfL", feed + "/"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if listing.returncode != 0:
-            print(f"  Warning: could not fetch feed listing {feed}: {listing.stderr.strip()[:80]}")
-            continue
-        feeds_reachable += 1
-        for name in re.findall(r'href="([^"]+\.apk)"', listing.stdout):
-            available.setdefault(name, feed + "/" + name)
+    feed_urls = [PACKAGES_URL.rsplit("/", 1)[0] + "/" + feed for feed in PREBAKE_FEEDS]
+    feeds = _prebake_feeds(feed_urls)
     # Prebake gate (conwrt#374 item 3b — the "quiet skip" class): with NO
     # feed listing reachable the image would bake with zero packages and
     # the suite would proceed to red later for unrelated reasons. Fail
     # HERE, naming the actual problem.
-    if feeds_reachable == 0:
-        import pytest
+    if not feeds:
         pytest.fail(
             f"prebake: no package feed reachable ({', '.join(feed_urls)}) — "
             f"cannot pre-bake {PREBAKE_PACKAGES}; fix network/feed config "
             f"before preparing the image"
         )
     for pkg in PREBAKE_PACKAGES:
-        # Prefer the exact package: `pkg-<digit>...` (iperf3, not
-        # iperf3-ssl — both start with "iperf3-").
-        candidates = [
-            n for n in available if n.startswith(pkg + "-") and len(n) > len(pkg) + 1 and n[len(pkg) + 1].isdigit()
-        ]
-        if not candidates:
-            candidates = [n for n in available if n.startswith(pkg + "-")]
-        if not candidates:
-            print(f"  Warning: {pkg} not found in any prebake feed")
+        if have(pkg):
             continue
-        match = sorted(candidates)[0]
-        # Prebake gate (conwrt#374 item 3b): an ignored download failure
-        # left a missing or truncated apk that baked into the image (or
-        # silently skipped) — the suite then reds for unrelated reasons.
-        download = subprocess.run(
-            ["curl", "-sfL", "-o", str(prebake_dir / match),
-             available[match]],
-            capture_output=True, timeout=120,
-        )
-        out = prebake_dir / match
-        if download.returncode != 0 or not out.exists() or out.stat().st_size == 0:
-            import pytest
+        try:
+            match = _prebake_fetch(pkg, feeds, feed_urls, prebake_dir)
+        except PrebakeFetchError as exc:
+            # Prebake gate (conwrt#374 item 3b): an ignored download failure
+            # left a missing or truncated apk that baked into the image (or
+            # silently skipped) — the suite then reds for unrelated reasons.
             pytest.fail(
-                f"prebake: download failed for {match} "
-                f"(rc={download.returncode}, "
-                f"size={out.stat().st_size if out.exists() else 'absent'}) — "
+                f"prebake: download failed for {exc.name} "
+                f"(rc={exc.rc}, size={exc.size if exc.size else 'absent'}) — "
                 f"refusing to bake an incomplete image"
             )
+        if match is None:
+            print(f"  Warning: {pkg} not found in any prebake feed")
+            continue
+        print(f"  {match}", flush=True)
     print(f"  Pre-baked {len(list(prebake_dir.glob('*.apk')))} packages",
           flush=True)
 
