@@ -251,7 +251,10 @@
           "type": "string"
         },
         "verified_from": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "description": "Where the serial console coordinates were verified from (required non-empty evidence trail, #339)."
         },
         "note": {
           "type": "string"
@@ -259,7 +262,8 @@
       },
       "required": [
         "baud",
-        "console_device"
+        "console_device",
+        "verified_from"
       ],
       "additionalProperties": true
     },

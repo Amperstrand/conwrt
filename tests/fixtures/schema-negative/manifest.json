@@ -29,6 +29,15 @@
     },
     "serial-console-explicit-null": {
       "expect": "serial_console"
+    },
+    "serial-console-missing-verified-from": {
+      "expect": "verified_from"
+    },
+    "serial-console-empty-verified-from": {
+      "expect": "verified_from"
+    },
+    "serial-console-whitespace-verified-from": {
+      "expect": "verified_from"
     }
   }
 }
