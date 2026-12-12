@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -111,11 +112,30 @@ class TestBuildIpk(unittest.TestCase):
             "generate_matrix.py",
             "dlink_sge_sign.py",
             "erx_device_schedule.py",  # host-only: drives the router over ssh (2026-12-07, it also broke the size gate)
+            "erx_dhcp_guard.py",  # host-only: ssh's into the ERX from the host (#1038)
+            "dev_session_ledger.py",  # host-only: scripts/dev-session.sh's helper (#1038)
         ):
             self.assertFalse(
                 os.path.exists(os.path.join(share, skip)),
                 f"Dev script should be excluded: {skip}",
             )
+
+    def test_no_skipped_script_has_an_importer(self) -> None:
+        """A skipped file is gone from the router. If a shipped module
+        imported it, the router would fail at import and nothing here would
+        notice (#1038)."""
+        text = BUILD_SCRIPT.read_text()
+        block = text.split("for skip in validate_models.py", 1)[1].split("; do", 1)[0]
+        skipped = re.findall(r"[A-Za-z0-9_]+\.py", block)
+        self.assertIn("erx_dhcp_guard.py", skipped)
+        self.assertIn("dev_session_ledger.py", skipped)
+        for name in skipped:
+            module = name[:-3]
+            for path in (ROOT / "scripts").rglob("*.py"):
+                if path.name == name:
+                    continue
+                imported = re.search(rf"^\s*(?:import|from)\s+{re.escape(module)}\b", path.read_text(), re.M)
+                self.assertIsNone(imported, f"{name} is skipped from the ipk but {path} imports it")
 
     def test_data_excludes_host_only_conwrt_modules(self) -> None:
         # asu_preview.py previews an ASU request from the operator's
@@ -145,6 +165,12 @@ class TestBuildIpk(unittest.TestCase):
         # at 700): two consecutive commits on main were red on this line alone.
         # Twenty KB of headroom. The structural fix — a new script should not
         # ship to routers by default — is #1038; re-tighten once it lands.
+        # 2026-12-12: twenty KB lasted a day. Two CI merge commits with
+        # byte-identical packed files read 719 and 720 against this limit
+        # (#1161 green, #1162 red): the build is not byte-reproducible (one
+        # tree reads 735064 and 735112 bytes in two builds here), and master
+        # sat inside that jitter. erx_dhcp_guard.py and dev_session_ledger.py,
+        # host-only tools #1038 named, left the ipk for about 5.5KB of it.
         self.assertLess(size_kb, 720, f"ipk too large: {size_kb}KB")
         self.assertGreater(size_kb, 50, f"ipk suspiciously small: {size_kb}KB")
 
