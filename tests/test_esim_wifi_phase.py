@@ -50,15 +50,26 @@ class TestRawSshSeams:
         assert argv[0] == "ssh" and argv[-1] == "uptime"
         assert "root@1.2.3.4" in argv
         assert "-i" not in argv
-        assert "StrictHostKeyChecking=accept-new" in argv
+        assert "StrictHostKeyChecking=no" in argv
+        assert "UserKnownHostsFile=/dev/null" in argv
+        assert "ConnectTimeout=10" in argv
+        assert "BatchMode=yes" not in argv
+        assert "StrictHostKeyChecking=accept-new" not in argv
         esim._ssh("1.2.3.4", "uptime", key="/k/id")
-        assert "/k/id" in fake_run[-1]
+        assert "-i" in fake_run[-1] and "/k/id" in fake_run[-1]
 
     def test_ssh_ok_true_on_rc0(self, fake_run):
-        fake_run.append(_cp(0))
         assert esim._ssh_ok("1.2.3.4") is True
         argv = fake_run[-1]
-        assert "BatchMode=yes" in argv and argv[-1] == "true"
+        assert argv[0] == "ssh" and argv[-1] == "true"
+        assert "root@1.2.3.4" in argv
+        assert "-i" not in argv
+        assert "StrictHostKeyChecking=no" in argv
+        assert "UserKnownHostsFile=/dev/null" in argv
+        assert "ConnectTimeout=5" in argv
+        assert "BatchMode=yes" in argv
+        assert esim._ssh_ok("1.2.3.4", key="/k/id") is True
+        assert "-i" in fake_run[-1] and "/k/id" in fake_run[-1]
 
     def test_ssh_ok_false_on_timeout(self, monkeypatch):
         def boom(argv, **kw):
