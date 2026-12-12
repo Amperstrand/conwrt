@@ -99,11 +99,15 @@ chmod 755 "$DATA_DIR/usr/bin/conwrt"
 # Remove dev/test/helper scripts that aren't core runtime
 # (zycast_wire_check.py: host-only netns proof — needs sudo/tcpdump/qemu,
 #  erx_device_schedule.py: drives a router over ssh from the host — zoneinfo,
-#  systemd timer; meaningless on a router)
+#  systemd timer; meaningless on a router.
+#  erx_dhcp_guard.py and dev_session_ledger.py: operator tooling (#1038) —
+#  the guard ssh's into the ERX from the host, the ledger is
+#  scripts/dev-session.sh's helper. Nothing under scripts/ imports either.)
 for skip in validate_models.py generate_matrix.py dlink_sge_sign.py \
             gs1920-repack-firmware.py gs1920-validate-zynos-openwrt.py \
             extreme_ap391x_analyze.py configure-stock-switch.py \
-            zycast_wire_check.py erx_device_schedule.py; do  # host-only, meaningless on a router
+            zycast_wire_check.py erx_device_schedule.py \
+            erx_dhcp_guard.py dev_session_ledger.py; do  # host-only, meaningless on a router
     rm -f "$DATA_DIR/usr/share/conwrt/$skip"
 done
 # conwrt/ package modules that are host-only. asu_preview.py previews an
