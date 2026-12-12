@@ -121,7 +121,7 @@ def main():
         return
 
     if args.from_lab:
-        import yaml, os
+        import yaml
         lab = Path(os.environ.get("CONWRT_LAB", os.path.join(REPO, "data"))) / "lab.yaml"
         cfg = yaml.safe_load(lab.read_text())
         d = cfg["devices"].get(args.from_lab) or sys.exit(f"--from-lab: unknown device {args.from_lab}")
