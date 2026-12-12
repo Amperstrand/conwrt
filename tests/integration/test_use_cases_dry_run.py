@@ -8,7 +8,7 @@ commands actually work on a real OpenWrt instance.
 """
 from __future__ import annotations
 
-import shutil
+import os
 import subprocess
 import textwrap
 from pathlib import Path
@@ -19,34 +19,51 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _run_configure_dry_run(config_toml_content: str, tmp_path: Path) -> str:
+    """Run ``conwrt configure --dry-run`` with *config_toml_content* as the config.
+
+    The config lives in *tmp_path* and reaches conwrt through ``CONWRT_CONFIG``.
+    The checkout's own ``config.toml`` is never read, replaced or written here.
+    """
     config_toml = tmp_path / "config.toml"
     config_toml.write_text(textwrap.dedent(config_toml_content))
 
+    result = subprocess.run(
+        ["python3", str(REPO_ROOT / "scripts" / "conwrt.py"), "configure",
+         "--model-id", "virtual-x86-64",
+         "--ip", "192.168.1.1",
+         "--dry-run"],
+        capture_output=True, text=True, timeout=30,
+        cwd=str(REPO_ROOT),
+        env=dict(os.environ, CONWRT_CONFIG=str(config_toml)),
+    )
+    assert result.returncode == 0, f"conwrt configure --dry-run failed:\n{result.stderr}"
+    return result.stdout
+
+
+def test_the_dry_run_leaves_the_checkouts_own_config_alone(tmp_path: Path) -> None:
+    """Until 2026-12-11 this suite copied its config over the checkout's own
+    ``config.toml`` and, when none existed, left it there. Every checkout that
+    ran ``make test`` then carried a config that set the root password to the
+    literal string "none" (and moved the LAN to 192.168.1.1, and enabled SQM)
+    for the next real flash to pick up. The checkout must be left exactly as it
+    was, byte for byte, whether or not it has a config.
+    """
     original = REPO_ROOT / "config.toml"
-    backup = REPO_ROOT / "config.toml.bak"
-    if original.exists():
-        shutil.copy(original, backup)
-    try:
-        shutil.copy(config_toml, original)
-        result = subprocess.run(
-            ["python3", str(REPO_ROOT / "scripts" / "conwrt.py"), "configure",
-             "--model-id", "virtual-x86-64",
-             "--ip", "192.168.1.1",
-             "--dry-run"],
-            capture_output=True, text=True, timeout=30,
-            cwd=str(REPO_ROOT),
-        )
-        assert result.returncode == 0, f"conwrt configure --dry-run failed:\n{result.stderr}"
-        return result.stdout
-    finally:
-        if backup.exists():
-            shutil.move(backup, original)
+    before = original.read_bytes() if original.exists() else None
+
+    _run_configure_dry_run("""\
+        [password]
+        mode = "key-only"
+        """, tmp_path)
+
+    after = original.read_bytes() if original.exists() else None
+    assert after == before
 
 
 def test_sqm_dry_run_generates_cake_qdisc(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -73,7 +90,7 @@ def test_sqm_dry_run_generates_cake_qdisc(tmp_path):
 def test_sqm_dry_run_custom_speeds(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -94,7 +111,7 @@ def test_sqm_dry_run_custom_speeds(tmp_path):
 def test_sqm_dry_run_includes_packages(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -115,7 +132,7 @@ def test_sqm_dry_run_includes_packages(tmp_path):
 def test_doh_dry_run_generates_resolver_config(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -134,7 +151,7 @@ def test_doh_dry_run_generates_resolver_config(tmp_path):
 def test_doh_dry_run_google_provider(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -153,7 +170,7 @@ def test_doh_dry_run_google_provider(tmp_path):
 def test_combined_sqm_doh_dry_run(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -177,7 +194,7 @@ def test_combined_sqm_doh_dry_run(tmp_path):
 def test_nodns_dry_run_generates_dnsmasq_config(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -190,10 +207,20 @@ def test_nodns_dry_run_generates_dnsmasq_config(tmp_path):
     assert "dnsmasq" in output.lower()
 
 
-def test_ssh_hardening_dry_run_disables_password_auth(tmp_path):
+def _throwaway_pub(tmp_path: Path) -> str:
+    key = tmp_path / "id_ed25519"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                   capture_output=True, text=True, check=True)
+    return str(key) + ".pub"
+
+
+def test_ssh_hardening_without_a_key_leaves_password_login_alone(tmp_path):
+    """The use case turns password login off. With no SSH key in the plan
+    that would leave nobody a way in, so conwrt leaves it as it is and says
+    so in the dry run."""
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -204,13 +231,37 @@ def test_ssh_hardening_dry_run_disables_password_auth(tmp_path):
     """, tmp_path)
 
     assert "dropbear" in output.lower()
-    assert "PasswordAuth" in output or "passwordauth" in output.lower()
+    assert "ssh-hardening: password login left as it is" in output
+    assert "PasswordAuth='off'" not in output and "PasswordAuth='on'" not in output
+    assert "password_auth=as it is" in output
+
+
+def test_ssh_hardening_disables_password_login_once_a_key_is_in_the_plan(tmp_path):
+    output = _run_configure_dry_run(f"""\
+        [password]
+        mode = "key-only"
+
+        [ssh]
+        key = "{_throwaway_pub(tmp_path)}"
+
+        [network]
+        lan_ip_mode = "static"
+        lan_ip = "192.168.1.1"
+
+        [use_cases]
+        enabled = ["ssh-hardening"]
+    """, tmp_path)
+
+    assert "dropbear" in output.lower()
+    assert "PasswordAuth='off'" in output
+    assert "password_auth=off" in output
+    assert "left as it is" not in output
 
 
 def test_wireguard_client_dry_run_generates_wg0_config(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -234,7 +285,7 @@ def test_wireguard_client_dry_run_generates_wg0_config(tmp_path):
 def test_adguard_dry_run_includes_packages(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -250,7 +301,7 @@ def test_adguard_dry_run_includes_packages(tmp_path):
 def test_mwan3_dry_run_generates_interfaces(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -266,7 +317,7 @@ def test_mwan3_dry_run_generates_interfaces(tmp_path):
 def test_ssl_dry_run_includes_packages(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -282,7 +333,7 @@ def test_ssl_dry_run_includes_packages(tmp_path):
 def test_all_non_hardware_use_cases_combined(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -308,7 +359,7 @@ def test_all_non_hardware_use_cases_combined(tmp_path):
 def test_wireguard_server_dry_run_auto_generates_key(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -335,7 +386,7 @@ def test_wireguard_server_dry_run_auto_generates_key(tmp_path):
 def test_wireguard_server_dry_run_with_peer(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -360,7 +411,7 @@ def test_wireguard_client_server_loop(tmp_path):
     """Verify server and client configs are compatible — same port, compatible subnets."""
     server_output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -376,7 +427,7 @@ def test_wireguard_client_server_loop(tmp_path):
 
     client_output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -404,7 +455,7 @@ def test_wireguard_client_server_loop(tmp_path):
 def test_pbr_dry_run_generates_config(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -424,7 +475,7 @@ def test_tollgate_security_dry_run_recognizes_use_case(tmp_path):
     """tollgate-security requires wifi — on virtual model it's correctly skipped."""
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -443,7 +494,7 @@ def test_travelmate_dry_run_recognizes_use_case(tmp_path):
     """travelmate requires wifi — on virtual model it's correctly skipped."""
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -461,7 +512,7 @@ def test_travelmate_dry_run_recognizes_use_case(tmp_path):
 def test_openclash_dry_run_generates_config(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -481,7 +532,7 @@ def test_guest_wifi_dry_run_recognizes_use_case(tmp_path):
     """guest-wifi requires wifi — on virtual model it's correctly skipped."""
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -499,7 +550,7 @@ def test_guest_wifi_dry_run_recognizes_use_case(tmp_path):
 def test_auto_sqm_dry_run_generates_config(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -522,7 +573,7 @@ def test_auto_sqm_dry_run_generates_config(tmp_path):
 def test_vpn_node_dry_run_generates_listing_script(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"
@@ -545,7 +596,7 @@ def test_vpn_node_dry_run_generates_listing_script(tmp_path):
 def test_mptcp_bonding_dry_run_generates_install_commands(tmp_path):
     output = _run_configure_dry_run("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "static"

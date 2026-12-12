@@ -34,6 +34,16 @@ _DATA_DIR = _PROJECT_ROOT / "data"
 _VALID_ENCRYPTIONS = {"psk2", "psk3", "sae", "none"}
 _VALID_BANDS = {"2.4ghz", "5ghz", "5ghz-low", "5ghz-high"}
 
+# [password] mode: "random" (the default), "key-only" (the operator's opt-out:
+# no root password is baked or set), or the literal password itself. A word
+# that means "no password" is key-only too. Until 2026-12-11 ``mode = "none"``
+# set the root password to the literal string "none" on every unit flashed or
+# configured with such a config — and the repository's own test configs wrote
+# exactly that, meaning "no password". A root password is never that word.
+KEY_ONLY_MODES = frozenset({
+    "key-only", "none", "null", "nil", "no", "off", "false", "disabled", "unset",
+})
+
 
 @dataclass
 class UseCaseConfig:
@@ -119,11 +129,11 @@ class ConwrtConfig:
 
     @property
     def password_is_key_only(self) -> bool:
-        return self.password_mode == "key-only"
+        return str(self.password_mode).strip().lower() in KEY_ONLY_MODES
 
     @property
     def password_literal(self) -> Optional[str]:
-        if self.password_mode in ("key-only", "random"):
+        if self.password_is_random or self.password_is_key_only:
             return None
         return self.password_mode
 
@@ -339,7 +349,7 @@ def load_config(path: Optional[Path] = None) -> ConwrtConfig:
             exporter_host=str(lg_section.get("exporter_host", "")),
         )
 
-    return ConwrtConfig(
+    cfg = ConwrtConfig(
         ssh_public_key_text=pub_text,
         ssh_public_key_path=pub_path,
         ssh_private_key_path=priv_path,
@@ -364,3 +374,11 @@ def load_config(path: Optional[Path] = None) -> ConwrtConfig:
                      or raw.get("device", {}).get("lan_ip_mode", "mac-hash"),
         hostname_pattern=raw.get("device", {}).get("hostname_pattern", "static"),
     )
+    if cfg.password_is_key_only and cfg.password_mode != "key-only":
+        # Said once, where the file is read: the word was a root password once.
+        print(f'WARNING: [password] mode = "{password_mode}" in {config_path} is read as '
+              '"key-only": no root password is baked or set. (Before 2026-12-11 it set '
+              "the root password to that literal word; a unit flashed or configured with "
+              "it then still has it — set a new one with `conwrt configure --password …`.)",
+              file=sys.stderr)
+    return cfg

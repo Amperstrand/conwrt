@@ -97,7 +97,7 @@ def test_nordvpn_token_tunnel_e2e(venue, nordvpn_token):
         config_toml = Path(tmp) / "config.toml"
         config_toml.write_text(textwrap.dedent("""\
             [password]
-            mode = "none"
+            mode = "key-only"
             [network]
             lan_ip_mode = "keep"
             [use_cases]

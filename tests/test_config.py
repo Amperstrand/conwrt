@@ -150,6 +150,23 @@ class TestLoadConfigToml:
         assert cfg.password_is_key_only is True
         assert cfg.password_literal is None
 
+    def test_password_none_is_key_only_not_the_password_none(self, tmp_path, capsys):
+        """Until 2026-12-11 ``mode = "none"`` set the root password to the
+        literal string "none" (and the repository's own test configs wrote it,
+        meaning "no password"). It is key-only now, and loading it says so."""
+        p = self._write(tmp_path, '[password]\nmode = "none"')
+        cfg = load_config(p)
+        assert cfg.password_is_key_only is True
+        assert cfg.password_literal is None
+        assert cfg.password_is_random is False
+        err = capsys.readouterr().err
+        assert '"none"' in err and "key-only" in err
+
+    def test_key_only_itself_loads_quietly(self, tmp_path, capsys):
+        p = self._write(tmp_path, '[password]\nmode = "key-only"')
+        load_config(p)
+        assert "WARNING" not in capsys.readouterr().err
+
     def test_password_literal(self, tmp_path):
         p = self._write(tmp_path, '[password]\nmode = "mysecret"')
         cfg = load_config(p)
@@ -268,6 +285,22 @@ class TestConwrtConfigProperties:
     def test_password_literal(self):
         cfg = ConwrtConfig(password_mode="s3cret!")
         assert cfg.password_literal == "s3cret!"
+
+    @pytest.mark.parametrize("word", [
+        "none", "None", "NONE", "null", "nil", "no", "off", "false", "disabled",
+        "unset", " unset ",
+    ])
+    def test_a_word_that_means_no_password_is_never_the_password(self, word):
+        """A root password is never a word that means "nothing"."""
+        cfg = ConwrtConfig(password_mode=word)
+        assert cfg.password_is_key_only is True
+        assert cfg.password_literal is None
+
+    def test_an_ordinary_literal_is_still_the_password(self):
+        for word in ("nonesuch", "offbeat", "nope", "falsehood", "none123"):
+            cfg = ConwrtConfig(password_mode=word)
+            assert cfg.password_is_key_only is False, word
+            assert cfg.password_literal == word, word
 
     def test_wifi_ap_property_returns_first(self):
         cfg = ConwrtConfig(wifi_aps=[WifiAPConfig(ssid="A"), WifiAPConfig(ssid="B")])

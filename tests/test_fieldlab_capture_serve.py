@@ -187,6 +187,9 @@ class TestCmdCapture:
         assert "opkg install" in err  # the documented recovery path
 
     def test_happy_path_streams_to_pcap(self, stub_transport, tmp_path, monkeypatch):
+        import fieldlab.rundir as rundir_mod
+        # the run record belongs to the test, not to the checkout's runs/
+        monkeypatch.setattr(rundir_mod, "RUNS_DIR", tmp_path)
         out = tmp_path / "probe.pcap"
         captured_cmds = []
         monkeypatch.setattr(
@@ -198,6 +201,7 @@ class TestCmdCapture:
         assert rc == 0
         assert out.read_bytes() == b"PKT1PKT2"
         assert captured_cmds and captured_cmds[0].startswith("tcpdump -i eth0")
+        assert list(tmp_path.glob("*-fieldlab/captures")), "no run record was written"
 
 
 class TestServeHelpers:

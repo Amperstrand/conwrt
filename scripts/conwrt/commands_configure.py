@@ -30,6 +30,15 @@ _CONWRT_DIR = str(Path(__file__).resolve().parent.parent)
 if _CONWRT_DIR not in sys.path:
     sys.path.insert(0, _CONWRT_DIR)
 
+# The plan's password step is for the image bake. On this path it set a fresh
+# random password on every run (`mode = "random"` draws one each time), so a
+# routine `configure` silently replaced a password that was recorded — at
+# flash time, or in the bench's secret store — and printed it in the dry run,
+# base64 and all. The audit below is the only setter here: it records first
+# and leaves alone what exists, unless the run was given a password.
+_PASSWORD_NOTE = ("  root password: set only if the unit has none, and recorded before "
+                  "it is set; one that exists is left alone")
+
 
 def _sta_config_from_args(args: argparse.Namespace, cfg) -> "WifiSTAConfig | None":
     """Build a WifiSTAConfig from --sta-* flags, or None when --sta-ssid is absent."""
@@ -52,6 +61,7 @@ def _ensure_root_password(
     provided: str | None,
     model_id: str,
     log_fn=log,
+    replace: bool = False,
 ) -> bool:
     """Configure-flow wrapper over conwrt.device_credentials.ensure_root_password.
 
@@ -63,7 +73,8 @@ def _ensure_root_password(
     complete.
     """
     result = ensure_root_password(ip, ssh_key, provided, model_id=model_id,
-                                  source="configure", log_fn=log_fn, runner=run_ssh)
+                                  source="configure", log_fn=log_fn, runner=run_ssh,
+                                  replace=replace)
     return result.ok
 
 
@@ -83,6 +94,12 @@ def cmd_configure(args: argparse.Namespace) -> int:
     password, ssh_key_path, ssh_pub_path, ssh_key_text, wan_ssh = _resolve_configure_options(
         args, cfg,
     )
+    if wan_ssh and not (ssh_pub_path or ssh_key_text):
+        # The rule `flash --wan-ssh` already has: it turns password login off,
+        # and with no key in this plan nobody could log in afterwards.
+        log("  ✗ --wan-ssh requires an SSH key: it turns password login off, and with "
+            "no key nobody could log in. Set [ssh].key in config.toml or use --ssh-key.")
+        return 2
     model_id = args.model_id
     interface = args.interface or auto_detect_interface() or ""
     effective_hostname = args.hostname or cfg.hostname
@@ -104,7 +121,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
         ip = _apply_profile_post_flash(
             ip, ssh_key=ssh_key_path, cfg=cfg, model_id=model_id or "",
             interface=interface, old_client_ip=old_client_ip,
-            password=password or None,
+            password=None,
             wan_ssh=wan_ssh,
             ssh_key_path=ssh_pub_path or None,
             dry_run=True,
@@ -118,6 +135,8 @@ def cmd_configure(args: argparse.Namespace) -> int:
         )
         if ssh_pub_path or ssh_key_text:
             print("  # SSH key: idempotent install via authorized_keys check")
+        log(_PASSWORD_NOTE + (" — and replaced with the password given to this run"
+                              if password else ""))
         return 0
 
     if ssh_pub_path or ssh_key_text:
@@ -126,7 +145,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
     ip = _apply_profile_post_flash(
         ip, ssh_key=ssh_key_path, cfg=cfg, model_id=model_id or "",
         interface=interface, old_client_ip=old_client_ip,
-        password=password or None,
+        password=None,
         wan_ssh=wan_ssh,
         ssh_key_path=ssh_pub_path or None,
         dry_run=False,
@@ -147,7 +166,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
         try:
             if not _ensure_root_password(
                 ip, ssh_key=ssh_key_path, provided=password or None,
-                model_id=model_id or "", log_fn=log,
+                model_id=model_id or "", log_fn=log, replace=bool(password),
             ):
                 log("  ⚠ password hardening incomplete — configure reported as failed")
                 return 1
@@ -167,6 +186,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
         _record_configure_inventory(
             ip,
             password=password,
+            password_set=True,
             serial=args.serial or "",
             model_id=model_id or "",
             ssh_key_path=ssh_key_path,

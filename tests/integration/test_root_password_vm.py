@@ -13,9 +13,15 @@ What only a real unit can show (learned 2026-12-11, on this VM):
   file still logs the key in) — so file modes are no part of the key proof;
 - a commented-out key (`# ssh-ed25519 ...`) is no key to dropbear — and so
   neither to the audit or the flow step.
+- with password login turned off, the blank-password `none` login is refused
+  as well: a unit that holds no SSH key is then beyond SSH reach. That is why
+  `ssh-hardening` only turns password login off when the plan carries a key.
+- after the audit hardened a unit, nothing keyless reaches it any more — the
+  inventory dial therefore goes through the key.
 """
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import re
@@ -23,6 +29,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -30,11 +37,17 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+from config import ConwrtConfig, UseCaseConfig  # noqa: E402
 from conwrt import device_credentials as dc  # noqa: E402
 from flows import Flow, Step  # noqa: E402
 from flows.render import render_flow_shell  # noqa: E402
 from model_loader import load_model  # noqa: E402
+from profile import build_plan  # noqa: E402
+from profile.ops import render_shell  # noqa: E402
+from profile.plan import StepKind  # noqa: E402
 from ssh_utils import run_ssh  # noqa: E402
+
+rf = importlib.import_module("router-fingerprint")
 
 SHADOW_LEN = "awk -F: '$1==\"root\" {print length($2)}' /etc/shadow"
 AUTHORIZED_KEYS = "/etc/dropbear/authorized_keys"
@@ -55,9 +68,15 @@ def creds_file(tmp_path, monkeypatch) -> Path:
 
 
 def _len(vm) -> int:
-    r = run_ssh(vm["host"], SHADOW_LEN, key=vm["key"])
-    assert r.returncode == 0, r.stderr
-    return int(r.stdout.strip())
+    """Length of root's shadow hash — retried while dropbear comes back up
+    (the hardening script ends by restarting it)."""
+    last = None
+    for _ in range(10):
+        last = run_ssh(vm["host"], SHADOW_LEN, key=vm["key"])
+        if last.returncode == 0:
+            return int(last.stdout.strip())
+        time.sleep(1)
+    raise AssertionError(last.stderr)
 
 
 def _write_keys(vm, text: str) -> None:
@@ -321,4 +340,104 @@ class TestFlowDefaultStepOnVm:
         assert "no key this host can use is on it" in proc.stderr
         assert _len(vm) == 0
         assert not creds.exists()
+
+
+def _dial(vm, key=None) -> int:
+    """Return code of a dial that must get in — retried while dropbear comes back."""
+    last = 255
+    for _ in range(10):
+        last = run_ssh(vm["host"], "true", key=key, connect_timeout=3).returncode
+        if last == 0:
+            return 0
+        time.sleep(1)
+    return last
+
+
+def _refused(vm, key=None) -> bool:
+    """A dial that must NOT get in. Read once the unit is known to be up."""
+    return run_ssh(vm["host"], "true", key=key, connect_timeout=3).returncode != 0
+
+
+def _hardening_script(*, key_in_plan: bool, disable: bool = True) -> str:
+    """The `ssh-hardening` script exactly as the plan carries it."""
+    cfg = ConwrtConfig(
+        ssh_public_key_text="ssh-ed25519 KEYBODY user@host" if key_in_plan else "",
+        use_cases=[UseCaseConfig(name="ssh-hardening",
+                                 params={"disable_password_auth": disable})])
+    (step,) = [s for s in build_plan(cfg, mode="post_install").steps
+               if s.kind == StepKind.USE_CASE and s.use_case_name == "ssh-hardening"]
+    return render_shell(step.ops)
+
+
+@pytest.fixture
+def vm_key_back(vm_port):
+    """Leave the session VM holding its key again, whatever a test did to it."""
+    yield vm_port
+    _write_keys(vm_port, Path(vm_port["key"] + ".pub").read_text())
+
+
+class TestSshHardeningOnVm:
+    """What `ssh-hardening` does to a real dropbear, and why the plan only
+    lets it turn password login off when it carries an SSH key."""
+
+    def test_password_login_off_closes_the_blank_door_as_well(self, vm_key_back):
+        vm = vm_key_back
+        _write_keys(vm, Path(vm["key"] + ".pub").read_text())
+        _blank_the_password(vm)
+        assert _dial(vm) == 0, "a blank unit lets every dial in"
+
+        run = run_ssh(vm["host"], _hardening_script(key_in_plan=True), key=vm["key"])
+        assert run.returncode == 0, run.stderr
+        assert "password_auth=off" in run.stdout
+
+        try:
+            assert _dial(vm, key=vm["key"]) == 0, "the unit is up and the key gets in"
+            # so a unit that holds no key at all is beyond SSH reach from here on
+            assert _refused(vm), "a blank unit still answered with password login off"
+        finally:
+            back = run_ssh(vm["host"], _hardening_script(key_in_plan=True, disable=False),
+                           key=vm["key"])
+            assert back.returncode == 0, back.stderr
+        assert _dial(vm) == 0, "password login back on: the blank unit answers again"
+
+    def test_with_no_key_in_the_plan_the_unit_stays_reachable(self, vm_key_back, creds_file):
+        """The plan holds no key, so the script leaves password login alone:
+        the unit is still blank, still reachable, and the audit says both."""
+        vm = vm_key_back
+        _write_keys(vm, "")
+        _blank_the_password(vm)
+
+        run = run_ssh(vm["host"], _hardening_script(key_in_plan=False), key=vm["key"])
+        assert run.returncode == 0, run.stderr
+        assert "password_auth=as it is" in run.stdout
+
+        assert _len(vm) == 0
+        assert _dial(vm) == 0, "the only door is still open"
+        logs: list[str] = []
+        result = dc.ensure_root_password(vm["host"], ssh_key=vm["key"], source="test",
+                                          log_fn=logs.append, runner=_runner(vm))
+        assert not result.ok and result.left_blank
+        assert "no SSH key this host can use" in " ".join(logs)
+
+
+class TestInventoryDialOnVm:
+    def test_a_hardened_unit_is_fingerprinted_through_the_key_and_no_other_way(self, vm_key_back):
+        vm = vm_key_back
+        _write_keys(vm, Path(vm["key"] + ".pub").read_text())
+        _blank_the_password(vm)
+        # a stock unit: blank, so the keyless dial gets in — as it always did
+        assert rf.fingerprint_router(vm["host"]) is not None
+
+        issued = dc.ensure_root_password(vm["host"], ssh_key=vm["key"], source="test",
+                                          runner=_runner(vm))
+        assert issued.ok and issued.changed, issued.reason
+
+        assert _dial(vm, key=vm["key"]) == 0, "the unit is up and the key gets in"
+        assert rf.fingerprint_router(vm["host"]) is None, \
+            "a hardened unit answered a keyless dial"
+        fp = rf.fingerprint_router(vm["host"], key=vm["key"])
+        assert fp["ip"] == vm["host"] and fp["identity"]["hostname"]
+        # a `.pub` path dials with the private half next to it
+        again = rf.fingerprint_router(vm["host"], key=vm["key"] + ".pub")
+        assert again["identity"] == fp["identity"]
 

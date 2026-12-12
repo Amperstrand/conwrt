@@ -103,6 +103,13 @@ def _stub_plan(monkeypatch):
     return plan
 
 
+def cache_key_of(out: str):
+    """The cache key printed by a dry run, if it is printed."""
+    import re
+    m = re.search(r"cache_key=([0-9a-f]{64})", out)
+    return m.group(1) if m else None
+
+
 class TestCmdRequest:
     def test_happy_path_downloads_verifies_and_writes_metadata(self, monkeypatch, tmp_path, capsys):
         _stub_plan(monkeypatch)
@@ -180,6 +187,59 @@ class TestCmdRequest:
         out = capsys.readouterr().out
         assert "PLAN-PRINTED" in out and "cache_key=" in out
         assert not posts and not gets
+
+    def test_dry_run_never_prints_the_root_password(self, monkeypatch, tmp_path, capsys):
+        """The dry-run text carried the password three times over — the request,
+        the defaults script, the plan — and a cache key derived from it: an
+        offline guess oracle. The wizard's preview never did; the CLI does no
+        longer."""
+        import base64
+
+        from profile.builder import _password_ops
+        from profile.ops import render_shell
+
+        password = "Fleet-Passw0rd-1"
+        plan = _stub_plan(monkeypatch)
+        plan.asu_defaults_script = lambda: "# defaults\n" + render_shell(_password_ops(password)) + "\n"
+        monkeypatch.setattr(fm, "print_plan", lambda p: print("PLAN-PRINTED"))
+        _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(_args(dry_run=True, password=password)) == 0
+
+        out = capsys.readouterr().out
+        blob = base64.b64encode(password.encode()).decode()
+        assert password not in out and blob not in out
+        assert "root password withheld" in out
+        assert out.count("root password withheld") == 2, "the request and the defaults script"
+        assert "cache_key=<withheld" in out
+        assert cache_key_of(out) is None or cache_key_of(out) not in out
+
+    def test_a_drawn_password_is_no_secret_so_its_cache_key_is_shown(self, monkeypatch, tmp_path, capsys):
+        plan = _stub_plan(monkeypatch)
+        monkeypatch.setattr(fm, "print_plan", lambda p: print("PLAN-PRINTED"))
+        _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(_args(dry_run=True, password="drawn", password_is_random=True)) == 0
+
+        assert "cache_key=<withheld" not in capsys.readouterr().out
+
+    def test_a_use_case_secret_hides_the_cache_key_too(self, monkeypatch, tmp_path, capsys):
+        """The cache key is a hash over the defaults script. A WiFi PSK or a
+        VPN key in that script makes it an offline guess oracle for that
+        secret, exactly as a literal root password does."""
+        plan = _stub_plan(monkeypatch)
+        plan.asu_defaults_script = lambda: (
+            "# defaults\nuci set network.wg0.private_key='DUMMY-WG-PRIV-789='\n")
+        monkeypatch.setattr(fm, "print_plan", lambda p: print("PLAN-PRINTED"))
+        _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(
+            _args(dry_run=True, password="drawn", password_is_random=True)) == 0
+
+        out = capsys.readouterr().out
+        assert "DUMMY-WG-PRIV-789" not in out
+        assert out.count("private_key='<redacted>'") == 2, "the request and the defaults script"
+        assert "cache_key=<withheld" in out and cache_key_of(out) is None
 
     def test_netconsole_block_reaches_asu_request(self, monkeypatch, tmp_path):
         _stub_plan(monkeypatch)

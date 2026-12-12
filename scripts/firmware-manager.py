@@ -27,7 +27,7 @@ from model_loader import resolve_model_any as _resolve_registry_model
 from config import load_config as _load_config
 from flash.context import sha256_file
 from profile.builder import build_plan
-from profile.render import print_plan
+from profile.render import names_a_secret, print_plan, without_secrets
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -420,19 +420,37 @@ uci commit system
             "plan": plan,
         }
         args.dry_run_summary = summary
+        # Never print the root password: not here, not in the request, not
+        # in the defaults script (the wizard's preview has done the same
+        # since it exists).
         print("ASU build request (dry run):")
-        print(json.dumps({
-            **build_request,
-            "defaults_lines": summary["defaults_lines"],
-            "version_source": summary["version_source"],
-        }, indent=2))
+        shown = {**build_request,
+                 "defaults_lines": summary["defaults_lines"],
+                 "version_source": summary["version_source"]}
+        if build_request.get("defaults"):
+            shown["defaults"] = without_secrets(build_request["defaults"])
+        print(json.dumps(shown, indent=2))
         if defaults_script:
             print()
             print("--- defaults script ---")
-            print(defaults_script)
-        print(f"\ncache_key={cache_key}")
+            print(without_secrets(defaults_script))
+        # The cache key is a hash over the defaults script. With a literal
+        # password in it the key is an offline guess oracle for that password;
+        # a WiFi PSK or a VPN key chosen by an operator makes it one for that
+        # secret. The cached path contains the key: both are withheld.
+        literal_password = bool(password) and not getattr(args, "password_is_random", False)
+        chosen_secret = literal_password or names_a_secret(defaults_script or "")
+        if literal_password:
+            print("\ncache_key=<withheld: derived from the defaults script, which "
+                  "carries the password>")
+        elif chosen_secret:
+            print("\ncache_key=<withheld: derived from the defaults script, which "
+                  "carries a secret an operator chose>")
+        else:
+            print(f"\ncache_key={cache_key}")
         if cached:
-            print(f"cached=yes — a verified build exists at {cached}; the live path "
+            where = Path(cached).name if chosen_secret else cached
+            print(f"cached=yes — a verified build exists at {where}; the live path "
                   "would NOT contact ASU")
         else:
             print("cached=no — the live path would POST this build to ASU")

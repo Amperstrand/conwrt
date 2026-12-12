@@ -42,7 +42,7 @@ def test_doh_configures_https_dns_proxy(openwrt_vm, ssh_cmd, tmp_path):
 
     result = _run_conwrt_configure("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "keep"
@@ -67,7 +67,7 @@ def test_doh_configures_https_dns_proxy(openwrt_vm, ssh_cmd, tmp_path):
 def test_guest_wifi_creates_isolated_network(openwrt_vm, ssh_cmd, tmp_path):
     result = _run_conwrt_configure("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "keep"
@@ -92,7 +92,7 @@ def test_guest_wifi_creates_isolated_network(openwrt_vm, ssh_cmd, tmp_path):
 def test_nodns_configures_local_cache(openwrt_vm, ssh_cmd, tmp_path):
     result = _run_conwrt_configure("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "keep"
@@ -112,7 +112,7 @@ def test_multiple_use_cases_combined(openwrt_vm, ssh_cmd, tmp_path):
 
     result = _run_conwrt_configure("""\
         [password]
-        mode = "none"
+        mode = "key-only"
 
         [network]
         lan_ip_mode = "keep"
