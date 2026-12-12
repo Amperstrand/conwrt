@@ -84,6 +84,7 @@ mkdir -p "$SWEEP_CAPTURE/iss-$N"
 cat > "$SWEEP_CAPTURE/iss-$N/stdin.md"
 [ -d _issue ] && cp -r _issue "$SWEEP_CAPTURE/iss-$N/"
 [ -e "$SWEEP_REPLIES/$N.hang" ] && command -p sleep 60
+[ -e "$SWEEP_REPLIES/$N.delay" ] && command -p sleep "$(cat "$SWEEP_REPLIES/$N.delay")"
 if [ -e "$SWEEP_REPLIES/$N.out" ]; then
     cat "$SWEEP_REPLIES/$N.out"
 else
@@ -207,9 +208,25 @@ class Sweep:
             return []
         return [json.loads(line) for line in self.ledger_path.read_text().splitlines() if line.strip()]
 
+    def diagnostics(self, r: subprocess.CompletedProcess[str] | None = None) -> str:
+        """Everything a failing CI run needs: command output, ledger rows and unit logs."""
+        parts: list[str] = []
+        if r is not None:
+            parts.append(f"rc={r.returncode}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}")
+        ledger = self.ledger_path.read_text(errors="replace") if self.ledger_path.exists() else "<missing>"
+        parts.append(f"ledger:\n{ledger}")
+        logs_dir = self.sweep_root / "logs"
+        logs = sorted(p for p in logs_dir.iterdir() if p.is_file()) if logs_dir.is_dir() else []
+        if logs:
+            for log in logs:
+                parts.append(f"log {log.name}:\n{log.read_text(errors='replace')}")
+        else:
+            parts.append("logs: <none>")
+        return "\n".join(parts)
+
     def row(self, n: int) -> dict:
         rows = [row for row in self.ledger() if row.get("issue") == n]
-        assert len(rows) == 1, f"exactly one ledger row for {n}, got {rows}"
+        assert len(rows) == 1, f"exactly one ledger row for {n}, got {rows}\n{self.diagnostics()}"
         return rows[0]
 
     def titles(self) -> list[str]:
@@ -233,8 +250,55 @@ class Sweep:
 
     def assert_no_worktree_left(self) -> None:
         parent = self.sweep_root / "worktrees"
-        assert [p.name for p in parent.iterdir()] == [], "every per-issue worktree is removed"
-        assert self.git_worktrees() == [str(self.hub)], "git knows none either"
+        leftover = [p.name for p in parent.iterdir() if p.name != ".worktree.lock"]
+        assert leftover == [], f"every per-issue worktree is removed, left: {leftover}\n{self.diagnostics()}"
+        assert self.git_worktrees() == [str(self.hub)], f"git knows none either\n{self.diagnostics()}"
+
+
+def _install_slow_worktree_git(s: Sweep, delay: float = 0.05) -> Path:
+    """Wrap `git` so every `worktree add` and `worktree remove` takes a little
+    time and logs any sibling worktree add/remove in flight alongside it."""
+    real_git = shutil.which("git")
+    assert real_git
+    active = s.root / "wt-active"
+    active.mkdir(exist_ok=True)
+    trace = s.root / "wt.trace"
+    wrapper = s.bin / "git"
+    wrapper.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+if len(args) >= 4 and args[2] == "worktree" and args[3] in ("add", "remove"):
+    op = args[3]
+    active = Path({str(active)!r})
+    mine = active / f"{{os.getpid()}}.{{op}}"
+    mine.write_text(op)
+    seen: set[str] = set()
+    def snap() -> None:
+        for p in active.iterdir():
+            if p.name != mine.name:
+                seen.add(p.name)
+    snap()
+    time.sleep({delay!r})
+    snap()
+    r = subprocess.run([{real_git!r}, *args])
+    time.sleep({delay!r})
+    snap()
+    mine.unlink(missing_ok=True)
+    line = json.dumps({{"pid": os.getpid(), "op": op, "rc": r.returncode, "siblings": sorted(seen)}}) + "\\n"
+    fd = os.open({str(trace)!r}, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        os.write(fd, line.encode())
+    finally:
+        os.close(fd)
+    sys.exit(r.returncode)
+os.execv({real_git!r}, [{real_git!r}, *args])
+"""
+    )
+    wrapper.chmod(0o755)
+    return trace
 
 
 @pytest.fixture()
@@ -253,29 +317,29 @@ def test_runs_one_unit_per_issue_with_the_prompt_rendered_for_it(sweep):
     s.reply(8, "A first verdict, revised below.\nRESULT issue=8 verdict=UNDETERMINED action=none closed=no\n"
                "  RESULT issue=8 verdict=LANDED action=none closed=yes\n")
     r = s.run([7, 8], conc="2")
-    assert r.returncode == 0, r.stdout + r.stderr
-    assert "SWEEP_DONE" in r.stdout and "2 ledger lines" in r.stdout
-    assert re.search(r"^\s+1 LANDED$", r.stdout, re.M) and re.search(r"^\s+1 OPEN-WITH-NEXT-STEP$", r.stdout, re.M)
-    assert sorted(s.titles()) == ["sweep-7", "sweep-8"]
+    assert r.returncode == 0, s.diagnostics(r)
+    assert "SWEEP_DONE" in r.stdout and "2 ledger lines" in r.stdout, s.diagnostics(r)
+    assert re.search(r"^\s+1 LANDED$", r.stdout, re.M) and re.search(r"^\s+1 OPEN-WITH-NEXT-STEP$", r.stdout, re.M), s.diagnostics(r)
+    assert sorted(s.titles()) == ["sweep-7", "sweep-8"], s.diagnostics(r)
 
-    assert s.row(7) == {"ts": s.row(7)["ts"], "issue": 7, "verdict": "OPEN-WITH-NEXT-STEP", "raw": result7}
+    assert s.row(7) == {"ts": s.row(7)["ts"], "issue": 7, "verdict": "OPEN-WITH-NEXT-STEP", "raw": result7}, s.diagnostics(r)
     assert s.row(8) == {"ts": s.row(8)["ts"], "issue": 8, "verdict": "LANDED",
-                        "raw": "RESULT issue=8 verdict=LANDED action=none closed=yes"}
+                        "raw": "RESULT issue=8 verdict=LANDED action=none closed=yes"}, s.diagnostics(r)
 
     # What the unit of issue 7 was given, inside its worktree.
     got = s.captured(7)
-    assert got["stdin.md"] == TEMPLATE.read_text().replace("__ISSUE__", "7").replace("__REPO__", REPO)
-    assert "__ISSUE__" not in got["stdin.md"] and "__REPO__" not in got["stdin.md"]
+    assert got["stdin.md"] == TEMPLATE.read_text().replace("__ISSUE__", "7").replace("__REPO__", REPO), s.diagnostics(r)
+    assert "__ISSUE__" not in got["stdin.md"] and "__REPO__" not in got["stdin.md"], s.diagnostics(r)
     issue = ISSUES["7"]
-    assert got["_issue/prompt.md"] == got["stdin.md"]
+    assert got["_issue/prompt.md"] == got["stdin.md"], s.diagnostics(r)
     assert got["_issue/body.md"] == (
         f"# #7: {issue['title']}\n\n"
         f"author: someone | created: {issue['created_at']} | labels: bug\n\n"
         f"{issue['body']}\n"
-    )
-    assert got["_issue/comments.md"] == f"---\ncomment by someone-else at 2026-10-03T08:00:00Z:\n{COMMENTS['7'][0]['body']}\n\n"
+    ), s.diagnostics(r)
+    assert got["_issue/comments.md"] == f"---\ncomment by someone-else at 2026-10-03T08:00:00Z:\n{COMMENTS['7'][0]['body']}\n\n", s.diagnostics(r)
     # An issue whose author is gone is staged with a name, not lost.
-    assert "author: unknown" in s.captured(8)["_issue/body.md"]
+    assert "author: unknown" in s.captured(8)["_issue/body.md"], s.diagnostics(r)
 
     # What was asked of GitHub: the repository from ISSUE_REPO, the issue
     # before its thread, and nothing else.
@@ -283,13 +347,13 @@ def test_runs_one_unit_per_issue_with_the_prompt_rendered_for_it(sweep):
         assert [c.split(" --jq")[0] for c in s.gh_calls(rf"/issues/{n}(/comments)?( |$)")] == [
             f"gh api repos/{REPO}/issues/{n}",
             f"gh api repos/{REPO}/issues/{n}/comments --paginate",
-        ]
-    assert len(s.gh_calls("")) == 4
-    assert all(f"repos/{REPO}/" in c for c in s.gh_calls(""))
+        ], s.diagnostics(r)
+    assert len(s.gh_calls("")) == 4, s.diagnostics(r)
+    assert all(f"repos/{REPO}/" in c for c in s.gh_calls("")), s.diagnostics(r)
 
     log = (s.sweep_root / "logs" / "iss-7.log").read_text()
-    assert result7 in log and log.rstrip().endswith("LANE_EXIT=0")
-    assert (s.hub / ".git" / "info" / "exclude").read_text().splitlines()[-1] == "_issue/"
+    assert result7 in log and log.rstrip().endswith("LANE_EXIT=0"), s.diagnostics(r)
+    assert (s.hub / ".git" / "info" / "exclude").read_text().splitlines()[-1] == "_issue/", s.diagnostics(r)
     s.assert_no_worktree_left()
 
 
@@ -466,6 +530,162 @@ exec "{real_git}" "$@"
     assert s.row(7)["why"] == "fatal: injected: a registered worktree already owns this path"
     assert "stage: no worktree" not in r.stdout + r.stderr
     s.assert_no_worktree_left()
+
+
+def test_concurrent_worktree_add_and_remove_are_serialized(sweep):
+    """With concurrency 2, one unit's `worktree remove` must never overlap
+    another unit's `worktree add` (or any sibling worktree op) on the shared
+    repository (#1172)."""
+    s = sweep
+    issues = dict(ISSUES)
+    for n in (11, 12):
+        issues[str(n)] = {
+            "number": n, "title": f"Issue {n}", "user": {"login": "whoever"},
+            "created_at": "2026-11-03T00:00:00Z", "labels": [], "body": f"Body {n}.",
+        }
+    (s.state / "issues.json").write_text(json.dumps(issues))
+    # Stagger unit 8 so slot 2's remove lands inside slot 1's next add when unlocked.
+    (s.replies / "8.delay").write_text("0.12")
+    trace = _install_slow_worktree_git(s, delay=0.05)
+
+    r = s.run([7, 8, 9, 10, 11, 12], conc="2")
+    assert r.returncode == 0, s.diagnostics(r)
+    assert set(s.titles()) == {f"sweep-{n}" for n in (7, 8, 9, 10, 11, 12)}, s.diagnostics(r)
+    assert [row for row in s.ledger() if row.get("verdict") == "FAILED"] == [], s.diagnostics(r)
+
+    events = [json.loads(line) for line in trace.read_text().splitlines() if line.strip()]
+    assert [e["op"] for e in events].count("add") == 6, events
+    assert [e["op"] for e in events].count("remove") == 6, events
+    overlaps = [e for e in events if e["siblings"]]
+    assert overlaps == [], f"worktree ops overlapped: {overlaps}\n{s.diagnostics(r)}"
+    assert (s.sweep_root / "worktrees" / ".worktree.lock").is_file()
+    s.assert_no_worktree_left()
+
+
+def test_stage_leftover_and_gh_failure_removes_share_the_worktree_lock(sweep):
+    """Leftover worktree cleanup (#1146) and gh-api-failure cleanup in stage()
+    take the same lock as normal add and remove (#1172)."""
+    s = sweep
+    leftover = s.sweep_root / "worktrees" / "issue-7"
+    leftover.parent.mkdir(parents=True)
+    s.git("worktree", "add", "-q", "--detach", str(leftover), "origin/master")
+    (s.state / "failing").write_text("8\n")
+    trace = _install_slow_worktree_git(s, delay=0.05)
+
+    r = s.run([7, 8, 9, 10], conc="2")
+    assert r.returncode == 0, s.diagnostics(r)
+    assert f"removed the worktree an earlier unit left: {leftover}" in r.stderr, s.diagnostics(r)
+    assert s.row(8)["verdict"] == "FAILED" and s.row(8)["why"] == "stage: gh api failed", s.diagnostics(r)
+    assert set(s.titles()) == {"sweep-7", "sweep-9", "sweep-10"}, s.diagnostics(r)
+
+    events = [json.loads(line) for line in trace.read_text().splitlines() if line.strip()]
+    assert [e["op"] for e in events].count("add") == 4, events
+    assert [e["op"] for e in events].count("remove") == 5, events
+    overlaps = [e for e in events if e["siblings"]]
+    assert overlaps == [], f"worktree ops overlapped: {overlaps}\n{s.diagnostics(r)}"
+    s.assert_no_worktree_left()
+
+
+def test_worktree_lock_is_not_held_while_the_agent_runs(sweep):
+    """The lock serializes git worktree add/remove only; two concurrent units
+    run their agents at the same time and find the lock free."""
+    s = sweep
+    sync_dir = s.root / "agent-sync"
+    sync_dir.mkdir()
+    agent = s.bin / "opencode"
+    agent.write_text(
+        f"""#!/usr/bin/env bash
+set -u
+N=''
+while [ $# -gt 0 ]; do
+    [ "$1" = --title ] && N="${{2#sweep-}}"
+    shift
+done
+cat >/dev/null
+echo "call title=sweep-$N cwd=$PWD" >> "$SWEEP_AGENT_LOG"
+if [ ! -f "$SWEEP_WORKTREE_PARENT/.worktree.lock" ]; then
+    echo "LOCK_FILE_MISSING_UNDER_WORKTREE_PARENT"
+    exit 1
+fi
+if ! flock -n "$SWEEP_WORKTREE_PARENT/.worktree.lock" true; then
+    echo "LOCK_WAS_HELD_IN_AGENT"
+    exit 1
+fi
+touch "{sync_dir}/started-$N"
+other=$([ "$N" = 7 ] && echo 8 || echo 7)
+for _ in $(seq 1 120); do
+    [ -e "{sync_dir}/started-$other" ] && break
+    command -p sleep 0.05
+done
+if [ ! -e "{sync_dir}/started-$other" ]; then
+    echo "SIBLING_NEVER_ENTERED_AGENT"
+    exit 1
+fi
+echo "RESULT issue=$N verdict=LANDED action=none closed=yes"
+"""
+    )
+    agent.chmod(0o755)
+
+    r = s.run([7, 8], conc="2")
+    assert r.returncode == 0, s.diagnostics(r)
+    assert sorted(s.titles()) == ["sweep-7", "sweep-8"], s.diagnostics(r)
+    assert s.row(7)["verdict"] == "LANDED", s.diagnostics(r)
+    assert s.row(8)["verdict"] == "LANDED", s.diagnostics(r)
+    s.assert_no_worktree_left()
+
+
+def test_failed_worktree_remove_does_not_fail_a_finished_unit(sweep):
+    """A failing `worktree remove` at the end of a unit must not turn a unit
+    that ran into a FAILED row or fail the sweep (#1172)."""
+    s = sweep
+    real_git = shutil.which("git")
+    assert real_git
+    wrapper = s.bin / "git"
+    wrapper.write_text(
+        f'''#!/usr/bin/env bash
+if [ "${{3:-}} ${{4:-}}" = "worktree remove" ] && [ "${{6:-}}" = "$SWEEP_WORKTREE_PARENT/issue-7" ]; then
+    echo "fatal: injected: '$6' is not a working tree" >&2
+    exit 128
+fi
+exec "{real_git}" "$@"
+'''
+    )
+    wrapper.chmod(0o755)
+    s.reply(7, "RESULT issue=7 verdict=LANDED action=none closed=yes\n")
+
+    r = s.run([7])
+    assert r.returncode == 0, s.diagnostics(r)
+    assert s.titles() == ["sweep-7"], s.diagnostics(r)
+    assert s.row(7)["verdict"] == "LANDED", s.diagnostics(r)
+    assert "FAILED" not in r.stdout, s.diagnostics(r)
+    # Positive control: the wrapper actually refused the removal, so git still lists the worktree.
+    assert str(s.sweep_root / "worktrees" / "issue-7") in s.git_worktrees(), s.diagnostics(r)
+
+
+def test_round_trip_failure_names_ledger_rows_and_unit_logs(sweep):
+    """When the round-trip test fails, its assertion message includes the
+    ledger rows and the unit logs so CI names the cause (#1172)."""
+    s = sweep
+    real_git = shutil.which("git")
+    assert real_git
+    wrapper = s.bin / "git"
+    wrapper.write_text(
+        f'''#!/usr/bin/env bash
+if [ "${{3:-}} ${{4:-}}" = "worktree add" ] && [ "${{7:-}}" = "$SWEEP_WORKTREE_PARENT/issue-8" ]; then
+    echo "fatal: injected: failed to read .git/worktrees/issue-7/commondir: No such file or directory" >&2
+    exit 128
+fi
+exec "{real_git}" "$@"
+'''
+    )
+    wrapper.chmod(0o755)
+
+    with pytest.raises(AssertionError) as exc:
+        test_runs_one_unit_per_issue_with_the_prompt_rendered_for_it(s)
+    msg = str(exc.value)
+    assert '"issue": 8' in msg and "failed to read .git/worktrees/issue-7/commondir" in msg, msg
+    assert '"issue": 7' in msg and "OPEN-WITH-NEXT-STEP" in msg, msg
+    assert "log iss-7.log:" in msg and "LANE_EXIT=0" in msg, msg
 
 
 def test_a_leftover_registered_worktree_is_removed_through_git(sweep):
