@@ -2,7 +2,7 @@ SHELL := /bin/bash
 SCRIPTS_DIR := scripts
 SCHEMAS_DIR := schemas
 
-.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests phone-uplink-tests phone-uplink-check phone-uplink-status phone-uplink-probe phone-uplink-world sta-diagnose sta-tests rsim-status rsim-key rsim-check
+.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests phone-uplink-tests phone-uplink-check phone-uplink-status phone-uplink-probe phone-uplink-world sta-diagnose sta-tests rsim-status rsim-key rsim-check nr7101-hw-tests
 
 # Modem section name for the rsim targets.
 MODEM ?= wwmodem_auto
@@ -487,6 +487,12 @@ rsim-key: ## NR7101: print the restricted authorized_keys line for the SIM host
 rsim-check: ## NR7101: syntax-check the SIM-lending playbook (no unit touched)
 	@ansible-playbook -i 'localhost,' ansible/playbooks/nr7101-rsim-phone.yml --syntax-check
 ## Usage: make rsim-check
+
+nr7101-hw-tests: ## NR7101: physical tests against a real unit (read-only; needs HOST)
+	@test -n "$(HOST)" || { echo "Usage: make nr7101-hw-tests HOST=<unit-ip> [SSID=<expected ssid>]"; echo "Refusing to default: a default address is a default unit."; exit 1; }
+	@CONWRT_REAL_NETWORK=1 NR7101_HOST=$(HOST) NR7101_EXPECT_SSID="$(SSID)" \
+	  python3 -m pytest tests/live/test_nr7101_hw.py -m hardware -v
+## Usage: make nr7101-hw-tests HOST=192.0.2.10 SSID=my-hotspot
 
 phone-uplink-world: ## NR7101: report unsatisfiable apk world entries (read-only)
 	@test -n "$(HOST)" || { echo "Usage: make phone-uplink-world HOST=<unit-ip>"; exit 1; }
