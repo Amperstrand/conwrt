@@ -129,6 +129,10 @@ A non-22 port or a dedicated key goes where every other Ansible ssh variable
 goes (`ansible_port`, `ansible_ssh_private_key_file`, `ansible_ssh_common_args`
 in the inventory or `-e`): the role forwards all three to its `scp`.
 
+A unit reached by a bare IPv6 address (`-e 'ansible_host=fe80::<identifier>%<zone>'`)
+is fine: the role brackets the address for `scp`, which would otherwise read
+the first colon as the start of the path.
+
 The summary's `ready_for_paid_download` is true only when all six read gates
 passed **and** the cold re-power ran and passed. With the re-power off it is
 always false, whatever the read gates said.

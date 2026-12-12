@@ -385,6 +385,21 @@ def test_playbook_resolves_the_role_relative_to_itself() -> None:
     assert (resolved / "tasks" / "main.yml").is_file()
 
 
+def test_scp_targets_bracket_a_bare_ipv6_literal(task_list: list) -> None:
+    """scp takes the first colon after the host as the path separator, so a bare
+    IPv6 address is read as host `fe80` and the rest as the path (#969). The
+    host part is built once, and both transfers use it."""
+    fact = _task(task_list, "scp target")
+    expr = fact["ansible.builtin.set_fact"]["nr7101_esim_scp_host"]
+    assert "'[' ~ ansible_host ~ ']'" in expr and "':' in ansible_host" in expr, expr
+    assert "startswith('[')" in expr, "an address that is already bracketed must not be bracketed twice"
+    for t in _scp_tasks(task_list):
+        assert "{{ ansible_user }}@{{ nr7101_esim_scp_host }}:" in _cmd_of(t), _cmd_of(t)
+        assert "@{{ ansible_host }}:" not in _cmd_of(t), _cmd_of(t)
+    stage = _task(task_list, "Stage the bundle")
+    assert task_list.index(fact) < task_list.index(stage), "the fact must exist before the first transfer"
+
+
 def test_scp_tasks_forward_the_connection_variables(task_list: list) -> None:
     """The scp runs on the controller: it inherits none of the variables
     Ansible uses for its own ssh sessions (port, identity, common args)."""
@@ -766,6 +781,27 @@ def test_scp_without_connection_variables_has_no_empty_arguments(lab: Lab) -> No
         assert "-P" in argv and argv[argv.index("-P") + 1] == "22", argv
         assert "-i" not in argv and "-o" not in argv, argv
         assert all(arg.strip() for arg in argv), f"empty argument in {argv}"
+
+
+@needs_play
+def test_scp_brackets_a_bare_ipv6_literal_and_nothing_else(lab: Lab) -> None:
+    """The play, run for real: with the unit given as a bare IPv6 address both
+    transfers target `[fe80::1%lo]:<path>`; with an IPv4 address the host part is
+    the address itself."""
+    lab.reset()
+    rc, out = lab.run(extra={"ansible_host": "fe80::1%lo"})
+    assert _task_ok(out, "Stage the bundle on the router"), out[-3000:]
+    calls = lab.scp_calls()
+    assert len(calls) == 2, f"expected the bundle and the gates script to be transferred: {calls}"
+    for argv in calls:
+        assert argv[-1].startswith("root@[fe80::1%lo]:"), argv
+
+    lab.reset()
+    lab.run(extra={"ansible_host": "192.0.2.10"})
+    calls = lab.scp_calls()
+    assert len(calls) == 2, calls
+    for argv in calls:
+        assert argv[-1].startswith("root@192.0.2.10:"), argv
 
 
 @needs_play
