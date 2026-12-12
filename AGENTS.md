@@ -965,7 +965,8 @@ merely discourage them:
    targets stay inside the lane even when the host has a global
    `~/.cargo/config.toml` target-dir pin). Worktrees share the object
    store and remotes; each has its own HEAD/index/files, so branch
-   switches and stashes cannot collide.
+   switches cannot collide. The stash stack is the one piece of per-lane
+   state this does not isolate (rule 6).
 2. **Kill only what you own.** Every background process an agent starts
    (QEMU, TFTP, recorders, daemons) writes its PID to a session-scoped
    pidfile dir (`/tmp/opencode/<session>/pids/` or a per-session tmp dir).
@@ -990,6 +991,19 @@ merely discourage them:
    minutes. Fetch immediately before merging, rebase instead of resolving
    surprise conflicts by hand, and never assume the merge-result you tested
    locally is still current an hour later.
+6. **No `git stash` in a shared checkout set.** The stash stack
+   (`refs/stash`) is one per repository and every worktree sees it: a lane
+   that runs `git stash pop` takes the top entry whoever made it. On
+   2026-12-08 a lane that set its own work aside got back another lane's
+   entry (an lpac patch and eSIM helper edits from 2026-12-03). It was put
+   back byte for byte, but for a moment one lane held four files that were
+   not its own, one commit away from riding along in an unrelated PR (the
+   PR #119 class). To set work aside inside a lane: commit to the lane
+   branch (`git commit -m "wip"`), or `git diff > /tmp/<lane>/wip.patch`
+   plus a copy of the untracked files. To clean a lane: `git checkout --
+   <own paths>` and `git clean -n` first, both scoped to own paths. If a
+   foreign stash entry turns up in a lane: `git stash list` before and
+   after, restore it with `git stash store`, and say so in the handoff.
 
 ## D-Link Recovery Flashing: One-Request Server, Slow Dual-Image Boots, Stale Keys (2026-10-14/15)
 
