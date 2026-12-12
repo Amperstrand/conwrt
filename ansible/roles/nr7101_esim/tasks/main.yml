@@ -134,6 +134,14 @@
 # Ansible uses for its own ssh sessions. The port, the identity file and the
 # common args are passed explicitly.
 
+- name: The host part of an scp target — a bare IPv6 literal goes in brackets
+  ansible.builtin.set_fact:
+    # scp takes the first colon after the host as the path separator: given a
+    # bare IPv6 address it reads `fe80` as the host and the rest as the path,
+    # and fails with "lost connection" (#969). Brackets are the one form scp
+    # accepts; a host with no colon in it is left alone.
+    nr7101_esim_scp_host: "{{ ('[' ~ ansible_host ~ ']') if (':' in ansible_host and not ansible_host.startswith('[')) else ansible_host }}"
+
 - name: Stage the bundle on the router (scp -O over ssh)
   ansible.builtin.command:
     cmd: >-
@@ -142,7 +150,7 @@
       {{ ('-i ' ~ ansible_ssh_private_key_file) if (ansible_ssh_private_key_file | default('', true)) else '' }}
       {{ ansible_ssh_common_args | default('', true) }}
       {{ nr7101_esim_artifact_path }}
-      {{ ansible_user }}@{{ ansible_host }}:{{ nr7101_esim_remote_dir }}/{{ nr7101_esim_lpac_asset }}
+      {{ ansible_user }}@{{ nr7101_esim_scp_host }}:{{ nr7101_esim_remote_dir }}/{{ nr7101_esim_lpac_asset }}
   delegate_to: localhost
   register: nr7101_esim_copy
   changed_when: nr7101_esim_copy.rc == 0
@@ -223,7 +231,7 @@
       {{ ('-i ' ~ ansible_ssh_private_key_file) if (ansible_ssh_private_key_file | default('', true)) else '' }}
       {{ ansible_ssh_common_args | default('', true) }}
       {{ playbook_dir }}/../../tools/nadanada/nr7101-esim-gates.sh
-      {{ ansible_user }}@{{ ansible_host }}:{{ nr7101_esim_gates_path }}
+      {{ ansible_user }}@{{ nr7101_esim_scp_host }}:{{ nr7101_esim_gates_path }}
   delegate_to: localhost
   register: nr7101_esim_gates_copy
   changed_when: nr7101_esim_gates_copy.rc == 0
