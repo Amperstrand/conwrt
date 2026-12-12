@@ -440,6 +440,34 @@ def test_a_leftover_directory_of_a_killed_unit_does_not_block_the_retry(sweep):
     s.assert_no_worktree_left()
 
 
+def test_a_worktree_git_refuses_to_add_names_git_reason_in_the_row(sweep):
+    """`git worktree add` wrote its reason to /dev/null, so a unit that could
+    not stage was ledgered FAILED "stage: no worktree" and nothing else
+    (#1172: two units staging at once produced that row, and the reason was
+    lost). A `git` wrapper refuses one path and says why."""
+    s = sweep
+    real_git = shutil.which("git")
+    assert real_git
+    wrapper = s.bin / "git"
+    wrapper.write_text(
+        f'''#!/usr/bin/env bash
+if [ "$3 $4" = "worktree add" ] && [ "$7" = "$SWEEP_WORKTREE_PARENT/issue-7" ]; then
+    echo "fatal: injected: a registered worktree already owns this path" >&2
+    exit 128
+fi
+exec "{real_git}" "$@"
+'''
+    )
+    wrapper.chmod(0o755)
+    r = s.run([7])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert s.titles() == [], "a unit without a worktree never runs"
+    assert s.row(7)["verdict"] == "FAILED"
+    assert s.row(7)["why"] == "fatal: injected: a registered worktree already owns this path"
+    assert "stage: no worktree" not in r.stdout + r.stderr
+    s.assert_no_worktree_left()
+
+
 def test_a_leftover_registered_worktree_is_removed_through_git(sweep):
     """The case the driver already handled, said out loud now: a worktree git
     knows about goes through git (#1146)."""

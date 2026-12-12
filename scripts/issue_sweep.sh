@@ -103,7 +103,10 @@ stage() { # $1 = issue number; prints the worktree path
             return 1
         fi
     fi
-    git -C "$REPO_CHECKOUT" worktree add -q --detach "$WT" origin/master >/dev/null 2>&1 || return 1
+    # git's reason for a refused `worktree add` is the last line of the staging
+    # error, and so the `why` of the FAILED row (#1172: two units staging at
+    # once produced "stage: no worktree", and the reason went to /dev/null).
+    git -C "$REPO_CHECKOUT" worktree add -q --detach "$WT" origin/master >/dev/null || return 1
     mkdir -p "$WT/_issue"
     gh api "$API/issues/$N" --jq '"# #\(.number): \(.title)\n\nauthor: \(.user.login // "unknown") | created: \(.created_at) | labels: \([.labels[].name]|join(", "))\n\n\(.body)"' > "$WT/_issue/body.md" 2>/dev/null \
         || { git -C "$REPO_CHECKOUT" worktree remove --force "$WT" >/dev/null 2>&1 || true; return 2; }
