@@ -164,7 +164,10 @@ case "$cmd" in
     base="${2:-origin/master}"
     worktree="$(dirname "$REPO_ROOT")/conwrt-$name"
     [ -e "$worktree" ] && { echo "ERROR: $worktree already exists" >&2; exit 1; }
-    git -C "$REPO_ROOT" fetch origin master >/dev/null 2>&1 || true
+    # </dev/null on every call that can reach the network: from an agent shell
+    # stdin is an open pipe that never delivers a byte, and the ssh transport
+    # behind a fetch blocks on it until the caller is killed (#1008).
+    git -C "$REPO_ROOT" fetch origin master </dev/null >/dev/null 2>&1 || true
     if git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$name/feat"; then
         echo "resuming existing branch $name/feat"
         git -C "$REPO_ROOT" worktree add "$worktree" "$name/feat"
@@ -231,7 +234,7 @@ EOF
         done
         exit 1
     fi
-    git -C "$REPO_ROOT" fetch --prune origin >/dev/null 2>&1 \
+    git -C "$REPO_ROOT" fetch --prune origin </dev/null >/dev/null 2>&1 \
         || echo "WARNING: fetch failed — merge checks use the last-known origin/master"
     registered=no
     git -C "$REPO_ROOT" worktree list --porcelain \
@@ -321,14 +324,14 @@ EOF
       shift
     done
     now=$(date +%s)
-    git -C "$REPO_ROOT" fetch origin master >/dev/null 2>&1 \
+    git -C "$REPO_ROOT" fetch origin master </dev/null >/dev/null 2>&1 \
         || echo "WARNING: fetch failed — MERGED classification uses the last-known origin/master"
     hub="$(git -C "$REPO_ROOT" worktree list --porcelain \
         | awk '$1=="worktree"{print substr($0,10); exit}')"
     current="$(git -C "$INVOKE_ROOT" rev-parse --show-toplevel 2>/dev/null || true)"
     # One lookup for all open PRs: "branch|updatedAt|number". gh failure
     # degrades to "unknown PR state" — sweep then never reaps.
-    pr_map="$(gh pr list -R Amperstrand/conwrt --state open \
+    pr_map="$(gh pr list -R Amperstrand/conwrt --state open </dev/null \
         --json headRefName,updatedAt,number --limit 200 2>/dev/null \
         | python3 -c '
 import json, sys
@@ -378,7 +381,7 @@ for pr in json.load(sys.stdin):
             # with unmerged work: verify the remote head the same way.
             remote_merged=yes
             if printf '%s\n' "$remote_branches" | grep -qxF "origin/$branch"; then
-                git -C "$REPO_ROOT" fetch origin "$branch" >/dev/null 2>&1 || true
+                git -C "$REPO_ROOT" fetch origin "$branch" </dev/null >/dev/null 2>&1 || true
                 remote_how="$(in_master "origin/$branch")"
                 [ -n "$remote_how" ] || remote_merged=no
             fi

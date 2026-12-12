@@ -522,6 +522,49 @@ def test_sweep_protects_a_lane_at_another_path_through_its_own_pid_dir(lab):
     assert not lane.exists() and "h" not in lab.sessions()
 
 
+def _run_as_an_agent_shell_does(lab: Lab, *args: str) -> subprocess.CompletedProcess[str]:
+    """The tool with the stdin an agent shell gives it: an open pipe that never
+    delivers a byte and never closes."""
+    script = lab.hub / "scripts" / "dev-session.sh"
+    p = subprocess.Popen(["bash", str(script), *args], cwd=lab.hub, env=lab.env,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True)
+    out, err = p.communicate(timeout=60)
+    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
+
+
+def test_network_calls_never_read_the_callers_stdin(lab):
+    """#1008. `stop` was run from an agent shell whose stdin was an open pipe.
+    `git fetch` inherited it, the ssh transport behind it blocked, and the tool
+    hung until the shell's timeout killed it. A `git` wrapper on the PATH
+    records what each network call had on its stdin."""
+    log = lab.root / "stdin.log"
+    real_git = shutil.which("git")
+    assert real_git
+    wrapper = lab.root / "bin" / "git"
+    wrapper.write_text(
+        f'#!/bin/sh\ncase " $* " in *" fetch "*) readlink /proc/self/fd/0 >> "{log}" ;; esac\n'
+        f'exec "{real_git}" "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    gh = lab.root / "bin" / "gh"
+    gh.write_text(
+        f'#!/bin/sh\necho "gh $*" >> "{lab.root / "gh.log"}"\n'
+        f'echo "gh:$(readlink /proc/self/fd/0)" >> "{log}"\necho "[]"\n'
+    )
+    gh.chmod(0o755)
+    assert _run_as_an_agent_shell_does(lab, "start", "s").returncode == 0
+    lab.commit(lab.lane("s"), "work")
+    stopped = _run_as_an_agent_shell_does(lab, "stop", "s")
+    assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+    swept = _run_as_an_agent_shell_does(lab, "sweep", "--apply")
+    assert swept.returncode == 0, swept.stdout + swept.stderr
+    seen = log.read_text().splitlines()
+    # start's fetch, stop's fetch --prune, sweep's fetch and its PR lookup
+    assert len(seen) >= 4 and any(line.startswith("gh:") for line in seen), seen
+    assert all(line.rstrip("/").endswith("/dev/null") for line in seen), seen
+
+
 def test_sweep_drops_the_row_of_a_worktree_that_was_deleted_by_hand(lab):
     lab.start("p")
     shutil.rmtree(lab.lane("p"))
