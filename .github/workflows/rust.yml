@@ -30,6 +30,9 @@ on:
       - "scripts/sdk_rust_version.py"
       - "scripts/openwrt-toolchain.json"
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -39,16 +42,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30  # workspace test + clippy + no_std parity; the 2026-10 CI-hang class needs a cap
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # Follows rust-toolchain.toml (pinned 1.99.0 since #149); installing
       # components/targets for the PINNED toolchain keeps the no_std gate
       # working (broken by the @stable-vs-pin mismatch after #149 merged).
-      - uses: dtolnay/rust-toolchain@v1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: 1.99.0
           components: rustfmt, clippy
           targets: thumbv7em-none-eabihf
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # #227 round-1 class guard: Makefile rust-ci and this workflow must
       # list the SAME -p crates for the thumbv7em-none-eabihf cross-check
       # (drift let a no_std break pass locally while CI failed). Checker +
@@ -132,16 +137,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15  # esp build; vm-lifecycle uses 35 for its heaviest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install esp-rs Xtensa toolchain (espup 1.98.1.0, esp32s3 only)
-        uses: esp-rs/xtensa-toolchain@v1.7.0
+        uses: esp-rs/xtensa-toolchain@ec6d36527049a7f4fb2cb0c1a644668c1bb8a2a4 # v1.7.0
         with:
           default: false
           buildtargets: esp32s3
           version: "1.98.1.0"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/conwrt-esp32s3
       - name: Firmware fmt + clippy + build + size gate
