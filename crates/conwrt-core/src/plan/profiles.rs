@@ -1324,6 +1324,9 @@ impl MptcpBondingProfile {
 /// boundary mirrors vpn-node's nsec handling: keys are generated
 /// host-side (`scripts/generate_nostr_keypair.py`) and passed in.
 /// Values land inside single-quoted shell lines → hard charset gate.
+/// A key already on the unit is never replaced, and the supplied npub
+/// is never stamped beside one: the first op compares both key files
+/// with the pair supplied and exits, writing nothing, on a difference.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ApNostrIdProfile {
     /// Public key, bech32 `npub1…` (paired with `nsec`).

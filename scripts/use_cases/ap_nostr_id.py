@@ -12,6 +12,13 @@ secret on whatever host rendered it and embedded it in the script. The wizard
 bundle renders every flow with default parameters, so every render was a
 different identity (never byte-identical, so never fresh), and a committed
 bundle would have published a private key.
+
+A key already on the unit is never replaced, and the supplied npub is never
+stamped beside one. When either key file on the unit holds something else, the
+script names the file and exits before it writes anything: hostapd would
+otherwise identify the AP with a public key that does not match the private key
+on disk, and nothing at apply time would say so. To replace a key, remove both
+files first; that is a deliberate act, not a re-apply.
 """
 from __future__ import annotations
 
@@ -74,6 +81,21 @@ def _resolve_params(params: dict[str, Any]) -> dict[str, Any]:
     return {"npub": npub, "nsec": nsec}
 
 
+def _foreign_key_guard(npub: str, nsec: str) -> str:
+    """One shell line, run before anything is written: if a key file on the unit
+    holds something else than the pair supplied, say which file and leave."""
+    checks = "".join(
+        f'[ -f {path} ] && [ "$(cat {path})" != \'{value}\' ]'
+        f' && _other="$_other {path}"; '
+        for path, value in (("/etc/tollgate/ap-npub", npub), ("/etc/tollgate/ap-nsec", nsec))
+    )
+    return (
+        "_other=''; " + checks
+        + 'if [ -n "$_other" ]; then echo "ap-nostr-id: another key is already on this unit:'
+        + '$_other. Remove it to replace it; nothing was changed." >&2; exit 1; fi'
+    )
+
+
 def _build_ap_nostr_id_ops(params: dict[str, Any]) -> list[Op]:
     r = _resolve_params(params)
     npub = r["npub"]
@@ -81,6 +103,11 @@ def _build_ap_nostr_id_ops(params: dict[str, Any]) -> list[Op]:
 
     ops: list[Op] = [
         Comment(text="--- AP Nostr identity ---"),
+        Comment(
+            text="A key already on the unit is never replaced, and its npub is never stamped "
+            "beside another one: if either file holds something else, stop here and change nothing."
+        ),
+        ShellCommand(command=_foreign_key_guard(npub, nsec)),
         ShellCommand(command="mkdir -p /etc/tollgate"),
         ShellCommand(
             command=f"[ -f /etc/tollgate/ap-nsec ]"
@@ -118,7 +145,8 @@ register(UseCase(
         "Write the AP's Nostr identity: an operator-supplied keypair, generated "
         "host-side. Writes npub as hostapd nas_identifier so RADIUS requests "
         "self-identify the AP, and saves nsec to /etc/tollgate/ap-nsec for future use. "
-        "Never generates a key."
+        "Never generates a key, never replaces one: if either key file on the unit holds "
+        "another key, the script names it and changes nothing."
     ),
     packages=[],
     params={
