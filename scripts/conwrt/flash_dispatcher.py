@@ -1045,7 +1045,16 @@ def cmd_flash(args: argparse.Namespace) -> int:
             log(f"Uptime:     {uptime}")
         print()
     else:
-        log("No running router detected at this IP (expected — device needs recovery)")
+        # #1144: say which address was asked. Without --ip that is the model's
+        # default address, not the unit's: a router that runs elsewhere is up
+        # and healthy the whole time, and the operator is about to be asked
+        # for a power pull.
+        if getattr(args, "ip", None):
+            log(f"No router answered at {openwrt_ip} (--ip; expected — device needs recovery)")
+        else:
+            log(f"No router answered at {openwrt_ip}, the model's default address "
+                f"(expected — device needs recovery)")
+            log("            If the unit runs elsewhere, pass --ip <addr>. Nothing was written yet.")
         print()
 
     # AGENTS.md "Always Identify Before Flashing": with an --ip override we are

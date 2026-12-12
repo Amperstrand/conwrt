@@ -944,6 +944,34 @@ class TestCmdFlashSourceImage(CmdFlashTestCase):
         self.mocks["restore_wifi"].assert_not_called()
 
 
+class TestCmdFlashNothingAnswered(CmdFlashTestCase):
+    """#1144: with no --ip the probe asks the model's default address. A unit
+    that runs elsewhere never hears it, and the operator was told only that a
+    router needs recovery."""
+
+    def _saying_nothing_answers(self, **overrides):
+        self.mocks["_detect_boot_state"].return_value = "unknown"
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_cmd_flash(_make_args(image=self.image_path, **overrides))
+        self.assertEqual(rc, 0)
+        return out.getvalue()
+
+    def test_the_address_asked_is_named_with_the_hint(self):
+        self.mocks["_build_profile_from_model"].return_value = _make_profile(
+            openwrt_ip="192.168.1.1")
+        said = self._saying_nothing_answers()
+        self.assertIn("No router answered at 192.168.1.1, the model's default address", said)
+        self.assertIn("If the unit runs elsewhere, pass --ip <addr>. Nothing was written yet.", said)
+        self.assertNotIn("No running router detected at this IP", said)
+
+    def test_with_an_explicit_address_there_is_no_hint(self):
+        said = self._saying_nothing_answers(ip="10.0.0.9", force_uboot=True)
+        self.assertIn("No router answered at 10.0.0.9 (--ip; expected", said)
+        self.assertNotIn("pass --ip <addr>", said)
+        self.assertNotIn("the model's default address", said)
+
+
 class TestCmdFlashRealValidation(CmdFlashTestCase):
     """Exercise the real _validate_args (the patch in setUp is bypassed) so the
     --source-image path is guarded end-to-end. Regression for the bug where
