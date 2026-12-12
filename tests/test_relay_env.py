@@ -235,3 +235,20 @@ def test_relay_propagates_child_exit_status(monkeypatch, capsys, tmp_path, lines
 
     assert stopped.value.code == rc
     assert f"[relay] lpac exited rc={rc}" in capsys.readouterr().out
+
+
+def test_relay_docstring_documents_host_side_contract(monkeypatch):
+    """Module docstring keeps the five host-side / pre-spend operational facts (#1041)."""
+    mod = _relay(monkeypatch)
+    doc = mod.__doc__ or ""
+    low = doc.lower()
+
+    assert "host-side" in low and "no wan" in low
+    assert "es9p_initiate_authentication: HTTP transport failed" in doc
+    assert "prerequisite" in low
+    assert "GET" in doc and "make esim-dp-reach" in doc
+    assert "bogus" in low and "make esim-bogus-proof" in doc and "Refused" in doc
+    assert '{"type":"http","payload":{"url","tx","headers"}}' in doc
+    assert '{"type":"http","payload":{"rcode","rx"}}' in doc
+    assert "StrictHostKeyChecking=no" in mod.SSH
+    assert "StrictHostKeyChecking=no" in doc and "shared L2" in doc
