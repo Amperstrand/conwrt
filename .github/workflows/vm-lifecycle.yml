@@ -54,7 +54,9 @@ jobs:
     # ~10-15 min on a cold runner; 35 min still fails RED on a hang.
     timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Install QEMU + enable KVM access
         run: |
           sudo apt-get update
@@ -71,7 +73,7 @@ jobs:
           test -w /dev/kvm || { echo "::error::/dev/kvm still not writable:"; ls -l /dev/kvm; exit 1; }
           qemu-system-x86_64 --version
           qemu-img --version
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Install conwrt
@@ -121,7 +123,7 @@ jobs:
           cp tests/integration/.openwrt-flash-serial.log test-results/vm-lifecycle/flash-serial.log 2>/dev/null || true
       - name: Upload VM evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: vm-lifecycle-evidence-${{ github.run_id }}
           path: |
