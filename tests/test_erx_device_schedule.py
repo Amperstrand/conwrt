@@ -1213,6 +1213,17 @@ class TestBridgeRender:
         assert router_labels == [label.replace("to-any", "to-wan").replace("from-any", "from-wan") for label in bridge_labels]
         assert "to-wan" not in bridge([block()]) and "from-wan" not in bridge([block()])
 
+    def test_the_file_itself_says_the_lan_is_cut_too(self):
+        """The file on the box is what whoever opens it has: its device line
+        and the table's comment say what a bridge cuts (#1051)."""
+        text = bridge([block()])
+        assert f"# kid-pc ({MAC}): nothing through this box 21:00-00:00 {TZ}, every day" in text
+        assert "# In a window every frame the box bridges for a device is dropped, whatever its destination:" in text
+        assert "# the internet and the LAN alike — a bridge has no WAN interface to tell them apart." in text
+        router = include([block()])
+        assert f"# kid-pc ({MAC}): no internet 21:00-00:00 {TZ}, every day" in router
+        assert "the LAN alike" not in router and "nothing through this box" not in router
+
     def test_router_mode_still_needs_a_wan_interface_and_an_unknown_mode_is_refused(self):
         with pytest.raises(sched.ScheduleError, match="bad WAN interface name"):
             sched.render([block()], tz_name=TZ, router_offset="+0000", wan=None, now=WINTER, mode="router")
@@ -1325,6 +1336,13 @@ class TestBridgeModes:
         out = []
         assert sched.cmd_set(args("set", "--device", "kid-pc", "--mac", MAC, "--dry-run"), ap.rt, log=out.append) == 0
         assert "  note: bridge mode cuts the device off from the LAN too, not only from the internet" in out
+        assert f"kid-pc ({MAC}): nothing through this box 21:00-00:00 {TZ}, every day" in out
+
+    def test_status_in_bridge_mode_says_nothing_through_this_box(self, ap):
+        ap.bfile = ap.blive = bridge([block()])
+        out = []
+        assert sched.cmd_status(args("status"), ap.rt, log=out.append) == 0
+        assert f"  kid-pc ({MAC}): nothing through this box 21:00-00:00 {TZ}, every day" in out
 
     def test_mode_says_which_and_router_mode_still_needs_a_wan_interface(self, fake, ap):
         out = []

@@ -140,6 +140,7 @@ MAX_BONUS_MINUTES = 720  # "a few more minutes": beyond half a day is a schedule
 MAX_CLOCK_SKEW = 120  # seconds the router's clock may differ from this host's for an absolute bonus time
 BONUS_START = "2000-01-01 00:00:00"  # a bonus rule covers "from the beginning of time until allow_until"
 MODES = ("router", "bridge")
+WHAT_CUTS = {"bridge": "nothing through this box"}  # a bridge has no WAN to match on: the LAN is cut too
 WAN_RE = r"[A-Za-z0-9_.-]{1,15}"
 # ---- bridge mode: a device that only bridges (a dumb AP, a mesh node) has no WAN interface; its
 # forwarded frames are switched between bridge ports and never reach the inet forward hook.
@@ -411,11 +412,11 @@ class Block:
             d["more"] = [w.to_dict() for w in self.more]
         return d
 
-    def describe(self, tz_name: str) -> str:
+    def describe(self, tz_name: str, what: str = "no internet") -> str:
         days = ",".join(self.days) if self.days else "every day"
         if self.more:
             return f"{self.name} ({self.mac}): {1 + len(self.more)} windows ({tz_name})"
-        return f"{self.name} ({self.mac}): no internet {self.start}-{self.stop} {tz_name}, {days}"
+        return f"{self.name} ({self.mac}): {what} {self.start}-{self.stop} {tz_name}, {days}"
 
 
 def make_block(
@@ -580,7 +581,7 @@ def render(
         f"{RENDERED_FOR}{router_offset}  (the clock nftables parses `meta hour` in)",
         f"# rendered-at: {(rendered_at or now).isoformat(timespec='seconds')}",
         "#",
-        *(f"# {b.describe(tz_name)}" for b in blocks),
+        *(f"# {b.describe(tz_name, WHAT_CUTS.get(mode, 'no internet'))}" for b in blocks),
         "#",
     ]
     tail = ["# The hours are router-clock time; re-render after a DST change with", "# `erx_device_schedule.py sync`.", ""]
@@ -591,6 +592,8 @@ def render(
             "# its own traffic never crosses this one. It is loaded by /etc/init.d/device-schedule at",
             "# boot and by `erx_device_schedule.py sync`; firewall4 flushes only `table inet fw4`, so",
             "# a firewall reload leaves it in place. A drop cuts an already-open flow on its next frame.",
+            "# In a window every frame the box bridges for a device is dropped, whatever its destination:",
+            "# the internet and the LAN alike — a bridge has no WAN interface to tell them apart.",
             *tail,
         ]
         body = (
@@ -1219,7 +1222,7 @@ def cmd_set(args, rt: Router, log=print) -> int:
     others = [b for b in existing if b is not old and b.name != name and b.mac != mac]
     offset = rt.offset()
     new = render(others + [block], tz_name=tz_name, router_offset=offset, wan=wan, now=now, mode=mode)
-    log(block.describe(tz_name))
+    log(block.describe(tz_name, WHAT_CUTS.get(mode, "no internet")))
     for window in block.windows:
         found = ranges(window, tz_name=tz_name, router_offset=offset, now=now, name=block.name)
         label = "router clock" if len(block.windows) == 1 else f"{window.text()}, router clock"
@@ -1400,7 +1403,7 @@ def cmd_status(args, rt: Router, log=print, unit_dir: str = UNIT_DIR) -> int:
     for block in spent:
         log(f"  {block.name}: its bonus ran out — the rule is inert; `sync` tidies the file")
     for block in blocks:
-        log(f"  {block.describe(tz_name)}")
+        log(f"  {block.describe(tz_name, WHAT_CUTS.get(mode, 'no internet'))}")
         for window in block.windows[1:]:
             log(f"     also {window.text()}")
         log(f"     {now_line(block, tz_name, now)}")
