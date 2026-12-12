@@ -178,6 +178,8 @@ case "$cmd" in
 worktree: $worktree  (branch $name/feat from $base)
 cargo:    worktree-local target/ (isolated from any host-global pin)
 pid dir:  $(pid_dir "$name")   — write PIDs here; kill ONLY these
+stash:    one stack for every worktree of this repository — do NOT git stash
+          here; commit work in progress to the lane branch (AGENTS.md rule 6)
 next:
   cd $worktree
   python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'

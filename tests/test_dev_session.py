@@ -554,6 +554,19 @@ def test_note_rewrites_the_row_of_one_session(lab):
     assert "areas" not in lab.sessions()["n"]
 
 
+def test_start_says_the_stash_is_not_the_lanes_own(lab):
+    """One stash stack serves every worktree (#1047). The rule is where the
+    lane begins, next to the pid dir it is told to keep to."""
+    r = lab.start("a")
+    lines = r.stdout.splitlines()
+    first = next(i for i, l in enumerate(lines) if l.startswith("stash:"))
+    said = " ".join(l.strip() for l in lines[first:first + 2])
+    assert "do NOT git stash" in said and "commit work in progress to the lane branch" in said
+    assert "AGENTS.md rule 6" in said
+    rules = (SCRIPTS.parent / "AGENTS.md").read_text()
+    assert "6. **No `git stash` in a shared checkout set.**" in rules, "the rule the line points at exists"
+
+
 def test_a_command_can_be_tried_against_a_copy_of_the_ledger(lab):
     """The natural way to check a quoting question is to try it against a
     copy. Until #1046 the copy was never written: the real rows were."""
