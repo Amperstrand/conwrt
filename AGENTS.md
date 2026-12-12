@@ -879,6 +879,12 @@ way; PRs #67/#81/#36 were later audited to clean it up).
   `pr-review-audit` skill (runbook + fleet scan + kanban in the private repo
   `Amperstrand/pr-review-audit`). Never re-litigate from memory: re-locate
   each finding at current HEAD before classifying it.
+- `gh pr review` on this host (gh 2.45.0) does not say whether a review was
+  created: it printed an error for a review that exists (#938) and nothing for
+  one it created (#924). After any `gh pr review`, read the list back and match
+  on id, state and body length —
+  `gh api repos/Amperstrand/conwrt/pulls/<n>/reviews --jq '.[] | [.id, .state, .submitted_at, (.body | length)] | @tsv'`
+  — and never retry on the CLI's text alone (#965).
 
 ### Pre-merge gate: EVERY automated-review finding gets an explicit response (2026-10-20)
 
