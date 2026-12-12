@@ -17,6 +17,11 @@ WHAT
     rules go into a table of their own in the nftables bridge family, matched on
     `ether saddr` / `ether daddr` and dropped: /etc/device-schedule-bridge.nft,
     loaded with `nft -f`, and /etc/init.d/device-schedule loads it at boot.
+    A box that only bridges has no WAN interface to match on and cannot tell an
+    internet destination from a local one, so in a window it cuts EVERY frame the
+    device sends or receives through it: the internet, and the LAN too — a
+    printer, a NAS, the gateway's own LuCI behind the same box. Use router mode
+    where LAN access must survive the window.
     `--mode` picks (default auto: where a schedule already is, else router when
     the box has a WAN interface and bridge when it has none).
 
@@ -90,6 +95,9 @@ LIMITS
       spoofed NIC) is not matched. Nothing here stops a phone hotspot or a VPN.
     - Flow offloading (not enabled on the ERX) would let established flows skip
       netfilter altogether; re-check this chain before enabling it.
+    - Bridge mode cannot tell internet from LAN. In a window the device reaches
+      nothing through that box, local devices included; router mode leaves the
+      LAN alone.
 """
 
 from __future__ import annotations
@@ -536,20 +544,22 @@ def render(
     if mode == "bridge":
         # Everything the device bridges for this device, both ways. `drop`, not `reject`: the bridge
         # family's reject is not in every kernel, while `nft -c` accepts it all the same.
-        tab, to, back, cut = "\t\t", "ether saddr", "ether daddr", "drop"
+        tab, to, back, cut, going, coming = "\t\t", "ether saddr", "ether daddr", "drop", "to-any", "from-any"
     else:
-        tab, to, back, cut = "\t", f'oifname "{wan}" ether saddr', f'iifname "{wan}" ether daddr', "reject"
+        tab, to, back, cut, going, coming = (
+            "\t", f'oifname "{wan}" ether saddr', f'iifname "{wan}" ether daddr', "reject", "to-wan", "from-wan",
+        )
     rules: list[str] = []
     for block in blocks:
         if block.paused:  # first in the chain: a pause wins over any bonus time and over the clock
-            rules.append(f'{tab}{to} {block.mac} counter {cut} comment "{MARK} {block.name} paused to-wan"')
-            rules.append(f'{tab}{back} {block.mac} counter drop comment "{MARK} {block.name} paused from-wan"')
+            rules.append(f'{tab}{to} {block.mac} counter {cut} comment "{MARK} {block.name} paused {going}"')
+            rules.append(f'{tab}{back} {block.mac} counter drop comment "{MARK} {block.name} paused {coming}"')
         bonus = bonus_until(block, now)
         if bonus:  # then the bonus: an accept here ends the chain, so the window drops below never run
             router_tz = timezone(parse_offset(router_offset))
             span = f'meta time "{BONUS_START}"-"{bonus.astimezone(router_tz).strftime("%Y-%m-%d %H:%M:%S")}"'
-            rules.append(f'{tab}{to} {block.mac} {span} counter accept comment "{MARK} {block.name} bonus to-wan"')
-            rules.append(f'{tab}{back} {block.mac} {span} counter accept comment "{MARK} {block.name} bonus from-wan"')
+            rules.append(f'{tab}{to} {block.mac} {span} counter accept comment "{MARK} {block.name} bonus {going}"')
+            rules.append(f'{tab}{back} {block.mac} {span} counter accept comment "{MARK} {block.name} bonus {coming}"')
         for window in block.windows:
             found = ranges(window, tz_name=tz_name, router_offset=router_offset, now=now, name=block.name)
             for (first, last), weekdays in sorted(found.items()):
@@ -557,8 +567,8 @@ def render(
                 if len(weekdays) < 7:
                     day = " meta day { " + ", ".join(NFT_DAYS[i] for i in sorted(weekdays)) + " }"
                 hour = f' meta hour "{first}"-"{last}"'
-                rules.append(f'{tab}{to} {block.mac}{day}{hour} counter {cut} comment "{MARK} {block.name} to-wan"')
-                rules.append(f'{tab}{back} {block.mac}{day}{hour} counter drop comment "{MARK} {block.name} from-wan"')
+                rules.append(f'{tab}{to} {block.mac}{day}{hour} counter {cut} comment "{MARK} {block.name} {going}"')
+                rules.append(f'{tab}{back} {block.mac}{day}{hour} counter drop comment "{MARK} {block.name} {coming}"')
     spec = {"tz": tz_name, "devices": [b.to_dict() for b in blocks]}
     if mode == "bridge":
         spec["mode"] = mode
@@ -1216,6 +1226,8 @@ def cmd_set(args, rt: Router, log=print) -> int:
         log(f"  {label} {offset}: {describe_ranges(found)}")
     log(f"  {now_line(block, tz_name, now)}")
     log(f"  mode {mode}: {_path(mode)}" + ("" if mode == "bridge" else f", WAN interface {wan}"))
+    if mode == "bridge":
+        log("  note: bridge mode cuts the device off from the LAN too, not only from the internet")
     if old and old.name != name:
         log(f"  replaces the entry formerly listed as {old.name}")
     if args.dry_run:

@@ -166,11 +166,16 @@ destroy table bridge device_schedule
 table bridge device_schedule {
   chain device_schedule_bridge_forward {
     type filter hook forward priority -1; policy accept;
-    ether saddr 02:00:00:xx:xx:xx meta hour "20:00:00"-"22:59:59" counter drop comment "!sched: kid-pc to-wan"
-    ether daddr 02:00:00:xx:xx:xx meta hour "20:00:00"-"22:59:59" counter drop comment "!sched: kid-pc from-wan"
+    ether saddr 02:00:00:xx:xx:xx meta hour "20:00:00"-"22:59:59" counter drop comment "!sched: kid-pc to-any"
+    ether daddr 02:00:00:xx:xx:xx meta hour "20:00:00"-"22:59:59" counter drop comment "!sched: kid-pc from-any"
   }
 }
 ```
+
+**Bridge mode cannot tell internet from LAN traffic.** During the window the
+device cannot reach anything through that box, local devices included — a
+printer, a NAS, or the gateway's own LuCI behind the same box. Use router mode
+if LAN access must survive the window.
 
 *Measured* 2026-12-08 — in network-namespace sandboxes on a Linux 7.0 host with
 nftables 1.0.9, and live on the bench mesh portal (IPQ4019 AP, OpenWrt 25.12.6,
@@ -186,7 +191,8 @@ wired side of its bridge (23 of 23 checks):
   a test station on the portal's *wired* port could still reach the gateway while
   its mesh traffic was cut: both sit on the same access switch, so those frames
   never enter the AP. A station that hangs off the box (WiFi, a mesh peer) has no
-  such side path.
+  such side path — and no LAN either: in a window everything it sends through the
+  box is cut, whatever the destination.
 - firewall4 includes `/etc/nftables.d/*.nft` **inside** `table inet fw4`, so a
   bridge table cannot ride in that directory. The ruleset lives in its own file
   (`/etc/device-schedule-bridge.nft`), is loaded with `nft -f` (all or nothing),
@@ -221,7 +227,8 @@ wired side of its bridge (23 of 23 checks):
   an unchanged day `sync` only reads the router.
 - Bridge mode (a dumb AP or a mesh node): the same hours and the same
   `pause` / `extend` on `ether saddr` / `ether daddr`, in a bridge table of
-  the tool's own.
+  the tool's own. It cuts every frame the box bridges for the device, so LAN
+  traffic as well as internet traffic.
 - `pause` / `resume`: no internet right now, whatever the clock says.
 - `extend`: "fifteen more minutes" as an absolute `meta time` accept placed ahead
   of the drops; expires by itself and is dropped from the spec by the next `sync`.
