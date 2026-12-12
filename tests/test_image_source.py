@@ -23,6 +23,7 @@ from conwrt.image_source import (
     is_deprecated_release,
     parse_sha256sums,
     resolve_image_url,
+    sysupgrade_image_suffix,
     resolve_release,
     target_dir_url,
 )
@@ -147,6 +148,28 @@ class TestImageSuffix(TestCase):
             resolve_image_url(_MT3000, "24.10.2", "squashfs-factory.bin").endswith(
                 "-squashfs-factory.bin")
         )
+
+
+class TestSysupgradeImageSuffix(TestCase):
+    """#1125: an image that sysupgrade writes takes the sysupgrade flavour,
+    whatever recovery artefact a model declares."""
+
+    def test_the_sysupgrade_flavour_whatever_the_model_declares(self):
+        model = {"id": "x", "openwrt": {"target": "a/b", "profile": "p",
+                                        "image_suffix": "squashfs-factory.bin"}}
+        self.assertNotEqual(image_suffix(model), sysupgrade_image_suffix())
+        self.assertEqual(sysupgrade_image_suffix(), "squashfs-sysupgrade.bin")
+        self.assertTrue(
+            resolve_image_url(model, "25.12.6", sysupgrade_image_suffix()).endswith(
+                "openwrt-25.12.6-a-b-p-squashfs-sysupgrade.bin")
+        )
+
+    def test_an_explicit_suffix_decides(self):
+        self.assertEqual(sysupgrade_image_suffix("squashfs-factory.bin"), "squashfs-factory.bin")
+
+    def test_the_env_decides(self):
+        with patch.dict("os.environ", {"CONWRT_IMAGE_SUFFIX": "initramfs-kernel.bin"}):
+            self.assertEqual(sysupgrade_image_suffix(), "initramfs-kernel.bin")
 
 
 class TestParseSha256sums(TestCase):
