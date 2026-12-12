@@ -215,12 +215,9 @@ def _ensure_base_image() -> Path:
     if conftest.VM_BASE.exists():
         return conftest.VM_BASE
     if not conftest.VM_IMAGE.exists():
-        conftest.VM_IMAGE.parent.mkdir(parents=True, exist_ok=True)
-        gz = conftest.VM_IMAGE.with_suffix(".img.gz")
-        r = _run(["curl", "-fL", "--retry", "3", "--retry-delay", "2",
-                  "-o", str(gz), conftest.IMAGE_URL], timeout=600)
-        assert r.returncode == 0, f"OpenWrt image download failed: {r.stderr}"
+        gz = conftest._download_and_verify_archive()
         _run(["gunzip", "-f", str(gz)], check=True)
+        conftest.ARCHIVE_DIGEST_SIDECAR.unlink(missing_ok=True)
     conftest._prepare_image(conftest.VM_IMAGE)
     _run(["qemu-img", "convert", "-f", "raw", "-O", "qcow2",
           str(conftest.VM_IMAGE), str(conftest.VM_BASE)], check=True, timeout=180)
