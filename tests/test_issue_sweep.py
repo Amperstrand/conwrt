@@ -421,6 +421,58 @@ def test_no_unit_runs_blind_when_the_issue_cannot_be_read(sweep):
     s.assert_no_worktree_left()
 
 
+def test_a_leftover_directory_of_a_killed_unit_does_not_block_the_retry(sweep):
+    """A unit cut off mid-run leaves its worktree directory behind, unknown to
+    git. `git worktree add` refuses a path that exists, so every retry of the
+    issue stopped at `stage: no worktree` until someone deleted it by hand
+    (#1146)."""
+    s = sweep
+    leftover = s.sweep_root / "worktrees" / "issue-7"
+    leftover.mkdir(parents=True)
+    (leftover / "_issue").mkdir()
+    (leftover / "_issue" / "half-written.md").write_text("cut off mid-wri")
+    r = s.run([7])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"removed leftover worktree directory of an earlier unit: {leftover}" in r.stderr
+    assert s.titles() == ["sweep-7"], "the unit ran in the worktree cut where the leftover was"
+    assert s.row(7)["verdict"] == "UNDETERMINED"
+    assert not (leftover / "_issue" / "half-written.md").exists(), "the old staging is not what the unit read"
+    s.assert_no_worktree_left()
+
+
+def test_a_leftover_registered_worktree_is_removed_through_git(sweep):
+    """The case the driver already handled, said out loud now: a worktree git
+    knows about goes through git (#1146)."""
+    s = sweep
+    leftover = s.sweep_root / "worktrees" / "issue-7"
+    leftover.parent.mkdir(parents=True)
+    s.git("worktree", "add", "-q", "--detach", str(leftover), "origin/master")
+    assert str(leftover) in s.git_worktrees()
+    r = s.run([7])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"removed the worktree an earlier unit left: {leftover}" in r.stderr
+    assert s.titles() == ["sweep-7"]
+    s.assert_no_worktree_left()
+
+
+def test_a_worktree_path_that_cannot_be_removed_is_named_in_the_row(sweep):
+    """The retry fails for a reason the operator can act on: the path, and
+    what could not be done to it."""
+    s = sweep
+    leftover = s.sweep_root / "worktrees" / "issue-7"
+    leftover.mkdir(parents=True)
+    rm = s.bin / "rm"
+    rm.write_text('#!/usr/bin/env bash\ncase "$*" in *"/worktrees/issue-7") echo "rm: operation not permitted" >&2; exit 1;; esac\ncommand -p rm "$@"\n')
+    rm.chmod(0o755)
+    r = s.run([7])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert s.row(7)["verdict"] == "FAILED"
+    assert s.row(7)["why"] == f"stage: worktree path exists and could not be removed: {leftover}"
+    assert s.titles() == [], "no unit runs in a directory it does not own"
+    assert leftover.is_dir(), "the fake rm refused, so the directory is still there"
+    assert s.git_worktrees() == [str(s.hub)], "and git was never asked to add one"
+
+
 def test_max_units_bounds_the_list_and_only_digit_lines_count(sweep):
     s = sweep
     lst = s.root / "list.txt"

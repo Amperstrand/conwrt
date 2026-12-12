@@ -215,6 +215,36 @@ def _resolve_target_dir(cargo: str, repo: Path) -> Path:
     return Path(os.environ.get("CARGO_TARGET_DIR", str(repo / "target")))
 
 
+def _require_built(cargo: str, bin_path: Path, repo: Path) -> None:
+    """The binary is there, or the failure says which cargo was asked (#1121).
+
+    A `cargo` that exits 0 without building anything — a no-op shim first on
+    PATH — made 84 Rust-backed tests error with "<path> missing after cargo
+    build", a message that blames the build. That case has its own message
+    here: the cargo that ran, what it calls itself, and the target directory
+    it reports next to the path that was checked.
+    """
+    if bin_path.exists():
+        return
+    try:
+        version = subprocess.run(
+            [cargo, "--version"], cwd=repo, capture_output=True, text=True, timeout=30,
+        )
+        version_text = version.stdout.strip() or version.stderr.strip() or "<no output>"
+        version_text += f" (exit {version.returncode})"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        version_text = f"<could not be asked: {type(exc).__name__}>"
+    pytest.fail(
+        f"{bin_path} is missing after `cargo build` exited 0. Nothing was built.\n"
+        f"  cargo that ran: {cargo} (first on PATH: {shutil.which('cargo') or 'none'})\n"
+        f"  cargo --version: {version_text}\n"
+        f"  target directory cargo reports: {_resolve_target_dir(cargo, repo)}"
+        "  (the path above was looked for under it)\n"
+        "  Is the `cargo` on PATH a real toolchain — the one the repository pins —"
+        " or a shim that exits 0?"
+    )
+
+
 @pytest.fixture(scope="session")
 def plan_render_bin() -> Path:
     cargo = shutil.which("cargo")
@@ -237,7 +267,7 @@ def plan_render_bin() -> Path:
                 f"conwrt-plan-render build failed (exit {build.returncode}):\n"
                 f"{build.stderr.strip()}"
             )
-    assert bin_path.exists(), f"{bin_path} missing after cargo build"
+    _require_built(cargo, bin_path, REPO)
     # #432 consequence 2: a stale-but-present binary (shared global
     # target dir, built by an older checkout) produced false 'no Rust
     # profile' reds. The binary carries its build HEAD; mismatch with
@@ -512,6 +542,55 @@ class TestTargetDirResolution:
         assert _resolve_target_dir(str(bad), REPO) == Path("/tmp/env-target")
         monkeypatch.delenv("CARGO_TARGET_DIR")
         assert _resolve_target_dir(str(bad), REPO) == REPO / "target"
+
+
+class TestNothingBuilt:
+    """#1121: a build that exits 0 and produces no binary must name the cargo
+    that ran, not blame the build."""
+
+    def _no_op_cargo(self, tmp_path: Path, target_dir: str, version: str) -> str:
+        """Answers `metadata` with a target directory and exits 0 for the rest."""
+        shim = tmp_path / "cargo"
+        shim.write_text(
+            "#!/bin/sh\n"
+            f'case "$1" in metadata) printf \'{{"target_directory": "{target_dir}"}}\';;\n'
+            f"  --version) printf '%s\\n' '{version}';;\n"
+            "esac\nexit 0\n"
+        )
+        shim.chmod(0o755)
+        return str(shim)
+
+    def test_the_failure_names_the_cargo_its_version_and_the_target_dir(self, tmp_path, monkeypatch):
+        from test_parity_rust_plan import _require_built
+        target = tmp_path / "shared-target"
+        cargo = self._no_op_cargo(tmp_path, str(target), "cargo 1.99.0 (abc 2026-01-01)")
+        monkeypatch.setattr("shutil.which", lambda name: cargo)
+        bin_path = target / "debug" / "conwrt"
+        with pytest.raises(pytest.fail.Exception) as raised:
+            _require_built(cargo, bin_path, REPO)
+        text = str(raised.value)
+        assert str(bin_path) in text and str(target) in text
+        assert f"cargo that ran: {cargo}" in text
+        assert "cargo 1.99.0 (abc 2026-01-01) (exit 0)" in text
+        assert "real toolchain" in text, "the question the message exists to ask"
+
+    def test_a_shim_that_says_nothing_is_shown_saying_nothing(self, tmp_path, monkeypatch):
+        from test_parity_rust_plan import _require_built
+        target = tmp_path / "shared-target"
+        cargo = self._no_op_cargo(tmp_path, str(target), "")
+        monkeypatch.setattr("shutil.which", lambda name: cargo)
+        with pytest.raises(pytest.fail.Exception) as raised:
+            _require_built(cargo, target / "debug" / "conwrt", REPO)
+        assert "<no output> (exit 0)" in str(raised.value)
+
+    def test_a_binary_that_is_there_raises_nothing(self, tmp_path, monkeypatch):
+        from test_parity_rust_plan import _require_built
+        boom = tmp_path / "cargo"
+        boom.write_text("#!/bin/sh\necho 'cargo must not run' >&2\nexit 9\n")
+        boom.chmod(0o755)
+        bin_path = tmp_path / "conwrt"
+        bin_path.write_text("#!/bin/sh\n")
+        _require_built(str(boom), bin_path, REPO)
 
 
 class TestRenderBinStampGuard:

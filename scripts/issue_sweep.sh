@@ -83,8 +83,26 @@ ledger_add() {
 
 stage() { # $1 = issue number; prints the worktree path
           # rc 1 = no worktree, rc 2 = the issue or its thread was not read
+          # what was removed, and why staging failed, is on stderr
     local N=$1 WT="$SWEEP_WORKTREE_PARENT/issue-$1"
-    git -C "$REPO_CHECKOUT" worktree remove --force "$WT" >/dev/null 2>&1 || true
+    # The path is this driver's. A unit killed mid-run leaves its directory
+    # behind, unregistered with git, and `worktree add` refuses a path that
+    # exists: every retry of the issue then stopped here, with a message that
+    # named neither the cause nor the path (#1146).
+    if [ -e "$WT" ] || [ -L "$WT" ]; then
+        if [[ ! "$N" =~ ^[0-9]+$ ]] || [[ "$WT" != */issue-"$N" ]]; then
+            echo "stage: refusing to remove a path that is not an issue worktree: $WT" >&2
+            return 1
+        fi
+        if git -C "$REPO_CHECKOUT" worktree remove --force "$WT" >/dev/null 2>&1; then
+            echo "removed the worktree an earlier unit left: $WT" >&2
+        elif rm -rf "$WT" 2>/dev/null && [ ! -e "$WT" ] && [ ! -L "$WT" ]; then
+            echo "removed leftover worktree directory of an earlier unit: $WT" >&2
+        else
+            echo "stage: worktree path exists and could not be removed: $WT" >&2
+            return 1
+        fi
+    fi
     git -C "$REPO_CHECKOUT" worktree add -q --detach "$WT" origin/master >/dev/null 2>&1 || return 1
     mkdir -p "$WT/_issue"
     gh api "$API/issues/$N" --jq '"# #\(.number): \(.title)\n\nauthor: \(.user.login // "unknown") | created: \(.created_at) | labels: \([.labels[].name]|join(", "))\n\n\(.body)"' > "$WT/_issue/body.md" 2>/dev/null \
@@ -96,14 +114,22 @@ stage() { # $1 = issue number; prints the worktree path
 }
 
 unit() { # $1 = issue number; runs in its own shell, one per issue
-    local N=$1 WT LOG LINE CLEAN VERDICT WHY TS src
+    local N=$1 WT LOG LINE CLEAN VERDICT WHY TS src STAGE_ERR STAGE_WHY
     [ -e "$STOP" ] && return 0   # a sibling hit the usage limit
     if grep -q -E "\"issue\": *${N}[,}]" "$LEDGER" 2>/dev/null; then return 0; fi
-    WT="$(stage "$N")" && src=0 || src=$?
+    # What staging said stays on stderr (the driver's log); its last line is
+    # the reason, and goes into the ledger row (#1146: "no worktree" alone
+    # sent the operator down a path that repeated the failure).
+    STAGE_ERR="$LOGS/stage-$N.err"
+    WT="$(stage "$N" 2>"$STAGE_ERR")" && src=0 || src=$?
+    STAGE_WHY="$(tail -n1 "$STAGE_ERR" 2>/dev/null || true)"
+    cat "$STAGE_ERR" >&2 || true
+    rm -f "$STAGE_ERR"
+    STAGE_WHY="$(printf '%s' "$STAGE_WHY" | tr -d '\000-\010\013\014\016-\037' | sed "s/\"/'/g; s/\\\\/\//g")"
     TS="$(date -u +%FT%TZ)"
     case "$src" in
         0) ;;
-        1) ledger_add "{\"ts\":\"$TS\", \"issue\": $N, \"verdict\": \"FAILED\", \"why\": \"stage: no worktree\"}"; return 0 ;;
+        1) ledger_add "{\"ts\":\"$TS\", \"issue\": $N, \"verdict\": \"FAILED\", \"why\": \"${STAGE_WHY:-stage: no worktree}\"}"; return 0 ;;
         *) ledger_add "{\"ts\":\"$TS\", \"issue\": $N, \"verdict\": \"FAILED\", \"why\": \"stage: gh api failed\"}"; return 0 ;;
     esac
     trap 'git -C "$REPO_CHECKOUT" worktree remove --force "$WT" >/dev/null 2>&1 || true' EXIT

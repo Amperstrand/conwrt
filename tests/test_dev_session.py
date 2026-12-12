@@ -43,11 +43,12 @@ class Lab:
         assert r.returncode == 0, f"git {' '.join(args)}: {r.stderr}"
         return r.stdout.strip()
 
-    def run(self, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    def run(self, *args: str, cwd: Path | None = None, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         """The tool as checked out in `cwd` (the hub by default), run from there."""
         script = (cwd or self.hub) / "scripts" / "dev-session.sh"
         assert script.exists(), "the copy in the throwaway repository, never the real script"
-        return subprocess.run(["bash", str(script), *args], cwd=cwd or self.hub, env=self.env, capture_output=True, text=True, timeout=60)
+        env = {**self.env, **(extra_env or {})}
+        return subprocess.run(["bash", str(script), *args], cwd=cwd or self.hub, env=env, capture_output=True, text=True, timeout=60)
 
     def start(self, name: str) -> subprocess.CompletedProcess[str]:
         r = self.run("start", name)
@@ -551,6 +552,36 @@ def test_note_rewrites_the_row_of_one_session(lab):
     r = lab.run("note", "n", "areas=")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "areas" not in lab.sessions()["n"]
+
+
+def test_a_command_can_be_tried_against_a_copy_of_the_ledger(lab):
+    """The natural way to check a quoting question is to try it against a
+    copy. Until #1046 the copy was never written: the real rows were."""
+    lab.start("a")
+    real = lab.ledger.read_text()
+    copy = lab.root / "copies" / "ledger.jsonl"
+    copy.parent.mkdir()
+    copy.write_text(real)
+    r = lab.run("note", "a", "pr=1046", extra_env={"CONWRT_SESSION_LEDGER": str(copy)})
+    assert r.returncode == 0, r.stdout + r.stderr
+    rows = [json.loads(line) for line in copy.read_text().splitlines() if line.strip()]
+    assert [row["pr"] for row in rows if row["session"] == "a"] == ["1046"]
+    assert lab.ledger.read_text() == real, "the real ledger is not touched"
+    r = lab.run("list", extra_env={"CONWRT_SESSION_LEDGER": str(copy)})
+    assert r.returncode == 0 and "1046" in r.stdout and "1046" not in lab.ledger.read_text()
+
+
+def test_a_bare_LEDGER_in_the_environment_is_not_read_and_says_so(lab):
+    """issue_sweep.sh exports a LEDGER of its own into every unit; a shell may
+    carry one from elsewhere. It was ignored in silence (#1046)."""
+    lab.start("a")
+    elsewhere = lab.root / "elsewhere.jsonl"
+    r = lab.run("note", "a", "pr=7", extra_env={"LEDGER": str(elsewhere)})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert lab.sessions()["a"]["pr"] == "7", "the row went to the real ledger"
+    assert not elsewhere.exists()
+    assert "LEDGER is set in the environment and is not read" in r.stderr
+    assert "CONWRT_SESSION_LEDGER" in r.stderr
 
 
 def test_note_refuses_what_it_cannot_do_unambiguously(lab):
