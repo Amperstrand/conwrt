@@ -81,6 +81,13 @@ ledger_add() {
     flock "$LEDGER.lock" bash -c 'printf "%s\n" "$1" >> "$2"' _ "$1" "$LEDGER"
 }
 
+worktree_git() {
+    # Serialize worktree add and remove on the shared repository (#1172):
+    # a concurrent remove unlinking .git/worktrees/<sibling> kills an add
+    # that is enumerating siblings.
+    flock "$SWEEP_WORKTREE_PARENT/.worktree.lock" git -C "$REPO_CHECKOUT" worktree "$@"
+}
+
 stage() { # $1 = issue number; prints the worktree path
           # rc 1 = no worktree, rc 2 = the issue or its thread was not read
           # what was removed, and why staging failed, is on stderr
@@ -94,7 +101,7 @@ stage() { # $1 = issue number; prints the worktree path
             echo "stage: refusing to remove a path that is not an issue worktree: $WT" >&2
             return 1
         fi
-        if git -C "$REPO_CHECKOUT" worktree remove --force "$WT" >/dev/null 2>&1; then
+        if worktree_git remove --force "$WT" >/dev/null 2>&1; then
             echo "removed the worktree an earlier unit left: $WT" >&2
         elif rm -rf "$WT" 2>/dev/null && [ ! -e "$WT" ] && [ ! -L "$WT" ]; then
             echo "removed leftover worktree directory of an earlier unit: $WT" >&2
@@ -106,12 +113,12 @@ stage() { # $1 = issue number; prints the worktree path
     # git's reason for a refused `worktree add` is the last line of the staging
     # error, and so the `why` of the FAILED row (#1172: two units staging at
     # once produced "stage: no worktree", and the reason went to /dev/null).
-    git -C "$REPO_CHECKOUT" worktree add -q --detach "$WT" origin/master >/dev/null || return 1
+    worktree_git add -q --detach "$WT" origin/master >/dev/null || return 1
     mkdir -p "$WT/_issue"
     gh api "$API/issues/$N" --jq '"# #\(.number): \(.title)\n\nauthor: \(.user.login // "unknown") | created: \(.created_at) | labels: \([.labels[].name]|join(", "))\n\n\(.body)"' > "$WT/_issue/body.md" 2>/dev/null \
-        || { git -C "$REPO_CHECKOUT" worktree remove --force "$WT" >/dev/null 2>&1 || true; return 2; }
+        || { worktree_git remove --force "$WT" >/dev/null 2>&1 || true; return 2; }
     gh api "$API/issues/$N/comments" --paginate --jq '.[] | "---\ncomment by \(.user.login // "unknown") at \(.created_at):\n\(.body)\n"' > "$WT/_issue/comments.md" 2>/dev/null \
-        || { git -C "$REPO_CHECKOUT" worktree remove --force "$WT" >/dev/null 2>&1 || true; return 2; }
+        || { worktree_git remove --force "$WT" >/dev/null 2>&1 || true; return 2; }
     sed -e "s/__ISSUE__/$N/g" -e "s|__REPO__|$ISSUE_REPO|g" "$TEMPLATE" > "$WT/_issue/prompt.md"
     echo "$WT"
 }
@@ -135,7 +142,7 @@ unit() { # $1 = issue number; runs in its own shell, one per issue
         1) ledger_add "{\"ts\":\"$TS\", \"issue\": $N, \"verdict\": \"FAILED\", \"why\": \"${STAGE_WHY:-stage: no worktree}\"}"; return 0 ;;
         *) ledger_add "{\"ts\":\"$TS\", \"issue\": $N, \"verdict\": \"FAILED\", \"why\": \"stage: gh api failed\"}"; return 0 ;;
     esac
-    trap 'git -C "$REPO_CHECKOUT" worktree remove --force "$WT" >/dev/null 2>&1 || true' EXIT
+    trap 'worktree_git remove --force "$WT" >/dev/null 2>&1 || true' EXIT
     LOG="$LOGS/iss-$N.log"
     ( cd "$WT" && timeout "$SWEEP_UNIT_TIMEOUT" "$OPENCODE" run --title "sweep-$N" \
         < "$WT/_issue/prompt.md" > "$LOG" 2>&1; echo "LANE_EXIT=$?" >> "$LOG" ) || true
@@ -157,7 +164,7 @@ unit() { # $1 = issue number; runs in its own shell, one per issue
     else
         ledger_add "{\"ts\":\"$TS\", \"issue\": $N, \"verdict\": \"FAILED\", \"why\": \"${WHY:-no RESULT line}\", \"lane_exit\": \"$(grep -a -m1 LANE_EXIT "$LOG" 2>/dev/null || true)\"}"
     fi
-    git -C "$REPO_CHECKOUT" worktree remove --force "$WT" >/dev/null 2>&1 || true
+    worktree_git remove --force "$WT" >/dev/null 2>&1 || true
     trap - EXIT
     case "$WHY" in
         "Usage limit reached"*)
@@ -170,7 +177,7 @@ unit() { # $1 = issue number; runs in its own shell, one per issue
             ;;
     esac
 }
-export -f ledger_add stage unit
+export -f ledger_add worktree_git stage unit
 
 mapfile -t ISSUES < <(grep -E '^[0-9]+$' "$LIST" | head -n "$MAX")
 XRC=0
