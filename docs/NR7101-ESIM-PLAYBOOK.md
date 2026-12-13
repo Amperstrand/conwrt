@@ -755,11 +755,19 @@ but something could not be examined, `3` warnings only, `4` usage.
 Options:
 
 - `--probe` — opt-in traffic: three pings to a public address through the
-  line's own device and one DNS lookup through the line's own resolver.
-  A ping lost while names resolve is a warning, not a failure: some networks
-  answer no ping. The gateway is not pinged — on the network this unit is on
-  the gateway and the resolver answer no ping while everything else passes
-  (the first `--probe` run said "nothing passes" while a name resolved).
+  line's own device and one DNS lookup put to the line's own resolver. Only
+  the ping is bound to the device, so only the ping is the line's verdict:
+  `3 of 3` passes, `1` or `2 of 3` is a warning, `0 of 3` is a failure with
+  the hint that ICMP may be blocked and a TCP test bound to the device is the
+  next rung. The lookup is not bound — the image has no `nslookup -I`, and
+  binding it would be a write — so the kernel routes it by its preferred
+  default, which on a unit with two defaults need not be this line's. It is
+  reported on its own line, with a `NOTE` when `ip route get` says the kernel
+  sends it another way, and an answer is never counted as the line carrying
+  traffic ([#1097](https://github.com/Amperstrand/conwrt/issues/1097)). The
+  gateway is not pinged — on the network this unit is on the gateway and the
+  resolver answer no ping while everything else passes (the first `--probe`
+  run said "nothing passes" while a name resolved).
 - `--full` — no mask. For the operator's eyes only.
 - `--now <epoch of the host>` — lets the script judge the unit's clock: the
   log's stamps are read against it, and a unit that is off by minutes makes

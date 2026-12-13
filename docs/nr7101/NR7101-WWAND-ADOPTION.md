@@ -465,7 +465,9 @@ The doctor's own `--probe` has the same hole in its resolver leg — the lookup 
 routed by the preferred default, so it would have reported a pass-shaped
 `WARN … the line carries traffic (the resolver answered)` on this unentitled
 line. Filed as [#1097](https://github.com/Amperstrand/conwrt/issues/1097); the
-`--probe` verdict is not used for N1 until it is fixed.
+`--probe` verdict is not used for N1 until it is fixed. Since fixed: the lookup
+gets its own line, with a `NOTE` when the kernel sends it another way, and a
+device-bound `0 of 3` is a `FAIL` whatever the resolver answered.
 
 **Still blocked, in order** (shortened): the top-up, then the traffic verdict
 over the context's own route. Both defects the install exposed (#1082, #1078)

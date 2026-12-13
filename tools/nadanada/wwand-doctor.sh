@@ -10,8 +10,10 @@
 #
 # How to run: streamed, never installed. From the host:
 #   ssh root@<unit> 'sh -s -- --now '"$(date +%s)" < tools/nadanada/wwand-doctor.sh
-# With --probe it sends traffic through the line as well (opt-in): three pings
-# to a public address and one DNS lookup.
+# With --probe it sends traffic as well (opt-in): three pings to a public
+# address through the line's device, and one DNS lookup that the kernel routes
+# its own way. Only the ping is bound to the device, so only the ping is the
+# line's verdict (12, check_probe).
 #
 # What it never does. No AT command, no uqmi, no lpac, no card command, and it
 # writes nothing on the unit. It asks the daemon for `status` and netifd for
@@ -71,8 +73,9 @@ DPIDS=""
 usage() {
   cat <<'U'
 usage: wwand-doctor.sh [--probe] [--full] [--now <epoch of the host>]
-  --probe      also send traffic through the line: 3 pings to a public address
-               and one DNS lookup through the line's own resolver
+  --probe      also send traffic: 3 pings to a public address through the
+               line's device (the line's verdict) and one DNS lookup put to
+               the line's own resolver (routed by the kernel: not the verdict)
   --full       print addresses too (the default prints counts: the output is
                meant to be pasteable)
   --now EPOCH  the host's time when ssh started; the unit's clock is compared
@@ -480,12 +483,18 @@ check_tooling() {
   return 0
 }
 
-# 12. With --probe only: does anything pass? One DNS lookup through the line's
-#     own resolver, and three pings to a public address through the l3 device.
+# 12. With --probe only: does anything pass? Three pings to a public address
+#     through the l3 device, and one DNS lookup put to the line's own resolver.
 #     Not the gateway: on the unit's network the gateway and the resolver
 #     answer no ping while everything else passes (read 2026-12-05), so a
-#     gateway that is silent is not a finding. A ping that is lost while names
-#     resolve is a warning: some networks answer no ping at all.
+#     gateway that is silent is not a finding. Only the ping is bound to the
+#     device, so only the ping is the line's verdict: 3 of 3 passes, 1 or 2
+#     is a warning, none is a failure. The lookup cannot be bound without a
+#     write (no `nslookup -I` on this image): the kernel routes it by its
+#     preferred default, which on a unit with two defaults need not be this
+#     line's. A resolver that answers says names resolve from this unit and
+#     nothing about the line (conwrt#1097): it gets its own line, with the
+#     way the kernel says it went, and it never weighs on the ping.
 check_probe() {
   for if in $IFS_CTX; do
     [ "$(field_of "@.contexts[\"$if\"].state")" = CONNECTED ] || continue
@@ -497,12 +506,21 @@ check_probe() {
     else
       dns_ok=0; bad "probe: $PROBE_NAME does not resolve through the line's resolver"
     fi
+    if [ -n "$dns" ]; then
+      way="$(ip -4 route get "$dns" </dev/null 2>/dev/null)"
+      if [ -n "$way" ] && ! printf '%s\n' "$way" | grep -q -E -- " dev $dev( |\$)"; then
+        other="$(printf '%s\n' "$way" | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -1)"
+        note "probe: the lookup to the resolver goes through ${other:-another device}, the kernel's preferred way, not through $dev: the line about names is about this unit, not about the line"
+      fi
+    fi
     got="$(ping -c 3 -W 2 -I "$dev" "$PROBE_TARGET" </dev/null 2>/dev/null | grep -c ' bytes from ')"
     if [ "$got" -eq 3 ]; then ok "probe: 3 of 3 replies from $PROBE_TARGET through $dev"
+    elif [ "$got" -gt 0 ]; then
+      warn "probe: $got of 3 replies from $PROBE_TARGET through $dev: the line carries traffic (a reply came back through the device), but $((3 - got)) of 3 pings drew no reply"
     elif [ "$dns_ok" = 1 ]; then
-      warn "probe: $got of 3 replies from $PROBE_TARGET through $dev, and names resolve: some networks answer no ping — the line carries traffic (the resolver answered)"
+      bad "probe: 0 of 3 replies from $PROBE_TARGET through $dev — no reply came back through the device. The ping is bound to the device, so this is the line's verdict whatever the resolver answered (conwrt#1097). ICMP may be blocked on this network: a TCP test bound to $dev as a device, not to its address, is the next rung"
     else
-      bad "probe: $got of 3 replies from $PROBE_TARGET through $dev and no name resolves — the context is up and next to nothing passes. $INIT restart, then look at the modem"
+      bad "probe: 0 of 3 replies from $PROBE_TARGET through $dev and no name resolves — the context is up and next to nothing passes. $INIT restart, then look at the modem"
     fi
   done
   return 0
