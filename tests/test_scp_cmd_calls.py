@@ -1,98 +1,176 @@
-"""Every call of ``scp_cmd`` puts the unit on one of its two sides.
+"""Every scp names the unit, and ``scp`` is written in one place (conwrt#1099).
 
-``scp_cmd(ip, src, dst)`` in ``scripts/ssh_utils.py`` takes an address it does
-not use: each caller writes the unit into ``src`` or ``dst`` itself
-(``root@<ip>:/path``). A caller that passes two plain paths gets
-``scp -O ... /a/fw.bin /tmp/fw.bin``, a copy from one place on the host to
-another. It exits 0, and the caller goes on as if the upload had happened.
-The OEM install did exactly that (conwrt#1086): stage 2 told the unit to
-flash a file nothing had put there.
+``scp_cmd(ip, local, remote)`` in ``scripts/ssh_utils.py`` builds the remote
+operand from the address it is given, so a caller cannot leave the unit out.
+That closes conwrt#1086, where the OEM install handed scp two plain paths:
+``scp -O ... /a/fw.bin /tmp/fw.bin`` copies a file from one place on the host
+to another, exits 0, and the caller went on to tell the unit to flash a file
+nothing had put there. These tests hold the whole class:
 
-These tests read the call sites, they do not run them. A call passes when at
-least one side is a string (a literal or an f-string) that scp reads as
-``[user@]unit:path``: its ``colon()`` rule is reproduced here. Any other side
-(a bare variable, a concatenation, a call) counts as local, so two of them
-fail: write the unit into the call, or extend this scan on purpose.
+1. the helper refuses, before anything runs, every argument scp would read
+   as something else: an address that is empty or a path, a blank path, a
+   path written like ``[user@]unit:path``, a file starting with ``-``, no
+   file or several for a download. Each of those exits 0 after copying
+   somewhere else. A v6 address is bracketed, and every option keeps its
+   place;
+2. ``scp_cmd`` is called, never used as a value (an alias, a ``partial``, a
+   callback is called later under another name). An alias imported at a
+   module's top level is followed;
+3. no module under ``scripts/`` writes ``"scp"`` or ``"sftp"`` itself: every
+   list, tuple or set literal, and every ``append``/``insert``, is flagged
+   unless it is the helper's one statement or the one reviewed
+   ``ALLOWED_RAW_SCP`` statement, compared whole and by count;
+4. neither path handed to ``scp_cmd`` is written like an operand;
+5. every line of a tracked shell script that says ``scp`` outside a comment
+   is in the reviewed ``SHELL_SCP_LINES``, as ``(path, text)``. A new line,
+   or an edited one, is red until it is read and added.
 
-``scp_cmd`` must also stay where the scan can see it. Used as a value (an
-alias, a ``partial``, a callback) it is called later under another name, where
-no scan of ``scp_cmd(...)`` finds it, so that use fails too.
+The argv each site hands to ``subprocess.run`` is pinned in
+``tests/test_scp_site_argv.py``.
 
-The scan also names the files that use ``scp_cmd``. A file that is new there
-is a red test until it is added to ``FILES``: a new copy is looked at, not
-waved through.
+Not caught. A second agent tried to get past each rule, twice (2026-12-13);
+what still gets through:
 
-Not caught: text built or changed at run time (``exec``, a command list
-edited after the call), a unit read from a value that is empty or contains a
-slash, ``getattr(module, "scp_cmd")``, and an scp that does not go through
-``scp_cmd``.
+- a command list changed after ``scp_cmd`` returns (``cmd[-1] = "/tmp/x"``),
+  text built at run time, ``getattr(module, "scp_cmd")``, ``eval``;
+- ``scp_cmd`` reached through a wrapper (``copy = lambda *a: scp_cmd(*a)``)
+  or a dict lookup (``ssh_utils.__dict__["scp_cmd"]``), so no call is seen;
+  an alias imported inside a function, or re-exported under another name,
+  is not followed. An address that is a strange word (``a b``, ``[::1``) is
+  passed on, and ssh then fails to reach it: loud, not a copy on this host;
+- ``options=`` is the site's own: a dangling option there is the site's bug;
+- a name bound to ``"scp"`` outside a list (``TOOL = "scp"``; ``{"cmd":
+  "scp"}``), the word assembled (``"s" + "cp"``), a shell command in a
+  string (``shell=True``, ``os.system``, ``shlex.split``), a Python file
+  without a ``.py`` name. The allowed statement keeps its text wherever it
+  is moved or wrapped. A file that is really called ``scp`` or ``sftp`` is
+  flagged like the command, and has to be listed with a word why;
+- a path built as an operand by interpolation alone (``f"{operand}"``),
+  concatenation, ``%``, ``.format()``, ``str()`` or ``Path()``, or through
+  ``*args``/``**kwargs``. The helper refuses such a path when it is run;
+- in a shell script: a word broken up (``s\\cp``, ``"s"cp``), a command held
+  in a variable (``$SCP_CMD``), a line that starts inside a quoted string or
+  a ``$( )`` that spans lines, and a script that is not tracked.
 """
 from __future__ import annotations
 
 import ast
+import re
+import subprocess
 import sys
+import tokenize
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[1] / "scripts"
+REPO = Path(__file__).resolve().parents[1]
+ROOT = REPO / "scripts"
+sys.path.insert(0, str(ROOT))
+
+import ssh_utils
+from ssh_utils import DROPBEAR_SSH_OPTIONS, scp_cmd, scp_operand, scp_user_at
+
 SKIP_DIRS = {"__pycache__"}
-FILES = {
-    "conwrt/extreme.py",
-    "conwrt/flash_utils.py",
-    "conwrt/handlers_edgeos.py",
-    "flash/oem_handlers.py",
-    "profile/apply.py",
-    "sticker_creds.py",
-}
-VALUE = "X"
-COPY_ON_HOST = "copies on the host"
+HELPER = "ssh_utils.py"
 AS_A_VALUE = "scp_cmd used as a value"
+OPERAND_IN_PATH = "path handed to scp_cmd is written as an operand"
+VALUE = "X"
+UNIT = "192.0.2.10"
+V6 = "fe80::7ac5:7dff:fe13:919c%enp2s0.999"
+# The one statement under scripts/ that may write "scp": the helper's own.
+THE_SCP_LINE = 'return [*prefix, "scp", *options, *([operand, *here] if from_remote else [*here, operand])]'
+# The owner's eSIM lane has open work in this file; its one raw site stays
+# until that lane converts it (conwrt#1099). It is listed as the whole
+# statement, once: a second copy, or any other line of it changed, is red.
+ALLOWED_RAW_SCP = {
+    ("conwrt/cmd_esim_bundle.py",
+     'scp = subprocess.run( ["scp", "-O", *_SSH_OPTS, artifact, f"{scp_target}:/tmp/{remote_name}"], '
+     "capture_output=True, text=True, timeout=timeout, check=False)"),
+}
+SHELL_SCP_LINES = {
+    ("conwrt-flash.sh",
+     "run scp -O \"${SSH_OPTS[@]}\" \"$FIRMWARE\" \"$SSH_USER@$ROUTER_IP:$REMOTE_IPK\""),
+    ("recipes/asus/lyra-map-ac2200/flash-openwrt.sh",
+     "SCP_CMD=\"scp -O $SSH_OPTS\""),
+    ("recipes/asus/lyra-map-ac2200/flash-openwrt.sh",
+     "SCP_CMD=\"sshpass -p '${PASSWORD}' scp -O $SSH_OPTS\""),
+    ("recipes/asus/lyra-map-ac2200/flash-openwrt.sh",
+     "die \"File not found on device after SCP. Stock firmware /tmp may be full.\""),
+    ("recipes/asus/lyra-map-ac2200/flash-openwrt.sh",
+     "eval \"$SCP_CMD\" \"$INITRAMFS\" \"${USERNAME}@${TARGET_IP}:/tmp/${INITRAMFS_BASENAME}\" || die \"SCP failed\""),
+    ("recipes/asus/lyra-map-ac2200/flash-openwrt.sh",
+     "eval \"$SCP_CMD\" \"$INITRAMFS\" \"${USERNAME}@${TARGET_IP}:/tmp/initramfs.itb\" || die \"SCP failed (short name too)\""),
+    ("recipes/asus/lyra-map-ac2200/flash-openwrt.sh",
+     "scp -O $SSH_OPTS \"$SYSUPGRADE\" \"root@${OPENWRT_IP}:/tmp/${SYSUPGRADE_BASENAME}\" || die \"SCP sysupgrade failed\""),
+    ("recipes/asus/lyra-map-ac2200/flash-openwrt.sh",
+     "warn \"SCP reported success but file not found on device — retrying with short filename...\""),
+    ("recipes/linksys-mx4200/flash-openwrt.sh",
+     "scp -O -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \"$FIRMWARE_FILE\" \"root@${TARGET_IP}:/tmp/openwrt-factory.bin\" || die \"SCP transfer failed\""),
+    ("roles/fips-gateway/packaging/build-ipk.sh",
+     "echo \" scp -O dist/$PKG_FILENAME root@192.168.1.1:/tmp/\""),
+    ("roles/fips-next/packaging/build-ipk.sh",
+     "echo \" scp -O dist/$PKG_FILENAME root@192.168.1.1:/tmp/\""),
+    ("roles/fips/packaging/build-ipk.sh",
+     "echo \" scp -O dist/$PKG_FILENAME root@192.168.1.1:/tmp/\""),
+    ("scripts/build-agent-apk.sh",
+     "echo \" scp -O '$OUT_APK' root@<device>:/tmp/\""),
+    ("scripts/build_ipk.sh",
+     "echo \" scp -O $IPK_PATH root@<router>:/tmp/\""),
+    ("scripts/conwrt-lite/conwrt-lite.sh",
+     "echo \"scp bundle failed\" >&2; return 1;"),
+    ("scripts/conwrt-lite/conwrt-lite.sh",
+     "echo \"scp image failed\" >&2; return 1;"),
+    ("scripts/conwrt-lite/conwrt-lite.sh",
+     "echo \"scp tftp binary failed\" >&2; return 1;"),
+    ("scripts/conwrt-lite/conwrt-lite.sh",
+     "scp $_CONWRT_SSH_OPTS -O \"$_bundle\" \"${_remote}:/tmp/conwrt-lite.tar.gz\" || {"),
+    ("scripts/conwrt-lite/conwrt-lite.sh",
+     "scp $_CONWRT_SSH_OPTS -O \"$_image\" \"${_remote}:/tmp/${_image_name}\" || {"),
+    ("scripts/conwrt-lite/conwrt-lite.sh",
+     "scp $_CONWRT_SSH_OPTS -O \"$_tftp_bin\" \"${_remote}:/tmp/${_tftp_name}\" || {"),
+    ("scripts/conwrt-lite/lib/flash.sh",
+     "echo \"scp cfg1 failed\" >&2; return 1;"),
+    ("scripts/conwrt-lite/lib/flash.sh",
+     "echo \"scp kmod failed\" >&2; return 1;"),
+    ("scripts/conwrt-lite/lib/flash.sh",
+     "echo \"scp overlay upload failed\" >&2"),
+    ("scripts/conwrt-lite/lib/flash.sh",
+     "echo \"scp upload failed\" >&2"),
+    ("scripts/conwrt-lite/lib/flash.sh",
+     "scp $_CONWRT_SSH_OPTS -O \"$_cfg1_bin\" \"root@${_device_ip}:/tmp/$_cfg1_name\" || {"),
+    ("scripts/conwrt-lite/lib/flash.sh",
+     "scp $_CONWRT_SSH_OPTS -O \"$_image_path\" \"root@${_device_ip}:/tmp/$_image_name\" || {"),
+    ("scripts/conwrt-lite/lib/flash.sh",
+     "scp $_CONWRT_SSH_OPTS -O \"$_kmod_ipk\" \"root@${_device_ip}:/tmp/$_kmod_name\" || {"),
+    ("scripts/conwrt-lite/lib/flash.sh",
+     "scp $_CONWRT_SSH_OPTS -O \"$_overlay_path\" \"root@${_device_ip}:/tmp/$_overlay_name\" || {"),
+    ("scripts/conwrt-lite/lib/stock_ssh.sh",
+     "echo \"scp cfg1 binary failed\" >&2; return 1;"),
+    ("scripts/conwrt-lite/lib/stock_ssh.sh",
+     "sshpass -p \"$_CONWRT_STOCK_PASSWORD\" scp $_CONWRT_STOCK_SSH_OPTS -O \"$_cfg1_bin\" \"admin@${_ip}:/tmp/$_bin_name\" || {"),
+    ("scripts/conwrt-openwrt-install.sh",
+     "scp -r \"$SCRIPT_DIR/\" \"$REMOTE:$INSTALL_DIR/scripts/\""),
+    ("scripts/conwrt-openwrt-install.sh",
+     "scp -r \"$SCRIPT_DIR/../models/\" \"$REMOTE:$INSTALL_DIR/models/\""),
+    ("scripts/cross-mipsel.sh",
+     "echo \"deploy: scp -O '$OUT' root@<device>:/tmp/conwrt-agent # dropbear: -O (no sftp)\""),
+    ("scripts/gs1900-bench-arm.sh",
+     "echo \"NEED-STAGE: no file with md5 $FIT_MD5 on the switch — Mac must scp the FIT\""),
+    ("scripts/gs1900-bench-arm.sh",
+     "scp -O -q \"$FIT_PATH\" \"$SWITCH:$STAGE_DST\" || die \"scp of FIT failed (dropbear needs -O)\""),
+    ("scripts/mac-lifeline-guard.sh",
+     "if scp -O -q \"$FIT_LOCAL\" \"$SWITCH:$FIT_REMOTE\"; then"),
+    ("scripts/mac-lifeline-guard.sh",
+     "log \"RESTAGE FAILED — md5 $GOT2 after scp; manual intervention\""),
+    ("scripts/mac-lifeline-guard.sh",
+     "log \"scp failed — check Mac image copy at $FIT_LOCAL\""),
+}
 
 
-def _is_scp_cmd(node: ast.AST) -> bool:
-    """A ``scp_cmd`` name, bare or through a module."""
-    return (isinstance(node, ast.Name) and node.id == "scp_cmd") or (
-        isinstance(node, ast.Attribute) and node.attr == "scp_cmd"
-    )
-
-
-def _scp_cmd_calls(tree: ast.AST) -> Iterator[ast.Call]:
-    """Every call of scp_cmd in the tree."""
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and _is_scp_cmd(node.func):
-            yield node
-
-
-def _scp_cmd_values(tree: ast.AST) -> Iterator[ast.expr]:
-    """Every scp_cmd that is used as a value instead of called."""
-    called = {id(call.func) for call in _scp_cmd_calls(tree)}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.expr) and _is_scp_cmd(node) and id(node) not in called:
-            yield node
-
-
-def _sides(call: ast.Call) -> tuple[ast.expr | None, ast.expr | None]:
-    """The src and dst of a scp_cmd call; the address in between is skipped."""
-    positional = list(call.args[1:3])
-    named = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg}
-    return (named.get("src", positional[0] if positional else None),
-            named.get("dst", positional[1] if len(positional) > 1 else None))
-
-
-def _text(node: ast.expr | None) -> str | None:
-    """The string a side becomes, each interpolated value replaced by VALUE.
-
-    None when the side is not a string expression, so it cannot be read.
-    """
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    if isinstance(node, ast.JoinedStr):
-        return "".join(
-            VALUE if isinstance(part, ast.FormattedValue) else part.value for part in node.values
-        )
-    return None
+# --------------------------------------------------------------- scp's rule
 
 
 def _scp_reads_a_unit(text: str) -> bool:
@@ -119,25 +197,284 @@ def _scp_reads_a_unit(text: str) -> bool:
     return False
 
 
-def _names_a_unit(node: ast.expr | None) -> bool:
-    """Whether a side is a string that scp reads as ``[user@]unit:path``."""
+READS_AS_UNIT = [
+    "root@192.0.2.1:/tmp/fw.bin",
+    "root@192.0.2.1:/a:b/name",
+    "root@[fe80::1]:/tmp/fw.bin",
+    "root@[fe80::1]:/a:b/name",
+    "root@[fe80::7ac5:7dff:fe13:919c%enp2s0.999]:/x",
+    "[::1]:/x",
+    "[a[b]c]:/x",
+    "root@192.0.2.1:/a:b/name",
+    "exporter.example:~/labgrid.yaml",
+]
+READS_AS_A_FILE_ON_THIS_HOST = [
+    "/tmp/fw.bin",
+    "/a/fw.bin",
+    "./a:b",
+    ":/tmp/fw.bin",
+    "root@[fd00::1:/x",
+    "[a:/x",
+    "[root@b:/x",
+    "root@/tmp/fw.bin:/x",
+]
+
+
+# ------------------------------------------------------------ 1. the helper
+
+
+class TestTheHelper:
+    def test_the_operand_comes_from_the_address(self):
+        assert scp_operand(UNIT, "/tmp/fw.bin") == f"root@{UNIT}:/tmp/fw.bin"
+        assert scp_cmd(UNIT, "/a/fw.bin", "/tmp/fw.bin")[-1] == f"root@{UNIT}:/tmp/fw.bin"
+
+    @pytest.mark.parametrize("address", [V6, "fe80::1", f"root@{V6}", f"[{V6}]", "[fe80::1]"])
+    def test_a_v6_address_is_bracketed_and_read_as_a_unit(self, address):
+        operand = scp_operand(address, "/tmp/fw.bin")
+        assert operand.endswith(f"]:/tmp/fw.bin") and operand.count("[") == operand.count("]") == 1
+        assert _scp_reads_a_unit(operand), operand
+
+    @pytest.mark.parametrize("address", [UNIT, V6, "unit.example"])
+    def test_the_login_can_be_another_user_or_none(self, address):
+        assert scp_operand(address, "/x", user="admin") == scp_user_at(address, "admin") + ":/x"
+        bare = scp_operand(address, "/x", user=None)
+        assert bare == f"{ssh_utils._scp_host(address)}:/x" and "@" not in bare
+        assert _scp_reads_a_unit(bare), bare
+
+    @pytest.mark.parametrize(
+        "address", ["", "   ", None, "/tmp/fw.bin", "a/b", "../unit", "[", "[unit", "[/unit"]
+    )
+    def test_an_address_scp_would_not_read_as_a_unit_is_refused(self, address):
+        """Before anything runs: ``scp -O a b`` with two local names exits 0.
+
+        ``[/unit`` is the worst one: scp opens bracket mode at the ``[`` and
+        meets ``/`` before any ``]:``, so it would read a file on this host.
+        """
+        with pytest.raises(ValueError, match="scp"):
+            scp_operand(address, "/tmp/fw.bin")
+        with pytest.raises(ValueError, match="scp"):
+            scp_cmd(address, "/a/fw.bin", "/tmp/fw.bin")
+
+    def test_nothing_to_copy_and_no_path_on_the_unit_are_refused(self):
+        """``scp root@unit:/x`` alone downloads the unit's file to this host."""
+        with pytest.raises(ValueError, match="nothing is given"):
+            scp_cmd(UNIT, [], "/tmp/fw.bin")
+        with pytest.raises(ValueError, match="not a string"):
+            scp_cmd(UNIT, "/a/fw.bin", None)
+        with pytest.raises(TypeError, match="one path or a list of paths"):
+            scp_cmd(UNIT, None, "/tmp/fw.bin")
+        with pytest.raises(TypeError, match="not a string"):
+            scp_cmd(UNIT, [b"/a/fw.bin"], "/tmp/fw.bin")
+
+    @pytest.mark.parametrize(
+        "local, remote, from_remote, why",
+        [
+            (["/a/src", "/a/dir"], "/tmp/r", True, "one path on this host"),
+            ("root@192.0.2.20:/a", "/tmp/x", False, "would not touch this host"),
+            ("a:b.bin", "/tmp/x", True, "would not touch this host"),
+            ("-q", "/tmp/x", False, "as an option"),
+            (["/a/fw.bin", "-i"], "/tmp/x", False, "as an option"),
+            ("", "/tmp/x", True, "is blank"),
+        ],
+    )
+    def test_a_file_that_scp_would_read_as_something_else_is_refused(self, local, remote, from_remote, why):
+        """Each would have made another copy, or none, and exited 0."""
+        with pytest.raises(ValueError, match=why):
+            scp_cmd(UNIT, local, remote, from_remote=from_remote)
+
+    @pytest.mark.parametrize("path", ["   ", f"root@{UNIT}:/x", "unit.example:/x", "[fe80::1]:/x", "a:b.bin"])
+    def test_a_path_on_the_unit_must_be_a_path(self, path):
+        """A blank one copies into the home directory. One written like an
+        operand puts the file on the unit under that literal name."""
+        with pytest.raises(ValueError):
+            scp_cmd(UNIT, "/a/fw.bin", path)
+
+    def test_a_name_with_a_colon_takes_a_slash_in_front(self):
+        assert scp_cmd(UNIT, "/a/fw.bin", "./a:b.bin", options=["-q"]) == [
+            "scp", "-q", "/a/fw.bin", f"root@{UNIT}:./a:b.bin",
+        ]
+
+    def test_an_address_that_would_be_an_option_is_refused(self):
+        with pytest.raises(ValueError, match="as an option"):
+            scp_cmd("-", "/a/fw.bin", "/x", user=None)
+
+    def test_a_file_this_host_may_have_under_a_strange_name_is_found(self):
+        """/tmp/a:b and ./a:b are files here: scp reads the slash first."""
+        assert scp_cmd(UNIT, "/tmp/a:b/fw.bin", "./a:b.bin", options=["-q"]) == [
+            "scp", "-q", "/tmp/a:b/fw.bin", f"root@{UNIT}:./a:b.bin",
+        ]
+
+    def test_a_path_object_is_a_path(self):
+        assert scp_cmd(UNIT, Path("/a/fw.bin"), Path("/tmp/x"), options=["-q"]) == [
+            "scp", "-q", "/a/fw.bin", f"root@{UNIT}:/tmp/x",
+        ]
+
+    @pytest.mark.parametrize("text", READS_AS_UNIT + READS_AS_A_FILE_ON_THIS_HOST)
+    def test_the_helpers_own_copy_of_the_rule_matches_the_one_checked_against_scp(self, text):
+        assert ssh_utils._scp_reads_a_unit(text) == _scp_reads_a_unit(text), text
+
+    def test_what_the_helper_writes_is_always_read_as_a_unit(self):
+        """The control for the refusals: nothing that passes is read as a file."""
+        for address in [UNIT, V6, "fe80::1", f"admin@{V6}", "[fe80::1]", "unit.example"]:
+            for user in ["root", "admin", None]:
+                assert _scp_reads_a_unit(scp_operand(address, "/a:b/name", user))
+
+    def test_the_default_options_keep_their_order(self):
+        assert scp_cmd(UNIT, "/a/fw.bin", "/tmp/fw.bin") == [
+            "scp", "-O", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+            "/a/fw.bin", f"root@{UNIT}:/tmp/fw.bin",
+        ]
+
+    def test_every_knob_keeps_its_place(self):
+        assert scp_cmd(UNIT, "/a/fw.bin", "/tmp/fw.bin", key="/tmp/key", connect_timeout=15,
+                       dropbear_target=True, port=2322) == [
+            "scp", "-O", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", *DROPBEAR_SSH_OPTIONS,
+            "-P", "2322", "-i", "/tmp/key", "/a/fw.bin", f"root@{UNIT}:/tmp/fw.bin",
+        ]
+
+    def test_a_site_keeps_its_own_options_prefix_login_and_direction(self):
+        assert scp_cmd(UNIT, "/local", "/remote", from_remote=True, user="admin",
+                       prefix=["sshpass", "-p", "pw"], options=["-q"]) == [
+            "sshpass", "-p", "pw", "scp", "-q", f"admin@{UNIT}:/remote", "/local",
+        ]
+        assert scp_cmd(UNIT, ["/a", "/b"], "/dir/") == [
+            "scp", "-O", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "/a", "/b", f"root@{UNIT}:/dir/",
+        ]
+
+
+# ---------------------------------------------------------- the source scan
+
+
+COPY_TOOLS = ("scp", "sftp")
+
+
+def _scp_cmd_names(tree: ast.AST) -> set[str]:
+    """scp_cmd, and every name a module imports it as at its top level.
+
+    An alias imported inside a function is not followed: a name so bound
+    is not the same name elsewhere in the module.
+    """
+    names = {"scp_cmd"}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            names.update(a.asname for a in node.names if a.name == "scp_cmd" and a.asname)
+        elif isinstance(node, ast.Import):
+            names.update(a.asname for a in node.names if a.name.endswith(".scp_cmd") and a.asname)
+    return names
+
+
+def _is_scp_cmd(node: ast.AST, names: set[str]) -> bool:
+    """A scp_cmd name, bare or through a module."""
+    return (isinstance(node, ast.Name) and node.id in names) or (
+        isinstance(node, ast.Attribute) and node.attr == "scp_cmd"
+    )
+
+
+def _scp_cmd_calls(tree: ast.AST, names: set[str]) -> Iterator[ast.Call]:
+    """Every call of scp_cmd in the tree."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _is_scp_cmd(node.func, names):
+            yield node
+
+
+def _scp_cmd_values(tree: ast.AST, names: set[str]) -> Iterator[ast.expr]:
+    """Every scp_cmd that is used as a value instead of called."""
+    called = {id(call.func) for call in _scp_cmd_calls(tree, names)}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.expr) and _is_scp_cmd(node, names) and id(node) not in called:
+            yield node
+
+
+def _is_scp_text(node: ast.AST) -> bool:
+    """``"scp"`` or ``"sftp"``, bare or as an absolute path.
+
+    An f-string without a placeholder is that constant too.
+    """
+    if isinstance(node, ast.JoinedStr) and not any(isinstance(p, ast.FormattedValue) for p in node.values):
+        node = ast.Constant(value="".join(part.value for part in node.values))
+    return (
+        isinstance(node, ast.Constant) and isinstance(node.value, str)
+        and node.value.rsplit("/", 1)[-1] in COPY_TOOLS
+    )
+
+
+def _raw_scp_sites(tree: ast.AST) -> Iterator[ast.expr]:
+    """Every ``"scp"`` written by hand: in a list, tuple or set, or appended."""
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+            yield from (element for element in node.elts if _is_scp_text(element))
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr in ("append", "insert")):
+            yield from (argument for argument in node.args if _is_scp_text(argument))
+
+
+def _holds(statement: ast.stmt, node: ast.AST) -> bool:
+    """Whether the statement's lines span the node's."""
+    return ((statement.lineno, statement.col_offset) <= (node.lineno, node.col_offset)
+            and (node.end_lineno, node.end_col_offset) <= (statement.end_lineno, statement.end_col_offset))
+
+
+def _site_text(tree: ast.AST, lines: list[str], node: ast.expr) -> str:
+    """The smallest statement around the site, its whitespace collapsed.
+
+    The whole statement, so re-indenting it is not a change, while a second
+    line with the same first line is another site, and a changed line after
+    the first is a change.
+    """
+    holders = [statement for statement in ast.walk(tree)
+               if isinstance(statement, ast.stmt) and _holds(statement, node)]
+    if not holders:  # a decorator's argument: above every statement's line
+        return lines[node.lineno - 1].strip()
+    best = min(holders, key=_span)
+    return " ".join(" ".join(lines[best.lineno - 1: best.end_lineno]).split())
+
+
+def _span(statement: ast.stmt) -> tuple[int, int]:
+    return ((statement.end_lineno or 0) - statement.lineno, statement.end_col_offset or 0)
+
+
+def _paths_of(call: ast.Call) -> list[ast.expr | None]:
+    """The two paths a scp_cmd call is given: positional, or by name."""
+    positional = list(call.args[1:3])
+    named = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg}
+    return [named.get("local", positional[0] if positional else None),
+            named.get("remote", positional[1] if len(positional) > 1 else None)]
+
+
+def _text(node: ast.expr | None) -> str | None:
+    """The string a path becomes, each interpolated value replaced by VALUE.
+
+    None when the path is not a string expression, so it cannot be read.
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return "".join(
+            VALUE if isinstance(part, ast.FormattedValue) else part.value for part in node.values
+        )
+    return None
+
+
+def _writes_an_operand(node: ast.expr | None) -> bool:
+    """A path written as ``[user@]unit:path``.
+
+    With the unit added in front it would name a file on the unit that is
+    itself called ``root@<unit>:...``, or a second unit. It is told from a
+    file name on the unit by what stands before the colon: a login, an
+    interpolated value, an address, brackets. ``log_12:30:00.txt`` has none
+    of these and is a file name.
+    """
     text = _text(node)
-    return text is not None and _scp_reads_a_unit(text)
-
-
-def _copies_on_the_host(source: str, where: str) -> list[str]:
-    """``where:line`` for each scp_cmd call in the source that names no unit."""
-    flagged = []
-    for call in _scp_cmd_calls(ast.parse(source)):
-        src, dst = _sides(call)
-        if not (_names_a_unit(src) or _names_a_unit(dst)):
-            flagged.append(f"{where}:{call.lineno}")
-    return flagged
-
-
-def _passed_as_a_value(source: str, where: str) -> list[str]:
-    """``where:line`` for each scp_cmd in the source that is used as a value."""
-    return [f"{where}:{node.lineno}" for node in _scp_cmd_values(ast.parse(source))]
+    if text is None or not _scp_reads_a_unit(text):
+        return False
+    host = text.split(":", 1)[0]
+    return (
+        "@" in text or host == VALUE or host.startswith("[")
+        or ("." in host and all(char.isdigit() or char == "." for char in host))
+    )
 
 
 def _parse(path: Path) -> ast.AST:
@@ -152,131 +489,400 @@ def _parse(path: Path) -> ast.AST:
         ) from error
 
 
-def _scan() -> tuple[list[str], set[str]]:
-    """(offenders as ``file:line: what``, files that use scp_cmd) over scripts/."""
-    offenders: list[str] = []
-    files: set[str] = set()
-    for path in sorted(ROOT.rglob("*.py")):
+def _scan_tree(tree: ast.AST, where: str, lines: list[str]) -> SimpleNamespace:
+    """One module: scp_cmd used as a value (``where:line``), every raw
+    ``"scp"`` (``where``, the line's text), and scp_cmd calls given an operand."""
+    as_a_value: list[str] = []
+    raw: list[tuple[str, str]] = []
+    operand: list[str] = []
+    names = _scp_cmd_names(tree)
+    as_a_value += [f"{where}:{node.lineno}: {AS_A_VALUE}" for node in _scp_cmd_values(tree, names)]
+    raw += [(where, _site_text(tree, lines, node)) for node in _raw_scp_sites(tree)]
+    for call in _scp_cmd_calls(tree, names):
+        if any(_writes_an_operand(side) for side in _paths_of(call)):
+            operand.append(f"{where}:{call.lineno}: {OPERAND_IN_PATH}")
+    return SimpleNamespace(as_a_value=as_a_value, raw=raw, operand=operand)
+
+
+def _python_from(source: str, where: str = "x.py") -> SimpleNamespace:
+    """The scan over one snippet."""
+    return _scan_tree(ast.parse(source), where, source.splitlines())
+
+
+def _scan_python(root: Path | None = None) -> SimpleNamespace:
+    """The scan over every module under ``scripts/``."""
+    root = root or ROOT
+    whole = SimpleNamespace(as_a_value=[], raw=[], operand=[])
+    for path in sorted(root.rglob("*.py")):
         if SKIP_DIRS & set(path.parts) or not path.is_file():
             continue
-        tree = _parse(path)
-        where = str(path.relative_to(ROOT))
-        for call in _scp_cmd_calls(tree):
-            files.add(where)
-            src, dst = _sides(call)
-            if not (_names_a_unit(src) or _names_a_unit(dst)):
-                offenders.append(f"{where}:{call.lineno}: {COPY_ON_HOST}")
-        for node in _scp_cmd_values(tree):
-            files.add(where)
-            offenders.append(f"{where}:{node.lineno}: {AS_A_VALUE}")
-    return offenders, files
+        where = str(path.relative_to(root)).replace("\\", "/")
+        with tokenize.open(path) as source:  # honours a coding cookie, as the parse does
+            lines = source.read().splitlines()
+        one = _scan_tree(_parse(path), where, lines)
+        whole.as_a_value += one.as_a_value
+        whole.raw += one.raw
+        whole.operand += one.operand
+    return whole
 
 
-@pytest.mark.parametrize(
-    "source",
-    [
-        'scp_cmd(ip, "/a/fw.bin", "/tmp/fw.bin")',
-        'scp_cmd(ip, image_path, "/tmp/loader.bin")',
-        'scp_cmd(ip, "/a/fw.bin", f"/tmp/{name}")',
-        'scp_cmd(ip, f"/tmp/{overlay_name}", "/tmp/overlay.tar.gz")',
-        "scp_cmd(ip, src, dst)",
-        'scp_cmd(ip, "/a:b/fw.bin", "/tmp/fw.bin")',
-        'scp_cmd(ip, "./a:b", "/tmp/fw.bin")',
-        'scp_cmd(ip, src="/a/fw.bin", dst="/tmp/fw.bin")',
-        'scp_cmd(ip, "/a/fw.bin")',
-        'scp_cmd(ip, "/a/fw.bin", "/tmp/fw.bin", key="/tmp/key")',
-        'ssh_utils.scp_cmd(ip, "/a/fw.bin", "/tmp/fw.bin")',
-        'scp_cmd(ip, "/a/fw.bin" + ".gz", "/tmp/fw.bin")',
-        "scp_cmd(ip, str(path), str(remote))",
-        "scp_cmd(ip, *paths)",
-        'scp_cmd(ip, "/a/fw.bin", ":/tmp/fw.bin")',
-        'scp_cmd(ip, "/a/fw.bin", f"root@[{ip}:{name}")',
-        'scp_cmd(ip, "/a/fw.bin", "[a:/x")',
-        'scp_cmd(ip, "/a/fw.bin", "[root@b:/x")',
-    ],
-)
-def test_a_call_that_names_no_unit_is_flagged(source):
-    assert _copies_on_the_host(source, "x.py") == ["x.py:1"]
+# -------------------------------------------------------- 5. shell scripts
+
+# The word in any case, alone: "scp", "/usr/bin/scp", "SCP failed"; not "scp_cmd".
+SCP_TOKEN = re.compile(r"(?<![A-Za-z0-9_])scp(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
-@pytest.mark.parametrize(
-    "source",
-    [
-        'scp_cmd(ip, "/a/fw.bin", f"root@{ip}:/tmp/fw.bin")',
-        'scp_cmd(ip, f"root@{ip}:/tmp/fw.bin", "/a/fw.bin")',
-        'scp_cmd(ip, path, f"root@{ip}:{remote}")',
-        'scp_cmd(ip, f"root@{ip}:{remote}", path)',
-        'scp_cmd(ip, f"root@{ip}:/a:b/{name}", local)',
-        'scp_cmd(ip, "/a:b/fw.bin", f"root@{ip}:/tmp/fw.bin")',
-        'scp_cmd(ip, "/a/fw.bin", f"root@[{ip}]:/tmp/fw.bin")',
-        'scp_cmd(ip, "/a/fw.bin", f"root@[{ip}]:/a:b/{name}")',
-        'scp_cmd(ip, "/a/fw.bin", "[::1]:/x")',
-        'scp_cmd(ip, "/a/fw.bin", "[a[b]c]:/x")',
-        'scp_cmd(ip, f"root@[{ip}]:/a:b/{name}", "/a:b/fw.bin")',
-        'scp_cmd(ip, "/a/fw.bin", f"root@{user}@{ip}:/tmp/fw.bin")',
-        'scp_cmd(ip, "/a/fw.bin", "root@192.0.2.1:/tmp/fw.bin")',
-        'scp_cmd(ip, "/a/fw.bin", f"root@{ip}:{remote}", key="/tmp/key", connect_timeout=5)',
-        'scp_cmd(ip, src="/a/fw.bin", dst=f"root@{ip}:/x")',
-    ],
-)
-def test_a_call_that_names_the_unit_passes(source):
-    assert _copies_on_the_host(source, "x.py") == []
+def _scp_lines(text: str) -> list[str]:
+    """Every line of a shell script that says ``scp`` outside a comment.
+
+    A backslash-newline is deleted, as the shell deletes it, so a word cut
+    in two by one is found whole. A comment is dropped
+    line by line: the shell does not continue a comment over a backslash, so
+    what follows one is a command of its own. What comes back is the
+    command with its whitespace collapsed, so re-indenting it is not a
+    change, and any other edit is.
+    """
+    found = []
+
+    def note(command: str) -> None:
+        if SCP_TOKEN.search(command):
+            found.append(" ".join(command.split()))
+
+    carried = ""
+    for line in text.splitlines():
+        if carried and line.strip().startswith("#"):
+            # A comment ends the continued command where it stands.
+            note(carried)
+            carried = ""
+        if line.strip().startswith("#") and not carried:
+            continue
+        raw = line.rstrip("\r\n")
+        backslashes = len(raw) - len(raw.rstrip("\\"))
+        if backslashes % 2:  # an odd number: the last one continues the line
+            carried += raw[:-1]
+            continue
+        note(carried + raw)
+        carried = ""
+    note(carried)
+    return found
 
 
-@pytest.mark.parametrize(
-    "source",
-    [
-        "copy = functools.partial(scp_cmd, ip)",
-        "scp = scp_cmd",
-        'runner(scp_cmd, ip, "/a/fw.bin", "/tmp/fw.bin")',
-        "bound = ssh_utils.scp_cmd",
-        'pool.submit(scp_cmd, ip, "/a/fw.bin", "/tmp/fw.bin")',
-    ],
-)
-def test_scp_cmd_used_as_a_value_is_flagged(source):
-    assert _passed_as_a_value(source, "x.py") == ["x.py:1"]
+def _shell_scp_lines() -> set[tuple[str, str]]:
+    """``(path, text)`` of every scp line in the tracked shell scripts."""
+    listed = subprocess.run(["git", "-C", str(REPO), "ls-files", "-z", "--", "*.sh"],
+                            capture_output=True, text=True, check=True).stdout
+    found = set()
+    for name in listed.split("\0"):
+        if name:
+            text = (REPO / name).read_bytes().decode("utf-8", "replace")
+            found.update((name, line) for line in _scp_lines(text))
+    return found
 
 
-def test_an_import_and_a_call_do_not_pass_scp_cmd_as_a_value():
-    source = 'from ssh_utils import scp_cmd\nscp_cmd(ip, "/a/fw.bin", f"root@{ip}:/x")\n'
-    assert _passed_as_a_value(source, "x.py") == []
-    assert _copies_on_the_host(source, "x.py") == []
+# ------------------------------------------------------------------ the tests
 
 
-def test_nothing_but_a_call_is_looked_at():
-    source = (
-        "def scp_cmd(ip, src, dst): ...\n"
-        "HINT = \"scp_cmd(ip, '/a', '/b')\"\n"
-        "scp_cmd_other(ip, '/a', '/b')\n"
-        "scp_cmdx(ip, '/a', '/b')\n"
+class TestRule2ScpCmdIsCalled:
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "copy = functools.partial(scp_cmd, ip)",
+            "scp = scp_cmd",
+            'runner(scp_cmd, ip, "/a/fw.bin", "/tmp/fw.bin")',
+            "bound = ssh_utils.scp_cmd",
+            'pool.submit(scp_cmd, ip, "/a/fw.bin", "/tmp/fw.bin")',
+        ],
     )
-    assert list(_scp_cmd_calls(ast.parse(source))) == []
-    assert list(_scp_cmd_values(ast.parse(source))) == []
+    def test_used_as_a_value_is_flagged(self, source):
+        assert _python_from(source).as_a_value == [f"x.py:1: {AS_A_VALUE}"]
+
+    @pytest.mark.parametrize(
+        "source, uses",
+        [
+            ("from ssh_utils import scp_cmd as copy\ncopy = copy\n", 2),
+            ("import ssh_utils.scp_cmd as put\nrunner = put\n", 1),
+            ("from ssh_utils import scp_cmd as copy\ncopy = functools.partial(copy, ip)\n", 2),
+        ],
+    )
+    def test_under_an_import_alias_it_is_still_scp_cmd(self, source, uses):
+        # Once per use as a value: both sides of ``copy = copy``.
+        assert _python_from(source).as_a_value == [f"x.py:2: {AS_A_VALUE}"] * uses
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            'from ssh_utils import scp_cmd\nscp_cmd(ip, "/a/fw.bin", "/tmp/fw.bin")\n',
+            'scp_cmd(ip, "/a/fw.bin", "/tmp/fw.bin", key="/tmp/key", from_remote=True)\n',
+            "def scp_cmd(ip, local, remote): ...\n",
+            "scp_cmd_other(ip, '/a', '/b')\nscp_cmdx(ip, '/a', '/b')\n",
+            'HINT = "scp_cmd(ip, /a, /b)"\n',
+            "ssh_utils.scp_cmd(ip, '/a', '/b')\n",
+            "from ssh_utils import scp_cmd as copy\ncopy(ip, '/a', '/b')\n",
+            "from ssh_utils import run_ssh as copy\ncopy = copy\n",
+            "from conwrt.extreme import other_scp_cmd as copy\ncopy = copy\n",
+        ],
+    )
+    def test_a_call_an_import_and_a_lookalike_pass(self, source):
+        assert _python_from(source).as_a_value == []
+
+    def test_an_offender_is_named_by_the_line_it_is_on(self):
+        assert _python_from("x = 1\n\nalias = ssh_utils.scp_cmd\n").as_a_value == [
+            f"x.py:3: {AS_A_VALUE}"
+        ]
+
+    def test_an_alias_imported_inside_a_function_is_not_followed(self):
+        """So the same name elsewhere in the module is left alone. Known gap:
+        the alias is followed only at a module's top level."""
+        source = (
+            "import copy\n"
+            "def f():\n"
+            "    from ssh_utils import scp_cmd as copy\n"
+            "    return copy\n"
+            "x = copy.deepcopy(y)\n"
+        )
+        assert _python_from(source).as_a_value == []
+
+    def test_scp_cmd_is_never_a_value(self):
+        assert _scan_python().as_a_value == []
 
 
-def test_an_offender_is_named_by_the_line_its_call_starts_on():
-    source = 'scp_cmd(\n    ip,\n    "/a/fw.bin",\n    "/tmp/fw.bin",\n)\n'
-    assert _copies_on_the_host(source, "x.py") == ["x.py:1"]
+class TestRule3ScpIsWrittenOnce:
+    @pytest.mark.parametrize(
+        "source",
+        [
+            '["scp", "-O", a, b]',
+            '("scp", "-O")',
+            '{"scp", "ssh"}',
+            '[sshpass, "-p", pw, "scp", "-O", a, b]',
+            'cmd = ["-q"]\ncmd += ["scp"]\n',
+            "cmd.append('scp')",
+            "cmd.insert(0, 'scp')",
+            'cmd = ["-O"] + ["scp", "-O"]',
+            "argv = [\n    'scp',\n]\n",
+            '["/usr/bin/scp", "-O", a, b]',
+            '["sftp", "-P", "22", a, b]',
+            'cmd.append("/usr/bin/sftp")',
+            'cmd = [f"scp", "-O", a, b]',
+            'run = subprocess.run\nrun(["ssh", "sftp"])\n',
+        ],
+    )
+    def test_written_by_hand_is_flagged(self, source):
+        assert len(_python_from(source).raw) == 1
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            'run_ssh(ip, "ls")\n',
+            'log("scp -O is used (stock firmware has no sftp-server)")\n',
+            'if cmd[0] == "scp":\n    return\n',
+            'TOOLS = ("ssh", "rsync")\n',
+            'cmd = ["scp ", "-O", a, b]\n',
+            'cmd = [b"scp", b"-O", a, b]\n',
+            "cmd.append('-O')\nother.append(scp)\n",
+            'scp_cmd(ip, "/a/fw.bin", "/tmp/fw.bin")\n',
+        ],
+    )
+    def test_what_is_not_a_command_is_not_flagged(self, source):
+        assert _python_from(source).raw == []
+
+    def test_a_site_is_reported_as_its_whole_statement(self):
+        source = 'def f():\n    argv = [sshpass, "scp", "-O", a]\n'
+        assert _python_from(source).raw == [("x.py", 'argv = [sshpass, "scp", "-O", a]')]
+
+    def test_a_statement_split_over_lines_is_one_entry(self):
+        source = (
+            "scp = subprocess.run(\n"
+            '    ["scp", "-O", *_SSH_OPTS, artifact,\n'
+            '     "root@192.0.2.1:/tmp/x"],\n'
+            "    capture_output=True, check=False)\n"
+        )
+        assert _python_from(source).raw == [(
+            "x.py",
+            'scp = subprocess.run( ["scp", "-O", *_SSH_OPTS, artifact, "root@192.0.2.1:/tmp/x"], '
+            "capture_output=True, check=False)",
+        )]
+
+    def test_the_helper_holds_the_one_line_and_the_allowlist_holds_the_rest(self):
+        seen = _scan_python()
+        assert Counter(text for where, text in seen.raw if where == HELPER) == Counter({THE_SCP_LINE: 1})
+        rest = Counter((where, text) for where, text in seen.raw if where != HELPER)
+        assert rest == Counter(ALLOWED_RAW_SCP), (
+            f"scp written by hand: new {sorted((rest - Counter(ALLOWED_RAW_SCP)).elements())}, "
+            f"gone {sorted((Counter(ALLOWED_RAW_SCP) - rest).elements())} - build the command with "
+            "ssh_utils.scp_cmd(ip, local, remote, ...), or read the statement and list it here"
+        )
+
+    def test_a_copy_of_the_allowed_statement_is_a_second_site_and_is_still_red(self):
+        where, allowed = next(iter(ALLOWED_RAW_SCP))
+        # The control: the real statement, alone, is the one allowed site.
+        assert Counter(_python_from(allowed + "\n", where).raw) == Counter(ALLOWED_RAW_SCP)
+        # Word for word twice is two sites, not one.
+        assert Counter(_python_from(allowed + "\n" + allowed + "\n", where).raw) != Counter(ALLOWED_RAW_SCP)
+        # The same first line, another destination on the second.
+        edited = allowed.replace('f"{scp_target}:/tmp/{remote_name}"', '"/tmp/elsewhere"')
+        assert edited != allowed
+        assert Counter(_python_from(edited + "\n", where).raw) != Counter(ALLOWED_RAW_SCP)
+
+
+class TestRule4PathsArePaths:
+    @pytest.mark.parametrize(
+        "source",
+        [
+            'scp_cmd(ip, "/a/fw.bin", f"root@{ip}:/x")',
+            'scp_cmd(ip, "/a/fw.bin", "root@192.0.2.1:/x")',
+            'scp_cmd(ip, f"root@{ip}:/x", "/a/fw.bin")',
+            'scp_cmd(ip, local=f"root@{ip}:/x", remote="/a")',
+            'scp_cmd(ip, "/a", remote="root@[fe80::1]:/x", from_remote=True)',
+            'scp_cmd(ip, "/a", "192.0.2.1:/x")',
+            'scp_cmd(ip, "/a", "[fe80::1]:/x")',
+            'scp_cmd(ip, "/a", f"{ip}:/x")',
+            # A name with a colon built from two values looks the same as
+            # f"{ip}:/x". It is flagged; the helper takes ./ in front.
+            'scp_cmd(ip, "/a/fw.bin", f"{mac}:{tag}.bin")',
+            'from ssh_utils import scp_cmd as copy\ncopy(ip, "/a", f"root@{ip}:/x")',
+        ],
+    )
+    def test_a_path_written_as_an_operand_is_flagged(self, source):
+        line = source.count("\n") + 1
+        assert _python_from(source).operand == [f"x.py:{line}: {OPERAND_IN_PATH}"]
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            'scp_cmd(ip, "/a/fw.bin", "/tmp/fw.bin")',
+            'scp_cmd(ip, "/a/fw.bin", f"/tmp/{name}")',
+            "scp_cmd(ip, local, remote)",
+            'scp_cmd(ip, "/tmp/root@host/fw.bin", "/a", from_remote=True)',
+            'scp_cmd(ip, "a@b/fw.bin", "/tmp/fw.bin")',
+            'scp_cmd(ip, ["/a", "/b"], "/dir/", options=["-q"])',
+            'scp_cmd(ip, "fw.bin", "~/x", from_remote=True)',
+            'scp_cmd(ip, "/a:/b/fw.bin", "/tmp/fw.bin")',
+            'scp_cmd(ip, "/a/fw.bin", "a:b.bin")',
+            'scp_cmd(ip, "/a/fw.bin", "log_12:30:00.txt")',
+            'scp_cmd(ip, "/a/fw.bin", "00:11:22:33:44:55.bin")',
+            'scp_cmd(ip, "/a/fw.bin", "unit.example:/x")',
+        ],
+    )
+    def test_a_path_passes(self, source):
+        assert _python_from(source).operand == []
+
+    def test_no_path_handed_to_scp_cmd_is_an_operand(self):
+        assert _scan_python().operand == []
+
+
+class TestRule5ShellScripts:
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            ("scp -O a root@192.0.2.10:/x\n", ["scp -O a root@192.0.2.10:/x"]),
+            ('    sshpass -p "$PW" scp -O a root@192.0.2.10:/x  \n',
+             ['sshpass -p "$PW" scp -O a root@192.0.2.10:/x']),
+            ("run scp -O a b", ["run scp -O a b"]),
+            ("SCP_CMD=\"sshpass -p '${PASSWORD}' scp -O $SSH_OPTS\"\n",
+             ["SCP_CMD=\"sshpass -p '${PASSWORD}' scp -O $SSH_OPTS\""]),
+            ('eval "$SCP_CMD" "$INITRAMFS" "${USERNAME}@${TARGET_IP}:/tmp/itb" || die "SCP failed"\n',
+             ['eval "$SCP_CMD" "$INITRAMFS" "${USERNAME}@${TARGET_IP}:/tmp/itb" || die "SCP failed"']),
+            ("sudo scp a b\n", ["sudo scp a b"]),
+            ("timeout 30 scp a b\n", ["timeout 30 scp a b"]),
+            ("/usr/bin/scp a b\n", ["/usr/bin/scp a b"]),
+            ('echo "scp bundle failed" >&2; return 1;\n', ['echo "scp bundle failed" >&2; return 1;']),
+            ("if scp -O -q a b; then\n", ["if scp -O -q a b; then"]),
+            # The shell does not continue a comment over a backslash: the
+            # next line is a command of its own.
+            ("# see the unit \\\nscp -O a b\n", ["scp -O a b"]),
+            ("# see the unit \\\r\nscp -O a b\r\n", ["scp -O a b"]),
+            ("scp -O a \\\r\n  b\r\n", ["scp -O a b"]),
+            # The shell deletes the backslash-newline: this is one word.
+            ("s\\\ncp -O a b\n", ["scp -O a b"]),
+            ('"s\\\ncp" -O a b\n', ['"scp" -O a b']),
+        ],
+    )
+    def test_every_line_that_says_scp_is_found(self, text, expected):
+        assert _scp_lines(text) == expected
+
+    @pytest.mark.parametrize(
+        "text, expected",
+        [
+            # A backslash before a space is not a continuation: the next
+            # line is a command of its own.
+            ("echo hi \\   \nscp -O a b\n", ["scp -O a b"]),
+            ("echo hi \\\t\nscp -O a b\n", ["scp -O a b"]),
+            # An even number of backslashes is literal: not a continuation.
+            ("echo hi \\\\\nscp -O a b\n", ["scp -O a b"]),
+            # An odd number of three: the last one continues the line.
+            ("echo hi \\\\\\\nscp -O a b\n", ["echo hi \\\\scp -O a b"]),
+        ],
+    )
+    def test_the_join_follows_the_shell(self, text, expected):
+        assert _scp_lines(text) == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "# scp -O is used (stock firmware has no sftp-server)\n",
+            "  #   scp nr7101-esim-gates.sh root@<router>:/tmp/\n",
+            "#!/bin/sh\n",
+            'sshpass -p "$PW" ssh root@192.0.2.10 ls\n',
+            "$SCP_CMD -O a b\n",
+            "scp_cmd=run -O\n",
+            "",
+        ],
+    )
+    def test_what_is_not_an_scp_line_is_left_alone(self, text):
+        assert _scp_lines(text) == []
+
+    def test_a_continued_line_is_one_line_with_its_whitespace_collapsed(self):
+        text = '  scp -O "$A" \\\n     "root@$B:/x"  ||  die "SCP failed"\n'
+        assert _scp_lines(text) == ['scp -O "$A" "root@$B:/x" || die "SCP failed"']
+
+    def test_an_edited_line_is_not_the_reviewed_one(self):
+        reviewed = {("a/flash.sh", "scp -O a root@192.0.2.10:/x")}
+        line, = _scp_lines("scp -O a root@192.0.2.11:/x\n")
+        assert ("a/flash.sh", line) not in reviewed
+
+    def test_the_scan_reads_the_tracked_scripts_from_git(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(sys.modules[__name__], "REPO", tmp_path)
+        (tmp_path / "recipes" / "x").mkdir(parents=True)
+        (tmp_path / "recipes" / "x" / "flash.sh").write_text(
+            "#!/bin/sh\n# scp -O is used\n"
+            'scp -O "$FIRMWARE" \\\n  "root@192.0.2.10:/tmp/fw.bin" || die "SCP failed"\n'
+            'echo "scp done"\n'
+        )
+        (tmp_path / "recipes" / "x" / "untracked.sh").write_text("scp -O a b\n")
+        subprocess.run(["git", "-C", str(tmp_path), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(tmp_path), "add", "recipes/x/flash.sh"], check=True)
+        assert _shell_scp_lines() == {
+            ("recipes/x/flash.sh",
+             'scp -O "$FIRMWARE" "root@192.0.2.10:/tmp/fw.bin" || die "SCP failed"'),
+            ("recipes/x/flash.sh", 'echo "scp done"'),
+        }
+
+    def test_every_shell_scp_line_was_read(self):
+        found = _shell_scp_lines()
+        assert found == SHELL_SCP_LINES, (
+            f"shell scp lines: new {sorted(found - SHELL_SCP_LINES)}, "
+            f"gone {sorted(SHELL_SCP_LINES - found)} - read each new line, then list it here"
+        )
 
 
 def test_the_scan_reads_a_tree(tmp_path, monkeypatch):
     (tmp_path / "a").mkdir()
-    (tmp_path / "a" / "good.py").write_text('scp_cmd(ip, path, f"root@{ip}:/x")\n')
-    (tmp_path / "a" / "bad.py").write_text('x = 1\nscp_cmd(ip, path, "/x")\n')
+    (tmp_path / "a" / "good.py").write_text('scp_cmd(ip, path, "/tmp/x")\n')
+    (tmp_path / "a" / "raw.py").write_text('x = 1\nrun(["scp", "-O", a, b])\n')
     (tmp_path / "a" / "alias.py").write_text("scp = scp_cmd\n")
     (tmp_path / "a" / "latin.py").write_bytes(
-        b"# -*- coding: latin-1 -*-\n# caf\xe9\nscp_cmd(ip, path, \"/x\")\n"
+        b"# -*- coding: latin-1 -*-\n# caf\xe9\nscp_cmd(ip, f\"root@{ip}:/x\", \"/a\")\n"
     )
-    (tmp_path / "a" / "bom.py").write_bytes(b'\xef\xbb\xbfscp_cmd(ip, path, f"root@{ip}:/x")\n')
+    (tmp_path / "a" / "bom.py").write_bytes(b'\xef\xbb\xbfscp_cmd(ip, "/a", "/x")\n')
     (tmp_path / "a" / "none.py").write_text("y = 2\n")
-    (tmp_path / "a" / "dir.py").mkdir()
+    (tmp_path / "dir.py").mkdir()
     (tmp_path / "__pycache__").mkdir()
-    (tmp_path / "__pycache__" / "c.py").write_text("scp_cmd(ip, '/a', '/b')")
+    (tmp_path / "__pycache__" / "c.py").write_text('run(["scp"])')
     monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
-    assert _scan() == (
-        [f"a/alias.py:1: {AS_A_VALUE}", f"a/bad.py:2: {COPY_ON_HOST}", f"a/latin.py:3: {COPY_ON_HOST}"],
-        {"a/alias.py", "a/bad.py", "a/bom.py", "a/good.py", "a/latin.py"},
-    )
+    seen = _scan_python()
+    assert seen.as_a_value == [f"a/alias.py:1: {AS_A_VALUE}"]
+    assert seen.raw == [("a/raw.py", 'run(["scp", "-O", a, b])')]
+    assert seen.operand == [f"a/latin.py:3: {OPERAND_IN_PATH}"]
 
 
 @pytest.mark.parametrize(
@@ -290,13 +896,4 @@ def test_the_scan_names_a_file_it_cannot_parse(tmp_path, monkeypatch, broken):
     (tmp_path / "broken.py").write_bytes(broken.encode("utf-8"))
     monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
     with pytest.raises(AssertionError, match=r"broken\.py does not parse on Python \d+\.\d+"):
-        _scan()
-
-
-def test_every_scp_cmd_call_names_the_unit():
-    offenders, files = _scan()
-    assert files == FILES, (
-        f"files that use scp_cmd: added {sorted(files - FILES)}, gone {sorted(FILES - files)} "
-        "- read each new call, then update FILES"
-    )
-    assert not offenders, "scp_cmd: " + ", ".join(offenders)
+        _scan_python()

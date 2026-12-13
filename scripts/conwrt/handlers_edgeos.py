@@ -37,15 +37,13 @@ def _handle_edgeos_stage1(ctx: RecoveryContext, event_queue: queue.Queue) -> Non
         return
 
     remote_name = os.path.basename(initramfs_path)
-    scp_upload_cmd = [
-        sshpass_bin, "-p", edgeos_password,
-        "scp", "-O",
-        "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null",
-        "-o", "ConnectTimeout=10",
-        initramfs_path,
-        f"{edgeos_user}@{edgeos_ip}:/tmp/{remote_name}",
-    ]
+    scp_upload_cmd = scp_cmd(
+        edgeos_ip, initramfs_path, f"/tmp/{remote_name}",
+        prefix=[sshpass_bin, "-p", edgeos_password],
+        options=["-O", "-o", "StrictHostKeyChecking=no",
+                 "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=10"],
+        user=edgeos_user,
+    )
     try:
         scp_result = subprocess.run(scp_upload_cmd, capture_output=True, text=True, timeout=120, check=False)
     except subprocess.TimeoutExpired:
@@ -146,7 +144,7 @@ def _handle_edgeos_stage2_uploading(ctx: RecoveryContext, event_queue: queue.Que
     log(f"Stage 2: Uploading sysupgrade.tar ({size_mb:.1f} MB) to initramfs at {openwrt_ip}...")
 
     remote_path = "/tmp/sysupgrade.tar"
-    scp_command = scp_cmd(openwrt_ip, image_path, f"root@{openwrt_ip}:{remote_path}",
+    scp_command = scp_cmd(openwrt_ip, image_path, remote_path,
                           key=ctx.ssh_key_path or None, connect_timeout=10)
     try:
         r = subprocess.run(scp_command, capture_output=True, text=True, timeout=120, check=False)

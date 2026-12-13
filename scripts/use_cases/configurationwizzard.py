@@ -43,7 +43,7 @@ def deploy_configurationwizzard(
     Returns:
         True on success.
     """
-    from ssh_utils import ssh_cmd
+    from ssh_utils import ssh_cmd, scp_cmd
 
     def _log(msg: str) -> None:
         if log:
@@ -88,7 +88,7 @@ def deploy_configurationwizzard(
         return r.returncode == 0
 
     def _scp(local: str, remote: str) -> bool:
-        args = ["scp", "-O"] + key_arg + ssh_opts + ["-r", local, f"root@{ip}:{remote}"]
+        args = scp_cmd(ip, local, remote, options=["-O", *key_arg, *ssh_opts, "-r"])
         r = subprocess.run(args, capture_output=True, text=True, timeout=60)
         return r.returncode == 0
 

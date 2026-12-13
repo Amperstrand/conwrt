@@ -116,10 +116,18 @@ class TestScpCmd(TestCase):
         cmd = scp_cmd("192.168.1.1", "/tmp/fw.bin", "/tmp/fw.bin", dropbear_target=False)
         self.assertNotIn("HostKeyAlgorithms=+ssh-rsa,ssh-ed25519", cmd)
 
-    def test_src_and_dst_at_end(self):
+    def test_the_unit_is_the_last_operand(self):
         cmd = scp_cmd("10.0.0.1", "/local/fw.bin", "/remote/fw.bin")
         self.assertEqual(cmd[-2], "/local/fw.bin")
-        self.assertEqual(cmd[-1], "/remote/fw.bin")
+        self.assertEqual(cmd[-1], "root@10.0.0.1:/remote/fw.bin")
+
+    def test_a_download_puts_the_unit_first(self):
+        cmd = scp_cmd("10.0.0.1", "/local/fw.bin", "/remote/fw.bin", from_remote=True)
+        self.assertEqual(cmd[-2:], ["root@10.0.0.1:/remote/fw.bin", "/local/fw.bin"])
+
+    def test_several_uploads_end_in_one_operand(self):
+        cmd = scp_cmd("10.0.0.1", ["/a", "/b"], "/remote/")
+        self.assertEqual(cmd[-3:], ["/a", "/b", "root@10.0.0.1:/remote/"])
 
 
 class TestDropbearConstants(TestCase):

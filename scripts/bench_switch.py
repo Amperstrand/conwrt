@@ -39,6 +39,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
+from ssh_utils import scp_cmd
+
 
 @dataclass
 class BenchProfile:
@@ -66,9 +68,9 @@ def ssh(host: str, cmd: str, timeout: int = 60, stdin_text: str | None = None) -
 
 def scp_from(host: str, remote: str, local: str) -> int:
     return subprocess.run(
-        ["scp", "-O", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
-         "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-         f"root@{host}:{remote}", local],
+        scp_cmd(host, local, remote, from_remote=True,
+                options=["-O", "-o", "ConnectTimeout=10", "-o", "BatchMode=yes",
+                         "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]),
         capture_output=True, timeout=300,
     ).returncode
 
@@ -326,8 +328,9 @@ def cmd_install_poe(host: str, artifacts: Path) -> int:
             else:
                 dest = f"/usr/bin/{base}"
             proc = subprocess.run(
-                ["scp", "-O", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
-                 "-o", "UserKnownHostsFile=/dev/null", str(local), f"root@{host}:{dest}"],
+                scp_cmd(host, str(local), dest,
+                        options=["-O", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+                                 "-o", "UserKnownHostsFile=/dev/null"]),
                 capture_output=True, timeout=120)
             if proc.returncode != 0:
                 print(f"FAIL: scp {m.name} -> {dest}"); return 1

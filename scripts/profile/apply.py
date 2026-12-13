@@ -322,7 +322,7 @@ def _scp_install_packages(
             # while the SSH probes used the forwarded port — package
             # transfer failed on every nonstandard-port target
             # (Codex P2 on #186).
-            scp_args = scp_cmd(ip, path, f"root@{ip}:/tmp/", key=ssh_key or None)
+            scp_args = scp_cmd(ip, path, "/tmp/", key=ssh_key or None)
             sr = subprocess.run(scp_args, capture_output=True, text=True, timeout=30, check=False)
             if sr.returncode != 0:
                 log(f"  ⚠ scp fallback: transfer failed: {sr.stderr.strip()[:200]}")

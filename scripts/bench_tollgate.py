@@ -38,6 +38,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+from ssh_utils import scp_cmd
+
 SWITCH_HOST_DEFAULT = os.environ.get("BENCH_SWITCH_HOST", "")
 COORDINATOR_DEFAULT = os.environ.get("LG_COORDINATOR", "")
 RECOVERY_WAIT_S = 150
@@ -80,7 +82,7 @@ def _dut_ssh(place: Place, cmd: str) -> list[str]:
 def _dut_scp(place: Place, local: str, remote: str) -> list[str]:
     opts = ["-O", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
-    return ["scp", *opts, local, f"root@{place.dut_ip}:{remote}"]
+    return scp_cmd(place.dut_ip, local, remote, options=opts)
 
 
 def lifeline_command(place: Place, cfg: Config, tftproot: Path) -> list[str]:
