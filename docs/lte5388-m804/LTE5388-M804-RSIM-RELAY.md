@@ -195,6 +195,19 @@ ICCID and IMSI correctly (unlike the RG502Q's stale-IMSI quirk in the NR7101
 doc); the ICCID, the climbing APDU command count and the donor's "lends its
 card" line are the reliable identity signals on both modems.
 
+## Recovery matrix (measured on this rig)
+
+| Event | Observed |
+|---|---|
+| borrower `reboot` | zero-touch: the full chain back in ~5 min (one eSIM-refresh wobble self-recovered on the way), traffic re-proven |
+| relay path loss (tunnel killed) | helper exit noticed within seconds (the reader ssh runs 15 s keepalives); the plugin parks the modem's radio **before** the modem is told ("its remote SIM goes away — switching its radio off first"), retries back off 10→20→40→80 s, the modem stays READY |
+| relay path restored | the next retry reconnects (~85 s here), card re-offered, radio handed back, re-registered, context CONNECTED; traffic re-proven |
+| donor power loss | NOT tested on this rig — the donor's modem re-enumeration is the risky row; needs its own session with the donor's recovery ladder at hand |
+
+The donor side matches the wwand-rsim design on hardware: radio parked for
+the whole lend, "lends its card" in its status, the card goes home when the
+proxy session ends — a dropped SSH link included.
+
 ## Rollback
 
 - Borrower: `wwandctl rsim disable` (UIM Remote off), `/etc/init.d/wwand
