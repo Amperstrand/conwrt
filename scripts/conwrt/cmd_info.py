@@ -27,7 +27,7 @@ def cmd_list(args: argparse.Namespace) -> int:
     soft_deprecated("conwrt models", "model listing/validation")
     models = list_models()
     if not models:
-        print("No models found in models/ directory.", file=sys.stderr)
+        print(f"No models found in {MODELS_DIR} directory.", file=sys.stderr)
         return 1
 
     print(f"{'Model ID':<40s}  {'Vendor':<12s}  {'Target':<22s}  {'Flash Methods':<20s}  Description")
