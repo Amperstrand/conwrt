@@ -128,10 +128,12 @@ def _read_boot_state(device_ip: str, install_processes: Sequence[str] = ()) -> t
     was named: no evidence either way.
     """
     command = "cat /proc/sys/kernel/random/boot_id"
-    if install_processes:
+    names = [name for name in install_processes
+             if name and name[0].isalnum() and name.replace("-", "").replace("_", "").isalnum()]
+    if names:
         # Each process is looked for as a whole word, written `[s]ysupgrade`
         # so that the shell running this very command does not match itself.
-        patterns = " ".join(f"-e '[{name[0]}]{name[1:]}'" for name in install_processes)
+        patterns = " ".join(f"-e '[{name[0]}]{name[1:]}'" for name in names)
         command += (
             '; if P=$(ps w 2>/dev/null || ps 2>/dev/null) && [ -n "$P" ]; '
             'then echo "$P" | grep -w -q ' + patterns + '; echo "INSTALL=$?"; '

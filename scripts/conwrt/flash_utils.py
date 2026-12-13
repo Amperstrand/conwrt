@@ -175,7 +175,9 @@ def _install_processes_of(command: str) -> tuple[str, ...]:
     """
     words = command.split()
     named = os.path.basename(words[0]) if words else ""
-    return ("mtd", named) if named and named != "mtd" else ("mtd",)
+    if named and named != "mtd" and named[0].isalnum() and named.replace("-", "").replace("_", "").isalnum():
+        return ("mtd", named)
+    return ("mtd",)
 
 
 def _wait_for_new_boot(device_ip: str, old_boot_id: str = "", timeout: int = 900,

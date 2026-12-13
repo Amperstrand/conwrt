@@ -376,6 +376,16 @@ class TestReadBootState(TestCase):
         answer = self._unit_answer(("sysupgrade",), [])
         self.assertEqual(answer, ("boot-a", False))
 
+    def test_unsafe_process_names_are_dropped(self):
+        answer, command = self._read(("bad'name", "-rf", ""), "boot-a\n")
+        self.assertEqual(answer, ("boot-a", None))
+        self.assertEqual(command, "cat /proc/sys/kernel/random/boot_id")
+
+    def test_an_install_name_with_a_dash_still_matches(self):
+        answer, command = self._read(("mtd-write",), "boot-a\nINSTALL=0\n")
+        self.assertEqual(answer, ("boot-a", True))
+        self.assertIn("[m]td-write", command)
+
 
 class TestPortSupport:
     """Venue-fed ports (PRTA plan S3): hardware venues have no ssh-config
