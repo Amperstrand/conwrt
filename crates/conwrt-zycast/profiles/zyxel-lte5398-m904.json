@@ -1,0 +1,59 @@
+{
+  "model": "LTE5398-M904",
+  "vendor": "Zyxel",
+  "aliases": ["Zyxel LTE5398-M904 4G LTE-A Indoor IAD"],
+  "profile_version": 1,
+  "zytrx": {
+    "board_id": "LTE5398-M904",
+    "chip_id": "MT7621A",
+    "model_id": "0x05030908"
+  },
+  "hardware": {
+    "soc": "MT7621AT",
+    "architecture": "mipsel",
+    "ram_mb": 256,
+    "flash": {
+      "type": "NAND",
+      "size_bytes": 134217728,
+      "erase_block": 131072
+    }
+  },
+  "zycast": {
+    "destination": "225.0.0.0",
+    "port": 5631,
+    "source_port": 5634,
+    "chunk_size": 1024,
+    "packet_delay_ms": 10,
+    "supported_types": ["ras"],
+    "writes_both_partitions": true,
+    "write_map": {
+      "ras": ["Kernel@0x140000", "Kernel2@0x2140000"]
+    },
+    "max_image_bytes": 32243712,
+    "bootloader_family": "zloader-1.30-multiboot",
+    "signature_gate": false,
+    "default_flags": ["set-debug"],
+    "country_code": "FF"
+  },
+  "partitions": [
+    { "name": "Bootloader", "offset": 0, "size": 524288, "read_only": true },
+    { "name": "Config", "offset": 524288, "size": 524288, "read_only": false },
+    { "name": "Factory", "offset": 1048576, "size": 262144, "read_only": true },
+    { "name": "Kernel", "offset": 1310720, "size": 32243712, "read_only": false },
+    { "name": "ubi", "offset": 5521408, "size": 28016640, "read_only": false },
+    { "name": "Kernel2", "offset": 34865152, "size": 32243712, "read_only": false },
+    { "name": "wwan", "offset": 67108864, "size": 1048576, "read_only": false },
+    { "name": "data", "offset": 68157440, "size": 16777216, "read_only": false },
+    { "name": "rom-d", "offset": 84934656, "size": 1048576, "read_only": true },
+    { "name": "reserve", "offset": 85983232, "size": 524288, "read_only": false }
+  ],
+  "evidence": {
+    "grade": "documented",
+    "sources": [
+      "https://forum.openwrt.org/t/openwrt-support-for-zyxel-lte5398-m904/140157",
+      "https://openwrt.org/toh/zyxel/lte5398-m904",
+      "https://github.com/openwrt/firmware-utils/blob/master/src/zytrx.c"
+    ],
+    "notes": "Upstream OpenWrt support (PR #13594, target ramips/mt7621; MT7621AT, 256 MB RAM, 128 MB NAND, Quectel EG18-EA modem, 2x GbE, FXS). Partition layout identical to the NR7101 (same zytrx image family, model id 0x05030908 in the vendor tool). Bjorn Mork: 'Pretty sure this device can be flashed the same way the NR7101 can' (zycast), with the explicit warning that the bootloader 'most likely writes to both firmware partitions'. Nobody has published a captured zycast flash log for THIS model yet — hence 'documented' rather than 'proven'. Bootloader TFTP server IP is 10.10.10.13; serial console 57600 8N1 on unpopulated header J5. Install was exercised via SSH; zycast named as an expected-to-work alternative."
+  }
+}

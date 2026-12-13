@@ -1,0 +1,41 @@
+{
+  "model": "NR7302",
+  "vendor": "Zyxel",
+  "aliases": ["Zyxel NR7302 5G NR Outdoor Router", "DTAG NR7302", "Telenor NR7302"],
+  "profile_version": 1,
+  "zytrx": {
+    "board_id": "NR7302",
+    "chip_id": null,
+    "model_id": null
+  },
+  "hardware": {
+    "soc": null,
+    "architecture": null,
+    "ram_mb": null,
+    "flash": null
+  },
+  "zycast": {
+    "destination": "225.0.0.0",
+    "port": 5631,
+    "source_port": 5634,
+    "chunk_size": 1024,
+    "packet_delay_ms": 20,
+    "supported_types": ["ras"],
+    "writes_both_partitions": false,
+    "write_map": {},
+    "max_image_bytes": null,
+    "bootloader_family": "unknown-multiboot",
+    "signature_gate": false,
+    "default_flags": ["set-debug"],
+    "country_code": "FF"
+  },
+  "partitions": [],
+  "evidence": {
+    "grade": "field_tested",
+    "sources": [
+      "https://github.com/davidohne/Zyxel_NR7302",
+      "https://github.com/openwrt/firmware-utils/blob/master/src/zycast.c"
+    ],
+    "notes": "Successfully flashed in the field with the reference zycast tool ('sudo ./zycast_flash -i enp2s0 -t 20 -f 100ACHA4b5_F0_custom_for_router.bin', guide by Chris/xpla@lteforum.at in the davidohne/Zyxel_NR7302 repo). Procedure: static IP 192.168.1.4/24, router and PC on an isolated switch, power the router on AFTER starting the sender, expect 1-2 hours, LEDs blink orange sequentially then together, constant green = success, stop the sender with Ctrl-C. Most findings also apply to NR7301/NR7303. Flash geometry and bootloader write offsets are NOT published: simulator unavailable, no size cap. The recommended -t 20 pacing (20 ms) is reflected in packet_delay_ms."
+  }
+}

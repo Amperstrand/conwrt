@@ -1,0 +1,60 @@
+# Architecture
+
+## Layers
+
+```
+apps/conwrt-cli            zycast send/validate/profiles/simulate/observe
+                           zytrx build/info, analyze image/bootloader
+        │
+crates/conwrt-zycast       profile registry (embedded models/*.json)
+                           safety gates + flash mutex
+                           sender (SendPlan → PacketSink)   ← generic
+                           receiver simulator + virtual NAND ← profile-driven
+                           observe helper
+        │
+crates/conwrt-protocols    no_std: zycast packets + checksum
+                           receiver state machine (rollback model)
+                           zytrx (HDR0) header + vendor CRC-32
+```
+
+## Key design decisions (the audit items, addressed)
+
+1. **Flash mutex** — sender binds its source port (default 5634)
+   exclusively; the bind is the mutex. `flock` backup for port 0.
+2. **Model-ID validation is mandatory** — profile `zytrx.model_id` vs the
+   image's `HDR0` model id; mismatch is fatal (no override). Profiles
+   without a model id require `--allow-unknown-model`.
+3. **Full-image validation** — `HDR0` magic, both CRC-32s (vendor
+   variant: zlib CRC-32 register **without** final XOR), length fields,
+   uImage payload detection, size vs the bootloader's write targets.
+4. **Country/flags from the profile** — defaults `FF` / `set-debug`
+   (upstream defaults); destructive erase flags are explicit-only.
+5. **Loop policy** — infinite (hardware-proven); fixed counts are opt-in.
+6. **Image types** — profiles list only evidenced types; `bootbase` is
+   structurally impossible (profile validation refuses it).
+7. **No receiver assumptions** — every receiver behaviour (allowed types,
+   write map, erase geometry, signature gate, dual-partition write) is
+   injected per profile.
+8. **No ACKs** — receiver silence is documented; `observe` +
+   `tcpdump igmp` are the wire-side evidence tools; the simulator is the
+   pre-flight verification.
+9. **Simulator is profile-driven** — the NR7101 is one profile; the same
+   sim runs every model in the matrix test.
+
+## Evidence-first profiles
+
+`evidence.grade` (proven → blocked) drives the profile gate. The write
+map always comes from bootloader evidence (serial captures), never from
+the DTS partition layout; DTS data is labelled as such in the notes.
+
+## Test architecture
+
+* unit tests in each module;
+* `profile_matrix.rs` — every simulatable profile must complete an
+  end-to-end virtual flash; blocked/signature/unverified profiles must
+  be refused;
+* `oracle_compat.rs` — compiles the unmodified upstream C tools, records
+  their streams with an `LD_PRELOAD` shim (no network, no privileges) and
+  asserts byte-identical output from the Rust sender/builder; the
+  recorded C stream must flash the simulator;
+* `cli.rs` — full user journeys through the real binary.

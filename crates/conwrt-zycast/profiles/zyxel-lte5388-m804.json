@@ -1,0 +1,41 @@
+{
+  "model": "LTE5388-M804",
+  "vendor": "Zyxel",
+  "aliases": ["Zyxel LTE5388-M804 4G LTE-A Indoor IAD", "Telenor LTE5388-M804"],
+  "profile_version": 1,
+  "zytrx": {
+    "board_id": "LTE5388-M804",
+    "chip_id": null,
+    "model_id": null
+  },
+  "hardware": {
+    "soc": null,
+    "architecture": null,
+    "ram_mb": null,
+    "flash": null
+  },
+  "zycast": {
+    "destination": "225.0.0.0",
+    "port": 5631,
+    "source_port": 5634,
+    "chunk_size": 1024,
+    "packet_delay_ms": 20,
+    "supported_types": ["ras"],
+    "writes_both_partitions": true,
+    "write_map": {},
+    "max_image_bytes": null,
+    "bootloader_family": "unknown-multiboot",
+    "signature_gate": false,
+    "default_flags": ["set-debug"],
+    "country_code": "FF"
+  },
+  "partitions": [],
+  "evidence": {
+    "grade": "unverified",
+    "sources": [
+      "https://www.zyxel.com/global/en/products/fixed-wireless-access/lte5388-m804",
+      "https://eko.one.pl/forum/viewtopic.php?id=25161"
+    ],
+    "notes": "Physical Telenor units of this indoor Cat-12 IAD (2x2 dual-band 802.11ac, 2x GbE with LAN1 as WAN, USB, VoIP) exist in the wild, but no zycast evidence has been found for it: not in the vendor zytrx table, not in the eko.one.pl LTE7480-M804 port thread, no OpenWrt support upstream. Vendor specs do not disclose the SoC; platform inference from the outdoor sibling LTE7480-M804 (eko thread) is plausible but NOT evidence. This profile exists so the hardware can be researched safely: requires --allow-unverified, no size cap, simulator unavailable. See docs/lte5388-m804-report.md for the full research status and the recommended investigation steps (serial console capture of the Multiboot banner while powering on)."
+  }
+}

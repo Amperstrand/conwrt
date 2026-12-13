@@ -1,0 +1,40 @@
+{
+  "model": "NR7103",
+  "vendor": "Zyxel",
+  "aliases": ["Zyxel NR7103 5G NR Outdoor Router", "O2 NR7103"],
+  "profile_version": 1,
+  "zytrx": {
+    "board_id": "NR7103",
+    "chip_id": "MT7621A",
+    "model_id": null
+  },
+  "hardware": {
+    "soc": null,
+    "architecture": null,
+    "ram_mb": null,
+    "flash": null
+  },
+  "zycast": {
+    "destination": "225.0.0.0",
+    "port": 5631,
+    "source_port": 5634,
+    "chunk_size": 1024,
+    "packet_delay_ms": 10,
+    "supported_types": ["ras"],
+    "writes_both_partitions": true,
+    "write_map": {},
+    "max_image_bytes": null,
+    "bootloader_family": "zloader-1.30-multiboot",
+    "signature_gate": false,
+    "default_flags": ["set-debug"],
+    "country_code": "FF"
+  },
+  "partitions": [],
+  "evidence": {
+    "grade": "blocked",
+    "sources": [
+      "https://gist.github.com/theodric/c8f280ead3b5ae1b4b1d6c4cf2d9420e"
+    ],
+    "notes": "zycast was reported NOT working on NR7103 units shipped by Slovak O2 (SN23 batches): 'The NR7103 has UDP broadcast disabled' — after boot only DHCP/DNS/443/22 traffic was observed on the wire. It is unclear whether the lock is in the running firmware or in the bootloader itself; the reported result is that the multicast flash method fails. Treat as blocked until someone captures the bootloader's serial console during power-on."
+  }
+}

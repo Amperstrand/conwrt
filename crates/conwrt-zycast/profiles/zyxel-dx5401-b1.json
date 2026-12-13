@@ -1,0 +1,40 @@
+{
+  "model": "DX5401-B1",
+  "vendor": "Zyxel",
+  "aliases": ["Zyxel DX5401-B1", "Deutsche Telekom DX5401-B1"],
+  "profile_version": 1,
+  "zytrx": {
+    "board_id": "DX5401-B1",
+    "chip_id": null,
+    "model_id": null
+  },
+  "hardware": {
+    "soc": null,
+    "architecture": null,
+    "ram_mb": null,
+    "flash": null
+  },
+  "zycast": {
+    "destination": "225.0.0.0",
+    "port": 5631,
+    "source_port": 5634,
+    "chunk_size": 1024,
+    "packet_delay_ms": 20,
+    "supported_types": [],
+    "writes_both_partitions": false,
+    "write_map": {},
+    "max_image_bytes": null,
+    "bootloader_family": "multiboot-1.6-signed",
+    "signature_gate": true,
+    "default_flags": ["set-debug"],
+    "country_code": "FF"
+  },
+  "partitions": [],
+  "evidence": {
+    "grade": "blocked",
+    "sources": [
+      "https://forum.openwrt.org/t/adding-openwrt-support-for-zyxel-ex5601-t0/155914/113"
+    ],
+    "notes": "Documented NEGATIVE result with captured serial console: the bootloader ('Multiboot client version: 1.6') receives the zycast multicast stream — it finds the DIGITAL SIGN HEADER and scans blocks 472-943 — but then refuses to flash: unsigned images are rejected at 'Verifying Digital Signature'. Multiboot 1.6 on this device verifies signatures before writing, so zycast cannot carry third-party firmware to it. Profile is send-blocked; kept in the registry as the evidence anchor for the 'multiboot-1.6-signed' bootloader family fingerprint."
+  }
+}
