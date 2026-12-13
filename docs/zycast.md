@@ -4,8 +4,13 @@
 > - `docs/zycast/handbook.md` — generalized protocol reference and per-model operations handbook
 > - `docs/zycast/compatibility-matrix.md` — graded compatibility matrix across 14 Zyxel models (`crates/conwrt-zycast/profiles/`)
 > - `docs/zycast/architecture.md` — layered Rust architecture (`conwrt zycast`, `conwrt zytrx`, `conwrt analyze`)
-> - `docs/zycast/lte5388-m804-report.md` — LTE5388-M804 research report and investigation checklist
+> - `docs/zycast/lte5388-m804-report.md` — LTE5388-M804 research report and field record
 > - `docs/zycast/issues/` — open research & simulator tracking items
+>
+> **Image tools** (pure Python, no device access): `scripts/zyfw_unpack.py`
+> unpacks a vendor firmware image offline (zytrx identity, kernel config,
+> initramfs rootfs); `scripts/zytrx_repack_sysupgrade.py` re-headers the
+> kernel inside an OpenWrt sysupgrade tar for a same-board model.
 
 ## 1. Overview
 

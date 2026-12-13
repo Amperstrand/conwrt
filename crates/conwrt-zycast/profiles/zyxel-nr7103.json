@@ -5,7 +5,7 @@
   "profile_version": 1,
   "zytrx": {
     "board_id": "NR7103",
-    "chip_id": "MT7621A",
+    "chip_id": null,
     "model_id": null
   },
   "hardware": {
@@ -24,7 +24,7 @@
     "writes_both_partitions": true,
     "write_map": {},
     "max_image_bytes": null,
-    "bootloader_family": "zloader-1.30-multiboot",
+    "bootloader_family": "unknown",
     "signature_gate": false,
     "default_flags": ["set-debug"],
     "country_code": "FF"
@@ -33,8 +33,10 @@
   "evidence": {
     "grade": "blocked",
     "sources": [
+      "https://forum.openwrt.org/t/openwrt-support-for-zyxel-nr7103-from-telia/149803",
+      "https://forum.openwrt.org/t/method-to-flash-any-nr7101/168033",
       "https://gist.github.com/theodric/c8f280ead3b5ae1b4b1d6c4cf2d9420e"
     ],
-    "notes": "zycast was reported NOT working on NR7103 units shipped by Slovak O2 (SN23 batches): 'The NR7103 has UDP broadcast disabled' — after boot only DHCP/DNS/443/22 traffic was observed on the wire. It is unclear whether the lock is in the running firmware or in the bootloader itself; the reported result is that the multicast flash method fails. Treat as blocked until someone captures the bootloader's serial console during power-on."
+    "notes": "BLOCKED, and not an MT7621 device: an earlier version of this profile assumed the NR7101's chip and bootloader. Evidence says otherwise. A serial capture posted for a Telia unit shows a MediaTek/Airoha-style boot ROM banner ('F0: 102B 0000 ... Jump to BL') followed by garbage, not the NR7101's 'U-Boot 1.1.3 / Ralink UBoot / Z-LOADER V1.30' chain; the sibling NR7102 is documented as an EcoNet EN7580. Forum reports for NR7103 units: images from the NR7101 do not fit, the vendor firmware is not published, no zytrx model id is known, and zycast does not work (O2 SN23 units: 'UDP broadcast disabled', only DHCP/DNS/443/22 on the wire). zycast on this model was reported NOT working: after boot only DHCP/DNS/443/22 traffic was observed. It is unclear whether the lock is in the running firmware or in the bootloader itself; the reported result is that the multicast flash method fails. Treat as blocked until someone captures the bootloader's serial console during power-on. STOCK FIRMWARE OBSERVED (V1.00(ACCZ.2)R0, 2026-12): web configurator on HTTPS 443 with dropbear on 22; 'http' disabled; the LAN may come up with no IPv4 address at all while the IPv6 link-local stays up, so reach it at fe80::<EUI-64>%<iface> from an on-link host; the unauthenticated /getBasicInformation returns ModelName and SoftwareVersion and /getDefaultInformation publishes the default LAN address 192.168.1.1 and default admin password 1234 (operator builds change the password; three failures lock the account for 300 s). Do not assume any of the MT7621 partitions, write map or sizes."
   }
 }
