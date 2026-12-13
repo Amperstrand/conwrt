@@ -759,7 +759,12 @@ Options:
   the ping is bound to the device, so only the ping is the line's verdict:
   `3 of 3` passes, `1` or `2 of 3` is a warning, `0 of 3` is a failure with
   the hint that ICMP may be blocked and a TCP test bound to the device is the
-  next rung. The lookup is not bound — the image has no `nslookup -I`, and
+  next rung. The doctor binds the ping to the netdev netifd names for the
+  line (never a hardcoded `usb0`), reports BusyBox `ping: bad address` as
+  `UNKNOWN` (exit `2`) — a gate error, not a line verdict
+  ([#1103](https://github.com/Amperstrand/conwrt/issues/1103)) — and the
+  `ping -I usb0` form belongs to the ECM fallback only (`make ecm-status`).
+  The lookup is not bound — the image has no `nslookup -I`, and
   binding it would be a write — so the kernel routes it by its preferred
   default, which on a unit with two defaults need not be this line's. It is
   reported on its own line, with a `NOTE` when `ip route get` says the kernel
