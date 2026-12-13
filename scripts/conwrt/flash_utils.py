@@ -24,7 +24,7 @@ def _scp_upload(device_ip: str, firmware_path: str, ssh_key: Optional[str] = Non
     remote_path = f"/tmp/{firmware_name}"
     size_mb = os.path.getsize(firmware_path) / 1024 / 1024
 
-    scp_command = scp_cmd(device_ip, firmware_path, f"root@{device_ip}:{remote_path}",
+    scp_command = scp_cmd(device_ip, firmware_path, remote_path,
                           key=ssh_key, connect_timeout=10)
 
     log(f"Uploading {firmware_name} ({size_mb:.1f} MB) via SCP to {device_ip}...")
@@ -78,7 +78,7 @@ def _flash_via_sysupgrade(device_ip: str, firmware_path: str, ssh_key: Optional[
             overlay_name = os.path.basename(overlay_path)
             overlay_remote = f"/tmp/{overlay_name}"
             scp_result = subprocess.run(
-                scp_cmd(device_ip, overlay_path, f"root@{device_ip}:{overlay_remote}",
+                scp_cmd(device_ip, overlay_path, overlay_remote,
                         key=ssh_key, connect_timeout=10),
                 capture_output=True, text=True, timeout=30, check=False,
             )

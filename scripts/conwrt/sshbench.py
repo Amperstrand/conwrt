@@ -17,6 +17,10 @@ need brackets for scp but stay bare for ssh.
 """
 from __future__ import annotations
 
+# scp_user_at lives in ssh_utils: the scp helpers there build every remote
+# operand through it, and ssh_utils must not import this package back.
+from ssh_utils import scp_user_at as scp_user_at
+
 BENCH_SSH_OPTS: tuple[str, ...] = (
     "-o", "StrictHostKeyChecking=no",
     "-o", "UserKnownHostsFile=/dev/null",
@@ -38,20 +42,3 @@ def ssh_opts(timeout: int = 10, batch: bool = False) -> list[str]:
         opts.append("BatchMode=yes")
     return opts
 
-
-def scp_user_at(target: str, user: str = "root") -> str:
-    """The scp-safe user@host form for a bench target.
-
-    Accepts: a bare v4 address, a bare v6 (with or without %zone),
-    an already-prefixed user@host, or a user@[bracketed-v6].
-    v6 colons must be bracketed for scp (they read as the host:path
-    separator otherwise); ssh wants the same bracketed form, so this
-    is safe to feed either binary.
-    """
-    if "@" in target:
-        user, host = target.split("@", 1)
-    else:
-        host = target
-    if ":" in host and not (host.startswith("[") and host.endswith("]")):
-        host = f"[{host}]"
-    return f"{user}@{host}"

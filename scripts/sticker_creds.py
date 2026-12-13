@@ -330,7 +330,7 @@ def dump_and_extract_config2(
     os.close(tmp_fd)
     try:
         scp_result = subprocess.run(
-            scp_cmd(ip, f"root@{ip}:{remote_path}", tmp_path, key=key),
+            scp_cmd(ip, tmp_path, remote_path, from_remote=True, key=key),
             capture_output=True, text=True, timeout=120, check=False,
         )
         if scp_result.returncode != 0:

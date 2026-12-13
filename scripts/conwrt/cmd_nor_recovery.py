@@ -7,7 +7,7 @@ import time
 import urllib.request
 
 from model_loader import load_model
-from ssh_utils import check_ssh, run_ssh, ssh_cmd
+from ssh_utils import check_ssh, run_ssh, scp_cmd, ssh_cmd
 from flash.context import DEFAULT_IP, log, say, poll_until, sha256_file
 from conwrt.flash_utils import _detect_ssh_key_path
 
@@ -222,9 +222,10 @@ def cmd_setup_nor_recovery(args: argparse.Namespace) -> int:
             print(f"  Got:      {actual}", file=sys.stderr)
             return False
         log(f"  SHA256 verified ✓ ({actual[:16]}...)")
-        scp_argv = ["scp", "-O", "-o", "StrictHostKeyChecking=no",
-                     "-o", "UserKnownHostsFile=/dev/null", "-o", "BatchMode=yes",
-                     "-i", ssh_key, local_path, f"root@{ip}:{remote_path}"]
+        scp_argv = scp_cmd(
+            ip, local_path, remote_path,
+            options=["-O", "-o", "StrictHostKeyChecking=no",
+                     "-o", "UserKnownHostsFile=/dev/null", "-o", "BatchMode=yes", "-i", ssh_key])
         try:
             r = subprocess.run(scp_argv, capture_output=True, text=True, timeout=120, check=False)
         except subprocess.TimeoutExpired:

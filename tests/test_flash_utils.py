@@ -80,20 +80,18 @@ class TestScpUpload:
         ok, remote = _scp_upload("1.2.3.4", "/some/deep/path/myimage.bin")
         assert remote == "/tmp/myimage.bin"
 
-    @patch("conwrt.flash_utils.subprocess.run")
     @patch("conwrt.flash_utils.os.path.getsize", return_value=1024)
     @patch("conwrt.flash_utils.scp_cmd", return_value=["scp", "src", "dst"])
-    def test_the_upload_names_the_unit(self, mock_scp_cmd, mock_getsize, mock_run):
-        """The unit is named in the destination (conwrt#1086, on this starter).
+    def test_the_upload_hands_scp_cmd_plain_paths(self, mock_scp_cmd, mock_getsize):
+        """The starter writes no operand: scp_cmd names the unit (conwrt#1086).
 
-        `scp_cmd` leaves the destination to the caller. A bare path makes
-        scp a local copy, which exits 0.
+        The argv that reaches subprocess.run is pinned end to end in
+        tests/test_scp_site_argv.py.
         """
         from conwrt.flash_utils import _scp_upload
-        mock_run.return_value = _mock_result(0)
         _scp_upload("1.2.3.4", "/some/deep/path/myimage.bin")
-        assert mock_scp_cmd.call_args.args[1:] == (
-            "/some/deep/path/myimage.bin", "root@1.2.3.4:/tmp/myimage.bin")
+        assert mock_scp_cmd.call_args.args == (
+            "1.2.3.4", "/some/deep/path/myimage.bin", "/tmp/myimage.bin")
 
 
 class TestFlashViaSysupgrade:
@@ -307,8 +305,9 @@ class TestFlashViaSysupgradeOverlay:
         assert seen.build.call_args.kwargs == {
             "disable_dhcp": True, "lan_ip": "10.0.0.9",
             "authorized_keys": "ssh-ed25519 AAAAIDENTITY"}
-        assert seen.calls.call_args_list[0].args[0][-2:] == [
-            NO_SUCH_OVERLAY, "root@1.2.3.4:/tmp/overlay.tar.gz"]
+        assert seen.calls.call_args_list[0].args[0] == (
+            ["scp", "-O", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+               "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", NO_SUCH_OVERLAY, "root@1.2.3.4:/tmp/overlay.tar.gz"])
         assert seen.flash.call_args[0][1] == "sysupgrade -n -f /tmp/overlay.tar.gz /tmp/fw.bin"
 
     def test_an_overlay_upload_that_times_out_ends_the_run(self):

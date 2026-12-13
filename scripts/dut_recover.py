@@ -40,7 +40,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from conwrt.sshbench import scp_user_at, ssh_opts
+from conwrt.sshbench import ssh_opts
+from ssh_utils import scp_cmd
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WATCHER = r"""#!/bin/sh
@@ -175,8 +176,8 @@ def main():
 
     # 4. Stage image + watcher (idempotent).
     print(f"[4/6] staging image {args.image}")
-    run(["scp", "-O", "-q", *ssh_opts(timeout=10), args.image,
-        f"{scp_user_at(args.rig)}:/tmp/dut-recovery.bin"])
+    run(scp_cmd(args.rig, args.image, "/tmp/dut-recovery.bin",
+                options=["-O", "-q", *ssh_opts(timeout=10)]))
     script = (WATCHER.replace("__RIP__", rip)
                      .replace("__ENDPOINT__", r["upload_endpoint"])
                      .replace("__FIELD__", r["upload_field"])

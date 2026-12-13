@@ -675,9 +675,10 @@ class TestInstallSysupgrade(TestCase):
     def test_the_image_upload_names_the_unit(self, mock_run):
         """The image is uploaded to the unit, not copied on the host (conwrt#1086).
 
-        `scp_cmd` leaves the destination to the caller. A bare path makes scp
-        copy the image from one place on the host to another and exit 0, and
-        the install then tells the unit to flash a file nothing has put there.
+        The whole argv that reaches subprocess.run. A bare path as the
+        destination would make scp copy the image from one place on the host
+        to another and exit 0, and the install would then tell the unit to
+        flash a file nothing has put there.
         """
         unit = "192.168.1.1"
         with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
@@ -752,8 +753,9 @@ class TestInstallSysupgradeOnOpenwrtHost(TestCase):
         self.assertEqual(seen.build.call_args.kwargs,
                          {"disable_dhcp": True, "lan_ip": "10.0.0.9",
                           "authorized_keys": "ssh-ed25519 AAAAIDENTITY"})
-        self.assertEqual(seen.commands[1][-2:],
-                         [NO_SUCH_OVERLAY, f"root@{UNIT}:/tmp/overlay.tar.gz"])
+        self.assertEqual(seen.commands[1],
+                         ["scp", "-O", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+               "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", NO_SUCH_OVERLAY, f"root@{UNIT}:/tmp/overlay.tar.gz"])
         name = os.path.basename(self.ctx.image_path)
         self.assertEqual(seen.commands[2][-1],
                          f"sysupgrade -n -f /tmp/overlay.tar.gz /tmp/{name}")
@@ -865,9 +867,10 @@ class TestInstallMtdWrite(TestCase):
     def test_both_uploads_name_the_unit(self, mock_run):
         """The loader and the image are uploaded to the unit, not copied on the host (conwrt#1086).
 
-        `scp_cmd` leaves the destination to the caller. Bare paths make scp
-        copy each file from one place on the host to another and exit 0. The
-        unit is then told to write files that nothing has put there.
+        The whole argv of both uploads. Bare paths as the destination would
+        make scp copy each file from one place on the host to another and
+        exit 0, and the unit would then be told to write files that nothing
+        has put there.
         """
         unit = "192.168.1.1"
         with tempfile.TemporaryDirectory() as tmpdir:

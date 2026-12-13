@@ -68,6 +68,7 @@ if __package__ in (None, ""):
 from bench_adopt import Place
 from bench_flash import lifeline_lines
 from config import LabgridConfig, load_config
+from ssh_utils import scp_cmd
 
 def switch_hostname(value: str) -> str:
     """Accept "host" or "root@host"; return the bare host."""
@@ -218,8 +219,8 @@ class DirectBench:
 
     def switch_put(self, local: Path, remote: str) -> None:
         """scp -O (dropbear has no sftp-server) a file onto the switch."""
-        proc = subprocess.run(["scp", "-O", *SSH_OPTS, str(local),
-                               f"root@{self.switch_host}:{remote}"],
+        proc = subprocess.run(scp_cmd(self.switch_host, str(local), remote,
+                                      options=["-O", *SSH_OPTS]),
                               capture_output=True, text=True, timeout=300)
         if proc.returncode != 0:
             raise BenchError(f"switch file push failed: {proc.stderr[-200:]}")
