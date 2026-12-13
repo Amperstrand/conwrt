@@ -10,13 +10,14 @@
 # No OpenWrt SDK needed — pure Python, arch-independent.
 #
 set -e
+umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUTPUT_DIR="${1:-}"
 
 # ── Version from git ─────────────────────────────────────────────────
-if [ -d "$ROOT/.git" ]; then
+if [ -e "$ROOT/.git" ]; then
     COMMIT_HEIGHT="$(git -C "$ROOT" rev-list --count HEAD)"
     SHORT_HASH="$(git -C "$ROOT" rev-parse --short HEAD)"
     VERSION="0.0.0-alpha.${COMMIT_HEIGHT}+${SHORT_HASH}"
@@ -53,9 +54,80 @@ mkdir -p "$DATA_DIR/etc/conwrt/models"
 mkdir -p "$CTRL_DIR"
 
 # ── Install Python files ─────────────────────────────────────────────
-# Core scripts (top-level .py files in scripts/)
-for f in "$SCRIPT_DIR"/*.py; do
-    [ -f "$f" ] && cp "$f" "$DATA_DIR/usr/share/conwrt/"
+# Explicit allowlist of top-level scripts/*.py shipped to routers (#1038, #1023).
+# Default is NOT shipped: new host-only tools stay off routers unless added here.
+# Keep sorted; tests/test_build_ipk.py parses this list and enforces the import
+# closure (static imports + importlib.import_module) of shipped packages.
+#
+# Why each module ships:
+#   auto_detect.py         — conwrt/cmd_detect.py (pulls lldp, model_match,
+#                            platform_utils, probe_utils, router_classify, router_display)
+#   bench_consistency.py   — bench_doctor.py (imported unconditionally by conwrt/cli.py)
+#   bench_discover.py      — conwrt/discover.py (imported unconditionally by conwrt/cli.py)
+#   bench_doctor.py        — conwrt/cli.py top-level import and conwrt/__init__.py
+#   config.py              — conwrt/*, profile/*, firmware-manager.py, bench_doctor.py
+#   conwrt.py              — 155B shim referenced by conwrt/cmd_watch.py and router_display.py
+#   firmware-manager.py    — importlib.import_module("firmware-manager") in conwrt/firmware.py
+#   fleet_secrets.py       — use_cases/fleet_identity.py
+#   inventory.py           — conwrt/device_inventory.py, conwrt/postflash.py
+#   lldp.py                — auto_detect.py, model_match.py
+#   mac_hash.py            — conwrt/postflash.py, fleet_secrets.py
+#   model_loader.py        — conwrt/*, flash/*, profile/*, firmware-manager.py, ...
+#   model_match.py         — conwrt/cmd_watch.py, auto_detect.py, router_classify/display
+#   nostr_fetch.py         — use_cases/tollgate.py
+#   oui.py                 — router-probe.py
+#   platform_utils.py      — conwrt/*, flash/*, auto_detect.py, probe_utils.py
+#   probe_utils.py         — auto_detect.py, router-probe.py
+#   router-fingerprint.py  — importlib.import_module("router-fingerprint") in conwrt/*
+#   router-probe.py        — importlib.import_module("router-probe") in conwrt/cmd_probe.py
+#   router_classify.py     — auto_detect.py
+#   router_display.py      — auto_detect.py
+#   rust_migration.py      — conwrt/cmd_info.py, router-probe.py
+#   serial_transport.py    — flash/serial_monitor.py (and tolerant in conwrt/*)
+#   shell_safe.py          — profile/*, use_cases/*
+#   ssh_utils.py           — conwrt/*, flash/*, profile/*, use_cases/*, auto_detect.py, ...
+#   sticker_creds.py       — conwrt/postflash.py
+#   tftp-server.py         — subprocess in conwrt/infrastructure.py (TFTPServerManager)
+#   ubus_utils.py          — profile/apply.py
+#   zycast.py              — conwrt/handlers_zycast.py
+RUNTIME_TOP_SCRIPTS="
+auto_detect.py
+bench_consistency.py
+bench_discover.py
+bench_doctor.py
+config.py
+conwrt.py
+firmware-manager.py
+fleet_secrets.py
+inventory.py
+lldp.py
+mac_hash.py
+model_loader.py
+model_match.py
+nostr_fetch.py
+oui.py
+platform_utils.py
+probe_utils.py
+router-fingerprint.py
+router-probe.py
+router_classify.py
+router_display.py
+rust_migration.py
+serial_transport.py
+shell_safe.py
+ssh_utils.py
+sticker_creds.py
+tftp-server.py
+ubus_utils.py
+zycast.py
+"
+
+for f in $RUNTIME_TOP_SCRIPTS; do
+    if [ ! -f "$SCRIPT_DIR/$f" ]; then
+        echo "ERROR: allowlisted runtime script missing: $SCRIPT_DIR/$f" >&2
+        exit 1
+    fi
+    cp "$SCRIPT_DIR/$f" "$DATA_DIR/usr/share/conwrt/$f"
 done
 
 # conwrt package (scripts/conwrt/ → /usr/share/conwrt/conwrt/)
@@ -95,31 +167,21 @@ exec python3 -m conwrt "$@"
 WRAPPER
 chmod 755 "$DATA_DIR/usr/bin/conwrt"
 
-# ── Strip files not needed on router ─────────────────────────────────
-# Remove dev/test/helper scripts that aren't core runtime
-# (zycast_wire_check.py: host-only netns proof — needs sudo/tcpdump/qemu,
-#  erx_device_schedule.py: drives a router over ssh from the host — zoneinfo,
-#  systemd timer; meaningless on a router.
-#  erx_dhcp_guard.py and dev_session_ledger.py: operator tooling (#1038) —
-#  the guard ssh's into the ERX from the host, the ledger is
-#  scripts/dev-session.sh's helper. Nothing under scripts/ imports either.)
-for skip in validate_models.py generate_matrix.py dlink_sge_sign.py \
-            gs1920-repack-firmware.py gs1920-validate-zynos-openwrt.py \
-            extreme_ap391x_analyze.py configure-stock-switch.py \
-            zycast_wire_check.py erx_device_schedule.py \
-            erx_dhcp_guard.py dev_session_ledger.py; do  # host-only, meaningless on a router
-    rm -f "$DATA_DIR/usr/share/conwrt/$skip"
-done
-# conwrt/ package modules that are host-only. asu_preview.py previews an
+# ── Strip host-only package modules ──────────────────────────────────
+# Top-level scripts/*.py are opt-in via RUNTIME_TOP_SCRIPTS above.
+# conwrt/ package modules that are host-only: asu_preview.py previews an
 # ASU request for the operator's workstation; cli.py imports it tolerantly,
 # so the router CLI still builds its parser without it.
-for skip in asu_preview.py; do
-    rm -f "$DATA_DIR/usr/share/conwrt/conwrt/$skip"
-done
+rm -f "$DATA_DIR/usr/share/conwrt/conwrt/asu_preview.py"
 
 # ── Control file ─────────────────────────────────────────────────────
 # opkg dependencies — matches openwrt-requirements.txt
 DEPENDS="python3-base, python3-light, python3-codecs, python3-ctypes, python3-email, python3-fcntl, python3-json, python3-logging, python3-openssl, python3-struct, python3-urllib, curl"
+
+# Deterministic Installed-Size in KiB from exact file byte totals (unlike
+# du -sk, independent of filesystem block size or directory allocation).
+INSTALLED_BYTES="$(find "$DATA_DIR" -type f -exec cat {} + | wc -c | tr -d ' ')"
+INSTALLED_SIZE=$(( (INSTALLED_BYTES + 1023) / 1024 ))
 
 cat > "$CTRL_DIR/control" << EOF
 Package: ${PKG_NAME}
@@ -129,7 +191,7 @@ Source: https://github.com/Amperstrand/conwrt
 Section: net
 Priority: optional
 Architecture: all
-Installed-Size: $(du -sk "$DATA_DIR" | cut -f1)
+Installed-Size: ${INSTALLED_SIZE}
 Maintainer: Amperstrand <conwrt@amperstrand.no>
 Description: OpenWrt router flashing, profiling, and device discovery.
  Runs on macOS and OpenWrt. Pure Python, no native compilation.
@@ -147,22 +209,46 @@ POSTINST
 chmod 755 "$CTRL_DIR/postinst"
 
 # ── Build ipk ────────────────────────────────────────────────────────
+# Normalize permissions so umask differences do not perturb tar headers.
+chmod 755 "$DATA_DIR" "$CTRL_DIR"
+chmod -R a+rX,go-w "$DATA_DIR" "$CTRL_DIR"
+
+USE_GNU_TAR=0
+if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+    USE_GNU_TAR=1
+fi
+
+tar_dir() {
+    if [ "$USE_GNU_TAR" -eq 1 ]; then
+        LC_ALL=C tar --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - -C "$1" .
+    else
+        LC_ALL=C tar -cf - -C "$1" .
+    fi
+}
+
+AR_FLAGS="rcs"
+if ar --version 2>/dev/null | grep -q 'GNU ar'; then
+    AR_FLAGS="rcD"
+fi
+
 echo "2.0" > "$STAGING/debian-binary"
 
 # control.tar.gz
-(cd "$STAGING" && tar cf - -C "$CTRL_DIR" . | gzip -9n > control.tar.gz)
+(cd "$STAGING" && tar_dir "$CTRL_DIR" | gzip -9n > control.tar.gz)
 
 # data.tar.gz
-(cd "$STAGING" && tar cf - -C "$DATA_DIR" . | gzip -9n > data.tar.gz)
+(cd "$STAGING" && tar_dir "$DATA_DIR" | gzip -9n > data.tar.gz)
 
 # Assemble ipk (ar archive)
 IPK_PATH="$OUTPUT_DIR/$IPK_FILENAME"
 mkdir -p "$OUTPUT_DIR"
 IPK_ABS="$(cd "$OUTPUT_DIR" && pwd)/$IPK_FILENAME"
-(cd "$STAGING" && ar rcs "$IPK_ABS" debian-binary control.tar.gz data.tar.gz)
+rm -f "$IPK_ABS"
+(cd "$STAGING" && ar "$AR_FLAGS" "$IPK_ABS" debian-binary control.tar.gz data.tar.gz)
 
 # ── Summary ──────────────────────────────────────────────────────────
-SIZE=$(du -sk "$IPK_PATH" | cut -f1)
+SIZE_BYTES="$(wc -c < "$IPK_PATH" | tr -d ' ')"
+SIZE=$(( (SIZE_BYTES + 1023) / 1024 ))
 FILE_COUNT=$(find "$DATA_DIR" -type f | wc -l | tr -d ' ')
 echo ""
 echo "==> Built: $IPK_PATH"
