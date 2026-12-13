@@ -10,11 +10,15 @@ Pinned classes:
 
 1. READ-ONLY BY CONSTRUCTION. Without ``--probe`` the script sends nothing:
    the stubs record every call, and the call set is exactly the read calls.
-   With ``--probe`` the ping and the lookup appear, and they are the only
-   additions. Nothing is written anywhere. The ping goes to a public address,
-   not to the gateway: on the unit's network the gateway and the resolver
-   answer no ping while everything else passes (read 2026-12-05 — the first
-   ``--probe`` run on the unit said "nothing passes" while a name resolved).
+   With ``--probe`` the ping, the lookup and one read of the kernel's way to
+   the resolver appear, and they are the only additions. Nothing is written
+   anywhere. The ping goes to a public address, not to the gateway: on the
+   unit's network the gateway and the resolver answer no ping while
+   everything else passes (read 2026-12-05 — the first ``--probe`` run on the
+   unit said "nothing passes" while a name resolved). Only the ping is bound
+   to the device, so only the ping is the line's verdict: the lookup follows
+   the kernel's preferred default, and a resolver that answers is never the
+   line carrying traffic (conwrt#1097).
 2. THE OUTPUT IS PASTEABLE. The fake unit's status carries unique fake
    identifiers (IMEI, IMSI, ICCID, EID) and addresses. None may reach the
    default output; ``--full`` is the positive control that they are there to
@@ -92,6 +96,7 @@ IDS = {
     "ipv4": "10.77.0.17",
     "gateway": "10.77.0.18",
     "dns": "172.30.9.9",
+    "sta_gateway": "10.77.0.19",
 }
 # The fake unit's clock: the `date` stub answers it, so the clock lines are
 # arithmetic on known inputs and not on how long a run took.
@@ -241,6 +246,12 @@ cat >/dev/null
 echo "ip $*" >> "$STUB_DIR/calls"
 if [ "$1 $2 $3 $4 $5" = "-4 -o addr show dev" ]; then
   cat "$STUB_DIR/addr-$6.txt" 2>/dev/null
+fi
+if [ "$1 $2 $3" = "-4 route get" ]; then
+  # The kernel's way to an address that is not this unit's own: its preferred
+  # default, the first line; nothing when it has none.
+  line="$(head -n 1 "$STUB_DIR/route-default.txt" 2>/dev/null)"
+  [ -n "$line" ] && printf '%s %s\\n' "$4" "${line#default }"
 fi
 if [ "$*" = "-4 route show default" ]; then
   cat "$STUB_DIR/route-default.txt" 2>/dev/null
@@ -611,20 +622,34 @@ def test_probe_is_the_only_thing_that_adds_traffic(unit):
     assert one_line(r, "PASS", "replies") == "probe: 3 of 3 replies from <addr> through wwand0"
     assert one_line(r, "PASS", "resolves") == "probe: example.com resolves through the line's resolver"
     added = set(unit.calls()) - without
-    assert added == {"ping -c 3 -W 2 -I wwand0 9.9.9.9", "nslookup example.com 172.30.9.9"}, added
+    assert added == {"ping -c 3 -W 2 -I wwand0 9.9.9.9", "nslookup example.com 172.30.9.9", "ip -4 route get 172.30.9.9"}, added
+    # The kernel sends the lookup through the line here, so nothing is said about the way.
+    assert [line for line in lines_of(r, "NOTE") if line.startswith("probe:")] == []
 
 
 def test_probe_reports_what_did_not_pass(unit):
-    # A ping lost while names resolve is a warning: some networks answer no ping at all.
-    unit.stubs.joinpath("ping-lost").write_text("1\n")
-    r = unit.run("--probe")
-    assert r.returncode == 3, r.stdout
-    assert one_line(r, "WARN", "probe") == (
-        "probe: 2 of 3 replies from <addr> through wwand0, and names resolve: some networks answer no ping — "
-        "the line carries traffic (the resolver answered)"
-    )
-    # Nothing resolves and nothing answers: the context is up and nothing passes.
+    # A ping lost is a warning on its own: a reply came back through the device, so the line carries traffic.
+    for lost, got in ((1, 2), (2, 1)):
+        unit.stubs.joinpath("ping-lost").write_text(f"{lost}\n")
+        r = unit.run("--probe")
+        assert r.returncode == 3, r.stdout
+        assert one_line(r, "WARN", "probe") == (
+            f"probe: {got} of 3 replies from <addr> through wwand0: the line carries traffic (a reply came back through the device), "
+            f"but {lost} of 3 pings drew no reply"
+        )
+    # Nothing answers while names resolve: the ping is bound to the device, so its silence is the line's verdict.
+    # The resolver answered, but its lookup goes the kernel's way: that is not the line's traffic (conwrt#1097).
     unit.stubs.joinpath("ping-lost").write_text("3\n")
+    r = unit.run("--probe")
+    assert r.returncode == 1, r.stdout
+    assert lines_of(r, "FAIL") == [
+        "probe: 0 of 3 replies from <addr> through wwand0 — no reply came back through the device. "
+        "The ping is bound to the device, so this is the line's verdict whatever the resolver answered (conwrt#1097). "
+        "ICMP may be blocked on this network: a TCP test bound to wwand0 as a device, not to its address, is the next rung"
+    ]
+    assert one_line(r, "PASS", "resolves") == "probe: example.com resolves through the line's resolver"
+    assert "the line carries traffic" not in r.stdout
+    # Nothing resolves and nothing answers: the context is up and nothing passes.
     unit.stubs.joinpath("dns-fail").touch()
     r = unit.run("--probe")
     assert r.returncode == 1, r.stdout
@@ -634,6 +659,49 @@ def test_probe_reports_what_did_not_pass(unit):
     )
     assert one_line(r, "FAIL", "does not resolve") == "probe: example.com does not resolve through the line's resolver"
     assert len(lines_of(r, "FAIL")) == 2, r.stdout
+    # A lost ping is the same warning whether names resolve or not: the lookup weighs on the ping either way.
+    unit.stubs.joinpath("ping-lost").write_text("1\n")
+    r = unit.run("--probe")
+    assert r.returncode == 1, r.stdout
+    assert one_line(r, "WARN", "probe").startswith("probe: 2 of 3 replies from <addr> through wwand0: the line carries traffic")
+    assert lines_of(r, "FAIL") == ["probe: example.com does not resolve through the line's resolver"]
+
+
+def test_a_resolver_that_answers_the_wrong_way_is_not_the_line_carrying_traffic(unit):
+    """conwrt#1097: two defaults, the other one preferred, and the line itself passes nothing.
+
+    The lookup is put to the line's own resolver but routed by the kernel's
+    preferred default, so it answers while the device-bound ping gets nothing.
+    The answer is reported as names resolving from this unit, with the way the
+    kernel says the lookup went, and the ping alone is the line's verdict.
+    """
+    unit.stubs.joinpath("route-default.txt").write_text(
+        f"default via {IDS['sta_gateway']} dev phy0-sta0 proto static metric 20\n"
+        "default dev wwand0 proto static scope link metric 30\n"
+    )
+    unit.stubs.joinpath("ping-lost").write_text("3\n")
+    r = unit.run("--probe")
+    assert r.returncode == 1, r.stdout
+    assert one_line(r, "PASS", "default route") == "route: a default route goes through wwand0"
+    assert one_line(r, "PASS", "resolves") == "probe: example.com resolves through the line's resolver"
+    assert one_line(r, "NOTE", "the lookup to the resolver") == (
+        "probe: the lookup to the resolver goes through phy0-sta0, the kernel's preferred way, not through wwand0: "
+        "the line about names is about this unit, not about the line"
+    )
+    assert lines_of(r, "FAIL") == [
+        "probe: 0 of 3 replies from <addr> through wwand0 — no reply came back through the device. "
+        "The ping is bound to the device, so this is the line's verdict whatever the resolver answered (conwrt#1097). "
+        "ICMP may be blocked on this network: a TCP test bound to wwand0 as a device, not to its address, is the next rung"
+    ]
+    assert "the line carries traffic" not in r.stdout
+    assert IDS["sta_gateway"] not in r.stdout + r.stderr
+    # When the kernel cannot say which way the lookup goes, nothing is said about the way: it would be a guess.
+    unit.stubs.joinpath("route-default.txt").write_text("")
+    unit.stubs.joinpath("ping-lost").unlink()
+    r = unit.run("--probe")
+    assert "ip -4 route get 172.30.9.9" in unit.calls()
+    assert one_line(r, "PASS", "resolves") == "probe: example.com resolves through the line's resolver"
+    assert [line for line in lines_of(r, "NOTE") if line.startswith("probe:")] == []
 
 
 def test_a_gateway_that_answers_no_ping_is_no_finding(unit):
