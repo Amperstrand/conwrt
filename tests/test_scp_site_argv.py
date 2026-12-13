@@ -14,9 +14,8 @@ a run is stopped right after its scp where what follows needs a unit.
 
 Not pinned here: ``bench_session.switch_put`` (``tests/test_bench_session.py``,
 ``test_switch_put_sends_exact_scp_argv``), the two overlay uploads and the
-EdgeOS stage-2 check in their own test modules (full argv, same reason), the
-ssl and tollgate uploads (``test_ssl_hostside``, ``test_tollgate_resolve``),
-and ``scripts/conwrt/cmd_esim_bundle.py`` (the owner's eSIM lane, #1099).
+EdgeOS stage-2 check in their own test modules (full argv, same reason), and
+the ssl and tollgate uploads (``test_ssl_hostside``, ``test_tollgate_resolve``).
 """
 from __future__ import annotations
 
@@ -34,6 +33,7 @@ from unittest.mock import MagicMock
 import pytest
 
 UNIT = "192.0.2.10"
+V6 = "fe80::7ac5:7dff:fe13:919c%enp2s0.999"
 KEY = "/tmp/unit-key"
 # What scp_cmd puts between "scp" and the operands when nothing is overridden.
 STD = ["-O", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
@@ -316,6 +316,28 @@ def test_nor_recovery_names_the_unit_in_the_firmware_upload(monkeypatch):
     assert rec.scps == [["scp", "-O", "-o", "StrictHostKeyChecking=no",
                          "-o", "UserKnownHostsFile=/dev/null", "-o", "BatchMode=yes",
                          "-i", KEY, "/tmp/nor-firmware.bin", f"root@{UNIT}:/tmp/nor-firmware.bin"]]
+
+
+# ------------------------------------------------------------------ eSIM bundle
+
+
+@pytest.mark.parametrize(
+    "address, target",
+    [
+        (UNIT, f"root@{UNIT}"),
+        (V6, f"root@[{V6}]"),
+    ],
+)
+def test_esim_bundle_names_the_unit(monkeypatch, address, target):
+    from conwrt import cmd_esim_bundle
+
+    rec = _Recorder(stop_after_scp=True)
+    monkeypatch.setattr(cmd_esim_bundle.subprocess, "run", rec)
+    with pytest.raises(_Stopped):
+        cmd_esim_bundle._scp_and_install(address, "/bundles/lpac-bundle.tar.gz")
+    assert rec.scps == [["scp", "-O", "-o", "StrictHostKeyChecking=no",
+                         "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=10",
+                         "/bundles/lpac-bundle.tar.gz", f"{target}:/tmp/lpac-bundle.tar.gz"]]
 
 
 # -------------------------------------------------------------------- bench

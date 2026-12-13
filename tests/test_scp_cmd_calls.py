@@ -18,8 +18,7 @@ nothing had put there. These tests hold the whole class:
    module's top level is followed;
 3. no module under ``scripts/`` writes ``"scp"`` or ``"sftp"`` itself: every
    list, tuple or set literal, and every ``append``/``insert``, is flagged
-   unless it is the helper's one statement or the one reviewed
-   ``ALLOWED_RAW_SCP`` statement, compared whole and by count;
+   unless it is the helper's one statement (``ALLOWED_RAW_SCP`` is empty);
 4. neither path handed to ``scp_cmd`` is written like an operand;
 5. every line of a tracked shell script that says ``scp`` outside a comment
    is in the reviewed ``SHELL_SCP_LINES``, as ``(path, text)``. A new line,
@@ -42,8 +41,9 @@ what still gets through:
 - a name bound to ``"scp"`` outside a list (``TOOL = "scp"``; ``{"cmd":
   "scp"}``), the word assembled (``"s" + "cp"``), a shell command in a
   string (``shell=True``, ``os.system``, ``shlex.split``), a Python file
-  without a ``.py`` name. The allowed statement keeps its text wherever it
-  is moved or wrapped. A file that is really called ``scp`` or ``sftp`` is
+  without a ``.py`` name. Any statement listed in ``ALLOWED_RAW_SCP`` keeps
+  its text wherever it is moved or wrapped. A file that is really called
+  ``scp`` or ``sftp`` is
   flagged like the command, and has to be listed with a word why;
 - a path built as an operand by interpolation alone (``f"{operand}"``),
   concatenation, ``%``, ``.format()``, ``str()`` or ``Path()``, or through
@@ -82,14 +82,15 @@ UNIT = "192.0.2.10"
 V6 = "fe80::7ac5:7dff:fe13:919c%enp2s0.999"
 # The one statement under scripts/ that may write "scp": the helper's own.
 THE_SCP_LINE = 'return [*prefix, "scp", *options, *([operand, *here] if from_remote else [*here, operand])]'
-# The owner's eSIM lane has open work in this file; its one raw site stays
-# until that lane converts it (conwrt#1099). It is listed as the whole
-# statement, once: a second copy, or any other line of it changed, is red.
-ALLOWED_RAW_SCP = {
-    ("conwrt/cmd_esim_bundle.py",
-     'scp = subprocess.run( ["scp", "-O", *_SSH_OPTS, artifact, f"{scp_target}:/tmp/{remote_name}"], '
-     "capture_output=True, text=True, timeout=timeout, check=False)"),
-}
+# Every Python site under scripts/ goes through ssh_utils.scp_cmd (conwrt#1099).
+ALLOWED_RAW_SCP: set[tuple[str, str]] = set()
+# Statement used only by TestRule3ScpIsWrittenOnce's self-test of whole-statement
+# and count matching when an allowlist entry is present.
+_EXAMPLE_ALLOWED_RAW_SCP = (
+    "x.py",
+    'scp = subprocess.run( ["scp", "-O", *_SSH_OPTS, artifact, f"{scp_target}:/tmp/{remote_name}"], '
+    "capture_output=True, text=True, timeout=timeout, check=False)",
+)
 SHELL_SCP_LINES = {
     ("conwrt-flash.sh",
      "run scp -O \"${SSH_OPTS[@]}\" \"$FIRMWARE\" \"$SSH_USER@$ROUTER_IP:$REMOTE_IPK\""),
@@ -702,26 +703,27 @@ class TestRule3ScpIsWrittenOnce:
             "capture_output=True, check=False)",
         )]
 
-    def test_the_helper_holds_the_one_line_and_the_allowlist_holds_the_rest(self):
+    def test_only_the_helper_writes_scp(self):
         seen = _scan_python()
         assert Counter(text for where, text in seen.raw if where == HELPER) == Counter({THE_SCP_LINE: 1})
+        assert ALLOWED_RAW_SCP == set(), "no raw scp site under scripts/ should remain allowlisted"
         rest = Counter((where, text) for where, text in seen.raw if where != HELPER)
-        assert rest == Counter(ALLOWED_RAW_SCP), (
-            f"scp written by hand: new {sorted((rest - Counter(ALLOWED_RAW_SCP)).elements())}, "
-            f"gone {sorted((Counter(ALLOWED_RAW_SCP) - rest).elements())} - build the command with "
-            "ssh_utils.scp_cmd(ip, local, remote, ...), or read the statement and list it here"
+        assert rest == Counter(), (
+            f"scp written by hand under scripts/: {sorted(rest.elements())} - "
+            "build the command with ssh_utils.scp_cmd(ip, local, remote, ...)"
         )
 
     def test_a_copy_of_the_allowed_statement_is_a_second_site_and_is_still_red(self):
-        where, allowed = next(iter(ALLOWED_RAW_SCP))
-        # The control: the real statement, alone, is the one allowed site.
-        assert Counter(_python_from(allowed + "\n", where).raw) == Counter(ALLOWED_RAW_SCP)
+        where, allowed = _EXAMPLE_ALLOWED_RAW_SCP
+        allowlist = Counter({_EXAMPLE_ALLOWED_RAW_SCP: 1})
+        # The control: the allowed statement, alone, is the one allowed site.
+        assert Counter(_python_from(allowed + "\n", where).raw) == allowlist
         # Word for word twice is two sites, not one.
-        assert Counter(_python_from(allowed + "\n" + allowed + "\n", where).raw) != Counter(ALLOWED_RAW_SCP)
+        assert Counter(_python_from(allowed + "\n" + allowed + "\n", where).raw) != allowlist
         # The same first line, another destination on the second.
         edited = allowed.replace('f"{scp_target}:/tmp/{remote_name}"', '"/tmp/elsewhere"')
         assert edited != allowed
-        assert Counter(_python_from(edited + "\n", where).raw) != Counter(ALLOWED_RAW_SCP)
+        assert Counter(_python_from(edited + "\n", where).raw) != allowlist
 
 
 class TestRule4PathsArePaths:
