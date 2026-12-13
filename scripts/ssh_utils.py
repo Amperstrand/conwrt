@@ -119,17 +119,40 @@ def check_ssh(ip: str, connect_timeout: int = 3, sentinel: str = "SSH_OK") -> bo
         return False
 
 
+def _read_boot_state(device_ip: str, install_processes: Sequence[str] = ()) -> tuple[str, bool | None]:
+    """The boot id at *device_ip* and whether one of *install_processes* still
+    runs there, read over ONE SSH invocation.
+
+    Returns ``(boot_id, running)``. ``boot_id`` is "" when it cannot be read.
+    ``running`` is None when the process list cannot be read or no process
+    was named: no evidence either way.
+    """
+    command = "cat /proc/sys/kernel/random/boot_id"
+    if install_processes:
+        # Each process is looked for as a whole word, written `[s]ysupgrade`
+        # so that the shell running this very command does not match itself.
+        patterns = " ".join(f"-e '[{name[0]}]{name[1:]}'" for name in install_processes)
+        command += (
+            '; if P=$(ps w 2>/dev/null || ps 2>/dev/null) && [ -n "$P" ]; '
+            'then echo "$P" | grep -w -q ' + patterns + '; echo "INSTALL=$?"; '
+            'else echo "INSTALL=unknown"; fi'
+        )
+    try:
+        r = run_ssh(device_ip, command, connect_timeout=3, timeout=8)
+    except (subprocess.SubprocessError, OSError):
+        return "", None
+    if r.returncode != 0:
+        return "", None
+    lines = (r.stdout or "").splitlines()
+    boot_id = lines[0].strip() if lines and not lines[0].startswith("INSTALL=") else ""
+    verdict = next((line for line in lines if line.startswith("INSTALL=")), "")
+    return boot_id, {"INSTALL=0": True, "INSTALL=1": False}.get(verdict)
+
+
 def _read_boot_id(device_ip: str) -> str:
     """Boot id of the system running at *device_ip*; "" when it cannot be read.
 
     Reaches the unit the way ``check_ssh`` does (same options, no key), so
     a unit that answers the reachability probe answers this one too.
     """
-    try:
-        r = run_ssh(device_ip, "cat /proc/sys/kernel/random/boot_id",
-                    connect_timeout=3, timeout=8)
-    except (subprocess.SubprocessError, OSError):
-        return ""
-    if r.returncode != 0:
-        return ""
-    return (r.stdout or "").strip()
+    return _read_boot_state(device_ip)[0]

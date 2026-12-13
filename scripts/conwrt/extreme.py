@@ -709,7 +709,8 @@ def _handle_extreme_sysupgrade_flashing(ctx: RecoveryContext, event_queue: queue
 
     The flash reboots the initramfs that is answering on SSH right now, so
     the boot it is started from is recorded first: OPENWRT_BOOTING then
-    waits for a boot other than that one (#1080).
+    waits for a boot other than that one (#1080). ``sysupgrade`` is the
+    process the flash leaves on the unit while it runs.
     """
     remote_name = os.path.basename(ctx.image_path)
     remote_path = f"/tmp/{remote_name}"
@@ -751,7 +752,7 @@ def _handle_extreme_sysupgrade_flashing(ctx: RecoveryContext, event_queue: queue
         log("Running sysupgrade -n from OpenWrt initramfs...")
         cmd = f"sysupgrade -n {shlex.quote(remote_path)}"
 
-    _note_boot_id_before_flash(ctx, ctx.profile.openwrt_ip)
+    _note_boot_id_before_flash(ctx, ctx.profile.openwrt_ip, ("sysupgrade",))
     try:
         result = _extreme_openwrt_ssh(ctx, cmd, timeout=60)
         combined = (result.stdout or "") + (result.stderr or "")
