@@ -169,10 +169,13 @@ chmod 755 "$DATA_DIR/usr/bin/conwrt"
 
 # ── Strip host-only package modules ──────────────────────────────────
 # Top-level scripts/*.py are opt-in via RUNTIME_TOP_SCRIPTS above.
-# conwrt/ package modules that are host-only: asu_preview.py previews an
-# ASU request for the operator's workstation; cli.py imports it tolerantly,
-# so the router CLI still builds its parser without it.
-rm -f "$DATA_DIR/usr/share/conwrt/conwrt/asu_preview.py"
+# conwrt/ package modules that are host-only:
+# - asu_preview.py previews an ASU request for the operator's workstation;
+# - cmd_flow.py generates and runs host-side deployment flows against a unit
+#   (scripts/flows/ is not shipped).
+# cli.py registers both tolerantly, so the router CLI builds without them.
+rm -f "$DATA_DIR/usr/share/conwrt/conwrt/asu_preview.py" \
+      "$DATA_DIR/usr/share/conwrt/conwrt/cmd_flow.py"
 
 # ── Control file ─────────────────────────────────────────────────────
 # opkg dependencies — matches openwrt-requirements.txt

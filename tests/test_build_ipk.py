@@ -21,7 +21,7 @@ BUILD_SCRIPT = SCRIPTS_DIR / "build_ipk.sh"
 
 IPK_SIZE_BUDGET_KB = 600
 SHIPPED_PACKAGES = ("conwrt", "flash", "profile", "use_cases", "lib")
-HOST_ONLY_CONWRT_MODULES = frozenset({"asu_preview.py"})
+HOST_ONLY_CONWRT_MODULES = frozenset({"asu_preview.py", "cmd_flow.py"})
 
 
 def _build_ipk(output_dir: str) -> str:
@@ -289,11 +289,15 @@ class TestBuildIpk(unittest.TestCase):
 
     def test_data_excludes_host_only_conwrt_modules(self) -> None:
         # asu_preview.py previews an ASU request from the operator's
-        # workstation and broke the size gate; the CLI imports it tolerantly.
+        # workstation; cmd_flow.py generates and runs host-side flows
+        # (scripts/flows/ is not shipped). The CLI registers both tolerantly.
         ipk_path = _build_ipk(self.output_dir)
         _extract_ipk(ipk_path, self.extract_dir)
-        pkg = os.path.join(self.extract_dir, "data", "usr", "share", "conwrt", "conwrt")
-        self.assertFalse(os.path.exists(os.path.join(pkg, "asu_preview.py")))
+        share = os.path.join(self.extract_dir, "data", "usr", "share", "conwrt")
+        pkg = os.path.join(share, "conwrt")
+        for excluded in sorted(HOST_ONLY_CONWRT_MODULES):
+            self.assertFalse(os.path.exists(os.path.join(pkg, excluded)), excluded)
+        self.assertFalse(os.path.exists(os.path.join(share, "flows")))
         for kept in ("firmware.py", "cli.py", "flash_dispatcher.py"):
             self.assertTrue(os.path.exists(os.path.join(pkg, kept)), kept)
 
@@ -319,6 +323,17 @@ class TestBuildIpk(unittest.TestCase):
         for subcmd in ("flash", "configure", "profile", "discover", "bench-doctor"):
             self.assertIn(subcmd, help_res.stdout)
         self.assertNotIn("asu-preview", help_res.stdout)
+        self.assertNotRegex(help_res.stdout, r"(?m)^\s+flow\b")
+        self.assertNotRegex(help_res.stdout, r"\{[^}]*\bflow\b[^}]*\}")
+
+        flow_res = subprocess.run(
+            [sys.executable, "-m", "conwrt", "flow", "list"],
+            cwd=self.extract_dir, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(flow_res.returncode, 2, flow_res.stderr)
+        self.assertIn("invalid choice: 'flow'", flow_res.stderr)
+        self.assertNotIn("Traceback", flow_res.stderr)
+        self.assertNotIn("ModuleNotFoundError", flow_res.stderr)
 
         ver_res = subprocess.run(
             [sys.executable, "-m", "conwrt", "--version"],
@@ -353,6 +368,46 @@ class TestBuildIpk(unittest.TestCase):
             cwd=self.extract_dir, env=env, capture_output=True, text=True,
         )
         self.assertEqual(imp_res.returncode, 0, imp_res.stderr)
+
+    def test_extracted_ipk_all_packed_modules_importable(self) -> None:
+        """Every .py module shipped inside usr/share/conwrt must import cleanly
+        from the extracted ipk alone, with cwd outside the repo (#1196)."""
+        ipk_path = _build_ipk(self.output_dir)
+        _extract_ipk(ipk_path, self.extract_dir)
+        share = os.path.join(self.extract_dir, "data", "usr", "share", "conwrt")
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": share,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "CONWRT_RUST_MIGRATION_DELAY": "0",
+        }
+        walk_probe = (
+            "import importlib, pathlib, sys\n"
+            "share = pathlib.Path(sys.argv[1])\n"
+            "modules = []\n"
+            "for py in sorted(share.rglob('*.py')):\n"
+            "    rel = py.relative_to(share)\n"
+            "    if rel.name == '__main__.py':\n"
+            "        continue\n"
+            "    if rel.as_posix() == 'conwrt.py':\n"
+            "        continue\n"
+            "    if rel.name == '__init__.py':\n"
+            "        mod = '.'.join(rel.parts[:-1])\n"
+            "    else:\n"
+            "        mod = '.'.join(rel.with_suffix('').parts)\n"
+            "    if mod:\n"
+            "        modules.append(mod)\n"
+            "assert modules, 'no packed modules discovered'\n"
+            "for mod in modules:\n"
+            "    importlib.import_module(mod)\n"
+            "print(f'IMPORTED {len(modules)}')\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", walk_probe, share],
+            cwd=self.extract_dir, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("IMPORTED ", res.stdout)
 
     def test_extracted_ipk_list_finds_packed_models(self) -> None:
         """conwrt list from the extracted ipk must find the packed models in etc/conwrt/models."""
