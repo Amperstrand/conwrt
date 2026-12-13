@@ -52,7 +52,11 @@ pub enum ZycastCommand {
         image_type: String,
         /// The image file to flash
         path: PathBuf,
-        /// Outgoing interface (unicast IPv4 of the interface)
+        /// Outgoing interface: a unicast IPv4 address of the interface (for
+        /// example `192.168.1.4`). Required for a real send — an unset
+        /// interface would stream the multicast out the OS default route
+        /// toward unintended listeners (fail closed, like the legacy
+        /// `conwrt zycast -i`). Optional for `--dry-run`.
         #[arg(long)]
         interface: Option<Ipv4Addr>,
         /// Inter-packet delay in milliseconds (default: profile)
@@ -65,10 +69,16 @@ pub enum ZycastCommand {
         /// 0 = ephemeral port (mutex via lock file only)
         #[arg(long, default_value_t = 5634)]
         source_port: u16,
-        /// Stop after N loops instead of looping forever (lab use; a
-        /// receiver that powers on late or loses packets may not complete)
+        /// Stop after N loops instead of the bounded default of 15. A
+        /// receiver that powers on late or loses packets may not complete
+        /// within too few loops.
         #[arg(long)]
         loops: Option<u32>,
+        /// Loop until stopped with Ctrl-C (conflicts with `--loops`).
+        /// conwrt policy: never the default — the bootloader listens on
+        /// EVERY boot, so an unbounded sender is a reflash loop.
+        #[arg(long)]
+        forever: bool,
         /// Dry run: evaluate all gates and report, send nothing
         #[arg(long)]
         dry_run: bool,
@@ -102,6 +112,10 @@ pub enum ZycastCommand {
         /// Write the JSON report to a file
         #[arg(long)]
         report: Option<PathBuf>,
+        /// Override flags (see `send`). A simulation sends no packets, so
+        /// `--allow-unverified` is the way to rehearse a `derived` model.
+        #[command(flatten)]
+        overrides: OverrideArgs,
     },
     /// Passively listen on the flashing port for diagnostics (sends nothing)
     Observe {
@@ -207,8 +221,8 @@ fn print_plan_summary(plan: &conwrt_zycast::zycast::SendPlan) {
     println!(
         "  loops         : {}",
         match plan.loops {
-            LoopPolicy::Infinite => "infinite (Ctrl-C to stop; hardware-proven)".to_string(),
-            LoopPolicy::Fixed(n) => format!("{}", n),
+            LoopPolicy::Infinite => "infinite (--forever; Ctrl-C to stop)".to_string(),
+            LoopPolicy::Fixed(n) => format!("{n} (bounded; the stream ends by itself)"),
         }
     );
     for f in &plan.files {
@@ -349,11 +363,20 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
             country,
             source_port,
             loops,
+            forever,
             dry_run,
             no_debug_flag,
             yes,
             overrides,
         } => {
+            let loops = match (loops, forever) {
+                (Some(_), true) => {
+                    return Err("`--loops` and `--forever` are mutually exclusive".into());
+                }
+                (Some(n), false) => LoopPolicy::Fixed(n),
+                (None, true) => LoopPolicy::Infinite,
+                (None, false) => LoopPolicy::default(),
+            };
             let p = load_profile(&profile)?;
             let ty = image_type_from_name(&image_type)
                 .ok_or_else(|| format!("unknown image type '{}'", image_type))?;
@@ -365,7 +388,7 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
             let opts = SendOptions {
                 country,
                 packet_delay_ms: delay_ms,
-                loops: loops.map(LoopPolicy::Fixed).unwrap_or(LoopPolicy::Infinite),
+                loops,
                 interface,
                 source_port,
                 no_debug_flag,
@@ -380,6 +403,16 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
                 println!("dry run: no packets were sent");
                 return Ok(());
             }
+            // Fail closed without an explicit egress interface: the multicast
+            // would otherwise leave via the OS default route.
+            if plan.interface.is_none() {
+                return Err(
+                    "refusing to send: --interface is required (the multicast stream must be \
+                     pinned to the flashing interface; without it the OS default route \
+                     decides where the firmware goes)"
+                        .into(),
+                );
+            }
             if !yes {
                 println!();
                 println!(
@@ -391,8 +424,10 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
                         .join(", ")
                 );
                 println!("acknowledgement or rollback. Keep backups of both firmware");
-                println!("partitions. Power the device off, start this sender, then");
-                println!("power the device on. Stop with Ctrl-C after it reboots.");
+                println!("partitions, and keep the vendor image for this model as the");
+                println!("rollback artifact. Reboot or power the device on while this");
+                println!("sender streams; do not power-cycle it again until the");
+                println!("stream has ended and the write window (10 more minutes) is over.");
                 if !confirm("Ready to flash? This cannot be undone.") {
                     return Err("aborted by user".into());
                 }
@@ -424,7 +459,7 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
                 )
             })?;
             println!();
-            println!("sending via {} … press Ctrl-C to stop", sink.describe());
+            println!("sending via {} …", sink.describe());
 
             let mut pacer = SleepPacer {
                 delay_ms: plan.packet_delay_ms.max(1),
@@ -445,8 +480,10 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
                 }
             );
             println!(
-                "If the device has now booted your image, power-cycle it once more \
-                 before flashing anything else."
+                "Stream ended. Do NOT power-cycle the device for the next 10 minutes: \
+                 the bootloader writes the kernel for minutes after it has received \
+                 the image, and a power cut inside that window wedges the unit. \
+                 One boot cycle after that engages the new image."
             );
             Ok(())
         }
@@ -458,6 +495,7 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
             late_join_after,
             seed,
             report,
+            overrides,
         } => {
             let p = load_profile(&profile)?;
             let img = sim::make_test_image(&p, image_size, "9.99(SIM.1)conwrt-recovery");
@@ -467,8 +505,13 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
                 seed,
                 ..SimDriverConfig::default()
             };
-            let r = sim::simulate_transfer(&p, vec![sim::file_input(ImageType::Ras, img)], cfg)
-                .map_err(|e| e.to_string())?;
+            let r = sim::simulate_transfer_with(
+                &p,
+                vec![sim::file_input(ImageType::Ras, img)],
+                cfg,
+                &overrides.to_overrides(),
+            )
+            .map_err(|e| e.to_string())?;
             let json = serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?;
             if let Some(path) = report {
                 std::fs::write(&path, &json).map_err(|e| e.to_string())?;

@@ -38,6 +38,39 @@ fn profiles_grade_filter_works() {
 }
 
 #[test]
+fn simulate_can_rehearse_a_derived_profile_with_the_override() {
+    // A simulation sends no packets. Without the override the grade gate
+    // made rehearsal impossible for exactly the unproven models.
+    let plain = conwrt()
+        .args(["zycast", "simulate", "--profile", "lte5388-m804"])
+        .output()
+        .unwrap();
+    assert!(!plain.status.success());
+
+    let with = conwrt()
+        .args([
+            "zycast",
+            "simulate",
+            "--profile",
+            "lte5388-m804",
+            "--allow-unverified",
+            "--late-join-after",
+            "500",
+            "--drop-rate",
+            "0.05",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        with.status.success(),
+        "{}",
+        String::from_utf8_lossy(&with.stderr)
+    );
+    let text = String::from_utf8_lossy(&with.stdout);
+    assert!(text.contains("\"success\": true"), "{}", text);
+}
+
+#[test]
 fn full_user_journey_build_validate_analyze_simulate() {
     let dir = tmpdir("journey");
     let payload = dir.join("payload.bin");
@@ -215,6 +248,7 @@ fn dry_run_send_prints_plan_and_gates_without_traffic() {
             "ras",
             image.to_str().unwrap(),
             "--dry-run",
+            "--forever",
         ])
         .output()
         .unwrap();
@@ -228,6 +262,120 @@ fn dry_run_send_prints_plan_and_gates_without_traffic() {
     assert!(text.contains("flash mutex"));
     assert!(text.contains("Kernel2"));
     assert!(text.contains("infinite"));
+}
+
+#[test]
+fn send_loops_are_bounded_by_default() {
+    // conwrt policy: the bootloader listens on EVERY boot, so an unbounded
+    // sender is a reflash loop. Only --forever lifts the bound, and it is
+    // mutually exclusive with --loops.
+    let dir = tmpdir("bounded");
+    let payload = dir.join("payload.bin");
+    std::fs::write(&payload, vec![0x5Au8; 2048]).unwrap();
+    let image = dir.join("image.bin");
+    assert!(
+        conwrt()
+            .args([
+                "zytrx",
+                "build",
+                "--profile",
+                "nr7101",
+                "--sw-version",
+                "dry",
+                payload.to_str().unwrap(),
+                "--output",
+                image.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let text = |extra: &[&str]| {
+        let mut args = vec![
+            "zycast",
+            "send",
+            "--profile",
+            "nr7101",
+            image.to_str().unwrap(),
+            "--dry-run",
+        ];
+        args.extend_from_slice(extra);
+        String::from_utf8_lossy(&conwrt().args(args).output().unwrap().stdout).into_owned()
+    };
+    let default = text(&[]);
+    assert!(
+        default.contains("loops         : 15 (bounded"),
+        "{}",
+        default
+    );
+    assert!(!default.contains("infinite"), "{}", default);
+    let explicit = text(&["--loops", "3"]);
+    assert!(
+        explicit.contains("loops         : 3 (bounded"),
+        "{}",
+        explicit
+    );
+    let both = conwrt()
+        .args([
+            "zycast",
+            "send",
+            "--profile",
+            "nr7101",
+            image.to_str().unwrap(),
+            "--dry-run",
+            "--loops",
+            "3",
+            "--forever",
+        ])
+        .output()
+        .unwrap();
+    assert!(!both.status.success());
+}
+
+#[test]
+fn send_without_interface_is_refused() {
+    // Fail closed: an unset egress interface would stream the multicast out
+    // the OS default route toward unintended listeners.
+    let dir = tmpdir("no-iface");
+    let payload = dir.join("payload.bin");
+    std::fs::write(&payload, vec![0x5Au8; 2048]).unwrap();
+    let image = dir.join("image.bin");
+    assert!(
+        conwrt()
+            .args([
+                "zytrx",
+                "build",
+                "--profile",
+                "nr7101",
+                "--sw-version",
+                "dry",
+                payload.to_str().unwrap(),
+                "--output",
+                image.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let out = conwrt()
+        .args([
+            "zycast",
+            "send",
+            "--profile",
+            "nr7101",
+            image.to_str().unwrap(),
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "send without --interface must be refused"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--interface is required"), "{}", err);
 }
 
 #[test]

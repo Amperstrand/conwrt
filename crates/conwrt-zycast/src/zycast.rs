@@ -34,11 +34,29 @@ use std::time::{Duration, Instant};
 /// How many times the sender repeats the full transfer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopPolicy {
-    /// Repeat forever (default; hardware-proven field procedure).
+    /// Repeat forever. conwrt policy: never the default. The bootloader
+    /// listens on EVERY boot, so an unbounded sender is a reflash loop (the
+    /// 2026-09 incident class, see `docs/zycast.md` §1b). Opt-in only, via
+    /// `conwrt zycast send --forever`.
     Infinite,
-    /// Repeat a fixed number of times (lab use only — receivers joining
-    /// mid-stream or losing packets may not complete).
+    /// Repeat a fixed number of times (the default): a receiver that joins
+    /// late or loses packets completes on a later loop, and the stream ends
+    /// by itself.
     Fixed(u32),
+}
+
+/// Default number of loops for a fixed loop policy. The bench-proven count
+/// for the NR7101 flow (15 loops at the 10 ms pacing of a ~7 MB image takes
+/// roughly 18 minutes and leaves late-joining receivers enough wraps).
+pub const DEFAULT_LOOPS: u32 = 15;
+
+/// Pause between two loops, matching the Go/C reference senders' loop gap.
+pub const LOOP_GAP_MS: u64 = 200;
+
+impl Default for LoopPolicy {
+    fn default() -> Self {
+        Self::Fixed(DEFAULT_LOOPS)
+    }
 }
 
 /// One image to send, with its target image type.
@@ -57,7 +75,8 @@ pub struct SendOptions {
     pub country: Option<String>,
     /// Override the profile's inter-packet delay (milliseconds).
     pub packet_delay_ms: Option<u64>,
-    /// Loop policy; defaults to [`LoopPolicy::Infinite`].
+    /// Loop policy; defaults to a bounded [`LoopPolicy::Fixed`] of
+    /// [`DEFAULT_LOOPS`] loops (conwrt policy: the stream always ends).
     pub loops: LoopPolicy,
     /// Egress interface unicast address, if given.
     pub interface: Option<Ipv4Addr>,
@@ -72,7 +91,7 @@ impl Default for SendOptions {
         Self {
             country: None,
             packet_delay_ms: None,
-            loops: LoopPolicy::Infinite,
+            loops: LoopPolicy::default(),
             interface: None,
             source_port: 5634,
             no_debug_flag: false,
@@ -253,11 +272,15 @@ pub trait Pacer {
     /// Called after each datagram (except the last of a run) with the
     /// 1-based datagram index.
     fn pace(&mut self, datagram_index: u64);
+    /// Called once between two loops. Real-time pacers pause here (the
+    /// reference senders' loop gap); test pacers do nothing.
+    fn loop_gap(&mut self) {}
 }
 
 /// Real-time pacer: sleeps `delay_ms` between datagrams (matches
 /// `zycast -t`: "No need to kill the network. The target can't process
-/// packets as fast as we send them anyway.").
+/// packets as fast as we send them anyway.") and [`LOOP_GAP_MS`] between
+/// loops.
 pub struct SleepPacer {
     /// Delay between datagrams.
     pub delay_ms: u64,
@@ -266,6 +289,10 @@ pub struct SleepPacer {
 impl Pacer for SleepPacer {
     fn pace(&mut self, _i: u64) {
         std::thread::sleep(Duration::from_millis(self.delay_ms));
+    }
+
+    fn loop_gap(&mut self) {
+        std::thread::sleep(Duration::from_millis(LOOP_GAP_MS));
     }
 }
 
@@ -325,6 +352,12 @@ pub fn execute(
                     break;
                 }
             }
+        }
+        // Loop gap: the reference senders pause between passes, which also
+        // gives the receiver a quiet moment to roll its descriptor back to
+        // packet 0 before the next wrap arrives.
+        if !cancel.load(Ordering::Relaxed) {
+            pacer.loop_gap();
         }
     }
     report.elapsed = started.elapsed();

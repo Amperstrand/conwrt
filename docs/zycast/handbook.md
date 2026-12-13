@@ -74,16 +74,31 @@ could both proceed. The conwrt sender **binds its own source port
 exclusively** (default 5634) — the bind *is* the mutex — with an advisory
 `flock` as backup for ephemeral-port runs.
 
-**Loop policy**: infinite by default (`--loops N` for the lab). A fixed
-count below the hardware-proven "loop until the target reboots"
-procedure risks a receiver that powered on late never seeing a complete
-sequence.
+**Loop policy**: conwrt's sender is **bounded by default** (15 loops; the
+stream ends by itself). `--loops N` picks another count and `--forever`
+opts into an unbounded stream (Ctrl-C to stop). Bounded is the default on
+purpose: the bootloader listens on EVERY boot, so an unbounded sender is a
+reflash loop (the 2026-09 incident class, `docs/zycast.md` §1b). Keep the
+count high enough (15 is the bench-proven figure): too few loops risk a
+receiver that powered on late never seeing a complete sequence. The
+sender also requires an explicit `--interface`; without one it refuses
+rather than letting the OS default route decide where the firmware goes.
+
+**Write window**: after the stream the bootloader writes the kernel for
+minutes. Do not power-cycle the device during that window (`docs/zycast.md`
+§1b: a power cut there wedges the unit); one boot cycle after it engages
+the new image.
 
 ## 4. Operating procedure (per-model)
 
 1. `conwrt zycast profiles` — pick the model, read its evidence grade.
 2. Back up **both** firmware partitions over SSH (`mtd`/`nanddump`) — a
-   zycast flash overwrites them with no undo.
+   zycast flash overwrites them with no undo. If the device still runs
+   stock firmware and you have no root on it, a partition dump is not
+   possible: download the vendor firmware for the exact model instead,
+   check its header (`conwrt analyze image`: right board id and model id,
+   CRCs OK) and keep it as the rollback artifact. The same zycast channel
+   that installed OpenWrt takes the vendor image back.
 3. Build/obtain a `HDR0` image for the exact model
    (`conwrt zytrx build --profile <model>`), verify
    (`conwrt zycast validate --profile <model> <image>`), rehearse

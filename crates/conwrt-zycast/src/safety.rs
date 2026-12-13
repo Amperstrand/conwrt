@@ -126,6 +126,18 @@ impl fmt::Display for Gates {
     }
 }
 
+/// First sentence of a note, capped, for gate output (the full text stays
+/// in the profile and `conwrt zycast profiles --verbose`).
+fn summarize(notes: &str) -> String {
+    let first = notes.split(". ").next().unwrap_or(notes);
+    if first.chars().count() > 160 {
+        let cut: String = first.chars().take(157).collect();
+        format!("{cut}…")
+    } else {
+        first.to_string()
+    }
+}
+
 /// Evaluate every gate for sending `image` of `image_type` under `profile`.
 ///
 /// `image` is `None` for erase-only operations (no transfer, only
@@ -149,12 +161,14 @@ pub fn evaluate(
     } else if grade == crate::profile::EvidenceGrade::Blocked {
         GateStatus::Fail(format!(
             "profile is blocked: {} ({})",
-            profile.evidence.notes, grade
+            summarize(&profile.evidence.notes),
+            grade
         ))
     } else if ov.allow_unverified {
         GateStatus::Warn(format!(
             "grade {} accepted via --allow-unverified: {}",
-            grade, profile.evidence.notes
+            grade,
+            summarize(&profile.evidence.notes)
         ))
     } else {
         GateStatus::Fail(format!(

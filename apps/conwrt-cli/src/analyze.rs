@@ -119,29 +119,120 @@ fn analyze_image(path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-fn describe_uimage(data: &[u8]) {
-    // Minimal uImage header dump (all big endian).
-    if data.len() < 64 {
-        return;
+/// Fields of the 64-byte legacy uImage header (`include/image.h`).
+#[derive(Debug, PartialEq, Eq)]
+struct UImageInfo {
+    hcrc: u32,
+    time: u32,
+    size: u32,
+    load: u32,
+    ep: u32,
+    dcrc: u32,
+    os: u8,
+    arch: u8,
+    image_type: u8,
+    comp: u8,
+    name: String,
+}
+
+/// Parse the legacy uImage header. Layout, all integers big endian: magic,
+/// `hcrc`, `time`, `size`, `load`, `ep`, `dcrc` (u32 each), then `os`,
+/// `arch`, `type`, `comp` (u8 each) and `name[32]`.
+fn parse_uimage(data: &[u8]) -> Option<UImageInfo> {
+    if data.get(..4)? != [0x27u8, 0x05, 0x19, 0x56] || data.len() < 64 {
+        return None;
     }
-    let be32 = |off: usize| -> u32 {
-        u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
-    };
-    let ih_arch = be32(12);
-    let ih_type = be32(16);
-    let ih_comp = be32(20);
-    let ih_size = be32(24);
-    let arch = match ih_arch {
+    let be32 =
+        |off: usize| u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+    let name_field = &data[32..64];
+    let name_end = name_field.iter().position(|&b| b == 0).unwrap_or(32);
+    Some(UImageInfo {
+        hcrc: be32(4),
+        time: be32(8),
+        size: be32(12),
+        load: be32(16),
+        ep: be32(20),
+        dcrc: be32(24),
+        os: data[28],
+        arch: data[29],
+        image_type: data[30],
+        comp: data[31],
+        name: String::from_utf8_lossy(&name_field[..name_end]).into_owned(),
+    })
+}
+
+/// `IH_ARCH_*` names (subset).
+fn uimage_arch(a: u8) -> &'static str {
+    match a {
         2 => "ARM",
+        3 => "x86",
         5 => "MIPS",
-        8 => "MIPS64",
-        15 => "aarch64",
+        6 => "MIPS64",
+        7 => "PowerPC",
+        22 => "ARM64",
+        24 => "x86_64",
+        26 => "RISC-V",
         _ => "other",
-    };
-    println!(
-        "uImage    : arch {} ({:#x}), type {:#x}, comp {:#x}, data {} bytes",
-        arch, ih_arch, ih_type, ih_comp, ih_size
-    );
+    }
+}
+
+/// `IH_OS_*` names (subset).
+fn uimage_os(o: u8) -> &'static str {
+    match o {
+        5 => "Linux",
+        17 => "U-Boot",
+        _ => "other",
+    }
+}
+
+/// `IH_TYPE_*` names (subset).
+fn uimage_type(t: u8) -> &'static str {
+    match t {
+        2 => "kernel",
+        3 => "ramdisk",
+        4 => "multi-file",
+        5 => "firmware",
+        6 => "script",
+        7 => "filesystem",
+        8 => "flat_dt",
+        _ => "other",
+    }
+}
+
+/// `IH_COMP_*` names.
+fn uimage_comp(c: u8) -> &'static str {
+    match c {
+        0 => "none",
+        1 => "gzip",
+        2 => "bzip2",
+        3 => "lzma",
+        4 => "lzo",
+        5 => "lz4",
+        6 => "zstd",
+        _ => "other",
+    }
+}
+
+fn describe_uimage(data: &[u8]) {
+    match parse_uimage(data) {
+        Some(i) => println!(
+            "uImage    : name {:?}, os {} ({}), arch {} ({}), type {} ({}), comp {} ({}), \
+             data {} bytes, load {:#x}, entry {:#x}",
+            i.name,
+            uimage_os(i.os),
+            i.os,
+            uimage_arch(i.arch),
+            i.arch,
+            uimage_type(i.image_type),
+            i.image_type,
+            uimage_comp(i.comp),
+            i.comp,
+            i.size,
+            i.load,
+            i.ep
+        ),
+        None => println!("uImage    : no valid legacy uImage header"),
+    }
 }
 
 fn entropy(data: &[u8]) -> f64 {
@@ -304,4 +395,59 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_uimage, uimage_arch, uimage_comp, uimage_type};
+
+    /// A legacy uImage header in the shape the ZyXEL MT7621 images use:
+    /// Linux, MIPS, kernel, LZMA, loaded at 0x80001000.
+    fn header() -> Vec<u8> {
+        let mut h = vec![0u8; 64];
+        h[0..4].copy_from_slice(&[0x27, 0x05, 0x19, 0x56]);
+        h[4..8].copy_from_slice(&0x2aea_7df2u32.to_be_bytes());
+        h[8..12].copy_from_slice(&0x6398_29ebu32.to_be_bytes());
+        h[12..16].copy_from_slice(&0x0159_dac7u32.to_be_bytes());
+        h[16..20].copy_from_slice(&0x8000_1000u32.to_be_bytes());
+        h[20..24].copy_from_slice(&0x8000_1000u32.to_be_bytes());
+        h[24..28].copy_from_slice(&0xe3a3_73fbu32.to_be_bytes());
+        h[28] = 5; // IH_OS_LINUX
+        h[29] = 5; // IH_ARCH_MIPS
+        h[30] = 2; // IH_TYPE_KERNEL
+        h[31] = 3; // IH_COMP_LZMA
+        h[32..48].copy_from_slice(b"OpenWrt Linux-3.");
+        h
+    }
+
+    #[test]
+    fn uimage_fields_are_read_at_their_real_offsets() {
+        // Regression: the first version read ih_size/ih_load/ih_ep as
+        // arch/type/comp and printed "arch other (0x159dac7)" for this header.
+        let i = parse_uimage(&header()).expect("valid uImage header");
+        assert_eq!(i.size, 0x0159_dac7);
+        assert_eq!(i.load, 0x8000_1000);
+        assert_eq!(i.ep, 0x8000_1000);
+        assert_eq!(i.dcrc, 0xe3a3_73fb);
+        assert_eq!((i.os, i.arch, i.image_type, i.comp), (5, 5, 2, 3));
+        assert_eq!(i.name, "OpenWrt Linux-3.");
+    }
+
+    #[test]
+    fn uimage_names_follow_include_image_h() {
+        assert_eq!(uimage_arch(5), "MIPS");
+        assert_eq!(uimage_arch(6), "MIPS64");
+        assert_eq!(uimage_arch(22), "ARM64");
+        assert_eq!(uimage_type(2), "kernel");
+        assert_eq!(uimage_comp(3), "lzma");
+        assert_eq!(uimage_comp(1), "gzip");
+    }
+
+    #[test]
+    fn uimage_rejects_wrong_magic_and_short_input() {
+        let mut h = header();
+        h[0] = 0;
+        assert!(parse_uimage(&h).is_none());
+        assert!(parse_uimage(&header()[..63]).is_none());
+    }
 }

@@ -29,7 +29,9 @@ crates/conwrt-protocols    no_std: zycast packets + checksum
    uImage payload detection, size vs the bootloader's write targets.
 4. **Country/flags from the profile** — defaults `FF` / `set-debug`
    (upstream defaults); destructive erase flags are explicit-only.
-5. **Loop policy** — infinite (hardware-proven); fixed counts are opt-in.
+5. **Loop policy** — bounded by default (15 loops, conwrt policy: the
+   bootloader listens on every boot, so an unbounded sender is a reflash
+   loop); `--forever` is the explicit opt-in.
 6. **Image types** — profiles list only evidenced types; `bootbase` is
    structurally impossible (profile validation refuses it).
 7. **No receiver assumptions** — every receiver behaviour (allowed types,

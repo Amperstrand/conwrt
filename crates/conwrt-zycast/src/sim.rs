@@ -619,6 +619,9 @@ pub fn simulate_transfer_with(
         SendOptions {
             source_port: 0,
             interface: None,
+            // The simulator bounds a run by its datagram cap, not by a loop
+            // count, so that loss scenarios always get enough wraps.
+            loops: crate::zycast::LoopPolicy::Infinite,
             ..SendOptions::default()
         },
         ov,
@@ -641,7 +644,7 @@ pub fn simulate_transfer_with(
             cancel: &cancel,
         };
         let mut pacer = crate::zycast::NoPacer;
-        // The plan's default loop policy is Infinite; the driver cancels
+        // The plan's loop policy is Infinite (set above); the driver cancels
         // via the datagram cap or on completion.
         execute(&plan, &mut sink, &cancel, &mut pacer)
             .map_err(|e| crate::zycast::PlanError::Bad(e.to_string()))?;
