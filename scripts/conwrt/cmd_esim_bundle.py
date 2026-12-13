@@ -50,6 +50,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from ssh_utils import scp_cmd
+
 #: Fingerprints every r1+ lpac-openwrt artifact must carry (README §runtime).
 #: NOTE: env-var option NAMES live in the DRIVER .so files, not the lpac
 #: binary itself — verified against the real 25.12.6 ipq40xx artifact:
@@ -408,12 +410,10 @@ def _scp_and_install(image_ip: str, artifact: str,
     IPv6 targets (with or without a %zone) need the bracketed scp form:
     scp treats bare-v6 colons as its host:path separator ('Could not
     resolve hostname fe80' — observed live pushing to the v6 door)."""
-    scp_target = (f"root@[{image_ip}]" if ":" in image_ip
-                  else f"root@{image_ip}")
     remote_name = os.path.basename(artifact)
     scp = subprocess.run(
-        ["scp", "-O", *_SSH_OPTS, artifact,
-         f"{scp_target}:/tmp/{remote_name}"],
+        scp_cmd(image_ip, artifact, f"/tmp/{remote_name}",
+                options=["-O", *_SSH_OPTS]),
         capture_output=True, text=True, timeout=timeout, check=False)
     if scp.returncode != 0:
         return scp.returncode, f"scp failed: {scp.stderr.strip()[:200]}"
