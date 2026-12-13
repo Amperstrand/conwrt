@@ -15,6 +15,7 @@ BASE = {
     "ddns_password": "tok123",
     "control_plane_url": "https://ingress.example",
     "lease_id": "lease-abc123",
+    "control_plane_token": "test-bearer-token",
 }
 
 
@@ -37,6 +38,8 @@ class TestPaidIngressOps:
         assert "uci set tollgate_ingress.main=service" in rendered
         assert "tollgate_ingress.main.control_plane_url='https://ingress.example'" in rendered
         assert "tollgate_ingress.main.lease_id='lease-abc123'" in rendered
+        assert "tollgate_ingress.main.control_plane_token='test-bearer-token'" in rendered
+        assert "chmod 600 /etc/config/tollgate_ingress" in rendered
         assert "tollgate_ingress.main.src='wan'" in rendered
         assert "tollgate_ingress.main.dest='lan'" in rendered
         assert "tollgate_ingress.main.family='ipv4'" in rendered
@@ -63,6 +66,9 @@ class TestPaidIngressOps:
         # no -f: a 404/410 must reach the agent as a status, not as an outage
         assert "curl -fsS" not in rendered
         assert "curl -sS -w '__HTTP_STATUS__%{http_code}' --connect-timeout 10" in rendered
+        assert "config_get TOKEN main control_plane_token" in rendered
+        assert 'AUTH_HEADER="Authorization: Bearer $TOKEN"' in rendered
+        assert '-H "$AUTH_HEADER"' in rendered
         assert '"$URL/v1/leases/$LEASE_ID"' in rendered
         assert "jsonfilter -e '@.state'" in rendered
         assert "jsonfilter -e '@.port_start'" in rendered
@@ -82,6 +88,10 @@ class TestPaidIngressOps:
         assert "firewall.pf_tcp_18090=redirect" in rendered
         assert "ddns.myddns" not in rendered
         assert "tollgate-ingress-agent" not in rendered
+
+    def test_invalid_control_plane_token_is_rejected(self):
+        with pytest.raises(ValueError, match="control_plane_token"):
+            _build_paid_ingress_ops(dict(BASE, control_plane_token="bad token"))
 
     def test_custom_source_zone_is_propagated(self):
         rendered = _render(src="vpn", lease_agent=False, ddns_enabled=False)
