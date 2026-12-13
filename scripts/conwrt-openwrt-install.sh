@@ -9,7 +9,7 @@
 #     sh conwrt-openwrt-install.sh
 #
 # The script:
-#   1. Installs Python dependencies via opkg
+#   1. Installs Python dependencies via apk or opkg
 #   2. Copies scripts/ and models/ to the target
 #   3. Verifies the installation with a smoke test
 
@@ -25,12 +25,12 @@ if echo "$TARGET" | grep -q '@'; then
     REMOTE="$TARGET"
 
     echo "==> Installing dependencies on $REMOTE..."
-    ssh "$REMOTE" "opkg update && opkg install \$(grep -v '^#' /dev/stdin | grep -v '^$')" < "$REQUIREMENTS"
+    ssh "$REMOTE" 'pkgs=$(grep -v "^#" | grep -v "^$") && if command -v apk >/dev/null 2>&1; then apk update && apk add $pkgs; else opkg update && opkg install $pkgs; fi' < "$REQUIREMENTS"
 
     echo "==> Copying conwrt to $REMOTE:$INSTALL_DIR..."
     ssh "$REMOTE" "mkdir -p $INSTALL_DIR"
-    scp -r "$SCRIPT_DIR/" "$REMOTE:$INSTALL_DIR/scripts/"
-    scp -r "$SCRIPT_DIR/../models/" "$REMOTE:$INSTALL_DIR/models/"
+    scp -O -r "$SCRIPT_DIR/" "$REMOTE:$INSTALL_DIR/scripts/"
+    scp -O -r "$SCRIPT_DIR/../models/" "$REMOTE:$INSTALL_DIR/models/"
 
     echo "==> Verifying installation..."
     ssh "$REMOTE" "cd $INSTALL_DIR/scripts && python3 conwrt.py list"
@@ -43,8 +43,14 @@ fi
 
 # Local installation (running on the router itself)
 echo "==> Installing dependencies..."
-opkg update
-opkg install $(grep -v '^#' "$REQUIREMENTS" | grep -v '^')
+PKGS=$(grep -v '^#' "$REQUIREMENTS" | grep -v '^$')
+if command -v apk >/dev/null 2>&1; then
+    apk update
+    apk add $PKGS
+else
+    opkg update
+    opkg install $PKGS
+fi
 
 echo "==> Files should be in $INSTALL_DIR"
 echo "==> Verifying..."
