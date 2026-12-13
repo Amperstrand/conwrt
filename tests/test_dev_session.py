@@ -30,7 +30,11 @@ class Lab:
         self.hub = root / "hub"
         self.ledger = self.hub / "data" / "active-sessions.jsonl"
         self.env = {
-            **{k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")},
+            **{
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "CONWRT_CREDENTIALS_FILE")
+            },
             "PATH": f"{root / 'bin'}:{os.environ.get('PATH', '')}",
             "TMPDIR": str(root / "tmp"),
             "GIT_CONFIG_GLOBAL": os.devnull,
@@ -50,8 +54,8 @@ class Lab:
         env = {**self.env, **(extra_env or {})}
         return subprocess.run(["bash", str(script), *args], cwd=cwd or self.hub, env=env, capture_output=True, text=True, timeout=60)
 
-    def start(self, name: str) -> subprocess.CompletedProcess[str]:
-        r = self.run("start", name)
+    def start(self, name: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        r = self.run("start", name, extra_env=extra_env)
         assert r.returncode == 0, r.stdout + r.stderr
         return r
 
@@ -160,9 +164,10 @@ def lab(tmp_path):
         if (SCRIPTS / name).exists():
             shutil.copy(SCRIPTS / name, scripts / name)
     (lab.hub / "README").write_text("the hub\n")
-    # As in the real .gitignore: `start` writes .cargo/config.toml into every lane, and
-    # git will not remove a worktree that has an untracked file in it.
-    (lab.hub / ".gitignore").write_text("config.toml\ntarget/\n")
+    # As in the real .gitignore: `start` writes .cargo/config.toml into every lane,
+    # and data/ + scripts/data/ are gitignored, so git will not stop a worktree
+    # removal when lane-local credentials or inventory files sit inside them (#1030).
+    (lab.hub / ".gitignore").write_text("config.toml\ntarget/\ndata/*\n!data/.gitkeep\nscripts/data/\n")
     lab.git("add", ".")
     lab.git("commit", "-q", "-m", "the hub")
     lab.git("push", "-q", "origin", "master")
@@ -713,3 +718,194 @@ def test_get_from_the_command_line_returns_which_of_the_three_it_is(tmp_path):
         f.write('{"session":"a","worktree":"/p/other"}\n')
     r = get("session", "a")
     assert r.returncode == 2 and "2 ledger rows for session 'a'" in r.stderr
+
+
+def test_stop_refuses_on_non_empty_lane_credentials_file(lab):
+    """data/ is gitignored, so `git worktree remove` deletes lane-local
+    credentials silently (#1030). `stop` must refuse, leave everything intact,
+    and never print the file's contents."""
+    lab.start("c")
+    lane = lab.lane("c")
+    lab.commit(lane, "work")
+    lab.land("c")
+    (lane / "target").mkdir()
+    (lane / "target" / "artifact").write_text("keep\n")
+    creds = lane / "data" / "device-credentials.jsonl"
+    creds.parent.mkdir(parents=True)
+    sentinel = "placeholder-do-not-echo"
+    content = (
+        json.dumps({"root_password": sentinel, "source": "test-1"}) + "\n"
+        + json.dumps({"root_password": sentinel + "-2", "source": "test-2"}) + "\n"
+    )
+    creds.write_text(content)
+    creds.chmod(0o600)
+
+    r = lab.run("stop", "c")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "lane-local credential/inventory" in r.stderr
+    assert str(creds.resolve()) in r.stderr
+    assert "2 line(s)" in r.stderr
+    assert "NOT stopped" in r.stderr
+    assert sentinel not in r.stdout and sentinel not in r.stderr
+    assert lane.exists()
+    assert creds.read_text() == content
+    assert (creds.stat().st_mode & 0o777) == 0o600
+    assert (lane / "target" / "artifact").exists()
+    assert "c/feat" in lab.branches()
+    assert "c" in lab.sessions()
+
+
+def test_stop_refuses_on_lane_inventory_and_proceeds_once_removed_or_empty(lab):
+    """Both data/inventory.jsonl and scripts/data/inventory.jsonl are gitignored
+    lane-local sinks (#1030). A single line without a trailing newline still
+    counts as 1 line; once removed or 0-byte, `stop` proceeds normally."""
+    lab.start("inv")
+    lane = lab.lane("inv")
+    lab.commit(lane, "work")
+    lab.land("inv")
+    inv1 = lane / "data" / "inventory.jsonl"
+    inv1.parent.mkdir(parents=True)
+    inv1.write_text('{"model":"test-1"}')  # no trailing newline
+    inv2 = lane / "scripts" / "data" / "inventory.jsonl"
+    inv2.parent.mkdir(parents=True)
+    inv2.write_text('{"model":"test-2"}\n')
+
+    r = lab.run("stop", "inv")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert str(inv1.resolve()) in r.stderr and str(inv2.resolve()) in r.stderr
+    assert "1 line(s)" in r.stderr
+    assert lane.exists() and "inv" in lab.sessions()
+
+    inv1.write_text("")  # 0-byte file does not block
+    inv2.unlink()
+    r = lab.run("stop", "inv")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not lane.exists()
+    assert "inv/feat" not in lab.branches()
+    assert "inv" not in lab.sessions()
+
+
+def test_stop_guards_credentials_env_override_only_inside_the_lane(lab):
+    """CONWRT_CREDENTIALS_FILE pointing outside the lane (or in a sibling whose
+    directory shares a name prefix) does not block `stop`, and a symlink to the
+    hub does not block `stop`; an override inside the lane does (#1030)."""
+    hub_creds = lab.hub / "data" / "device-credentials.jsonl"
+    hub_creds.parent.mkdir(parents=True, exist_ok=True)
+    hub_creds.write_text('{"source":"hub"}\n')
+
+    lab.start("e")
+    lab.start("ef")
+    sibling_creds = lab.lane("ef") / "data" / "custom.jsonl"
+    sibling_creds.parent.mkdir(parents=True)
+    sibling_creds.write_text('{"source":"sibling"}\n')
+
+    # Path in a sibling lane sharing the `conwrt-e` prefix must not block `e`.
+    r = lab.run("stop", "e", extra_env={"CONWRT_CREDENTIALS_FILE": str(sibling_creds)})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not lab.lane("e").exists() and sibling_creds.exists()
+
+    # Path outside the lane (in the hub) must not block `stop`.
+    lab.start("e2")
+    r = lab.run("stop", "e2", extra_env={"CONWRT_CREDENTIALS_FILE": str(hub_creds)})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not lab.lane("e2").exists() and hub_creds.exists()
+
+    # Absolute and relative overrides inside the lane must block `stop`.
+    lab.start("e3")
+    lane_custom = lab.lane("e3") / "data" / "custom-creds.jsonl"
+    lane_custom.parent.mkdir(parents=True)
+    lane_custom.write_text('{"source":"lane"}\n')
+    r_abs = lab.run("stop", "e3", extra_env={"CONWRT_CREDENTIALS_FILE": str(lane_custom)})
+    assert r_abs.returncode == 1 and str(lane_custom.resolve()) in r_abs.stderr
+    r_rel = lab.run("stop", "e3", extra_env={"CONWRT_CREDENTIALS_FILE": "data/custom-creds.jsonl"})
+    assert r_rel.returncode == 1 and str(lane_custom.resolve()) in r_rel.stderr
+    # Pointing CONWRT_CREDENTIALS_FILE at the standard path lists it once, not twice.
+    std_creds = lab.lane("e3") / "data" / "device-credentials.jsonl"
+    std_creds.write_text('{"source":"std"}\n')
+    r_dup = lab.run("stop", "e3", extra_env={"CONWRT_CREDENTIALS_FILE": str(std_creds)})
+    assert r_dup.returncode == 1 and r_dup.stderr.count(str(std_creds.resolve())) == 1
+    std_creds.unlink()
+    assert lab.lane("e3").exists()
+
+    # A symlink in the lane pointing to the hub outlives the lane: stop proceeds
+    # and the hub file stays intact.
+    lane_custom.unlink()
+    lane_link = lab.lane("e3") / "data" / "device-credentials.jsonl"
+    lane_link.symlink_to(hub_creds)
+    r_sym = lab.run("stop", "e3")
+    assert r_sym.returncode == 0, r_sym.stdout + r_sym.stderr
+    assert not lab.lane("e3").exists()
+    assert hub_creds.read_text() == '{"source":"hub"}\n'
+
+
+def test_sweep_protects_merged_lane_with_lane_local_credentials_or_inventory(lab):
+    """`sweep --apply` runs `git clean -qfdx` before removing a merged lane.
+    With non-empty lane-local credentials or inventory it must protect the lane
+    in both dry-run and --apply, and retire it once the file is gone (#1030)."""
+    lab.start("m")
+    lane = lab.lane("m")
+    lab.commit(lane, "work")
+    lab.land("m")
+    (lane / "target").mkdir()
+    (lane / "target" / "cache").write_text("keep\n")
+    creds = lane / "data" / "device-credentials.jsonl"
+    creds.parent.mkdir(parents=True)
+    sentinel = "placeholder-sweep-secret"
+    creds.write_text(json.dumps({"root_password": sentinel}) + "\n")
+
+    dry = lab.run("sweep")
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    dry_line = next(line for line in dry.stdout.splitlines() if line.startswith("conwrt-m "))
+    assert "MERGED" in dry_line and "PROTECTED (lane-local credentials/inventory" in dry_line, dry_line
+
+    applied = lab.run("sweep", "--apply")
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    app_line = next(line for line in applied.stdout.splitlines() if line.startswith("conwrt-m "))
+    assert "MERGED" in app_line and "PROTECTED (lane-local credentials/inventory" in app_line, app_line
+    assert sentinel not in applied.stdout and sentinel not in applied.stderr
+    assert lane.exists() and creds.exists() and (lane / "target" / "cache").exists()
+    assert "m/feat" in lab.branches() and "m" in lab.sessions()
+
+    # Same protection for lane-local inventory alone.
+    creds.unlink()
+    inv = lane / "data" / "inventory.jsonl"
+    inv.write_text('{"model":"test"}\n')
+    applied_inv = lab.run("sweep", "--apply")
+    assert applied_inv.returncode == 0, applied_inv.stdout + applied_inv.stderr
+    inv_line = next(line for line in applied_inv.stdout.splitlines() if line.startswith("conwrt-m "))
+    assert "MERGED" in inv_line and "PROTECTED (lane-local credentials/inventory" in inv_line, inv_line
+    assert lane.exists() and inv.exists()
+
+    # Once migrated/removed, sweep retires the lane normally.
+    inv.unlink()
+    retired = lab.run("sweep", "--apply")
+    assert retired.returncode == 0, retired.stdout + retired.stderr
+    ret_line = next(line for line in retired.stdout.splitlines() if line.startswith("conwrt-m "))
+    assert "RETIRED (worktree removed, branch deleted)" in ret_line, ret_line
+    assert not lane.exists() and "m/feat" not in lab.branches() and "m" not in lab.sessions()
+
+
+def test_start_reports_credentials_location_and_override(lab):
+    """`start` tells the operator where credentials go and that the default is
+    lane-local unless CONWRT_CREDENTIALS_FILE overrides it (#1030)."""
+    r_def = lab.start("c1")
+    def_line = next(line for line in r_def.stdout.splitlines() if line.startswith("creds:"))
+    assert "data/device-credentials.jsonl" in def_line
+    assert "lane-local" in def_line
+    assert "CONWRT_CREDENTIALS_FILE" in def_line
+    assert str(lab.hub / "data" / "device-credentials.jsonl") in def_line
+
+    hub_creds = str(lab.hub / "data" / "device-credentials.jsonl")
+    r_out = lab.start("c2", extra_env={"CONWRT_CREDENTIALS_FILE": hub_creds})
+    out_line = next(line for line in r_out.stdout.splitlines() if line.startswith("creds:"))
+    assert hub_creds in out_line and "CONWRT_CREDENTIALS_FILE" in out_line
+    assert "outlives this lane" in out_line
+
+    r_in = lab.start("c3", extra_env={"CONWRT_CREDENTIALS_FILE": "data/custom.jsonl"})
+    in_line = next(line for line in r_in.stdout.splitlines() if line.startswith("creds:"))
+    assert "data/custom.jsonl" in in_line and "lane-local" in in_line
+
+    abs_in_lane = str(lab.lane("c4") / "data" / "custom.jsonl")
+    r_abs_in = lab.start("c4", extra_env={"CONWRT_CREDENTIALS_FILE": abs_in_lane})
+    abs_in_line = next(line for line in r_abs_in.stdout.splitlines() if line.startswith("creds:"))
+    assert abs_in_lane in abs_in_line and "lane-local" in abs_in_line
