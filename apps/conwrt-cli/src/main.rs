@@ -34,8 +34,11 @@ use conwrt_core::ssh::{HostKeyView, TrustMode, TrustStore};
 use conwrt_core::{DeviceState, Profile, confirm, diagnose, plan_profile};
 use conwrt_local_std::fingerprint::fingerprint;
 
+mod analyze;
 mod watch;
 mod zycast;
+mod zycast_framework;
+mod zytrx;
 use conwrt_local_std::ssh::{SshOptions, SshTarget, connect, resolve_auth};
 use conwrt_local_std::trust::FileTrustStore;
 use core::net::IpAddr;
@@ -422,34 +425,37 @@ enum Command {
         #[arg(long, default_value = "models")]
         dir: PathBuf,
     },
-    /// ZyXEL Multiboot multicast flash sender (Rust port of cmd/zycast;
-    /// framing golden-pinned to the Go reference). Bounded loops by
-    /// design — the bootloader listens on EVERY boot, so never leave a
-    /// sender running.
+    /// ZyXEL Multiboot multicast flash tooling. Supports both the
+    /// multi-platform profile framework subcommands (`profiles`, `validate`,
+    /// `send`, `simulate`, `observe`) and the legacy single-image flat
+    /// flags (`conwrt zycast <image> -i <iface> --confirm-specimen`).
+    #[command(args_conflicts_with_subcommands = true)]
     Zycast {
-        /// Firmware image to multicast.
-        image: PathBuf,
-        /// Egress interface (SO_BINDTODEVICE).
+        /// Framework subcommand (`profiles`, `validate`, `send`, `simulate`, `observe`).
+        #[command(subcommand)]
+        command: Option<zycast_framework::ZycastCommand>,
+        /// Firmware image to multicast (legacy flat mode).
+        image: Option<PathBuf>,
+        /// Egress interface (SO_BINDTODEVICE, legacy flat mode).
         #[arg(long, short = 'i')]
-        interface: String,
-        /// Image type: bootbase|rom|ras|romd|backup.
+        interface: Option<String>,
+        /// Image type: bootbase|rom|ras|romd|backup (legacy flat mode).
         #[arg(long, short = 't', default_value = "ras")]
         image_type: String,
-        /// Send loops before stopping.
+        /// Send loops before stopping (legacy flat mode).
         #[arg(long, default_value_t = conwrt_zycast::DEFAULT_LOOPS)]
         loops: u32,
-        /// Inter-packet delay in milliseconds.
+        /// Inter-packet delay in milliseconds (legacy flat mode).
         #[arg(long, default_value_t = conwrt_zycast::DEFAULT_DELAY_MS)]
         delay_ms: u64,
-        /// Multicast group.
+        /// Multicast group (legacy flat mode).
         #[arg(long, short = 'g', default_value = conwrt_zycast::DEFAULT_GROUP)]
         group: String,
-        /// Multicast port.
+        /// Multicast port (legacy flat mode).
         #[arg(long, short = 'p', default_value_t = conwrt_zycast::DEFAULT_PORT)]
         port: u16,
         /// Attest that the target specimen is verified (MAC/serial gate)
-        /// and sibling units are isolated. Required: the multicast hits
-        /// every ZyXEL bootloader in its listen window on the segment.
+        /// and sibling units are isolated. Required in legacy flat mode.
         #[arg(long)]
         confirm_specimen: bool,
         /// Run every payload gate (magic/model/pacing/mutex) and exit
@@ -457,8 +463,6 @@ enum Command {
         #[arg(long)]
         validate: bool,
         /// Expected RAS model-ID field (hex, e.g. 7101 for NR7101).
-        /// Refuses before multicast what the bootloader's flash-commit
-        /// gate would refuse after receiving ("Wrong Model ID!!").
         #[arg(long)]
         expect_model: Option<String>,
         /// Attest that a non-RAS payload is deliberate (raw research
@@ -466,6 +470,18 @@ enum Command {
         /// RAS magic.
         #[arg(long)]
         allow_raw: bool,
+    },
+    /// Zyxel `HDR0` (zytrx) firmware image header tooling (`build`, `info`).
+    Zytrx {
+        /// `zytrx` subcommand.
+        #[command(subcommand)]
+        command: zytrx::ZytrxCommand,
+    },
+    /// Automated firmware/bootloader binary analysis (`image`, `bootloader`).
+    Analyze {
+        /// `analyze` subcommand.
+        #[command(subcommand)]
+        command: analyze::AnalyzeCommand,
     },
     /// Dark-watch: watch a dark/flapping target over time and classify WHY
     /// it is dark (boot loop with cycle period / hung after boot / silent /
@@ -1656,6 +1672,16 @@ fn main() -> ExitCode {
         } => cmd_diagnose(ip, interface, http_port, ssh_port, key, &dir),
         Command::Probe { ip, scenario, dir } => cmd_probe(ip, scenario, &dir),
         Command::Zycast {
+            command: Some(cmd), ..
+        } => match zycast_framework::run(cmd) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("conwrt: error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        Command::Zycast {
+            command: None,
             image,
             interface,
             image_type,
@@ -1667,19 +1693,45 @@ fn main() -> ExitCode {
             allow_raw,
             validate,
             expect_model,
-        } => zycast::run(zycast::ZycastArgs {
-            image,
-            interface,
-            image_type,
-            loops,
-            delay_ms,
-            group,
-            port,
-            confirm_specimen,
-            allow_raw,
-            validate,
-            expect_model,
-        }),
+        } => {
+            let Some(image) = image else {
+                eprintln!(
+                    "zycast: provide a subcommand (`profiles`, `validate`, `send`, `simulate`, `observe`) or `<IMAGE> -i <INTERFACE>`"
+                );
+                return ExitCode::from(2);
+            };
+            let Some(interface) = interface else {
+                eprintln!("zycast: missing required `--interface` / `-i` for flat send mode");
+                return ExitCode::from(2);
+            };
+            zycast::run(zycast::ZycastArgs {
+                image,
+                interface,
+                image_type,
+                loops,
+                delay_ms,
+                group,
+                port,
+                confirm_specimen,
+                allow_raw,
+                validate,
+                expect_model,
+            })
+        }
+        Command::Zytrx { command } => match zytrx::run(command) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("conwrt: error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        Command::Analyze { command } => match analyze::run(command) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("conwrt: error: {e}");
+                ExitCode::from(1)
+            }
+        },
         Command::DarkWatch {
             ip,
             interface,

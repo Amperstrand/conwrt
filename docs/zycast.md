@@ -1,5 +1,17 @@
 # ZyXEL Multicast Flash Protocol (zycast)
 
+> **Multi-platform framework docs**:
+> - `docs/zycast/handbook.md` — generalized protocol reference and per-model operations handbook
+> - `docs/zycast/compatibility-matrix.md` — graded compatibility matrix across 14 Zyxel models (`crates/conwrt-zycast/profiles/`)
+> - `docs/zycast/architecture.md` — layered Rust architecture (`conwrt zycast`, `conwrt zytrx`, `conwrt analyze`)
+> - `docs/zycast/lte5388-m804-report.md` — LTE5388-M804 research report and field record
+> - `docs/zycast/issues/` — open research & simulator tracking items
+>
+> **Image tools** (pure Python, no device access): `scripts/zyfw_unpack.py`
+> unpacks a vendor firmware image offline (zytrx identity, kernel config,
+> initramfs rootfs); `scripts/zytrx_repack_sysupgrade.py` re-headers the
+> kernel inside an OpenWrt sysupgrade tar for a same-board model.
+
 ## 1. Overview
 
 Zycast is ZyXEL's proprietary multicast protocol for flashing firmware to devices over Ethernet, used by the "Multiboot client" in ZyXEL bootloaders (Z-Loader). It sends firmware images as UDP multicast packets to `225.0.0.0:5631`, split into 1024-byte chunks with a 30-byte header per packet. No authentication whatsoever.

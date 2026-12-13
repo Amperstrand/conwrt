@@ -780,6 +780,7 @@ dependencies = [
  "conwrt-local-std",
  "conwrt-maas",
  "conwrt-probe-core",
+ "conwrt-protocols",
  "conwrt-serial",
  "conwrt-types",
  "conwrt-zycast",
@@ -906,6 +907,9 @@ name = "conwrt-zycast"
 version = "0.1.0"
 dependencies = [
  "conwrt-protocols",
+ "nix 0.29.0",
+ "serde",
+ "serde_json",
  "socket2 0.6.5",
 ]
 

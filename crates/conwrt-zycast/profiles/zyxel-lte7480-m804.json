@@ -1,0 +1,41 @@
+{
+  "model": "LTE7480-M804",
+  "vendor": "Zyxel",
+  "aliases": ["Zyxel LTE7480-M804 4G LTE-A Outdoor Router", "Telenor LTE7480-M804"],
+  "profile_version": 1,
+  "zytrx": {
+    "board_id": "LTE7480-M804",
+    "chip_id": null,
+    "model_id": null
+  },
+  "hardware": {
+    "soc": null,
+    "architecture": null,
+    "ram_mb": null,
+    "flash": null
+  },
+  "zycast": {
+    "destination": "225.0.0.0",
+    "port": 5631,
+    "source_port": 5634,
+    "chunk_size": 1024,
+    "packet_delay_ms": 20,
+    "supported_types": ["ras"],
+    "writes_both_partitions": true,
+    "write_map": {},
+    "max_image_bytes": null,
+    "bootloader_family": "unknown-multiboot",
+    "signature_gate": false,
+    "default_flags": ["set-debug"],
+    "country_code": "FF"
+  },
+  "partitions": [],
+  "evidence": {
+    "grade": "documented",
+    "sources": [
+      "https://eko.one.pl/forum/viewtopic.php?id=25161",
+      "https://github.com/openwrt/firmware-utils/blob/master/src/zycast.c"
+    ],
+    "notes": "Subject of the Polish community's external OpenWrt port (eko.one.pl thread 25161, 'Zyxel LTE7480-M804 - zewnetrzny router LTE'). The thread documents a two-stage installation ('Instalacja odbywa sie dwuetapowo - w pierwszym kroku wgrywany obraz z initramfs w nazwie - czy to przez gui czy to wykorzystujac narzedzie...'), i.e. first flashing an initramfs-named image either via the web GUI or via the zycast tool, then sysupgrade. Hardware: outdoor Cat-16 (or Cat-12 depending on variant) router, panel antennas, small main board with soldered modem module; sold in Telenor markets. The full thread is behind an anti-bot wall that defeated automated retrieval — details above are from the indexed snippets; verify the write offsets against a serial console before sending. No zytrx entry, no partition data: simulator unavailable, no size cap."
+  }
+}

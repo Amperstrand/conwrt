@@ -1,0 +1,61 @@
+{
+  "model": "LTE5388-M804",
+  "vendor": "Zyxel",
+  "aliases": ["Zyxel LTE5388-M804 4G LTE-A Indoor IAD", "Telenor LTE5388-M804", "LTE5388"],
+  "profile_version": 1,
+  "zytrx": {
+    "board_id": "LTE5388-M804",
+    "chip_id": "MT7621A",
+    "model_id": "0x05030808"
+  },
+  "hardware": {
+    "soc": "MT7621A",
+    "architecture": "mipsel",
+    "ram_mb": 256,
+    "flash": {
+      "type": "NAND",
+      "size_bytes": 134217728,
+      "erase_block": 131072
+    }
+  },
+  "zycast": {
+    "destination": "225.0.0.0",
+    "port": 5631,
+    "source_port": 5634,
+    "chunk_size": 1024,
+    "packet_delay_ms": 10,
+    "supported_types": ["ras"],
+    "writes_both_partitions": true,
+    "write_map": {
+      "ras": ["Kernel@0x140000", "Kernel2@0x2140000"]
+    },
+    "max_image_bytes": 32243712,
+    "bootloader_family": "unknown-multiboot",
+    "signature_gate": false,
+    "default_flags": ["set-debug"],
+    "country_code": "FF"
+  },
+  "partitions": [
+    { "name": "Bootloader", "offset": 0, "size": 524288, "read_only": true },
+    { "name": "Config", "offset": 524288, "size": 524288, "read_only": false },
+    { "name": "Factory", "offset": 1048576, "size": 262144, "read_only": true },
+    { "name": "Kernel", "offset": 1310720, "size": 32243712, "read_only": false },
+    { "name": "ubi", "offset": 5521408, "size": 28016640, "read_only": false },
+    { "name": "Kernel2", "offset": 34865152, "size": 32243712, "read_only": false },
+    { "name": "wwan", "offset": 67108864, "size": 1048576, "read_only": false },
+    { "name": "data", "offset": 68157440, "size": 16777216, "read_only": false },
+    { "name": "rom-d", "offset": 84934656, "size": 1048576, "read_only": true },
+    { "name": "reserve", "offset": 85983232, "size": 524288, "read_only": false }
+  ],
+  "evidence": {
+    "grade": "derived",
+    "sources": [
+      "https://download.zyxel.com/LTE5388-M804/firmware/LTE5388-M804_1.00(ABSQ.4)C0.zip",
+      "https://github.com/openwrt/openwrt/blob/main/target/linux/ramips/dts/mt7621_zyxel_lte5398-m904.dts",
+      "https://forum.openwrt.org/t/openwrt-support-for-zyxel-lte5398-m904/140157",
+      "https://eko.one.pl/forum/viewtopic.php?id=25161",
+      "https://www.zyxel.com/global/en/products/fixed-wireless-access/lte5388-m804"
+    ],
+    "notes": "VENDOR-IMAGE FACTS (authoritative, offline): the official firmware for this model is a zytrx (0RDH) image whose header carries chipid MT7621A, boardid LTE5388-M804, model id 0x05030808 (sibling LTE5398-M904 is 0x05030908), stock version string 'V1.00(ABSQ.N)C0', wrapping a uImage of 'OpenWrt Linux-3.10.14' (vendor Ralink SDK, LZMA). The stock rootfs is an initramfs cpio inside the kernel image. SAME BOARD AS LTE5398-M904: the two models' stock V4 images share one kernel config (build tree '3301P3', indoor), the same kernel binary size and layout, identical /etc/wireless configs and EEPROMs for mt7603e (2.4 GHz) + mt7615e (5 GHz), byte-identical LED and button binaries with no per-model switch, and the same dual-image scripts (Kernel/Kernel2, Image1Stable/Image1Try/DebugFlag in the 'uboot' environment partition). The OpenWrt device tree of zyxel_lte5398-m904 is therefore the basis for OpenWrt images on this model, re-headered with this model's board id and model id. PARTITION SIZES: the stock web UI of a unit reports firmware 0x1EC0000, config 0x1000000 and wwan 0x100000, matching the layout above (offsets taken from the same-board sibling DTS). NOT YET VERIFIED ON THIS MODEL: the bootloader itself (no serial capture, no dump) and a zycast transfer. The ras write map, the listen window and the absence of a signature gate are inferred from the zycast-proven siblings LTE5398-M904 and LTE7480-M804, which run the same MT7621 NAND bootloader generation. That is why the grade is 'derived': sending requires --allow-unverified until a transfer on this model is recorded. Stock firmware ships in both Kernel and Kernel2; a zycast ras write replaces both, so keep the vendor image for this exact model as the rollback artifact."
+  }
+}
