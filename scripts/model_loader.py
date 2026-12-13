@@ -19,7 +19,23 @@ import warnings
 from pathlib import Path
 from typing import Any, Optional
 
-MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
+PACKED_MODELS_DIR = Path("/etc/conwrt/models")
+
+
+def default_models_dir(module_file: Optional[Path] = None) -> Path:
+    """Resolve the models directory for checkout and packed ipk layouts."""
+    here = (Path(__file__) if module_file is None else Path(module_file)).resolve()
+    checkout_dir = here.parent.parent / "models"
+    if checkout_dir.is_dir():
+        return checkout_dir
+    if len(here.parents) >= 4:
+        prefix_dir = here.parents[3] / "etc" / "conwrt" / "models"
+        if prefix_dir.is_dir():
+            return prefix_dir
+    return PACKED_MODELS_DIR
+
+
+MODELS_DIR = default_models_dir()
 
 # Legacy underscore ids → canonical hyphenated id (filename stem)
 _ID_ALIASES: dict[str, str] = {

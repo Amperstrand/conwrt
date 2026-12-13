@@ -354,6 +354,34 @@ class TestBuildIpk(unittest.TestCase):
         )
         self.assertEqual(imp_res.returncode, 0, imp_res.stderr)
 
+    def test_extracted_ipk_list_finds_packed_models(self) -> None:
+        """conwrt list from the extracted ipk must find the packed models in etc/conwrt/models."""
+        ipk_path = _build_ipk(self.output_dir)
+        _extract_ipk(ipk_path, self.extract_dir)
+        share = os.path.join(self.extract_dir, "data", "usr", "share", "conwrt")
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "PYTHONPATH": share,
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "CONWRT_RUST_MIGRATION_DELAY": "0",
+        }
+
+        res = subprocess.run(
+            [sys.executable, "-m", "conwrt", "list"],
+            cwd=self.extract_dir, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        expected_ids = sorted(p.stem for p in (ROOT / "models").glob("*.json"))
+        self.assertGreater(len(expected_ids), 0)
+        listed_ids = sorted(
+            line.split()[0]
+            for line in res.stdout.splitlines()
+            if line and not line.startswith(("Model ID", "-", f"{len(expected_ids)} model(s)"))
+        )
+        self.assertEqual(listed_ids, expected_ids)
+        self.assertIn(f"{len(expected_ids)} model(s) valid in models", res.stdout)
+
     def test_ipk_byte_reproducible(self) -> None:
         """Two consecutive builds of the same tree must be byte-identical so
         the size gate cannot coin-flip on tar/ar timestamp jitter (#1023)."""
