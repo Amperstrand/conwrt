@@ -14,8 +14,10 @@
 #                                                     # drop merged branch, prune,
 #                                                     # delete merged [gone]-remote
 #                                                     # branches. A stop that refuses
-#                                                     # (pidfiles left, or git keeping
-#                                                     # the worktree) keeps the row.
+#                                                     # (pidfiles left, lane-local
+#                                                     # credentials/inventory, or git
+#                                                     # keeping the worktree) keeps
+#                                                     # the row.
 #                                                     # The lane is where its ledger
 #                                                     # row says, else ../conwrt-<name>.
 #   scripts/dev-session.sh list
@@ -158,6 +160,60 @@ TOML
     echo "cargo target isolation: $cfg"
 }
 
+# Canonical path without requiring the target to exist yet (handles symlinks
+# and platforms where realpath lacks -m).
+canon_path() { # path
+    realpath -m -- "$1" 2>/dev/null \
+        || python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+# Non-empty lane-local credential or inventory files inside a worktree (#1030).
+# data/ and scripts/data/ are gitignored, so `git worktree remove` and
+# `git clean -fdx` would delete them without warning. Also checks
+# CONWRT_CREDENTIALS_FILE when it resolves inside the worktree. Prints one
+# canonical path per line; never reads or prints file contents.
+lane_data_files() { # worktree
+    local wt="$1"
+    [ -d "$wt" ] || return 0
+    local wt_real
+    wt_real="$(canon_path "$wt")"
+    local -a cands=(
+        "$wt/data/device-credentials.jsonl"
+        "$wt/data/inventory.jsonl"
+        "$wt/scripts/data/device-credentials.jsonl"
+        "$wt/scripts/data/inventory.jsonl"
+    )
+    if [ -n "${CONWRT_CREDENTIALS_FILE:-}" ]; then
+        case "$CONWRT_CREDENTIALS_FILE" in
+          /*) cands+=("$CONWRT_CREDENTIALS_FILE") ;;
+          *)  cands+=("$wt/$CONWRT_CREDENTIALS_FILE" "$CONWRT_CREDENTIALS_FILE") ;;
+        esac
+    fi
+    local -a seen=()
+    local cand real prev dup
+    for cand in "${cands[@]}"; do
+        if ! [ -f "$cand" ] || ! [ -s "$cand" ]; then
+            continue
+        fi
+        real="$(canon_path "$cand")"
+        case "$real" in
+          "$wt_real"/*) ;;
+          *) continue ;;
+        esac
+        dup=0
+        for prev in "${seen[@]+"${seen[@]}"}"; do
+            if [ "$prev" = "$real" ]; then
+                dup=1
+                break
+            fi
+        done
+        if [ "$dup" = 0 ]; then
+            seen+=("$real")
+            printf '%s\n' "$real"
+        fi
+    done
+}
+
 case "$cmd" in
   start)
     name="${1:?usage: dev-session.sh start <name> [base-ref]}"
@@ -177,12 +233,30 @@ case "$cmd" in
     ensure_cargo_isolation "$worktree"
     mkdir -p "$(pid_dir "$name")"
     ledger_add "$name" "$worktree" ""
+    if [ -n "${CONWRT_CREDENTIALS_FILE:-}" ]; then
+        case "$CONWRT_CREDENTIALS_FILE" in
+          /*)
+            _creds_resolved="$(canon_path "$CONWRT_CREDENTIALS_FILE")"
+            _wt_real="$(canon_path "$worktree")"
+            case "$_creds_resolved" in
+              "$_wt_real"/*)
+                creds_note="$CONWRT_CREDENTIALS_FILE (via CONWRT_CREDENTIALS_FILE — still lane-local inside $worktree)" ;;
+              *)
+                creds_note="$CONWRT_CREDENTIALS_FILE (via CONWRT_CREDENTIALS_FILE — outlives this lane)" ;;
+            esac ;;
+          *)
+            creds_note="$CONWRT_CREDENTIALS_FILE (via CONWRT_CREDENTIALS_FILE — CWD-relative, lane-local from $worktree)" ;;
+        esac
+    else
+        creds_note="data/device-credentials.jsonl (lane-local default; set CONWRT_CREDENTIALS_FILE=$REPO_ROOT/data/device-credentials.jsonl to outlive the lane)"
+    fi
     cat <<EOF
 worktree: $worktree  (branch $name/feat from $base)
 cargo:    worktree-local target/ (isolated from any host-global pin)
 pid dir:  $(pid_dir "$name")   — write PIDs here; kill ONLY these
 stash:    one stack for every worktree of this repository — do NOT git stash
           here; commit work in progress to the lane branch (AGENTS.md rule 6)
+creds:    $creds_note
 next:
   cd $worktree
   python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
@@ -232,6 +306,22 @@ EOF
                  fi ;;
             esac
         done
+        exit 1
+    fi
+    lane_data="$(lane_data_files "$worktree")"
+    if [ -n "$lane_data" ]; then
+        {
+            echo "WARNING: lane-local credential/inventory file(s) in $worktree — refusing to remove:"
+            while IFS= read -r f; do
+                [ -n "$f" ] || continue
+                lines="$({ awk 'END{print NR}' < "$f"; } 2>/dev/null || echo "?")"
+                echo "  $f ($lines line(s))"
+            done <<< "$lane_data"
+            echo "These files are gitignored and would be deleted with the worktree."
+            echo "Preserve them in $REPO_ROOT/data/ (keep mode 0600 on device-credentials.jsonl),"
+            echo "remove the lane copy, then re-run: scripts/dev-session.sh stop $name"
+            echo "session '$name' NOT stopped: its worktree and its ledger row are kept"
+        } >&2
         exit 1
     fi
     git -C "$REPO_ROOT" fetch --prune origin </dev/null >/dev/null 2>&1 \
@@ -389,6 +479,8 @@ for pr in json.load(sys.stdin):
                 action="report only (remote branch ahead of merged local tip)"
             elif compgen -G "$(pid_dir "$(lane_session "$wt")")/*.pid" >/dev/null; then
                 action="PROTECTED (leftover pidfiles — run stop)"
+            elif [ -n "$(lane_data_files "$wt")" ]; then
+                action="PROTECTED (lane-local credentials/inventory — run stop)"
             else
                 action="retire (remove worktree + branch)"
                 retired=0
