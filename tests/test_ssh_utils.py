@@ -1,6 +1,8 @@
 """Tests for SSH/SCP command builders."""
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -11,6 +13,7 @@ from ssh_utils import (
     DROPBEAR_AUTH_KEYS_PATH,
     DROPBEAR_SSH_OPTIONS,
     _read_boot_id,
+    _read_boot_state,
     check_ssh,
     run_ssh,
     scp_cmd,
@@ -294,6 +297,94 @@ class TestReadBootId(TestCase):
     def test_empty_when_ssh_cannot_run(self, mock_run):
         self.assertEqual(_read_boot_id("192.168.1.1"), "")
         self.assertEqual(_read_boot_id("192.168.1.1"), "")
+
+
+class TestReadBootState(TestCase):
+    """The boot id and the install process come over ONE SSH invocation (#1083)."""
+
+    def _read(self, processes, stdout, rc=0):
+        with patch("ssh_utils.run_ssh") as mock_run:
+            mock_run.return_value = MagicMock(returncode=rc, stdout=stdout, stderr="")
+            answer = _read_boot_state("192.168.1.1", processes)
+        return answer, mock_run.call_args[0][1]
+
+    def test_no_process_named_reads_the_boot_id_alone(self):
+        answer, command = self._read((), "boot-a\n")
+        self.assertEqual(answer, ("boot-a", None))
+        self.assertEqual(command, "cat /proc/sys/kernel/random/boot_id")
+
+    def test_the_processes_are_named_in_the_same_invocation(self):
+        answer, command = self._read(("sysupgrade", "mtd"), "boot-a\nINSTALL=0\n")
+        self.assertEqual(answer, ("boot-a", True))
+        self.assertTrue(command.startswith("cat /proc/sys/kernel/random/boot_id; "))
+        self.assertIn("[s]ysupgrade", command)
+        self.assertIn("[m]td", command)
+
+    def test_no_install_process_running(self):
+        answer, _command = self._read(("sysupgrade",), "boot-a\nINSTALL=1\n")
+        self.assertEqual(answer, ("boot-a", False))
+
+    def test_an_unreadable_process_list_is_no_evidence(self):
+        for tail in ("INSTALL=unknown", "INSTALL=2", ""):
+            with self.subTest(tail=tail):
+                answer, _command = self._read(("sysupgrade",), "boot-a\n" + tail + "\n")
+                self.assertEqual(answer, ("boot-a", None))
+
+    def test_an_unreadable_boot_id(self):
+        answer, _command = self._read(("sysupgrade",), "INSTALL=0\n")
+        self.assertEqual(answer[0], "")
+        answer, _command = self._read(("sysupgrade",), "boot-a\nINSTALL=0\n", rc=255)
+        self.assertEqual(answer, ("", None))
+
+    def _unit_answer(self, processes, process_lines):
+        """The real probe command under a local shell against a scripted
+        process list, the way a unit answers it. The list ends with the
+        command line of the shell running the probe, which names the process
+        it looks for."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp)
+            (fake / "boot_id").write_text("boot-a\n")
+            (fake / "listing").write_text("".join(line + "\n" for line in process_lines))
+            (fake / "cat").write_text(
+                "#!/bin/sh\n"
+                f'[ "$1" = /proc/sys/kernel/random/boot_id ] && exec /bin/cat "{tmp}/boot_id"\n'
+                'exec /bin/cat "$@"\n')
+            (fake / "ps").write_text(
+                "#!/bin/sh\n"
+                f'cat "{tmp}/listing"; tr "\\0" " " < /proc/$PPID/cmdline 2>/dev/null; echo\n')
+            for name in ("cat", "ps"):
+                (fake / name).chmod(0o755)
+            env = {**os.environ, "PATH": tmp + os.pathsep + os.environ.get("PATH", "")}
+
+            def run(ip, command, **kwargs):
+                return subprocess.run(["sh", "-c", command], capture_output=True, text=True,
+                                      timeout=20, check=False, env=env)
+
+            with patch("ssh_utils.run_ssh", side_effect=run):
+                return _read_boot_state("192.168.1.1", processes)
+
+    def test_the_command_runs_and_finds_the_install_process(self):
+        answer = self._unit_answer(("sysupgrade",), [" 417 root     908 S    /bin/sh /sbin/sysupgrade -n /tmp/test.bin"])
+        self.assertEqual(answer, ("boot-a", True))
+
+    def test_the_command_runs_and_sees_the_install_process_gone(self):
+        answer = self._unit_answer(("sysupgrade",), [" 417 root     908 S    /bin/sh /sbin/mtd -r write /tmp/test.bin firmware"])
+        self.assertEqual(answer, ("boot-a", False))
+
+    def test_the_command_does_not_match_itself(self):
+        """The probe's own command line names the process it looks for."""
+        answer = self._unit_answer(("sysupgrade",), [])
+        self.assertEqual(answer, ("boot-a", False))
+
+    def test_unsafe_process_names_are_dropped(self):
+        answer, command = self._read(("bad'name", "-rf", ""), "boot-a\n")
+        self.assertEqual(answer, ("boot-a", None))
+        self.assertEqual(command, "cat /proc/sys/kernel/random/boot_id")
+
+    def test_an_install_name_with_a_dash_still_matches(self):
+        answer, command = self._read(("mtd-write",), "boot-a\nINSTALL=0\n")
+        self.assertEqual(answer, ("boot-a", True))
+        self.assertIn("[m]td-write", command)
 
 
 class TestPortSupport:

@@ -461,56 +461,142 @@ class TestNoteBootIdBeforeFlash:
         assert ctx.flash_from_running_boot is False
 
 
+def _polls(boot_ids, installing=None):
+    """Poll answers for the wait: each a boot id, on a unit whose install
+    process state is *installing* (None: its process list cannot be read)."""
+    return ((boot_id, installing) for boot_id in boot_ids)
+
+
 class TestWaitForNewBoot:
-    def _wait(self, answers, old_boot_id, timeout=900):
+    PROCESSES = ("sysupgrade",)
+
+    def _wait(self, answers, old_boot_id, timeout=900, install_processes=PROCESSES):
         from conwrt.flash_utils import _wait_for_new_boot
         clock = itertools.count(0, 10)
         with (
-            patch("conwrt.flash_utils._read_boot_id", side_effect=answers) as read,
+            patch("conwrt.flash_utils._read_boot_state", side_effect=answers) as read,
             patch("conwrt.flash_utils.ts", side_effect=lambda: next(clock)),
             patch("conwrt.flash_utils.time.sleep"),
             patch("conwrt.flash_utils.log") as logged,
         ):
-            seen = _wait_for_new_boot("1.2.3.4", old_boot_id=old_boot_id, timeout=timeout)
+            seen = _wait_for_new_boot("1.2.3.4", old_boot_id=old_boot_id, timeout=timeout,
+                                      install_processes=install_processes)
         messages = " ".join(str(c.args[0]) for c in logged.call_args_list)
         return seen, read.call_count, messages
 
     def test_a_unit_that_never_drops_off_is_not_a_reboot(self):
-        seen, polls, messages = self._wait(itertools.repeat("boot-a"), "boot-a")
+        seen, polls, messages = self._wait(_polls(itertools.repeat("boot-a")), "boot-a")
         assert seen is False
         assert polls > 10
         assert "still on the boot from before the flash" in messages
 
     def test_a_different_boot_id_ends_the_wait(self):
-        seen, polls, messages = self._wait(["boot-a", "", "boot-b"], "boot-a")
+        seen, polls, messages = self._wait(_polls(["boot-a", "", "boot-b"]), "boot-a")
         assert seen is True
         assert polls == 3
 
     def test_an_ssh_blip_without_a_reboot_is_not_a_reboot(self):
-        answers = itertools.chain(["boot-a", "", "boot-a"], itertools.repeat("boot-a"))
+        answers = _polls(itertools.chain(["boot-a", "", "boot-a"], itertools.repeat("boot-a")))
         seen, polls, messages = self._wait(answers, "boot-a")
         assert seen is False
         assert "still on the boot from before the flash" in messages
 
     def test_a_unit_that_never_answers_is_not_a_reboot(self):
-        seen, polls, messages = self._wait(itertools.repeat(""), "boot-a")
+        seen, polls, messages = self._wait(_polls(itertools.repeat("")), "boot-a")
         assert seen is False
         assert "did not come back" in messages
 
     def test_without_a_boot_id_the_unit_from_before_the_flash_does_not_count(self):
-        seen, polls, messages = self._wait(itertools.repeat("boot-a"), "")
+        seen, polls, messages = self._wait(_polls(itertools.repeat("boot-a")), "")
         assert seen is False
         assert "answered on every poll" in messages
 
     def test_without_a_boot_id_a_drop_and_return_counts(self):
-        seen, polls, messages = self._wait(["boot-a", "boot-a", "", "boot-a"], "")
+        seen, polls, messages = self._wait(_polls(["boot-a", "boot-a", "", "boot-a"]), "")
         assert seen is True
         assert polls == 4
 
     def test_without_a_boot_id_a_unit_already_down_counts_when_it_answers(self):
-        seen, polls, messages = self._wait(["", "boot-a"], "")
+        seen, polls, messages = self._wait(_polls(["", "boot-a"]), "")
         assert seen is True
         assert polls == 2
+
+    def test_no_install_process_on_two_polls_in_a_row_ends_the_wait_early(self):
+        seen, polls, messages = self._wait(_polls(itertools.repeat("boot-a"), False), "boot-a")
+        assert seen is False
+        assert polls == 2
+        assert "No install process is running and the boot id is still the one from before the flash" in messages
+        assert "did not take effect" in messages
+        assert "after 900s" not in messages
+
+    def test_the_wait_is_told_what_to_look_for(self):
+        from conwrt.flash_utils import _wait_for_new_boot
+        with (
+            patch("conwrt.flash_utils._read_boot_state", side_effect=_polls(itertools.repeat("boot-a"))) as read,
+            patch("conwrt.flash_utils.ts", side_effect=[0, 0, 900]),
+            patch("conwrt.flash_utils.time.sleep"),
+            patch("conwrt.flash_utils.log"),
+        ):
+            _wait_for_new_boot("1.2.3.4", old_boot_id="boot-a", install_processes=("dd", "sync"))
+        assert read.call_args.args == ("1.2.3.4", ("dd", "sync"))
+
+    def test_a_unit_still_running_its_install_is_not_failed_early(self):
+        seen, polls, messages = self._wait(_polls(itertools.repeat("boot-a"), True), "boot-a")
+        assert seen is False
+        assert polls > 10
+        assert "still on the boot from before the flash" in messages
+        assert "No install process is running" not in messages
+
+    def test_a_unit_whose_process_list_cannot_be_read_is_not_failed_early(self):
+        seen, polls, messages = self._wait(_polls(itertools.repeat("boot-a"), None), "boot-a")
+        assert seen is False
+        assert polls > 10
+        assert "No install process is running" not in messages
+
+    def _not_failed_early(self, answers):
+        seen, polls, messages = self._wait(answers, "boot-a")
+        assert seen is False
+        assert polls > 10
+        assert "No install process is running" not in messages
+
+    def test_an_install_process_that_shows_again_keeps_the_wait_going(self):
+        self._not_failed_early([("boot-a", False if n % 2 else True) for n in range(100)])
+
+    def test_a_poll_that_cannot_read_the_process_list_breaks_the_row(self):
+        self._not_failed_early([("boot-a", False if n % 2 else None) for n in range(100)])
+
+    def test_a_unit_that_drops_and_returns_on_the_old_boot_with_no_install_process_is_done(self):
+        seen, polls, messages = self._wait([("boot-a", False), ("", None), ("boot-a", False), ("boot-a", False)],
+                                           "boot-a")
+        assert seen is False
+        assert polls == 4
+        assert "No install process is running" in messages
+
+    def test_a_new_boot_ends_the_wait_whatever_the_install_process_does(self):
+        seen, polls, messages = self._wait([("boot-a", True), ("", None), ("boot-b", False)], "boot-a")
+        assert seen is True
+        assert polls == 3
+
+    def test_without_a_boot_id_from_before_the_flash_nothing_ends_the_wait_early(self):
+        seen, polls, messages = self._wait(_polls(itertools.repeat("boot-a"), False), "")
+        assert seen is False
+        assert polls > 10
+        assert "answered on every poll" in messages
+
+
+class TestInstallProcessesOf:
+    def test_the_default_command_leaves_mtd(self):
+        from conwrt.flash_utils import _install_processes_of
+        assert _install_processes_of("mtd -r write /tmp/firmware.bin firmware") == ("mtd",)
+
+    def test_a_custom_command_is_looked_for_by_its_own_tool_too(self):
+        from conwrt.flash_utils import _install_processes_of
+        assert _install_processes_of("dd if=/tmp/firmware.bin of=/dev/mtd3") == ("mtd", "dd")
+        assert _install_processes_of("/sbin/flashcp -v /tmp/fw.bin /dev/mtd3") == ("mtd", "flashcp")
+
+    def test_nothing_named_still_leaves_mtd(self):
+        from conwrt.flash_utils import _install_processes_of
+        assert _install_processes_of("") == ("mtd",)
 
 
 class TestFindModelIdByBoard:

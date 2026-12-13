@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import itertools
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -914,7 +915,7 @@ class TestHandleSysupgradeBooting(TestCase):
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING, profile=profile)
         eq = queue.Queue()
         self.handler(ctx, eq)
-        mock_wait.assert_called_once_with("10.0.0.5", old_boot_id="")
+        mock_wait.assert_called_once_with("10.0.0.5", old_boot_id="", install_processes=())
 
     @patch("conwrt.flash_dispatcher.verify_router")
     @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
@@ -923,7 +924,7 @@ class TestHandleSysupgradeBooting(TestCase):
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING, profile=profile)
         eq = queue.Queue()
         self.handler(ctx, eq)
-        mock_wait.assert_called_once_with(DEFAULT_IP, old_boot_id="")
+        mock_wait.assert_called_once_with(DEFAULT_IP, old_boot_id="", install_processes=())
 
     @patch("conwrt.flash_dispatcher.verify_router")
     @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
@@ -933,7 +934,7 @@ class TestHandleSysupgradeBooting(TestCase):
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING, profile=profile)
         eq = queue.Queue()
         self.handler(ctx, eq)
-        mock_wait.assert_called_once_with("192.168.1.1", old_boot_id="")
+        mock_wait.assert_called_once_with("192.168.1.1", old_boot_id="", install_processes=())
         self.assertEqual(ctx.state, State.COMPLETE)
 
     @patch("conwrt.flash_dispatcher.verify_router")
@@ -961,77 +962,181 @@ class TestHandleSysupgradeBooting(TestCase):
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING, pre_flash_boot_id="boot-a")
         eq = queue.Queue()
         self.handler(ctx, eq)
-        mock_wait.assert_called_once_with("192.168.1.1", old_boot_id="boot-a")
+        mock_wait.assert_called_once_with("192.168.1.1", old_boot_id="boot-a", install_processes=())
         self.assertEqual(ctx.state, State.COMPLETE)
 
 
 class _FakeUnit:
-    """Answers each boot id read with the next scripted answer, "" once the script is spent."""
+    """Answers each probe with the next scripted answer, "" once the script is spent.
+
+    An answer is the boot id, or a ``(boot_id, processes)`` pair with the
+    command lines the unit runs then: its install process is running when one
+    of the names the wait looks for is a whole word on a line, the way the
+    unit's own ``ps w | grep -w`` sees it. ``None`` instead of a list: the
+    process list cannot be read.
+    """
 
     def __init__(self, script):
         self.answers = list(script)
         self.reads = 0
 
-    def read(self, device_ip):
+    def _next(self):
         self.reads += 1
         return self.answers.pop(0) if self.answers else ""
+
+    def read(self, device_ip):
+        answer = self._next()
+        return answer[0] if isinstance(answer, tuple) else answer
+
+    def probe(self, device_ip, install_processes=()):
+        answer = self._next()
+        if not isinstance(answer, tuple):
+            return answer, None
+        boot_id, processes = answer
+        running = None
+        if processes is not None:
+            words = {word for line in processes for word in re.split(r"[\W_]+", line)}
+            running = bool(words.intersection(install_processes))
+        return boot_id, running
 
 
 class TestSysupgradeRebootGate(TestCase):
     """Uploading, rebooting and booting in sequence against a scripted unit."""
 
-    def _run(self, unit):
+    MTD_COMMAND = "mtd write /tmp/firmware.bin firmware"
+
+    def _run(self, unit, flash_method="sysupgrade", mtd_command=MTD_COMMAND):
         from conwrt.flash_dispatcher import (
             _handle_sysupgrade_booting, _handle_sysupgrade_rebooting, _handle_sysupgrade_uploading,
         )
         clock = itertools.count(0, 10)
-        ctx = _make_ctx(state=State.SYSUPGRADE_UPLOADING)
+        profile = _make_profile(flash_method=flash_method)
         eq = queue.Queue()
         with (
+            tempfile.TemporaryDirectory() as tmpdir,
             patch("conwrt.flash_dispatcher._flash_via_sysupgrade", return_value=True),
-            patch("conwrt.flash_dispatcher.sha256_file", return_value="abc123"),
+            patch("conwrt.flash_dispatcher._flash_via_mtd_write", return_value=True),
+            patch("conwrt.flash_dispatcher.load_model",
+                  return_value={"flash_methods": {"mtd-write": {"command": mtd_command}}}),
             patch("flash.context._read_boot_id", side_effect=unit.read),
-            patch("conwrt.flash_utils._read_boot_id", side_effect=unit.read),
+            patch("conwrt.flash_utils._read_boot_state", side_effect=unit.probe),
             patch("conwrt.flash_utils.ts", side_effect=lambda: next(clock)),
             patch("conwrt.flash_utils.time.sleep"),
+            patch("conwrt.flash_utils.log") as logged,
             patch("conwrt.flash_dispatcher.verify_router") as verify,
         ):
+            image = Path(tmpdir) / "test.bin"
+            image.write_bytes(b"\x00" * 1024)
+            ctx = _make_ctx(state=State.SYSUPGRADE_UPLOADING, profile=profile, image_path=str(image))
             _handle_sysupgrade_uploading(ctx, eq)
             _handle_sysupgrade_rebooting(ctx, eq)
             _handle_sysupgrade_booting(ctx, eq)
-        return ctx, verify
+        messages = " ".join(str(c.args[0]) for c in logged.call_args_list)
+        return ctx, verify, messages
 
     def test_a_unit_that_stays_up_through_the_flash_window_is_not_complete(self):
         unit = _FakeUnit(["boot-a"] * 100)
-        ctx, verify = self._run(unit)
+        ctx, verify, _messages = self._run(unit)
         self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
         self.assertEqual(ctx.state, State.FAILED)
         verify.assert_not_called()
 
     def test_a_unit_that_reboots_is_complete(self):
         unit = _FakeUnit(["boot-a", "boot-a", "boot-a", "", "", "boot-b"])
-        ctx, verify = self._run(unit)
+        ctx, verify, _messages = self._run(unit)
         self.assertEqual(ctx.state, State.COMPLETE)
         verify.assert_called_once()
         self.assertEqual(unit.reads, 6)
 
+    def _failed_while(self, processes):
+        """The unit keeps answering on its old boot with *processes* running."""
+        unit = _FakeUnit([("boot-a", processes)] * 100)
+        ctx, verify, messages = self._run(unit)
+        self.assertEqual(ctx.state, State.FAILED)
+        verify.assert_not_called()
+        self.assertGreater(unit.reads, 10)
+        self.assertNotIn("No install process is running", messages)
+        return unit
+
+    def _failed_once_done(self, processes, **run):
+        """The unit runs *processes* for three polls, then nothing, and never
+        reboots: the wait ends two polls after the process is gone."""
+        unit = _FakeUnit([("boot-a", processes)] * 4 + [("boot-a", [])] * 10)
+        ctx, verify, messages = self._run(unit, **run)
+        self.assertEqual(ctx.state, State.FAILED)
+        verify.assert_not_called()
+        self.assertEqual(unit.reads, 6)
+        self.assertIn("No install process is running and the boot id is still the one from before the flash",
+                      messages)
+
+    def test_an_install_that_exits_without_a_reboot_ends_the_wait_early(self):
+        """A rejected image: sysupgrade is gone at once and the unit stays up."""
+        unit = _FakeUnit([("boot-a", [])] * 10)
+        ctx, verify, messages = self._run(unit)
+        self.assertEqual(ctx.install_processes, ("sysupgrade",))
+        self.assertEqual(ctx.state, State.FAILED)
+        verify.assert_not_called()
+        self.assertEqual(unit.reads, 3)
+        self.assertIn("the flash did not take effect", messages)
+
+    def test_a_unit_still_running_sysupgrade_is_not_failed_early(self):
+        self._failed_while(["/bin/sh /sbin/sysupgrade -n /tmp/test.bin"])
+
+    def test_a_unit_whose_process_list_cannot_be_read_is_not_failed_early(self):
+        self._failed_while(None)
+
+    def test_an_install_process_that_shows_again_keeps_the_wait_going(self):
+        unit = _FakeUnit([("boot-a", [] if n % 2 else ["sysupgrade -n /tmp/test.bin"]) for n in range(100)])
+        ctx, verify, messages = self._run(unit)
+        self.assertEqual(ctx.state, State.FAILED)
+        self.assertGreater(unit.reads, 10)
+        self.assertNotIn("No install process is running", messages)
+
+    def test_an_mtd_write_without_a_reboot_ends_the_wait_once_the_write_is_done(self):
+        self._failed_once_done(["mtd write /tmp/test.bin firmware"], flash_method="mtd-write")
+
+    def test_a_unit_still_running_its_mtd_write_is_not_failed_early(self):
+        unit = _FakeUnit([("boot-a", ["mtd write /tmp/test.bin firmware"])] * 100)
+        ctx, verify, messages = self._run(unit, flash_method="mtd-write")
+        self.assertEqual(ctx.install_processes, ("mtd",))
+        self.assertEqual(ctx.state, State.FAILED)
+        self.assertGreater(unit.reads, 10)
+        self.assertNotIn("No install process is running", messages)
+
+    def test_a_custom_mtd_command_is_looked_for_by_its_own_tool(self):
+        command = "dd if=/tmp/test.bin of=/dev/mtd3"
+        self._failed_once_done(["dd if=/tmp/test.bin of=/dev/mtd3"], flash_method="mtd-write", mtd_command=command)
+
 
 class TestFlashFromRunningBootRebootGate(TestCase):
     """Every flow that starts a flash from a running system ends in the
-    OPENWRT_BOOTING boot-id gate (#1080)."""
+    OPENWRT_BOOTING boot-id gate (#1080), which ends early once the flow's
+    install process is gone and the unit still runs the old boot (#1083)."""
+
+    # What each flow leaves on the unit while it writes
+    WRITING = {
+        "oem-http": ["sysupgrade -n /tmp/sysupgrade.bin"],
+        "oem-ftp": ["mtd write /tmp/sysupgrade.bin firmware"],
+        "edgeos": ["dd of=/dev/mmcblk0p2 bs=4096"],
+        "extreme": ["sysupgrade -n /tmp/sysupgrade.bin"],
+    }
 
     def _flows(self):
-        """The real first steps of the three flows, their network calls stubbed."""
-        from flash.oem_handlers import oem_reboot_wait_and_install
+        """The real first steps of the flows, their network calls stubbed."""
+        from flash.oem_handlers import get_oem_install_processes, oem_reboot_wait_and_install
         from conwrt.handlers_edgeos import _handle_edgeos_stage2_flashing
         from conwrt.extreme import _handle_extreme_sysupgrade_flashing
 
-        def oem_install(ctx, eq):
-            with (
-                patch("flash.oem_handlers.check_ssh", return_value=True),
-                patch("flash.oem_handlers.time.sleep"),
-            ):
-                ctx.state = oem_reboot_wait_and_install(ctx, ctx.profile.openwrt_ip, MagicMock(return_value=True))
+        def oem_install(method):
+            def install(ctx, eq):
+                with (
+                    patch("flash.oem_handlers.check_ssh", return_value=True),
+                    patch("flash.oem_handlers.time.sleep"),
+                ):
+                    ctx.state = oem_reboot_wait_and_install(
+                        ctx, ctx.profile.openwrt_ip, MagicMock(return_value=True),
+                        get_oem_install_processes(method))
+            return install
 
         def edgeos_flash(ctx, eq):
             with (
@@ -1050,7 +1155,8 @@ class TestFlashFromRunningBootRebootGate(TestCase):
             ):
                 _handle_extreme_sysupgrade_flashing(ctx, eq)
 
-        return {"oem": oem_install, "edgeos": edgeos_flash, "extreme": extreme_flash}
+        return {"oem-http": oem_install("oem-http"), "oem-ftp": oem_install("oem-ftp"),
+                "edgeos": edgeos_flash, "extreme": extreme_flash}
 
     def _flash_then_wait(self, start_flash, unit):
         """Run the real start of the flash and then the OPENWRT_BOOTING wait against *unit*.
@@ -1064,9 +1170,10 @@ class TestFlashFromRunningBootRebootGate(TestCase):
         with (
             tempfile.TemporaryDirectory() as tmpdir,
             patch("flash.context._read_boot_id", side_effect=unit.read),
-            patch("conwrt.flash_utils._read_boot_id", side_effect=unit.read),
+            patch("conwrt.flash_utils._read_boot_state", side_effect=unit.probe),
             patch("conwrt.flash_utils.ts", side_effect=lambda: next(clock)),
             patch("conwrt.flash_utils.time.sleep"),
+            patch("conwrt.flash_utils.log") as logged,
             patch("conwrt.flash_dispatcher.SSHMonitor") as monitor,
             patch("conwrt.flash_dispatcher._wait_for_event_or_timeout", return_value=Event.SSH_UP) as old_wait,
             patch("conwrt.flash_dispatcher.verify_router") as verify,
@@ -1078,26 +1185,66 @@ class TestFlashFromRunningBootRebootGate(TestCase):
             start_flash(ctx, eq)
             self.assertEqual(ctx.state, State.OPENWRT_BOOTING)
             _handle_openwrt_booting(ctx, eq)
-        return ctx, verify, monitor, old_wait
+        messages = " ".join(str(c.args[0]) for c in logged.call_args_list)
+        return ctx, verify, monitor, old_wait, messages
+
+    def _not_complete(self, name, unit, reads):
+        ctx, verify, monitor, old_wait, messages = self._flash_then_wait(self._flows()[name], unit)
+        self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
+        self.assertEqual(ctx.state, State.FAILED)
+        verify.assert_not_called()
+        monitor.assert_not_called()
+        old_wait.assert_not_called()
+        self.assertEqual(unit.reads, reads)
+        return ctx, messages
 
     def test_a_unit_that_never_reboots_is_not_complete(self):
-        for name, start_flash in self._flows().items():
+        for name in self._flows():
             with self.subTest(flow=name):
-                ctx, verify, monitor, old_wait = self._flash_then_wait(start_flash, _FakeUnit(["boot-a"] * 100))
-                self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
-                self.assertEqual(ctx.state, State.FAILED)
-                verify.assert_not_called()
-                monitor.assert_not_called()
-                old_wait.assert_not_called()
+                self._not_complete(name, _FakeUnit(["boot-a"] * 100), 90)
 
     def test_a_unit_that_reboots_is_complete(self):
-        for name, start_flash in self._flows().items():
+        for name in self._flows():
             with self.subTest(flow=name):
-                ctx, verify, monitor, old_wait = self._flash_then_wait(start_flash, _FakeUnit(["boot-a", "", "boot-b"]))
-                self.assertEqual(ctx.state, State.COMPLETE)
+                _ctx, verify, monitor, old_wait, _messages = self._flash_then_wait(
+                    self._flows()[name], _FakeUnit(["boot-a", "", "boot-b"]))
+                self.assertEqual(_ctx.state, State.COMPLETE)
                 verify.assert_called_once()
                 monitor.assert_not_called()
                 old_wait.assert_not_called()
+
+    def test_an_install_that_exits_without_a_reboot_ends_the_wait_early(self):
+        for name, processes in self.WRITING.items():
+            with self.subTest(flow=name):
+                unit = _FakeUnit([("boot-a", processes)] * 2 + [("boot-a", [])] * 10)
+                ctx, messages = self._not_complete(name, unit, 4)
+                self.assertIn("No install process is running and the boot id is still the one from before the flash",
+                              messages)
+
+    def test_a_unit_still_writing_is_not_failed_early(self):
+        for name, processes in self.WRITING.items():
+            with self.subTest(flow=name):
+                unit = _FakeUnit([("boot-a", processes)] * 100)
+                _ctx, messages = self._not_complete(name, unit, 90)
+                self.assertNotIn("No install process is running", messages)
+
+    def test_the_edgeos_sync_after_the_write_is_not_the_end_of_the_flash(self):
+        unit = _FakeUnit([("boot-a", self.WRITING["edgeos"])] * 3 + [("boot-a", ["sync"])] * 100)
+        _ctx, messages = self._not_complete("edgeos", unit, 90)
+
+    def test_a_unit_whose_process_list_cannot_be_read_is_not_failed_early(self):
+        for name in self._flows():
+            with self.subTest(flow=name):
+                unit = _FakeUnit([("boot-a", None)] * 100)
+                _ctx, messages = self._not_complete(name, unit, 90)
+                self.assertNotIn("No install process is running", messages)
+
+    def test_an_install_process_that_shows_again_keeps_the_wait_going(self):
+        for name, processes in self.WRITING.items():
+            with self.subTest(flow=name):
+                unit = _FakeUnit([("boot-a", [] if n % 2 else processes) for n in range(100)])
+                _ctx, messages = self._not_complete(name, unit, 90)
+                self.assertNotIn("No install process is running", messages)
 
 
 # ===================================================================
@@ -1313,7 +1460,7 @@ class TestOpenwrtBootingRebootGate(TestCase):
         clock = itertools.count(0, 10)
         ctx = _make_ctx(state=State.OPENWRT_BOOTING, **ctx_fields)
         with (
-            patch("conwrt.flash_utils._read_boot_id", side_effect=unit.read),
+            patch("conwrt.flash_utils._read_boot_state", side_effect=unit.probe),
             patch("conwrt.flash_utils.ts", side_effect=lambda: next(clock)),
             patch("conwrt.flash_utils.time.sleep"),
             patch("conwrt.flash_dispatcher.SSHMonitor") as monitor,
@@ -1365,8 +1512,18 @@ class TestOpenwrtBootingRebootGate(TestCase):
         ctx = _make_ctx(state=State.OPENWRT_BOOTING, profile=profile,
                         pre_flash_boot_id="boot-a", flash_from_running_boot=True)
         self.handler(ctx, queue.Queue())
-        mock_wait.assert_called_once_with("10.0.0.5", old_boot_id="boot-a")
+        mock_wait.assert_called_once_with("10.0.0.5", old_boot_id="boot-a", install_processes=())
         mock_old_wait.assert_not_called()
+        self.assertEqual(ctx.state, State.COMPLETE)
+
+    @patch("conwrt.flash_dispatcher.verify_router")
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
+    @patch("conwrt.flash_dispatcher._wait_for_event_or_timeout", return_value=Event.SSH_UP)
+    def test_the_wait_is_told_what_the_flash_left_running(self, mock_old_wait, mock_wait, mock_verify):
+        ctx = _make_ctx(state=State.OPENWRT_BOOTING, flash_from_running_boot=True,
+                        pre_flash_boot_id="boot-a", install_processes=("dd", "sync"))
+        self.handler(ctx, queue.Queue())
+        mock_wait.assert_called_once_with("192.168.1.1", old_boot_id="boot-a", install_processes=("dd", "sync"))
         self.assertEqual(ctx.state, State.COMPLETE)
 
     @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=False)

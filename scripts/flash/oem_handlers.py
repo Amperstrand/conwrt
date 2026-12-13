@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 import time
+from collections.abc import Sequence
 from typing import Optional
 
 from flash.context import log, sha256_file, ts
@@ -64,7 +65,8 @@ def _read_xssid_cookie(cookie_file: str) -> str:
 # ─── Shared OEM post-upload: poll SSH, SCP, install, verify ────
 
 
-def oem_reboot_wait_and_install(ctx, openwrt_ip: str, install_fn) -> Optional[State]:
+def oem_reboot_wait_and_install(ctx, openwrt_ip: str, install_fn,
+                                install_processes: Sequence[str] = ()) -> Optional[State]:
     """Shared reboot→poll SSH→SCP sysupgrade image→install→transition.
 
     Called by OEM_REBOOTING handler for both oem-http and oem-ftp methods.
@@ -77,7 +79,8 @@ def oem_reboot_wait_and_install(ctx, openwrt_ip: str, install_fn) -> Optional[St
 
     The install reboots a system that is answering on SSH right now, so the
     boot it is started from is recorded first: OPENWRT_BOOTING then waits
-    for a boot other than that one (#1080).
+    for a boot other than that one (#1080). *install_processes* names what
+    install_fn leaves running on the unit while it writes (#1083).
 
     Returns:
         State.OPENWRT_BOOTING on success, State.FAILED on failure,
@@ -99,7 +102,7 @@ def oem_reboot_wait_and_install(ctx, openwrt_ip: str, install_fn) -> Optional[St
                 log("No sysupgrade image found — initramfs only, skipping permanent install")
                 return State.COMPLETE
 
-            _note_boot_id_before_flash(ctx, openwrt_ip)
+            _note_boot_id_before_flash(ctx, openwrt_ip, install_processes)
             success = install_fn(ctx, openwrt_ip)
             if success:
                 return State.OPENWRT_BOOTING
@@ -590,10 +593,12 @@ def install_mtd_write(ctx, openwrt_ip: str) -> bool:
 OEM_METHOD_CONFIG = {
     "oem-http": {
         "install_fn": install_sysupgrade,
+        "install_processes": ("sysupgrade",),
         "has_prepare": False,  # no FTP-enable step
     },
     "oem-ftp": {
         "install_fn": install_mtd_write,
+        "install_processes": ("mtd",),
         "has_prepare": True,   # must enable FTP service first
     },
 }
@@ -603,6 +608,12 @@ def get_oem_install_fn(method_name: str):
     """Get the install function for an OEM flash method."""
     config = OEM_METHOD_CONFIG.get(method_name, {})
     return config.get("install_fn", install_sysupgrade)
+
+
+def get_oem_install_processes(method_name: str) -> tuple:
+    """The processes the OEM flash method's install leaves on the unit."""
+    config = OEM_METHOD_CONFIG.get(method_name, {})
+    return config.get("install_processes", ("sysupgrade",))
 
 
 def oem_has_prepare_step(method_name: str) -> bool:

@@ -4,11 +4,12 @@ import json
 import os
 import subprocess
 import time
+from collections.abc import Sequence
 from typing import Optional
 
 from flash.context import log, ts
 from model_loader import find_model_by_board_name
-from ssh_utils import _read_boot_id, scp_cmd, ssh_cmd
+from ssh_utils import _read_boot_state, scp_cmd, ssh_cmd
 from platform_utils import detect_platform
 from config import load_config as _load_config
 from conwrt.monitors import check_ssh
@@ -162,7 +163,25 @@ def _flash_via_mtd_write(device_ip: str, firmware_path: str, ssh_key: Optional[s
         return False
 
 
-def _wait_for_new_boot(device_ip: str, old_boot_id: str = "", timeout: int = 900) -> bool:
+# Polls in a row without the install process that end the new-boot wait early.
+INSTALL_GONE_POLLS = 2
+
+
+def _install_processes_of(command: str) -> tuple[str, ...]:
+    """The processes a flash command leaves on the unit while it runs.
+
+    ``mtd``, the writer of the default command and of every model so far,
+    and the command word a custom command names instead of it.
+    """
+    words = command.split()
+    named = os.path.basename(words[0]) if words else ""
+    if named and named != "mtd" and named[0].isalnum() and named.replace("-", "").replace("_", "").isalnum():
+        return ("mtd", named)
+    return ("mtd",)
+
+
+def _wait_for_new_boot(device_ip: str, old_boot_id: str = "", timeout: int = 900,
+                       install_processes: Sequence[str] = ()) -> bool:
     """Wait until the unit at *device_ip* runs a boot other than *old_boot_id*.
 
     Answering on SSH is not proof of a reboot: a unit keeps answering for a
@@ -170,18 +189,35 @@ def _wait_for_new_boot(device_ip: str, old_boot_id: str = "", timeout: int = 900
     With *old_boot_id* the wait ends only on a different boot id. Without
     one it ends only after a poll has failed at least once, so the unit from
     before the flash is never taken for the rebooted one (#1080).
+
+    *install_processes* names the processes the flash command leaves on the
+    unit while it writes (``sysupgrade``, ``mtd``, ``dd``...). A unit that
+    still runs one is still flashing, so only its boot id ends the wait. A
+    unit still on the boot from before the flash with none of them running
+    on INSTALL_GONE_POLLS polls in a row never rebooted: the flash did not
+    take effect, and the wait ends there (#1083). A poll that cannot read
+    the process list is no evidence: the wait goes on to the timeout.
     """
     log(f"Waiting for a new boot to answer at {device_ip}...")
     start = ts()
     saw_down = False
+    gone_polls = 0
     boot_id = ""
     while ts() - start < timeout:
-        boot_id = _read_boot_id(device_ip)
+        boot_id, installing = _read_boot_state(device_ip, install_processes)
         if not boot_id:
             saw_down = True
         elif boot_id != old_boot_id and (old_boot_id or saw_down):
             log(f"A new boot answers at {device_ip} (boot id {boot_id}).")
             return True
+        if installing is False and old_boot_id and boot_id == old_boot_id:
+            gone_polls += 1
+        else:
+            gone_polls = 0
+        if gone_polls >= INSTALL_GONE_POLLS:
+            log("No install process is running and the boot id is still the one "
+                f"from before the flash after {int(ts() - start)}s: the flash did not take effect.")
+            return False
         time.sleep(10)
     if boot_id and old_boot_id:
         log(f"Unit at {device_ip} is still on the boot from before the flash after {timeout}s "

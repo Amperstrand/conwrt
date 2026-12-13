@@ -185,7 +185,8 @@ def _handle_edgeos_stage2_flashing(ctx: RecoveryContext, event_queue: queue.Queu
 
     The flash reboots the initramfs that is answering on SSH right now, so
     the boot it is started from is recorded first: OPENWRT_BOOTING then
-    waits for a boot other than that one (#1080).
+    waits for a boot other than that one (#1080). While the script runs,
+    ``dd`` writes the rootfs and ``sync`` flushes it.
     """
     openwrt_ip = ctx.profile.openwrt_ip or DEFAULT_IP
     profile = ctx.profile
@@ -223,7 +224,7 @@ def _handle_edgeos_stage2_flashing(ctx: RecoveryContext, event_queue: queue.Queu
 
     log("Stage 2: Flashing squashfs kernel + rootfs to eMMC...")
     ctx._say_fn("Flashing firmware. Do not unplug.")
-    _note_boot_id_before_flash(ctx, openwrt_ip)
+    _note_boot_id_before_flash(ctx, openwrt_ip, ("dd", "sync"))
 
     ssh_command = ssh_cmd(openwrt_ip,
                           f"sh -c '{flash_script}'",
