@@ -489,7 +489,11 @@ check_tooling() {
 #     answer no ping while everything else passes (read 2026-12-05), so a
 #     gateway that is silent is not a finding. Only the ping is bound to the
 #     device, so only the ping is the line's verdict: 3 of 3 passes, 1 or 2
-#     is a warning, none is a failure. The lookup cannot be bound without a
+#     is a warning, none is a failure. A ping that cannot start is none of
+#     these: BusyBox ping says `bad address '<name>'` for a device that is
+#     not a netdev here and for a target that does not resolve, and exits 1
+#     like three lost pings (conwrt#1103) — that is UNKNOWN, the gate's
+#     error, never the line's verdict. The lookup cannot be bound without a
 #     write (no `nslookup -I` on this image): the kernel routes it by its
 #     preferred default, which on a unit with two defaults need not be this
 #     line's. A resolver that answers says names resolve from this unit and
@@ -513,8 +517,16 @@ check_probe() {
         note "probe: the lookup to the resolver goes through ${other:-another device}, the kernel's preferred way, not through $dev: the line about names is about this unit, not about the line"
       fi
     fi
-    got="$(ping -c 3 -W 2 -I "$dev" "$PROBE_TARGET" </dev/null 2>/dev/null | grep -c ' bytes from ')"
-    if [ "$got" -eq 3 ]; then ok "probe: 3 of 3 replies from $PROBE_TARGET through $dev"
+    # Both streams, and into a variable: the doctor writes nothing. What ping
+    # says about a name it cannot use is on stderr; read as a count of
+    # replies it is 0 of 3, the line's verdict for a gate that named a
+    # netdev the image does not have (conwrt#1103).
+    pout="$(ping -c 3 -W 2 -I "$dev" "$PROBE_TARGET" </dev/null 2>&1)"
+    said="$(printf '%s\n' "$pout" | grep 'bad address' | head -1)"
+    got="$(printf '%s\n' "$pout" | grep -c ' bytes from ')"
+    if [ -n "$said" ]; then
+      unk "probe: could not run ($said) — $dev, the device netifd names for the line, is not a netdev on this unit, or $PROBE_TARGET does not resolve. That is a gate error, not packet loss: the gate is wrong for this image, not the line. A gate that names the ECM netdev usb0 on a wwand unit says exactly this (conwrt#1103)"
+    elif [ "$got" -eq 3 ]; then ok "probe: 3 of 3 replies from $PROBE_TARGET through $dev"
     elif [ "$got" -gt 0 ]; then
       warn "probe: $got of 3 replies from $PROBE_TARGET through $dev: the line carries traffic (a reply came back through the device), but $((3 - got)) of 3 pings drew no reply"
     elif [ "$dns_ok" = 1 ]; then

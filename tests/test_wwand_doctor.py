@@ -18,7 +18,10 @@ Pinned classes:
    unit said "nothing passes" while a name resolved). Only the ping is bound
    to the device, so only the ping is the line's verdict: the lookup follows
    the kernel's preferred default, and a resolver that answers is never the
-   line carrying traffic (conwrt#1097).
+   line carrying traffic (conwrt#1097). A ping that cannot start — BusyBox
+   says ``bad address`` for a device that is not a netdev on the unit and
+   for a target that does not resolve — is UNKNOWN: the gate's error, never
+   the line's verdict (conwrt#1103).
 2. THE OUTPUT IS PASTEABLE. The fake unit's status carries unique fake
    identifiers (IMEI, IMSI, ICCID, EID) and addresses. None may reach the
    default output; ``--full`` is the positive control that they are there to
@@ -261,10 +264,22 @@ exit 0
 
 # `ping-lost`: how many of the three replies are lost. `ping-silent`: a target
 # that answers nothing, as the unit's gateway and resolver do (read 2026-12-05).
+# `ping-bad-dev`: the netdev named after -I is not on the unit, and `ping-bad-target`:
+# the target does not resolve. BusyBox ping answers `ping: bad address '<name>'` on
+# stderr to both, prints no reply and exits 1 — the status of three lost pings
+# (read on the unit 2026-12-11, conwrt#1103).
 PING = r"""\
 cat >/dev/null
 echo "ping $*" >> "$STUB_DIR/calls"
 target="$(eval "printf '%s' \${$#}")"
+dev=""
+prev=""
+for arg in "$@"; do
+  [ "$prev" = "-I" ] && dev="$arg"
+  prev="$arg"
+done
+if [ -f "$STUB_DIR/ping-bad-dev" ]; then echo "ping: bad address '$dev'" >&2; exit 1; fi
+if [ -f "$STUB_DIR/ping-bad-target" ]; then echo "ping: bad address '$target'" >&2; exit 1; fi
 lost="$(cat "$STUB_DIR/ping-lost" 2>/dev/null)"
 [ "$target" = "$(cat "$STUB_DIR/ping-silent" 2>/dev/null)" ] && lost=3
 n=$((3 - ${lost:-0}))
@@ -457,11 +472,15 @@ class Unit:
     def set_log(self, text: str) -> None:
         self.stubs.joinpath("log.txt").write_text(text)
 
-    def set_kernel(self, *, default_route: bool = True, addr: str = "10.77.0.17/32 brd 10.77.0.17 scope global wwand0") -> None:
-        self.stubs.joinpath("addr-wwand0.txt").write_text(f"9: wwand0    inet {addr}\\       valid_lft forever preferred_lft forever\n")
-        self.stubs.joinpath("route-default.txt").write_text(
-            "default via 10.77.0.18 dev wwand0  \n" if default_route else ""
-        )
+    def set_kernel(
+        self,
+        *,
+        default_route: bool = True,
+        addr: str = "10.77.0.17/32 brd 10.77.0.17 scope global wwand0",
+        dev: str = "wwand0",
+    ) -> None:
+        self.stubs.joinpath(f"addr-{dev}.txt").write_text(f"9: {dev}    inet {addr}\\       valid_lft forever preferred_lft forever\n")
+        self.stubs.joinpath("route-default.txt").write_text(f"default via 10.77.0.18 dev {dev}  \n" if default_route else "")
 
     def add_daemon(self, pid: int = DAEMON, port: bool = True) -> None:
         holds = [AT_DEV, "/dev/ttyUSB0", "/dev/ttyUSB1"] if port else []
@@ -722,6 +741,94 @@ def test_the_ping_target_and_the_name_are_the_operator_s(unit):
     assert one_line(r, "PASS", "replies") == "probe: 3 of 3 replies from <addr> through wwand0"
     full = unit.run("--probe", "--full").stdout  # the positive control: --full names the target
     assert "probe: 3 of 3 replies from 192.0.2.1 through wwand0" in full
+
+
+@pytest.mark.parametrize("dev", ["wwand0", "usb0"])
+def test_ping_bad_address_is_an_unknown_gate_error_not_packet_loss(unit, dev):
+    """conwrt#1103: `ping: bad address '<name>'` is a gate error, never 0 of 3 packet loss.
+
+    BusyBox ping says `bad address` on stderr and exits 1 for a `-I` netdev
+    that is not on the unit — the ECM netdev `usb0` on one that runs wwand —
+    and for a target that does not resolve: the exit status of three lost
+    pings. Read as a count, that was 0 of 3 and the line's verdict. It is
+    UNKNOWN: the gate could not run, which says nothing about the line.
+    """
+    unit.set_status(l3=dev)
+    unit.set_netifd(l3=dev)
+    unit.set_kernel(dev=dev)
+    unknown = (
+        f"probe: could not run (ping: bad address '{dev}') — {dev}, the device netifd names for the line, is not a netdev on this unit, "
+        "or <addr> does not resolve. That is a gate error, not packet loss: the gate is wrong for this image, not the line. "
+        "A gate that names the ECM netdev usb0 on a wwand unit says exactly this (conwrt#1103)"
+    )
+    unit.stubs.joinpath("ping-bad-dev").touch()
+    r = unit.run("--probe")
+    assert r.returncode == 2, r.stdout
+    assert lines_of(r, "FAIL") == [] and lines_of(r, "WARN") == [], r.stdout
+    assert lines_of(r, "UNKNOWN") == [unknown], r.stdout
+    assert "0 of 3" not in r.stdout and "the line's verdict" not in r.stdout
+    assert one_line(r, "VERDICT", "") == "cannot say: 1 unknown, nothing failed (failed 0, unknown 1, warnings 0)"
+    assert r.stderr == "", r.stderr  # ping's own words are kept, not passed through
+    assert f"ping -c 3 -W 2 -I {dev} 9.9.9.9" in unit.calls()
+    # The target is the operator's, and the default output masks it; --full is the positive control.
+    full = unit.run("--probe", "--full")
+    assert full.returncode == 2 and one_line(full, "UNKNOWN", "could not run") == unknown.replace("<addr>", "9.9.9.9")
+    # With the resolver failing too, the ping is still the gate's error: one FAIL, the resolver's own line.
+    unit.stubs.joinpath("dns-fail").touch()
+    r = unit.run("--probe")
+    assert r.returncode == 1, r.stdout
+    assert lines_of(r, "FAIL") == ["probe: example.com does not resolve through the line's resolver"]
+    assert lines_of(r, "UNKNOWN") == [unknown], r.stdout
+    assert "0 of 3" not in r.stdout
+    # The controls: the same unit passes once ping can bind, and a ping that is lost is the line's verdict as before.
+    unit.stubs.joinpath("dns-fail").unlink()
+    unit.stubs.joinpath("ping-bad-dev").unlink()
+    r = unit.run("--probe")
+    assert r.returncode == 0, r.stdout
+    assert one_line(r, "PASS", "replies") == f"probe: 3 of 3 replies from <addr> through {dev}"
+    unit.stubs.joinpath("ping-lost").write_text("3\n")
+    r = unit.run("--probe")
+    assert r.returncode == 1, r.stdout
+    assert one_line(r, "FAIL", "probe") == (
+        f"probe: 0 of 3 replies from <addr> through {dev} — no reply came back through the device. "
+        "The ping is bound to the device, so this is the line's verdict whatever the resolver answered (conwrt#1097). "
+        f"ICMP may be blocked on this network: a TCP test bound to {dev} as a device, not to its address, is the next rung"
+    )
+
+
+def test_a_ping_target_that_does_not_resolve_is_the_same_gate_error(unit):
+    """BusyBox ping says `bad address` for an unresolvable target too: a gate error, not a dead line."""
+    unit.stubs.joinpath("ping-bad-target").touch()
+    unit.env["DOCTOR_PING_TARGET"] = "no-such-host.invalid"
+    r = unit.run("--probe")
+    assert r.returncode == 2, r.stdout
+    assert lines_of(r, "FAIL") == [], r.stdout
+    assert lines_of(r, "UNKNOWN") == [
+        "probe: could not run (ping: bad address 'no-such-host.invalid') — wwand0, the device netifd names for the line, "
+        "is not a netdev on this unit, or no-such-host.invalid does not resolve. That is a gate error, not packet loss: "
+        "the gate is wrong for this image, not the line. "
+        "A gate that names the ECM netdev usb0 on a wwand unit says exactly this (conwrt#1103)"
+    ]
+    assert "0 of 3" not in r.stdout
+    assert r.stderr == "", r.stderr
+
+
+def test_the_gate_error_is_read_from_ping_s_own_words_and_writes_nothing(unit):
+    """No other command is asked, and nothing is written: the verdict comes from what ping said."""
+    before = unit.tree()
+    r = unit.run("--probe")
+    assert r.returncode == 0, r.stdout
+    passing = set(unit.calls())
+    marker = unit.stubs.joinpath("ping-bad-dev")
+    marker.touch()
+    r = unit.run("--probe")
+    assert r.returncode == 2, r.stdout
+    assert set(unit.calls()) == passing
+    # Neither run wrote anything: the fake unit is as it was, apart from the stubs' own record and the test's marker.
+    stubs = unit.stubs.relative_to(unit.stubs.parent)
+    before[str(stubs / "calls")] = (unit.stubs / "calls").lstat().st_size
+    before[str(stubs / "ping-bad-dev")] = marker.lstat().st_size
+    assert unit.tree() == before
 
 
 # --------------------------------------------------------------------------
