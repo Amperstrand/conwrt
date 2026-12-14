@@ -574,3 +574,68 @@ def test_the_failure_prone_ruleset_is_built_before_pbr_is_rewritten():
     assert nft_at < pbr_at, (
         "the per-leg ruleset must be built before the pbr policy is rewritten"
     )
+
+
+# --- reboot persistence: "running now" is not "will run again" --------------
+#
+# Measured on the unit 2026-12-13: converged pbr config, installed binary, dead
+# daemon, and `/etc/init.d/nr7101-failover enabled` exiting 1. The role's enable
+# step was `enable ... || true`, so the play went green and the next reboot
+# would come up with no failover at all while pbr kept its last leg.
+
+
+def test_a_discarded_init_enable_is_not_a_success():
+    body = read(TASKS)
+    code = [l for l in body.splitlines() if not l.strip().startswith("#")]
+    swallowed = [l for l in code
+                 if "nr7101-failover enable" in l and "|| true" in l]
+    assert not swallowed, (
+        "a discarded `enable` is invisible: the play is green and the next "
+        f"reboot has no failover. {swallowed}"
+    )
+    assert "enable-failed" in body, (
+        "the enable step must fail the run when it cannot be written"
+    )
+
+
+def test_role_asserts_the_daemon_will_come_back_after_a_reboot():
+    body = read(TASKS)
+    assert "/etc/init.d/nr7101-failover enabled" in body, (
+        "the symlink is the only claim that survives a crash-looping daemon"
+    )
+    task = body.split("Assert the failover daemon will come back after a reboot", 1)
+    assert len(task) == 2, "the reboot-persistence assertion is missing"
+    tail = task[1]
+    assert "failed_when" in tail, "enabled=no must fail, not be printed"
+    assert "changed_when: false" in tail, (
+        "a read-only assertion must not report a change"
+    )
+    # It must come AFTER the running check: the order encodes that running is
+    # the weaker claim.
+    assert body.index("Assert the failover daemon will come back") > body.index(
+        "is running"
+    )
+
+
+# --- restoring the radio is not restoring the uplink ------------------------
+#
+# `network.wireless up` recreates the vif; the logical interface that owns the
+# address and the default route is netifd's and stays down until ifup. A
+# recovery that stops at `iw dev ... link` reports `recovered` while pbr has no
+# leg — the shape #1182 recorded.
+
+
+def test_radio_recovery_brings_up_the_logical_interface_not_just_the_vif():
+    body = read(TASKS)
+    task = body.split("Restart the radio when the STA vif has no carrier", 1)
+    assert len(task) == 2, "the radio-recovery task is missing"
+    tail = task[1].split("- name:", 1)[0]
+    assert 'ifup "$leg"' in tail, (
+        "the vif can be up while the netifd interface is down; bring the leg up"
+    )
+    assert "network.interface.$leg" in tail and "@.up" in tail, (
+        "success must be defined as the interface being up, not the radio link"
+    )
+    assert "network.wireless down" in tail and "network.wireless up" in tail, (
+        "recovery must stay device-scoped (never bare `wifi`)"
+    )
