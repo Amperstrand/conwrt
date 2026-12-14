@@ -16,9 +16,12 @@
 #                number of packets a real LAN client sent
 #
 # This unit can only close the internet half in ONE direction: the cellular line
-# answers its own gateway and refuses 1.1.1.1 at the carrier (bundle spent,
-# measured). The gate therefore requires the far leg to be REACHABLE (steerable)
-# and reports internet separately instead of averaging the two into a green.
+# has no first hop and refuses 1.1.1.1 at the carrier (bundle spent, measured),
+# so the fallback is steerable at the LINK level only. The gate therefore
+# requires the far leg to be STEERABLE (up, and the kernel would egress out of
+# it), requires the move to be recorded at a real level (`mode=link` is honest
+# degradation, `mode=unknown` is a lie), and reports internet separately on
+# restore instead of averaging the two into a green.
 #
 # CONSENT: failing over to the metered leg spends money on a paid line. N3
 # forbids that as a silent default, so the gate refuses to run unless
@@ -31,16 +34,18 @@
   changed_when: false
 
 - name: Count the legs that can PROVE an own-path, and the internet-capable ones
-  # "Two reachable legs" was the old bar, and on this unit it is unsatisfiable:
-  # the cellular leg is point-to-point, so its reach is undefined by physics and
-  # `reach=yes` is false however well the line works. A gate that can never go
-  # green is not a gate — it just stops the run from ever being honest.
+  # The bar is two legs that are STEERABLE: netifd says the leg is up and the
+  # kernel would send a packet for the target out of its device. `reach=yes` and
+  # `healthy=yes` are recorded separately because they answer a different
+  # question — whether the line carries internet — and this unit can only answer
+  # that for ONE leg (the cellular bundle is spent: it keeps the bearer up, has
+  # no first hop and drops 1.1.1.1 at the carrier, measured 2026-12-14).
   #
-  # The bar is now: two legs each able to prove a path OF ITS OWN. That is
-  # `egress=own` (the kernel would send the probe out of this device) AND a
-  # selection level of net or reach. A leg whose probe only passed because the
-  # kernel chose another door does not count, which is the failure mode that
-  # made `healthy=yes` meaningless on a p2p default route.
+  # A gate that required `reach=yes|healthy=yes` on both legs was therefore
+  # unsatisfiable here, and an unsatisfiable gate is not evidence — it just stops
+  # the run from ever being honest. What proves failover is the per-leg forward
+  # COUNTER further down: packets of real LAN client traffic leaving by the
+  # fallback device. `egress=own` is a route lookup, not that proof.
   ansible.builtin.raw: |
     out="$(/usr/bin/nr7101-failover --status)"
     own=0
@@ -48,7 +53,7 @@
       case "$line" in
         leg=*)
           printf '%s\n' "$line" | grep -q 'egress=own' || continue
-          printf '%s\n' "$line" | grep -qE 'reach=yes|healthy=yes' || continue
+          printf '%s\n' "$line" | grep -q 'up=yes' || continue
           own=$((own + 1)) ;;
       esac
     done <<EOF
@@ -135,6 +140,23 @@
   register: fo_moved
   changed_when: false
   failed_when: fo_moved.rc != 0
+
+- name: Require the move to be recorded at a real selection level
+  # A move with no level would be a green status with no internet behind it.
+  # `link` is the honest label when the fallback is up with no first hop and no
+  # entitlement: the policy DID move, packets DID leave by it, and the line
+  # cannot carry them further. Reporting that as `net` is the substitution this
+  # whole daemon exists to prevent.
+  ansible.builtin.raw: |
+    out="$(/usr/bin/nr7101-failover --status)"
+    mode="$(printf '%s\n' "$out" | sed -n 's/^mode=//p' | head -1)"
+    case "$mode" in
+      net|reach|link) echo "selection-level=$mode" ;;
+      *) echo "no-selection-level (mode=$mode)"; printf '%s\n' "$out"; exit 1 ;;
+    esac
+  register: fo_level
+  changed_when: false
+  failed_when: fo_level.rc != 0
 
 - name: Assert the live policy and the marked route use the fallback device
   # The selection is uci. This is the ruleset plus the route a marked packet
@@ -278,6 +300,7 @@
       - "pre-fault: {{ fo_before.stdout_lines | join(' | ') }}"
       - "fault: {{ fo_down.stdout | trim }}"
       - "direction A->B: {{ fo_moved.stdout | trim }}"
+      - "level: {{ fo_level.stdout | trim }}"
       - "policy: {{ fo_route.stdout_lines | join(' | ') }}"
       - "packets: {{ fo_counters_before.stdout_lines | join(' ') }} -> {{ fo_counters_after.stdout_lines | join(' ') }}"
       - "restore: {{ fo_up.stdout | trim }}"

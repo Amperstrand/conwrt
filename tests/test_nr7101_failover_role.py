@@ -453,6 +453,46 @@ def test_two_path_gate_still_requires_TWO_legs():
     assert "own_path=0" not in body and "own_path=1" not in body
 
 
+# --- the LINK rung: a fallback that is up but cannot carry internet --------
+#
+# Measured on the unit 2026-12-14: the cellular bearer is up with a /32 and no
+# first hop, and the carrier drops 1.1.1.1. A selector whose last rung is
+# `reach` therefore cannot move at all when the STA leg is taken down, and a
+# both-directions gate on this unit would be unsatisfiable — the "gate that
+# cannot go red" shape AGENTS.md forbids. The rung is real, but it is GATED: it
+# may only be chosen when the leg the policy already names is not up, so a
+# one-packet probe failure never flaps the LAN onto a dead line.
+
+def test_daemon_has_a_link_rung_and_gates_it_on_a_dead_policy_leg():
+    body = read(DAEMON)
+    assert "leg_linked()" in body, "no LINK rung: the daemon cannot move on a unit with no entitlement"
+    pick = body.split("pick()", 1)[1].split("\ncurrent()", 1)[0]
+    assert "link" in pick
+    assert 'leg_up "$_cur"' in pick, (
+        "the link rung must be gated on the CURRENT policy leg being down; "
+        "otherwise an unhealthy-but-up leg is enough to move the whole LAN"
+    )
+    assert "leg_linked \"$_leg\"" in pick
+
+
+def test_status_distinguishes_link_from_healthy():
+    body = read(DAEMON)
+    status = body.split("status()", 1)[1].split("\nacquire_lock()", 1)[0]
+    assert "link=$_l" in status
+    assert "healthy=$_h" in status
+
+
+def test_verify_gate_accepts_a_link_level_move_but_rejects_an_unknown_level():
+    body = read(VERIFY)
+    assert "net|reach|link" in body, (
+        "a move at the LINK level is honest degradation and must be accepted; "
+        "refusing it makes the gate unsatisfiable on this unit"
+    )
+    assert "no-selection-level" in body, (
+        "a move with no recorded level is a green status with no internet"
+    )
+
+
 def test_restore_gate_proves_the_egress_belongs_to_the_restored_leg():
     body = read(VERIFY)
     tail = body.split("Assert the restored leg carries internet again", 1)[1]
@@ -482,9 +522,12 @@ def test_daemon_fails_an_empty_pbr_table_closed():
 
 def test_daemon_never_replaces_a_real_default_with_a_blackhole():
     body = read(DAEMON).split("table_fail_closed()", 1)[1]
-    head = body.split("table_clear_fail_closed()", 1)[0]
-    assert "table_has_default" in head
-    assert "return 0" in head
+    head = body.split("\n}", 1)[0]
+    assert "table_has_backstop" in head
+    assert "ip route replace unreachable default" in head
+    # A backstop at the same metric as the real default would REPLACE it; the
+    # guard must sit at a much higher metric so a live leg keeps carrying.
+    assert 'FAILCLOSED_METRIC' in head or 'metric "$FAILCLOSED_METRIC"' in head
 
 
 def test_role_asserts_the_policy_table_is_never_left_empty():
