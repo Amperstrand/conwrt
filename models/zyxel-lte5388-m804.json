@@ -15,6 +15,7 @@
     "nand_mb": 128,
     "modem": "Quectel EG12-EA over USB (2c7c:0512, cdc-wdm0 + ttyUSB0-3)"
   },
+  "mac_oui": [],
   "stock_default_ip": "192.168.1.1",
   "flash_methods": {
     "zycast": {
