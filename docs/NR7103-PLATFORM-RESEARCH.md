@@ -128,3 +128,26 @@ image path): rides the OpenWrt `econet`/en7580-MIPS community work; see
 - Firmware image format (vendor upgrade packages): zytrx 380-byte header +
   OpenSSL "Salted__"-encrypted payload + RSA-signature tail — the gates
   behind flash paths 4. Not relevant to the root/fastboot paths.
+
+## 7. Kernel-module inventory (bringup reference)
+
+138 modules in `/lib/modules/4.19.190/` on the stock rootfs. Notables:
+- `rlt_wifi.ko` — the MediaTek Ralink-lineage WiFi driver (MT7603E-class;
+  EEPROM in `nvcfg`). The proprietary driver interface (`ra0`/`rai0`,
+  `iwpriv` LED controls) — the main obstacle for a mainline-kernel port;
+  the vendor path keeps it as-is.
+- `hw_nat.ko` + the ebtables/tc/connmark/netfilter set — standard OpenWrt
+  networking stack.
+- The 5G modem CCCI driver is built-in (not a module) — modem bringup rides
+  the vendor kernel path.
+- The full module list is in the banked rootfs tree (see below).
+
+## 8. The binary corpus (for future research)
+
+The banked dump includes the full extracted rootfs tree
+(`x280:~/.cache/nr7103-root-dump/rootfs-a/`, 7242 files): the device's own
+`bin/zhttpd` (aarch64 PIE), `bin/zcmd`, `sbin/zyMultiboot`, the whole
+Zyxel OPAL userland, `/web` (the vue SPA), and the default configs — the
+reference corpus for any firmware-level analysis of this model, replacing
+the sibling-binary surrogates used until now. (Sensitive analysis of these
+binaries lives in the private research repo, not here.)
