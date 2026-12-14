@@ -151,3 +151,15 @@ Zyxel OPAL userland, `/web` (the vue SPA), and the default configs — the
 reference corpus for any firmware-level analysis of this model, replacing
 the sibling-binary surrogates used until now. (Sensitive analysis of these
 binaries lives in the private research repo, not here.)
+
+## 9. LK boot-mode mechanism (from the banked lk_a)
+
+The LK reads the **`misc` partition** for the boot mode ("Boot mode:%s is
+selected!", "[LK_AB] open misc fail" — the A/B slot logic also consults it).
+Modes: `normal`, `recovery`, `factory`, `fastboot`. Entering fastboot from
+the running system (root) = write the Android-style bootloader boot
+message to `misc` + reboot. Caveat: fastboot is a USB protocol — the
+NR7103's enclosure has no USB port, so the fastboot door needs the PCB's
+USB pads (case opening) OR the serial LK console (`ttyS0` 921600, the MTK
+LK command line) as the practical unbrick path. The primary flash path
+remains root dd + read-back verification.
