@@ -21,6 +21,7 @@
     "zycast": {
       "description": "Z-Loader Multiboot listen on every boot (~7 s window). Flashes Kernel+Kernel2 via RAS images with the zytrx header for model id 0x05030808. Proven 2026-12-13 from the legacy sender (6 loops, 98-99 pkt/s). See crates/conwrt-zycast/profiles/zyxel-lte5388-m804.json and docs/zycast/lte5388-m804-report.md.",
       "resources_required": ["power", "multicast-l2", "packet-observer"],
+      "envelope": ["zycast-kill-plan"],
       "no_password": true
     }
   },
