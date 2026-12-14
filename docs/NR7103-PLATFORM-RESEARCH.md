@@ -163,3 +163,19 @@ NR7103's enclosure has no USB port, so the fastboot door needs the PCB's
 USB pads (case opening) OR the serial LK console (`ttyS0` 921600, the MTK
 LK command line) as the practical unbrick path. The primary flash path
 remains root dd + read-back verification.
+
+## 10. DTB decode summary (banked `boot_a.dts`, decompiled)
+
+4× Cortex-A55. The mainline-relevant hardware blocks (with the compatible
+strings the Dimensity-family mainline drivers know):
+- **Ethernet: `mediatek,mt753x` switch + `mediatek,eth-mac` +
+  `mediatek,leopard-ethsys`** — the MT753x DSA switch is mainline-
+  supported; the ethsys block is the Dimensity-generation MAC.
+- **eMMC: 2× `mediatek,mt6880-mmc`** (MSDC at 0x11230000 / 0x11240000) —
+  the standard MTK MSDC driver family.
+- Modem: `mediatek,md_ccif4` ×2 (the CCCI/CCIF modem channel).
+- 4× `mediatek,mt6880-pcie`, 3× `mediatek,mt6873-uart`, `mt6765-spi`,
+  6× `mediatek,i2c`, the mt6330 PMIC, LVTS thermal, the GPU/VPU blocks.
+SoC compatibles mix mt6880/mt6873/mt6890 — the Dimensity interop
+generation; the MT6893 mainlining campaign (per the survey) covers the
+same block family. Full DTS in the dump dir for the bringup.
