@@ -214,6 +214,7 @@ eligible and would have passed `ifdown "wwan\r"`.
 | a second converge on an already-converged unit rewrote and reloaded pbr | `want` carried the policy NAME where `uci get` returns the TYPE `policy`; measured `changed=3` on the unit 2026-12-15 | `test_pbr_policy_comparison_uses_the_section_TYPE_not_its_name` |
 | `already-installed` matched the substring test for a fresh install | every converge reported changed and re-ran the pbr reload | `test_pbr_install_is_not_changed_by_its_already_installed_branch` |
 | the unit's pty turned `raw` stdout into CRLF | `^own_path=2$` did not match `own_path=2\r\n`; a registered `wwan\r` would reach `ifdown` | `test_raw_output_from_the_unit_is_not_run_through_a_pty`, `test_verify_assertions_tolerate_a_stray_cr` |
+| the fail-closed backstop was re-installed and re-logged every tick | `ip route show table pbr_wwan` prints `... 42760 ` with a trailing space (BusyBox), so the `42760$` grep never matched | `test_a_backstop_with_busybox_trailing_space_is_not_reinstalled_every_tick` |
 
 ## Known limits
 

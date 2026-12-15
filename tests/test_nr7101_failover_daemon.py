@@ -164,7 +164,9 @@ case "$cmd" in
       { print }
     ' "$f" > "$f.tmp"
     if [ "$cmd" = replace ]; then
-      printf '%s default metric %s\n' "$kind" "${m:-0}" >> "$f.tmp"
+      # BusyBox ip prints a trailing space after the metric; a fixture without
+      # it hides a `$`-anchored grep that never matches on the unit.
+      printf '%s default metric %s \n' "$kind" "${m:-0}" >> "$f.tmp"
     fi
     mv "$f.tmp" "$f"
     exit 0 ;;
@@ -809,6 +811,29 @@ def test_the_backstop_is_installed_while_the_leg_is_still_healthy(tmp_path):
         h["stub"] / "table.pbr_wwan"
     ).read_text(), "a healthy leg still needs its backstop: the next failure is silent"
     assert _mutations(h) == ["replace unreachable pbr_wwan"], _mutations(h)
+
+
+def test_a_backstop_with_busybox_trailing_space_is_not_reinstalled_every_tick(tmp_path):
+    """Measured on the unit 2026-12-15: `ip route show table pbr_wwan` prints
+    `unreachable default metric 42760 ` WITH a trailing space. The anchored
+    `42760$` grep never matched, so the daemon re-ran `ip route replace` and
+    re-logged 'has no fail-closed backstop' on every 15 s tick forever.
+
+    The mutation counter is the tell: replacing an identical route is invisible
+    in `ip route show`, only repeated writes and log spam show it.
+    """
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=False, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=False, dev="wwand0", probe_ok=False, reach_ok=False)
+    _table(h, "pbr_wwan", "")
+
+    _run(h, "--once")
+    assert _mutations(h) == ["replace unreachable pbr_wwan"], _mutations(h)
+    _run(h, "--once")
+    assert _mutations(h) == ["replace unreachable pbr_wwan"], (
+        "a second tick re-installed an already-present backstop: "
+        + repr(_mutations(h))
+    )
 
 
 def test_the_backstop_survives_recovery_and_never_replaces_the_real_default(tmp_path):
