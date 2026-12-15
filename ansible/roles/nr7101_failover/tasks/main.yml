@@ -527,6 +527,21 @@
   changed_when: "'reloaded' in failover_pbr_run.stdout"
   failed_when: failover_pbr_run.rc != 0
 
+- name: Retract stale pbr rules from the generated snapshot (opt-in)
+  # conwrt#1214. Only reached when the operator asked for it. It backs the
+  # snapshot up, removes ONLY the lines whose `comment "<name>"` is not this
+  # role's policy, reloads fw4 and re-reads the chain. Everything about why a
+  # uci prune does not retract a live rule is in the program's header and in
+  # defaults/main.yml.
+  when: nr7101_failover_flush_stale_ruleset | bool
+  ansible.builtin.raw: |
+    NRF_SNAPSHOT='{{ nr7101_failover_nft_snapshot }}' \
+    NRF_OWNED='{{ nr7101_failover_policy_comment }}' \
+      /usr/sbin/nr7101-pbr-ruleset --flush-stale
+  register: failover_stale
+  changed_when: "'stale-rules:retracted' in failover_stale.stdout"
+  failed_when: failover_stale.rc != 0
+
 - name: Assert the LIVE pbr chain carries no foreign policy comment
   # The gate that the uci assertions above cannot be. Measured 2026-12-15: a
   # converge reported success with `uci show pbr` holding only this role's
@@ -535,7 +550,7 @@
   # snapshot at /usr/share/nftables.d/ruleset-post/30-pbr.nft is what fw4
   # re-applies while pbr sits in boot mode, so the CHAIN is the evidence and
   # the snapshot is the authority. Read-only; an unreadable chain fails closed
-  # with the nft exit status. The opt-in retraction is a separate task.
+  # with the nft exit status.
   ansible.builtin.raw: |
     NRF_SNAPSHOT='{{ nr7101_failover_nft_snapshot }}' \
     NRF_OWNED='{{ nr7101_failover_policy_comment }}' \

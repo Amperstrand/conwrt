@@ -268,8 +268,14 @@ nft list chain inet fw4 pbr_prerouting
 Therefore: the **snapshot is authoritative** while pbr is in boot mode, and the
 **chain is the evidence**. A uci assertion proves nothing about either.
 
-The gate is read-only and runs on every converge, so a run that leaves a foreign
-rule applied does not report success.
+`nr7101_failover_flush_stale_ruleset=true` (default **false**) retracts: back the
+snapshot up to `/etc/nr7101-failover/nft-snapshot-<epoch>.bak`, delete only the
+lines whose `comment "<name>"` is foreign (awk, every other line byte-identical),
+`/etc/init.d/firewall reload`, wait, re-read the chain, print
+`stale-rules:retracted(<names>)` and `snapshot-backup:<path>`, and fail if a
+foreign comment survives. With no snapshot it prints `stale-rules:no-snapshot`
+and fails — a blind `rm` of the snapshot leaves the pbr chains absent entirely
+(measured), which is a worse state than a stale rule.
 
 `nr7101_failover_verify=true` adds the both-directions gate:
 
@@ -314,6 +320,7 @@ eligible and would have passed `ifdown "wwan\r"`.
 | a converge owned only its own pbr policy, so foreign `policy`/`include` sections survived and kept steering LAN traffic | live `pbr.pbrprobe` (metered leg) + `pbr.inc1`; `goto pbr_mark_0x030000 comment "pbrprobe"`, `ip rule 29998 ... lookup pbr_wwan0`; converge still reported `unchanged` (conwrt#1212) | `test_foreign_policy_and_include_sections_are_deleted`, `test_the_owned_policy_is_never_pruned`, `test_prune_can_be_turned_off_by_the_operator`, `test_a_foreign_section_makes_a_converged_unit_change`, `test_prune_is_on_by_default` |
 | the prune matched only named `policy`/`include` sections, so an ANONYMOUS `pbr.@pbrprobe[0]=pbrprobe` survived `uci show` while pbr kept compiling it | measured after a successful converge; `uci show pbr` clean, chain still carried `goto pbr_mark_0x030000` (conwrt#1214) | `test_anonymous_and_other_non_config_sections_are_pruned`, `test_the_prune_keeps_the_config_section` |
 | a pruned uci file did not retract the LIVE rule: fw4 re-applies the inlined `/usr/share/nftables.d/ruleset-post/30-pbr.nft`, and pbr refuses to rebuild with no uplink up (boot mode) | `uci show pbr` clean + live `comment "pbrprobe"` in `pbr_prerouting`; `/var/run/pbr.nft` absent (conwrt#1214) | `test_live_chain_gate_goes_red_on_a_foreign_policy_comment`, `test_live_chain_gate_is_green_when_only_the_owned_policy_is_live`, `test_live_chain_gate_fails_closed_when_the_chain_cannot_be_read`, `test_the_live_chain_gate_is_in_the_verify_path_and_names_the_snapshot` |
+| retracting the stale rule by deleting the whole snapshot left the pbr chains absent entirely | measured; a blind `rm` is not a retraction (conwrt#1214) | `test_flush_refuses_to_guess_when_the_snapshot_is_absent`, `test_flush_retracts_only_the_foreign_rule_and_emits_the_backup`, `test_flush_is_a_no_op_when_the_chain_is_already_clean`, `test_the_flush_is_opt_in_and_off_by_default` |
 | `--status` printed a state file that disagreed with the live policy | file `active=wwan0 mode=link` vs policy `wwan`; two active legs on one screen (conwrt#1211) | `test_status_reports_a_disagreeing_state_file_as_stale`, `test_status_prints_the_state_file_when_it_agrees_with_the_selection`, `test_status_calls_the_state_stale_when_the_policy_names_no_leg`, `test_rewriting_the_policy_interface_drops_the_stale_state_file`, `test_an_interface_that_does_not_move_keeps_the_state_file` |
 
 ## Known limits

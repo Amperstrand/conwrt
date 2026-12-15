@@ -160,8 +160,18 @@ comments and pointing at the snapshot. A chain that cannot be read fails closed
 with the nft exit status; "no output" is never "no foreign rules". The
 both-directions gate runs the same check before it moves any traffic.
 
-The gate is read-only and unconditional: a converge that leaves a foreign rule
-applied does not report success.
+`nr7101_failover_flush_stale_ruleset=true` (default **false**) retracts instead of
+failing: it backs the snapshot up to
+`/etc/nr7101-failover/nft-snapshot-<epoch>.bak`, removes **only** lines whose
+`comment "<name>"` is a foreign one (every other line byte-identical — `awk`, not
+a pattern-based `sed`, because a rule line carries braces, quotes and the mark),
+reloads fw4, waits, re-reads the chain, and prints
+`stale-rules:retracted(<names>)` plus `snapshot-backup:<path>`. It fails if a
+foreign comment survives, and it refuses with `stale-rules:no-snapshot` when
+there is no snapshot — a blind delete leaves the pbr chains absent entirely
+(measured), which is not a retraction. This edits a **generated** file: it
+retracts a rule pbr no longer wants, it is not a way to author policy. The next
+pbr rebuild overwrites it.
 
 ## Verification
 

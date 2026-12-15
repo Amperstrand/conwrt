@@ -57,7 +57,7 @@ nr7101_failover_policy: nr7101_lan
 # else legitimately owns pbr sections.
 nr7101_failover_prune_foreign_pbr: true
 
-# Detect pbr rules that are still LIVE in fw4's `pbr_prerouting` chain.
+# Retract stale pbr rules that are still LIVE in fw4's `pbr_prerouting` chain.
 #
 # A uci prune is not evidence. Measured on 192.168.1.1 on 2026-12-15, after a
 # converge that reported success: `uci show pbr` held only this role's config
@@ -70,6 +70,19 @@ nr7101_failover_prune_foreign_pbr: true
 #   * with no uplink up pbr refuses to rebuild ("Uplink/WAN interface is still
 #     down, going back to boot mode"), so /var/run/pbr.nft does not exist and
 #     neither `pbr reload` nor `firewall reload` alone retracts anything.
+#
+# When true, the converge backs the snapshot up to
+# /etc/nr7101-failover/nft-snapshot-<epoch>.bak, removes ONLY the lines whose
+# `comment "<name>"` is not this role's policy, reloads fw4 and re-reads the
+# chain. It refuses when the snapshot is absent — a blind delete leaves the pbr
+# chains absent entirely (measured), which is not a retraction.
+#
+# Off by default: it edits a GENERATED file. That is a retraction of a rule pbr
+# no longer wants, not a way to author policy, and the next pbr rebuild
+# overwrites it. The live-chain GATE runs regardless and fails the converge when
+# a foreign comment is still applied.
+nr7101_failover_flush_stale_ruleset: false
+
 # The generated pbr snapshot fw4 re-applies, and the comment fw4 writes for this
 # role's policy (the policy's `name`). The gate compares the two.
 nr7101_failover_nft_snapshot: /usr/share/nftables.d/ruleset-post/30-pbr.nft

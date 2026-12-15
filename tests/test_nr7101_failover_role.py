@@ -1134,9 +1134,11 @@ def test_the_prune_keeps_the_config_section(tmp_path):
 #      down, going back to boot mode"), so /var/run/pbr.nft does not exist and
 #      neither `pbr reload` nor `firewall reload` alone retracts the stale rule.
 #
-# So the role ships `nr7101-pbr-ruleset --check`: a READ-ONLY gate that reads the
-# LIVE chain, extracts every `comment "<name>"`, and fails when one is not the
-# owned policy.
+# So the role ships `nr7101-pbr-ruleset`:
+#   --check        READ-ONLY gate: read the LIVE chain, extract every
+#                  `comment "<name>"`, fail when one is not the owned policy.
+#   --flush-stale  opt-in retraction: back up the snapshot, remove ONLY lines
+#                  whose comment is foreign, reload fw4, re-read the chain.
 
 RULESET = ROLE / "files/nr7101-pbr-ruleset"
 FIXTURES = REPO / "tests/fixtures/nr7101"
@@ -1152,7 +1154,7 @@ case "$*" in
 esac
 """
 
-STUB_FIREWALL_UNUSED = r"""#!/bin/sh
+STUB_FIREWALL = r"""#!/bin/sh
 # `firewall reload` models the mechanism that keeps the stale rule alive: fw4
 # re-applies /usr/share/nftables.d/ruleset-post/30-pbr.nft, so the live chain
 # becomes the snapshot whether or not pbr rebuilt anything.
@@ -1207,5 +1209,118 @@ OWNED_CHAIN = (FIXTURES / "pbr_prerouting.owned.txt").read_text()
 PBR_SNAPSHOT = (FIXTURES / "30-pbr.nft").read_text()
 
 
+def test_live_chain_gate_goes_red_on_a_foreign_policy_comment(tmp_path):
+    """A gate that cannot go red is not evidence. This is the measured chain."""
+    h = _ruleset_world(tmp_path, live=FOREIGN_CHAIN, snapshot=PBR_SNAPSHOT)
+
+    res = _run_ruleset(h, "--check")
+
+    assert res.returncode != 0, (
+        "the gate passed a chain that carries a foreign `pbrprobe` rule: "
+        + res.stdout
+    )
+    assert "pbrprobe" in res.stdout, (
+        "the failure must NAME the offending comment: " + res.stdout
+    )
+    assert "30-pbr.nft" in res.stdout, (
+        "the failure must say the generated snapshot is authoritative while "
+        "pbr is in boot mode: " + res.stdout
+    )
 
 
+def test_live_chain_gate_is_green_when_only_the_owned_policy_is_live(tmp_path):
+    h = _ruleset_world(tmp_path, live=OWNED_CHAIN, snapshot=PBR_SNAPSHOT)
+
+    res = _run_ruleset(h, "--check")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "pbrprobe" not in res.stdout, res.stdout
+
+
+def test_live_chain_gate_fails_closed_when_the_chain_cannot_be_read(tmp_path):
+    """An unreadable chain must not read as "no foreign comments"."""
+    h = _ruleset_world(tmp_path, live="", snapshot=PBR_SNAPSHOT, nft_rc=1)
+
+    res = _run_ruleset(h, "--check")
+
+    assert res.returncode != 0, "an unreadable chain passed as evidence"
+    assert "1" in res.stdout, (
+        "the failure must carry the nft exit status: " + res.stdout
+    )
+
+
+def test_flush_retracts_only_the_foreign_rule_and_emits_the_backup(tmp_path):
+    """The verified retraction, on a temp copy of the real snapshot shape."""
+    h = _ruleset_world(tmp_path, live=FOREIGN_CHAIN, snapshot=PBR_SNAPSHOT)
+    before = h["snapshot"].read_text().splitlines()
+
+    res = _run_ruleset(h, "--flush-stale")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    after = h["snapshot"].read_text().splitlines()
+    owned = [l for l in before if 'comment "NR7101 LAN failover"' in l]
+    foreign = [l for l in before if 'comment "pbrprobe"' in l]
+    assert len(owned) == 1 and len(foreign) == 1, before
+    assert owned[0] in after, "the owned rule was rewritten or dropped"
+    assert foreign[0] not in after, "the foreign rule survived in the snapshot"
+    assert len(after) == len(before) - 1, (
+        f"exactly one line must go; before={len(before)} after={len(after)}"
+    )
+    assert "stale-rules:retracted(pbrprobe)" in res.stdout, res.stdout
+    assert "snapshot-backup:" in res.stdout, res.stdout
+    backups = sorted(h["backups"].glob("nft-snapshot-*.bak"))
+    assert len(backups) == 1, list(h["backups"].iterdir())
+    assert backups[0].read_text() == "\n".join(before) + "\n", (
+        "the backup is not the pre-edit snapshot"
+    )
+    # fw4 was reloaded, and the chain it re-applied is now clean.
+    assert (h["stub"] / "firewall.calls").read_text().split() == ["reload"]
+    assert "pbrprobe" not in (h["stub"] / "live.chain.txt").read_text()
+
+
+def test_flush_refuses_to_guess_when_the_snapshot_is_absent(tmp_path):
+    """No snapshot means pbr never generated one (boot mode). Deleting blind
+    leaves the pbr chains absent entirely — measured; that is not a fix."""
+    h = _ruleset_world(tmp_path, live=FOREIGN_CHAIN, snapshot=None)
+
+    res = _run_ruleset(h, "--flush-stale")
+
+    assert res.returncode != 0, res.stdout + res.stderr
+    assert "stale-rules:no-snapshot" in res.stdout, res.stdout
+    assert not (h["stub"] / "firewall.calls").exists(), (
+        "fw4 was reloaded with nothing to retract"
+    )
+
+
+def test_flush_is_a_no_op_when_the_chain_is_already_clean(tmp_path):
+    h = _ruleset_world(tmp_path, live=OWNED_CHAIN, snapshot=PBR_SNAPSHOT)
+    before = h["snapshot"].read_text()
+
+    res = _run_ruleset(h, "--flush-stale")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert h["snapshot"].read_text() == before, "a clean chain rewrote the snapshot"
+    assert not (h["stub"] / "firewall.calls").exists()
+    assert not h["backups"].exists() or not list(h["backups"].iterdir())
+
+
+def test_the_live_chain_gate_is_in_the_verify_path_and_names_the_snapshot():
+    """The gate must run in the role's own verify path, not just exist."""
+    verify = read(VERIFY)
+    body = read(TASKS)
+    assert "nr7101-pbr-ruleset --check" in body, (
+        "the converge does not run the live-chain gate"
+    )
+    assert "pbr_prerouting" in read(DEFAULTS) or "pbr_prerouting" in body
+    # And the snapshot path is the documented authority, not an invented one.
+    assert "/usr/share/nftables.d/ruleset-post/30-pbr.nft" in body
+
+
+def test_the_flush_is_opt_in_and_off_by_default():
+    defaults = read(DEFAULTS)
+    assert "nr7101_failover_flush_stale_ruleset: false" in defaults, (
+        "retracting rules by editing the generated snapshot must be opt-in "
+        "(conwrt#1214)"
+    )
+    body = read(TASKS)
+    assert "nr7101_failover_flush_stale_ruleset" in body
