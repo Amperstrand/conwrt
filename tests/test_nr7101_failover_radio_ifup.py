@@ -1,160 +1,107 @@
-"""Radio recovery must bring the LOGICAL uplink up, not just recreate the vif.
-
-Reported (and preserved in docs/nr7101/N2-FAILOVER-FOLLOWUP.md): a targeted
-radio down/up recreated the station interface, but netifd left the logical
-interface (`network.<leg>`) down — so the vif existed and carried no address.
-Association only started after an explicit `ifup <leg>`.
-
-The role's recovery task checked `iw dev <dev> link` and declared success. That
-can be true while the logical interface is down and unaddressed, which is the
-"recovered but still no uplink" shape: the loop that follows sees a dead leg,
-retries, and never converges.
-
-These tests drive the role's recovery task from `tasks/main.yml` under stubbed
-`ubus`/`iw`/`uci`/`ifup` binaries, and assert the LOGICAL interface is brought
-up and then verified — not merely that the radio was cycled.
-
-No hardware required.
-"""
+"""Execute the actual radio recovery task with isolated command stubs."""
+import os
 import pathlib
-import re
-import shutil
-import stat
 import subprocess
-import textwrap
 
+import jinja2
 import pytest
 import yaml
 
 REPO = pathlib.Path(__file__).parents[1]
-TASKS = REPO / "ansible/roles/nr7101_failover/tasks/main.yml"
-DEFAULTS = REPO / "ansible/roles/nr7101_failover/defaults/main.yml"
+TASKS = REPO / 'ansible/roles/nr7101_failover/tasks/main.yml'
 
 
-def _recovery_task() -> dict:
-    doc = yaml.safe_load(TASKS.read_text())
-    for task in doc:
-        name = (task.get("name") or "").lower()
-        if "restart the radio" in name or "recover" in name and "radio" in name:
-            return task
-    raise AssertionError("recovery task not found in tasks/main.yml")
+def task():
+    return next(t for t in yaml.safe_load(TASKS.read_text())
+                if t.get('register') == 'failover_radio')
 
 
-def _script() -> str:
-    t = _recovery_task()
-    body = t.get("ansible.builtin.raw") or t.get("raw") or t.get("shell")
-    assert body, f"recovery task carries no raw body: {t}"
-    return body
-
-
-def _render(body: str) -> str:
-    """Substitute the role's Jinja vars with literal test values."""
-    vals = {
-        "nr7101_failover_sta_leg": "wwan",
-        "nr7101_failover_sta_radio": "radio0",
-        "nr7101_failover_radio_wait": "0",
-        "nr7101_failover_radio_retries": "1",
-    }
-    for k, v in vals.items():
-        body = re.sub(r"\{\{\s*" + k + r"\s*\}\}", v, body)
-    assert "{{" not in body, f"unsubstituted jinja left in the recovery body: {body}"
-    return body
-
-
-STUB = r"""#!/bin/sh
-# One stub dispatching on argv[1], logging every call so the test can assert
-# exactly which recovery verbs ran.
-printf '%s %s\n' "$(basename "$0")" "$*" >> "$STUB/calls.log"
-case "$(basename "$0")" in
-  uci)
-    [ "$1" = "-q" ] && shift 2
-    [ "$1" = "get" ] || exit 1
-    case "$2" in
-      network.wwan.device) echo "${STUB_DEV:-phy0-sta0}" ;;
-      *) exit 1 ;;
-    esac ;;
-  iw)
-    # iw dev <dev> link
-    if [ "${STUB_LINK:-connected}" = "connected" ]; then
-      printf 'Connected to aa:bb:cc:dd:ee:ff (on %s)\n\tSSID: test\n' "$3"
-    else
-      printf 'Not connected.\n'
+STUB = r'''#!/bin/sh
+name=${0##*/}
+printf '%s %s\n' "$name" "$*" >> "$STUB/calls"
+case "$name" in
+uci)
+    [ "$1" = -q ] && shift
+    [ "$1" = get ] && [ "$2" = network.wwan.device ] || exit 1
+    [ "$MODE" = missing ] || echo phy0-sta0 ;;
+iw)
+    if [ "$MODE" != down ] && [ "$MODE" != ubus-fail ] && [ "$MODE" != never-link ] || [ -f "$STUB/up" ] && [ "$MODE" != never-link ]; then
+        echo 'Connected to aa:bb:cc:dd:ee:ff'
+    else echo 'Not connected.'; fi ;;
+ip)
+    if [ "$MODE" = healthy ] || [ -f "$STUB/up" ] && [ "$MODE" != never-address ]; then
+        echo '    inet 192.0.2.10/24 scope global phy0-sta0'
     fi ;;
-  ubus)
-    exit 0 ;;
-  ifup)
-    # Model the logical interface coming up: after ifup, the link reads
-    # connected and the interface is considered up.
-    [ -f "$STUB/ifup.done" ] || : > "$STUB/ifup.done"
-    [ "$(cat "$STUB"/link.state 2>/dev/null)" = "down" ] && echo up > "$STUB/link.state"
-    exit 0 ;;
-  ip)
-    # ip -4 addr show dev <dev> — addressed only after ifup ran
-    if [ -f "$STUB/ifup.done" ]; then
-      echo "    inet 192.0.2.10/24 brd 192.0.2.255 scope global $4"
-    fi
-    exit 0 ;;
-  *) exit 1 ;;
+ifup)
+    [ "$MODE" != ifup-fail ] || exit 7
+    touch "$STUB/up" ;;
+ubus)
+    [ "$MODE" != ubus-fail ] || exit 8 ;;
+sleep) : ;;
+*) exit 99 ;;
 esac
-"""
+'''
 
 
-def _world(tmp_path, *, link_after: str = "connected", needs_ifup: bool = True):
-    stub = tmp_path / "stub"
-    stub.mkdir()
-    for n in ("uci", "iw", "ubus", "ifup", "ip"):
-        p = stub / n
+def run(tmp_path, mode):
+    for name in ('uci', 'iw', 'ip', 'ifup', 'ubus', 'sleep'):
+        p = tmp_path / name
         p.write_text(STUB)
-        p.chmod(p.stat().st_mode | stat.S_IEXEC)
-    # `iw link` answers from this file when the script sets it; default is the
-    # link state AFTER a radio cycle, which is "connected" only if the stub is
-    # told the association came back without ifup.
-    (stub / "link.state").write_text("up" if link_after == "connected" else "down")
-    env = {
-        "PATH": f"{stub}:{_system_path()}",
-        "STUB": str(stub),
-        "STUB_LINK": "connected" if link_after == "connected" else "down",
-        "STUB_DEV": "phy0-sta0",
-    }
-    return {"env": env, "stub": stub}
+        p.chmod(0o755)
+    env = dict(os.environ, STUB=str(tmp_path), MODE=mode,
+               PATH=f'{tmp_path}:/usr/bin:/bin')
+    template = jinja2.Environment().from_string(task()['ansible.builtin.raw'])
+    body = template.render(nr7101_failover_sta_leg='wwan',
+                           nr7101_failover_sta_radio='radio0',
+                           nr7101_failover_radio_wait=0,
+                           nr7101_failover_radio_retries=2)
+    result = subprocess.run(['sh', '-c', body], env=env, text=True,
+                            capture_output=True, timeout=5)
+    calls = (tmp_path / 'calls').read_text().splitlines()
+    changed = jinja2.Environment().compile_expression(task()['changed_when'])(
+        failover_radio={'stdout': result.stdout, 'stdout_lines': result.stdout.splitlines(),
+                        'rc': result.returncode})
+    return result, calls, changed
 
 
-def _system_path() -> str:
-    return "/usr/bin:/bin:/usr/sbin:/sbin"
+def test_healthy_is_unchanged(tmp_path):
+    result, calls, changed = run(tmp_path, 'healthy')
+    assert result.returncode == 0
+    assert not changed
+    assert not any(c.startswith(('ubus ', 'ifup ')) for c in calls)
 
 
-def _run(h):
-    body = _render(_script())
-    return subprocess.run(["sh", "-c", body], env=h["env"],
-                          capture_output=True, text=True, timeout=60)
+def test_associated_unaddressed_only_ifup(tmp_path):
+    result, calls, changed = run(tmp_path, 'addressless')
+    assert result.returncode == 0
+    assert changed
+    assert 'ifup wwan' in calls
+    assert not any(c.startswith('ubus ') for c in calls)
 
 
-def _calls(h) -> list[str]:
-    p = h["stub"] / "calls.log"
-    return p.read_text().splitlines() if p.exists() else []
+def test_disconnected_cycles_only_selected_radio(tmp_path):
+    result, calls, changed = run(tmp_path, 'down')
+    assert result.returncode == 0
+    assert changed
+    assert [c for c in calls if c.startswith('ubus ')] == [
+        'ubus call network.wireless down {"device":"radio0"}',
+        'ubus call network.wireless up {"device":"radio0"}']
+    assert calls.index('ifup wwan') > next(i for i,c in enumerate(calls) if c.startswith('ubus call network.wireless up'))
 
 
-# fw4/E750 lesson: raw bodies must be busybox-safe and free of `|| true` on
-# recovery verbs. These two are pure text assertions on the role file.
-
-def test_recovery_task_mentions_bringing_the_logical_interface_up():
-    body = _script().lower()
-    assert "ifup" in body, (
-        "recovery never brings the logical interface up; a radio cycle alone "
-        "leaves network.<leg> down (the reported finding)"
-    )
-
-
-def test_recovery_no_longer_treats_a_connected_vif_as_complete():
-    """A connected vif with no address is not a recovered uplink."""
-    body = _script().lower()
-    assert "addr" in body or "ifup" in body, (
-        "recovery only checks `iw link`; it must also prove the logical "
-        "interface is up and addressed"
-    )
+@pytest.mark.parametrize('mode', ['ifup-fail', 'ubus-fail', 'never-link', 'never-address'])
+def test_recovery_failure_propagates(tmp_path, mode):
+    result, calls, changed = run(tmp_path, mode)
+    assert result.returncode != 0
+    assert not changed
+    if mode == 'ifup-fail':
+        assert 'ifup-failed' in result.stdout
+    if mode == 'ubus-fail':
+        assert not any(c.startswith('ifup ') for c in calls)
 
 
-def test_recovery_is_scoped_to_the_configured_leg_and_radio():
-    body = _render(_script())
-    assert "radio0" in body, "recovery must scope the radio cycle to the configured radio"
-    assert "wwan" in body, "recovery must scope the interface to the configured leg"
+def test_missing_device_is_unchanged(tmp_path):
+    result, calls, changed = run(tmp_path, 'missing')
+    assert result.returncode == 0
+    assert not changed
+    assert not any(c.startswith(('ubus ', 'ifup ')) for c in calls)

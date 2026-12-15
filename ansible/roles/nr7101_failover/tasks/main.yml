@@ -410,17 +410,17 @@
       if ip -4 addr show dev "$dev" 2>/dev/null | grep -q 'inet '; then
         echo "already-recovered"; exit 0
       fi
+    else
+      ubus call network.wireless down '{"device":"{{ nr7101_failover_sta_radio }}"}' || exit 1
+      sleep 2
+      ubus call network.wireless up '{"device":"{{ nr7101_failover_sta_radio }}"}' || exit 1
+      sleep {{ nr7101_failover_radio_wait }}
     fi
-
-    ubus call network.wireless down '{"device":"{{ nr7101_failover_sta_radio }}"}'
-    sleep 2
-    ubus call network.wireless up '{"device":"{{ nr7101_failover_sta_radio }}"}'
-    sleep {{ nr7101_failover_radio_wait }}
 
     # The logical interface, not just the vif. Scoped to the configured leg and
     # never a bare `ifup`/`network restart` (the latter has cost SSH keys on
     # this fleet).
-    ifup "$leg" >/dev/null 2>&1 || true
+    ifup "$leg" >/dev/null 2>&1 || { echo "ifup-failed"; exit 1; }
 
     # Wait for association AND an address. A vif without an address is not an
     # uplink; reporting it as recovered hides the failure the caller must see.
@@ -442,7 +442,7 @@
     fi
     exit 1
   register: failover_radio
-  changed_when: "'recovered' in failover_radio.stdout"
+  changed_when: "failover_radio.rc == 0 and 'recovered' in failover_radio.stdout_lines"
   failed_when: failover_radio.rc != 0
 
 - name: Enable and reload pbr only when needed (idempotent)
