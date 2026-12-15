@@ -259,3 +259,5 @@ def test_listed_companion_requires_config_convergence_before_device_check(tmp_pa
     assert "would drop: wwan0_6" in result.stdout
     assert "applied=ok" not in result.stdout
     assert h["db"].read_bytes() == before
+    assert _mutations(h) == []
+    assert _fw4_calls(h) == []

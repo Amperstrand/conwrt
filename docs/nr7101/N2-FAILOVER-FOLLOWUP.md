@@ -74,12 +74,15 @@ The coordinating session's read-only bench sample on 2026-12-15 measured:
 This sample is not evidence of an active cellular leak. The old inference that
 WAN membership of `wwan` means cellular membership was incorrect.
 
-Behavioral tests now execute the unchanged guard with a second DHCPv6 logical
-interface configured in the zone and resolving to the primary's `wwand0`.
-Admitting that device through the inspected parent dispatch returns exit 1 and
+The shared-device behavioral fixture defines a second DHCPv6 logical interface
+resolving to the primary's `wwand0`, but its committed zone excludes both
+cellular interface names. It models live dispatch drift: admitting `wwand0`
+through the inspected parent dispatch returns exit 1 and
 `leak:wwan0 -> wwand0`; excluding it returns exit 0. No UCI mutation or fw4 call
-occurs. Thus the same-device case is already caught without companion discovery;
-no production fix was needed for this case.
+occurs. No additional production fix was needed for this device-level case.
+A separate listed-companion fixture includes `wwan0_6` in the committed zone
+and verifies rejection as `config-stale` before the device check; upstream
+companion expansion requires configuration convergence in that case.
 
 Malformed/unresolved `@device` and absent device evidence cannot establish an
 ADD leg's required membership (three negative cases). This is NOT a general
