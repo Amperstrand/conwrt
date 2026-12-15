@@ -144,6 +144,53 @@ def test_parent_dispatch_leak_is_still_reported(tmp_path):
     assert "leak:wwan0" in res.stdout, res.stdout
 
 
+@pytest.mark.parametrize("admitted", [False, True])
+def test_dhcpv6_companion_shares_dropped_cellular_device(tmp_path, admitted):
+    """Companion membership cannot hide the primary's resolved device.
+
+    wwan0_6 is a second logical DHCPv6 interface, not the WiFi wwan.
+    The guard need not discover its name when wwan0 resolves to wwand0.
+    The excluded-device control prevents a test that merely always rejects.
+    """
+    devices = ["wan", "phy0-sta0"] + (["wwand0"] if admitted else [])
+    h = _fw4_eq_world(tmp_path, committed="wan wan6 wwan wwan0_6",
+                      devices=devices)
+    with h["db"].open("a") as f:
+        f.write("network.wwan0_6.proto='dhcpv6'\n"
+                "network.wwan0_6.device='@wwan0'\n")
+    (h["stub"] / "dev.wwan0_6").write_text("wwand0")
+    before = h["db"].read_bytes()
+
+    result = _run(h, *ADD, "--check-only")
+
+    if admitted:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert "leak:wwan0 -> wwand0" in result.stdout
+        assert "applied=ok" not in result.stdout
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "applied=ok" in result.stdout
+    assert h["db"].read_bytes() == before
+    assert _mutations(h) == []
+    assert _fw4_calls(h) == []
+
+
+@pytest.mark.parametrize("device", ["@wwan0", "@@wwan0", ""])
+def test_unresolved_companion_cannot_prove_required_membership(tmp_path, device):
+    """UCI @device is not a resolved netdev; required ADD must not pass."""
+    h = _fw4_eq_world(tmp_path, committed="wan wan6 wwan wwan0_6",
+                      devices=["wan", "phy0-sta0", "wwand0"])
+    with h["db"].open("a") as f:
+        f.write(f"network.wwan0_6.device='{device}'\n")
+    result = _run(h, "--zone", "wan", "--add", "wwan wwan0_6",
+                  "--drop", "", "--check-only")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert ("missing:wwan0_6" if device else "no-device:wwan0_6") in result.stdout
+    assert "applied=ok" not in result.stdout
+    assert _mutations(h) == []
+    assert _fw4_calls(h) == []
+
+
 def test_child_masquerade_alone_is_not_membership(tmp_path):
     """The bare child masquerade must not be read as 'all devices forward'."""
     h = _world(tmp_path, committed="wan wan6 wwan", live="phy0-sta0",

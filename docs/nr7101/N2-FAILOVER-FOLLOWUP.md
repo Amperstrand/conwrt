@@ -62,12 +62,37 @@ body under stubs only.
 
 ### DHCPv6 companion and zone ownership: incomplete evidence
 
-The supplied report starts describing an automatically created DHCPv6 companion
-and an unexpected cellular device in the WAN dispatch set, but ends mid-sentence.
-The causal analysis and full evidence are unavailable here. Do not treat this as
-an established diagnosis or delete a companion interface based on this note.
-Recover the full report and inspect logical-interface/device/zone ownership
-before proposing a change. Preserve the deployment's IPv6 policy.
+The coordinating session's read-only bench sample on 2026-12-15 measured:
+
+- `wwan0`: up, proto `wwand`, device/l3_device `wwand0`.
+- `wwan0_6`: down/pending, proto `dhcpv6`, device `wwand0`;
+  UCI device reference `@wwan0`. No current cellular IPv6 address/prefix.
+- WAN zone networks: `wan wan6 wwan` (WiFi `wwan`, NOT cellular `wwan0`
+  or `wwan0_6`). The `srcnat` oifname and `forward` iifname dispatch sets
+  both contain `wan` and `phy0-sta0`, not `wwand0`.
+
+This sample is not evidence of an active cellular leak. The old inference that
+WAN membership of `wwan` means cellular membership was incorrect.
+
+Behavioral tests now execute the unchanged guard with a second DHCPv6 logical
+interface configured in the zone and resolving to the primary's `wwand0`.
+Admitting that device through the inspected parent dispatch returns exit 1 and
+`leak:wwan0 -> wwand0`; excluding it returns exit 0. No UCI mutation or fw4 call
+occurs. Thus the same-device case is already caught without companion discovery;
+no production fix was needed for this case.
+
+Malformed/unresolved `@device` and absent device evidence cannot establish an
+ADD leg's required membership (three negative cases). This is NOT a general
+fail-closed resolver: `device_of` does not dereference UCI `@` references, and a
+DROP leg without a resolved device may be skipped or compared as a literal.
+The same-device proof depends on the primary resolving to `wwand0`.
+
+Residual acceptance limits: the guard prefers srcnat over forward and does not
+prove separate IPv6 forwarding/routing, other zones/chains, PBR, conntrack or
+flow-offload isolation. IPv4 masquerade and disabled PBR IPv6 are not IPv6
+firewall proof. No live converge, forced radio cycle or packet-path experiment
+was performed for this follow-up. Preserve IPv6 policy; do not delete the
+companion from this sample. Live dual-stack acceptance remains outstanding.
 
 ## Completion boundary
 
