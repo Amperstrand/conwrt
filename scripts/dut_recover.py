@@ -40,7 +40,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from conwrt.sshbench import scp_user_at, ssh_opts
+from conwrt.sshbench import ssh_opts
+from ssh_utils import scp_cmd
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WATCHER = r"""#!/bin/sh
@@ -121,7 +122,7 @@ def main():
         return
 
     if args.from_lab:
-        import yaml, os
+        import yaml
         lab = Path(os.environ.get("CONWRT_LAB", os.path.join(REPO, "data"))) / "lab.yaml"
         cfg = yaml.safe_load(lab.read_text())
         d = cfg["devices"].get(args.from_lab) or sys.exit(f"--from-lab: unknown device {args.from_lab}")
@@ -175,8 +176,8 @@ def main():
 
     # 4. Stage image + watcher (idempotent).
     print(f"[4/6] staging image {args.image}")
-    run(["scp", "-O", "-q", *ssh_opts(timeout=10), args.image,
-        f"{scp_user_at(args.rig)}:/tmp/dut-recovery.bin"])
+    run(scp_cmd(args.rig, args.image, "/tmp/dut-recovery.bin",
+                options=["-O", "-q", *ssh_opts(timeout=10)]))
     script = (WATCHER.replace("__RIP__", rip)
                      .replace("__ENDPOINT__", r["upload_endpoint"])
                      .replace("__FIELD__", r["upload_field"])
@@ -225,7 +226,6 @@ def main():
     else:
         print(f"  WARNING: {dut_ip} not serving HTTP yet — check manually")
     adopt = run(["ssh", "-J", args.rig, *ssh_opts(batch=True),
-                 "-o", "StrictHostKeyChecking=accept-new",
                  f"root@{dut_ip}",
                  "ubus call system board | grep -E '\"model\"|\"version\"'; "
                  "uci set dhcp.lan.ignore='1'; uci set dhcp.lan.ra='disabled'; "

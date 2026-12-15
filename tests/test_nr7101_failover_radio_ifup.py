@@ -36,7 +36,11 @@ ifup)
     [ "$MODE" != ifup-fail ] || exit 7
     touch "$STUB/up" ;;
 ubus)
-    [ "$MODE" != ubus-fail ] || exit 8 ;;
+    [ "$MODE" != ubus-fail ] || exit 8
+    if [ "$2" = network.interface.wwan ]; then
+        [ "$MODE" = netifd-down ] && echo false || echo true
+    fi ;;
+jsonfilter) read -r value; printf '%s\n' "$value" ;;
 sleep) : ;;
 *) exit 99 ;;
 esac
@@ -44,7 +48,7 @@ esac
 
 
 def run(tmp_path, mode):
-    for name in ('uci', 'iw', 'ip', 'ifup', 'ubus', 'sleep'):
+    for name in ('uci', 'iw', 'ip', 'ifup', 'ubus', 'jsonfilter', 'sleep'):
         p = tmp_path / name
         p.write_text(STUB)
         p.chmod(0o755)
@@ -68,7 +72,7 @@ def test_healthy_is_unchanged(tmp_path):
     result, calls, changed = run(tmp_path, 'healthy')
     assert result.returncode == 0
     assert not changed
-    assert not any(c.startswith(('ubus ', 'ifup ')) for c in calls)
+    assert not any(c.startswith(('ubus call network.wireless ', 'ifup ')) for c in calls)
 
 
 def test_associated_unaddressed_only_ifup(tmp_path):
@@ -76,20 +80,20 @@ def test_associated_unaddressed_only_ifup(tmp_path):
     assert result.returncode == 0
     assert changed
     assert 'ifup wwan' in calls
-    assert not any(c.startswith('ubus ') for c in calls)
+    assert not any(c.startswith('ubus call network.wireless ') for c in calls)
 
 
 def test_disconnected_cycles_only_selected_radio(tmp_path):
     result, calls, changed = run(tmp_path, 'down')
     assert result.returncode == 0
     assert changed
-    assert [c for c in calls if c.startswith('ubus ')] == [
+    assert [c for c in calls if c.startswith('ubus call network.wireless ')] == [
         'ubus call network.wireless down {"device":"radio0"}',
         'ubus call network.wireless up {"device":"radio0"}']
     assert calls.index('ifup wwan') > next(i for i,c in enumerate(calls) if c.startswith('ubus call network.wireless up'))
 
 
-@pytest.mark.parametrize('mode', ['ifup-fail', 'ubus-fail', 'never-link', 'never-address'])
+@pytest.mark.parametrize('mode', ['ifup-fail', 'ubus-fail', 'never-link', 'never-address', 'netifd-down'])
 def test_recovery_failure_propagates(tmp_path, mode):
     result, calls, changed = run(tmp_path, mode)
     assert result.returncode != 0
@@ -104,4 +108,4 @@ def test_missing_device_is_unchanged(tmp_path):
     result, calls, changed = run(tmp_path, 'missing')
     assert result.returncode == 0
     assert not changed
-    assert not any(c.startswith(('ubus ', 'ifup ')) for c in calls)
+    assert not any(c.startswith(('ubus call network.wireless ', 'ifup ')) for c in calls)

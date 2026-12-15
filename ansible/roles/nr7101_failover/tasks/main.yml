@@ -97,7 +97,12 @@
       echo "installed-online"
     fi
   register: failover_pkg
-  changed_when: "'installed' in failover_pkg.stdout"
+  # NOT `'installed' in stdout`: the converged branch prints "already-installed",
+  # which contains the substring, so every run on a converged unit reported
+  # changed and re-ran the pbr reload behind it. Measured 2026-12-15: a second
+  # converge on an installed pbr reported changed=1 here. Match the two install
+  # lines whole.
+  changed_when: failover_pkg.stdout is search('(?m)^installed-(offline|online)$')
   failed_when: failover_pkg.rc != 0
 
 - name: Push the failover daemon, its init script and the zone guard
@@ -113,7 +118,8 @@
     changed=0
     for pair in "{{ role_path }}/files/nr7101-failover:/usr/bin/nr7101-failover" \
                 "{{ role_path }}/files/nr7101-failover.init:/etc/init.d/nr7101-failover" \
-                "{{ role_path }}/files/nr7101-zone-guard:/usr/sbin/nr7101-zone-guard"; do
+                "{{ role_path }}/files/nr7101-zone-guard:/usr/sbin/nr7101-zone-guard" \
+                "{{ role_path }}/files/nr7101-pbr-ruleset:/usr/sbin/nr7101-pbr-ruleset"; do
       src="${pair%%:*}"; dst="${pair#*:}"
       want="$(sha256sum "$src" | cut -d' ' -f1)"
       have="$(ssh $opts -p "$port" "$user@$host" "sha256sum $dst 2>/dev/null | cut -d' ' -f1" || true)"
@@ -122,7 +128,7 @@
         changed=1
       fi
     done
-    ssh $opts -p "$port" "$user@$host" 'chmod 755 /usr/bin/nr7101-failover /etc/init.d/nr7101-failover /usr/sbin/nr7101-zone-guard'
+    ssh $opts -p "$port" "$user@$host" 'chmod 755 /usr/bin/nr7101-failover /etc/init.d/nr7101-failover /usr/sbin/nr7101-zone-guard /usr/sbin/nr7101-pbr-ruleset'
     echo "changed=$changed"
   args:
     executable: /bin/sh
@@ -242,20 +248,75 @@
   changed_when: "'written' in failover_meter.stdout"
   failed_when: failover_meter.rc != 0
 
-- name: Write the pbr policy (idempotent)
+- name: Write the pbr policy and prune every section the role does not own
+  # conwrt#1212, conwrt#1214. pbr compiles EVERY section it finds, not just
+  # ours, so a converge that owns only `pbr.<policy>` is not a converge.
+  # Measured live 2026-12-15 on 192.168.1.1, while the role's own policy named
+  # the STA leg:
+  #
+  #   pbr.pbrprobe=policy   interface = the metered cellular leg, src_addr @br-lan
+  #   pbr.inc1=include      path /usr/share/nr7101-pbr/wwand-table.sh
+  #
+  # which built
+  #   iifname "br-lan" counter ... goto pbr_mark_0x030000 comment "pbrprobe"
+  # in fw4's pbr_prerouting chain, plus `ip rule 29998 ... lookup pbr_wwan0`.
+  # LAN traffic was being steered onto the paid leg by configuration the role
+  # did not know existed, and every earlier converge reported `unchanged`
+  # because the scalar comparison below cannot see a section it never reads.
+  #
+  # The #1212 prune was still too narrow: it matched `^pbr\.[A-Za-z0-9_]+$`,
+  # which cannot match the ANONYMOUS listing form `pbr.@pbrprobe[0]=pbrprobe`
+  # (the `@` and `[` stop the character class), and it only knew the type names
+  # `policy` and `include`. Measured on the unit after a converge that reported
+  # success: `uci show pbr` held only our policy while the live chain still
+  # carried `goto pbr_mark_0x030000 comment "pbrprobe"`. pbr compiles a type
+  # this role has never modelled (`nftset`, `dns_policy`) just the same, so the
+  # scope is inverted: keep the `config` section and the policy this role owns,
+  # delete EVERY other section whatever its type or whether it is anonymous.
   ansible.builtin.raw: |
     set -e
     policy='{{ nr7101_failover_policy }}'
     land='{{ nr7101_failover_lan_device }}'
+    state='{{ nr7101_failover_state_file }}'
     eligible='{{ nr7101_failover_lan_legs | map(attribute='name') | join(' ') }}'
     active="$(uci -q get "pbr.$policy.interface" || true)"
+    # The leg the policy names BEFORE this run decides whether the state file
+    # of the daemon still tells the truth. Kept verbatim: `active` is about to
+    # be forced into the eligible set.
+    was="$active"
     case " $eligible " in
       *" $active "*) ;;
       *) active="{{ nr7101_failover_lan_legs | map(attribute='name') | first }}" ;;
     esac
-    want="1|1|none|00ff0000|$active|$policy|$active|@$land|$eligible"
+    # Foreign sections, by TYPE. `uci show` is the only listing uci offers, and
+    # awk is used rather than a greedy sed so a value containing an equals sign
+    # (an include path with a query string) is not mangled. One
+    # `name=type` word per section. A section line is `pbr.<name>=<type>` with
+    # no dot after the section name, so `pbr.config.enabled=1` is correctly not
+    # a section. The type must be captured BEFORE the delete: uci has no answer
+    # afterwards and it is what the task reports.
+    foreign=""
+    {% if nr7101_failover_prune_foreign_pbr | bool %}
+    foreign="$(uci -q show pbr 2>/dev/null \
+      | awk -F= -v keep="$policy" '
+          $1 ~ /^pbr\.[^.]+$/ &&
+          $1 != "pbr.config" &&
+          substr($1, 5) != keep {
+            printf "%s=%s\n", substr($1, 5), $2
+          }')"
+    {% endif %}
+    # The 6th field is the section TYPE. It used to be written as `$policy`
+    # (the section NAME), so `want` could never equal `have` — `uci get
+    # pbr.<name>` answers `policy` — and every converge rewrote and committed
+    # pbr, then reloaded it. Measured 2026-12-15 on a converged unit:
+    #   want=[...|nr7101_lan|wwan|@br-lan|...]
+    #   have=[...|policy|wwan|@br-lan|...]
+    want="1|1|none|00ff0000|$active|policy|$active|@$land|$eligible"
     have="$(uci -q get pbr.config.enabled || true)|$(uci -q get pbr.config.strict_enforcement || true)|$(uci -q get pbr.config.resolver_set || true)|$(uci -q get pbr.config.fw_mask || true)|$(uci -q get pbr.config.uplink_interface || true)|$(uci -q get "pbr.$policy" || true)|$(uci -q get "pbr.$policy.interface" || true)|$(uci -q get "pbr.$policy.src_addr" || true)|$(uci -q get pbr.config.supported_interface || true)"
-    if [ "$want" = "$have" ]; then echo "unchanged"; exit 0; fi
+    # A foreign section is a CHANGE even when every scalar already matches: the
+    # live rules it produced (`goto pbr_mark_0x030000`, `ip rule 29998`) are only
+    # removed by the pbr reload behind a changed result.
+    if [ "$want" = "$have" ] && [ -z "$foreign" ]; then echo "unchanged"; exit 0; fi
     uci set pbr.config=pbr
     uci set pbr.config.enabled='1'
     uci set pbr.config.strict_enforcement='1'
@@ -282,7 +343,27 @@
     uci set pbr."$policy".src_addr="@$land"
     uci set pbr."$policy".interface="$active"
     uci set pbr."$policy".enabled=1
+    # Delete BEFORE the commit: `uci commit pbr` applies the file as a whole, so
+    # the owned policy and the removals land in the same revision and the single
+    # reload below rebuilds from a file with no foreign section in it.
+    for _pair in $foreign; do
+      _sec="${_pair%%=*}"
+      _typ="${_pair#*=}"
+      uci -q delete "pbr.$_sec"
+      echo "pruned-foreign:$_sec($_typ)"
+    done
     uci commit pbr
+    # The daemon writes this file only on a tick, so a converge that moves the
+    # interface would otherwise leave a record naming the OLD leg — which
+    # `--status` used to print as the active one, next to a `selected=` read
+    # live from the policy. Measured live 2026-12-15 (conwrt#1211): the file
+    # said `active=wwan0 mode=link` while the policy named `wwan`. Deleting it
+    # is the honest move: the next tick is authoritative, and until then
+    # `--status` says `mode=unknown` rather than naming a leg nobody selected.
+    if [ "$was" != "$active" ] && [ -e "$state" ]; then
+      rm -f "$state"
+      echo "state-cleared"
+    fi
     echo "written"
   register: failover_pbr
   changed_when: "'written' in failover_pbr.stdout"
@@ -397,7 +478,7 @@
   # explicit `ifup <leg>`). So `iw link` alone is not "recovered": a connected
   # vif with no address is an uplink that produces nothing, and the health loop
   # then retries forever. Both are required below — the vif must be associated
-  # AND the logical interface must hold an address.
+  # AND the logical interface must hold an address and netifd must report up.
   when: nr7101_failover_recover_radio | bool
   ansible.builtin.raw: |
     set -u
@@ -407,7 +488,8 @@
 
     # Already associated AND addressed: nothing to do.
     if iw dev "$dev" link 2>/dev/null | grep -q '^Connected'; then
-      if ip -4 addr show dev "$dev" 2>/dev/null | grep -q 'inet '; then
+      if ip -4 addr show dev "$dev" 2>/dev/null | grep -q 'inet ' \
+         && ubus call "network.interface.$leg" status 2>/dev/null | jsonfilter -e '@.up' | grep -qx true; then
         echo "already-recovered"; exit 0
       fi
     else
@@ -427,7 +509,8 @@
     i=0
     while [ "$i" -lt {{ nr7101_failover_radio_retries }} ]; do
       if iw dev "$dev" link 2>/dev/null | grep -q '^Connected' \
-         && ip -4 addr show dev "$dev" 2>/dev/null | grep -q 'inet '; then
+         && ip -4 addr show dev "$dev" 2>/dev/null | grep -q 'inet ' \
+         && ubus call "network.interface.$leg" status 2>/dev/null | jsonfilter -e '@.up' | grep -qx true; then
         echo "recovered"
         exit 0
       fi
@@ -437,8 +520,10 @@
 
     if ! iw dev "$dev" link 2>/dev/null | grep -q '^Connected'; then
       echo "still-down:no-association"
-    else
+    elif ! ip -4 addr show dev "$dev" 2>/dev/null | grep -q 'inet '; then
       echo "still-down:no-address"
+    else
+      echo "still-down:netifd-not-up"
     fi
     exit 1
   register: failover_radio
@@ -461,10 +546,48 @@
   changed_when: "'reloaded' in failover_pbr_run.stdout"
   failed_when: failover_pbr_run.rc != 0
 
+- name: Retract stale pbr rules from the generated snapshot (opt-in)
+  # conwrt#1214. Only reached when the operator asked for it. It backs the
+  # snapshot up, removes ONLY the lines whose `comment "<name>"` is not this
+  # role's policy, reloads fw4 and re-reads the chain. Everything about why a
+  # uci prune does not retract a live rule is in the program's header and in
+  # defaults/main.yml.
+  when: nr7101_failover_flush_stale_ruleset | bool
+  ansible.builtin.raw: |
+    NRF_SNAPSHOT='{{ nr7101_failover_nft_snapshot }}' \
+    NRF_OWNED='{{ nr7101_failover_policy_comment }}' \
+      /usr/sbin/nr7101-pbr-ruleset --flush-stale
+  register: failover_stale
+  changed_when: "'stale-rules:retracted' in failover_stale.stdout"
+  failed_when: failover_stale.rc != 0
+
+- name: Assert the LIVE pbr chain carries no foreign policy comment
+  # The gate that the uci assertions above cannot be. Measured 2026-12-15: a
+  # converge reported success with `uci show pbr` holding only this role's
+  # config and policy, while `nft list chain inet fw4 pbr_prerouting` still
+  # carried `... goto pbr_mark_0x030000 comment "pbrprobe"`. The generated
+  # snapshot at /usr/share/nftables.d/ruleset-post/30-pbr.nft is what fw4
+  # re-applies while pbr sits in boot mode, so the CHAIN is the evidence and
+  # the snapshot is the authority. Read-only; an unreadable chain fails closed
+  # with the nft exit status.
+  ansible.builtin.raw: |
+    NRF_SNAPSHOT='{{ nr7101_failover_nft_snapshot }}' \
+    NRF_OWNED='{{ nr7101_failover_policy_comment }}' \
+      /usr/sbin/nr7101-pbr-ruleset --check
+  register: failover_pbr_chain
+  changed_when: false
+  failed_when: failover_pbr_chain.rc != 0
+
 - name: Enable and restart the failover daemon only when needed (idempotent)
   ansible.builtin.raw: |
     set -e
-    /etc/init.d/nr7101-failover enable >/dev/null 2>&1 || true
+    # NOT `enable ... || true`. A discarded enable is invisible: the daemon runs
+    # now, the play is green, and the next reboot comes up with NO failover at
+    # all while pbr keeps whatever leg it last wrote. Measured on the unit
+    # 2026-12-13: `/etc/init.d/nr7101-failover enabled` exited 1 with the
+    # binary installed and pbr converged. If the enable cannot be written, this
+    # run is not a success.
+    /etc/init.d/nr7101-failover enable >/dev/null 2>&1 || { echo "enable-failed"; exit 1; }
     changed='{{ 1 if (failover_files.changed or failover_conf.changed) else 0 }}'
     running=0
     pgrep -f '/usr/bin/nr7101-failover --loop' >/dev/null 2>&1 && running=1
@@ -529,6 +652,23 @@
     that:
       - "'running' in failover_state.stdout"
     fail_msg: "nr7101-failover is not running. Check logread -e nr7101-failover."
+
+- name: Assert the failover daemon will come back after a reboot
+  # "running" and "will run again" are different claims, and this unit was
+  # found holding only the first one: converged config, installed binary, dead
+  # process, `enabled` exit 1. A reboot in that state comes up with no failover
+  # and pbr still pointing at whatever leg it last wrote. The symlink check is
+  # the one that survives a crash-looping daemon.
+  ansible.builtin.raw: |
+    if /etc/init.d/nr7101-failover enabled; then
+      echo "enabled=yes"
+    else
+      echo "enabled=no"
+      exit 1
+    fi
+  register: failover_enabled
+  changed_when: false
+  failed_when: failover_enabled.rc != 0
 
 - name: Assert the policy leg cannot fall through an empty pbr table
   # An empty table is NOT a closed door: `ip rule ... lookup pbr_<leg>` does

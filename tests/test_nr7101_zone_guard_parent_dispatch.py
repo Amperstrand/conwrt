@@ -153,7 +153,7 @@ def test_dhcpv6_companion_shares_dropped_cellular_device(tmp_path, admitted):
     The excluded-device control prevents a test that merely always rejects.
     """
     devices = ["wan", "phy0-sta0"] + (["wwand0"] if admitted else [])
-    h = _fw4_eq_world(tmp_path, committed="wan wan6 wwan wwan0_6",
+    h = _fw4_eq_world(tmp_path, committed="wan wan6 wwan",
                       devices=devices)
     with h["db"].open("a") as f:
         f.write("network.wwan0_6.proto='dhcpv6'\n"
@@ -246,3 +246,16 @@ def test_parent_errors_cannot_hide_behind_valid_child(tmp_path, fault):
     assert _mutations(h) == []
     assert _fw4_calls(h) == []
 
+
+
+def test_listed_companion_requires_config_convergence_before_device_check(tmp_path):
+    """Upstream companion expansion must not be bypassed by device exclusion."""
+    h = _fw4_eq_world(tmp_path, committed="wan wan6 wwan wwan0_6",
+                      devices=["wan", "phy0-sta0"])
+    before = h["db"].read_bytes()
+    result = _run(h, *ADD, "--check-only")
+    assert result.returncode == 1
+    assert "config-stale" in result.stdout
+    assert "would drop: wwan0_6" in result.stdout
+    assert "applied=ok" not in result.stdout
+    assert h["db"].read_bytes() == before

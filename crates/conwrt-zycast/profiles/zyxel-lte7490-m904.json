@@ -1,0 +1,59 @@
+{
+  "model": "LTE7490-M904",
+  "vendor": "Zyxel",
+  "aliases": ["Zyxel LTE7490-M904 4G LTE-A Pro Outdoor Router"],
+  "profile_version": 1,
+  "zytrx": {
+    "board_id": "LTE7490-M904",
+    "chip_id": "MT7621A",
+    "model_id": "0x07040900"
+  },
+  "hardware": {
+    "soc": "MT7621A",
+    "architecture": "mipsel",
+    "ram_mb": null,
+    "flash": {
+      "type": "NAND",
+      "size_bytes": 134217728,
+      "erase_block": 131072
+    }
+  },
+  "zycast": {
+    "destination": "225.0.0.0",
+    "port": 5631,
+    "source_port": 5634,
+    "chunk_size": 1024,
+    "packet_delay_ms": 10,
+    "supported_types": ["ras"],
+    "writes_both_partitions": true,
+    "write_map": {
+      "ras": ["Kernel@0x140000", "Kernel2@0x2140000"]
+    },
+    "max_image_bytes": 32243712,
+    "bootloader_family": "zloader-1.30-multiboot",
+    "signature_gate": false,
+    "default_flags": ["set-debug"],
+    "country_code": "FF"
+  },
+  "partitions": [
+    { "name": "Bootloader", "offset": 0, "size": 524288, "read_only": true },
+    { "name": "Config", "offset": 524288, "size": 524288, "read_only": false },
+    { "name": "Factory", "offset": 1048576, "size": 262144, "read_only": true },
+    { "name": "Kernel", "offset": 1310720, "size": 32243712, "read_only": false },
+    { "name": "ubi", "offset": 5521408, "size": 28016640, "read_only": false },
+    { "name": "Kernel2", "offset": 34865152, "size": 32243712, "read_only": false },
+    { "name": "wwan", "offset": 67108864, "size": 1048576, "read_only": false },
+    { "name": "data", "offset": 68157440, "size": 16777216, "read_only": false },
+    { "name": "rom-d", "offset": 84934656, "size": 1048576, "read_only": true },
+    { "name": "reserve", "offset": 85983232, "size": 524288, "read_only": false }
+  ],
+  "evidence": {
+    "grade": "derived",
+    "sources": [
+      "https://github.com/openwrt/firmware-utils/blob/master/src/zytrx.c",
+      "https://github.com/openwrt/openwrt/blob/master/target/linux/ramips/dts/mt7621_zyxel_lte7490-m904.dts",
+      "https://www.zyxel.com/global/en/products/mobile-broadband/lte7490-m904/specifications"
+    ],
+    "notes": "Upstream OpenWrt support (ramips/mt7621); listed in the vendor zytrx tool with model id 0x07040900 on the same MT7621A platform as the NR7101. Partition layout identical to the NR7101/LTE5398 family (per the OpenWrt DTS). No captured zycast flash for this model; the write map mirrors the family layout and is unverified against the bootloader's hardcoded targets. Sending requires --allow-unverified."
+  }
+}

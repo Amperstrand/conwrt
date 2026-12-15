@@ -1,0 +1,47 @@
+{
+  "model": "WSM20",
+  "vendor": "Zyxel",
+  "aliases": ["Zyxel Multy M1 (WSM20)", "Zyxel WSM20 mesh router"],
+  "profile_version": 1,
+  "zytrx": {
+    "board_id": "WSM20",
+    "chip_id": "MT7621A",
+    "model_id": null
+  },
+  "hardware": {
+    "soc": "MT7621A",
+    "architecture": "mipsel",
+    "ram_mb": 256,
+    "flash": null
+  },
+  "zycast": {
+    "destination": "225.0.0.0",
+    "port": 5631,
+    "source_port": 5634,
+    "chunk_size": 1024,
+    "packet_delay_ms": 10,
+    "supported_types": ["ras"],
+    "writes_both_partitions": true,
+    "write_map": {},
+    "max_image_bytes": 41943040,
+    "bootloader_family": "zloader-2.x",
+    "signature_gate": false,
+    "default_flags": ["set-debug"],
+    "country_code": "FF"
+  },
+  "partitions": [
+    { "name": "Bootloader", "offset": 0, "size": 1048576, "read_only": true },
+    { "name": "Config", "offset": 1048576, "size": 1048576, "read_only": false },
+    { "name": "Factory", "offset": 2097152, "size": 1835008, "read_only": true },
+    { "name": "firmware", "offset": 3932160, "size": 41943040, "read_only": false },
+    { "name": "Kernel2", "offset": 45875200, "size": 41943040, "read_only": false }
+  ],
+  "evidence": {
+    "grade": "unverified",
+    "sources": [
+      "https://github.com/openwrt/openwrt/blob/master/target/linux/ramips/dts/mt7621_zyxel_wsm20.dts",
+      "https://openwrt.org/toh/zyxel/wsm20"
+    ],
+    "notes": "Upstream OpenWrt support (ramips/mt7621, Multy M1 mesh wall-plug). Partition layout taken from the OpenWrt DTS (Bootloader 1 MB, Config, wide Factory, firmware @0x3c0000 40 MB with nested kernel/ubi, Kernel2 @0x2bc0000). NO zycast evidence at all: no zytrx entry, no captured Multiboot log, and the DTS layout is NOT the bootloader's hardcoded write map (dual firmware targets are plausible but unverified), so write_map is deliberately empty and the simulator unavailable. Requires --allow-unverified; capture a serial console during power-on ('Multiboot Listening...') before trusting zycast on this model."
+  }
+}

@@ -140,6 +140,9 @@ pub fn validate_model(model: &DeviceModel, filename_stem: Option<&str>) -> Vec<S
         if sc.console_device.is_empty() {
             problems.push("serial_console.console_device: must not be empty".to_string());
         }
+        if sc.verified_from.trim().is_empty() {
+            problems.push("serial_console.verified_from: must not be empty".to_string());
+        }
     }
 
     // warnings: dual-typed (#118) — typed as array of strings by the parse
@@ -275,7 +278,7 @@ mod tests {
             console_device: "ttyS0".into(),
             parity: Some("n81".into()),
             bootloader: None,
-            verified_from: None,
+            verified_from: "live unit /proc/consoles".into(),
             note: None,
             extras: Default::default(),
         });
@@ -305,6 +308,25 @@ mod tests {
             validate_model(&m, Some("vendor-model-1"))
                 .iter()
                 .any(|p| p.contains("console_device"))
+        );
+
+        m.serial_console.as_mut().expect("set").console_device = "ttyS0".into();
+        m.serial_console
+            .as_mut()
+            .expect("set")
+            .verified_from
+            .clear();
+        assert!(
+            validate_model(&m, Some("vendor-model-1"))
+                .iter()
+                .any(|p| p.contains("serial_console.verified_from"))
+        );
+
+        m.serial_console.as_mut().expect("set").verified_from = "   ".into();
+        assert!(
+            validate_model(&m, Some("vendor-model-1"))
+                .iter()
+                .any(|p| p.contains("serial_console.verified_from"))
         );
     }
 

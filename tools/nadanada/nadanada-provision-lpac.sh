@@ -69,12 +69,13 @@ count_matches() { { grep -o  "$1" "$2" 2>/dev/null || true; } | wc -l; }
 match_lines()  { { grep -oE "$1" "$2" 2>/dev/null || true; } | sort -u; }
 
 # Counts the pending notifications in a FRESH `notification list` transcript
-# ($1). Non-zero when the read itself failed: a failed read is "unknown",
-# never zero — the live-fire lesson, and the reason #961 has to stay visible
-# here (relay.py's exit status is always 0, so the transcript is the verdict).
+# ($1). Non-zero when the relay exited non-zero or the transcript lacks code:0:
+# a failed read is "unknown", never zero — the live-fire lesson.
 count_notifications() {
+  local rc=0
   sleep "${RELAY_SETTLE:-10}"
-  timeout 120 python3 "$RELAY" -- notification list > "$1" 2>&1 || true
+  timeout 120 python3 "$RELAY" -- notification list > "$1" 2>&1 || rc=$?
+  [ "$rc" -eq 0 ] || return 1
   grep -qE '"code":[[:space:]]*0' "$1" || return 1
   count_matches '"seqNumber":[0-9]*' "$1"
 }
@@ -212,10 +213,9 @@ cat "$EVIDIR/notification-list-before.txt" >> "$EVIDIR/environment-before.txt"
 # code:0 from profile list means the APDU channel opened, the ISD-R answered and
 # the response parsed. A profile count is a separate fact, recorded separately.
 #
-# The verdict reads ONLY the profile-list transcript. relay.py does not
-# propagate lpac's exit status, so the transcript is the evidence: "code":0
-# present and no lpac error payload. A relay that itself failed is not a
-# transport proof either.
+# The verdict checks both relay.py's propagated exit status and the profile-list
+# transcript alone: a zero exit with "code":0 present and no lpac error payload.
+# A relay or unit-side failure is not a transport proof either.
 [ "$PROFILES_RC" -eq 0 ] \
   || die "relay transport check failed — relay exited $PROFILES_RC on profile list (see profile-list-before.txt; FIX THIS BEFORE SPENDING THE CODE)"
 grep -qF '"type":"lpa","payload":{"code":-1' "$EVIDIR/profile-list-before.txt" \
@@ -356,7 +356,8 @@ done
 if kill -0 "$(cat "$DL_PIDFILE")" 2>/dev/null; then
   log "download still running after 10 min — leaving it detached; verdict comes from Gate 0"
 else
-  wait "$(cat "$DL_PIDFILE")" 2>/dev/null; DL_RC=$?
+  DL_RC=0
+  wait "$(cat "$DL_PIDFILE")" 2>/dev/null || DL_RC=$?
   log "download finished rc=$DL_RC (full transcript: download-run.log)"
   # The euicc_init AT-timeout class (hit live): the channel-open flaked on a
   # busy port — the cheap-read 1s earlier worked. Retry ONCE after a settle.
@@ -369,7 +370,11 @@ else
       kill -0 "$(cat "$DL_PIDFILE")" 2>/dev/null || break
       sleep 5
     done
-    kill -0 "$(cat "$DL_PIDFILE")" 2>/dev/null || { wait "$(cat "$DL_PIDFILE")" 2>/dev/null; log "retry finished rc=$?"; }
+    if ! kill -0 "$(cat "$DL_PIDFILE")" 2>/dev/null; then
+      RETRY_RC=0
+      wait "$(cat "$DL_PIDFILE")" 2>/dev/null || RETRY_RC=$?
+      log "retry finished rc=$RETRY_RC"
+    fi
   fi
   # NOTE (the false-positive lesson): a textual error grep FIRED while the run
   # SUCCEEDED (it matched "errorReason" in a success JSON). Never verdict on

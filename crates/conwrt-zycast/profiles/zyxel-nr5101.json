@@ -1,0 +1,40 @@
+{
+  "model": "NR5101",
+  "vendor": "Zyxel",
+  "aliases": ["Zyxel NR5101 5G NR Indoor Router"],
+  "profile_version": 1,
+  "zytrx": {
+    "board_id": "NR5101",
+    "chip_id": "MT7621A",
+    "model_id": null
+  },
+  "hardware": {
+    "soc": null,
+    "architecture": null,
+    "ram_mb": null,
+    "flash": null
+  },
+  "zycast": {
+    "destination": "225.0.0.0",
+    "port": 5631,
+    "source_port": 5634,
+    "chunk_size": 1024,
+    "packet_delay_ms": 10,
+    "supported_types": ["ras"],
+    "writes_both_partitions": true,
+    "write_map": {},
+    "max_image_bytes": null,
+    "bootloader_family": "zloader-1.30-multiboot",
+    "signature_gate": false,
+    "default_flags": ["set-debug"],
+    "country_code": "FF"
+  },
+  "partitions": [],
+  "evidence": {
+    "grade": "unverified",
+    "sources": [
+      "https://www.zyxel.com/global/en/products/mobile-broadband/nr5101"
+    ],
+    "notes": "Indoor sibling of the NR7101, same product generation. No OpenWrt support upstream (no DTS in the OpenWrt tree), no zytrx model id published, no zycast report found. Requires --allow-unverified and manual serial-console confirmation of 'Multiboot Listening...' before any send attempt."
+  }
+}

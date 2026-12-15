@@ -135,22 +135,76 @@ __DONE__"""
 
 class TestDetectPorts:
     def test_bridge_uplink_bays_from_factory_state(self, er6p, monkeypatch):
-        # KNOWN parsing DEFECT (filed; pinned as current behavior per the
-        # tests-only rule): the standard single-string `uci show` ports
-        # value ('lan1 lan2 lan3 lan4') is split on "' '" which never
-        # occurs inside the capture — bridge_ports becomes ONE space-
-        # joined blob, and the uplink falls back to all_ports[0] ('lan1'),
-        # NOT the actual wan port. The blob still lands in the payload as
-        # one bay whose ports value uci accepts (spaces are legal in the
-        # list value), which is how the rig session worked.
+        # Flipped from the #831 characterization pin: space-joined ports
+        # are tokenized into distinct bays and the uplink picks the first
+        # non-bridge netdev rather than falling back to all_ports[0].
         monkeypatch.setattr(
             er6p, "run",
             lambda cmd, timeout=30: (0, FACTORY_OUT))
         info = er6p.detect_ports(18096)
         assert info["bridge"] == "br-lan"
-        assert info["bays"] == ["lan1 lan2 lan3 lan4"]  # the blob
-        assert info["uplink"] == "lan1"  # all_ports[0] fallback, not wan
+        assert info["bays"] == ["lan1", "lan2", "lan3", "lan4"]
+        assert info["uplink"] == "lan5"
         assert "wan" in info["all"]
+
+    def test_space_joined_ports_selects_wan_uplink(self, er6p, monkeypatch):
+        out = (
+            "lan1 lan2 lan3 lan4 wan\n"
+            "network.@device[0].name='br-lan'\n"
+            "network.@device[0].ports='lan1 lan2 lan3 lan4'\n"
+            "__DONE__"
+        )
+        monkeypatch.setattr(er6p, "run", lambda cmd, timeout=30: (0, out))
+        info = er6p.detect_ports(18096)
+        assert info["bridge"] == "br-lan"
+        assert info["bays"] == ["lan1", "lan2", "lan3", "lan4"]
+        assert info["uplink"] == "wan"
+
+    def test_uci_quoted_list_ports_captures_all_ports(self, er6p, monkeypatch):
+        out = (
+            "lan1 lan2 lan3 lan4 wan\n"
+            "network.@device[0].name='br-lan'\n"
+            "network.@device[0].ports='lan1' 'lan2' 'lan3' 'lan4'\n"
+            "network.lan=interface\n"
+            "network.lan.device='br-lan'\n"
+            "__DONE__"
+        )
+        monkeypatch.setattr(er6p, "run", lambda cmd, timeout=30: (0, out))
+        info = er6p.detect_ports(18096)
+        assert info["bridge"] == "br-lan"
+        assert info["bays"] == ["lan1", "lan2", "lan3", "lan4"]
+        assert info["uplink"] == "wan"
+
+    def test_uci_quoted_list_five_bays_and_eth0_uplink(self, er6p, monkeypatch):
+        out = (
+            "br-lan eth0 eth1 eth2 eth3 eth4 eth5 lo\n"
+            "network.@device[0].name='br-lan'\n"
+            "network.@device[0].ports='eth1' 'eth2' 'eth3' 'eth4' 'eth5'\n"
+            "__DONE__"
+        )
+        monkeypatch.setattr(er6p, "run", lambda cmd, timeout=30: (0, out))
+        info = er6p.detect_ports(18096)
+        assert info["bridge"] == "br-lan"
+        assert info["bays"] == ["eth1", "eth2", "eth3", "eth4", "eth5"]
+        assert info["uplink"] == "eth0"
+
+    @pytest.mark.parametrize("ports_line", [
+        "network.@device[0].ports=''",
+        "network.@device[0].ports='   '",
+        "network.@device[0].ports=",
+    ])
+    def test_empty_ports_falls_back_cleanly(self, er6p, monkeypatch, ports_line):
+        out = (
+            "lo br-lan eth0 eth1 eth2\n"
+            "network.@device[0].name='br-lan'\n"
+            f"{ports_line}\n"
+            "__DONE__"
+        )
+        monkeypatch.setattr(er6p, "run", lambda cmd, timeout=30: (0, out))
+        info = er6p.detect_ports(18096)
+        assert info["bridge"] == "br-lan"
+        assert info["bays"] == ["eth1", "eth2"]
+        assert info["uplink"] == "eth0"
 
     def test_failed_probe_dies(self, er6p, monkeypatch):
         monkeypatch.setattr(er6p, "run", lambda cmd, timeout=30: (1, "timeout"))
@@ -196,6 +250,26 @@ class TestBuildPayload:
             {"bridge": "br0", "uplink": "eth1", "bays": ["lan9"]})
         assert "device='br0'" in payload
         assert "ports='eth1:t'" in payload
+
+    @pytest.mark.parametrize("ports_val", [
+        "'lan1 lan2 lan3 lan4'",
+        "'lan1' 'lan2' 'lan3' 'lan4'",
+    ])
+    def test_payload_from_detected_ports(self, er6p, monkeypatch, ports_val):
+        out = (
+            "lan1 lan2 lan3 lan4 wan\n"
+            "network.@device[0].name='br-lan'\n"
+            f"network.@device[0].ports={ports_val}\n"
+            "__DONE__"
+        )
+        monkeypatch.setattr(er6p, "run", lambda cmd, timeout=30: (0, out))
+        info = er6p.detect_ports(18096)
+        payload = er6p.build_payload(info)
+        assert "vlan='12'; uci set network.@bridge-vlan[-1].ports='wan:t'" in payload
+        for i, port in enumerate(["lan1", "lan2", "lan3", "lan4"]):
+            assert f"vlan='{400 + i}'; uci set network.@bridge-vlan[-1].ports='{port}:u*'" in payload
+            assert f"network.dut{i}.ipaddr='192.168.{40 + i}.1'" in payload
+        assert "lan1 lan2 lan3 lan4:u*" not in payload
 
 
 class TestEvidenceHelpers:

@@ -1,0 +1,41 @@
+{
+  "model": "NR7102",
+  "vendor": "Zyxel",
+  "aliases": ["Zyxel NR7102 5G NR Outdoor Router"],
+  "profile_version": 1,
+  "zytrx": {
+    "board_id": "NR7102",
+    "chip_id": "MT7621A",
+    "model_id": null
+  },
+  "hardware": {
+    "soc": null,
+    "architecture": null,
+    "ram_mb": null,
+    "flash": null
+  },
+  "zycast": {
+    "destination": "225.0.0.0",
+    "port": 5631,
+    "source_port": 5634,
+    "chunk_size": 1024,
+    "packet_delay_ms": 10,
+    "supported_types": ["ras"],
+    "writes_both_partitions": true,
+    "write_map": {},
+    "max_image_bytes": null,
+    "bootloader_family": "zloader-1.30-multiboot",
+    "signature_gate": false,
+    "default_flags": ["set-debug"],
+    "country_code": "FF"
+  },
+  "partitions": [],
+  "evidence": {
+    "grade": "derived",
+    "sources": [
+      "https://forum.openwrt.org/t/method-to-flash-any-nr7101/168033",
+      "https://www.zyxel.com/global/en/products/mobile-broadband/nr7101"
+    ],
+    "notes": "Current member of the NR7101 outdoor router family (listed alongside NR7101 on Zyxel's product pages) and covered by the same community supervisor-access procedure as the NR7101/NR7103 ('For NR7101/7102/7103 without knowing passwords', forum thread 168033). No zytrx model id is published for it and no direct zycast flash is documented: derived grade, write map unknown, simulator unavailable. Sending requires --allow-unverified after checking your unit."
+  }
+}

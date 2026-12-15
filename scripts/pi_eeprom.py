@@ -40,6 +40,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from pi_netboot import armed_macs, is_armed, read_remote_config
+from ssh_utils import scp_cmd
 
 # Upstream is pinned by COMMIT, not by a moving branch. The defaults land in
 # SPI flash; `master` meant two builds of one tool version could package
@@ -366,10 +367,11 @@ def cmd_push(args: argparse.Namespace) -> int:
         raise SystemExit(f"missing files in {pkg}: {missing}")
     verify_push_target(args.router, args.expect_mac)
     proc = subprocess.run(
-        ["scp", "-O", "-o", "BatchMode=yes",
-         str(pkg / "recovery.bin"), str(pkg / "pieeprom.upd"),
-         str(pkg / "pieeprom.sig"),
-         f"root@{args.router}:{args.tftp_root}/"],
+        scp_cmd(args.router,
+                [str(pkg / "recovery.bin"), str(pkg / "pieeprom.upd"),
+                 str(pkg / "pieeprom.sig")],
+                f"{args.tftp_root}/",
+                options=["-O", "-o", "BatchMode=yes"]),
         capture_output=True, text=True, timeout=120)
     if proc.returncode != 0:
         print(proc.stderr, file=sys.stderr)

@@ -112,14 +112,35 @@ case "$*" in
       echo "nft: unrecognized option '-j'" >&2; exit 1
     fi
     for chain; do :; done
-    # These legacy fixtures put membership in the child. Model an existing,
-    # readable parent with no dispatch, not a failed nft read.
-    case "$chain" in srcnat|forward)
-      printf '{"nftables":[{"chain":{"family":"inet","table":"fw4","name":"%s"}}]}\n' "$chain"
-      exit 0 ;;
-    esac
     [ -f "$STUB/live.chains" ] || exit 1
     grep -qx "$chain" "$STUB/live.chains" || exit 1
+    # The two DISPATCH chains are synthesised from the live device list, in the
+    # shape fw4 actually emits on this image:
+    #   chain srcnat { oifname { "wan", "phy0-sta0" } jump srcnat_wan }
+    #   chain srcnat_wan { meta nfproto ipv4 masquerade }
+    # The device set lives at the jump site, the zone chain is bare. A guard
+    # that reads only the child reports every leg as missing (measured on the
+    # unit 2026-12-13); serving the real shape here is what makes that
+    # regression testable.
+    parent=""; child=""
+    case "$chain" in
+      srcnat)   parent=srcnat;   child=srcnat_wan ;;
+      forward)  parent=forward;  child=forward_wan ;;
+    esac
+    # `$STUB/parent.child` overrides the jump target, so a test can model the
+    # other zone's jump (attribution negative control): the parent's device set
+    # must only belong to the zone its jump names.
+    [ -f "$STUB/parent.child" ] && child="$(cat "$STUB/parent.child")"
+    if [ -n "$parent" ]; then
+      # live.devices is written space-separated by _world; the ruleset needs
+      # one element per device, not one element per line (measured: a
+      # `["phy0-sta0 wwand0"]` set makes the guard read a name that no leg has).
+      devs="$(tr -s ' \t\n' '\n\n\n' < "$STUB/live.devices" 2>/dev/null | sed '/^$/d' | sed 's/.*/"&"/' | paste -sd, -)"
+      key=oifname; [ "$parent" = forward ] && key=iifname
+      printf '{"nftables":[{"metainfo":{"json_schema_version":1,"version":"1.0.9"}},{"table":{"family":"inet","name":"fw4"}},{"chain":{"family":"inet","table":"fw4","name":"%s"}},{"rule":{"family":"inet","table":"fw4","chain":"%s","expr":[{"match":{"op":"==","left":{"meta":{"key":"%s"}},"right":{"set":[%s]}}},{"jump":{"target":"%s"}},{"counter":{"packets":0,"bytes":0}}]}}]}\n' \
+        "$parent" "$parent" "$key" "$devs" "$child"
+      exit 0
+    fi
     cat "$STUB/live.chain.json" ;;
   "list chain inet fw4 "*)
     for chain; do :; done
@@ -154,7 +175,11 @@ if [ "$FW4_RC" = 0 ] && [ "${FW4_LEAVE_STALE:-0}" != 1 ]; then
   done
   json="$json]}"
   printf '%s\n' "$json" > "$STUB/live.chain.json"
-  printf 'srcnat_wan\nforward_wan\n' > "$STUB/live.chains"
+  # fw4 always emits the two dispatch chains plus the per-zone children; the
+  # device set lives at the jump site, so dropping `srcnat`/`forward` here
+  # would model a ruleset that cannot exist and make the guard read a
+  # missing dispatch chain (it fails closed on that).
+  printf 'srcnat\nforward\nsrcnat_wan\nforward_wan\n' > "$STUB/live.chains"
 fi
 exit "$FW4_RC"
 """
@@ -202,7 +227,7 @@ def _world(tmp_path: pathlib.Path, *, committed: str, live: str | None,
         (stub / "live.chain.json").write_text('{"nftables":[]}')
     else:
         (stub / "live.devices").write_text(live + ("\n" if live else ""))
-        (stub / "live.chains").write_text("srcnat_wan\nforward_wan\n")
+        (stub / "live.chains").write_text("srcnat\nforward\nsrcnat_wan\nforward_wan\n")
         if live_rules is None:
             rules = [
                 {"rule": {"family": "inet", "table": "fw4", "chain": "srcnat_wan",
@@ -764,3 +789,81 @@ def test_guard_parses_and_is_shellcheck_clean():
             capture_output=True, text=True,
         )
         assert res.returncode == 0, res.stdout
+
+
+# --- the zone's device set lives at the JUMP SITE, not in the zone chain ----
+#
+# Measured on the unit 2026-12-13: fw4 renders
+#   chain srcnat { oifname { "wan", "phy0-sta0" } jump srcnat_wan }
+#   chain srcnat_wan { meta nfproto ipv4 masquerade }
+# Reading only `srcnat_wan` found no devices and aborted the converge with
+# `missing:wwan`, i.e. the guard reported a healthy leg as absent. Reading only
+# `srcnat` would union every zone's devices instead, so the jump target is the
+# only correct attribution.
+
+
+def test_a_bare_zone_chain_is_read_from_the_jump_site(tmp_path):
+    """A converged unit whose device set is only at the dispatch site passes."""
+    h = _world(
+        tmp_path, committed="wan wan6 wwan", live="phy0-sta0",
+        # The zone chain holds a bare masquerade: no oifname at all.
+        live_rules=[{"rule": {"family": "inet", "table": "fw4",
+                              "chain": "srcnat_wan",
+                              "expr": [{"masq": {"flags": "random"}}]}}],
+    )
+    res = _run(h, *ADD, "--check-only")
+
+    assert res.returncode == 0, (
+        "the device set is at the jump site; a child-only read calls a healthy "
+        f"leg missing. stdout={res.stdout!r}"
+    )
+    assert "applied=ok" in res.stdout
+
+
+def test_another_zones_jump_does_not_lend_its_devices(tmp_path):
+    """The dispatch chain carries one jump per zone: only ours may be read.
+
+    Negative control for the jump-site read: same device set, but the jump
+    target names a different zone. If the guard unions them, this leg looks
+    present when wan's own chain admits nothing.
+    """
+    h = _world(
+        tmp_path, committed="wan wan6 wwan", live="phy0-sta0",
+        live_rules=[{"rule": {"family": "inet", "table": "fw4",
+                              "chain": "srcnat_wan",
+                              "expr": [{"masq": {"flags": "random"}}]}}],
+    )
+    (h["stub"] / "parent.child").write_text("srcnat_guest")
+
+    res = _run(h, *ADD, "--check-only")
+
+    assert res.returncode != 0, res.stdout
+    assert "missing:wwan" in res.stdout, (
+        "a device set behind another zone's jump must not satisfy ours: "
+        + res.stdout
+    )
+
+
+# --- a leg with IPv6 has a companion section: dropping half is not dropping ---
+
+
+def test_dropping_a_leg_also_drops_its_netifd_companion_section(tmp_path):
+    """`wwan0` and `wwan0_6` are one leg in two firewall entries.
+
+    Measured live: `ubus` reports `wwan0_6` alongside `wwan0`. Dropping only
+    the primary leaves the companion in the zone, so fw4 keeps forwarding for
+    it — the "removed but still admitted" shape.
+    """
+    h = _world(tmp_path, committed="wan wan6 wwan wwan0 wwan0_6",
+               live="phy0-sta0 wwand0")
+    (h["stub"] / "dev.wwan0_6").write_text("wwand0")
+
+    res = _run(h, *ADD)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    remaining = _committed(h).split()
+    assert "wwan0" not in remaining, remaining
+    assert "wwan0_6" not in remaining, (
+        "the IPv6 companion of a dropped leg is still admitted: "
+        + " ".join(remaining)
+    )

@@ -197,21 +197,35 @@ END {
 	for (i = 1; i <= np; i++)
 		if (paths[i] ~ /^nftables\[[0-9]+\]\.rule\.expr\[[0-9]+\]\.match\.op$/)
 			op_at[substr(paths[i], 1, length(paths[i]) - 3)] = i
-	ns = 0
-	# Which chain each rule jumps to, so the caller can ask for "the
-	# parent chain devices, but ONLY on rules that jump to the zone chain.
-	# A `jump` verdict lives at rule.expr[N].jump.target.
-	for (i = 1; i <= np; i++) {
+	# fw4 puts the device set at the JUMP SITE, not in the zone chain:
+	#   chain srcnat { oifname { "wan", "phy0-sta0" } jump srcnat_wan }
+	#   chain srcnat_wan { meta nfproto ipv4 masquerade }
+	# A dispatch chain carries one jump per zone, so membership can only be
+	# attributed to a zone by matching the jump target. Without this, reading
+	# `srcnat` unions the devices of every zone and reading `srcnat_wan` yields
+	# none (the measured false "missing" that aborted the converge on
+	# 2026-12-13). NOTE: no apostrophes in this awk program — it is a shell
+	# single-quoted string, and one closes it (measured: "Bad for loop
+	# variable" from the shell parsing the awk body as commands).
+	for (i = 1; i <= np; i++)
 		if (paths[i] ~ /^nftables\[[0-9]+\]\.rule\.expr\[[0-9]+\]\.jump\.target$/) {
-			_jr = paths[i]; sub(/\..*$/, "", _jr)
-			jump_of[_jr] = values[i]
+			# Key the jump by the RULE, the same key the match loop derives
+			# below (`nftables[<n>]`, i.e. strip at the first dot). Keying it by
+			# the expression path instead meant jump_of never matched and the
+			# dispatch-site device set was silently dropped (measured: the
+			# guard still reported a healthy leg as missing).
+			jrule = paths[i]; sub(/\..*$/, "", jrule)
+			jump_of[jrule] = values[i]
 		}
-	}
+	ns = 0
 	for (i = 1; i <= np; i++) {
 		if (paths[i] !~ /^nftables\[[0-9]+\]\.rule\.expr\[[0-9]+\]\.match\.left\.meta\.key$/) continue
 		if (values[i] != "oifname" && values[i] != "iifname") continue
 		rule = paths[i]; sub(/\..*$/, "", rule)
-		if (jump_target != "" && jump_of[rule] != jump_target) continue
+		# When a jump target was requested, only the rules that jump to that
+		# target describe this zone. Skipping the rest is what stops `srcnat`
+		# from lending the devices of `br-lan` or another zone to `srcnat_wan`.
+		if (want_jump != "" && jump_of[rule] != want_jump) continue
 		prefix = paths[i]; sub(/\.left.*$/, "", prefix)
 		right = prefix ".right"
 		op = (op_at[prefix] ? values[op_at[prefix]] : "")
@@ -244,46 +258,46 @@ END {
 }
 '
 
-applied_devices() {
-	_chain="$(zone_chain)" || return 1
-	_j="$(chain_json "$_chain")" || return 1
+zone_parent() {
+	case "$1" in
+		srcnat_*) printf 'srcnat' ;;
+		forward_*) printf 'forward' ;;
+		*) return 1 ;;
+	esac
+}
+
+# Devices a single chain matches on oifname/iifname, optionally restricted to
+# the rules whose verdict jumps to $2.
+devices_in() {
+	_c="$1"; _want="${2:-}"
+	_j="$(chain_json "$_c")" || return 1
 	[ -n "$_j" ] || return 1
-	if ! _raw="$(printf '%s' "$_j" | awk -v jump_target="" "$AWK_DEVICES")"; then
+	if ! _raw="$(printf '%s' "$_j" | awk -v want_jump="$_want" "$AWK_DEVICES")"; then
 		case "$_raw" in
-			!unsupported:*) printf 'unsupported-ruleset:%s %s\n' "$_chain" "${_raw#!unsupported:}" >&2 ;;
+			!unsupported:*) printf 'unsupported-ruleset:%s %s\n' "$_c" "${_raw#!unsupported:}" >&2 ;;
 		esac
 		return 1
 	fi
-	_out="$(printf '%s\n' "$_raw" | sed '/^$/d' | sort -u)"
-	# fw4 places the zone's device set in the PARENT chain, on the rule that
-	# jumps into the zone's own chain:
-	#   chain srcnat { oifname { "wan", "phy0-sta0" } jump srcnat_wan }
-	#   chain srcnat_wan { meta nfproto ipv4 masquerade }
-	# The child is a bare masquerade and matches no device, so a child-only read
-	# reports `missing:...` on a perfectly healthy unit (measured 2026-12-15).
-	# Ask the parent chain for devices on its jump-to-<zone> rule and union them.
-	_parent="$(applied_devices_in_parent "$_chain")" || return 1
-	_out="$(printf '%s\n%s\n' "$_out" "$_parent" | sed '/^$/d' | sort -u)"
-	printf '%s\n' "$_out"
+	printf '%s\n' "$_raw" | sed '/^$/d'
 }
 
-# Devices matched on rules that jump INTO the zone chain, read from the parent
-# chain matching the selected child. A successfully read empty dispatch is
-# valid; an unreadable or unsupported parent is never evidence of isolation.
-applied_devices_in_parent() {
-	_target="$1"
-	case "$_target" in
-		srcnat_*) _pc=srcnat ;;
-		forward_*) _pc=forward ;;
-		*) return 1 ;;
-	esac
-	_pj="$(chain_json "$_pc")" || return 1
-	[ -n "$_pj" ] || return 1
-	_pr="$(printf '%s' "$_pj" | awk -v jump_target="$_target" "$AWK_DEVICES")" || {
-		printf 'unsupported-parent:%s %s\n' "$_pc" "$_pr" >&2
-		return 1
-	}
-	printf '%s\n' "$_pr" | sed '/^$/d' | sort -u
+applied_devices() {
+	_chain="$(zone_chain)" || return 1
+	# fw4 renders the zone's device set at the dispatch site and leaves a bare
+	# `masquerade` in the zone chain. Read BOTH: a zone with one network can
+	# render either way, and the union is the only reading that is true for
+	# both. Measured on the unit 2026-12-13 — `srcnat_wan` is exactly
+	# `meta nfproto ipv4 masquerade`, so the child-only read reported the
+	# healthy STA leg as "missing" and aborted the converge.
+	_d1="$(devices_in "$_chain")" || return 1
+	_d2=""
+	if _p="$(zone_parent "$_chain")"; then
+		# A missing or unreadable dispatch chain is not an empty zone: it means
+		# membership cannot be proven, so fail closed (return 1) rather than
+		# call it clean. It always exists in a running fw4.
+		_d2="$(devices_in "$_p" "$_chain")" || return 1
+	fi
+	printf '%s\n%s\n' "$_d1" "$_d2" | sed '/^$/d' | sort -u
 }
 
 # Returns 0 when the live ruleset matches the desired membership; prints one
@@ -321,6 +335,25 @@ verify_applied() {
 section="$(zone_section)"
 [ -n "$section" ] || die "no-such-zone:$ZONE"
 cur="$(uci -q get "firewall.$section.network" || true)"
+
+# A leg with IPv6 enabled gets a netifd-generated companion section
+# (`<leg>_6`, and `<leg>_4` on some builds). Listing only the primary in the
+# drop set removes half the leg: the companion stays in the zone and fw4 keeps
+# forwarding for it — the "removed but still admitted" shape. Expand DROP to
+# the companions that are actually listed. Measured live: `ubus` reports
+# `wwan0_6` alongside `wwan0` on this unit.
+if [ -n "$DROP" ]; then
+	_expanded=""
+	for _leg in $DROP; do
+		_expanded="$_expanded $_leg"
+		for _suf in _6 _4; do
+			case " $cur " in
+				*" ${_leg}${_suf} "*) _expanded="$_expanded ${_leg}${_suf}" ;;
+			esac
+		done
+	done
+	DROP="$(printf '%s' "$_expanded" | sed 's/^ *//')"
+fi
 
 # --- config half: decide the commit from the diff ---------------------------
 # The diff is computed WITHOUT touching the staging area. Staging first and

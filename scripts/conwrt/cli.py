@@ -337,32 +337,37 @@ def _build_parser() -> argparse.ArgumentParser:
     watch_parser.add_argument("--yes", action="store_true",
         help="Flash without confirmation prompt")
 
-    flow_parser = subparsers.add_parser("flow",
-        help="Deploy or generate a composite flow (e.g. net4sats)")
-    flow_sub = flow_parser.add_subparsers(dest="flow_command")
-    flow_sub.add_parser("list", help="List available flows")
-    for _verb, _help in (("script", "Print a runnable shell script"),
-                         ("instructions", "Print Markdown instructions"),
-                         ("run", "Execute the flow against an already-flashed router at --ip")):
-        _p = flow_sub.add_parser(_verb, help=_help)
-        _p.add_argument("--flow", required=True, help="Flow name (e.g. net4sats)")
-        _p.add_argument("--model-id", required=True, help="Model ID (e.g. dlink-covr-x1860-a1)")
-        _p.add_argument("--version", default=None, help="OpenWrt version override (default: model's)")
-        _p.add_argument("--ip", default=DEFAULT_IP, help="Router IP (for 'run')")
-        _p.add_argument("--set", dest="overrides", action="append", default=[],
-                        metavar="KEY=VALUE",
-                        help="Flow param, repeatable (e.g. --set upstream_ssid=home)")
-        _p.add_argument("--set-password", dest="set_password", action="store_true",
-                        help="Kept for compatibility: the root password step is the default "
-                             "since 2026-12-06 (a flow never leaves a blank root password behind). "
-                             "To force a NEW random password use --addon random-password")
-        _p.add_argument("--no-password", dest="no_password", action="store_true",
-                        help="Leave out the default root password step: the router keeps "
-                             "whatever root password it has (possibly blank)")
-        _p.add_argument("--addon", dest="addon", action="append", default=[],
-                        metavar="NAME",
-                        help="Stack an add-on, repeatable: random-password, set-password, hostname, wan-ssh")
-    flow_parser.set_defaults(flow_command="list")
+    # Host-only module, stripped from the router ipk (scripts/build_ipk.sh):
+    # flows are generated and run from the host against a unit, and scripts/flows/
+    # is not shipped. Register the subcommand only where conwrt.cmd_flow is present.
+    import importlib.util
+    if importlib.util.find_spec("conwrt.cmd_flow") is not None:
+        flow_parser = subparsers.add_parser("flow",
+            help="Deploy or generate a composite flow (e.g. net4sats)")
+        flow_sub = flow_parser.add_subparsers(dest="flow_command")
+        flow_sub.add_parser("list", help="List available flows")
+        for _verb, _help in (("script", "Print a runnable shell script"),
+                             ("instructions", "Print Markdown instructions"),
+                             ("run", "Execute the flow against an already-flashed router at --ip")):
+            _p = flow_sub.add_parser(_verb, help=_help)
+            _p.add_argument("--flow", required=True, help="Flow name (e.g. net4sats)")
+            _p.add_argument("--model-id", required=True, help="Model ID (e.g. dlink-covr-x1860-a1)")
+            _p.add_argument("--version", default=None, help="OpenWrt version override (default: model's)")
+            _p.add_argument("--ip", default=DEFAULT_IP, help="Router IP (for 'run')")
+            _p.add_argument("--set", dest="overrides", action="append", default=[],
+                            metavar="KEY=VALUE",
+                            help="Flow param, repeatable (e.g. --set upstream_ssid=home)")
+            _p.add_argument("--set-password", dest="set_password", action="store_true",
+                            help="Kept for compatibility: the root password step is the default "
+                                 "since 2026-12-06 (a flow never leaves a blank root password behind). "
+                                 "To force a NEW random password use --addon random-password")
+            _p.add_argument("--no-password", dest="no_password", action="store_true",
+                            help="Leave out the default root password step: the router keeps "
+                                 "whatever root password it has (possibly blank)")
+            _p.add_argument("--addon", dest="addon", action="append", default=[],
+                            metavar="NAME",
+                            help="Stack an add-on, repeatable: random-password, set-password, hostname, wan-ssh")
+        flow_parser.set_defaults(flow_command="list")
 
     mig_parser = subparsers.add_parser("lan-migrate",
         help="Re-IP a running router's LAN to the model's lan_subnet (idempotent, self-verifying, auto-rollback)")

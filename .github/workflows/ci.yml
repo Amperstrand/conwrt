@@ -41,6 +41,7 @@ jobs:
               - 'go.sum'
               - 'pyproject.toml'
               - 'requirements.txt'
+              - 'requirements-dev.lock'
               - '*.py'
               - '*.sh'
               - '*.toml'
@@ -98,7 +99,7 @@ jobs:
           rustup component remove clippy 2>/dev/null || true
           rustup component add clippy
       - name: Install dev dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -e '.[dev]'
+        run: "python -m pip install --require-hashes --only-binary :all: -r requirements-dev.lock"
       - name: Run non-hardware CI
         # STEP-level gate (the #558 job-level gate collapsed the matrix
         # to a single skipped check named `test`, while branch protection

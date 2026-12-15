@@ -8,6 +8,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from collections.abc import Sequence
 from typing import Callable, Optional, TypedDict
 
 from platform_utils import get_link_state as platform_get_link_state
@@ -167,6 +168,7 @@ class RecoveryContext:
     boot_state: str = "unknown"
     pre_flash_boot_id: str = ""
     flash_from_running_boot: bool = False
+    install_processes: tuple[str, ...] = ()
     ssh_key_path: str = ""
     serial_port: str = ""
     serial_method: str = ""
@@ -272,16 +274,22 @@ def log(msg: str) -> None:
     sys.stdout.flush()
 
 
-def _note_boot_id_before_flash(ctx: RecoveryContext, device_ip: str) -> None:
-    """Record the system a flash is about to be started from.
+def _note_boot_id_before_flash(ctx: RecoveryContext, device_ip: str,
+                               install_processes: Sequence[str] = ()) -> None:
+    """Record the system a flash is about to be started from, and the
+    processes the flash command leaves running on it.
 
     The wait that follows the flash accepts only a boot other than this one.
     When the boot id cannot be read the flash is still known to start from a
     running system, so that wait needs a failed poll first instead of taking
-    the first answer for the rebooted unit (#1080).
+    the first answer for the rebooted unit (#1080). While one of
+    *install_processes* (``sysupgrade``, ``mtd``, ``dd``...) still runs the
+    unit is still flashing; once none does, a unit still on this boot never
+    rebooted (#1083).
     """
     ctx.pre_flash_boot_id = _read_boot_id(device_ip)
     ctx.flash_from_running_boot = True
+    ctx.install_processes = tuple(install_processes)
     if ctx.pre_flash_boot_id:
         log(f"Boot id before the flash: {ctx.pre_flash_boot_id}")
     else:

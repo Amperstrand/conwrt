@@ -166,21 +166,50 @@ leg_egress_is_own() {
 	ip route get "$TARGET" oif "$_dev" 2>/dev/null | grep -q "dev $_dev "
 }
 
-# Picks a leg AND the level it was picked at: "<leg> net" | "<leg> reach".
-# A `reach` selection is a degraded selection and is recorded as such — it is
-# never reported as internet, because on this hardware it can be a line whose
-# bundle is spent, and calling that healthy is how the unit was blackholed.
+# LINK — the last rung, and a GATED one. netifd says the interface is up, the
+# device exists, and the kernel would send the probe out of it. This is NOT
+# internet and must never be reported as such: on this unit it is the spent
+# bundle's p2p bearer, which carries packets to a carrier that drops them.
+#
+# It is used only by pick() below, and only when the leg the policy already
+# names is not up. That gate matters more than the rung: with a one-packet
+# probe, treating "up but not carrying" as a reason to move would flap the whole
+# LAN onto the cellular line on a single lost packet. A policy leg that is DOWN,
+# by contrast, is a guaranteed blackhole — its table is emptied by netifd and
+# the mark falls through — so handing over to the last link standing is strictly
+# less wrong, and it is what makes the both-directions gate able to observe a
+# move on a unit whose second line has no entitlement (measured 2026-12-14).
+leg_linked() {
+	leg_up "$1" || return 1
+	_dev="$(l3_device "$1")"
+	[ -n "$_dev" ] || return 1
+	leg_egress_is_own "$_dev"
+}
+
+# Picks a leg AND the level it was picked at: "<leg> net" | "<leg> reach" |
+# "<leg> link". A `reach` selection is degraded; a `link` selection is worse and
+# is only reachable when the current policy leg is gone.
 pick() {
 	_reach=""
+	_link=""
 	for _leg in $LEGS; do
 		if leg_healthy "$_leg"; then
 			printf '%s net' "$_leg"
 			return 0
 		fi
 		if [ -z "$_reach" ] && leg_reachable "$_leg"; then _reach="$_leg"; fi
+		if [ -z "$_link" ] && leg_linked "$_leg"; then _link="$_leg"; fi
 	done
-	[ -n "$_reach" ] || return 1
-	printf '%s reach' "$_reach"
+	if [ -n "$_reach" ]; then
+		printf '%s reach' "$_reach"
+		return 0
+	fi
+	[ -n "$_link" ] || return 1
+	# The gate: hold the selection while the policy's own leg is still up. Only
+	# a leg that is GONE justifies the last rung.
+	_cur="$(current)"
+	if [ -n "$_cur" ] && leg_up "$_cur"; then return 1; fi
+	printf '%s link' "$_link"
 }
 
 current() { uci -q get "pbr.$POLICY.interface" 2>/dev/null; }
@@ -193,33 +222,40 @@ current() { uci -q get "pbr.$POLICY.interface" 2>/dev/null; }
 # `ip route get 1.1.1.1 mark 0x20000` -> dev wwand0, and the pbr_mark_0x020000
 # counter at 35,306 packets / 4.5 MB. Fail closed by installing an
 # UNREACHABLE default, so the lookup drops the packet instead of leaking it.
-# This runs only when nothing is healthy: a leg that can supply a real default
-# is never blackholed, and the guard removes its own route once one exists.
+# The guard is a PERMANENT BACKSTOP, not an outage patch. It is installed while
+# the leg is still healthy and is never removed: a higher-metric unreachable
+# default sits under the real one and loses the lookup while the real route
+# exists. Installing it only when nothing is healthy leaves a window — measured
+# on the unit 2026-12-14, `ifdown wwan` emptied pbr_wwan at t=2s while the
+# daemon's next tick was at t=8s, and for those six seconds
+# `ip route get 1.1.1.1 mark 0x20000` named wwand0, the metered leg, and a LAN
+# client's ping was answered through it. The backstop must already be there
+# when the real route disappears, because netifd removes that route without
+# asking this daemon.
 FAILCLOSED_METRIC="${NRF_FAILCLOSED_METRIC:-42760}"
 
 table_has_default() {
 	ip route show table "pbr_$1" 2>/dev/null | grep -q '^default '
 }
 
+table_has_backstop() {
+	# BusyBox ip prints a TRAILING SPACE after the metric (`... 42760 \n`),
+	# so an anchored `42760$` never matches and the daemon re-replaced and
+	# re-logged the backstop on every tick. Measured on the unit 2026-12-15.
+	ip route show table "pbr_$1" 2>/dev/null \
+		| grep -q "^unreachable default metric $FAILCLOSED_METRIC[[:space:]]*$"
+}
+
 table_fail_closed() {
 	_leg="${1:-}"
 	[ -n "$_leg" ] || return 0
-	table_has_default "$_leg" && return 0
+	table_has_backstop "$_leg" && return 0
 	ip route replace unreachable default table "pbr_$_leg" \
 		metric "$FAILCLOSED_METRIC" 2>/dev/null || {
-		log "table-guard: pbr_$_leg has no default and could not be failed closed"
+		log "table-guard: pbr_$_leg could not be given a fail-closed backstop"
 		return 1
 	}
-	log "table-guard: pbr_$_leg had no default route; installed unreachable default (marked traffic must not fall through to main)"
-	return 0
-}
-
-table_clear_fail_closed() {
-	_leg="${1:-}"
-	[ -n "$_leg" ] || return 0
-	table_has_default "$_leg" || return 0
-	ip route del unreachable default table "pbr_$_leg" \
-		metric "$FAILCLOSED_METRIC" 2>/dev/null || true
+	log "table-guard: pbr_$_leg has no fail-closed backstop; installed unreachable default metric $FAILCLOSED_METRIC (marked traffic must not fall through to main)"
 	return 0
 }
 
@@ -228,7 +264,6 @@ apply() {
 	_mode="$2"
 	_cur="$(current)"
 	if [ "$_want" = "$_cur" ]; then
-		table_clear_fail_closed "$_want"
 		printf 'active=%s\nmode=%s\n' "$_want" "$_mode" > "$STATE"
 		return 0
 	fi
@@ -241,9 +276,10 @@ apply() {
 	if ! "$PBR_INIT" reload >/dev/null 2>&1; then
 		"$PBR_INIT" restart >/dev/null 2>&1 || return 1
 	fi
-	# pbr rebuilt the table for the new leg. If it now carries a real default,
-	# our previous blackhole (from an outage) must not outlive the outage.
-	table_clear_fail_closed "$_want"
+	# The new leg's table gets its backstop now, not after the next failure:
+	# the leg can die between here and the next tick and pbr will rebuild this
+	# table from netifd without warning.
+	table_fail_closed "$_want"
 	log "switched uplink ${_cur:-none} -> $_want ($_mode)"
 	printf 'active=%s\nmode=%s\n' "$_want" "$_mode" > "$STATE"
 }
@@ -251,6 +287,11 @@ apply() {
 tick() {
 	load_config
 	[ "$ENABLED" = "1" ] || return 0
+	# BEFORE the decision, and every tick: the backstop must exist while the
+	# leg still works, because netifd removes the real default on a leg-down
+	# event and does not tell this daemon. Measured window without this: 6 s
+	# of LAN traffic leaving by the metered cellular leg.
+	table_fail_closed "$(current)"
 	if _sel="$(pick)"; then
 		apply "${_sel% *}" "${_sel#* }"
 	else
@@ -278,17 +319,19 @@ status() {
 		_h=no
 		_e=other
 		_p=no
+		_l=no
 		_dev="$(l3_device "$_leg")"
 		leg_up "$_leg" && _up=yes
 		leg_reachable "$_leg" && _r=yes
 		leg_healthy "$_leg" && _h=yes
+		leg_linked "$_leg" && _l=yes
 		if [ -n "$_dev" ] && leg_egress_is_own "$_dev"; then _e=own; fi
 		# A p2p leg installs a scope-link default with no nexthop. Its reach is
 		# UNDEFINED — not failed — and a gate that reads `reach=no` as "this leg
 		# is useless" can never pass on this unit even when the leg carries
 		# traffic. The marker is what lets a reader tell the two apart.
 		if [ "$_up" = yes ] && [ -z "$(leg_gateway "$_leg")" ]; then _p=yes; fi
-		say "leg=$_leg device=$_dev up=$_up reach=$_r healthy=$_h egress=$_e p2p=$_p"
+		say "leg=$_leg device=$_dev up=$_up reach=$_r healthy=$_h egress=$_e p2p=$_p link=$_l"
 	done
 	say "selected=$(current)"
 	_selected="$(current)"
@@ -300,9 +343,27 @@ status() {
 		fi
 	done
 	if [ -f "$STATE" ]; then
-		say "state=$(tr '\n' ' ' < "$STATE" 2>/dev/null)"
-		_m="$(sed -n 's/^mode=//p' "$STATE" 2>/dev/null)"
-		say "mode=${_m:-unknown}"
+		# The state file is the daemon's MEMORY, not the node's truth, and the
+		# two can disagree: the role rewrites the policy, and this daemon only
+		# writes the file on a tick. Measured live 2026-12-15 on 192.168.1.1:
+		#   /var/run/nr7101-failover.state -> active=wwan0 / mode=link
+		#   uci -q get pbr.nr7101_lan.interface -> wwan
+		# so `--status` printed `selected=wwan` AND `state=active=wwan0 mode=link`
+		# — two different active legs on one screen, plus a mode describing a leg
+		# the policy no longer names. `selected=` is read live; `state=` must
+		# never contradict it. A disagreeing record is reported as STALE, with
+		# both values, and its mode is not printed as if it described the node.
+		_rec="$(cat "$STATE" 2>/dev/null)"
+		_st_active="$(printf '%s\n' "$_rec" | sed -n 's/^active=//p' | head -1)"
+		_st_mode="$(printf '%s\n' "$_rec" | sed -n 's/^mode=//p' | head -1)"
+		_live="$(current)"
+		if [ -n "$_st_active" ] && [ "$_st_active" = "$_live" ]; then
+			say "state=$(printf '%s\n' "$_rec" | tr '\n' ' ')"
+			say "mode=${_st_mode:-unknown}"
+		else
+			say "state=stale(active=${_st_active:-none}, live=${_live:-none})"
+			say "mode=stale"
+		fi
 	else
 		say "mode=unknown"
 	fi

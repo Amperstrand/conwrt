@@ -64,8 +64,8 @@ def test_an_empty_diagnostic_variable_is_not_forwarded(monkeypatch):
     assert mod.remote_env({"LPAC_APDU_AT_DEBUG": ""}) == BASE_WORDS
 
 
-def _stand_in_ssh(tmp_path, lines):
-    """An `ssh` stand-in: records its argv, prints LINES on stderr like the unit's lpac does, exits 255."""
+def _stand_in_ssh(tmp_path, lines, rc=255):
+    """An `ssh` stand-in: records its argv, prints LINES on stderr like the unit's lpac does, exits RC."""
     seen = tmp_path / "ssh-argv.json"
     fake_ssh = tmp_path / "ssh"
     body = "".join(f"print({line!r}, file=sys.stderr, flush=True)\n" for line in lines)
@@ -75,7 +75,7 @@ def _stand_in_ssh(tmp_path, lines):
         "with open(os.environ['RELAY_TEST_SEEN'], 'w') as f:\n"
         "    f.write(json.dumps(sys.argv[1:]))\n"
         + body +
-        "sys.exit(255)\n")
+        f"sys.exit({rc})\n")
     fake_ssh.chmod(0o755)
     return seen
 
@@ -109,7 +109,9 @@ def test_the_at_wire_dump_reaches_the_relay_output(monkeypatch, capsys, tmp_path
     monkeypatch.setenv("LPAC_APDU_AT_DEBUG", "1")
     monkeypatch.setattr(sys, "argv", ["relay.py", "--", "chip", "info"])
 
-    mod.main()
+    with pytest.raises(SystemExit) as stopped:
+        mod.main()
+    assert stopped.value.code == 255
 
     remote = shlex.split(json.loads(seen.read_text())[-1])
     assert remote[:6] == BASE_WORDS + ["LPAC_APDU_AT_DEBUG=1", "lpac"]
@@ -176,7 +178,9 @@ def test_the_http_request_of_the_unit_is_answered_on_its_stdin(monkeypatch, caps
                         lambda req, context, timeout: SimpleNamespace(read=lambda: b"ok", status=200))
     monkeypatch.setattr(sys, "argv", ["relay.py", "--", "profile", "list"])
 
-    mod.main()
+    with pytest.raises(SystemExit) as stopped:
+        mod.main()
+    assert stopped.value.code == 3
 
     out = capsys.readouterr().out
     assert "[lpac] WARNING: AT driver is for demo purposes only." in out
@@ -205,3 +209,46 @@ def test_relay_is_executable_as_committed():
     before any card session with ``missing relay tool`` (2026-12-07).
     """
     assert os.access(RELAY, os.X_OK), "relay.py must carry the executable bit in git"
+
+
+@pytest.mark.parametrize(
+    ("lines", "rc"),
+    [
+        (['{"type":"lpa","payload":{"code":-1,"message":"euicc_init","data":""}}'], 255),
+        (["ssh: connect to host 192.0.2.1 port 22: Connection timed out"], 255),
+        (['{"type":"lpa","payload":{"code":0,"message":"success","data":[]}}'], 0),
+    ],
+    ids=["lpac-failure-255", "ssh-connect-failure-255", "lpac-success-0"],
+)
+def test_relay_propagates_child_exit_status(monkeypatch, capsys, tmp_path, lines, rc):
+    """relay.py must exit with ssh/lpac's return code, never silently 0 on failure (#961)."""
+    real_popen = subprocess.Popen
+    mod = _relay(monkeypatch)
+    monkeypatch.setattr(subprocess, "Popen", real_popen)
+    seen = _stand_in_ssh(tmp_path, lines, rc=rc)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setenv("RELAY_TEST_SEEN", str(seen))
+    monkeypatch.setattr(sys, "argv", ["relay.py", "--", "profile", "list"])
+
+    with pytest.raises(SystemExit) as stopped:
+        mod.main()
+
+    assert stopped.value.code == rc
+    assert f"[relay] lpac exited rc={rc}" in capsys.readouterr().out
+
+
+def test_relay_docstring_documents_host_side_contract(monkeypatch):
+    """Module docstring keeps the five host-side / pre-spend operational facts (#1041)."""
+    mod = _relay(monkeypatch)
+    doc = mod.__doc__ or ""
+    low = doc.lower()
+
+    assert "host-side" in low and "no wan" in low
+    assert "es9p_initiate_authentication: HTTP transport failed" in doc
+    assert "prerequisite" in low
+    assert "GET" in doc and "make esim-dp-reach" in doc
+    assert "bogus" in low and "make esim-bogus-proof" in doc and "Refused" in doc
+    assert '{"type":"http","payload":{"url","tx","headers"}}' in doc
+    assert '{"type":"http","payload":{"rcode","rx"}}' in doc
+    assert "StrictHostKeyChecking=no" in mod.SSH
+    assert "StrictHostKeyChecking=no" in doc and "shared L2" in doc

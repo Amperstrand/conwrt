@@ -1,0 +1,50 @@
+{
+  "model": "EX5700",
+  "vendor": "Zyxel",
+  "aliases": ["Zyxel EX5700-Telenor", "Telenor EX5700 mesh extender"],
+  "profile_version": 1,
+  "zytrx": {
+    "board_id": "EX5700",
+    "chip_id": "MT7986A",
+    "model_id": null
+  },
+  "hardware": {
+    "soc": "MT7986A (Filogic 830)",
+    "architecture": "aarch64",
+    "ram_mb": 512,
+    "flash": {
+      "type": "NAND",
+      "size_bytes": 503316480,
+      "erase_block": 131072
+    }
+  },
+  "zycast": {
+    "destination": "225.0.0.0",
+    "port": 5631,
+    "source_port": 5634,
+    "chunk_size": 1024,
+    "packet_delay_ms": 20,
+    "supported_types": [],
+    "writes_both_partitions": false,
+    "write_map": {},
+    "max_image_bytes": null,
+    "bootloader_family": "atf-bl2-fip",
+    "signature_gate": true,
+    "default_flags": ["set-debug"],
+    "country_code": "FF"
+  },
+  "partitions": [
+    { "name": "BL2", "offset": 0, "size": 1048576, "read_only": true },
+    { "name": "u-boot-env", "offset": 1048576, "size": 524288, "read_only": false },
+    { "name": "Factory", "offset": 1572864, "size": 2097152, "read_only": true },
+    { "name": "FIP", "offset": 3604480, "size": 2097152, "read_only": true },
+    { "name": "ubi", "offset": 5767168, "size": 498216960, "read_only": false }
+  ],
+  "evidence": {
+    "grade": "blocked",
+    "sources": [
+      "https://github.com/openwrt/openwrt/blob/master/target/linux/mediatek/dts/mt7986a-zyxel-ex5700-telenor.dts"
+    ],
+    "notes": "Telenor variant of Zyxel's MT7986A mesh extender; upstream OpenWrt support exists (mediatek/filogic). The boot chain is the ARM Trusted Firmware chain (BL2 + FIP) with NO 'zloader' partition in the DTS — unlike the zycast-capable EX5601-T0 — so no Multiboot receiver is expected and no zycast evidence exists. supported_types is empty: conwrt refuses every send. Listed for completeness of the compatibility matrix and as the counter-example that shared vendor branding does not imply a shared (zycast-capable) bootloader."
+  }
+}

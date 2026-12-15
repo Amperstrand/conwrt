@@ -1,0 +1,12 @@
+# The live pbr_prerouting chain as measured on 192.168.1.1 on 2026-12-15,
+# AFTER a converge that reported success. The uci file held only the role's
+# policy; this chain still carried the foreign `pbrprobe` rule, because
+# /usr/share/nftables.d/ruleset-post/30-pbr.nft inlines the pbr rules and fw4
+# re-applies that snapshot on every firewall reload (conwrt#1214).
+table inet fw4 {
+	chain pbr_prerouting {
+		type filter hook prerouting priority mangle; policy accept;
+		iifname "br-lan" counter packets 0 bytes 0 goto pbr_mark_0x020000 comment "NR7101 LAN failover"
+		iifname "br-lan" counter packets 0 bytes 0 goto pbr_mark_0x030000 comment "pbrprobe"
+	}
+}

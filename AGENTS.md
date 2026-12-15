@@ -824,20 +824,46 @@ The house network has a hard production/lab boundary (design, enforcement, incid
 5. **After any package install on network gear**, verify dnsmasq/odhcpd did not auto-start serving (Escape-Hatch rule 9 — the `apk add dnsmasq` lesson).
 6. **Detection when suspicious is mandatory**: on the ERX, any `Drop-Lab-Rogue-*` counter/log hit means a rogue is transmitting on a lab VLAN — locate it (`tcpdump -i br-lan.12 -n 'udp src port 67'`) and quiet it before continuing. Every DHCP OFFER must be accountable to the segment's authority above.
 
-## Lab Single Source of Truth (2026-09-28): data/lab.yaml + generated labgrid
+## Lab Single Source of Truth — conwrt-bench (ADR-0005)
 
-**data/lab.yaml is the ONE writable registry** (gitignored — contains MACs; public
-template: labgrid/lab.yaml.example). If a device/port/VLAN/place isn't in it, it
-doesn't exist. Tools: `scripts/lab_registry.py` (validate / reconcile /
-emit-exporter) and `scripts/bench_net.py` (status/apply bay-VLANs on OpenWrt DSA
-devices: gs1900-bench, er6p). Rules:
-1. Every state-changing operation ENDS by updating data/lab.yaml.
-2. exporter.yaml + labgrid places are GENERATED from it — never hand-edit
-   (append-only enrollment allowed during migration; wholesale cutover pending
-   serial-bridge modeling).
-3. Run `lab_registry.py reconcile` when surprised — it detects dead devices,
-   switch reboots (failsafes disarmed), and place drift in one command.
-4. data/inventory.jsonl remains the append-only EVIDENCE log (never state).
+All lab hardware state — devices, topology, labgrid places, and per-device
+owner policies — lives in the **private repo `Amperstrand/conwrt-bench`**
+(`CONWRT_BENCH`, ADR-0005, 2026-09-28). This public `conwrt` repository is
+species-level and does NOT own hardware state: never put unit MACs, serials,
+bench IPs, serial-port paths, or credentials in `conwrt`.
+
+**Retired registries (do not write):** `Amperstrand/conwrt-lab` (archived,
+read-only) and `data/lab.yaml` were retired as duplicate registries on
+2026-09-28 (ADR-0005). Do not update `data/lab.yaml` or commit to `conwrt-lab`.
+
+Rules for code and agents in this repo:
+
+1. **Read the device dossier BEFORE the first write to a device.** Open
+   `$CONWRT_BENCH/registry/devices/<id>.yaml` before touching or changing any
+   unit — dossiers carry per-device owner policies (for example, no persistent
+   changes on designated infrastructure units).
+2. **Never hardcode device IPs, MACs, or serial-port paths.** Resolve unit
+   details from `$CONWRT_BENCH/registry/devices/<id>.yaml` or a labgrid place.
+3. **Access hardware through labgrid places** (coordinator `ai-legion:20408`,
+   `LG_COORDINATOR`): `labgrid-client -p <place> ssh|console|power`.
+   Acquire/release (or `reserve --wait`) for exclusivity during tests.
+   Coordinator places are derived from `$CONWRT_BENCH/labgrid/seed.yaml` and
+   converged via `tools/labgrid-sync.py` — never hand-edit places on the
+   coordinator.
+4. **State changes end with a dossier commit and push in `conwrt-bench` in the
+   same session.** After changing a unit (flashed, moved, adopted, recovered),
+   update `$CONWRT_BENCH/registry/devices/<id>.yaml` (`history:` newest first,
+   `last_seen:` refreshed), run `tools/validate.sh`, commit, and push in the
+   same session. Fetch before starting; reconcile drift by merging — **never
+   rebase or force-push** `conwrt-bench`.
+5. **When surprised, reconcile first.** Check live hardware and coordinator
+   state against the bench registry (`tools/inventory-sweep.sh` and
+   `tools/labgrid-sync.py --check` in `$CONWRT_BENCH`) to catch dead devices,
+   switch reboots, and place drift before acting.
+6. **`data/inventory.jsonl` is an append-only local evidence log, never state
+   or SSOT.**
+
+Env: `CONWRT_BENCH` (`Amperstrand/conwrt-bench` checkout).
 
 ## ERX dnsmasq Guard — MANDATORY before any dhcp config change (2026-09-28)
 
@@ -918,34 +944,6 @@ conwrt flashes devices that land on shared bench and house segments. The authori
 3. **A use case that genuinely needs a DHCP server** (captive portal, tollgate AP, router-mode tests) deploys onto an isolated VLAN/DUT bay, never a shared segment.
 4. **Never target or cable a DUT onto ERX eth3** (production). Use bench DUT bays.
 5. After package installs on any managed device, verify dnsmasq/odhcpd did not auto-start serving.
-
-## Lab hardware: one single source of truth (2026-09-28)
-
-All lab hardware — routers, ESP32/STM32 fixtures, switches, power, serial —
-is declared in the **private repo `Amperstrand/conwrt-lab`** (`lab.yaml`:
-devices, MACs, IPs, topology, VLANs, labgrid places). This project does NOT
-own hardware state.
-
-Rules for code and agents in this repo:
-
-1. **Never hardcode device IPs, MACs, or serial-port paths.** Resolve from the
-   registry: `CONWRT_LAB=<conwrt-lab checkout>` +
-   `python3 $CONWRT_BENCH/scripts/lab_registry.py …`, or from a labgrid place.
-2. **Access hardware through labgrid places** (coordinator `ai-legion:20408`):
-   `labgrid-client -p <place> ssh|console|power`. Acquire/release for
-   exclusivity during tests.
-3. **Flashing/adoption goes through conwrt tooling** (`Amperstrand/conwrt-bench`):
-   `scripts/dut_recover.py --from-lab <device-id>` for recovery flashes,
-   `scripts/bench_net.py` for bay/VLAN changes. These update the registry.
-4. **State changes end with a registry commit** in conwrt-lab — if you changed
-   a device (flashed, moved, adopted), lab.yaml must reflect it before you
-   walk away.
-5. **When surprised, reconcile first**:
-   `python3 $CONWRT_BENCH/scripts/lab_registry.py reconcile` detects dead
-   devices, switch reboots, and place drift in one command.
-
-Env: `CONWRT_LAB` (this registry checkout) and `CONWRT_BENCH` (conwrt-bench
-checkout) are the two paths every hardware-touching tool understands.
 
 ## Multi-Agent Coordination on the Shared Host (the 2026-10-13 collisions)
 

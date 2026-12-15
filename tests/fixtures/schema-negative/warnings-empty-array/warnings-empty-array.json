@@ -31,7 +31,8 @@
   "serial_console": {
     "baud": 115200,
     "console_device": "ttyS0",
-    "parity": "n81"
+    "parity": "n81",
+    "verified_from": "fixture"
   },
   "warnings": []
 }

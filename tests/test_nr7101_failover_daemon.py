@@ -149,12 +149,26 @@ case "$cmd" in
     done
     [ -n "$t" ] || exit 1
     printf '%s %s %s\n' "$cmd" "$kind" "$t" >> "$STUB/ip.mutations"
+    # Model the kernel, not a single-line file: routes to the same prefix with
+    # DIFFERENT metrics coexist, and the lowest metric wins. A fail-closed
+    # backstop at metric 42760 therefore sits UNDER a real default instead of
+    # overwriting it — collapsing the table to one line would hide exactly the
+    # property the guard relies on.
+    f="$STUB/table.$t"
+    touch "$f"
+    awk -v kind="$kind" -v metric="${m:-0}" -v drop="$([ "$cmd" = del ] && echo 1 || echo 0)" '
+      $1 == kind && $2 == "default" && $3 == "metric" && $4 == metric {
+        if (drop) next
+        next
+      }
+      { print }
+    ' "$f" > "$f.tmp"
     if [ "$cmd" = replace ]; then
-      printf '%s default metric %s\n' "$kind" "${m:-0}" > "$STUB/table.$t"
-    else
-      grep -v "^$kind default" "$STUB/table.$t" > "$STUB/table.$t.tmp" 2>/dev/null || true
-      mv "$STUB/table.$t.tmp" "$STUB/table.$t" 2>/dev/null || true
+      # BusyBox ip prints a trailing space after the metric; a fixture without
+      # it hides a `$`-anchored grep that never matches on the unit.
+      printf '%s default metric %s \n' "$kind" "${m:-0}" >> "$f.tmp"
     fi
+    mv "$f.tmp" "$f"
     exit 0 ;;
   *) exit 1 ;;
 esac
@@ -493,6 +507,97 @@ def test_status_says_why_a_selected_p2p_leg_has_no_reach(tmp_path):
     assert "reach-undefined-p2p" in res.stdout, res.stdout
 
 
+# --- the last rung: LINK, and only when the policy leg is GONE --------------
+#
+# Measured on the unit 2026-12-14: `ifdown wwan` makes netifd report the
+# interface down and removes its default route, while the cellular leg stays
+# `up` with no first hop and no entitlement. With `reach` as the last rung the
+# selector leaves the policy pointing at an interface that no longer exists —
+# a guaranteed blackhole — and a both-directions gate can never observe a move,
+# which is exactly the "gate that cannot go red" shape this project forbids.
+#
+# LINK is a third, GATED rung: netifd says up, the device exists, and the kernel
+# would send the probe out of it. It is selected ONLY when the leg the policy
+# already names is not up. A leg that is merely unhealthy is still not a reason
+# to move LAN traffic off a leg that is still standing — with a one-packet probe
+# that would flap the whole LAN onto a dead line.
+
+P2P_NEXTHOP = "0.0.0.0"
+
+
+def test_a_down_policy_leg_hands_over_to_the_link_that_is_still_standing(tmp_path):
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=False, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, gateway=P2P_NEXTHOP)
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan0"
+    state = (tmp_path / "state").read_text()
+    assert "active=wwan0" in state
+    assert "mode=link" in state, (
+        "a link-only selection is not internet; it must be recorded as such"
+    )
+
+
+def test_link_level_never_displaces_a_leg_that_is_still_up(tmp_path):
+    """The old contract, restated at the new rung: 'up but not carrying' is not
+    a reason to move. Only a policy leg that is DOWN is."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, gateway=P2P_NEXTHOP)
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan"
+    assert h["calls"]() == [], "pbr was reloaded for a leg that changes nothing"
+
+
+def test_reach_outranks_link(tmp_path):
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=False, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, reach_ok=True,
+         gateway="192.168.225.1")
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "mode=reach" in _run(h, "--status").stdout, (
+        "a leg whose own gateway answers is stronger evidence than a bare link"
+    )
+
+
+def test_a_link_selection_is_reported_as_degraded_not_as_internet(tmp_path):
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=False, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, gateway=P2P_NEXTHOP)
+    _run(h, "--once")
+
+    out = _run(h, "--status").stdout
+
+    assert "mode=link" in out, out
+    line = [l for l in out.splitlines() if l.startswith("leg=wwan0 ")][0]
+    assert "healthy=no" in line, (
+        "a link-only leg must never read as healthy — that is the spent-bundle "
+        f"shape this daemon exists to catch. Got: {line}"
+    )
+    assert "link=yes" in line, line
+
+
+def test_a_down_leg_is_never_selected_at_link_level(tmp_path):
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=False, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=False, dev="wwand0", probe_ok=False, gateway=P2P_NEXTHOP)
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 1
+    assert h["calls"]() == []
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan"
+
+
 # --- egress ownership: `healthy=yes` must mean THIS leg carried the packet ---
 #
 # `ping -I <dev>` does not by itself prove the egress: iputils binds the device
@@ -642,11 +747,18 @@ def _mutations(h: dict) -> list[str]:
 
 
 def test_empty_policy_table_is_failed_closed_instead_of_leaking_to_main(tmp_path):
-    """The policy leg is down; its table is EMPTY. The mark must not fall
-    through to the main table (which is the metered leg on this unit)."""
+    """The policy leg is down; its table is EMPTY; and there is NO other leg to
+    hand over to. The mark must not fall through to the main table (which is the
+    metered leg on this unit).
+
+    The all-down case is the one that still needs the backstop: when another leg
+    is merely linked, the daemon hands the policy over instead (see the LINK
+    rung), and the empty table belongs to an interface nobody points at any
+    more.
+    """
     h = _harness(tmp_path)
     _leg(h, "wwan", up=False, dev="phy0-sta0", probe_ok=False, reach_ok=False)
-    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=False, dev="wwand0", probe_ok=False, reach_ok=False)
     _table(h, "pbr_wwan", "")          # the measured shape: name, no route
 
     res = _run(h, "--once")
@@ -658,9 +770,10 @@ def test_empty_policy_table_is_failed_closed_instead_of_leaking_to_main(tmp_path
     assert _mutations(h) == ["replace unreachable pbr_wwan"], _mutations(h)
 
 
-def test_a_real_default_is_never_replaced_by_the_blackhole(tmp_path):
-    """A line that still has a route keeps it: the guard only fills an EMPTY
-    table, so a blocked probe target cannot blackhole a working uplink."""
+def test_a_real_default_keeps_carrying_while_the_backstop_sits_under_it(tmp_path):
+    """A line that still has a route keeps it: the backstop is installed at a
+    much higher metric, so the real default still wins the lookup and a blocked
+    probe target cannot blackhole a working uplink."""
     h = _harness(tmp_path)
     _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False)
     _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False)
@@ -669,13 +782,139 @@ def test_a_real_default_is_never_replaced_by_the_blackhole(tmp_path):
 
     res = _run(h, "--once")
 
+    table = (h["stub"] / "table.pbr_wwan").read_text()
     assert res.returncode == 1
-    assert (h["stub"] / "table.pbr_wwan").read_text() == real
-    assert _mutations(h) == [], _mutations(h)
+    assert real in table, "the real default must not be replaced by the blackhole"
+    assert "unreachable default metric 42760" in table, (
+        "the backstop has to be in place BEFORE the route it guards disappears"
+    )
+    assert _mutations(h) == ["replace unreachable pbr_wwan"], _mutations(h)
 
 
-def test_blackhole_is_cleared_once_the_leg_supplies_a_real_default(tmp_path):
-    """A route injected during an outage must not outlive it."""
+def test_the_backstop_is_installed_while_the_leg_is_still_healthy(tmp_path):
+    """Measured on the unit 2026-12-14: with the guard installed only when
+    nothing was healthy, `ifdown wwan` emptied pbr_wwan at t=2s and the daemon's
+    tick was at t=8s. For six seconds `ip route get 1.1.1.1 mark 0x20000` named
+    the metered cellular leg and a LAN client's ping was answered through it.
+
+    netifd removes the real default on a leg-down event and does not tell this
+    daemon, so no tick can be early enough. The backstop must already exist."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=True)
+    _table(h, "pbr_wwan", "default via 10.2.0.1 dev phy0-sta0\n")
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "unreachable default metric 42760" in (
+        h["stub"] / "table.pbr_wwan"
+    ).read_text(), "a healthy leg still needs its backstop: the next failure is silent"
+    assert _mutations(h) == ["replace unreachable pbr_wwan"], _mutations(h)
+
+
+def test_a_backstop_with_busybox_trailing_space_is_not_reinstalled_every_tick(tmp_path):
+    """Measured on the unit 2026-12-15: `ip route show table pbr_wwan` prints
+    `unreachable default metric 42760 ` WITH a trailing space. The anchored
+    `42760$` grep never matched, so the daemon re-ran `ip route replace` and
+    re-logged 'has no fail-closed backstop' on every 15 s tick forever.
+
+    The mutation counter is the tell: replacing an identical route is invisible
+    in `ip route show`, only repeated writes and log spam show it.
+    """
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=False, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=False, dev="wwand0", probe_ok=False, reach_ok=False)
+    _table(h, "pbr_wwan", "")
+
+    _run(h, "--once")
+    assert _mutations(h) == ["replace unreachable pbr_wwan"], _mutations(h)
+    _run(h, "--once")
+    assert _mutations(h) == ["replace unreachable pbr_wwan"], (
+        "a second tick re-installed an already-present backstop: "
+        + repr(_mutations(h))
+    )
+
+
+# --- the state file is the daemon's memory, not the node's truth (conwrt#1211)
+#
+# Measured live 2026-12-15 on 192.168.1.1:
+#   /var/run/nr7101-failover.state -> active=wwan0 / mode=link
+#   uci -q get pbr.nr7101_lan.interface -> wwan
+# The metered leg had been dropped from the policy by a converge, and the state
+# file was never rewritten because the daemon only writes it on a tick. So
+# `--status` printed `selected=wwan` AND `state=active=wwan0 mode=link`: two
+# different active legs in one screen, and a mode describing a leg the policy no
+# longer names. `selected=` is read live from the policy; `state=` must never
+# contradict it.
+
+
+def test_status_reports_a_disagreeing_state_file_as_stale(tmp_path):
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, gateway=P2P_NEXTHOP)
+    (tmp_path / "state").write_text("active=wwan0\nmode=link\n")
+
+    res = _run(h, "--status")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    out = res.stdout
+    assert "selected=wwan" in out, out
+    assert "state=stale(active=wwan0, live=wwan)" in out, (
+        "the state file names a leg the policy does not: it must be reported as "
+        "stale, never printed as the active leg. Got:\n" + out
+    )
+    assert "mode=stale" in out, out
+    for line in out.splitlines():
+        assert not line.startswith("state=active="), (
+            "an agreeing-looking `state=active=wwan0 ...` line is the defect: "
+            + line
+        )
+        assert "mode=link" not in line, (
+            "mode=link describes a leg the policy no longer names: " + line
+        )
+
+
+def test_status_prints_the_state_file_when_it_agrees_with_the_selection(tmp_path):
+    """The negative control: agreement must keep the full state line, so the
+    stale marker is not just a permanent decoration on every unit."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True)
+    (tmp_path / "state").write_text("active=wwan\nmode=net\n")
+
+    res = _run(h, "--status")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    out = res.stdout
+    assert "state=active=wwan mode=net" in out, out
+    assert "mode=net" in out, out
+    assert "stale" not in out, out
+
+
+def test_status_calls_the_state_stale_when_the_policy_names_no_leg(tmp_path):
+    """A policy with no interface is not agreement with any recorded leg."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True)
+    h["set"]("pbr.config.uplink_interface", "wwan")
+    h["set"](f"pbr.{POLICY}.interface", "")
+    (tmp_path / "state").write_text("active=wwan\nmode=net\n")
+
+    res = _run(h, "--status")
+
+    assert "state=stale(active=wwan, live=none)" in res.stdout, res.stdout
+    assert "mode=stale" in res.stdout, res.stdout
+
+
+def test_the_backstop_survives_recovery_and_never_replaces_the_real_default(tmp_path):
+    """A route injected during an outage must not outlive it AS THE ONLY ROUTE.
+
+    The backstop itself is permanent by design (see the daemon's table_guard
+    comment: netifd removes the real default on a leg-down event without telling
+    this daemon, so the guard has to already be there). What must NOT survive is
+    the blackhole being the only line in the table: once pbr rebuilds the table
+    with a real default, that default wins the lookup and the backstop sits
+    beneath it at a higher metric.
+    """
     h = _harness(tmp_path)
     _leg(h, "wwan", up=False, dev="phy0-sta0", probe_ok=False, reach_ok=False)
     _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, reach_ok=False)
@@ -690,5 +929,8 @@ def test_blackhole_is_cleared_once_the_leg_supplies_a_real_default(tmp_path):
     res = _run(h, "--once")
 
     assert res.returncode == 0, res.stdout + res.stderr
-    assert "unreachable default" not in (h["stub"] / "table.pbr_wwan").read_text()
-    assert "del unreachable pbr_wwan" in _mutations(h), _mutations(h)
+    table = (h["stub"] / "table.pbr_wwan").read_text()
+    assert "default via 10.2.0.1 dev phy0-sta0" in table
+    assert table.splitlines()[0].startswith("default via"), (
+        "the real default must be the winning route, not the blackhole: " + table
+    )

@@ -13,6 +13,17 @@
 - name: Configure uplink failover on an NR7101
   hosts: nr7101
   gather_facts: false
+  vars:
+    # `raw` otherwise allocates a pty (-tt), and the unit's pty translates every
+    # LF to CRLF: measured stdout was `a\r\nb\r\n` for `printf "a\nb\n"`.
+    # Two measured consequences, both caught on the unit 2026-12-15:
+    #   * `(?m)^own_path=2$` does not match `own_path=2\r\n`, so the
+    #     both-directions gate failed on a unit that WAS eligible — a gate that
+    #     cannot go green;
+    #   * a registered value interpolated back into a remote command keeps its
+    #     CR (`ifdown "wwan\r"`).
+    # No pty, no CRLF. The role's raw commands never need a terminal.
+    ansible_ssh_use_tty: false
   # Declared STATICALLY on purpose: `include_role` resolves at runtime, so
   # `ansible-playbook --syntax-check` never parses the role's tasks and says OK
   # for a role whose task arguments cannot be split at all. That happened — an

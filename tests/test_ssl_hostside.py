@@ -129,7 +129,14 @@ class TestDeploySslPostFlash:
         scps = [r for r in runs if r and r[0] == "scp"]
         assert len(scps) == 2  # cert + key
         assert all("-i" in r and "id_ed" in r for r in scps)  # key flows to scp
-        assert all("root@192.168.5.1:/etc/tollgate/ssl" in r[-1] for r in scps)
+        assert scps == [
+            ["scp", "-O", "-i", "id_ed", "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null", "c.pem",
+             "root@192.168.5.1:/etc/tollgate/ssl/c.pem"],
+            ["scp", "-O", "-i", "id_ed", "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null", "k.pem",
+             "root@192.168.5.1:/etc/tollgate/ssl/k.pem"],
+        ]
         assert any("install" in l or "installed" in l for l in logs)
 
     def test_manual_missing_files_fails(self, monkeypatch):

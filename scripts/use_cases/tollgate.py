@@ -310,7 +310,7 @@ def deploy_tollgate_post_flash(
     Returns:
         True on success, False on failure.
     """
-    from ssh_utils import ssh_cmd
+    from ssh_utils import ssh_cmd, scp_cmd
 
     def _log(msg: str) -> None:
         if log:
@@ -343,16 +343,16 @@ def deploy_tollgate_post_flash(
     ext = os.path.splitext(ipk_path)[1] or ".ipk"
     remote_pkg = f"/tmp/tollgate-wrt{ext}"
     _log(f"Transferring tollgate package to router at {ip}...")
-    scp_args: list[str] = ["scp", "-O"]
+    scp_args: list[str] = ["-O"]
     if ssh_key:
         scp_args += ["-i", ssh_key]
     scp_args += [
         "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null",
-        ipk_path,
-        f"root@{ip}:{remote_pkg}",
     ]
-    scp_result = subprocess.run(scp_args, capture_output=True, text=True, timeout=30)
+    scp_result = subprocess.run(
+        scp_cmd(ip, ipk_path, remote_pkg, options=scp_args),
+        capture_output=True, text=True, timeout=30)
     if scp_result.returncode != 0:
         _log(f"SCP failed: {scp_result.stderr.strip()}")
         return False

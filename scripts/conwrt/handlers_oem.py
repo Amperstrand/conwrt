@@ -11,6 +11,7 @@ from flash.oem_handlers import (
     oem_http_accept_reboot, oem_http_change_password, oem_http_login,
     oem_http_upload, oem_ftp_enable_service, oem_ftp_login, oem_ftp_upload,
     oem_has_prepare_step, oem_reboot_wait_and_install, get_oem_install_fn,
+    get_oem_install_processes,
 )
 from model_loader import load_model
 from conwrt.infrastructure import RecoveryContext
@@ -180,6 +181,7 @@ def _handle_oem_rebooting(ctx: RecoveryContext, event_queue: queue.Queue) -> Non
     ctx._say_fn("Device is rebooting into OpenWrt initramfs.")
     install_fn = get_oem_install_fn(profile.flash_method)
 
-    result = oem_reboot_wait_and_install(ctx, openwrt_ip, install_fn)
+    result = oem_reboot_wait_and_install(ctx, openwrt_ip, install_fn,
+                                         get_oem_install_processes(profile.flash_method))
     if result is not None:
         ctx.state = result

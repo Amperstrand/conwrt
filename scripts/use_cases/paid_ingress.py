@@ -41,6 +41,7 @@ from .port_forward import _build_port_forward_ops, _resolve_params as _resolve_p
 
 _URL_RE = re.compile(r"https?://[A-Za-z0-9._~:/?#@!$&*+,;=%-]+")
 _LEASE_RE = re.compile(r"[A-Za-z0-9._:-]+")
+_TOKEN_RE = re.compile(r"[A-Za-z0-9._~+/=:-]+")
 
 _AGENT_INIT = """\
 #!/bin/sh /etc/rc.common
@@ -83,10 +84,16 @@ config_get SRC main src
 config_get DEST main dest
 config_get FAMILY main family
 config_get INTERVAL main interval
+config_get TOKEN main control_plane_token
 [ -n "$INTERVAL" ] || INTERVAL=60
 [ -n "$SRC" ] || SRC=wan
 [ -n "$DEST" ] || DEST=lan
 [ -n "$FAMILY" ] || FAMILY=ipv4
+if [ -n "$TOKEN" ]; then
+	AUTH_HEADER="Authorization: Bearer $TOKEN"
+else
+	AUTH_HEADER="X-Tollgate-No-Auth: 1"
+fi
 
 # The owned section: the /var/run record when present, else its persistent
 # mirror. Read on every poll, not only at start: /var/run is tmpfs, and a
@@ -115,7 +122,7 @@ while true; do
 \t# deleted lease would then fail open forever. One call carries the body
 \t# and, behind the __HTTP_STATUS__ marker, the status code.
 \tRESP="$(curl -sS -w '__HTTP_STATUS__%{http_code}' --connect-timeout 10 \\
-\t\t--max-time 20 "$URL/v1/leases/$LEASE_ID" 2>/dev/null)"
+\t\t--max-time 20 -H "$AUTH_HEADER" "$URL/v1/leases/$LEASE_ID" 2>/dev/null)"
 \tCURL_RC=$?
 \tSTATUS="${RESP##*__HTTP_STATUS__}"
 \tBODY="${RESP%__HTTP_STATUS__*}"
@@ -229,6 +236,9 @@ def _resolve_params(params: dict[str, Any]) -> dict[str, Any]:
     lease_agent = bool(params.get("lease_agent", True))
     control_plane_url = str(params.get("control_plane_url", "")).strip().rstrip("/")
     lease_id = str(params.get("lease_id", "")).strip()
+    control_plane_token = str(params.get("control_plane_token", "")).strip()
+    if control_plane_token and not _TOKEN_RE.fullmatch(control_plane_token):
+        raise ValueError("control_plane_token contains unsafe characters")
     if lease_agent:
         if not control_plane_url:
             raise ValueError("control_plane_url is required when lease_agent is true")
@@ -253,6 +263,7 @@ def _resolve_params(params: dict[str, Any]) -> dict[str, Any]:
         "lease_agent": lease_agent,
         "control_plane_url": control_plane_url,
         "lease_id": lease_id,
+        "control_plane_token": control_plane_token,
         "agent_interval": interval,
     }
 
@@ -291,6 +302,7 @@ def _build_paid_ingress_ops(params: dict[str, Any]) -> list[Op]:
             UciSet(config="tollgate_ingress", section="main", values={
                 "control_plane_url": r["control_plane_url"],
                 "lease_id": r["lease_id"],
+                "control_plane_token": r["control_plane_token"],
                 "public_port": str(r["public_port"]),
                 "target_ip": r["target_ip"],
                 "target_port": str(r["target_port"]),
@@ -301,6 +313,7 @@ def _build_paid_ingress_ops(params: dict[str, Any]) -> list[Op]:
                 "interval": str(r["agent_interval"]),
             }),
             UciCommit(config="tollgate_ingress"),
+            ShellCommand(command="chmod 600 /etc/config/tollgate_ingress"),
             BlankLine(),
             Comment(text="--- procd service: /etc/init.d/tollgate-ingress-agent ---"),
             ShellCommand(
@@ -386,6 +399,9 @@ register(UseCase(
                                       description="TollGate ingress control-plane base URL"),
         "lease_id": ParamDef(type=str, default="",
                              description="Lease id to reconcile"),
+        "control_plane_token": ParamDef(type=str, default="",
+                                        description="Bearer token for the control plane "
+                                                    "(TOLLGATE_INGRESS_TOKEN); empty = no auth"),
         "agent_interval": ParamDef(type=int, default=60, min_value=15,
                                    description="Lease poll interval, seconds"),
     },

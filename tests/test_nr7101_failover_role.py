@@ -439,7 +439,7 @@ def test_two_path_gate_requires_own_egress_not_a_reach_count():
     body = read(VERIFY)
     assert "own_path=" in body
     assert "egress=own" in body
-    assert "search('(?m)^own_path=([2-9]|[1-9][0-9])$')" in body
+    assert "search('(?m)^own_path=([2-9]|[1-9][0-9])\\r?$')" in body
     assert "search('(?m)^reach=([2-9]|[1-9][0-9])$')" not in body, (
         "the reach count gate is the unsatisfiable one O2 identified"
     )
@@ -451,6 +451,46 @@ def test_two_path_gate_still_requires_TWO_legs():
     body = read(VERIFY)
     assert "one to break, one to move to" in body
     assert "own_path=0" not in body and "own_path=1" not in body
+
+
+# --- the LINK rung: a fallback that is up but cannot carry internet --------
+#
+# Measured on the unit 2026-12-14: the cellular bearer is up with a /32 and no
+# first hop, and the carrier drops 1.1.1.1. A selector whose last rung is
+# `reach` therefore cannot move at all when the STA leg is taken down, and a
+# both-directions gate on this unit would be unsatisfiable — the "gate that
+# cannot go red" shape AGENTS.md forbids. The rung is real, but it is GATED: it
+# may only be chosen when the leg the policy already names is not up, so a
+# one-packet probe failure never flaps the LAN onto a dead line.
+
+def test_daemon_has_a_link_rung_and_gates_it_on_a_dead_policy_leg():
+    body = read(DAEMON)
+    assert "leg_linked()" in body, "no LINK rung: the daemon cannot move on a unit with no entitlement"
+    pick = body.split("pick()", 1)[1].split("\ncurrent()", 1)[0]
+    assert "link" in pick
+    assert 'leg_up "$_cur"' in pick, (
+        "the link rung must be gated on the CURRENT policy leg being down; "
+        "otherwise an unhealthy-but-up leg is enough to move the whole LAN"
+    )
+    assert "leg_linked \"$_leg\"" in pick
+
+
+def test_status_distinguishes_link_from_healthy():
+    body = read(DAEMON)
+    status = body.split("status()", 1)[1].split("\nacquire_lock()", 1)[0]
+    assert "link=$_l" in status
+    assert "healthy=$_h" in status
+
+
+def test_verify_gate_accepts_a_link_level_move_but_rejects_an_unknown_level():
+    body = read(VERIFY)
+    assert "net|reach|link" in body, (
+        "a move at the LINK level is honest degradation and must be accepted; "
+        "refusing it makes the gate unsatisfiable on this unit"
+    )
+    assert "no-selection-level" in body, (
+        "a move with no recorded level is a green status with no internet"
+    )
 
 
 def test_restore_gate_proves_the_egress_belongs_to_the_restored_leg():
@@ -482,9 +522,12 @@ def test_daemon_fails_an_empty_pbr_table_closed():
 
 def test_daemon_never_replaces_a_real_default_with_a_blackhole():
     body = read(DAEMON).split("table_fail_closed()", 1)[1]
-    head = body.split("table_clear_fail_closed()", 1)[0]
-    assert "table_has_default" in head
-    assert "return 0" in head
+    head = body.split("\n}", 1)[0]
+    assert "table_has_backstop" in head
+    assert "ip route replace unreachable default" in head
+    # A backstop at the same metric as the real default would REPLACE it; the
+    # guard must sit at a much higher metric so a live leg keeps carrying.
+    assert 'FAILCLOSED_METRIC' in head or 'metric "$FAILCLOSED_METRIC"' in head
 
 
 def test_role_asserts_the_policy_table_is_never_left_empty():
@@ -574,3 +617,710 @@ def test_the_failure_prone_ruleset_is_built_before_pbr_is_rewritten():
     assert nft_at < pbr_at, (
         "the per-leg ruleset must be built before the pbr policy is rewritten"
     )
+
+
+# --- reboot persistence: "running now" is not "will run again" --------------
+#
+# Measured on the unit 2026-12-13: converged pbr config, installed binary, dead
+# daemon, and `/etc/init.d/nr7101-failover enabled` exiting 1. The role's enable
+# step was `enable ... || true`, so the play went green and the next reboot
+# would come up with no failover at all while pbr kept its last leg.
+
+
+def test_a_discarded_init_enable_is_not_a_success():
+    body = read(TASKS)
+    code = [l for l in body.splitlines() if not l.strip().startswith("#")]
+    swallowed = [l for l in code
+                 if "nr7101-failover enable" in l and "|| true" in l]
+    assert not swallowed, (
+        "a discarded `enable` is invisible: the play is green and the next "
+        f"reboot has no failover. {swallowed}"
+    )
+    assert "enable-failed" in body, (
+        "the enable step must fail the run when it cannot be written"
+    )
+
+
+def test_role_asserts_the_daemon_will_come_back_after_a_reboot():
+    body = read(TASKS)
+    assert "/etc/init.d/nr7101-failover enabled" in body, (
+        "the symlink is the only claim that survives a crash-looping daemon"
+    )
+    task = body.split("Assert the failover daemon will come back after a reboot", 1)
+    assert len(task) == 2, "the reboot-persistence assertion is missing"
+    tail = task[1]
+    assert "failed_when" in tail, "enabled=no must fail, not be printed"
+    assert "changed_when: false" in tail, (
+        "a read-only assertion must not report a change"
+    )
+    # It must come AFTER the running check: the order encodes that running is
+    # the weaker claim.
+    assert body.index("Assert the failover daemon will come back") > body.index(
+        "is running"
+    )
+
+
+# --- restoring the radio is not restoring the uplink ------------------------
+#
+# `network.wireless up` recreates the vif; the logical interface that owns the
+# address and the default route is netifd's and stays down until ifup. A
+# recovery that stops at `iw dev ... link` reports `recovered` while pbr has no
+# leg — the shape #1182 recorded.
+
+
+def test_radio_recovery_brings_up_the_logical_interface_not_just_the_vif():
+    body = read(TASKS)
+    task = body.split("Restart the radio when the STA vif has no carrier", 1)
+    assert len(task) == 2, "the radio-recovery task is missing"
+    tail = task[1].split("- name:", 1)[0]
+    assert 'ifup "$leg"' in tail, (
+        "the vif can be up while the netifd interface is down; bring the leg up"
+    )
+    assert "network.interface.$leg" in tail and "@.up" in tail, (
+        "success must be defined as the interface being up, not the radio link"
+    )
+    assert "network.wireless down" in tail and "network.wireless up" in tail, (
+        "recovery must stay device-scoped (never bare `wifi`)"
+    )
+
+
+# --- idempotence, measured on a converged unit (2026-12-15) -----------------
+#
+# A second converge on an already-converged unit reported changed=3: the pbr
+# install task, the pbr policy task, and the pbr reload behind it. Both were
+# comparison bugs, and both are invisible on a unit's first run — which is why
+# they survived every earlier pass.
+
+
+def test_pbr_install_is_not_changed_by_its_already_installed_branch():
+    """`'installed' in stdout` is also true for `already-installed`.
+
+    Measured 2026-12-15: a converge on a unit that already had pbr-1.2.2-r20
+    reported changed and reloaded pbr for nothing. The predicate must match the
+    two install lines whole.
+    """
+    body = read(TASKS)
+    task = body.split("Install pbr", 1)[1].split("- name:", 1)[0]
+    assert 'echo "already-installed"' in task
+    changed_when = [l for l in task.splitlines() if "changed_when" in l]
+    assert changed_when, "the pbr install task must declare changed_when"
+    cw = changed_when[0]
+    assert "already-installed" not in cw
+    # The two real install lines, anchored so neither substring can match.
+    assert "^installed-" in cw and "(offline|online)" in cw
+
+
+def test_pbr_policy_comparison_uses_the_section_TYPE_not_its_name():
+    """`uci get pbr.<name>` answers `policy`, not the section name.
+
+    The task's `want` string used to carry `$policy` in the section-type slot,
+    so want could never equal have on ANY unit: every run rewrote and committed
+    pbr and reloaded it. Measured on the unit 2026-12-15:
+        want=[1|1|none|00ff0000|wwan|nr7101_lan|wwan|@br-lan|wwan wwan0]
+        have=[1|1|none|00ff0000|wwan|policy|wwan|@br-lan|wwan wwan0]
+    """
+    body = read(TASKS)
+    task = body.split("Write the pbr policy", 1)[1].split("- name:", 1)[0]
+    want = [l for l in task.splitlines() if l.strip().startswith('want="')]
+    assert want, "the pbr policy task must build a want string"
+    assert "|policy|" in want[0], (
+        "the type slot must be the literal section type `policy`"
+    )
+    assert "|$policy|" not in want[0]
+    # And the have side must keep reading the section type from uci.
+    have = [l for l in task.splitlines() if l.strip().startswith('have="')]
+    assert have and 'uci -q get "pbr.$policy"' in have[0]
+
+
+def test_raw_output_from_the_unit_is_not_run_through_a_pty():
+    """Ansible allocates a pty for `raw` by default (-tt).
+
+    On this unit the pty translates every LF to CRLF: measured stdout was
+    `a\\r\\nb\\r\\n` for `printf "a\\nb\\n"`. That broke the both-directions gate
+    (`own_path=2` present, `^own_path=2$` did not match) and would hand
+    `ifdown` a value with a trailing CR. No tty, no CRLF.
+    """
+    body = read(PLAYBOOK)
+    assert "ansible_ssh_use_tty: false" in body
+
+
+def test_verify_assertions_tolerate_a_stray_cr():
+    """Defence in depth: a CR must not turn a green gate red (or vice versa)."""
+    body = read(VERIFY)
+    assert "(?m)^own_path=([2-9]|[1-9][0-9])\\r?$" in body
+    assert "=(\\\\d+)\\r?$" in body
+
+
+# --- conwrt#1212: a converge that only owns ITS section is not a converge ----
+#
+# Measured live 2026-12-15 on 192.168.1.1:
+#   pbr.pbrprobe=policy   (interface = the metered cellular leg, src_addr @br-lan)
+#   pbr.inc1=include      (path /usr/share/nr7101-pbr/wwand-table.sh)
+# which built, in the live fw4 ruleset,
+#   iifname "br-lan" counter ... goto pbr_mark_0x030000 comment "pbrprobe"
+# and `ip rule 29998 ... lookup pbr_wwan0`. LAN traffic was being steered to the
+# metered leg by sections the role did not know existed, on a unit whose own
+# policy named the STA leg. The task compared pbr.config scalars and its own
+# policy only, so both survived every converge and reported `unchanged`.
+#
+# The tests below EXECUTE the real task body (rendered with Jinja at run time)
+# against a uci stub with section semantics, so the deletion path is measured.
+
+POLICY = "nr7101_lan"
+
+STUB_UCI_SECTIONS = r"""#!/bin/sh
+[ "${1:-}" = "-q" ] && { QUIET=1; shift; } || QUIET=0
+cmd="${1:-}"; shift || true
+db="$UCI_DB"
+getv() { sed -n "s/^$1=//p" "$db" 2>/dev/null | tail -1; }
+put() {
+  { grep -v "^$1=" "$db" 2>/dev/null || true; } > "$db.t"
+  printf '%s=%s\n' "$1" "$2" >> "$db.t"
+  mv "$db.t" "$db"
+}
+case "$cmd" in
+  get)
+    v="$(getv "$1")"
+    [ -n "$v" ] || { [ "$QUIET" = 1 ] || echo "uci: Entry not found" >&2; exit 1; }
+    printf '%s\n' "$v" ;;
+  set)   k="${1%%=*}"; v="${1#*=}"; put "$k" "$v" ;;
+  add_list)
+    k="${1%%=*}"; v="${1#*=}"; old="$(getv "$k")"
+    put "$k" "${old:+$old }$v" ;;
+  del_list)
+    k="${1%%=*}"; v="${1#*=}"; old="$(getv "$k")"; new=""
+    for x in $old; do [ "$x" = "$v" ] || new="$new $x"; done
+    put "$k" "$(printf '%s' "$new" | sed 's/^ //')" ;;
+  delete)
+    # Literal match, not regex: real uci treats `pbr.@pbrprobe[0]` as an
+    # exact section identifier, and `grep -v "^$sec="` reads `[0]` as a bracket
+    # expression, so an anonymous section looked undeletable when it was the
+    # stub that was wrong (conwrt#1214).
+    sec="$1"
+    { grep -Fv "$sec=" "$db" 2>/dev/null || true; } > "$db.t"
+    { grep -Fv "$sec." "$db.t" 2>/dev/null || true; } > "$db.t2"
+    mv "$db.t2" "$db"; rm -f "$db.t"
+    printf '%s\n' "$sec" >> "$STUB/uci.deleted" ;;
+  commit) printf '%s\n' "$1" >> "$STUB/uci.commits" ;;
+  show)
+    if [ "${1:-}" = "pbr" ]; then grep '^pbr\.' "$db"; else cat "$db"; fi ;;
+  *) exit 1 ;;
+esac
+"""
+
+# The measured shape: our policy, a foreign policy on the metered leg, a foreign
+# include, and pbr.config as the role leaves it.
+FOREIGN_PBR = """\
+pbr.config=pbr
+pbr.config.enabled=1
+pbr.config.strict_enforcement=1
+pbr.config.resolver_set=none
+pbr.config.fw_mask=00ff0000
+pbr.config.uplink_interface=wwan
+pbr.config.supported_interface=wwan
+pbr.nr7101_lan=policy
+pbr.nr7101_lan.name=NR7101 LAN failover
+pbr.nr7101_lan.interface=wwan
+pbr.nr7101_lan.src_addr=@br-lan
+pbr.nr7101_lan.enabled=1
+pbr.pbrprobe=policy
+pbr.pbrprobe.name=pbrprobe
+pbr.pbrprobe.interface=wwan0
+pbr.pbrprobe.src_addr=@br-lan
+pbr.inc1=include
+pbr.inc1.path=/usr/share/nr7101-pbr/wwand-table.sh
+"""
+
+
+def _render_policy_task(*, prune: bool = True) -> dict:
+    """Render ONLY the pbr policy task, with the vars that task reads.
+
+    The whole role cannot be rendered without every default (package hashes,
+    leg lists); YAML parses the unrendered file fine because the Jinja sits
+    inside block scalars, so the task is located first and only its own fields
+    are rendered. Same harness the zone-guard suite uses.
+    """
+    import yaml
+    from jinja2 import Environment
+
+    env = Environment()
+
+    def _bool(v):
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on")
+        return bool(v)
+
+    env.filters["bool"] = _bool
+    vars_ = {
+        "nr7101_failover_policy": POLICY,
+        "nr7101_failover_lan_device": "br-lan",
+        "nr7101_failover_lan_legs": [{"name": "wwan", "metered": False}],
+        "nr7101_failover_prune_foreign_pbr": prune,
+        "nr7101_failover_state_file": "/var/run/nr7101-failover.state",
+    }
+    for task in yaml.safe_load(TASKS.read_text()):
+        if "Write the pbr policy" in (task.get("name") or ""):
+            return {
+                k: env.from_string(v).render(**vars_) if isinstance(v, str) else v
+                for k, v in task.items()
+            }
+    raise AssertionError("the pbr policy task is missing from main.yml")
+
+
+def _pbr_world(tmp_path, *, config: str = FOREIGN_PBR,
+               state: str | None = "active=wwan0\nmode=link\n") -> dict:
+    import os
+    import stat as _stat
+
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "uci").write_text(STUB_UCI_SECTIONS)
+    (stub / "uci").chmod((stub / "uci").stat().st_mode | _stat.S_IEXEC)
+    db = tmp_path / "uci.db"
+    db.write_text(config)
+    state_file = tmp_path / "nr7101-failover.state"
+    if state is not None:
+        state_file.write_text(state)
+    return {
+        "env": {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}",
+                "UCI_DB": str(db), "STUB": str(stub)},
+        "stub": stub, "db": db, "state": state_file,
+    }
+
+
+def _run_policy_task(h: dict, *, prune: bool = True):
+    shell = _render_policy_task(prune=prune)["ansible.builtin.raw"].replace(
+        "/var/run/nr7101-failover.state", str(h["state"]))
+    return subprocess.run(["sh", "-c", shell], env=h["env"],
+                          capture_output=True, text=True, timeout=60)
+
+
+def _pbr_sections(h: dict) -> dict:
+    """{section: type} as `uci show pbr` reports them."""
+    out = {}
+    for line in h["db"].read_text().splitlines():
+        key, _, val = line.partition("=")
+        if key.startswith("pbr.") and "." not in key[4:]:
+            out[key[4:]] = val
+    return out
+
+
+def _pbr_get(h: dict, key: str) -> str:
+    for line in h["db"].read_text().splitlines():
+        if line.startswith(key + "="):
+            return line.split("=", 1)[1]
+    return ""
+
+
+def test_foreign_policy_and_include_sections_are_deleted(tmp_path):
+    """Both are compiled by pbr into live rules; comparing our own scalars is
+    blind to them, which is why they survived every converge."""
+    h = _pbr_world(tmp_path)
+
+    res = _run_policy_task(h)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    sections = _pbr_sections(h)
+    assert "pbrprobe" not in sections, f"foreign policy survived: {sections}"
+    assert "inc1" not in sections, f"foreign include survived: {sections}"
+    assert sections.get(POLICY) == "policy", "the owned section was deleted"
+    assert "pruned-foreign:pbrprobe(policy)" in res.stdout, res.stdout
+    assert "pruned-foreign:inc1(include)" in res.stdout, res.stdout
+    # Committed, or the deletion stays in RAM until some later commit.
+    assert (h["stub"] / "uci.commits").read_text().split() == ["pbr"]
+
+
+def test_the_owned_policy_is_never_pruned(tmp_path):
+    h = _pbr_world(tmp_path)
+
+    res = _run_policy_task(h)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    deleted = (h["stub"] / "uci.deleted").read_text().split()
+    assert f"pbr.{POLICY}" not in deleted, deleted
+    assert _pbr_get(h, f"pbr.{POLICY}.interface") == "wwan"
+    assert _pbr_get(h, f"pbr.{POLICY}.src_addr") == "@br-lan"
+    assert _pbr_get(h, f"pbr.{POLICY}.name") == "NR7101 LAN failover"
+
+
+def test_prune_can_be_turned_off_by_the_operator(tmp_path):
+    """The escape hatch for a box where something else legitimately writes pbr."""
+    h = _pbr_world(tmp_path)
+
+    res = _run_policy_task(h, prune=False)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    sections = _pbr_sections(h)
+    assert sections.get("pbrprobe") == "policy", sections
+    assert sections.get("inc1") == "include", sections
+    assert "pruned-foreign" not in res.stdout, res.stdout
+    assert not (h["stub"] / "uci.deleted").exists()
+
+
+def test_a_foreign_section_makes_a_converged_unit_change(tmp_path):
+    """The scalar set already matches here, so a task that answered
+    `unchanged` would also skip the pbr reload — the only thing that removes the
+    live `goto pbr_mark_0x030000` rule the foreign policy built."""
+    h = _pbr_world(tmp_path)
+
+    res = _run_policy_task(h)
+
+    assert "unchanged" not in res.stdout, res.stdout
+    assert "written" in res.stdout, res.stdout
+    import jinja2
+    expr = _render_policy_task()["changed_when"]
+    changed = jinja2.Template("{{ " + expr + " }}").render(
+        failover_pbr={"stdout": res.stdout, "rc": res.returncode})
+    assert changed.strip().lower() == "true", (
+        f"changed_when={expr!r} said {changed!r} after two sections were "
+        f"deleted; stdout={res.stdout!r}"
+    )
+
+
+def test_a_clean_unit_reports_unchanged_and_commits_nothing(tmp_path):
+    clean = "\n".join(
+        line for line in FOREIGN_PBR.splitlines()
+        if not line.startswith(("pbr.pbrprobe", "pbr.inc1"))
+    ) + "\n"
+    h = _pbr_world(tmp_path, config=clean, state="active=wwan\nmode=net\n")
+
+    res = _run_policy_task(h)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "unchanged" in res.stdout, res.stdout
+    assert not (h["stub"] / "uci.commits").exists()
+    assert not (h["stub"] / "uci.deleted").exists()
+    assert h["state"].read_text() == "active=wwan\nmode=net\n"
+
+
+# --- conwrt#1211, role half: the record must not outlive the policy ----------
+#
+# Measured live 2026-12-15: /var/run/nr7101-failover.state held
+# `active=wwan0 / mode=link` while the policy named `wwan`, because the daemon
+# had not ticked since the converge dropped the metered leg. The converge knows
+# it just moved the interface; it must not leave a contradicting record behind.
+
+
+def test_rewriting_the_policy_interface_drops_the_stale_state_file(tmp_path):
+    config = FOREIGN_PBR.replace(
+        "pbr.config.uplink_interface=wwan", "pbr.config.uplink_interface=wwan0"
+    ).replace(f"pbr.{POLICY}.interface=wwan", f"pbr.{POLICY}.interface=wwan0")
+    h = _pbr_world(tmp_path, config=config, state="active=wwan0\nmode=link\n")
+
+    res = _run_policy_task(h)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert _pbr_get(h, f"pbr.{POLICY}.interface") == "wwan"
+    assert not h["state"].exists(), (
+        "the converge moved the policy leg and left a state file naming the old "
+        "one; --status then reports two different active legs"
+    )
+    assert "state-cleared" in res.stdout, res.stdout
+
+
+def test_an_interface_that_does_not_move_keeps_the_state_file(tmp_path):
+    clean = "\n".join(
+        line for line in FOREIGN_PBR.splitlines()
+        if not line.startswith(("pbr.pbrprobe", "pbr.inc1"))
+    ) + "\n"
+    h = _pbr_world(tmp_path, config=clean, state="active=wwan\nmode=net\n")
+
+    res = _run_policy_task(h)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert h["state"].exists()
+    assert "state-cleared" not in res.stdout, res.stdout
+
+
+def test_prune_is_on_by_default():
+    """Leaving it off reproduces #1212 on the next converge."""
+    assert "nr7101_failover_prune_foreign_pbr: true" in read(DEFAULTS)
+
+
+# --- conwrt#1214: the prune must not stop at named policy/include -------------
+#
+# The #1212 prune enumerated `uci show pbr` and matched `^pbr\.[A-Za-z0-9_]+$`,
+# so a NAMED foreign section was deleted and an ANONYMOUS one was invisible:
+# `uci show` prints an anonymous section as `pbr.@pbrprobe[0]=pbrprobe`, and the
+# character class stops at `@`. Measured on the unit 2026-12-15 AFTER a converge
+# that reported success: `uci show pbr` held only our policy, while the live
+# chain still carried `... goto pbr_mark_0x030000 comment "pbrprobe"`. A section
+# type this role has never heard of (`nftset`, `dns_policy`) is compiled by pbr
+# just the same, so the rule is now "type is not the config section and the
+# name is not ours".
+
+# The same unit, with the foreign sections anonymous as uci prints them, plus a
+# type the role does not model at all.
+FOREIGN_PBR_ANON = """\
+pbr.config=pbr
+pbr.config.enabled=1
+pbr.config.strict_enforcement=1
+pbr.config.resolver_set=none
+pbr.config.fw_mask=00ff0000
+pbr.config.uplink_interface=wwan
+pbr.config.supported_interface=wwan
+pbr.nr7101_lan=policy
+pbr.nr7101_lan.name=NR7101 LAN failover
+pbr.nr7101_lan.interface=wwan
+pbr.nr7101_lan.src_addr=@br-lan
+pbr.nr7101_lan.enabled=1
+pbr.@pbrprobe[0]=pbrprobe
+pbr.@pbrprobe[0].name=pbrprobe
+pbr.@pbrprobe[0].interface=wwan0
+pbr.@pbrprobe[0].src_addr=@br-lan
+pbr.@dns_policy[0]=dns_policy
+pbr.@dns_policy[0].name=probe-dns
+pbr.@nftset[0]=nftset
+pbr.@nftset[0].name=wwand-set
+"""
+
+
+def test_anonymous_and_other_non_config_sections_are_pruned(tmp_path):
+    """`pbr.@pbrprobe[0]` is the measured shape and the one that survived.
+
+    The anonymous listing form is `@<type>[<index>]`, which the previous
+    character class could not match, and `nftset`/`dns_policy` were never
+    considered because the prune only knew two type names.
+    """
+    h = _pbr_world(tmp_path, config=FOREIGN_PBR_ANON, state="active=wwan\nmode=net\n")
+
+    res = _run_policy_task(h)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    sections = _pbr_sections(h)
+    assert "@pbrprobe[0]" not in sections, f"anonymous policy survived: {sections}"
+    assert "@dns_policy[0]" not in sections, f"unmodelled type survived: {sections}"
+    assert "@nftset[0]" not in sections, f"unmodelled type survived: {sections}"
+    assert "pruned-foreign:@pbrprobe[0](pbrprobe)" in res.stdout, res.stdout
+    assert "pruned-foreign:@dns_policy[0](dns_policy)" in res.stdout, res.stdout
+    assert "pruned-foreign:@nftset[0](nftset)" in res.stdout, res.stdout
+
+
+def test_the_prune_keeps_the_config_section(tmp_path):
+    """`config pbr 'config'` reports its TYPE as `pbr`, so a rule written
+    literally as "delete every section whose type is not `config`" would delete
+    the pbr settings this role just wrote. The section is kept by NAME."""
+    h = _pbr_world(tmp_path, config=FOREIGN_PBR_ANON, state="active=wwan\nmode=net\n")
+
+    res = _run_policy_task(h)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    sections = _pbr_sections(h)
+    assert sections.get("config") == "pbr", f"the config section was pruned: {sections}"
+    assert _pbr_get(h, "pbr.config.enabled") == "1"
+    assert _pbr_get(h, "pbr.config.uplink_interface") == "wwan"
+    assert _pbr_get(h, "pbr.config.supported_interface") == "wwan"
+    assert sections.get(POLICY) == "policy"
+    deleted = (h["stub"] / "uci.deleted").read_text().split()
+    assert "pbr.config" not in deleted, deleted
+
+
+# --- conwrt#1214: uci assertions are not evidence, the CHAIN is ---------------
+#
+# Measured on 192.168.1.1 on 2026-12-15, AFTER the #1212 prune ran and the
+# converge reported success:
+#
+#   uci show pbr   -> only `config pbr 'config'` and `config policy 'nr7101_lan'`
+#   nft list chain inet fw4 pbr_prerouting ->
+#       ... goto pbr_mark_0x020000 comment "NR7101 LAN failover"
+#       ... goto pbr_mark_0x030000 comment "pbrprobe"
+#
+# Two mechanisms keep the stale rule alive, and neither is visible to a uci
+# assertion:
+#   1. /usr/share/nftables.d/ruleset-post/30-pbr.nft holds the pbr rules
+#      INLINED, not an include of /var/run/pbr.nft. fw4 re-applies that snapshot
+#      on every firewall reload, so editing uci changes nothing.
+#   2. With no uplink up pbr refuses to rebuild ("Uplink/WAN interface is still
+#      down, going back to boot mode"), so /var/run/pbr.nft does not exist and
+#      neither `pbr reload` nor `firewall reload` alone retracts the stale rule.
+#
+# So the role ships `nr7101-pbr-ruleset`:
+#   --check        READ-ONLY gate: read the LIVE chain, extract every
+#                  `comment "<name>"`, fail when one is not the owned policy.
+#   --flush-stale  opt-in retraction: back up the snapshot, remove ONLY lines
+#                  whose comment is foreign, reload fw4, re-read the chain.
+
+RULESET = ROLE / "files/nr7101-pbr-ruleset"
+FIXTURES = REPO / "tests/fixtures/nr7101"
+
+STUB_NFT_CHAIN = r"""#!/bin/sh
+# `nft list chain inet fw4 pbr_prerouting` served from a file, so a test can
+# assert on a chain it dictated. A failure is modelled with $STUB/nft.rc.
+case "$*" in
+  "list chain inet fw4 pbr_prerouting")
+    if [ -f "$STUB/nft.rc" ]; then rc="$(cat "$STUB/nft.rc")"; echo "nft: no such file or directory" >&2; exit "$rc"; fi
+    cat "$STUB/live.chain.txt" ;;
+  *) echo "nft: unexpected invocation: $*" >&2; exit 99 ;;
+esac
+"""
+
+STUB_FIREWALL = r"""#!/bin/sh
+# `firewall reload` models the mechanism that keeps the stale rule alive: fw4
+# re-applies /usr/share/nftables.d/ruleset-post/30-pbr.nft, so the live chain
+# becomes the snapshot whether or not pbr rebuilt anything.
+[ "${1:-}" = "reload" ] || exit 98
+printf '%s\n' reload >> "$STUB/firewall.calls"
+[ -f "$NRF_SNAPSHOT" ] && cp "$NRF_SNAPSHOT" "$STUB/live.chain.txt"
+exit 0
+"""
+
+
+def _ruleset_world(tmp_path, *, live: str, snapshot: str | None,
+                   nft_rc: int | None = None) -> dict:
+    import os
+    import stat as _stat
+
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    for name, body in (("nft", STUB_NFT_CHAIN), ("firewall", STUB_FIREWALL)):
+        p = stub / name
+        p.write_text(body)
+        p.chmod(p.stat().st_mode | _stat.S_IEXEC)
+    (stub / "live.chain.txt").write_text(live)
+    snap = tmp_path / "30-pbr.nft"
+    if snapshot is not None:
+        snap.write_text(snapshot)
+    if nft_rc is not None:
+        (stub / "nft.rc").write_text(str(nft_rc))
+    backups = tmp_path / "backups"
+    return {
+        "env": {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}",
+                "STUB": str(stub),
+                "NRF_NFT_BIN": str(stub / "nft"),
+                "NRF_FIREWALL_BIN": str(stub / "firewall"),
+                "NRF_SNAPSHOT": str(snap),
+                "NRF_BACKUP_DIR": str(backups),
+                "NRF_SETTLE": "0"},
+        "stub": stub, "snapshot": snap, "backups": backups,
+    }
+
+
+def _run_ruleset(h: dict, *args: str):
+    assert RULESET.is_file(), (
+        "the live-ruleset gate is missing: a uci assertion is not evidence "
+        "(conwrt#1214)"
+    )
+    return subprocess.run(["sh", str(RULESET), *args], env=h["env"],
+                          capture_output=True, text=True, timeout=60)
+
+
+FOREIGN_CHAIN = (FIXTURES / "pbr_prerouting.foreign.txt").read_text()
+OWNED_CHAIN = (FIXTURES / "pbr_prerouting.owned.txt").read_text()
+PBR_SNAPSHOT = (FIXTURES / "30-pbr.nft").read_text()
+
+
+def test_live_chain_gate_goes_red_on_a_foreign_policy_comment(tmp_path):
+    """A gate that cannot go red is not evidence. This is the measured chain."""
+    h = _ruleset_world(tmp_path, live=FOREIGN_CHAIN, snapshot=PBR_SNAPSHOT)
+
+    res = _run_ruleset(h, "--check")
+
+    assert res.returncode != 0, (
+        "the gate passed a chain that carries a foreign `pbrprobe` rule: "
+        + res.stdout
+    )
+    assert "pbrprobe" in res.stdout, (
+        "the failure must NAME the offending comment: " + res.stdout
+    )
+    assert "30-pbr.nft" in res.stdout, (
+        "the failure must say the generated snapshot is authoritative while "
+        "pbr is in boot mode: " + res.stdout
+    )
+
+
+def test_live_chain_gate_is_green_when_only_the_owned_policy_is_live(tmp_path):
+    h = _ruleset_world(tmp_path, live=OWNED_CHAIN, snapshot=PBR_SNAPSHOT)
+
+    res = _run_ruleset(h, "--check")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "pbrprobe" not in res.stdout, res.stdout
+
+
+def test_live_chain_gate_fails_closed_when_the_chain_cannot_be_read(tmp_path):
+    """An unreadable chain must not read as "no foreign comments"."""
+    h = _ruleset_world(tmp_path, live="", snapshot=PBR_SNAPSHOT, nft_rc=1)
+
+    res = _run_ruleset(h, "--check")
+
+    assert res.returncode != 0, "an unreadable chain passed as evidence"
+    assert "1" in res.stdout, (
+        "the failure must carry the nft exit status: " + res.stdout
+    )
+
+
+def test_flush_retracts_only_the_foreign_rule_and_emits_the_backup(tmp_path):
+    """The verified retraction, on a temp copy of the real snapshot shape."""
+    h = _ruleset_world(tmp_path, live=FOREIGN_CHAIN, snapshot=PBR_SNAPSHOT)
+    before = h["snapshot"].read_text().splitlines()
+
+    res = _run_ruleset(h, "--flush-stale")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    after = h["snapshot"].read_text().splitlines()
+    owned = [l for l in before if 'comment "NR7101 LAN failover"' in l]
+    foreign = [l for l in before if 'comment "pbrprobe"' in l]
+    assert len(owned) == 1 and len(foreign) == 1, before
+    assert owned[0] in after, "the owned rule was rewritten or dropped"
+    assert foreign[0] not in after, "the foreign rule survived in the snapshot"
+    assert len(after) == len(before) - 1, (
+        f"exactly one line must go; before={len(before)} after={len(after)}"
+    )
+    assert "stale-rules:retracted(pbrprobe)" in res.stdout, res.stdout
+    assert "snapshot-backup:" in res.stdout, res.stdout
+    backups = sorted(h["backups"].glob("nft-snapshot-*.bak"))
+    assert len(backups) == 1, list(h["backups"].iterdir())
+    assert backups[0].read_text() == "\n".join(before) + "\n", (
+        "the backup is not the pre-edit snapshot"
+    )
+    # fw4 was reloaded, and the chain it re-applied is now clean.
+    assert (h["stub"] / "firewall.calls").read_text().split() == ["reload"]
+    assert "pbrprobe" not in (h["stub"] / "live.chain.txt").read_text()
+
+
+def test_flush_refuses_to_guess_when_the_snapshot_is_absent(tmp_path):
+    """No snapshot means pbr never generated one (boot mode). Deleting blind
+    leaves the pbr chains absent entirely — measured; that is not a fix."""
+    h = _ruleset_world(tmp_path, live=FOREIGN_CHAIN, snapshot=None)
+
+    res = _run_ruleset(h, "--flush-stale")
+
+    assert res.returncode != 0, res.stdout + res.stderr
+    assert "stale-rules:no-snapshot" in res.stdout, res.stdout
+    assert not (h["stub"] / "firewall.calls").exists(), (
+        "fw4 was reloaded with nothing to retract"
+    )
+
+
+def test_flush_is_a_no_op_when_the_chain_is_already_clean(tmp_path):
+    h = _ruleset_world(tmp_path, live=OWNED_CHAIN, snapshot=PBR_SNAPSHOT)
+    before = h["snapshot"].read_text()
+
+    res = _run_ruleset(h, "--flush-stale")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert h["snapshot"].read_text() == before, "a clean chain rewrote the snapshot"
+    assert not (h["stub"] / "firewall.calls").exists()
+    assert not h["backups"].exists() or not list(h["backups"].iterdir())
+
+
+def test_the_live_chain_gate_is_in_the_verify_path_and_names_the_snapshot():
+    """The gate must run in the role's own verify path, not just exist."""
+    verify = read(VERIFY)
+    body = read(TASKS)
+    assert "nr7101-pbr-ruleset --check" in body, (
+        "the converge does not run the live-chain gate"
+    )
+    assert "pbr_prerouting" in read(DEFAULTS) or "pbr_prerouting" in body
+    # And the snapshot path is the documented authority, not an invented one.
+    assert "/usr/share/nftables.d/ruleset-post/30-pbr.nft" in body
+
+
+def test_the_flush_is_opt_in_and_off_by_default():
+    defaults = read(DEFAULTS)
+    assert "nr7101_failover_flush_stale_ruleset: false" in defaults, (
+        "retracting rules by editing the generated snapshot must be opt-in "
+        "(conwrt#1214)"
+    )
+    body = read(TASKS)
+    assert "nr7101_failover_flush_stale_ruleset" in body

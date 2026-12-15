@@ -90,7 +90,9 @@ def test_the_stopped_request_is_never_sent_and_the_unit_gets_the_relay_s_failure
     sent = []
     _server(monkeypatch, mod, sent)
     _run(monkeypatch, ["profile", "download", "-s", "smdp.example", "-m", "1234"], **STOP)
-    mod.main()
+    with pytest.raises(SystemExit) as stopped:
+        mod.main()
+    assert stopped.value.code == 3
 
     assert sent == [], "the stopped request reached the SM-DP+"
     out = capsys.readouterr().out
@@ -112,7 +114,9 @@ def test_everything_before_the_stop_still_reaches_the_server(monkeypatch, capsys
     sent = []
     _server(monkeypatch, mod, sent)
     _run(monkeypatch, ["profile", "download", "-s", "smdp.example", "-m", "1234"], **STOP)
-    mod.main()
+    with pytest.raises(SystemExit) as stopped:
+        mod.main()
+    assert stopped.value.code == 3
 
     assert sent == [AUTH]
     out = capsys.readouterr().out
@@ -127,7 +131,9 @@ def test_without_the_variable_the_same_request_is_sent_and_relayed(monkeypatch, 
     sent = []
     _server(monkeypatch, mod, sent)
     _run(monkeypatch, ["profile", "download"], NADANADA_RELAY_STOP_BEFORE=None)
-    mod.main()
+    with pytest.raises(SystemExit) as stopped:
+        mod.main()
+    assert stopped.value.code == 3
 
     assert sent == [GBP]
     out = capsys.readouterr().out
@@ -141,7 +147,9 @@ def test_an_empty_value_means_not_set(monkeypatch, capsys, tmp_path):
     sent = []
     _server(monkeypatch, mod, sent)
     _run(monkeypatch, ["profile", "download"], NADANADA_RELAY_STOP_BEFORE="")
-    mod.main()
+    with pytest.raises(SystemExit) as stopped:
+        mod.main()
+    assert stopped.value.code == 3
 
     assert sent == [GBP]
 
@@ -153,7 +161,9 @@ def test_the_stop_is_the_last_path_element_not_a_prefix(monkeypatch, capsys, tmp
     sent = []
     _server(monkeypatch, mod, sent)
     _run(monkeypatch, ["profile", "download"], NADANADA_RELAY_STOP_BEFORE="authenticateClient")
-    mod.main()
+    with pytest.raises(SystemExit) as stopped:
+        mod.main()
+    assert stopped.value.code == 3
 
     assert sent == [other]
     assert "not sent" not in capsys.readouterr().out
@@ -168,7 +178,9 @@ def test_a_line_that_is_json_but_not_an_object_is_ignored(monkeypatch, capsys, t
     sent = []
     _server(monkeypatch, mod, sent)
     _run(monkeypatch, ["profile", "download"], **STOP)
-    mod.main()
+    with pytest.raises(SystemExit) as stopped:
+        mod.main()
+    assert stopped.value.code == 3
 
     assert sent == []
     assert "[relay] lpac exited rc=3" in capsys.readouterr().out

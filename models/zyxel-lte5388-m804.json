@@ -1,0 +1,74 @@
+{
+  "id": "zyxel-lte5388-m804",
+  "vendor": "Zyxel",
+  "description": "Zyxel LTE5388-M804 4G LTE-A indoor IAD. Same board as the LTE5398-M904 (one kernel config): the upstream OpenWrt image for the M904 runs on this model with the zytrx header rebuilt for model id 0x05030808.",
+  "openwrt": {
+    "target": "ramips/mt7621",
+    "device": "zyxel,lte5398-m904",
+    "profile": "zyxel_lte5398-m904",
+    "default_ip": "192.168.1.1",
+    "version": "25"
+  },
+  "hardware": {
+    "soc": "MT7621A",
+    "ram_mb": 256,
+    "nand_mb": 128,
+    "modem": "Quectel EG12-EA over USB (2c7c:0512, cdc-wdm0 + ttyUSB0-3)"
+  },
+  "mac_oui": [],
+  "stock_default_ip": "192.168.1.1",
+  "flash_methods": {
+    "zycast": {
+      "description": "Z-Loader Multiboot listen on every boot (~7 s window). Flashes Kernel+Kernel2 via RAS images with the zytrx header for model id 0x05030808. Proven 2026-12-13 from the legacy sender (6 loops, 98-99 pkt/s). See crates/conwrt-zycast/profiles/zyxel-lte5388-m804.json and docs/zycast/lte5388-m804-report.md.",
+      "resources_required": ["power", "multicast-l2", "packet-observer"],
+      "envelope": ["zycast-kill-plan"],
+      "no_password": true
+    }
+  },
+  "partition_layout": {
+    "note": "Bootloader Config Factory Kernel ubi Kernel2 wwan data rom-d reserve (/proc/mtd, 128 MB NAND)",
+    "bootloader": "0x0-0x80000",
+    "kernel": "0x140000 (size 0x1EC0000)",
+    "kernel2": "0x2140000 (size 0x1EC0000)"
+  },
+  "backup": {
+    "partitions": "Bootloader, Factory, Config (dumps + SHA256SUMS; the zyxel-zycast lane's stage-2 ran them)",
+    "rollback": "vendor V1.00(ABSQ.6)C0 re-sendable via the same zycast sender (header verified for this model)"
+  },
+  "cellular": {
+    "modem": "Quectel EG12-EA (EG12EAPAR01A10M4G, LTE Cat 12)",
+    "modes": {
+      "wwand_raw_ip": {
+        "usbnet": 0,
+        "driver": "stock qmi_wwan (in-kernel)",
+        "proto": "wwand",
+        "datapath": "raw_ip on the qmi_wwan parent (no QMAP, no mux_id — the daemon logs 'rmnet needs mux channels and none are configured')",
+        "packages": ["wwand", "wwand-qmi", "libusb-1.0-0", "libatomic1"],
+        "proven": "borrowed-SIM ping/DNS/HTTP end to end + unattended cold boot + link-interruption recovery, 2026-12-13"
+      }
+    },
+    "at_port": "/dev/ttyUSB2 (NMEA ttyUSB1, telemetry ttyUSB3)",
+    "sim": {
+      "slots": 1,
+      "physical": "empty by design in the rsim rig — the modem runs on the borrowed card"
+    },
+    "rsim": {
+      "capability": "PROVEN as a QMI UIM Remote client (card consumer)",
+      "enable": "wwandctl rsim enable --reset (uim_remote_service_enable 00 -> 01, persists; one modem reset)",
+      "reader": "ssh:root@<relay-host>:wwand:wwmodem_auto + rsim_ssh_port/rsim_ssh_key (the relay pattern: docs/lte5388-m804/LTE5388-M804-RSIM-RELAY.md)",
+      "uim_remote_gate": "without the switch the modem parks in SIM_BLOCKED ('the modem does not offer UIM Remote') and retries harmlessly",
+      "recovery_matrix": "reboot/relay-loss/relay-restore/donor-power-loss all measured unattended (docs/lte5388-m804/LTE5388-M804-RSIM-RELAY.md §Recovery matrix)",
+      "cross_flavor": "wwand pre61 + rsim 0.1.1_p26 reader against a pre60 + p24 provider — same rsim-card 0.1.1 protocol"
+    },
+    "hazards": [
+      "netifd scans /lib/netifd/proto only at boot — restart netifd after the first wwand install or the interface runs as proto none (docs/lte5388-m804/LTE5388-M804-BRINGUP.md)",
+      "a hung foreign uqmi (no -t) holds /dev/cdc-wdm0 and starves wwand's QMI SYNC — kill by exact pid",
+      "the stock wan (proto qmi on /dev/cdc-wdm0) must be deleted, not proto-none'd (wwand's device blocklist)",
+      "an eSIM refresh over the remote UIM link can fail mid-flight; the daemon self-recovers in ~5 min — do not power-cycle through it",
+      "libusb-1.0-0 pulls libatomic1 on mipsel — stage it in the same apk transaction",
+      "timelock all modem ops; UIM Remote enable/reset is a PoE-class event"
+    ]
+  },
+  "capabilities": ["cellular"],
+  "_comment": "Species-level facts only. Unit identifiers (MAC/serial/IMEI/ICCID) live in the private bench registry. Cellular section sourced from the 2026-12-13 remote-SIM campaign (docs/lte5388-m804/)."
+}

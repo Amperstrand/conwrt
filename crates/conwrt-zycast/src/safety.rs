@@ -1,0 +1,583 @@
+//! Safety gates and the host-side flash mutex.
+//!
+//! zycast receivers accept **any** image over multicast with zero
+//! authentication, and the flash offsets are hardcoded per device. The
+//! only defence against a wrong-image brick is on the *sender* side.
+//! Every send therefore passes through the gate set below; a `Fail` gate
+//! aborts the send before a single packet leaves the host.
+//!
+//! ## The gates
+//!
+//! | gate              | fails when                                                 |
+//! |-------------------|------------------------------------------------------------|
+//! | profile           | the profile's evidence grade requires an explicit override |
+//! | signature         | the device's bootloader verifies signatures (unsigned = dead end) |
+//! | image-type        | the requested image type is not accepted by this profile   |
+//! | bootbase          | a bootloader image is requested (needs `allow_bootbase` on profile AND CLI) |
+//! | image-header      | the image is not a fully valid `HDR0` image (unless raw allowed) |
+//! | model-id          | the image's model id does not match the profile (or is unknown) |
+//! | size              | the image does not fit the bootloader's write targets        |
+//! | erase-flags       | destructive post-transfer flags were requested              |
+//! | mutex             | another sender holds the flash mutex                        |
+//!
+//! ## Flash mutex design
+//!
+//! Earlier single-device tooling bound a "mutex" UDP port that the sender
+//! itself never used (the sender sent from an ephemeral source port), so
+//! two concurrent senders could both proceed — the mutex was ineffective.
+//! Here the sender socket itself **binds the mutex port as its source
+//! port** (single-socket mutex): a second instance fails at `bind()` with
+//! "address already in use". An advisory `flock` on a lock file backs the
+//! port lock up for cases where the port is unavailable (for example a
+//! deliberately ephemeral source port).
+
+use crate::image::{ImageKind, LoadedImage};
+use crate::profile::Profile;
+use conwrt_protocols::zycast_wire::ImageType;
+use std::fmt;
+use std::fs::File;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddrV4};
+
+/// Per-send options carrying the explicit user overrides.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Overrides {
+    /// `--allow-raw`: accept images without a parseable `HDR0` header.
+    pub allow_raw: bool,
+    /// `--allow-unknown-model`: the profile has no model id but the image
+    /// was checked by other means.
+    pub allow_unknown_model: bool,
+    /// `--allow-bootbase`: send a bootloader image. Profile must ALSO
+    /// allow it (`bootbase` is never a profile default).
+    pub allow_bootbase: bool,
+    /// `--allow-unverified`: use a profile whose evidence grade is
+    /// `derived` or `unverified`.
+    pub allow_unverified: bool,
+    /// `--erase-rom`: erase the "rom" (data) partition after transfer.
+    pub erase_rom: bool,
+    /// `--erase-romd`: erase the "rom-d" partition after transfer.
+    pub erase_romd: bool,
+}
+
+/// Outcome of one gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateStatus {
+    /// Gate passed.
+    Pass(String),
+    /// Gate passed, but the operator should read the note (e.g. a
+    /// documented-but-unproven profile).
+    Warn(String),
+    /// Gate failed; the send is refused.
+    Fail(String),
+}
+
+impl GateStatus {
+    /// Whether the gate allows sending.
+    pub fn is_fail(&self) -> bool {
+        matches!(self, Self::Fail(_))
+    }
+}
+
+/// The named result of one gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gate {
+    /// Gate name, e.g. `model-id`.
+    pub name: &'static str,
+    /// Outcome with human-readable detail.
+    pub status: GateStatus,
+}
+
+impl fmt::Display for Gate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (tag, msg) = match &self.status {
+            GateStatus::Pass(m) => ("PASS", m),
+            GateStatus::Warn(m) => ("WARN", m),
+            GateStatus::Fail(m) => ("FAIL", m),
+        };
+        write!(f, "[{:>4}] {:<14} {}", tag, self.name, msg)
+    }
+}
+
+/// The full gate report for one planned send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gates {
+    /// Individual gates in evaluation order.
+    pub gates: Vec<Gate>,
+}
+
+impl Gates {
+    /// Whether all gates allow sending.
+    pub fn ok(&self) -> bool {
+        self.gates.iter().all(|g| !g.status.is_fail())
+    }
+
+    /// First failing gate, if any.
+    pub fn first_failure(&self) -> Option<&Gate> {
+        self.gates.iter().find(|g| g.status.is_fail())
+    }
+}
+
+impl fmt::Display for Gates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for g in &self.gates {
+            writeln!(f, "{}", g)?;
+        }
+        Ok(())
+    }
+}
+
+/// First sentence of a note, capped, for gate output (the full text stays
+/// in the profile and `conwrt zycast profiles --verbose`).
+fn summarize(notes: &str) -> String {
+    let first = notes.split(". ").next().unwrap_or(notes);
+    if first.chars().count() > 160 {
+        let cut: String = first.chars().take(157).collect();
+        format!("{cut}…")
+    } else {
+        first.to_string()
+    }
+}
+
+/// Evaluate every gate for sending `image` of `image_type` under `profile`.
+///
+/// `image` is `None` for erase-only operations (no transfer, only
+/// post-transfer flags).
+pub fn evaluate(
+    profile: &Profile,
+    image_type: ImageType,
+    image: Option<&LoadedImage>,
+    ov: &Overrides,
+) -> Gates {
+    let mut gates = Vec::new();
+
+    // --- profile gate -------------------------------------------------
+    let grade = profile.evidence.grade;
+    let grade_gate = if grade.sends_by_default() {
+        GateStatus::Pass(format!(
+            "grade {}, sources: {}",
+            grade,
+            profile.evidence.sources.join(", ")
+        ))
+    } else if grade == crate::profile::EvidenceGrade::Blocked {
+        GateStatus::Fail(format!(
+            "profile is blocked: {} ({})",
+            summarize(&profile.evidence.notes),
+            grade
+        ))
+    } else if ov.allow_unverified {
+        GateStatus::Warn(format!(
+            "grade {} accepted via --allow-unverified: {}",
+            grade,
+            summarize(&profile.evidence.notes)
+        ))
+    } else {
+        GateStatus::Fail(format!(
+            "profile grade is {} ({}). Use --allow-unverified if you have verified this device yourself.",
+            grade,
+            grade.meaning()
+        ))
+    };
+    gates.push(Gate {
+        name: "profile",
+        status: grade_gate,
+    });
+
+    // --- signature gate ------------------------------------------------
+    gates.push(Gate {
+        name: "signature",
+        status: if profile.zycast.signature_gate {
+            GateStatus::Fail(
+                "this bootloader verifies digital signatures; unsigned zycast \
+                 transfers are received but rejected at flash time"
+                    .into(),
+            )
+        } else {
+            GateStatus::Pass("no signature gate observed on this family".into())
+        },
+    });
+
+    // --- image-type gate ------------------------------------------------
+    gates.push(Gate {
+        name: "image-type",
+        status: if profile.supports(image_type) {
+            GateStatus::Pass(format!(
+                "'{}' accepted by {}",
+                image_type.name(),
+                profile.model
+            ))
+        } else {
+            GateStatus::Fail(format!(
+                "'{}' is not in {} supported types {:?}",
+                image_type.name(),
+                profile.model,
+                profile.zycast.supported_types
+            ))
+        },
+    });
+
+    // --- bootbase gate ---------------------------------------------------
+    if image_type == ImageType::Bootbase {
+        // Profiles cannot list bootbase in supported_types at all
+        // (validation refuses), so this branch always fails: bootloader
+        // flashing over zycast is deliberately not supported.
+        gates.push(Gate {
+            name: "bootbase",
+            status: GateStatus::Fail(
+                "bootbase (bootloader) images are never profile-supported; \
+                 flashing a bootloader over zycast can brick the device"
+                    .into(),
+            ),
+        });
+    }
+
+    // --- image-header gate ----------------------------------------------
+    if let Some(img) = image {
+        let status = match &img.kind {
+            ImageKind::Zytrx { .. } => GateStatus::Pass(format!(
+                "valid HDR0 image ({} bytes, both CRCs verified)",
+                img.data.len()
+            )),
+            ImageKind::UImage { .. } if ov.allow_raw => GateStatus::Warn(
+                "raw uImage accepted via --allow-raw (no zytrx header: the \
+                 receiver cannot verify it, and neither can we)"
+                    .into(),
+            ),
+            ImageKind::ZyNosBootbase { .. } => GateStatus::Fail(
+                "ZyNOS bootbase blob: this is a BOOTLOADER image, not firmware; \
+                 zycast must not carry it"
+                    .into(),
+            ),
+            other if ov.allow_raw => GateStatus::Warn(format!(
+                "{} accepted via --allow-raw: no header to validate, the \
+                 receiver decides alone",
+                match other {
+                    ImageKind::UImage { .. } => "bare uImage",
+                    _ => "unknown format",
+                }
+            )),
+            other => GateStatus::Fail(format!(
+                "{}: not a valid zytrx image. zycast receivers only flash \
+                 images their bootloader can verify; use --allow-raw only if \
+                 you know why.",
+                match other {
+                    ImageKind::UImage { .. } => "bare uImage".to_string(),
+                    ImageKind::ZyNosBootbase { .. } => "ZyNOS bootbase blob".to_string(),
+                    _ => "unknown format".to_string(),
+                }
+            )),
+        };
+        gates.push(Gate {
+            name: "image-header",
+            status,
+        });
+
+        // --- model-id gate -----------------------------------------------
+        let expected = profile.model_id();
+        let got = img.model_id();
+        let status = match (expected, got) {
+            (Some(exp), Some(g)) => {
+                if exp == g {
+                    GateStatus::Pass(format!(
+                        "image model id {:#010x} matches {}",
+                        g, profile.model
+                    ))
+                } else {
+                    GateStatus::Fail(format!(
+                        "image model id {:#010x} ({}) does not match the selected \
+                         profile {} ({:#010x}). Flashing another model's image is \
+                         the classic way to brick a device.",
+                        g,
+                        img.board_id().unwrap_or("?"),
+                        profile.model,
+                        exp
+                    ))
+                }
+            }
+            (None, Some(g)) => {
+                if ov.allow_unknown_model {
+                    GateStatus::Warn(format!(
+                        "profile has no model id; image is {:#010x} accepted via \
+                         --allow-unknown-model",
+                        g
+                    ))
+                } else {
+                    GateStatus::Fail(format!(
+                        "profile has no known model id (not in the vendor zytrx \
+                         table); image carries {:#010x}. Use --allow-unknown-model \
+                         only after verifying this image is for {}.",
+                        g, profile.model
+                    ))
+                }
+            }
+            (Some(exp), None) => {
+                if ov.allow_raw && ov.allow_unknown_model {
+                    GateStatus::Warn(format!(
+                        "image carries no model id (not a zytrx image); profile {} \
+                         expects {:#010x}. Both --allow-raw and \
+                         --allow-unknown-model were given — you are on your own.",
+                        profile.model, exp
+                    ))
+                } else {
+                    GateStatus::Fail(format!(
+                        "image has no model id (not a zytrx image) but profile {} \
+                         expects {:#010x}; use --allow-raw with care",
+                        profile.model, exp
+                    ))
+                }
+            }
+            (None, None) => {
+                if ov.allow_unknown_model {
+                    GateStatus::Warn(
+                        "neither profile nor image carries a model id; \
+                         accepted via --allow-unknown-model"
+                            .into(),
+                    )
+                } else {
+                    GateStatus::Fail(
+                        "no model id on either side; cannot verify image/device \
+                         match. Use --allow-unknown-model only after manual \
+                         verification."
+                            .into(),
+                    )
+                }
+            }
+        };
+        gates.push(Gate {
+            name: "model-id",
+            status,
+        });
+
+        // --- size gate ----------------------------------------------------
+        let len = img.data.len() as u64;
+        let status = match profile.zycast.max_image_bytes {
+            Some(max) if len > max => GateStatus::Fail(format!(
+                "image is {} bytes but the bootloader's write targets hold at \
+                 most {} bytes",
+                len, max
+            )),
+            Some(max) => GateStatus::Pass(format!(
+                "{} bytes fit the write target(s) (max {})",
+                len, max
+            )),
+            None => GateStatus::Warn(format!(
+                "no size cap known for this profile: verify manually that {} \
+                 bytes fit the device's firmware partition",
+                len
+            )),
+        };
+        gates.push(Gate {
+            name: "size",
+            status,
+        });
+    }
+
+    // --- erase-flags gate -------------------------------------------------
+    let mut erased = Vec::new();
+    if ov.erase_rom {
+        erased.push("rom (data)");
+    }
+    if ov.erase_romd {
+        erased.push("rom-d");
+    }
+    gates.push(Gate {
+        name: "erase-flags",
+        status: if erased.is_empty() {
+            GateStatus::Pass("no destructive post-transfer erase requested".into())
+        } else {
+            GateStatus::Warn(format!(
+                "the following will be ERASED after the transfer: {}",
+                erased.join(", ")
+            ))
+        },
+    });
+
+    Gates { gates }
+}
+
+/// The host-side flash mutex: an exclusively bound UDP port (the sender's
+/// own source port) plus an advisory `flock`.
+///
+/// Holding the `UdpMutex` guard keeps the port bound; dropping it
+/// releases both locks.
+pub struct FlashMutex {
+    _socket: Option<std::net::UdpSocket>,
+    _lock: nix::fcntl::Flock<File>,
+    port: u16,
+}
+
+impl FlashMutex {
+    /// Acquire the mutex for `port` (0 = portless, flock only).
+    pub fn acquire(port: u16) -> io::Result<Self> {
+        let socket = if port != 0 {
+            let addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
+            // No SO_REUSEADDR: a concurrent sender must fail to bind.
+            let sock = std::net::UdpSocket::bind(addr).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!(
+                        "flash mutex: port {} already in use by another zycast sender: {}",
+                        port, e
+                    ),
+                )
+            })?;
+            Some(sock)
+        } else {
+            None
+        };
+        let path = std::env::temp_dir().join("conwrt-zycast.lock");
+        let file = File::create(&path)?;
+        let lock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock)
+            .map_err(|(_, errno)| {
+                io::Error::new(
+                    io::Error::from_raw_os_error(errno as i32).kind(),
+                    format!(
+                        "flash mutex: lock file {} already held: {errno}",
+                        path.display()
+                    ),
+                )
+            })?;
+        Ok(Self {
+            _socket: socket,
+            _lock: lock,
+            port,
+        })
+    }
+
+    /// The bound port (for diagnostics).
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl fmt::Debug for FlashMutex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FlashMutex(port={})", self.port)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::Profile;
+
+    fn profile() -> Profile {
+        Profile::from_json(crate::profile::tests::MINIMAL).unwrap()
+    }
+
+    fn zytrx_image(model_id: u32, board: &str, size: usize) -> LoadedImage {
+        use conwrt_protocols::zytrx::ZytrxHeader;
+        let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let mut hdr = [0u8; conwrt_protocols::zytrx::HEADER_LEN];
+        ZytrxHeader::build(
+            &payload,
+            board,
+            "MT7621A",
+            model_id,
+            "1.00(ABUV.10)C0",
+            &mut hdr,
+        );
+        let mut data = Vec::new();
+        data.extend_from_slice(&hdr);
+        data.extend_from_slice(&payload);
+        LoadedImage {
+            path: "<test>".into(),
+            kind: crate::image::classify(&data).unwrap(),
+            data,
+        }
+    }
+
+    #[test]
+    fn matching_image_passes_all_gates() {
+        let p = profile();
+        let img = zytrx_image(0x0102_0304, "TEST-1", 4096);
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
+        assert!(g.ok(), "{}", g);
+        assert_eq!(g.first_failure(), None);
+    }
+
+    #[test]
+    fn model_id_mismatch_is_fatal() {
+        let p = profile();
+        let img = zytrx_image(0x0A0B_0C0D, "OTHER-9", 4096);
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
+        assert!(!g.ok());
+        assert!(g.first_failure().unwrap().name == "model-id");
+    }
+
+    #[test]
+    fn raw_image_needs_override() {
+        let p = profile();
+        let img = LoadedImage {
+            path: "<raw>".into(),
+            data: vec![0xA5; 2048],
+            kind: ImageKind::Raw,
+        };
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
+        assert!(!g.ok());
+        let ov = Overrides {
+            allow_raw: true,
+            allow_unknown_model: true, // raw image carries no model id
+            ..Overrides::default()
+        };
+        let g2 = evaluate(&p, ImageType::Ras, Some(&img), &ov);
+        assert!(g2.ok(), "{}", g2);
+    }
+
+    #[test]
+    fn unsupported_type_is_fatal() {
+        let p = profile();
+        let img = zytrx_image(0x0102_0304, "TEST-1", 4096);
+        let g = evaluate(&p, ImageType::Romd, Some(&img), &Overrides::default());
+        assert!(g.first_failure().unwrap().name == "image-type");
+    }
+
+    #[test]
+    fn bootbase_is_always_fatal() {
+        let p = profile();
+        let img = zytrx_image(0x0102_0304, "TEST-1", 4096);
+        let ov = Overrides {
+            allow_bootbase: true, // even with the CLI override …
+            ..Overrides::default()
+        };
+        let g = evaluate(&p, ImageType::Bootbase, Some(&img), &ov);
+        // … profiles never support bootbase, so the gate still fails.
+        assert!(!g.ok());
+        assert!(
+            g.first_failure().unwrap().name == "image-type"
+                || g.first_failure().unwrap().name == "bootbase"
+        );
+    }
+
+    #[test]
+    fn signature_gate_blocks_send() {
+        let mut p = profile();
+        p.zycast.signature_gate = true;
+        let img = zytrx_image(0x0102_0304, "TEST-1", 4096);
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
+        assert!(g.first_failure().unwrap().name == "signature");
+    }
+
+    #[test]
+    fn oversize_image_is_fatal() {
+        let p = profile();
+        // max_image_bytes is 32243712 in MINIMAL; craft a huge image.
+        let img = zytrx_image(0x0102_0304, "TEST-1", 4096);
+        let big = LoadedImage {
+            path: "<big>".into(),
+            kind: img.kind.clone(),
+            data: vec![0u8; 33_000_000],
+        };
+        let g = evaluate(&p, ImageType::Ras, Some(&big), &Overrides::default());
+        assert!(g.first_failure().unwrap().name == "size");
+    }
+
+    #[test]
+    fn mutex_bind_conflicts() {
+        let m1 = FlashMutex::acquire(45678).unwrap();
+        let err = FlashMutex::acquire(45678).unwrap_err();
+        assert!(err.to_string().contains("flash mutex"));
+        drop(m1);
+        // After release it can be taken again.
+        assert!(FlashMutex::acquire(45678).is_ok());
+    }
+}
