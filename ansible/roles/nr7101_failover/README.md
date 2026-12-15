@@ -89,14 +89,10 @@ the reload and the read-back as one unit:
   converge, so a green play means the **applied** zone matches the N3 policy.
 
 pbr itself is owned the same way, by section rather than by option: the policy
-task deletes every section that is not this role's policy and not the `config`
-section (conwrt#1212, conwrt#1214, `nr7101_failover_prune_foreign_pbr`), because
-pbr compiles every section it finds and a converge that compares only its own
-scalars cannot see a policy someone left behind. The test is the section's TYPE,
-not a list of type names, and the section may be anonymous — `uci show` prints
-those as `pbr.@pbrprobe[0]=pbrprobe`, which a `^pbr\.[A-Za-z0-9_]+$` pattern
-cannot match. That pattern was the measured gap: a converge reported success
-with `uci show pbr` holding only this role's sections.
+task deletes every `policy`/`include` section that is not this role's
+(conwrt#1212, `nr7101_failover_prune_foreign_pbr`), because pbr compiles every
+section it finds and a converge that compares only its own scalars cannot see a
+policy someone left behind.
 
 Turning the guard off is an explicit operator decision and requires the N3
 metering work first. This is a fail-closed default, not a preference.
@@ -125,12 +121,59 @@ converge removes such a leg and rewrites the zone. The daemon's own guarantees
 are the two that matter at runtime: it never touches a leg it was not given, and
 it never moves traffic or tears anything down when nothing is healthy.
 
+## A uci prune is not evidence: the LIVE chain is
+
+pbr compiles **every** section in `/etc/config/pbr`, not just the one this role
+owns, so the converge deletes every section except the `config` section and its
+own policy — whatever the type, and including anonymous ones, which `uci show`
+prints as `pbr.@pbrprobe[0]=pbrprobe`. The `@`/`[` form is why a prune written
+against `^pbr\.[A-Za-z0-9_]+$` left the measured `pbrprobe` policy behind
+(conwrt#1212, conwrt#1214).
+
+Deleting the section is still not the same as retracting the rule. Measured on
+192.168.1.1 on 2026-12-15, **after** a converge that pruned correctly and
+reported success:
+
+```
+uci show pbr                       only `config pbr 'config'`, `config policy 'nr7101_lan'`
+nft list chain inet fw4 pbr_prerouting
+  iifname "br-lan" ... goto pbr_mark_0x020000 comment "NR7101 LAN failover"
+  iifname "br-lan" ... goto pbr_mark_0x030000 comment "pbrprobe"
+```
+
+Two mechanisms keep that second rule alive, and a uci assertion cannot see
+either:
+
+- `/usr/share/nftables.d/ruleset-post/30-pbr.nft` holds the pbr rules **inlined**
+  — not an `include` of `/var/run/pbr.nft`. fw4 re-applies that snapshot on every
+  firewall reload, so a uci edit changes nothing until pbr regenerates it.
+- With no uplink up pbr refuses to rebuild (`WARNING: Uplink/WAN interface is
+  still down, going back to boot mode.`), so `/var/run/pbr.nft` does not exist
+  and neither `pbr reload` nor `firewall reload` alone retracts the stale rule.
+
+So the role treats the **generated snapshot as the authority** while pbr is in
+boot mode, and the **live chain as the evidence**. `nr7101-pbr-ruleset --check`
+runs unconditionally after the pbr reload, reads the live
+`pbr_prerouting` chain, extracts every `comment "<name>"`, and fails the converge
+when a name other than this role's policy is present — naming the offending
+comments and pointing at the snapshot. A chain that cannot be read fails closed
+with the nft exit status; "no output" is never "no foreign rules". The
+both-directions gate runs the same check before it moves any traffic.
+
+The gate is read-only and unconditional: a converge that leaves a foreign rule
+applied does not report success.
+
 ## Verification
 
 The role asserts, from the node:
 
 - a pbr chain exists in the **live** nft ruleset (a committed uci file is not a
   running policy);
+- the live `pbr_prerouting` chain carries **no policy comment other than this
+  role's** — read from the node with `nr7101-pbr-ruleset --check`, which fails
+  closed when the chain cannot be read. The generated snapshot at
+  `/usr/share/nftables.d/ruleset-post/30-pbr.nft` is the authority here; see the
+  section above (conwrt#1214);
 - the daemon process is running;
 - the **applied** `wan` zone carries the eligible legs and not the metered ones,
   read back from the live `srcnat_wan`/`forward_wan` chain in its structured

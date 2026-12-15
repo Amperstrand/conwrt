@@ -1,0 +1,122 @@
+#!/bin/sh
+# nr7101-pbr-ruleset — prove the LIVE pbr chain carries only this role's policy.
+#
+# WHY A UCI ASSERTION IS NOT EVIDENCE
+#
+# Measured on 192.168.1.1 on 2026-12-15, AFTER the role's uci prune ran and the
+# converge reported success:
+#
+#   uci show pbr            only `config pbr 'config'`, `config policy 'nr7101_lan'`
+#   nft list chain inet fw4 pbr_prerouting
+#       iifname "br-lan" ... goto pbr_mark_0x020000 comment "NR7101 LAN failover"
+#       iifname "br-lan" ... goto pbr_mark_0x030000 comment "pbrprobe"
+#
+# LAN traffic was still being steered at the metered leg by a rule the
+# configuration no longer contained. Two mechanisms keep it alive:
+#
+#   1. /usr/share/nftables.d/ruleset-post/30-pbr.nft holds the pbr rules
+#      INLINED — not an include of /var/run/pbr.nft. fw4 re-applies that
+#      snapshot on every firewall reload, so editing uci changes nothing until
+#      pbr regenerates the snapshot.
+#   2. With no uplink up pbr refuses to rebuild ("WARNING: Uplink/WAN interface
+#      is still down, going back to boot mode"), so /var/run/pbr.nft does not
+#      exist and neither `pbr reload` nor `firewall reload` alone retracts the
+#      stale rule.
+#
+# USAGE
+#   nr7101-pbr-ruleset --check [--owned NAME]
+#       READ-ONLY. Reads the live chain and extracts every `comment "<name>"`.
+#       Exits 0 only when the owned name is the only one present. An unreadable
+#       chain is a failure carrying the nft exit status — never a pass.
+#
+# EXIT CODES
+#   0  the live chain carries only the owned policy
+#   1  foreign comments are live, or the chain could not be read
+#   2  usage error
+
+set -u
+
+NFT_BIN="${NRF_NFT_BIN:-nft}"
+SNAPSHOT="${NRF_SNAPSHOT:-/usr/share/nftables.d/ruleset-post/30-pbr.nft}"
+CHAIN="${NRF_CHAIN:-pbr_prerouting}"
+# The comment fw4 writes for the policy this role owns: the policy's `name`
+# option (tasks/main.yml writes it literally). The role passes it explicitly so
+# the gate cannot drift from the name it wrote.
+OWNED="${NRF_OWNED:-NR7101 LAN failover}"
+
+MODE=""
+say() { printf '%s\n' "$*"; }
+die() { say "FAIL:$*"; exit 1; }
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--check)       MODE=check; shift ;;
+		--owned)       [ $# -ge 2 ] || die "usage"; OWNED="$2"; shift 2 ;;
+		*)             say "usage: $0 --check [--owned <comment>]"
+		               exit 2 ;;
+	esac
+done
+
+[ -n "$MODE" ] || { say "usage: $0 --check [--owned <comment>]"; exit 2; }
+
+# The live chain, text form. `nft` exits non-zero when the table/chain is not
+# there, and that is a fact about the ruleset, not a reason to shrug: the caller
+# gets the status and fails closed.
+read_chain() {
+	_rc=0
+	_out="$("$NFT_BIN" list chain inet fw4 "$CHAIN" 2>/dev/null)" || _rc=$?
+	printf '%s' "$_out"
+	return "$_rc"
+}
+
+# Every `comment "<name>"` value in the chain, one per line.
+#
+# The comment is the only stable identity fw4 gives a pbr rule: the mark is
+# derived from the interface, the match is derived from the policy, and the
+# handle changes on every reload. A comment string containing a quote is cut at
+# the quote by this expression — that is visible as a name that matches nothing
+# and therefore FAILS the gate, which is the safe direction.
+comment_names() {
+	sed -n 's/.*comment "\([^"]*\)".*/\1/p'
+}
+
+# Comments that are not the owned policy's name, deduplicated, space separated.
+foreign_names() {
+	comment_names | awk -v own="$OWNED" '$0 != own && !seen[$0]++ { printf "%s ", $0 }' \
+		| sed 's/ *$//'
+}
+
+chain_fail() {
+	_rc="$1"
+	say "stale-rules:unreadable(chain=inet fw4 $CHAIN nft-rc=$_rc)"
+	say "FAIL:cannot read the live pbr chain (nft exit $_rc); refusing to report a ruleset this gate could not see"
+	exit 1
+}
+
+case "$MODE" in
+check)
+	chain="$(read_chain)" || chain_fail "$?"
+	foreign="$(printf '%s\n' "$chain" | foreign_names)"
+	names="$(printf '%s\n' "$chain" | comment_names | sort -u | tr '\n' ' ' | sed 's/ *$//')"
+	if [ -n "$foreign" ]; then
+		say "stale-rules:live(foreign=$foreign owned=$OWNED)"
+		for _n in $foreign; do say "FAIL:foreign-policy-live:$_n"; done
+		say "FAIL:the live chain inet fw4 $CHAIN carries policy comments this role does not own."
+		say "  While pbr is in boot mode (no uplink up: 'Uplink/WAN interface is still down,"
+		say "  going back to boot mode') it does not rebuild, so the generated snapshot"
+		say "  $SNAPSHOT"
+		say "  is authoritative and fw4 re-applies it on every reload. A uci edit alone"
+		say "  retracts nothing. Fix the uplink and let pbr regenerate it, or retract the"
+		say "  stale lines from the snapshot (conwrt#1214)."
+		exit 1
+	fi
+	if [ -z "$names" ]; then
+		say "stale-rules:no-owned-rule($OWNED)"
+		say "FAIL:the live chain inet fw4 $CHAIN carries no policy comment at all, so the policy is not applied"
+		exit 1
+	fi
+	say "stale-rules:clean(owned=$OWNED)"
+	;;
+esac
+
+exit 0

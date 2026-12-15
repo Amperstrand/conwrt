@@ -118,7 +118,8 @@
     changed=0
     for pair in "{{ role_path }}/files/nr7101-failover:/usr/bin/nr7101-failover" \
                 "{{ role_path }}/files/nr7101-failover.init:/etc/init.d/nr7101-failover" \
-                "{{ role_path }}/files/nr7101-zone-guard:/usr/sbin/nr7101-zone-guard"; do
+                "{{ role_path }}/files/nr7101-zone-guard:/usr/sbin/nr7101-zone-guard" \
+                "{{ role_path }}/files/nr7101-pbr-ruleset:/usr/sbin/nr7101-pbr-ruleset"; do
       src="${pair%%:*}"; dst="${pair#*:}"
       want="$(sha256sum "$src" | cut -d' ' -f1)"
       have="$(ssh $opts -p "$port" "$user@$host" "sha256sum $dst 2>/dev/null | cut -d' ' -f1" || true)"
@@ -127,7 +128,7 @@
         changed=1
       fi
     done
-    ssh $opts -p "$port" "$user@$host" 'chmod 755 /usr/bin/nr7101-failover /etc/init.d/nr7101-failover /usr/sbin/nr7101-zone-guard'
+    ssh $opts -p "$port" "$user@$host" 'chmod 755 /usr/bin/nr7101-failover /etc/init.d/nr7101-failover /usr/sbin/nr7101-zone-guard /usr/sbin/nr7101-pbr-ruleset'
     echo "changed=$changed"
   args:
     executable: /bin/sh
@@ -525,6 +526,23 @@
   register: failover_pbr_run
   changed_when: "'reloaded' in failover_pbr_run.stdout"
   failed_when: failover_pbr_run.rc != 0
+
+- name: Assert the LIVE pbr chain carries no foreign policy comment
+  # The gate that the uci assertions above cannot be. Measured 2026-12-15: a
+  # converge reported success with `uci show pbr` holding only this role's
+  # config and policy, while `nft list chain inet fw4 pbr_prerouting` still
+  # carried `... goto pbr_mark_0x030000 comment "pbrprobe"`. The generated
+  # snapshot at /usr/share/nftables.d/ruleset-post/30-pbr.nft is what fw4
+  # re-applies while pbr sits in boot mode, so the CHAIN is the evidence and
+  # the snapshot is the authority. Read-only; an unreadable chain fails closed
+  # with the nft exit status. The opt-in retraction is a separate task.
+  ansible.builtin.raw: |
+    NRF_SNAPSHOT='{{ nr7101_failover_nft_snapshot }}' \
+    NRF_OWNED='{{ nr7101_failover_policy_comment }}' \
+      /usr/sbin/nr7101-pbr-ruleset --check
+  register: failover_pbr_chain
+  changed_when: false
+  failed_when: failover_pbr_chain.rc != 0
 
 - name: Enable and restart the failover daemon only when needed (idempotent)
   ansible.builtin.raw: |

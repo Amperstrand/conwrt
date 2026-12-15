@@ -1113,3 +1113,99 @@ def test_the_prune_keeps_the_config_section(tmp_path):
     assert sections.get(POLICY) == "policy"
     deleted = (h["stub"] / "uci.deleted").read_text().split()
     assert "pbr.config" not in deleted, deleted
+
+
+# --- conwrt#1214: uci assertions are not evidence, the CHAIN is ---------------
+#
+# Measured on 192.168.1.1 on 2026-12-15, AFTER the #1212 prune ran and the
+# converge reported success:
+#
+#   uci show pbr   -> only `config pbr 'config'` and `config policy 'nr7101_lan'`
+#   nft list chain inet fw4 pbr_prerouting ->
+#       ... goto pbr_mark_0x020000 comment "NR7101 LAN failover"
+#       ... goto pbr_mark_0x030000 comment "pbrprobe"
+#
+# Two mechanisms keep the stale rule alive, and neither is visible to a uci
+# assertion:
+#   1. /usr/share/nftables.d/ruleset-post/30-pbr.nft holds the pbr rules
+#      INLINED, not an include of /var/run/pbr.nft. fw4 re-applies that snapshot
+#      on every firewall reload, so editing uci changes nothing.
+#   2. With no uplink up pbr refuses to rebuild ("Uplink/WAN interface is still
+#      down, going back to boot mode"), so /var/run/pbr.nft does not exist and
+#      neither `pbr reload` nor `firewall reload` alone retracts the stale rule.
+#
+# So the role ships `nr7101-pbr-ruleset --check`: a READ-ONLY gate that reads the
+# LIVE chain, extracts every `comment "<name>"`, and fails when one is not the
+# owned policy.
+
+RULESET = ROLE / "files/nr7101-pbr-ruleset"
+FIXTURES = REPO / "tests/fixtures/nr7101"
+
+STUB_NFT_CHAIN = r"""#!/bin/sh
+# `nft list chain inet fw4 pbr_prerouting` served from a file, so a test can
+# assert on a chain it dictated. A failure is modelled with $STUB/nft.rc.
+case "$*" in
+  "list chain inet fw4 pbr_prerouting")
+    if [ -f "$STUB/nft.rc" ]; then rc="$(cat "$STUB/nft.rc")"; echo "nft: no such file or directory" >&2; exit "$rc"; fi
+    cat "$STUB/live.chain.txt" ;;
+  *) echo "nft: unexpected invocation: $*" >&2; exit 99 ;;
+esac
+"""
+
+STUB_FIREWALL_UNUSED = r"""#!/bin/sh
+# `firewall reload` models the mechanism that keeps the stale rule alive: fw4
+# re-applies /usr/share/nftables.d/ruleset-post/30-pbr.nft, so the live chain
+# becomes the snapshot whether or not pbr rebuilt anything.
+[ "${1:-}" = "reload" ] || exit 98
+printf '%s\n' reload >> "$STUB/firewall.calls"
+[ -f "$NRF_SNAPSHOT" ] && cp "$NRF_SNAPSHOT" "$STUB/live.chain.txt"
+exit 0
+"""
+
+
+def _ruleset_world(tmp_path, *, live: str, snapshot: str | None,
+                   nft_rc: int | None = None) -> dict:
+    import os
+    import stat as _stat
+
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    for name, body in (("nft", STUB_NFT_CHAIN), ("firewall", STUB_FIREWALL)):
+        p = stub / name
+        p.write_text(body)
+        p.chmod(p.stat().st_mode | _stat.S_IEXEC)
+    (stub / "live.chain.txt").write_text(live)
+    snap = tmp_path / "30-pbr.nft"
+    if snapshot is not None:
+        snap.write_text(snapshot)
+    if nft_rc is not None:
+        (stub / "nft.rc").write_text(str(nft_rc))
+    backups = tmp_path / "backups"
+    return {
+        "env": {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}",
+                "STUB": str(stub),
+                "NRF_NFT_BIN": str(stub / "nft"),
+                "NRF_FIREWALL_BIN": str(stub / "firewall"),
+                "NRF_SNAPSHOT": str(snap),
+                "NRF_BACKUP_DIR": str(backups),
+                "NRF_SETTLE": "0"},
+        "stub": stub, "snapshot": snap, "backups": backups,
+    }
+
+
+def _run_ruleset(h: dict, *args: str):
+    assert RULESET.is_file(), (
+        "the live-ruleset gate is missing: a uci assertion is not evidence "
+        "(conwrt#1214)"
+    )
+    return subprocess.run(["sh", str(RULESET), *args], env=h["env"],
+                          capture_output=True, text=True, timeout=60)
+
+
+FOREIGN_CHAIN = (FIXTURES / "pbr_prerouting.foreign.txt").read_text()
+OWNED_CHAIN = (FIXTURES / "pbr_prerouting.owned.txt").read_text()
+PBR_SNAPSHOT = (FIXTURES / "30-pbr.nft").read_text()
+
+
+
+
