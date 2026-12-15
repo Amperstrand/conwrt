@@ -161,16 +161,21 @@ LAN traffic was being steered onto the paid line by configuration the role did
 not know existed, and every converge was green.
 
 The policy task therefore enumerates `uci show pbr`, and after writing its own
-policy deletes every other section of type `policy` or `include`, then commits —
-one commit, one reload. What it deleted is printed as
-`pruned-foreign:<section>(<type>)` and the task reports `changed`, because the
-live rules those sections built are only removed by the reload behind a changed
-result. `nr7101_failover_prune_foreign_pbr: false` is the opt-out for a unit
-where something else legitimately writes pbr.
+policy deletes every other section, then commits — one commit, one reload. What
+it deleted is printed as `pruned-foreign:<section>(<type>)` and the task reports
+`changed`, because the live rules those sections built are only removed by the
+reload behind a changed result. `nr7101_failover_prune_foreign_pbr: false` is the
+opt-out for a unit where something else legitimately writes pbr.
 
-The scope is those two types on purpose. `config` is the role's; pbr's other
-tables (`nftset`, and whatever a later pbr adds) are not something this role can
-judge, and deleting them would be guessing.
+The scope is "not mine", not a list of type names. pbr compiles a section type
+this role has never modelled (`nftset`, `dns_policy`) just the same, and the
+section may be anonymous: `uci show` prints those as
+`pbr.@pbrprobe[0]=pbrprobe`, which the `^pbr\.[A-Za-z0-9_]+$` pattern used by the
+first version of this prune could not match. Measured consequence — a converge
+reported success with `uci show pbr` holding only this role's config and policy
+while pbr kept compiling the anonymous `pbrprobe` policy (conwrt#1214). Only the
+`config` section and this role's policy are kept; `config` is matched by name
+because `uci show` reports its TYPE as `pbr`, not `config`.
 
 
 ## The N3 guard
@@ -278,6 +283,7 @@ eligible and would have passed `ifdown "wwan\r"`.
 | the unit's pty turned `raw` stdout into CRLF | `^own_path=2$` did not match `own_path=2\r\n`; a registered `wwan\r` would reach `ifdown` | `test_raw_output_from_the_unit_is_not_run_through_a_pty`, `test_verify_assertions_tolerate_a_stray_cr` |
 | the fail-closed backstop was re-installed and re-logged every tick | `ip route show table pbr_wwan` prints `... 42760 ` with a trailing space (BusyBox), so the `42760$` grep never matched | `test_a_backstop_with_busybox_trailing_space_is_not_reinstalled_every_tick` |
 | a converge owned only its own pbr policy, so foreign `policy`/`include` sections survived and kept steering LAN traffic | live `pbr.pbrprobe` (metered leg) + `pbr.inc1`; `goto pbr_mark_0x030000 comment "pbrprobe"`, `ip rule 29998 ... lookup pbr_wwan0`; converge still reported `unchanged` (conwrt#1212) | `test_foreign_policy_and_include_sections_are_deleted`, `test_the_owned_policy_is_never_pruned`, `test_prune_can_be_turned_off_by_the_operator`, `test_a_foreign_section_makes_a_converged_unit_change`, `test_prune_is_on_by_default` |
+| the prune matched only named `policy`/`include` sections, so an ANONYMOUS `pbr.@pbrprobe[0]=pbrprobe` survived `uci show` while pbr kept compiling it | measured after a successful converge; `uci show pbr` clean, chain still carried `goto pbr_mark_0x030000` (conwrt#1214) | `test_anonymous_and_other_non_config_sections_are_pruned`, `test_the_prune_keeps_the_config_section` |
 | `--status` printed a state file that disagreed with the live policy | file `active=wwan0 mode=link` vs policy `wwan`; two active legs on one screen (conwrt#1211) | `test_status_reports_a_disagreeing_state_file_as_stale`, `test_status_prints_the_state_file_when_it_agrees_with_the_selection`, `test_status_calls_the_state_stale_when_the_policy_names_no_leg`, `test_rewriting_the_policy_interface_drops_the_stale_state_file`, `test_an_interface_that_does_not_move_keeps_the_state_file` |
 
 ## Known limits

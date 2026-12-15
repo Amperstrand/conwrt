@@ -89,10 +89,14 @@ the reload and the read-back as one unit:
   converge, so a green play means the **applied** zone matches the N3 policy.
 
 pbr itself is owned the same way, by section rather than by option: the policy
-task deletes every `policy`/`include` section that is not this role's
-(conwrt#1212, `nr7101_failover_prune_foreign_pbr`), because pbr compiles every
-section it finds and a converge that compares only its own scalars cannot see a
-policy someone left behind.
+task deletes every section that is not this role's policy and not the `config`
+section (conwrt#1212, conwrt#1214, `nr7101_failover_prune_foreign_pbr`), because
+pbr compiles every section it finds and a converge that compares only its own
+scalars cannot see a policy someone left behind. The test is the section's TYPE,
+not a list of type names, and the section may be anonymous — `uci show` prints
+those as `pbr.@pbrprobe[0]=pbrprobe`, which a `^pbr\.[A-Za-z0-9_]+$` pattern
+cannot match. That pattern was the measured gap: a converge reported success
+with `uci show pbr` holding only this role's sections.
 
 Turning the guard off is an explicit operator decision and requires the N3
 metering work first. This is a fail-closed default, not a preference.
@@ -125,7 +129,7 @@ it never moves traffic or tears anything down when nothing is healthy.
 
 The role asserts, from the node:
 
-- a pbr chain exists in the **live nft ruleset** (a committed uci file is not a
+- a pbr chain exists in the **live** nft ruleset (a committed uci file is not a
   running policy);
 - the daemon process is running;
 - the **applied** `wan` zone carries the eligible legs and not the metered ones,

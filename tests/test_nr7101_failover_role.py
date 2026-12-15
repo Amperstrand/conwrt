@@ -792,9 +792,13 @@ case "$cmd" in
     for x in $old; do [ "$x" = "$v" ] || new="$new $x"; done
     put "$k" "$(printf '%s' "$new" | sed 's/^ //')" ;;
   delete)
+    # Literal match, not regex: real uci treats `pbr.@pbrprobe[0]` as an
+    # exact section identifier, and `grep -v "^$sec="` reads `[0]` as a bracket
+    # expression, so an anonymous section looked undeletable when it was the
+    # stub that was wrong (conwrt#1214).
     sec="$1"
-    { grep -v "^$sec=" "$db" 2>/dev/null || true; } > "$db.t"
-    { grep -v "^$sec\\." "$db.t" 2>/dev/null || true; } > "$db.t2"
+    { grep -Fv "$sec=" "$db" 2>/dev/null || true; } > "$db.t"
+    { grep -Fv "$sec." "$db.t" 2>/dev/null || true; } > "$db.t2"
     mv "$db.t2" "$db"; rm -f "$db.t"
     printf '%s\n' "$sec" >> "$STUB/uci.deleted" ;;
   commit) printf '%s\n' "$1" >> "$STUB/uci.commits" ;;
@@ -1031,3 +1035,81 @@ def test_an_interface_that_does_not_move_keeps_the_state_file(tmp_path):
 def test_prune_is_on_by_default():
     """Leaving it off reproduces #1212 on the next converge."""
     assert "nr7101_failover_prune_foreign_pbr: true" in read(DEFAULTS)
+
+
+# --- conwrt#1214: the prune must not stop at named policy/include -------------
+#
+# The #1212 prune enumerated `uci show pbr` and matched `^pbr\.[A-Za-z0-9_]+$`,
+# so a NAMED foreign section was deleted and an ANONYMOUS one was invisible:
+# `uci show` prints an anonymous section as `pbr.@pbrprobe[0]=pbrprobe`, and the
+# character class stops at `@`. Measured on the unit 2026-12-15 AFTER a converge
+# that reported success: `uci show pbr` held only our policy, while the live
+# chain still carried `... goto pbr_mark_0x030000 comment "pbrprobe"`. A section
+# type this role has never heard of (`nftset`, `dns_policy`) is compiled by pbr
+# just the same, so the rule is now "type is not the config section and the
+# name is not ours".
+
+# The same unit, with the foreign sections anonymous as uci prints them, plus a
+# type the role does not model at all.
+FOREIGN_PBR_ANON = """\
+pbr.config=pbr
+pbr.config.enabled=1
+pbr.config.strict_enforcement=1
+pbr.config.resolver_set=none
+pbr.config.fw_mask=00ff0000
+pbr.config.uplink_interface=wwan
+pbr.config.supported_interface=wwan
+pbr.nr7101_lan=policy
+pbr.nr7101_lan.name=NR7101 LAN failover
+pbr.nr7101_lan.interface=wwan
+pbr.nr7101_lan.src_addr=@br-lan
+pbr.nr7101_lan.enabled=1
+pbr.@pbrprobe[0]=pbrprobe
+pbr.@pbrprobe[0].name=pbrprobe
+pbr.@pbrprobe[0].interface=wwan0
+pbr.@pbrprobe[0].src_addr=@br-lan
+pbr.@dns_policy[0]=dns_policy
+pbr.@dns_policy[0].name=probe-dns
+pbr.@nftset[0]=nftset
+pbr.@nftset[0].name=wwand-set
+"""
+
+
+def test_anonymous_and_other_non_config_sections_are_pruned(tmp_path):
+    """`pbr.@pbrprobe[0]` is the measured shape and the one that survived.
+
+    The anonymous listing form is `@<type>[<index>]`, which the previous
+    character class could not match, and `nftset`/`dns_policy` were never
+    considered because the prune only knew two type names.
+    """
+    h = _pbr_world(tmp_path, config=FOREIGN_PBR_ANON, state="active=wwan\nmode=net\n")
+
+    res = _run_policy_task(h)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    sections = _pbr_sections(h)
+    assert "@pbrprobe[0]" not in sections, f"anonymous policy survived: {sections}"
+    assert "@dns_policy[0]" not in sections, f"unmodelled type survived: {sections}"
+    assert "@nftset[0]" not in sections, f"unmodelled type survived: {sections}"
+    assert "pruned-foreign:@pbrprobe[0](pbrprobe)" in res.stdout, res.stdout
+    assert "pruned-foreign:@dns_policy[0](dns_policy)" in res.stdout, res.stdout
+    assert "pruned-foreign:@nftset[0](nftset)" in res.stdout, res.stdout
+
+
+def test_the_prune_keeps_the_config_section(tmp_path):
+    """`config pbr 'config'` reports its TYPE as `pbr`, so a rule written
+    literally as "delete every section whose type is not `config`" would delete
+    the pbr settings this role just wrote. The section is kept by NAME."""
+    h = _pbr_world(tmp_path, config=FOREIGN_PBR_ANON, state="active=wwan\nmode=net\n")
+
+    res = _run_policy_task(h)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    sections = _pbr_sections(h)
+    assert sections.get("config") == "pbr", f"the config section was pruned: {sections}"
+    assert _pbr_get(h, "pbr.config.enabled") == "1"
+    assert _pbr_get(h, "pbr.config.uplink_interface") == "wwan"
+    assert _pbr_get(h, "pbr.config.supported_interface") == "wwan"
+    assert sections.get(POLICY) == "policy"
+    deleted = (h["stub"] / "uci.deleted").read_text().split()
+    assert "pbr.config" not in deleted, deleted
