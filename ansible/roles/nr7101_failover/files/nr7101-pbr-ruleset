@@ -36,7 +36,7 @@
 #       edit — a blind delete leaves the pbr chains absent entirely (measured),
 #       which is not a fix.
 #
-# EXIT CO DeS
+# EXIT CODES
 #   0  the live chain carries only the owned policy / the retraction landed
 #   1  foreign comments are live, or the chain/snapshot could not be read
 #   2  usage error
