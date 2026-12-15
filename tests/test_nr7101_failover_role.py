@@ -439,7 +439,7 @@ def test_two_path_gate_requires_own_egress_not_a_reach_count():
     body = read(VERIFY)
     assert "own_path=" in body
     assert "egress=own" in body
-    assert "search('(?m)^own_path=([2-9]|[1-9][0-9])$')" in body
+    assert "search('(?m)^own_path=([2-9]|[1-9][0-9])\\r?$')" in body
     assert "search('(?m)^reach=([2-9]|[1-9][0-9])$')" not in body, (
         "the reach count gate is the unsatisfiable one O2 identified"
     )
@@ -451,6 +451,46 @@ def test_two_path_gate_still_requires_TWO_legs():
     body = read(VERIFY)
     assert "one to break, one to move to" in body
     assert "own_path=0" not in body and "own_path=1" not in body
+
+
+# --- the LINK rung: a fallback that is up but cannot carry internet --------
+#
+# Measured on the unit 2026-12-14: the cellular bearer is up with a /32 and no
+# first hop, and the carrier drops 1.1.1.1. A selector whose last rung is
+# `reach` therefore cannot move at all when the STA leg is taken down, and a
+# both-directions gate on this unit would be unsatisfiable — the "gate that
+# cannot go red" shape AGENTS.md forbids. The rung is real, but it is GATED: it
+# may only be chosen when the leg the policy already names is not up, so a
+# one-packet probe failure never flaps the LAN onto a dead line.
+
+def test_daemon_has_a_link_rung_and_gates_it_on_a_dead_policy_leg():
+    body = read(DAEMON)
+    assert "leg_linked()" in body, "no LINK rung: the daemon cannot move on a unit with no entitlement"
+    pick = body.split("pick()", 1)[1].split("\ncurrent()", 1)[0]
+    assert "link" in pick
+    assert 'leg_up "$_cur"' in pick, (
+        "the link rung must be gated on the CURRENT policy leg being down; "
+        "otherwise an unhealthy-but-up leg is enough to move the whole LAN"
+    )
+    assert "leg_linked \"$_leg\"" in pick
+
+
+def test_status_distinguishes_link_from_healthy():
+    body = read(DAEMON)
+    status = body.split("status()", 1)[1].split("\nacquire_lock()", 1)[0]
+    assert "link=$_l" in status
+    assert "healthy=$_h" in status
+
+
+def test_verify_gate_accepts_a_link_level_move_but_rejects_an_unknown_level():
+    body = read(VERIFY)
+    assert "net|reach|link" in body, (
+        "a move at the LINK level is honest degradation and must be accepted; "
+        "refusing it makes the gate unsatisfiable on this unit"
+    )
+    assert "no-selection-level" in body, (
+        "a move with no recorded level is a green status with no internet"
+    )
 
 
 def test_restore_gate_proves_the_egress_belongs_to_the_restored_leg():
@@ -482,9 +522,12 @@ def test_daemon_fails_an_empty_pbr_table_closed():
 
 def test_daemon_never_replaces_a_real_default_with_a_blackhole():
     body = read(DAEMON).split("table_fail_closed()", 1)[1]
-    head = body.split("table_clear_fail_closed()", 1)[0]
-    assert "table_has_default" in head
-    assert "return 0" in head
+    head = body.split("\n}", 1)[0]
+    assert "table_has_backstop" in head
+    assert "ip route replace unreachable default" in head
+    # A backstop at the same metric as the real default would REPLACE it; the
+    # guard must sit at a much higher metric so a live leg keeps carrying.
+    assert 'FAILCLOSED_METRIC' in head or 'metric "$FAILCLOSED_METRIC"' in head
 
 
 def test_role_asserts_the_policy_table_is_never_left_empty():
@@ -574,3 +617,135 @@ def test_the_failure_prone_ruleset_is_built_before_pbr_is_rewritten():
     assert nft_at < pbr_at, (
         "the per-leg ruleset must be built before the pbr policy is rewritten"
     )
+
+
+# --- reboot persistence: "running now" is not "will run again" --------------
+#
+# Measured on the unit 2026-12-13: converged pbr config, installed binary, dead
+# daemon, and `/etc/init.d/nr7101-failover enabled` exiting 1. The role's enable
+# step was `enable ... || true`, so the play went green and the next reboot
+# would come up with no failover at all while pbr kept its last leg.
+
+
+def test_a_discarded_init_enable_is_not_a_success():
+    body = read(TASKS)
+    code = [l for l in body.splitlines() if not l.strip().startswith("#")]
+    swallowed = [l for l in code
+                 if "nr7101-failover enable" in l and "|| true" in l]
+    assert not swallowed, (
+        "a discarded `enable` is invisible: the play is green and the next "
+        f"reboot has no failover. {swallowed}"
+    )
+    assert "enable-failed" in body, (
+        "the enable step must fail the run when it cannot be written"
+    )
+
+
+def test_role_asserts_the_daemon_will_come_back_after_a_reboot():
+    body = read(TASKS)
+    assert "/etc/init.d/nr7101-failover enabled" in body, (
+        "the symlink is the only claim that survives a crash-looping daemon"
+    )
+    task = body.split("Assert the failover daemon will come back after a reboot", 1)
+    assert len(task) == 2, "the reboot-persistence assertion is missing"
+    tail = task[1]
+    assert "failed_when" in tail, "enabled=no must fail, not be printed"
+    assert "changed_when: false" in tail, (
+        "a read-only assertion must not report a change"
+    )
+    # It must come AFTER the running check: the order encodes that running is
+    # the weaker claim.
+    assert body.index("Assert the failover daemon will come back") > body.index(
+        "is running"
+    )
+
+
+# --- restoring the radio is not restoring the uplink ------------------------
+#
+# `network.wireless up` recreates the vif; the logical interface that owns the
+# address and the default route is netifd's and stays down until ifup. A
+# recovery that stops at `iw dev ... link` reports `recovered` while pbr has no
+# leg — the shape #1182 recorded.
+
+
+def test_radio_recovery_brings_up_the_logical_interface_not_just_the_vif():
+    body = read(TASKS)
+    task = body.split("Restart the radio when the STA vif has no carrier", 1)
+    assert len(task) == 2, "the radio-recovery task is missing"
+    tail = task[1].split("- name:", 1)[0]
+    assert 'ifup "$leg"' in tail, (
+        "the vif can be up while the netifd interface is down; bring the leg up"
+    )
+    assert "network.interface.$leg" in tail and "@.up" in tail, (
+        "success must be defined as the interface being up, not the radio link"
+    )
+    assert "network.wireless down" in tail and "network.wireless up" in tail, (
+        "recovery must stay device-scoped (never bare `wifi`)"
+    )
+
+
+# --- idempotence, measured on a converged unit (2026-12-15) -----------------
+#
+# A second converge on an already-converged unit reported changed=3: the pbr
+# install task, the pbr policy task, and the pbr reload behind it. Both were
+# comparison bugs, and both are invisible on a unit's first run — which is why
+# they survived every earlier pass.
+
+
+def test_pbr_install_is_not_changed_by_its_already_installed_branch():
+    """`'installed' in stdout` is also true for `already-installed`.
+
+    Measured 2026-12-15: a converge on a unit that already had pbr-1.2.2-r20
+    reported changed and reloaded pbr for nothing. The predicate must match the
+    two install lines whole.
+    """
+    body = read(TASKS)
+    task = body.split("Install pbr", 1)[1].split("- name:", 1)[0]
+    assert 'echo "already-installed"' in task
+    changed_when = [l for l in task.splitlines() if "changed_when" in l]
+    assert changed_when, "the pbr install task must declare changed_when"
+    cw = changed_when[0]
+    assert "already-installed" not in cw
+    # The two real install lines, anchored so neither substring can match.
+    assert "^installed-" in cw and "(offline|online)" in cw
+
+
+def test_pbr_policy_comparison_uses_the_section_TYPE_not_its_name():
+    """`uci get pbr.<name>` answers `policy`, not the section name.
+
+    The task's `want` string used to carry `$policy` in the section-type slot,
+    so want could never equal have on ANY unit: every run rewrote and committed
+    pbr and reloaded it. Measured on the unit 2026-12-15:
+        want=[1|1|none|00ff0000|wwan|nr7101_lan|wwan|@br-lan|wwan wwan0]
+        have=[1|1|none|00ff0000|wwan|policy|wwan|@br-lan|wwan wwan0]
+    """
+    body = read(TASKS)
+    task = body.split("Write the pbr policy", 1)[1].split("- name:", 1)[0]
+    want = [l for l in task.splitlines() if l.strip().startswith('want="')]
+    assert want, "the pbr policy task must build a want string"
+    assert "|policy|" in want[0], (
+        "the type slot must be the literal section type `policy`"
+    )
+    assert "|$policy|" not in want[0]
+    # And the have side must keep reading the section type from uci.
+    have = [l for l in task.splitlines() if l.strip().startswith('have="')]
+    assert have and 'uci -q get "pbr.$policy"' in have[0]
+
+
+def test_raw_output_from_the_unit_is_not_run_through_a_pty():
+    """Ansible allocates a pty for `raw` by default (-tt).
+
+    On this unit the pty translates every LF to CRLF: measured stdout was
+    `a\\r\\nb\\r\\n` for `printf "a\\nb\\n"`. That broke the both-directions gate
+    (`own_path=2` present, `^own_path=2$` did not match) and would hand
+    `ifdown` a value with a trailing CR. No tty, no CRLF.
+    """
+    body = read(PLAYBOOK)
+    assert "ansible_ssh_use_tty: false" in body
+
+
+def test_verify_assertions_tolerate_a_stray_cr():
+    """Defence in depth: a CR must not turn a green gate red (or vice versa)."""
+    body = read(VERIFY)
+    assert "(?m)^own_path=([2-9]|[1-9][0-9])\\r?$" in body
+    assert "=(\\\\d+)\\r?$" in body

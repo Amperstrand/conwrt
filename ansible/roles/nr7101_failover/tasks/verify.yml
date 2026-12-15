@@ -16,9 +16,12 @@
 #                number of packets a real LAN client sent
 #
 # This unit can only close the internet half in ONE direction: the cellular line
-# answers its own gateway and refuses 1.1.1.1 at the carrier (bundle spent,
-# measured). The gate therefore requires the far leg to be REACHABLE (steerable)
-# and reports internet separately instead of averaging the two into a green.
+# has no first hop and refuses 1.1.1.1 at the carrier (bundle spent, measured),
+# so the fallback is steerable at the LINK level only. The gate therefore
+# requires the far leg to be STEERABLE (up, and the kernel would egress out of
+# it), requires the move to be recorded at a real level (`mode=link` is honest
+# degradation, `mode=unknown` is a lie), and reports internet separately on
+# restore instead of averaging the two into a green.
 #
 # CONSENT: failing over to the metered leg spends money on a paid line. N3
 # forbids that as a silent default, so the gate refuses to run unless
@@ -31,16 +34,18 @@
   changed_when: false
 
 - name: Count the legs that can PROVE an own-path, and the internet-capable ones
-  # "Two reachable legs" was the old bar, and on this unit it is unsatisfiable:
-  # the cellular leg is point-to-point, so its reach is undefined by physics and
-  # `reach=yes` is false however well the line works. A gate that can never go
-  # green is not a gate — it just stops the run from ever being honest.
+  # The bar is two legs that are STEERABLE: netifd says the leg is up and the
+  # kernel would send a packet for the target out of its device. `reach=yes` and
+  # `healthy=yes` are recorded separately because they answer a different
+  # question — whether the line carries internet — and this unit can only answer
+  # that for ONE leg (the cellular bundle is spent: it keeps the bearer up, has
+  # no first hop and drops 1.1.1.1 at the carrier, measured 2026-12-14).
   #
-  # The bar is now: two legs each able to prove a path OF ITS OWN. That is
-  # `egress=own` (the kernel would send the probe out of this device) AND a
-  # selection level of net or reach. A leg whose probe only passed because the
-  # kernel chose another door does not count, which is the failure mode that
-  # made `healthy=yes` meaningless on a p2p default route.
+  # A gate that required `reach=yes|healthy=yes` on both legs was therefore
+  # unsatisfiable here, and an unsatisfiable gate is not evidence — it just stops
+  # the run from ever being honest. What proves failover is the per-leg forward
+  # COUNTER further down: packets of real LAN client traffic leaving by the
+  # fallback device. `egress=own` is a route lookup, not that proof.
   ansible.builtin.raw: |
     out="$(/usr/bin/nr7101-failover --status)"
     own=0
@@ -48,7 +53,7 @@
       case "$line" in
         leg=*)
           printf '%s\n' "$line" | grep -q 'egress=own' || continue
-          printf '%s\n' "$line" | grep -qE 'reach=yes|healthy=yes' || continue
+          printf '%s\n' "$line" | grep -q 'up=yes' || continue
           own=$((own + 1)) ;;
       esac
     done <<EOF
@@ -64,7 +69,7 @@
 - name: Refuse to claim failover without two independently steerable legs
   ansible.builtin.assert:
     that:
-      - fo_counts.stdout is search('(?m)^own_path=([2-9]|[1-9][0-9])$')
+      - fo_counts.stdout is search('(?m)^own_path=([2-9]|[1-9][0-9])\r?$')
     fail_msg: |
       This gate needs at least TWO legs that can prove a path of their own —
       one to break, one to move to. Measured:
@@ -100,7 +105,7 @@
     that:
       - fo_legs.stdout is search('(?m)^selected=\S+')
       - fo_legs.stdout is search('(?m)^other=\S+')
-    fail_msg: "Could not identify a trusted leg and a distinct fallback from {{ fo_legs.stdout }}"
+    fail_msg: "Could not identify a trusted leg and a distinct fallback from {{ fo_legs.stdout | replace('\r', '') }}"
 
 - name: Read the per-leg forward counters before the fault
   ansible.builtin.raw: |
@@ -114,7 +119,7 @@
 
 - name: Take the trusted leg out of service
   ansible.builtin.raw: |
-    sel="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^selected=//p')"
+    sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
     ifdown "$sel"
     echo "downed=$sel"
   register: fo_down
@@ -122,7 +127,7 @@
 
 - name: Wait for the daemon to move to the fallback leg
   ansible.builtin.raw: |
-    other="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^other=//p')"
+    other="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^other=//p')"
     i=0
     while [ "$i" -lt 20 ]; do
       sel="$(/usr/bin/nr7101-failover --status | sed -n 's/^selected=//p' | head -1)"
@@ -136,13 +141,30 @@
   changed_when: false
   failed_when: fo_moved.rc != 0
 
+- name: Require the move to be recorded at a real selection level
+  # A move with no level would be a green status with no internet behind it.
+  # `link` is the honest label when the fallback is up with no first hop and no
+  # entitlement: the policy DID move, packets DID leave by it, and the line
+  # cannot carry them further. Reporting that as `net` is the substitution this
+  # whole daemon exists to prevent.
+  ansible.builtin.raw: |
+    out="$(/usr/bin/nr7101-failover --status)"
+    mode="$(printf '%s\n' "$out" | sed -n 's/^mode=//p' | head -1)"
+    case "$mode" in
+      net|reach|link) echo "selection-level=$mode" ;;
+      *) echo "no-selection-level (mode=$mode)"; printf '%s\n' "$out"; exit 1 ;;
+    esac
+  register: fo_level
+  changed_when: false
+  failed_when: fo_level.rc != 0
+
 - name: Assert the live policy and the marked route use the fallback device
   # The selection is uci. This is the ruleset plus the route a marked packet
   # actually takes. A policy that names the leg but whose table has no default
   # (conwrt#1082) passes a uci check and blackholes the unit.
   ansible.builtin.raw: |
     policy='{{ nr7101_failover_policy }}'
-    other="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^other=//p')"
+    other="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^other=//p')"
     dev=""
     for leg in {{ nr7101_failover_lan_legs | map(attribute='name') | join(' ') }}; do
       [ "$leg" = "$other" ] && dev="$(ubus call network.interface.$leg status 2>/dev/null | jsonfilter -e '@.l3_device')"
@@ -210,10 +232,10 @@
             (fo_legs.stdout | regex_search('(?m)^other=(\\S+)', '\\1') | first))
           | map(attribute='device') | first) }}
     fo_before_n: >-
-      {{ fo_counters_before.stdout | regex_search('(?m)^before\\.' ~ fo_other_dev ~ '=(\\d+)$', '\\1')
+      {{ fo_counters_before.stdout | regex_search('(?m)^before\\.' ~ fo_other_dev ~ '=(\\d+)\r?$', '\\1')
          | first | default('0') | int }}
     fo_after_n: >-
-      {{ fo_counters_after.stdout | regex_search('(?m)^after\\.' ~ fo_other_dev ~ '=(\\d+)$', '\\1')
+      {{ fo_counters_after.stdout | regex_search('(?m)^after\\.' ~ fo_other_dev ~ '=(\\d+)\r?$', '\\1')
          | first | default('0') | int }}
   ansible.builtin.assert:
     that:
@@ -229,7 +251,7 @@
 
 - name: Restore the original leg
   ansible.builtin.raw: |
-    sel="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^selected=//p')"
+    sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
     ifup "$sel"
     echo "upped=$sel"
   register: fo_up
@@ -237,7 +259,7 @@
 
 - name: Wait for the daemon to move back
   ansible.builtin.raw: |
-    sel="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^selected=//p')"
+    sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
     i=0
     while [ "$i" -lt 40 ]; do
       now="$(/usr/bin/nr7101-failover --status | sed -n 's/^selected=//p' | head -1)"
@@ -255,7 +277,7 @@
   # The direction that CAN be closed end-to-end on this unit: the leg that has
   # internet must have it back, measured from the node through that device.
   ansible.builtin.raw: |
-    sel="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^selected=//p')"
+    sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
     dev="$(ubus call network.interface.$sel status 2>/dev/null | jsonfilter -e '@.l3_device')"
     /usr/bin/nr7101-failover --status | grep -q '^mode=net$' || {
       echo "restored but mode is not net"; /usr/bin/nr7101-failover --status; exit 1; }
@@ -278,6 +300,7 @@
       - "pre-fault: {{ fo_before.stdout_lines | join(' | ') }}"
       - "fault: {{ fo_down.stdout | trim }}"
       - "direction A->B: {{ fo_moved.stdout | trim }}"
+      - "level: {{ fo_level.stdout | trim }}"
       - "policy: {{ fo_route.stdout_lines | join(' | ') }}"
       - "packets: {{ fo_counters_before.stdout_lines | join(' ') }} -> {{ fo_counters_after.stdout_lines | join(' ') }}"
       - "restore: {{ fo_up.stdout | trim }}"

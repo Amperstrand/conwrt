@@ -39,8 +39,32 @@ The role therefore ships `/usr/bin/nr7101-failover`:
 - requires netifd `up` for any selection, and a successful through-leg probe;
 - rewrites `pbr.<policy>.interface` **and** `pbr.config.uplink_interface` only
   when the winner changes, then reloads pbr;
-- when no eligible leg is healthy, leaves the selection alone and logs it. It
-  does not move traffic onto a dead leg to make the service look green.
+- when no eligible leg is healthy, leaves the selection alone and logs it — with
+  one gated exception, the LINK rung below. It does not move traffic onto a leg
+  that is merely unhealthy to make the service look green.
+
+## Three levels, and the last one is gated
+
+| level | means | evidence |
+|---|---|---|
+| `net` | packets leave by the leg and the probe target answers | `ping -I <dev>` + `egress=own` |
+| `reach` | packets leave by the leg and its own first hop answers | `ping -I <dev> <nexthop>` |
+| `link` | netifd says up, the device exists, the kernel would egress out of it | `up=yes egress=own` |
+
+`link` is not internet and is never reported as such. It exists because the
+alternative when the policy leg is GONE is worse: netifd empties that leg's
+table and the mark falls through to `main`, which on this unit is the metered
+line. It is therefore selected **only when the leg the policy already names is
+not up**. A leg that is up but not carrying is *not* a reason to move: with a
+one-packet probe, that would flap the whole LAN onto a dead line on a single
+lost packet.
+
+Measured on the unit 2026-12-14: `ifdown wwan` leaves `wwan0` as the only leg
+that is up (no first hop, no entitlement), so a selector whose last rung was
+`reach` could not move at all — the policy stayed on an interface netifd had
+already removed, and the both-directions gate could never go green. That is the
+"gate that cannot go red" shape AGENTS.md forbids, so the rung was added and
+pinned by tests.
 
 ## Reach is undefined on a point-to-point leg
 
@@ -122,18 +146,25 @@ nft ... pbr_mark_0x020000   counter packets 35306 bytes 4524465
 The STA leg was down, its table had never been rebuilt, and 35,306 LAN packets
 were marked for it and then egressed the metered line.
 
-The daemon therefore fails this lookup **closed**. When no eligible leg is
-healthy and the policy leg's table has no default, it installs
+The daemon therefore fails this lookup **closed**. It installs
 
 ```
 ip route replace unreachable default table pbr_<leg> metric 42760
 ```
 
-so the marked packet is dropped instead of falling through. It never touches a
-table that has a real default (a blocked probe target must not blackhole a
-working line), and it deletes its own route once a real default appears. The
-role asserts after converge that the policy leg's table carries either a real
-default or that explicit blackhole; an empty table fails the run.
+as a **permanent backstop**, not an outage patch. A higher-metric unreachable
+default sits *under* a real default: routes to the same prefix with different
+metrics coexist and the lowest metric wins, so a working line keeps carrying
+while the backstop waits. Installing it only when nothing is healthy leaves a
+window — measured on the unit 2026-12-14, `ifdown wwan` emptied `pbr_wwan` at
+t=2 s while the daemon's next tick was at t=8 s, and for those six seconds
+`ip route get 1.1.1.1 mark 0x20000` named `wwand0` and a LAN client's ping was
+answered through the metered line. netifd removes the real default on a
+leg-down event and does not tell the daemon, so no tick can be early enough:
+the backstop has to already be there.
+
+The role asserts after converge that the policy leg's table carries either a
+real default or that explicit blackhole; an empty table fails the run.
 
 ## Verification standard
 
@@ -147,9 +178,21 @@ The role's own convergence is not evidence. On the node it asserts:
 `nr7101_failover_verify=true` adds the both-directions gate:
 
 1. take the trusted leg down (`ifdown`), require the selection to move;
-2. restore it (`ifup`), require the selection to move back.
+2. require the move to be recorded at a real level (`net` / `reach` / `link`);
+3. require the fallback device's per-leg forward counter to move by the number
+   of packets a real LAN client sent — the policy naming a leg is not packets;
+4. restore it (`ifup`), require the selection to move back and the restored leg
+   to carry internet again.
 
-It refuses to run with fewer than two healthy legs. One leg proves nothing.
+It refuses to run with fewer than two **steerable** legs (up, and the kernel
+would egress out of them). One leg proves nothing.
+
+A converged run must also be idempotent: a second consecutive converge reports
+`changed=0`, and no task compares against a substring that a different branch
+also prints (`already-installed` contains `installed`). The playbook sets
+`ansible_ssh_use_tty: false` so the unit's pty cannot inject CR into `raw`
+stdout — a carriage return broke the both-directions gate on a unit that was
+eligible and would have passed `ifdown "wwan\r"`.
 
 ## Defects this work pinned
 
@@ -166,6 +209,12 @@ It refuses to run with fewer than two healthy legs. One leg proves nothing.
 | dynamic `include_role` made `--syntax-check` vacuous | `make failover-check` green, first converge died on an unparseable `raw` block | `test_role_task_arguments_actually_parse` |
 | `uci set` on a never-converged unit: `Entry not found` | uci does not create `/etc/config/<name>` | `test_playbook_declares_the_role_statically_so_syntax_check_parses_it` |
 | an empty `pbr_<leg>` table fell through to `main` and leaked to the metered leg | `ip route get 1.1.1.1 mark 0x20000` -> `wwand0`; 35,306 marked packets; table empty | `test_empty_policy_table_is_failed_closed_instead_of_leaking_to_main` |
+| the fail-closed backstop arrived 6 s after the route it guards disappeared | `ifdown wwan`: table emptied at t=2 s, tick at t=8 s, LAN ping answered via `wwand0` | `test_the_backstop_is_installed_while_the_leg_is_still_healthy` |
+| the both-directions gate could not go green when the fallback had no entitlement | `wwand0` up, no first hop, `1.1.1.1` dropped at the carrier | `test_daemon_has_a_link_rung_and_gates_it_on_a_dead_policy_leg` |
+| a second converge on an already-converged unit rewrote and reloaded pbr | `want` carried the policy NAME where `uci get` returns the TYPE `policy`; measured `changed=3` on the unit 2026-12-15 | `test_pbr_policy_comparison_uses_the_section_TYPE_not_its_name` |
+| `already-installed` matched the substring test for a fresh install | every converge reported changed and re-ran the pbr reload | `test_pbr_install_is_not_changed_by_its_already_installed_branch` |
+| the unit's pty turned `raw` stdout into CRLF | `^own_path=2$` did not match `own_path=2\r\n`; a registered `wwan\r` would reach `ifdown` | `test_raw_output_from_the_unit_is_not_run_through_a_pty`, `test_verify_assertions_tolerate_a_stray_cr` |
+| the fail-closed backstop was re-installed and re-logged every tick | `ip route show table pbr_wwan` prints `... 42760 ` with a trailing space (BusyBox), so the `42760$` grep never matched | `test_a_backstop_with_busybox_trailing_space_is_not_reinstalled_every_tick` |
 
 ## Known limits
 

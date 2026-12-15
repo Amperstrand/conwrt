@@ -97,7 +97,12 @@
       echo "installed-online"
     fi
   register: failover_pkg
-  changed_when: "'installed' in failover_pkg.stdout"
+  # NOT `'installed' in stdout`: the converged branch prints "already-installed",
+  # which contains the substring, so every run on a converged unit reported
+  # changed and re-ran the pbr reload behind it. Measured 2026-12-15: a second
+  # converge on an installed pbr reported changed=1 here. Match the two install
+  # lines whole.
+  changed_when: failover_pkg.stdout is search('(?m)^installed-(offline|online)$')
   failed_when: failover_pkg.rc != 0
 
 - name: Push the failover daemon, its init script and the zone guard
@@ -253,7 +258,13 @@
       *" $active "*) ;;
       *) active="{{ nr7101_failover_lan_legs | map(attribute='name') | first }}" ;;
     esac
-    want="1|1|none|00ff0000|$active|$policy|$active|@$land|$eligible"
+    # The 6th field is the section TYPE. It used to be written as `$policy`
+    # (the section NAME), so `want` could never equal `have` — `uci get
+    # pbr.<name>` answers `policy` — and every converge rewrote and committed
+    # pbr, then reloaded it. Measured 2026-12-15 on a converged unit:
+    #   want=[...|nr7101_lan|wwan|@br-lan|...]
+    #   have=[...|policy|wwan|@br-lan|...]
+    want="1|1|none|00ff0000|$active|policy|$active|@$land|$eligible"
     have="$(uci -q get pbr.config.enabled || true)|$(uci -q get pbr.config.strict_enforcement || true)|$(uci -q get pbr.config.resolver_set || true)|$(uci -q get pbr.config.fw_mask || true)|$(uci -q get pbr.config.uplink_interface || true)|$(uci -q get "pbr.$policy" || true)|$(uci -q get "pbr.$policy.interface" || true)|$(uci -q get "pbr.$policy.src_addr" || true)|$(uci -q get pbr.config.supported_interface || true)"
     if [ "$want" = "$have" ]; then echo "unchanged"; exit 0; fi
     uci set pbr.config=pbr
@@ -391,25 +402,41 @@
   # NEVER `wifi`/`wifi up`: that is network.wireless down+reload+up and
   # destroys every vif (conwrt#1061). The ubus API takes {"device": "<radio>"},
   # not {"<radio>": {}} — the latter returns "Invalid argument" (measured).
+  #
+  # Restoring the radio is not restoring the UPLINK. `network.wireless up`
+  # recreates the vif; the logical interface that owns the address and the
+  # default route is netifd's, and it stays down until it is brought up. A
+  # recovery that stops at the radio reports `recovered` while pbr still has no
+  # leg to route through — the shape #1182 recorded. `ifup <leg>` is the
+  # targeted way to do that: one interface, no wireless reload.
   when: nr7101_failover_recover_radio | bool
   ansible.builtin.raw: |
     set -u
     leg='{{ nr7101_failover_sta_leg }}'
     dev="$(uci -q get "network.$leg.device" || true)"
     [ -n "$dev" ] || { echo "no-sta-leg"; exit 0; }
-    if iw dev "$dev" link 2>/dev/null | grep -q '^Connected'; then
+    if iw dev "$dev" link 2>/dev/null | grep -q '^Connected' \
+       && ubus call "network.interface.$leg" status 2>/dev/null | jsonfilter -e '@.up' | grep -qx true; then
       echo "already-connected"; exit 0
     fi
     ubus call network.wireless down '{"device":"{{ nr7101_failover_sta_radio }}"}'
     sleep 2
     ubus call network.wireless up '{"device":"{{ nr7101_failover_sta_radio }}"}'
-    sleep {{ nr7101_failover_radio_wait }}
-    if iw dev "$dev" link 2>/dev/null | grep -q '^Connected'; then
-      echo "recovered"
-    else
-      echo "still-down"
-      exit 1
-    fi
+    # The vif exists now; the LOGICAL interface does not necessarily. Bring up
+    # exactly this one — never the whole wireless stack.
+    ifup "$leg" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt {{ nr7101_failover_radio_wait }} ]; do
+      if iw dev "$dev" link 2>/dev/null | grep -q '^Connected' \
+         && ubus call "network.interface.$leg" status 2>/dev/null | jsonfilter -e '@.up' | grep -qx true; then
+        echo "recovered"
+        exit 0
+      fi
+      i=$((i + 1))
+      sleep 1
+    done
+    echo "still-down"
+    exit 1
   register: failover_radio
   changed_when: "'recovered' in failover_radio.stdout"
   failed_when: failover_radio.rc != 0
@@ -433,7 +460,13 @@
 - name: Enable and restart the failover daemon only when needed (idempotent)
   ansible.builtin.raw: |
     set -e
-    /etc/init.d/nr7101-failover enable >/dev/null 2>&1 || true
+    # NOT `enable ... || true`. A discarded enable is invisible: the daemon runs
+    # now, the play is green, and the next reboot comes up with NO failover at
+    # all while pbr keeps whatever leg it last wrote. Measured on the unit
+    # 2026-12-13: `/etc/init.d/nr7101-failover enabled` exited 1 with the
+    # binary installed and pbr converged. If the enable cannot be written, this
+    # run is not a success.
+    /etc/init.d/nr7101-failover enable >/dev/null 2>&1 || { echo "enable-failed"; exit 1; }
     changed='{{ 1 if (failover_files.changed or failover_conf.changed) else 0 }}'
     running=0
     pgrep -f '/usr/bin/nr7101-failover --loop' >/dev/null 2>&1 && running=1
@@ -498,6 +531,23 @@
     that:
       - "'running' in failover_state.stdout"
     fail_msg: "nr7101-failover is not running. Check logread -e nr7101-failover."
+
+- name: Assert the failover daemon will come back after a reboot
+  # "running" and "will run again" are different claims, and this unit was
+  # found holding only the first one: converged config, installed binary, dead
+  # process, `enabled` exit 1. A reboot in that state comes up with no failover
+  # and pbr still pointing at whatever leg it last wrote. The symlink check is
+  # the one that survives a crash-looping daemon.
+  ansible.builtin.raw: |
+    if /etc/init.d/nr7101-failover enabled; then
+      echo "enabled=yes"
+    else
+      echo "enabled=no"
+      exit 1
+    fi
+  register: failover_enabled
+  changed_when: false
+  failed_when: failover_enabled.rc != 0
 
 - name: Assert the policy leg cannot fall through an empty pbr table
   # An empty table is NOT a closed door: `ip rule ... lookup pbr_<leg>` does
