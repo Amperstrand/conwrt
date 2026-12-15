@@ -989,6 +989,45 @@ def test_a_clean_unit_reports_unchanged_and_commits_nothing(tmp_path):
     assert h["state"].read_text() == "active=wwan\nmode=net\n"
 
 
+# --- conwrt#1211, role half: the record must not outlive the policy ----------
+#
+# Measured live 2026-12-15: /var/run/nr7101-failover.state held
+# `active=wwan0 / mode=link` while the policy named `wwan`, because the daemon
+# had not ticked since the converge dropped the metered leg. The converge knows
+# it just moved the interface; it must not leave a contradicting record behind.
+
+
+def test_rewriting_the_policy_interface_drops_the_stale_state_file(tmp_path):
+    config = FOREIGN_PBR.replace(
+        "pbr.config.uplink_interface=wwan", "pbr.config.uplink_interface=wwan0"
+    ).replace(f"pbr.{POLICY}.interface=wwan", f"pbr.{POLICY}.interface=wwan0")
+    h = _pbr_world(tmp_path, config=config, state="active=wwan0\nmode=link\n")
+
+    res = _run_policy_task(h)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert _pbr_get(h, f"pbr.{POLICY}.interface") == "wwan"
+    assert not h["state"].exists(), (
+        "the converge moved the policy leg and left a state file naming the old "
+        "one; --status then reports two different active legs"
+    )
+    assert "state-cleared" in res.stdout, res.stdout
+
+
+def test_an_interface_that_does_not_move_keeps_the_state_file(tmp_path):
+    clean = "\n".join(
+        line for line in FOREIGN_PBR.splitlines()
+        if not line.startswith(("pbr.pbrprobe", "pbr.inc1"))
+    ) + "\n"
+    h = _pbr_world(tmp_path, config=clean, state="active=wwan\nmode=net\n")
+
+    res = _run_policy_task(h)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert h["state"].exists()
+    assert "state-cleared" not in res.stdout, res.stdout
+
+
 def test_prune_is_on_by_default():
     """Leaving it off reproduces #1212 on the next converge."""
     assert "nr7101_failover_prune_foreign_pbr: true" in read(DEFAULTS)

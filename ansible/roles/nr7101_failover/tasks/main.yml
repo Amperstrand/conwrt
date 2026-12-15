@@ -270,15 +270,21 @@
     set -e
     policy='{{ nr7101_failover_policy }}'
     land='{{ nr7101_failover_lan_device }}'
+    state='{{ nr7101_failover_state_file }}'
     eligible='{{ nr7101_failover_lan_legs | map(attribute='name') | join(' ') }}'
     active="$(uci -q get "pbr.$policy.interface" || true)"
+    # The leg the policy names BEFORE this run decides whether the state file
+    # of the daemon still tells the truth. Kept verbatim: `active` is about to
+    # be forced into the eligible set.
+    was="$active"
     case " $eligible " in
       *" $active "*) ;;
       *) active="{{ nr7101_failover_lan_legs | map(attribute='name') | first }}" ;;
     esac
     # Foreign sections, by TYPE. `uci show` is the only listing uci offers, and
-    # awk is used rather than a greedy sed so a value containing '=' (an include
-    # path with a query string) is not mangled. One `name=type` word per section:
+    # awk is used rather than a greedy sed so a value containing an equals sign
+    # (an include path with a query string) is not mangled. One
+    # `name=type` word per section:
     # the type must be captured BEFORE the delete, because uci has no answer
     # afterwards and it is what the task reports.
     foreign=""
@@ -338,6 +344,17 @@
       echo "pruned-foreign:$_sec($_typ)"
     done
     uci commit pbr
+    # The daemon writes this file only on a tick, so a converge that moves the
+    # interface would otherwise leave a record naming the OLD leg — which
+    # `--status` used to print as the active one, next to a `selected=` read
+    # live from the policy. Measured live 2026-12-15 (conwrt#1211): the file
+    # said `active=wwan0 mode=link` while the policy named `wwan`. Deleting it
+    # is the honest move: the next tick is authoritative, and until then
+    # `--status` says `mode=unknown` rather than naming a leg nobody selected.
+    if [ "$was" != "$active" ] && [ -e "$state" ]; then
+      rm -f "$state"
+      echo "state-cleared"
+    fi
     echo "written"
   register: failover_pbr
   changed_when: "'written' in failover_pbr.stdout"

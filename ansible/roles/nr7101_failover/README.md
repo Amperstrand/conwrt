@@ -138,6 +138,14 @@ The role asserts, from the node:
   guess. `--check-only` issues no mutating uci verb and no reload;
 - `nr7101-failover --status` reports the leg it selected.
 
+`--status` prints `selected=` from the **policy** and `state=` from
+`/var/run/nr7101-failover.state`, which the daemon writes only when it ticks.
+They can disagree — a converge rewrites the policy without ticking the daemon —
+so a disagreeing record is printed as `state=stale(active=<file>, live=<policy>)`
+with `mode=stale`, never as the active leg (conwrt#1211). The converge also
+deletes the state file whenever it moves the policy's interface, so the next
+tick is authoritative instead of a stale record sitting next to a fresh one.
+
 **What a green read-back does NOT establish.** Removing a leg from
 `srcnat_<zone>`/`forward_<zone>` unconfigures new flows; it does not terminate
 existing ones. `fw4 reload` does not flush conntrack, and established conntrack

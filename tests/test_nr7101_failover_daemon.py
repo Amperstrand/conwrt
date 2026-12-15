@@ -836,6 +836,75 @@ def test_a_backstop_with_busybox_trailing_space_is_not_reinstalled_every_tick(tm
     )
 
 
+# --- the state file is the daemon's memory, not the node's truth (conwrt#1211)
+#
+# Measured live 2026-12-15 on 192.168.1.1:
+#   /var/run/nr7101-failover.state -> active=wwan0 / mode=link
+#   uci -q get pbr.nr7101_lan.interface -> wwan
+# The metered leg had been dropped from the policy by a converge, and the state
+# file was never rewritten because the daemon only writes it on a tick. So
+# `--status` printed `selected=wwan` AND `state=active=wwan0 mode=link`: two
+# different active legs in one screen, and a mode describing a leg the policy no
+# longer names. `selected=` is read live from the policy; `state=` must never
+# contradict it.
+
+
+def test_status_reports_a_disagreeing_state_file_as_stale(tmp_path):
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, gateway=P2P_NEXTHOP)
+    (tmp_path / "state").write_text("active=wwan0\nmode=link\n")
+
+    res = _run(h, "--status")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    out = res.stdout
+    assert "selected=wwan" in out, out
+    assert "state=stale(active=wwan0, live=wwan)" in out, (
+        "the state file names a leg the policy does not: it must be reported as "
+        "stale, never printed as the active leg. Got:\n" + out
+    )
+    assert "mode=stale" in out, out
+    for line in out.splitlines():
+        assert not line.startswith("state=active="), (
+            "an agreeing-looking `state=active=wwan0 ...` line is the defect: "
+            + line
+        )
+        assert "mode=link" not in line, (
+            "mode=link describes a leg the policy no longer names: " + line
+        )
+
+
+def test_status_prints_the_state_file_when_it_agrees_with_the_selection(tmp_path):
+    """The negative control: agreement must keep the full state line, so the
+    stale marker is not just a permanent decoration on every unit."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True)
+    (tmp_path / "state").write_text("active=wwan\nmode=net\n")
+
+    res = _run(h, "--status")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    out = res.stdout
+    assert "state=active=wwan mode=net" in out, out
+    assert "mode=net" in out, out
+    assert "stale" not in out, out
+
+
+def test_status_calls_the_state_stale_when_the_policy_names_no_leg(tmp_path):
+    """A policy with no interface is not agreement with any recorded leg."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True)
+    h["set"]("pbr.config.uplink_interface", "wwan")
+    h["set"](f"pbr.{POLICY}.interface", "")
+    (tmp_path / "state").write_text("active=wwan\nmode=net\n")
+
+    res = _run(h, "--status")
+
+    assert "state=stale(active=wwan, live=none)" in res.stdout, res.stdout
+    assert "mode=stale" in res.stdout, res.stdout
+
+
 def test_the_backstop_survives_recovery_and_never_replaces_the_real_default(tmp_path):
     """A route injected during an outage must not outlive it AS THE ONLY ROUTE.
 

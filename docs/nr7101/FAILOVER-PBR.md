@@ -92,6 +92,35 @@ A `mode=reach` selection is therefore only ever recorded when a real first hop
 answered. Do not "fix" `reach=no` on a p2p leg by inventing a gateway: the leg
 is either carrying packets (net) or it is not.
 
+### The state file is memory, not truth (conwrt#1211)
+
+`--status` prints two things that look alike and are not: `selected=`, read
+**live** from the policy, and `state=`, read from
+`/var/run/nr7101-failover.state`, which this daemon writes only when it ticks.
+A converge rewrites the policy without ticking the daemon, so the file can name
+a leg the policy no longer has. Measured on 192.168.1.1 on 2026-12-15:
+
+```
+/var/run/nr7101-failover.state   active=wwan0   mode=link
+uci get pbr.nr7101_lan.interface wwan
+```
+
+One screen, two different active legs, and a `mode` describing a leg that had
+been dropped from the policy. The metered leg had been removed by a converge;
+nothing was wrong with the selection, only with the record of it.
+
+Two changes, so the record cannot contradict the node:
+
+- `--status` compares the file's `active` against the live policy value and,
+  when they differ, prints
+  `state=stale(active=<file>, live=<policy>)` and `mode=stale` — never the file's
+  leg as if it were the active one, and never its mode as if it described the
+  node. A file that agrees is printed unchanged, so the marker means something;
+- the converge deletes the state file when it moves the policy's interface
+  (`state-cleared` in the task output). The next daemon tick is authoritative;
+  until then `--status` says `mode=unknown` rather than naming a leg nobody
+  selected.
+
 ## The policy
 
 ```
@@ -249,6 +278,7 @@ eligible and would have passed `ifdown "wwan\r"`.
 | the unit's pty turned `raw` stdout into CRLF | `^own_path=2$` did not match `own_path=2\r\n`; a registered `wwan\r` would reach `ifdown` | `test_raw_output_from_the_unit_is_not_run_through_a_pty`, `test_verify_assertions_tolerate_a_stray_cr` |
 | the fail-closed backstop was re-installed and re-logged every tick | `ip route show table pbr_wwan` prints `... 42760 ` with a trailing space (BusyBox), so the `42760$` grep never matched | `test_a_backstop_with_busybox_trailing_space_is_not_reinstalled_every_tick` |
 | a converge owned only its own pbr policy, so foreign `policy`/`include` sections survived and kept steering LAN traffic | live `pbr.pbrprobe` (metered leg) + `pbr.inc1`; `goto pbr_mark_0x030000 comment "pbrprobe"`, `ip rule 29998 ... lookup pbr_wwan0`; converge still reported `unchanged` (conwrt#1212) | `test_foreign_policy_and_include_sections_are_deleted`, `test_the_owned_policy_is_never_pruned`, `test_prune_can_be_turned_off_by_the_operator`, `test_a_foreign_section_makes_a_converged_unit_change`, `test_prune_is_on_by_default` |
+| `--status` printed a state file that disagreed with the live policy | file `active=wwan0 mode=link` vs policy `wwan`; two active legs on one screen (conwrt#1211) | `test_status_reports_a_disagreeing_state_file_as_stale`, `test_status_prints_the_state_file_when_it_agrees_with_the_selection`, `test_status_calls_the_state_stale_when_the_policy_names_no_leg`, `test_rewriting_the_policy_interface_drops_the_stale_state_file`, `test_an_interface_that_does_not_move_keeps_the_state_file` |
 
 ## Known limits
 

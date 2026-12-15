@@ -57,6 +57,11 @@ nr7101_failover_policy: nr7101_lan
 # else legitimately owns pbr sections.
 nr7101_failover_prune_foreign_pbr: true
 
+# The daemon's state file. The converge deletes it when it moves the policy's
+# interface (conwrt#1211), so the next tick is authoritative instead of a
+# `--status` that prints two different active legs.
+nr7101_failover_state_file: /var/run/nr7101-failover.state
+
 # Probe target: a public IP, never a name. A DNS failure must not look like a
 # dead uplink.
 nr7101_failover_probe_target: 1.1.1.1
