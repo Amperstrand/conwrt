@@ -1,89 +1,55 @@
-# NR7101 failover follow-up: recovery savepoint
+# PR1182 implementation and proof correction — 2026-12-15
 
-Status: **DRAFT — findings recovered; no follow-up implementation recovered.**
+Draft PR: https://github.com/Amperstrand/conwrt/pull/1182
+Branch: pr/nr7101-failover-run9. No router operations or deployment performed.
 
-## Recovery result
+## Shipped corrections
 
-The core implementation was merged in #1096 (`13a5a0cd`). This follow-up
-starts from `8a18579780f04c10ea31dfb1d9788b38173cfced` on
-`pr/nr7101-failover-run9`, targeting `Amperstrand/conwrt:master`.
+- `f48f8e83`: healthy radio recovery is unchanged (exact stdout line, not
+  substring); associated but unaddressed WiFi `wwan` uses scoped ifup without
+  cycling radio; ifup and ubus failures propagate. Replaced three text assertions
+  and unused/broken helpers with eight executed task-body behavioral cases.
+- `cb31a11a`: matching dispatch parent must be readable and supported. Errors
+  propagate through the caller rather than being ignored or masked by sort.
+  Four negative tests prove that valid child membership cannot conceal parent
+  read failure, empty output, negation, or unresolved named sets.
+- The original parent test file had FIVE tests, not six. The original radio
+  file had THREE text tests, not executed behavioral stubs. Earlier claims to
+  the contrary are withdrawn.
 
-A bounded local inspection found the three sibling failover worktrees clean.
-The original failover branch's role and three targeted test files are identical
-to current upstream master. Recent relevant commits and reflog entries led to
-the already-merged implementation, not surviving new fixes. Their root reports
-were copies of the old pre-merge report, not evidence that these follow-up
-findings had been implemented. No existing open PR covered this follow-up;
-#1093 is a separate route-owner savepoint and is not being changed.
+## Executed evidence
 
-This document replaces the stale report with a sanitized recovery record.
-No code or tests are changed. No claim is made that absent work never existed;
-no unshipped implementation was found within the bounded recovery inspection.
+- Radio RED: 4 failed / 4 passed, pytest exit 1; GREEN: 8 passed, exit 0.
+- Parent RED: 4 failed / 5 passed, exit 1; parent + legacy guard GREEN:
+  36 passed, exit 0. Legacy child-only fixtures now explicitly serve a readable
+  empty parent; assertions were not relaxed.
+- Full current nr7101 selection: 463 passed, 18 skipped, 8498 deselected,
+  6 pre-existing unknown-mark warnings; pytest exit 0.
+- `make failover-check`: playbook/role parse OK, no host contacted.
+- Guard `sh -n` and `shellcheck -e SC2016`: pass. SC2016 is intentional literal
+  AWK `$0`; unfiltered shellcheck reports that informational warning.
+- Shell/YAML implementation coverage is not measured by Python coverage.
+  kcov is unavailable here; no >=80% shell coverage claim is made.
 
-## Prior cron evidence — NOT revalidated here
+## DHCPv6 companion: bounded hypothesis, NOT fixed
 
-These are reported findings from the prior capped cron, not measurements made
-in this recovery and not fixes implemented by this PR:
+The role only constructs `--drop` from configured metered leg names
+(tasks/main.yml:308,325); there is no companion discovery. The guard resolves
+those names via ubus l3_device then UCI device (files/nr7101-zone-guard:86–90),
+and checks the resulting device against the selected child plus matching parent.
+Thus if `wwan0_6` re-admits the SAME `wwand0` into that inspected dispatch,
+the existing device-level leak check should reject it even without knowing the
+companion name. A different l3 device or an IPv6 forwarding path outside the
+selected srcnat chain is not proven excluded. PBR IPv6 is disabled by the role
+(tasks/main.yml:268); that is not firewall IPv6 isolation.
 
-1. **fw4 dispatch versus child chain:** `srcnat_wan` was reported to contain a
-   bare masquerade while its parent dispatch carries `oifname` and a jump to
-   `srcnat_wan`. Child-chain-only membership inspection may therefore not
-   represent the effective device membership. The earlier report's advice to
-   read device membership from the child alone must not be treated as proof.
-2. **Dynamic DHCPv6 companion:** `wwan0_6` may re-admit metered `wwand0` despite
-   removal of the primary logical interface from the intended zone membership.
-   IPv4-only or primary-interface-only assertions do not establish exclusion.
-3. **Radio recovery:** the reported recovery path lacks `ifup wwan`; restoring
-   the radio alone was not established to restore the logical uplink.
+WiFi logical `wwan` is NOT metered `wwan0`. Do not delete `wwan0_6` or alter
+IPv6 policy based on the truncated historical report.
 
-No specimen identifiers, private addresses, SSIDs, configuration dumps, or
-credentials from the original observations are reproduced here.
-
-## Implemented versus remaining
-
-Implemented in this PR: sanitized recovery documentation only.
-
-Remaining: reproduce/bound each finding using suitable offline fixtures;
-implement and review fixes; establish regression coverage for parent dispatch,
-dynamic companion membership, and logical-interface recovery. Existing green
-tests below do **not** close those gaps. Any subsequent live verification needs
-separate authorization and a surviving management path. Packet-level forwarding,
-existing conntrack/offload behavior, and live failover remain unverified.
-
-## Verification performed in this recovery
-
-On the unchanged code at the base above:
-
-```text
-python3 -m pytest -q tests/test_nr7101_failover_daemon.py tests/test_nr7101_failover_role.py tests/test_nr7101_failover_zone_guard.py
-102 passed in 11.01s
-exit code: 0
-```
-
-Only local stub-based tests were run. No router/phone operations, deployment,
-network configuration changes, purchases, or live measurements were performed.
-No merge, force-push, reset, or deletion was performed.
-
-## Publication and privacy checks
-
-During recovery, another publisher added documentation commit `6929dd68` and
-opened #1182 on this same branch. That surviving findings document at
-`docs/nr7101/N2-FAILOVER-FOLLOWUP.md` was preserved, read, and checked; it contains
-no implementation. The existing PR was reused and converted to draft, not
-replaced with another PR.
-
-Recovery commit: `3fae5a2df88c891e89a4d220cc39ee7bcf165c87`.
-Verified fork remote SHA after that push:
-`3fae5a2df88c891e89a4d220cc39ee7bcf165c87`.
-PR: https://github.com/Amperstrand/conwrt/pull/1182 (base: `master`).
-These hashes identify the recovery payload; the subsequent report-only commit
-records this read-back without claiming its own recursive commit hash.
-
-`git diff --check`: exit 0. `gitleaks stdin --redact` on each changed document:
-exit 0, no leaks found. A document privacy-pattern check on this report exited
-0; manual review of both documents found no specimen identifiers, private
-addresses or SSIDs. The commit credential gate also passed.
-
-The initial attempt to create a PR exited 1 because #1182 already existed.
-`gh pr ready --undo` successfully converted it to draft. `gh pr edit` encountered
-a deprecated Projects API error; metadata update is handled through the REST API.
+Remaining evidence: sanitized read-only `ubus network.interface dump` (primary
+and companion l3_device, dynamic flag and zone data), committed firewall zone
+network/device lists, `fw4 print`, and `nft -j list ruleset` capturing IPv4 AND
+IPv6 forward/srcnat dispatch. Establish actual companion ownership and whether
+it shares `wwand0`, then reproduce that shape offline before selecting a scoped
+fix. No live evidence collected in this pass. Packet forwarding, conntrack,
+offload and post-converge connectivity remain unverified; PR stays draft.

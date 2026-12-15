@@ -1,5 +1,17 @@
 # PROGRESS — N2 nr7101 uplink failover (second pass, 2026-12-10)
 
+## PR1182 proof correction (2026-12-15)
+Reviewing inherited 99989d88/09946203 before extending. Parent-parser errors and
+radio recovery idempotence/failure propagation require executed RED/GREEN tests.
+No router mutation/deployment authorized; DHCPv6 companion remains a hypothesis.
+Historical suite totals are not evidence for these new paths.
+Completed offline corrections f48f8e83 (radio) and cb31a11a (parent).
+Observed RED: radio 4 failed/4 passed; parent 4 failed/5 passed.
+Current GREEN: 463 passed/18 skipped; guard 36 passed; radio 8 passed.
+Role syntax, rendered radio shellcheck/sh -n, guard shellcheck (-e SC2016)
+and sh -n pass. REPORT.md records exact DHCPv6 evidence still missing.
+No router contacted; no shell coverage percentage established (kcov absent).
+
 - 2026-12-10 quota gate ALLOW. Head verified 2b023a48 == fork remote; no
   concurrent writer (only this session in ps); no ledger file in this worktree.
 - B4 RESOLVED: rollback tarball found at

@@ -17,7 +17,7 @@ on disk is therefore not substantiated by that worktree.
 
 ### Firewall4 dispatch-chain membership — FIXED
 
-**Status: fixed in `99989d88`**, tests `tests/test_nr7101_zone_guard_parent_dispatch.py`.
+**Status: initial fix `99989d88`, fail-closed correction `cb31a11a`**, tests `tests/test_nr7101_zone_guard_parent_dispatch.py`.
 
 Measured on the bench unit (OpenWrt 25.12.4, firewall4) on 2026-12-15, the
 shape is exactly as reported:
@@ -29,7 +29,7 @@ The child matches no device at all, so `zone_chain` returning `srcnat_wan` and
 reading only that chain produced `missing:wwan -> phy0-sta0 not in srcnat_wan`
 for a unit whose forwarding was correct.
 
-The guard now also asks the parent chains (`srcnat`, `forward`) for devices on
+The guard now asks the matching parent (`srcnat` or `forward`) for devices on
 rules whose jump target is the zone chain and unions them. The awk program
 gains a `jump_target` filter, so the parent read counts only the rule that
 actually dispatches into this zone. A leg genuinely absent is still `missing`;
@@ -48,7 +48,7 @@ was necessary for association. It reports recovery of an existing configured
 uplink and an interface-bound connectivity probe with three replies and no loss.
 These are historical reported observations, not current unit status.
 
-**Status: fixed in `09946203`**, tests `tests/test_nr7101_failover_radio_ifup.py`.
+**Status: initial fix `09946203`, behavioral correction `f48f8e83`**, tests `tests/test_nr7101_failover_radio_ifup.py`.
 
 Recovery now returns early only when the vif is associated AND addressed, runs
 `ifup <leg>` scoped to the configured leg (never a bare `ifup` or
@@ -71,7 +71,7 @@ before proposing a change. Preserve the deployment's IPv6 policy.
 
 ## Completion boundary
 
-This PR records findings only. It does not fix convergence, qualify failover,
+This PR includes offline-tested parser and radio corrections. It does not qualify failover,
 claim cellular internet entitlement, or authorize new live network changes.
 Keep implementation and real-device validation outstanding until their evidence
 is published. No credentials, specimen identifiers or operator network addresses
