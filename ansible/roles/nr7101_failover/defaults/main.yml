@@ -43,6 +43,20 @@ nr7101_failover_known_hosts: "~/.ssh/known_hosts_nr7101"
 # option, so it must be a policy this role owns.
 nr7101_failover_policy: nr7101_lan
 
+# Delete every OTHER `policy` / `include` section in /etc/config/pbr.
+#
+# pbr compiles every section it finds, so a converge that owns only its own
+# policy is not a converge. Measured live on 2026-12-15 (conwrt#1212), with this
+# role's policy naming the STA leg:
+#   pbr.pbrprobe=policy  interface = the METERED cellular leg, src_addr @br-lan
+#   pbr.inc1=include     path /usr/share/nr7101-pbr/wwand-table.sh
+# which produced `iifname "br-lan" ... goto pbr_mark_0x030000 comment
+# "pbrprobe"` in the live pbr_prerouting chain and an `ip rule 29998 ...
+# lookup pbr_wwan0` — LAN traffic steered onto the paid line by configuration
+# the role could not see. Turning this off is only for a unit where something
+# else legitimately owns pbr sections.
+nr7101_failover_prune_foreign_pbr: true
+
 # Probe target: a public IP, never a name. A DNS failure must not look like a
 # dead uplink.
 nr7101_failover_probe_target: 1.1.1.1

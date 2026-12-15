@@ -111,6 +111,39 @@ config policy 'nr7101_lan'
 exactly "traffic arriving from the LAN bridge". `uplink_interface` must name the
 same leg, because pbr only accepts a policy interface that it knows as a uplink.
 
+### Owning only your own section is not owning pbr (conwrt#1212)
+
+pbr compiles **every** section in `/etc/config/pbr`, not just the one a role
+writes. So a converge that compares `pbr.config` and its own policy — and
+nothing else — can report `unchanged` on a unit whose live rules point
+somewhere else entirely. Measured on 192.168.1.1 on 2026-12-15, while this
+role's policy named the STA leg:
+
+```
+pbr.pbrprobe=policy     interface = the METERED cellular leg, src_addr @br-lan
+pbr.inc1=include        path /usr/share/nr7101-pbr/wwand-table.sh
+
+# live consequence:
+nft ... iifname "br-lan" counter ... goto pbr_mark_0x030000 comment "pbrprobe"
+ip rule 29998 ... lookup pbr_wwan0
+```
+
+LAN traffic was being steered onto the paid line by configuration the role did
+not know existed, and every converge was green.
+
+The policy task therefore enumerates `uci show pbr`, and after writing its own
+policy deletes every other section of type `policy` or `include`, then commits —
+one commit, one reload. What it deleted is printed as
+`pruned-foreign:<section>(<type>)` and the task reports `changed`, because the
+live rules those sections built are only removed by the reload behind a changed
+result. `nr7101_failover_prune_foreign_pbr: false` is the opt-out for a unit
+where something else legitimately writes pbr.
+
+The scope is those two types on purpose. `config` is the role's; pbr's other
+tables (`nftset`, and whatever a later pbr adds) are not something this role can
+judge, and deleting them would be guessing.
+
+
 ## The N3 guard
 
 The cellular leg is metered. Roadmap N3 makes it a hard gate that a paid uplink
@@ -215,6 +248,7 @@ eligible and would have passed `ifdown "wwan\r"`.
 | `already-installed` matched the substring test for a fresh install | every converge reported changed and re-ran the pbr reload | `test_pbr_install_is_not_changed_by_its_already_installed_branch` |
 | the unit's pty turned `raw` stdout into CRLF | `^own_path=2$` did not match `own_path=2\r\n`; a registered `wwan\r` would reach `ifdown` | `test_raw_output_from_the_unit_is_not_run_through_a_pty`, `test_verify_assertions_tolerate_a_stray_cr` |
 | the fail-closed backstop was re-installed and re-logged every tick | `ip route show table pbr_wwan` prints `... 42760 ` with a trailing space (BusyBox), so the `42760$` grep never matched | `test_a_backstop_with_busybox_trailing_space_is_not_reinstalled_every_tick` |
+| a converge owned only its own pbr policy, so foreign `policy`/`include` sections survived and kept steering LAN traffic | live `pbr.pbrprobe` (metered leg) + `pbr.inc1`; `goto pbr_mark_0x030000 comment "pbrprobe"`, `ip rule 29998 ... lookup pbr_wwan0`; converge still reported `unchanged` (conwrt#1212) | `test_foreign_policy_and_include_sections_are_deleted`, `test_the_owned_policy_is_never_pruned`, `test_prune_can_be_turned_off_by_the_operator`, `test_a_foreign_section_makes_a_converged_unit_change`, `test_prune_is_on_by_default` |
 
 ## Known limits
 

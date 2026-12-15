@@ -749,3 +749,246 @@ def test_verify_assertions_tolerate_a_stray_cr():
     body = read(VERIFY)
     assert "(?m)^own_path=([2-9]|[1-9][0-9])\\r?$" in body
     assert "=(\\\\d+)\\r?$" in body
+
+
+# --- conwrt#1212: a converge that only owns ITS section is not a converge ----
+#
+# Measured live 2026-12-15 on 192.168.1.1:
+#   pbr.pbrprobe=policy   (interface = the metered cellular leg, src_addr @br-lan)
+#   pbr.inc1=include      (path /usr/share/nr7101-pbr/wwand-table.sh)
+# which built, in the live fw4 ruleset,
+#   iifname "br-lan" counter ... goto pbr_mark_0x030000 comment "pbrprobe"
+# and `ip rule 29998 ... lookup pbr_wwan0`. LAN traffic was being steered to the
+# metered leg by sections the role did not know existed, on a unit whose own
+# policy named the STA leg. The task compared pbr.config scalars and its own
+# policy only, so both survived every converge and reported `unchanged`.
+#
+# The tests below EXECUTE the real task body (rendered with Jinja at run time)
+# against a uci stub with section semantics, so the deletion path is measured.
+
+POLICY = "nr7101_lan"
+
+STUB_UCI_SECTIONS = r"""#!/bin/sh
+[ "${1:-}" = "-q" ] && { QUIET=1; shift; } || QUIET=0
+cmd="${1:-}"; shift || true
+db="$UCI_DB"
+getv() { sed -n "s/^$1=//p" "$db" 2>/dev/null | tail -1; }
+put() {
+  { grep -v "^$1=" "$db" 2>/dev/null || true; } > "$db.t"
+  printf '%s=%s\n' "$1" "$2" >> "$db.t"
+  mv "$db.t" "$db"
+}
+case "$cmd" in
+  get)
+    v="$(getv "$1")"
+    [ -n "$v" ] || { [ "$QUIET" = 1 ] || echo "uci: Entry not found" >&2; exit 1; }
+    printf '%s\n' "$v" ;;
+  set)   k="${1%%=*}"; v="${1#*=}"; put "$k" "$v" ;;
+  add_list)
+    k="${1%%=*}"; v="${1#*=}"; old="$(getv "$k")"
+    put "$k" "${old:+$old }$v" ;;
+  del_list)
+    k="${1%%=*}"; v="${1#*=}"; old="$(getv "$k")"; new=""
+    for x in $old; do [ "$x" = "$v" ] || new="$new $x"; done
+    put "$k" "$(printf '%s' "$new" | sed 's/^ //')" ;;
+  delete)
+    sec="$1"
+    { grep -v "^$sec=" "$db" 2>/dev/null || true; } > "$db.t"
+    { grep -v "^$sec\\." "$db.t" 2>/dev/null || true; } > "$db.t2"
+    mv "$db.t2" "$db"; rm -f "$db.t"
+    printf '%s\n' "$sec" >> "$STUB/uci.deleted" ;;
+  commit) printf '%s\n' "$1" >> "$STUB/uci.commits" ;;
+  show)
+    if [ "${1:-}" = "pbr" ]; then grep '^pbr\.' "$db"; else cat "$db"; fi ;;
+  *) exit 1 ;;
+esac
+"""
+
+# The measured shape: our policy, a foreign policy on the metered leg, a foreign
+# include, and pbr.config as the role leaves it.
+FOREIGN_PBR = """\
+pbr.config=pbr
+pbr.config.enabled=1
+pbr.config.strict_enforcement=1
+pbr.config.resolver_set=none
+pbr.config.fw_mask=00ff0000
+pbr.config.uplink_interface=wwan
+pbr.config.supported_interface=wwan
+pbr.nr7101_lan=policy
+pbr.nr7101_lan.name=NR7101 LAN failover
+pbr.nr7101_lan.interface=wwan
+pbr.nr7101_lan.src_addr=@br-lan
+pbr.nr7101_lan.enabled=1
+pbr.pbrprobe=policy
+pbr.pbrprobe.name=pbrprobe
+pbr.pbrprobe.interface=wwan0
+pbr.pbrprobe.src_addr=@br-lan
+pbr.inc1=include
+pbr.inc1.path=/usr/share/nr7101-pbr/wwand-table.sh
+"""
+
+
+def _render_policy_task(*, prune: bool = True) -> dict:
+    """Render ONLY the pbr policy task, with the vars that task reads.
+
+    The whole role cannot be rendered without every default (package hashes,
+    leg lists); YAML parses the unrendered file fine because the Jinja sits
+    inside block scalars, so the task is located first and only its own fields
+    are rendered. Same harness the zone-guard suite uses.
+    """
+    import yaml
+    from jinja2 import Environment
+
+    env = Environment()
+
+    def _bool(v):
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on")
+        return bool(v)
+
+    env.filters["bool"] = _bool
+    vars_ = {
+        "nr7101_failover_policy": POLICY,
+        "nr7101_failover_lan_device": "br-lan",
+        "nr7101_failover_lan_legs": [{"name": "wwan", "metered": False}],
+        "nr7101_failover_prune_foreign_pbr": prune,
+        "nr7101_failover_state_file": "/var/run/nr7101-failover.state",
+    }
+    for task in yaml.safe_load(TASKS.read_text()):
+        if "Write the pbr policy" in (task.get("name") or ""):
+            return {
+                k: env.from_string(v).render(**vars_) if isinstance(v, str) else v
+                for k, v in task.items()
+            }
+    raise AssertionError("the pbr policy task is missing from main.yml")
+
+
+def _pbr_world(tmp_path, *, config: str = FOREIGN_PBR,
+               state: str | None = "active=wwan0\nmode=link\n") -> dict:
+    import os
+    import stat as _stat
+
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "uci").write_text(STUB_UCI_SECTIONS)
+    (stub / "uci").chmod((stub / "uci").stat().st_mode | _stat.S_IEXEC)
+    db = tmp_path / "uci.db"
+    db.write_text(config)
+    state_file = tmp_path / "nr7101-failover.state"
+    if state is not None:
+        state_file.write_text(state)
+    return {
+        "env": {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}",
+                "UCI_DB": str(db), "STUB": str(stub)},
+        "stub": stub, "db": db, "state": state_file,
+    }
+
+
+def _run_policy_task(h: dict, *, prune: bool = True):
+    shell = _render_policy_task(prune=prune)["ansible.builtin.raw"].replace(
+        "/var/run/nr7101-failover.state", str(h["state"]))
+    return subprocess.run(["sh", "-c", shell], env=h["env"],
+                          capture_output=True, text=True, timeout=60)
+
+
+def _pbr_sections(h: dict) -> dict:
+    """{section: type} as `uci show pbr` reports them."""
+    out = {}
+    for line in h["db"].read_text().splitlines():
+        key, _, val = line.partition("=")
+        if key.startswith("pbr.") and "." not in key[4:]:
+            out[key[4:]] = val
+    return out
+
+
+def _pbr_get(h: dict, key: str) -> str:
+    for line in h["db"].read_text().splitlines():
+        if line.startswith(key + "="):
+            return line.split("=", 1)[1]
+    return ""
+
+
+def test_foreign_policy_and_include_sections_are_deleted(tmp_path):
+    """Both are compiled by pbr into live rules; comparing our own scalars is
+    blind to them, which is why they survived every converge."""
+    h = _pbr_world(tmp_path)
+
+    res = _run_policy_task(h)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    sections = _pbr_sections(h)
+    assert "pbrprobe" not in sections, f"foreign policy survived: {sections}"
+    assert "inc1" not in sections, f"foreign include survived: {sections}"
+    assert sections.get(POLICY) == "policy", "the owned section was deleted"
+    assert "pruned-foreign:pbrprobe(policy)" in res.stdout, res.stdout
+    assert "pruned-foreign:inc1(include)" in res.stdout, res.stdout
+    # Committed, or the deletion stays in RAM until some later commit.
+    assert (h["stub"] / "uci.commits").read_text().split() == ["pbr"]
+
+
+def test_the_owned_policy_is_never_pruned(tmp_path):
+    h = _pbr_world(tmp_path)
+
+    res = _run_policy_task(h)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    deleted = (h["stub"] / "uci.deleted").read_text().split()
+    assert f"pbr.{POLICY}" not in deleted, deleted
+    assert _pbr_get(h, f"pbr.{POLICY}.interface") == "wwan"
+    assert _pbr_get(h, f"pbr.{POLICY}.src_addr") == "@br-lan"
+    assert _pbr_get(h, f"pbr.{POLICY}.name") == "NR7101 LAN failover"
+
+
+def test_prune_can_be_turned_off_by_the_operator(tmp_path):
+    """The escape hatch for a box where something else legitimately writes pbr."""
+    h = _pbr_world(tmp_path)
+
+    res = _run_policy_task(h, prune=False)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    sections = _pbr_sections(h)
+    assert sections.get("pbrprobe") == "policy", sections
+    assert sections.get("inc1") == "include", sections
+    assert "pruned-foreign" not in res.stdout, res.stdout
+    assert not (h["stub"] / "uci.deleted").exists()
+
+
+def test_a_foreign_section_makes_a_converged_unit_change(tmp_path):
+    """The scalar set already matches here, so a task that answered
+    `unchanged` would also skip the pbr reload — the only thing that removes the
+    live `goto pbr_mark_0x030000` rule the foreign policy built."""
+    h = _pbr_world(tmp_path)
+
+    res = _run_policy_task(h)
+
+    assert "unchanged" not in res.stdout, res.stdout
+    assert "written" in res.stdout, res.stdout
+    import jinja2
+    expr = _render_policy_task()["changed_when"]
+    changed = jinja2.Template("{{ " + expr + " }}").render(
+        failover_pbr={"stdout": res.stdout, "rc": res.returncode})
+    assert changed.strip().lower() == "true", (
+        f"changed_when={expr!r} said {changed!r} after two sections were "
+        f"deleted; stdout={res.stdout!r}"
+    )
+
+
+def test_a_clean_unit_reports_unchanged_and_commits_nothing(tmp_path):
+    clean = "\n".join(
+        line for line in FOREIGN_PBR.splitlines()
+        if not line.startswith(("pbr.pbrprobe", "pbr.inc1"))
+    ) + "\n"
+    h = _pbr_world(tmp_path, config=clean, state="active=wwan\nmode=net\n")
+
+    res = _run_policy_task(h)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "unchanged" in res.stdout, res.stdout
+    assert not (h["stub"] / "uci.commits").exists()
+    assert not (h["stub"] / "uci.deleted").exists()
+    assert h["state"].read_text() == "active=wwan\nmode=net\n"
+
+
+def test_prune_is_on_by_default():
+    """Leaving it off reproduces #1212 on the next converge."""
+    assert "nr7101_failover_prune_foreign_pbr: true" in read(DEFAULTS)

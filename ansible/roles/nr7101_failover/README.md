@@ -88,6 +88,12 @@ the reload and the read-back as one unit:
 - `--check-only` is the same check read-only — the role runs it again after the
   converge, so a green play means the **applied** zone matches the N3 policy.
 
+pbr itself is owned the same way, by section rather than by option: the policy
+task deletes every `policy`/`include` section that is not this role's
+(conwrt#1212, `nr7101_failover_prune_foreign_pbr`), because pbr compiles every
+section it finds and a converge that compares only its own scalars cannot see a
+policy someone left behind.
+
 Turning the guard off is an explicit operator decision and requires the N3
 metering work first. This is a fail-closed default, not a preference.
 

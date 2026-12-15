@@ -247,7 +247,25 @@
   changed_when: "'written' in failover_meter.stdout"
   failed_when: failover_meter.rc != 0
 
-- name: Write the pbr policy (idempotent)
+- name: Write the pbr policy and prune every section the role does not own
+  # conwrt#1212. pbr compiles EVERY section it finds, not just ours, so a
+  # converge that owns only `pbr.<policy>` is not a converge. Measured live
+  # 2026-12-15 on 192.168.1.1, while the role's own policy named the STA leg:
+  #
+  #   pbr.pbrprobe=policy   interface = the metered cellular leg, src_addr @br-lan
+  #   pbr.inc1=include      path /usr/share/nr7101-pbr/wwand-table.sh
+  #
+  # which built
+  #   iifname "br-lan" counter ... goto pbr_mark_0x030000 comment "pbrprobe"
+  # in fw4's pbr_prerouting chain, plus `ip rule 29998 ... lookup pbr_wwan0`.
+  # LAN traffic was being steered onto the paid leg by configuration the role
+  # did not know existed, and every earlier converge reported `unchanged`
+  # because the scalar comparison below cannot see a section it never reads.
+  #
+  # So after the owned policy is written, every other `policy` and `include`
+  # section is deleted and pbr is committed. The scope is deliberately those two
+  # types: `config` is ours, and pbr's other tables (a `nftset`, a `dns_policy` a
+  # later pbr version adds) are not something this role can judge.
   ansible.builtin.raw: |
     set -e
     policy='{{ nr7101_failover_policy }}'
@@ -258,6 +276,20 @@
       *" $active "*) ;;
       *) active="{{ nr7101_failover_lan_legs | map(attribute='name') | first }}" ;;
     esac
+    # Foreign sections, by TYPE. `uci show` is the only listing uci offers, and
+    # awk is used rather than a greedy sed so a value containing '=' (an include
+    # path with a query string) is not mangled. One `name=type` word per section:
+    # the type must be captured BEFORE the delete, because uci has no answer
+    # afterwards and it is what the task reports.
+    foreign=""
+    {% if nr7101_failover_prune_foreign_pbr | bool %}
+    foreign="$(uci -q show pbr 2>/dev/null \
+      | awk -F= -v keep="$policy" '
+          $1 ~ /^pbr\.[A-Za-z0-9_]+$/ && ($2 == "policy" || $2 == "include") {
+            name = substr($1, 5)
+            if (name != keep) printf "%s=%s\n", name, $2
+          }')"
+    {% endif %}
     # The 6th field is the section TYPE. It used to be written as `$policy`
     # (the section NAME), so `want` could never equal `have` — `uci get
     # pbr.<name>` answers `policy` — and every converge rewrote and committed
@@ -266,7 +298,10 @@
     #   have=[...|policy|wwan|@br-lan|...]
     want="1|1|none|00ff0000|$active|policy|$active|@$land|$eligible"
     have="$(uci -q get pbr.config.enabled || true)|$(uci -q get pbr.config.strict_enforcement || true)|$(uci -q get pbr.config.resolver_set || true)|$(uci -q get pbr.config.fw_mask || true)|$(uci -q get pbr.config.uplink_interface || true)|$(uci -q get "pbr.$policy" || true)|$(uci -q get "pbr.$policy.interface" || true)|$(uci -q get "pbr.$policy.src_addr" || true)|$(uci -q get pbr.config.supported_interface || true)"
-    if [ "$want" = "$have" ]; then echo "unchanged"; exit 0; fi
+    # A foreign section is a CHANGE even when every scalar already matches: the
+    # live rules it produced (`goto pbr_mark_0x030000`, `ip rule 29998`) are only
+    # removed by the pbr reload behind a changed result.
+    if [ "$want" = "$have" ] && [ -z "$foreign" ]; then echo "unchanged"; exit 0; fi
     uci set pbr.config=pbr
     uci set pbr.config.enabled='1'
     uci set pbr.config.strict_enforcement='1'
@@ -293,6 +328,15 @@
     uci set pbr."$policy".src_addr="@$land"
     uci set pbr."$policy".interface="$active"
     uci set pbr."$policy".enabled=1
+    # Delete BEFORE the commit: `uci commit pbr` applies the file as a whole, so
+    # the owned policy and the removals land in the same revision and the single
+    # reload below rebuilds from a file with no foreign section in it.
+    for _pair in $foreign; do
+      _sec="${_pair%%=*}"
+      _typ="${_pair#*=}"
+      uci -q delete "pbr.$_sec"
+      echo "pruned-foreign:$_sec($_typ)"
+    done
     uci commit pbr
     echo "written"
   register: failover_pbr
