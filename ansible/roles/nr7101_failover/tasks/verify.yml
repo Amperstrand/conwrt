@@ -69,7 +69,7 @@
 - name: Refuse to claim failover without two independently steerable legs
   ansible.builtin.assert:
     that:
-      - fo_counts.stdout is search('(?m)^own_path=([2-9]|[1-9][0-9])$')
+      - fo_counts.stdout is search('(?m)^own_path=([2-9]|[1-9][0-9])\r?$')
     fail_msg: |
       This gate needs at least TWO legs that can prove a path of their own —
       one to break, one to move to. Measured:
@@ -105,7 +105,7 @@
     that:
       - fo_legs.stdout is search('(?m)^selected=\S+')
       - fo_legs.stdout is search('(?m)^other=\S+')
-    fail_msg: "Could not identify a trusted leg and a distinct fallback from {{ fo_legs.stdout }}"
+    fail_msg: "Could not identify a trusted leg and a distinct fallback from {{ fo_legs.stdout | replace('\r', '') }}"
 
 - name: Read the per-leg forward counters before the fault
   ansible.builtin.raw: |
@@ -119,7 +119,7 @@
 
 - name: Take the trusted leg out of service
   ansible.builtin.raw: |
-    sel="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^selected=//p')"
+    sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
     ifdown "$sel"
     echo "downed=$sel"
   register: fo_down
@@ -127,7 +127,7 @@
 
 - name: Wait for the daemon to move to the fallback leg
   ansible.builtin.raw: |
-    other="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^other=//p')"
+    other="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^other=//p')"
     i=0
     while [ "$i" -lt 20 ]; do
       sel="$(/usr/bin/nr7101-failover --status | sed -n 's/^selected=//p' | head -1)"
@@ -164,7 +164,7 @@
   # (conwrt#1082) passes a uci check and blackholes the unit.
   ansible.builtin.raw: |
     policy='{{ nr7101_failover_policy }}'
-    other="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^other=//p')"
+    other="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^other=//p')"
     dev=""
     for leg in {{ nr7101_failover_lan_legs | map(attribute='name') | join(' ') }}; do
       [ "$leg" = "$other" ] && dev="$(ubus call network.interface.$leg status 2>/dev/null | jsonfilter -e '@.l3_device')"
@@ -232,10 +232,10 @@
             (fo_legs.stdout | regex_search('(?m)^other=(\\S+)', '\\1') | first))
           | map(attribute='device') | first) }}
     fo_before_n: >-
-      {{ fo_counters_before.stdout | regex_search('(?m)^before\\.' ~ fo_other_dev ~ '=(\\d+)$', '\\1')
+      {{ fo_counters_before.stdout | regex_search('(?m)^before\\.' ~ fo_other_dev ~ '=(\\d+)\r?$', '\\1')
          | first | default('0') | int }}
     fo_after_n: >-
-      {{ fo_counters_after.stdout | regex_search('(?m)^after\\.' ~ fo_other_dev ~ '=(\\d+)$', '\\1')
+      {{ fo_counters_after.stdout | regex_search('(?m)^after\\.' ~ fo_other_dev ~ '=(\\d+)\r?$', '\\1')
          | first | default('0') | int }}
   ansible.builtin.assert:
     that:
@@ -251,7 +251,7 @@
 
 - name: Restore the original leg
   ansible.builtin.raw: |
-    sel="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^selected=//p')"
+    sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
     ifup "$sel"
     echo "upped=$sel"
   register: fo_up
@@ -259,7 +259,7 @@
 
 - name: Wait for the daemon to move back
   ansible.builtin.raw: |
-    sel="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^selected=//p')"
+    sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
     i=0
     while [ "$i" -lt 40 ]; do
       now="$(/usr/bin/nr7101-failover --status | sed -n 's/^selected=//p' | head -1)"
@@ -277,7 +277,7 @@
   # The direction that CAN be closed end-to-end on this unit: the leg that has
   # internet must have it back, measured from the node through that device.
   ansible.builtin.raw: |
-    sel="$(echo '{{ fo_legs.stdout }}' | sed -n 's/^selected=//p')"
+    sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
     dev="$(ubus call network.interface.$sel status 2>/dev/null | jsonfilter -e '@.l3_device')"
     /usr/bin/nr7101-failover --status | grep -q '^mode=net$' || {
       echo "restored but mode is not net"; /usr/bin/nr7101-failover --status; exit 1; }

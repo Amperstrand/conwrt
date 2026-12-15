@@ -187,6 +187,13 @@ The role's own convergence is not evidence. On the node it asserts:
 It refuses to run with fewer than two **steerable** legs (up, and the kernel
 would egress out of them). One leg proves nothing.
 
+A converged run must also be idempotent: a second consecutive converge reports
+`changed=0`, and no task compares against a substring that a different branch
+also prints (`already-installed` contains `installed`). The playbook sets
+`ansible_ssh_use_tty: false` so the unit's pty cannot inject CR into `raw`
+stdout — a carriage return broke the both-directions gate on a unit that was
+eligible and would have passed `ifdown "wwan\r"`.
+
 ## Defects this work pinned
 
 | Defect | Evidence | Pinned by |
@@ -204,6 +211,9 @@ would egress out of them). One leg proves nothing.
 | an empty `pbr_<leg>` table fell through to `main` and leaked to the metered leg | `ip route get 1.1.1.1 mark 0x20000` -> `wwand0`; 35,306 marked packets; table empty | `test_empty_policy_table_is_failed_closed_instead_of_leaking_to_main` |
 | the fail-closed backstop arrived 6 s after the route it guards disappeared | `ifdown wwan`: table emptied at t=2 s, tick at t=8 s, LAN ping answered via `wwand0` | `test_the_backstop_is_installed_while_the_leg_is_still_healthy` |
 | the both-directions gate could not go green when the fallback had no entitlement | `wwand0` up, no first hop, `1.1.1.1` dropped at the carrier | `test_daemon_has_a_link_rung_and_gates_it_on_a_dead_policy_leg` |
+| a second converge on an already-converged unit rewrote and reloaded pbr | `want` carried the policy NAME where `uci get` returns the TYPE `policy`; measured `changed=3` on the unit 2026-12-15 | `test_pbr_policy_comparison_uses_the_section_TYPE_not_its_name` |
+| `already-installed` matched the substring test for a fresh install | every converge reported changed and re-ran the pbr reload | `test_pbr_install_is_not_changed_by_its_already_installed_branch` |
+| the unit's pty turned `raw` stdout into CRLF | `^own_path=2$` did not match `own_path=2\r\n`; a registered `wwan\r` would reach `ifdown` | `test_raw_output_from_the_unit_is_not_run_through_a_pty`, `test_verify_assertions_tolerate_a_stray_cr` |
 
 ## Known limits
 

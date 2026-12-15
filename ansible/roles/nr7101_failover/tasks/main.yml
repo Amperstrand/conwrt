@@ -97,7 +97,12 @@
       echo "installed-online"
     fi
   register: failover_pkg
-  changed_when: "'installed' in failover_pkg.stdout"
+  # NOT `'installed' in stdout`: the converged branch prints "already-installed",
+  # which contains the substring, so every run on a converged unit reported
+  # changed and re-ran the pbr reload behind it. Measured 2026-12-15: a second
+  # converge on an installed pbr reported changed=1 here. Match the two install
+  # lines whole.
+  changed_when: failover_pkg.stdout is search('(?m)^installed-(offline|online)$')
   failed_when: failover_pkg.rc != 0
 
 - name: Push the failover daemon, its init script and the zone guard
@@ -253,7 +258,13 @@
       *" $active "*) ;;
       *) active="{{ nr7101_failover_lan_legs | map(attribute='name') | first }}" ;;
     esac
-    want="1|1|none|00ff0000|$active|$policy|$active|@$land|$eligible"
+    # The 6th field is the section TYPE. It used to be written as `$policy`
+    # (the section NAME), so `want` could never equal `have` — `uci get
+    # pbr.<name>` answers `policy` — and every converge rewrote and committed
+    # pbr, then reloaded it. Measured 2026-12-15 on a converged unit:
+    #   want=[...|nr7101_lan|wwan|@br-lan|...]
+    #   have=[...|policy|wwan|@br-lan|...]
+    want="1|1|none|00ff0000|$active|policy|$active|@$land|$eligible"
     have="$(uci -q get pbr.config.enabled || true)|$(uci -q get pbr.config.strict_enforcement || true)|$(uci -q get pbr.config.resolver_set || true)|$(uci -q get pbr.config.fw_mask || true)|$(uci -q get pbr.config.uplink_interface || true)|$(uci -q get "pbr.$policy" || true)|$(uci -q get "pbr.$policy.interface" || true)|$(uci -q get "pbr.$policy.src_addr" || true)|$(uci -q get pbr.config.supported_interface || true)"
     if [ "$want" = "$have" ]; then echo "unchanged"; exit 0; fi
     uci set pbr.config=pbr

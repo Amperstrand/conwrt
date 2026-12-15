@@ -439,7 +439,7 @@ def test_two_path_gate_requires_own_egress_not_a_reach_count():
     body = read(VERIFY)
     assert "own_path=" in body
     assert "egress=own" in body
-    assert "search('(?m)^own_path=([2-9]|[1-9][0-9])$')" in body
+    assert "search('(?m)^own_path=([2-9]|[1-9][0-9])\\r?$')" in body
     assert "search('(?m)^reach=([2-9]|[1-9][0-9])$')" not in body, (
         "the reach count gate is the unsatisfiable one O2 identified"
     )
@@ -682,3 +682,70 @@ def test_radio_recovery_brings_up_the_logical_interface_not_just_the_vif():
     assert "network.wireless down" in tail and "network.wireless up" in tail, (
         "recovery must stay device-scoped (never bare `wifi`)"
     )
+
+
+# --- idempotence, measured on a converged unit (2026-12-15) -----------------
+#
+# A second converge on an already-converged unit reported changed=3: the pbr
+# install task, the pbr policy task, and the pbr reload behind it. Both were
+# comparison bugs, and both are invisible on a unit's first run — which is why
+# they survived every earlier pass.
+
+
+def test_pbr_install_is_not_changed_by_its_already_installed_branch():
+    """`'installed' in stdout` is also true for `already-installed`.
+
+    Measured 2026-12-15: a converge on a unit that already had pbr-1.2.2-r20
+    reported changed and reloaded pbr for nothing. The predicate must match the
+    two install lines whole.
+    """
+    body = read(TASKS)
+    task = body.split("Install pbr", 1)[1].split("- name:", 1)[0]
+    assert 'echo "already-installed"' in task
+    changed_when = [l for l in task.splitlines() if "changed_when" in l]
+    assert changed_when, "the pbr install task must declare changed_when"
+    cw = changed_when[0]
+    assert "already-installed" not in cw
+    # The two real install lines, anchored so neither substring can match.
+    assert "^installed-" in cw and "(offline|online)" in cw
+
+
+def test_pbr_policy_comparison_uses_the_section_TYPE_not_its_name():
+    """`uci get pbr.<name>` answers `policy`, not the section name.
+
+    The task's `want` string used to carry `$policy` in the section-type slot,
+    so want could never equal have on ANY unit: every run rewrote and committed
+    pbr and reloaded it. Measured on the unit 2026-12-15:
+        want=[1|1|none|00ff0000|wwan|nr7101_lan|wwan|@br-lan|wwan wwan0]
+        have=[1|1|none|00ff0000|wwan|policy|wwan|@br-lan|wwan wwan0]
+    """
+    body = read(TASKS)
+    task = body.split("Write the pbr policy", 1)[1].split("- name:", 1)[0]
+    want = [l for l in task.splitlines() if l.strip().startswith('want="')]
+    assert want, "the pbr policy task must build a want string"
+    assert "|policy|" in want[0], (
+        "the type slot must be the literal section type `policy`"
+    )
+    assert "|$policy|" not in want[0]
+    # And the have side must keep reading the section type from uci.
+    have = [l for l in task.splitlines() if l.strip().startswith('have="')]
+    assert have and 'uci -q get "pbr.$policy"' in have[0]
+
+
+def test_raw_output_from_the_unit_is_not_run_through_a_pty():
+    """Ansible allocates a pty for `raw` by default (-tt).
+
+    On this unit the pty translates every LF to CRLF: measured stdout was
+    `a\\r\\nb\\r\\n` for `printf "a\\nb\\n"`. That broke the both-directions gate
+    (`own_path=2` present, `^own_path=2$` did not match) and would hand
+    `ifdown` a value with a trailing CR. No tty, no CRLF.
+    """
+    body = read(PLAYBOOK)
+    assert "ansible_ssh_use_tty: false" in body
+
+
+def test_verify_assertions_tolerate_a_stray_cr():
+    """Defence in depth: a CR must not turn a green gate red (or vice versa)."""
+    body = read(VERIFY)
+    assert "(?m)^own_path=([2-9]|[1-9][0-9])\\r?$" in body
+    assert "=(\\\\d+)\\r?$" in body
