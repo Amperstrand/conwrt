@@ -23,6 +23,7 @@ document for every name would let the guard "find" the parent rule while
 reading the child — which is exactly the bug, tested by accident.
 """
 import json
+import pytest
 import os
 import pathlib
 import stat
@@ -171,3 +172,30 @@ def test_no_extra_mutation_on_the_parent_dispatch_path(tmp_path):
     assert h["db"].read_bytes() == before
     assert not (h["stub"] / "uci.commits").exists()
     assert _fw4_calls(h) == []
+
+
+@pytest.mark.parametrize('fault', ['unreadable', 'empty', 'negated', 'named-set'])
+def test_parent_errors_cannot_hide_behind_valid_child(tmp_path, fault):
+    h = _fw4_eq_world(tmp_path, committed='wan wan6 wwan', devices=['wan', 'phy0-sta0'])
+    child = _parent_dispatch_rule(['wan', 'phy0-sta0'])
+    child['rule']['chain'] = 'srcnat_wan'
+    (h['stub'] / 'chain.srcnat_wan.json').write_text(_chain_doc('srcnat_wan', [child]))
+    p = h['stub'] / 'chain.srcnat.json'
+    if fault == 'unreadable':
+        p.unlink()
+    elif fault == 'empty':
+        p.write_text('')
+    else:
+        rule = _parent_dispatch_rule(['wwand0'])
+        match = rule['rule']['expr'][0]['match']
+        if fault == 'negated':
+            match['op'] = '!='
+        else:
+            match['right'] = '@metered'
+        p.write_text(_chain_doc('srcnat', [rule]))
+    result = _run(h, *ADD, '--check-only')
+    assert result.returncode != 0, result.stdout
+    assert 'applied=ok' not in result.stdout
+    assert _mutations(h) == []
+    assert _fw4_calls(h) == []
+

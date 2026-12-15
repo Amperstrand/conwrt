@@ -112,6 +112,12 @@ case "$*" in
       echo "nft: unrecognized option '-j'" >&2; exit 1
     fi
     for chain; do :; done
+    # These legacy fixtures put membership in the child. Model an existing,
+    # readable parent with no dispatch, not a failed nft read.
+    case "$chain" in srcnat|forward)
+      printf '{"nftables":[{"chain":{"family":"inet","table":"fw4","name":"%s"}}]}\n' "$chain"
+      exit 0 ;;
+    esac
     [ -f "$STUB/live.chains" ] || exit 1
     grep -qx "$chain" "$STUB/live.chains" || exit 1
     cat "$STUB/live.chain.json" ;;

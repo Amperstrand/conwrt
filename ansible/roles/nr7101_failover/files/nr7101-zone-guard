@@ -262,23 +262,28 @@ applied_devices() {
 	# The child is a bare masquerade and matches no device, so a child-only read
 	# reports `missing:...` on a perfectly healthy unit (measured 2026-12-15).
 	# Ask the parent chain for devices on its jump-to-<zone> rule and union them.
-	_parent="$(applied_devices_in_parent "$_chain")" && [ -n "$_parent" ] && \
-		_out="$(printf '%s\n%s\n' "$_out" "$_parent" | sed '/^$/d' | sort -u)"
+	_parent="$(applied_devices_in_parent "$_chain")" || return 1
+	_out="$(printf '%s\n%s\n' "$_out" "$_parent" | sed '/^$/d' | sort -u)"
 	printf '%s\n' "$_out"
 }
 
 # Devices matched on rules that jump INTO the zone chain, read from the parent
-# chain (`srcnat`, `forward`, ...). Empty output is normal: a zone chain with no
-# parent dispatch is read from the child alone.
+# chain matching the selected child. A successfully read empty dispatch is
+# valid; an unreadable or unsupported parent is never evidence of isolation.
 applied_devices_in_parent() {
 	_target="$1"
-	for _pc in srcnat forward; do
-		_pj="$(chain_json "$_pc")" || continue
-		[ -n "$_pj" ] || continue
-		_pr="$(printf '%s' "$_pj" | awk -v jump_target="$_target" "$AWK_DEVICES")" || continue
-		printf '%s\n' "$_pr" | sed '/^$/d'
-	done | sort -u
-	return 0
+	case "$_target" in
+		srcnat_*) _pc=srcnat ;;
+		forward_*) _pc=forward ;;
+		*) return 1 ;;
+	esac
+	_pj="$(chain_json "$_pc")" || return 1
+	[ -n "$_pj" ] || return 1
+	_pr="$(printf '%s' "$_pj" | awk -v jump_target="$_target" "$AWK_DEVICES")" || {
+		printf 'unsupported-parent:%s %s\n' "$_pc" "$_pr" >&2
+		return 1
+	}
+	printf '%s\n' "$_pr" | sed '/^$/d' | sort -u
 }
 
 # Returns 0 when the live ruleset matches the desired membership; prints one
