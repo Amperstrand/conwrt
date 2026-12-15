@@ -56,3 +56,36 @@ Branch `pr/nr7101-failover-1211-1212`, cut from origin/master (0deb3438) in
   splitter; the pre-existing parse test catches it. Two comments rewritten.
 - Not done, by instruction: no playbook run against 192.168.1.1, no merge.
   No wireless key was read, written, printed or committed; no bare `wifi`.
+
+---
+
+## 2026-12-15 (cont.) — conwrt#1214 (the live chain outlived the uci prune)
+
+Branch `pr/nr7101-failover-1211-1212`, extended from `9e0a5490`.
+
+- Measured on the unit before this pass: `uci show pbr` held only the role's
+  config + policy, while `nft list chain inet fw4 pbr_prerouting` still carried
+  `... goto pbr_mark_0x030000 comment "pbrprobe"`. Causes: fw4 re-applies the
+  inlined `/usr/share/nftables.d/ruleset-post/30-pbr.nft`, and pbr in boot mode
+  (no uplink up) never regenerates `/var/run/pbr.nft`. Filed conwrt#1214.
+- (1) prune scope inverted: delete every section except `config` (by NAME — its
+  uci type is `pbr`) and the owned policy, anonymous and unmodelled types
+  included. `pbr.@pbrprobe[0]=pbrprobe` is the measured shape.
+- (2) new `files/nr7101-pbr-ruleset --check`, run unconditionally after the pbr
+  reload and again before the both-directions gate: reads the LIVE chain,
+  extracts `comment "<name>"`, fails on any non-owned name, fails closed with the
+  nft exit status. Both directions tested (RED on the measured chain, GREEN on
+  an owned-only chain).
+- (3) `nr7101_failover_flush_stale_ruleset` (default false): backup
+  `/etc/nr7101-failover/nft-snapshot-<epoch>.bak`, awk-delete only foreign-comment
+  lines (others byte-identical), `firewall reload`, settle, re-read, print
+  `stale-rules:retracted(...)` + `snapshot-backup:<path>`, fail on survival;
+  `stale-rules:no-snapshot` + fail when there is no snapshot.
+- Tests written first; the first red per item is in REPORT.md. One harness bug
+  found this way: the uci stub's `delete` used a regex `grep -v "^$sec="`, which
+  reads `[0]` as a bracket expression, so the anonymous case looked undeletable.
+  Real uci matches literally; the stub now uses `grep -F`.
+- GREEN: 143 passed (daemon 33, role 80, zone-guard 30). `--syntax-check` clean,
+  `sh -n` and `shellcheck -s sh` clean on the new program.
+- Not done, by instruction: no playbook run, no unit contact, no merge. No
+  wireless key read/written/printed/committed; no bare `wifi`.
