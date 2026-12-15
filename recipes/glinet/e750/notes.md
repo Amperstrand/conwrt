@@ -115,3 +115,18 @@ Identity, partition table, radio state and serial behaviour were read from a
 live unit over SSH (`/tmp/sysinfo/*`, `/proc/mtd`, `/proc/consoles`,
 `/etc/inittab`, `iw dev`, `dmesg`) plus closed-loop serial marker tests. Nothing
 here is copied from a datasheet or inferred from a version number.
+
+## eSIM provisioning — not demonstrated on this model
+
+Species-level facts only. The cellular modem is a `Quectel EM060K-GL` with
+cellular data historically proven; a later capture records the removable
+eUICC as **blank** (`9eSIM`). The `felixfelix-bot/e750-repair` repository
+contains **no `lpac`**, no APDU read, no profile list, and no install.
+
+So on this model none of the following is known until measured on the unit:
+the AT APDU port, the eUICC slot numbering and any physical↔logical slot
+mapping, whether an `lpac` build for `mips_24kc` loads at all, and the
+`ISD-R` AID read. Do not copy the NR7101's port names, slot numbers or reset
+doors onto this unit — see [docs/ESIM-GATE-ORDER.md](../../../docs/ESIM-GATE-ORDER.md)
+for the order those values must be established in, and for the gates that
+must pass before any paid attempt.

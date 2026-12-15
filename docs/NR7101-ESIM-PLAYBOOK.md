@@ -5,6 +5,12 @@
 > [NR7101-SIM-MODES.md](NR7101-SIM-MODES.md). That guide owns the UCI plans,
 > the phone pairing/permissions and the recovery steps; this playbook is the
 > eSIM download/enable deep dive.
+>
+> **Provisioning order, and what transfers to another modem:**
+> [ESIM-GATE-ORDER.md](ESIM-GATE-ORDER.md) states the gate order as a
+> contract pinned against `tools/nadanada/nr7101-esim-gates.sh`, and names
+> what a second model (for example the GL-E750) must establish before any
+> paid attempt.
 
 **The pitch:** provision a current OpenWrt image on the Zyxel NR7101, then buy
 and provision eSIM profiles (nadanada $0.99, silent.link) onto a physical **9eSIM
