@@ -401,3 +401,154 @@ real break during development), `sh -n` on both shipped scripts (clean).
   not measured in this pass.
 - The stale marker is a reporting fix. It does not make the selection correct;
   it stops `--status` from claiming two active legs at once.
+
+---
+
+# Third pass — conwrt#1214 (the live chain, not the config)
+
+Branch `pr/nr7101-failover-1211-1212`, extended from `9e0a5490`. PR
+https://github.com/Amperstrand/conwrt/pull/1213 → `Amperstrand/conwrt:master`.
+Code and tests only: the playbook was not run, the unit was not contacted, and
+the wireless PSK was not read, written, printed or committed.
+
+## What was measured on the live unit before this pass
+
+`uci show pbr` after the #1212 prune held only `config pbr 'config'` and
+`config policy 'nr7101_lan'` — correct. The live chain did not:
+
+```
+nft list chain inet fw4 pbr_prerouting
+  iifname "br-lan" ... goto pbr_mark_0x020000 comment "NR7101 LAN failover"
+  iifname "br-lan" ... goto pbr_mark_0x030000 comment "pbrprobe"
+```
+
+Root causes: (1) `/usr/share/nftables.d/ruleset-post/30-pbr.nft` holds the pbr
+rules inlined rather than including `/var/run/pbr.nft`, and fw4 re-applies that
+snapshot on every reload; (2) with no uplink up pbr refuses to rebuild
+(`WARNING: Uplink/WAN interface is still down, going back to boot mode.`), so
+`/var/run/pbr.nft` does not exist and neither `pbr reload` nor
+`firewall reload` alone retracts the rule. Filed as conwrt#1214.
+
+## Commits
+
+| SHA | Subject |
+|---|---|
+| `adf269dd` | fix(nr7101_failover): prune every non-config pbr section, anonymous included |
+| `f94c9993` | feat(nr7101_failover): gate the converge on the LIVE pbr chain, not on uci |
+| `0c509487` | feat(nr7101_failover): opt-in retraction of stale rules from the pbr snapshot |
+
+## First failing assertion per item (tests were written first)
+
+Each item's test was added and run before the code changed. The first assertion
+to fail, verbatim:
+
+**1. Prune coverage** — `test_anonymous_and_other_non_config_sections_are_pruned`
+
+```
+assert "@pbrprobe[0]" not in sections
+E  AssertionError: anonymous policy survived:
+   {'config': 'pbr', 'nr7101_lan': 'policy', '@pbrprobe[0]': 'pbrprobe',
+    '@dns_policy[0]': 'dns_policy', '@nftset[0]': 'nftset'}
+```
+
+The listing awk found the sections (the `pruned-foreign:` lines printed), but
+the uci **stub** could not delete them: `grep -v "^$sec="` reads `[0]` as a
+bracket expression. Real uci matches the section identifier literally, so the
+stub was wrong, not the task; its `delete` now uses `grep -F`. Recorded here
+because a stub that cannot express the measured shape is a false green.
+
+**2. Live-ruleset gate** — `test_live_chain_gate_goes_red_on_a_foreign_policy_comment`
+
+```
+AssertionError: the live-ruleset gate is missing: a uci assertion is not
+evidence (conwrt#1214)
+E  assert False
+E   +  where False = is_file()
+E   +    where is_file = PosixPath('.../files/nr7101-pbr-ruleset').is_file
+```
+
+Then, once the program existed, the wiring assertion failed next:
+
+```
+assert "nr7101-pbr-ruleset --check" in body
+E  AssertionError: the converge does not run the live-chain gate
+```
+
+**3. Opt-in retraction** — `test_flush_retracts_only_the_foreign_rule_and_emits_the_backup`
+
+```
+AssertionError: stale-rules:survived(pbrprobe)
+  snapshot-backup:/tmp/.../backups/nft-snapshot-1797335707.bak
+  FAIL:the foreign comments are still live after the snapshot edit and a
+  firewall reload
+assert 1 == 0
+```
+
+That one is the interesting red: it proved the awk edit had landed (the backup
+existed, the snapshot was rewritten) while the reload stub still re-applied a
+**copy** of the old snapshot it kept under a second path. The stub modelled
+"fw4 re-applies something else" faithfully enough to catch the test harness
+diverging from the code path under test; the stub now re-applies the snapshot
+the program actually edited.
+
+Missing-snapshot direction, first run:
+
+```
+AssertionError: stale-rules:no-snapshot(/tmp/.../30-pbr.nft)
+  FAIL:foreign comments are live (pbrprobe) but there is no generated snapshot
+assert 1 == 0
+```
+(exit 1 is correct there; the test asserts it. It went red first on the same
+file-missing path as item 2's program, which is the expected first failure.)
+
+## What is now proven, and how
+
+- **Prune** (`adf269dd`): the real task body, rendered with Jinja and executed
+  against the section-semantics uci stub. Deletes `pbr.@pbrprobe[0]`,
+  `pbr.@dns_policy[0]`, `pbr.@nftset[0]` and named foreign `policy`/`include`
+  sections, reports each as `pruned-foreign:<sec>(<type>)`, keeps `config`
+  (matched by NAME — uci reports its type as `pbr`) and the owned policy, and
+  forces `changed` so the reload behind it runs.
+- **Gate** (`f94c9993`): `/usr/sbin/nr7101-pbr-ruleset --check` executed against
+  an nft stub. RED on `tests/fixtures/nr7101/pbr_prerouting.foreign.txt` (the
+  measured chain), naming `pbrprobe` and the snapshot path; GREEN on
+  `...owned.txt`; RED with the nft exit status on an unreadable chain. Both
+  directions, so the gate can go red — the point of the item.
+- **Retraction** (`0c509487`): `--flush-stale` on a temp copy of
+  `tests/fixtures/nr7101/30-pbr.nft` (one owned, one foreign rule). Asserts the
+  owned line is byte-identical, exactly one line disappeared, the backup equals
+  the pre-edit snapshot, `stale-rules:retracted(pbrprobe)` and
+  `snapshot-backup:` printed, fw4 reloaded exactly once, and the re-read chain
+  clean. Missing snapshot: non-zero, `stale-rules:no-snapshot`, no reload
+  attempted, snapshot untouched. Clean chain: no rewrite, no reload, no backup.
+
+## Test tail
+
+```
+$ python3 -m pytest tests/test_nr7101_failover_daemon.py \
+    tests/test_nr7101_failover_role.py \
+    tests/test_nr7101_failover_zone_guard.py -q
+........................................................................ [ 50%]
+.......................................................................  [100%]
+143 passed in 10.31s
+```
+
+Per file: daemon 33, role 80, zone-guard 30. Also clean:
+`ansible-playbook ... --syntax-check`, `sh -n` and `shellcheck -s sh` on
+`nr7101-pbr-ruleset`.
+
+## Limits of this evidence
+
+- The gate reads a **stub** chain. It proves the parsing, the ownership rule and
+  both exit directions, not that a real `nft list chain` renders a comment the
+  way the fixture does. `nft` writes `comment "..."` with no escaping for the
+  names this role uses; a name containing a quote would be cut by the extractor
+  and would FAIL the gate, which is the safe direction.
+- The retraction is proven against a snapshot **copy**. `/etc/init.d/firewall
+  reload` is a stub that re-applies the snapshot; whether a real fw4 does exactly
+  that on this OpenWrt build is the mechanism #1214 recorded from the live unit,
+  not something this pass re-measured.
+- `--flush-stale` edits a generated file. Nothing here proves pbr will not
+  rewrite it again on the next netifd event — it will, which is why the flag is
+  opt-in and the gate runs regardless.
+- Not done, by instruction: no converge, no unit contact, no merge.
