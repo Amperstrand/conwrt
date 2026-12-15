@@ -15,21 +15,30 @@ on disk is therefore not substantiated by that worktree.
 
 ## Reported defects requiring reproduction and fixes
 
-### Firewall4 dispatch-chain membership
+### Firewall4 dispatch-chain membership — FIXED
 
-The report describes a false `FAIL:applied-mismatch`: the guard expects an
-interface match inside `srcnat_wan`, but firewall4 can place it in the parent
-chain that dispatches to `srcnat_wan`. The child then contains only an IPv4
-masquerade rule. A child-only parser can reject valid applied membership.
+**Status: fixed in `99989d88`**, tests `tests/test_nr7101_zone_guard_parent_dispatch.py`.
 
-Acceptance criteria:
+Measured on the bench unit (OpenWrt 25.12.4, firewall4) on 2026-12-15, the
+shape is exactly as reported:
 
-- Reproduce the reported parent-dispatch/child-masquerade shape in a regression
-  fixture and demonstrate failure against the current guard.
-- Account for every interface in an anonymous interface set, not just its first
-  member; do not infer membership from a bare masquerade rule.
-- Retain negative cases for absent devices, wrong zones and unrelated chains.
-- Validate the fix against the real applied firewall4 ruleset and re-run converge.
+    chain srcnat { oifname { "wan", "phy0-sta0" } jump srcnat_wan ... }
+    chain srcnat_wan { meta nfproto ipv4 masquerade ... }
+
+The child matches no device at all, so `zone_chain` returning `srcnat_wan` and
+reading only that chain produced `missing:wwan -> phy0-sta0 not in srcnat_wan`
+for a unit whose forwarding was correct.
+
+The guard now also asks the parent chains (`srcnat`, `forward`) for devices on
+rules whose jump target is the zone chain and unions them. The awk program
+gains a `jump_target` filter, so the parent read counts only the rule that
+actually dispatches into this zone. A leg genuinely absent is still `missing`;
+a dropped leg still present is still a `leak`; a bare child masquerade with no
+parent dispatch is still a failure.
+
+**Not yet done:** converge has not been re-run against the live unit since the
+fix (no uplink at the time of the change). The fix is validated against the
+reproduced ruleset shape only.
 
 ### Radio recovery leaves the logical interface down
 
