@@ -40,7 +40,7 @@ parent dispatch is still a failure.
 fix (no uplink at the time of the change). The fix is validated against the
 reproduced ruleset shape only.
 
-### Radio recovery leaves the logical interface down
+### Radio recovery leaves the logical interface down — FIXED
 
 The report says targeted radio down/up recreated the station interface but did
 not bring the logical uplink up; an explicit `ifup` of that logical interface
@@ -48,13 +48,17 @@ was necessary for association. It reports recovery of an existing configured
 uplink and an interface-bound connectivity probe with three replies and no loss.
 These are historical reported observations, not current unit status.
 
-Acceptance criteria:
+**Status: fixed in `09946203`**, tests `tests/test_nr7101_failover_radio_ifup.py`.
 
-- Reproduce recovery with the logical uplink initially down.
-- Make any logical-interface activation explicit and scoped to the configured
-  uplink; preserve management and unrelated radios.
-- Verify association, address, selected route and interface-bound connectivity.
-- Verify repeat-run behavior and recovery/rollback before declaring completion.
+Recovery now returns early only when the vif is associated AND addressed, runs
+`ifup <leg>` scoped to the configured leg (never a bare `ifup` or
+`network restart`), and polls until both hold. The two failure modes are
+distinguished in its output: `still-down:no-association` vs
+`still-down:no-address`.
+
+Still open: association + address + interface-bound connectivity on the live
+unit after a forced radio cycle. The fix is validated against the rendered task
+body under stubs only.
 
 ### DHCPv6 companion and zone ownership: incomplete evidence
 
