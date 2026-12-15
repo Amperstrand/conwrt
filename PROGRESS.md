@@ -29,3 +29,30 @@
   92 passed (guard 27, role 45, daemon 20); shellcheck+sh -n clean.
   Rebased onto sibling 3843780f; pushed 8d158f32 to fork/pr/nr7101-failover.
   Open: forward-path packet proof, conntrack/offload, target nft -j capture.
+
+---
+
+## 2026-12-15 — conwrt#1212 (foreign pbr sections) + conwrt#1211 (stale state)
+
+Branch `pr/nr7101-failover-1211-1212`, cut from origin/master (0deb3438) in
+`/home/c08r4d0r/worktrees/nr7101-failover-1211-1212`.
+
+- Read this suite first and reused its two harnesses: the stub `uci`/`ubus`/
+  `ping`/`ip` world for the daemon, and render-one-task-with-Jinja for role
+  tasks (the zone-guard suite's approach). No new harness invented.
+- Tests written FIRST; observed RED (7 failures) with the measured shapes
+  before any code changed. See REPORT.md for which assertion failed first.
+- #1212: the policy task now enumerates `uci show pbr` and deletes every
+  section of type `policy`/`include` that is not `nr7101_failover_policy`,
+  before the single commit. `nr7101_failover_prune_foreign_pbr: true` guards it.
+  Each deletion prints `pruned-foreign:<sec>(<type>)`; a foreign section forces
+  `changed` so the pbr reload behind it runs.
+- #1211: `--status` compares the state file's `active` to the live policy and
+  prints `state=stale(active=X, live=Y)` / `mode=stale` when they differ. The
+  converge deletes the state file when it moves the interface (`state-cleared`).
+- GREEN: 133 passed (daemon 33, role 70, zone-guard 30). `--syntax-check` clean,
+  `sh -n` clean.
+- Trap: an apostrophe inside a `raw` shell comment breaks Ansible's argument
+  splitter; the pre-existing parse test catches it. Two comments rewritten.
+- Not done, by instruction: no playbook run against 192.168.1.1, no merge.
+  No wireless key was read, written, printed or committed; no bare `wifi`.

@@ -229,3 +229,175 @@ shape — a reload that returns 0 and changes nothing).
    from this fw4 release is attached, so whether that release ever emits a
    brace-set (the D3 shape) is still unknown from evidence.
 8. Merge stays with the operator. No approval was requested and none was given.
+
+
+---
+
+# 2026-12-15 — conwrt#1212 (foreign pbr sections) and conwrt#1211 (stale state)
+
+Branch: `pr/nr7101-failover-1211-1212` · Base: `origin/master` 0deb3438
+Worktree: `/home/c08r4d0r/worktrees/nr7101-failover-1211-1212`
+Status: **offline work complete; NOT run against a unit, NOT merged.**
+
+No router was contacted. No wireless key was read, written, printed or
+committed; no `wifi` command appears anywhere.
+
+## Commits
+
+| SHA | Subject |
+|---|---|
+| `f6227fc118f5a0b1543391833535ccc082e121f0` | fix(nr7101_failover): prune foreign pbr policy/include sections on converge |
+| `ec81b517eced39ea5e96b1416ad19d832e26b77c` | fix(nr7101_failover): report a disagreeing state file as stale, not as the selection |
+
+## TDD: what failed first
+
+Tests were added to the two existing files rather than a new one, so the
+mandated command exercises them. The RED run was taken before any
+implementation:
+
+```
+$ python3 -m pytest tests/test_nr7101_failover_daemon.py \
+    tests/test_nr7101_failover_role.py tests/test_nr7101_failover_zone_guard.py -q
+...
+7 failed, 126 passed in 10.41s
+```
+
+The FIRST assertion to fail — and the one that reproduces #1212 exactly — is
+`test_foreign_policy_and_include_sections_are_deleted`:
+
+```
+E  AssertionError: foreign policy survived:
+E    {'config': 'pbr', 'nr7101_lan': 'policy', 'pbrprobe': 'policy', 'inc1': 'include'}
+E  assert 'pbrprobe' not in {...}
+```
+
+The #1211 half failed with the live shape too:
+
+```
+E  AssertionError: the state file names a leg the policy does not: it must be
+E    reported as stale, never printed as the active leg. Got:
+E      selected=wwan
+E      state=active=wwan0 mode=link
+E      mode=link
+```
+
+and the role half:
+
+```
+E  AssertionError: the converge moved the policy leg and left a state file
+E    naming the old one; --status then reports two different active legs
+```
+
+Seven red: 5 for #1212 (delete, keep-own, opt-out, changed_when, default) and
+3 for #1211 — note the overlap count because `test_an_interface_that_does_not_move_keeps_the_state_file`
+was green by accident (nothing deleted the file yet), which is what a negative
+control should do.
+
+## #1212 — a converge that owns only its section is not a converge
+
+`ansible/roles/nr7101_failover/tasks/main.yml`, policy task:
+
+- before: compared nine `pbr.config` scalars plus `pbr.<policy>` and stopped;
+  any other section was invisible, so the task reported `unchanged` on a unit
+  whose live rules pointed at the metered leg;
+- now: `uci show pbr` is enumerated, and every section of type `policy` or
+  `include` whose name is not `nr7101_failover_policy` is queued for deletion.
+  The type is read **before** the delete (uci cannot answer afterwards) and the
+  name/type pair is carried as one word `name=type`, so word splitting is safe;
+- deletions run **before** `uci commit pbr`, so the owned policy and the
+  removals land in one revision and the single reload behind the task rebuilds
+  from a file with no foreign section in it;
+- each removal prints `pruned-foreign:<section>(<type>)` — the task output says
+  what it deleted;
+- a foreign section forces a `changed` result (`[ -z "$foreign" ]` in the
+  unchanged gate), because the live `goto pbr_mark_0x030000` /
+  `ip rule 29998` those sections produced only disappear on the reload behind a
+  changed result;
+- `nr7101_failover_prune_foreign_pbr` (default **true**) guards the whole block,
+  so an operator can turn it off. With it off the task prints nothing about
+  foreign sections and deletes nothing.
+
+Scope is those two types on purpose: `config` is the role's, and pbr's other
+tables (`nftset`, whatever a later release adds) are not something this role can
+judge — deleting them would be guessing.
+
+Tests (in `tests/test_nr7101_failover_role.py`, executing the real rendered task
+against a section-aware uci stub):
+
+- `test_foreign_policy_and_include_sections_are_deleted` — the measured shape
+  (foreign `policy` + foreign `include`), asserts both are gone, the owned one
+  survives, both `pruned-foreign:` lines appear and exactly one `commit pbr`;
+- `test_the_owned_policy_is_never_pruned` — `pbr.nr7101_lan` not in the delete
+  list and its `interface`/`src_addr`/`name` intact;
+- `test_prune_can_be_turned_off_by_the_operator` — opt-out leaves both sections,
+  prints nothing, deletes nothing;
+- `test_a_foreign_section_makes_a_converged_unit_change` — `unchanged` absent,
+  and the task's own `changed_when` evaluated over the real stdout is true;
+- `test_a_clean_unit_reports_unchanged_and_commits_nothing` — idempotence holds
+  and nothing is committed;
+- `test_prune_is_on_by_default`.
+
+## #1211 — the state file is memory, not truth
+
+`files/nr7101-failover`, `status()`:
+
+- the file's `active` is compared with `current()` (the live policy value);
+- agree → printed exactly as before (`state=active=wwan mode=net`), so the
+  marker means something;
+- differ → `state=stale(active=<file>, live=<policy>)` and `mode=stale`. The
+  file's leg is never printed as the active leg and its mode is never printed
+  as if it described the node;
+- no policy leg at all → also stale (`live=none`), because a policy with no
+  interface does not agree with any record.
+
+`tasks/main.yml`, policy task: `was` captures the interface **before** the
+eligible-set correction, and if it differs from the value being written the
+state file is removed and `state-cleared` is printed. The next daemon tick is
+then authoritative; until it happens `--status` says `mode=unknown` instead of
+naming a leg nobody selected.
+
+Tests:
+
+- `test_status_reports_a_disagreeing_state_file_as_stale` (daemon suite) — pins
+  the measured disagreement and additionally forbids any `state=active=` line
+  and any `mode=link` line in that output;
+- `test_status_prints_the_state_file_when_it_agrees_with_the_selection` — the
+  agree case, including `"stale" not in out`;
+- `test_status_calls_the_state_stale_when_the_policy_names_no_leg`;
+- `test_rewriting_the_policy_interface_drops_the_stale_state_file`;
+- `test_an_interface_that_does_not_move_keeps_the_state_file`.
+
+## Docs
+
+Same commits as the code:
+
+- `ansible/roles/nr7101_failover/README.md` — stale-state paragraph under
+  Verification, and the section-level pbr ownership note under the N3 guard;
+- `docs/nr7101/FAILOVER-PBR.md` — new "Owning only your own section is not
+  owning pbr" and "The state file is memory, not truth" sections, both with the
+  measured output, plus two rows in the defects table.
+
+## Verification
+
+```
+$ python3 -m pytest tests/test_nr7101_failover_daemon.py \
+    tests/test_nr7101_failover_role.py tests/test_nr7101_failover_zone_guard.py -q
+133 passed in 9.73s
+```
+
+Per file: daemon 33, role 70, zone-guard 30.
+
+Also run: `ansible-playbook -i ansible/inventory/nr7101.yml
+ansible/playbooks/nr7101-failover.yml --syntax-check` (clean — this caught a
+real break during development), `sh -n` on both shipped scripts (clean).
+
+## Limits of this evidence
+
+- The prune is proven against a uci **stub**, not a real `uci`. The stub models
+  section semantics (`get pbr.<sec>` → type, `delete` drops the section and its
+  options, `show` lists sections); a real unit could differ in quoting.
+- No `pbr reload` was observed to remove a live `goto pbr_mark_0x030000` rule.
+  That is the mechanism the code relies on, and it is argued from pbr's design,
+  not measured in this pass.
+- The stale marker is a reporting fix. It does not make the selection correct;
+  it stops `--status` from claiming two active legs at once.
