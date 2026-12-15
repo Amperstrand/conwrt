@@ -343,9 +343,27 @@ status() {
 		fi
 	done
 	if [ -f "$STATE" ]; then
-		say "state=$(tr '\n' ' ' < "$STATE" 2>/dev/null)"
-		_m="$(sed -n 's/^mode=//p' "$STATE" 2>/dev/null)"
-		say "mode=${_m:-unknown}"
+		# The state file is the daemon's MEMORY, not the node's truth, and the
+		# two can disagree: the role rewrites the policy, and this daemon only
+		# writes the file on a tick. Measured live 2026-12-15 on 192.168.1.1:
+		#   /var/run/nr7101-failover.state -> active=wwan0 / mode=link
+		#   uci -q get pbr.nr7101_lan.interface -> wwan
+		# so `--status` printed `selected=wwan` AND `state=active=wwan0 mode=link`
+		# — two different active legs on one screen, plus a mode describing a leg
+		# the policy no longer names. `selected=` is read live; `state=` must
+		# never contradict it. A disagreeing record is reported as STALE, with
+		# both values, and its mode is not printed as if it described the node.
+		_rec="$(cat "$STATE" 2>/dev/null)"
+		_st_active="$(printf '%s\n' "$_rec" | sed -n 's/^active=//p' | head -1)"
+		_st_mode="$(printf '%s\n' "$_rec" | sed -n 's/^mode=//p' | head -1)"
+		_live="$(current)"
+		if [ -n "$_st_active" ] && [ "$_st_active" = "$_live" ]; then
+			say "state=$(printf '%s\n' "$_rec" | tr '\n' ' ')"
+			say "mode=${_st_mode:-unknown}"
+		else
+			say "state=stale(active=${_st_active:-none}, live=${_live:-none})"
+			say "mode=stale"
+		fi
 	else
 		say "mode=unknown"
 	fi

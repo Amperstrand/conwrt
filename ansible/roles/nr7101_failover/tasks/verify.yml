@@ -33,6 +33,19 @@
   register: fo_before
   changed_when: false
 
+- name: Require the live pbr chain to carry no foreign policy comment before faulting
+  # conwrt#1214. The both-directions gate moves LAN traffic around; running it
+  # over a ruleset that still carries a stale foreign `goto pbr_mark_*` would
+  # measure the wrong policy and could steer traffic at a metered leg. Read-only
+  # and fail-closed: an unreadable chain is a failure, not a pass.
+  ansible.builtin.raw: |
+    NRF_SNAPSHOT='{{ nr7101_failover_nft_snapshot }}' \
+    NRF_OWNED='{{ nr7101_failover_policy_comment }}' \
+      /usr/sbin/nr7101-pbr-ruleset --check
+  register: fo_chain
+  changed_when: false
+  failed_when: fo_chain.rc != 0
+
 - name: Count the legs that can PROVE an own-path, and the internet-capable ones
   # The bar is two legs that are STEERABLE: netifd says the leg is up and the
   # kernel would send a packet for the target out of its device. `reach=yes` and

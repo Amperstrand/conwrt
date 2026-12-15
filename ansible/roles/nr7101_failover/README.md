@@ -88,6 +88,12 @@ the reload and the read-back as one unit:
 - `--check-only` is the same check read-only — the role runs it again after the
   converge, so a green play means the **applied** zone matches the N3 policy.
 
+pbr itself is owned the same way, by section rather than by option: the policy
+task deletes every `policy`/`include` section that is not this role's
+(conwrt#1212, `nr7101_failover_prune_foreign_pbr`), because pbr compiles every
+section it finds and a converge that compares only its own scalars cannot see a
+policy someone left behind.
+
 Turning the guard off is an explicit operator decision and requires the N3
 metering work first. This is a fail-closed default, not a preference.
 
@@ -115,12 +121,69 @@ converge removes such a leg and rewrites the zone. The daemon's own guarantees
 are the two that matter at runtime: it never touches a leg it was not given, and
 it never moves traffic or tears anything down when nothing is healthy.
 
+## A uci prune is not evidence: the LIVE chain is
+
+pbr compiles **every** section in `/etc/config/pbr`, not just the one this role
+owns, so the converge deletes every section except the `config` section and its
+own policy — whatever the type, and including anonymous ones, which `uci show`
+prints as `pbr.@pbrprobe[0]=pbrprobe`. The `@`/`[` form is why a prune written
+against `^pbr\.[A-Za-z0-9_]+$` left the measured `pbrprobe` policy behind
+(conwrt#1212, conwrt#1214).
+
+Deleting the section is still not the same as retracting the rule. Measured on
+192.168.1.1 on 2026-12-15, **after** a converge that pruned correctly and
+reported success:
+
+```
+uci show pbr                       only `config pbr 'config'`, `config policy 'nr7101_lan'`
+nft list chain inet fw4 pbr_prerouting
+  iifname "br-lan" ... goto pbr_mark_0x020000 comment "NR7101 LAN failover"
+  iifname "br-lan" ... goto pbr_mark_0x030000 comment "pbrprobe"
+```
+
+Two mechanisms keep that second rule alive, and a uci assertion cannot see
+either:
+
+- `/usr/share/nftables.d/ruleset-post/30-pbr.nft` holds the pbr rules **inlined**
+  — not an `include` of `/var/run/pbr.nft`. fw4 re-applies that snapshot on every
+  firewall reload, so a uci edit changes nothing until pbr regenerates it.
+- With no uplink up pbr refuses to rebuild (`WARNING: Uplink/WAN interface is
+  still down, going back to boot mode.`), so `/var/run/pbr.nft` does not exist
+  and neither `pbr reload` nor `firewall reload` alone retracts the stale rule.
+
+So the role treats the **generated snapshot as the authority** while pbr is in
+boot mode, and the **live chain as the evidence**. `nr7101-pbr-ruleset --check`
+runs unconditionally after the pbr reload, reads the live
+`pbr_prerouting` chain, extracts every `comment "<name>"`, and fails the converge
+when a name other than this role's policy is present — naming the offending
+comments and pointing at the snapshot. A chain that cannot be read fails closed
+with the nft exit status; "no output" is never "no foreign rules". The
+both-directions gate runs the same check before it moves any traffic.
+
+`nr7101_failover_flush_stale_ruleset=true` (default **false**) retracts instead of
+failing: it backs the snapshot up to
+`/etc/nr7101-failover/nft-snapshot-<epoch>.bak`, removes **only** lines whose
+`comment "<name>"` is a foreign one (every other line byte-identical — `awk`, not
+a pattern-based `sed`, because a rule line carries braces, quotes and the mark),
+reloads fw4, waits, re-reads the chain, and prints
+`stale-rules:retracted(<names>)` plus `snapshot-backup:<path>`. It fails if a
+foreign comment survives, and it refuses with `stale-rules:no-snapshot` when
+there is no snapshot — a blind delete leaves the pbr chains absent entirely
+(measured), which is not a retraction. This edits a **generated** file: it
+retracts a rule pbr no longer wants, it is not a way to author policy. The next
+pbr rebuild overwrites it.
+
 ## Verification
 
 The role asserts, from the node:
 
-- a pbr chain exists in the **live nft ruleset** (a committed uci file is not a
+- a pbr chain exists in the **live** nft ruleset (a committed uci file is not a
   running policy);
+- the live `pbr_prerouting` chain carries **no policy comment other than this
+  role's** — read from the node with `nr7101-pbr-ruleset --check`, which fails
+  closed when the chain cannot be read. The generated snapshot at
+  `/usr/share/nftables.d/ruleset-post/30-pbr.nft` is the authority here; see the
+  section above (conwrt#1214);
 - the daemon process is running;
 - the **applied** `wan` zone carries the eligible legs and not the metered ones,
   read back from the live `srcnat_wan`/`forward_wan` chain in its structured
@@ -131,6 +194,14 @@ The role asserts, from the node:
   set, no `nft -j` support, missing chain) makes the guard FAIL rather than
   guess. `--check-only` issues no mutating uci verb and no reload;
 - `nr7101-failover --status` reports the leg it selected.
+
+`--status` prints `selected=` from the **policy** and `state=` from
+`/var/run/nr7101-failover.state`, which the daemon writes only when it ticks.
+They can disagree — a converge rewrites the policy without ticking the daemon —
+so a disagreeing record is printed as `state=stale(active=<file>, live=<policy>)`
+with `mode=stale`, never as the active leg (conwrt#1211). The converge also
+deletes the state file whenever it moves the policy's interface, so the next
+tick is authoritative instead of a stale record sitting next to a fresh one.
 
 **What a green read-back does NOT establish.** Removing a leg from
 `srcnat_<zone>`/`forward_<zone>` unconfigures new flows; it does not terminate
