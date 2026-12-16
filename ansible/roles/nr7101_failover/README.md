@@ -249,6 +249,14 @@ is absent, pass `-e nr7101_failover_sta_psk=...` from the vault; that task is
 `no_log`. `ubus call network.wireless status` echoes the key in plaintext — do
 not paste its output into a PR, an issue, or a chat message.
 
+A key belongs to a SSID, not to a vif. If the role is about to change
+`wireless.<sta>.ssid` or `.encryption` while the unit already has a key and no
+`nr7101_failover_sta_psk` was supplied, it **fails closed** with
+`sta-key-ambiguous` (naming the current and target SSIDs, never a key value)
+and writes nothing. Supply the PSK, or opt in with
+`nr7101_failover_keep_sta_key=true` when keeping the old key is truly intended
+(conwrt#1221).
+
 ## Install on a unit with no WAN
 
 `apk add pbr` fails with `unexpected end of file` when there is no uplink —
