@@ -437,14 +437,47 @@
   # Re-encoded from the hand-applied config of 2026-12-09. The key is NEVER a
   # repo value: it is preserved from the unit, or supplied at run time from the
   # vault and passed with no_log.
+  #
+  # A key belongs to a SSID, not to a vif. Measured on 192.168.1.1 on
+  # 2026-12-16: the unit held ssid=EnterSSID-2.4GHz with a non-empty key that
+  # did NOT belong to StarGate. The old body rewrote the SSID and kept the key,
+  # committing a vif that fails the 4-way handshake forever (conwrt#1221).
+  # Changing ssid/encryption with a key already present and no PSK supplied is
+  # therefore refused before any uci set, unless the operator opts in with
+  # nr7101_failover_keep_sta_key=true. No key value is ever printed.
   when: nr7101_failover_manage_sta | bool
   ansible.builtin.raw: |
     set -e
     sec='{{ nr7101_failover_sta_section }}'
-    have="$(uci -q get "wireless.$sec.ssid" || true)|$(uci -q get "wireless.$sec.mode" || true)|$(uci -q get "wireless.$sec.network" || true)|$(uci -q get "wireless.$sec.encryption" || true)|$(uci -q get "wireless.$sec.device" || true)"
+    old_ssid="$(uci -q get "wireless.$sec.ssid" || true)"
+    old_mode="$(uci -q get "wireless.$sec.mode" || true)"
+    old_net="$(uci -q get "wireless.$sec.network" || true)"
+    old_enc="$(uci -q get "wireless.$sec.encryption" || true)"
+    old_dev="$(uci -q get "wireless.$sec.device" || true)"
+    have="$old_ssid|$old_mode|$old_net|$old_enc|$old_dev"
     want='{{ nr7101_failover_sta_ssid }}|sta|{{ nr7101_failover_sta_network }}|{{ nr7101_failover_sta_encryption }}|{{ nr7101_failover_sta_radio }}'
+    have_key="$(uci -q get "wireless.$sec.key" || true)"
+    fields=0
+    [ "$have" = "$want" ] || fields=1
+    key=0
+    {% if nr7101_failover_sta_psk | length > 0 %}
+    [ "$have_key" = "{{ nr7101_failover_sta_psk }}" ] || key=1
+    {% else %}
+    if [ "$fields" = 1 ] && { [ "$old_ssid" != "{{ nr7101_failover_sta_ssid }}" ] || [ "$old_enc" != "{{ nr7101_failover_sta_encryption }}" ]; } && [ -n "$have_key" ]; then
+      {% if nr7101_failover_keep_sta_key | bool %}
+      : # operator explicitly opted into keeping the existing key
+      {% else %}
+      echo "sta-key-ambiguous current-ssid=$old_ssid target-ssid={{ nr7101_failover_sta_ssid }} key=present"
+      exit 1
+      {% endif %}
+    fi
+    if [ -z "$have_key" ]; then
+      echo "missing-sta-key"
+      exit 1
+    fi
+    {% endif %}
     changed=0
-    if [ "$have" != "$want" ]; then
+    if [ "$fields" = 1 ]; then
       uci set "wireless.$sec=wifi-iface"
       uci set wireless."$sec".device="{{ nr7101_failover_sta_radio }}"
       uci set wireless."$sec".mode=sta
@@ -453,14 +486,9 @@
       uci set wireless."$sec".network="{{ nr7101_failover_sta_network }}"
       changed=1
     fi
-    if [ -z "$(uci -q get "wireless.$sec.key" || true)" ]; then
-      {% if nr7101_failover_sta_psk | length > 0 %}
+    if [ "$key" = 1 ]; then
       uci set wireless."$sec".key="{{ nr7101_failover_sta_psk }}"
       changed=1
-      {% else %}
-      echo "missing-sta-key"
-      exit 1
-      {% endif %}
     fi
     if [ "$changed" = 1 ]; then uci commit wireless; echo written; else echo unchanged; fi
   no_log: true

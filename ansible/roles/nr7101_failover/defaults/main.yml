@@ -121,6 +121,14 @@ nr7101_failover_sta_device: phy0-sta0
 nr7101_failover_sta_metric: 20
 nr7101_failover_sta_psk: ""
 
+# A key belongs to a SSID, not to a vif. When the SSID or encryption is about to
+# change and the unit already carries a key but no `nr7101_failover_sta_psk` was
+# supplied, the role FAILS CLOSED (`sta-key-ambiguous`, naming both SSIDs and
+# never the key) instead of committing the old network's key against the new
+# SSID (conwrt#1221). Set this to true only when that is genuinely what you
+# want — it is the operator opt-in, not a default.
+nr7101_failover_keep_sta_key: false
+
 # Off by default: a radio-scoped restart drops the only working uplink for a
 # few seconds. The role never uses the bare `wifi` command (conwrt#1061).
 nr7101_failover_recover_radio: false

@@ -249,6 +249,162 @@ def test_psk_is_preserved_from_the_unit_when_not_supplied():
     assert "missing-sta-key" in body
 
 
+# --- conwrt#1221: a key belongs to a SSID, not to a vif ----------------------
+#
+# Measured on 192.168.1.1 on 2026-12-16: wireless.sta.ssid was
+# EnterSSID-2.4GHz with a non-empty key, while the role default target is
+# StarGate. The STA task rewrote ssid/mode/encryption/network/device but only
+# set `key` when it was EMPTY — so a converge would write ssid=StarGate with the
+# other network's key and commit it. The failure looks like an AP fault and the
+# daemon reports a dead leg forever.
+#
+# These tests execute the real rendered task body against a uci stub.
+
+STA_KEY_STUB = r"""#!/bin/sh
+[ "${1:-}" = "-q" ] && { QUIET=1; shift; } || QUIET=0
+cmd="${1:-}"; shift || true
+db="$UCI_DB"
+getv() { sed -n "s/^$1=//p" "$db" 2>/dev/null | tail -1; }
+put() {
+  { grep -v "^$1=" "$db" 2>/dev/null || true; } > "$db.t"
+  printf '%s=%s\n' "$1" "$2" >> "$db.t"
+  mv "$db.t" "$db"
+}
+case "$cmd" in
+  get)
+    v="$(getv "$1")"
+    [ -n "$v" ] || { [ "$QUIET" = 1 ] || echo "uci: Entry not found" >&2; exit 1; }
+    printf '%s\n' "$v" ;;
+  set) k="${1%%=*}"; v="${1#*=}"; put "$k" "$v" ;;
+  commit) printf '%s\n' "$1" >> "$STUB/uci.commits" ;;
+  *) exit 1 ;;
+esac
+"""
+
+
+def _render_sta_task(*, ssid: str = "StarGate", psk: str = "",
+                     keep: bool = False) -> dict:
+    """Render only the STA vif task with the vars it reads."""
+    import yaml
+    from jinja2 import Environment
+
+    env = Environment()
+
+    def _bool(v):
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on")
+        return bool(v)
+
+    env.filters["bool"] = _bool
+    vars_ = {
+        "nr7101_failover_sta_section": "sta",
+        "nr7101_failover_sta_radio": "radio0",
+        "nr7101_failover_sta_ssid": ssid,
+        "nr7101_failover_sta_encryption": "psk2",
+        "nr7101_failover_sta_network": "wwan",
+        "nr7101_failover_sta_psk": psk,
+        "nr7101_failover_keep_sta_key": keep,
+    }
+    for task in yaml.safe_load(TASKS.read_text()):
+        if "Own the STA vif definition" in (task.get("name") or ""):
+            return {
+                k: env.from_string(v).render(**vars_) if isinstance(v, str) else v
+                for k, v in task.items()
+            }
+    raise AssertionError("the STA vif task is missing from main.yml")
+
+
+def _sta_world(tmp_path, *, ssid: str = "EnterSSID-2.4GHz",
+               key: str = "old-network-secret") -> dict:
+    import os
+    import stat as _stat
+
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    (stub / "uci").write_text(STA_KEY_STUB)
+    (stub / "uci").chmod((stub / "uci").stat().st_mode | _stat.S_IEXEC)
+    db = tmp_path / "uci.db"
+    DB = [
+        "wireless.sta=wifi-iface",
+        "wireless.sta.device=radio0",
+        "wireless.sta.mode=sta",
+        f"wireless.sta.ssid={ssid}",
+        "wireless.sta.encryption=psk2",
+        "wireless.sta.network=wwan",
+    ]
+    if key:
+        DB.append(f"wireless.sta.key={key}")
+    db.write_text("\n".join(DB) + "\n")
+    return {
+        "env": {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}",
+                "UCI_DB": str(db), "STUB": str(stub)},
+        "stub": stub, "db": db,
+    }
+
+
+def _sta_get(h: dict, option: str) -> str:
+    for line in h["db"].read_text().splitlines():
+        if line.startswith(f"wireless.sta.{option}="):
+            return line.split("=", 1)[1]
+    return ""
+
+
+def _run_sta_task(h: dict, **kw):
+    shell = _render_sta_task(**kw)["ansible.builtin.raw"]
+    return subprocess.run(["sh", "-c", shell], env=h["env"],
+                          capture_output=True, text=True, timeout=30)
+
+
+def test_sta_ssid_change_with_a_foreign_key_fails_closed(tmp_path):
+    """Changing the SSID must not silently carry the old network's key over."""
+    h = _sta_world(tmp_path)
+
+    res = _run_sta_task(h, ssid="StarGate")
+
+    assert res.returncode != 0, res.stdout + res.stderr
+    assert "sta-key-ambiguous" in res.stdout, res.stdout
+    assert "EnterSSID-2.4GHz" in res.stdout and "StarGate" in res.stdout
+    assert "old-network-secret" not in (res.stdout + res.stderr)
+    # Nothing written, nothing committed: the unit keeps its current SSID/key.
+    assert _sta_get(h, "ssid") == "EnterSSID-2.4GHz"
+    assert _sta_get(h, "key") == "old-network-secret"
+    assert not (h["stub"] / "uci.commits").exists()
+
+
+def test_sta_ssid_change_with_a_supplied_psk_rewrites_both(tmp_path):
+    h = _sta_world(tmp_path)
+
+    res = _run_sta_task(h, ssid="StarGate", psk="new-network-secret")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert _sta_get(h, "ssid") == "StarGate"
+    assert _sta_get(h, "key") == "new-network-secret"
+    assert (h["stub"] / "uci.commits").read_text().split() == ["wireless"]
+    assert "new-network-secret" not in (res.stdout + res.stderr)
+
+
+def test_sta_ssid_change_can_keep_the_key_only_by_explicit_opt_in(tmp_path):
+    h = _sta_world(tmp_path)
+
+    res = _run_sta_task(h, ssid="StarGate", keep=True)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert _sta_get(h, "ssid") == "StarGate"
+    assert _sta_get(h, "key") == "old-network-secret"
+
+
+def test_sta_converge_with_matching_ssid_preserves_the_key(tmp_path):
+    """Negative control: the already-converged shape must stay unchanged."""
+    h = _sta_world(tmp_path, ssid="StarGate", key="current-network-secret")
+
+    res = _run_sta_task(h, ssid="StarGate")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "unchanged" in res.stdout, res.stdout
+    assert _sta_get(h, "key") == "current-network-secret"
+    assert not (h["stub"] / "uci.commits").exists()
+
+
 # --- package install on a unit with no WAN -------------------------------
 
 
