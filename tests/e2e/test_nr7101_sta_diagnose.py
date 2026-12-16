@@ -129,16 +129,21 @@ def test_classification_agrees_with_unit_state(device, iface, sta_ssid):
     log = _ssh(ip, "logread 2>/dev/null || true")
     link = _ssh(ip, f"iw dev {iface} link 2>/dev/null || true")
     addr = _ssh(ip, f"ip -4 addr show dev {iface} 2>/dev/null || true")
+    # The kernel ring buffer: the only place the association/4-way-handshake
+    # state machine speaks on this image. Without it the classifier cannot see a
+    # HANDSHAKE_TIMEOUT, so a physical run that omitted it would under-report.
+    dmesg = _ssh(ip, "dmesg 2>/dev/null | grep -E 'phy[0-9]+-sta[0-9]+' | tail -40 || true")
 
-    result = module.analyse(scan, log, sta_ssid, link_text=link)
+    result = module.analyse(scan, log, sta_ssid, link_text=link, dmesg_text=dmesg)
     cls = result["class"]
 
     unit_associated = "Not connected" not in link and "SSID:" in link
     unit_addressed = "inet " in addr
 
-    # The verdict must be one of the four documented classes. A new class
-    # appearing without this test being updated is a silent contract change.
-    assert cls in {"ASSOCIATED", "ASSOC_TIMEOUT", "AUTH_FAIL", "NO_ATTEMPT"}, cls
+    # The verdict must be one of the documented classes. A new class appearing
+    # without this test being updated is a silent contract change.
+    assert cls in {"ASSOCIATED", "ASSOC_TIMEOUT", "HANDSHAKE_TIMEOUT", "AUTH_FAIL",
+                   "NO_ATTEMPT"}, cls
 
     if cls == "ASSOCIATED":
         assert unit_associated, (

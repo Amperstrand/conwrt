@@ -23,18 +23,51 @@ Hardware-free tests for the classifier:
 make sta-tests
 ```
 
-## The four verdicts
+## The five verdicts
 
 | Class | Means | The fix is |
 |---|---|---|
 | `ASSOCIATED` | the link is up | nothing — this is the good outcome |
 | `ASSOC_TIMEOUT` | the kernel's auth frames go unanswered | **not** the password |
+| `HANDSHAKE_TIMEOUT` | the AP accepted the station, then the 4-way handshake timed out | the PSK/passphrase, or the AP's WPA2/WPA3-PMF mode |
 | `AUTH_FAIL` | the AP replied and rejected the credential | the PSK / encryption mode |
 | `NO_ATTEMPT` | nothing in the log | check the interface is enabled and bound |
 
-The distinction that matters is the first two. `ASSOC_TIMEOUT` means the
-handshake died *before* any key was used, so retyping the PSK cannot help no
-matter how many times you do it.
+The distinction that matters is between `ASSOC_TIMEOUT` and
+`HANDSHAKE_TIMEOUT`. `ASSOC_TIMEOUT` means the handshake died *before* any key
+was used, so retyping the PSK cannot help no matter how many times you do it.
+`HANDSHAKE_TIMEOUT` means the opposite: association succeeded, EAPOL failed, and
+the password — or the AP's security mode — is the first thing to check. Getting
+these two confused is the failure mode this class exists to close; see the
+evidence below.
+
+## dmesg is the only source for the handshake, so the role now gathers it
+
+On OpenWrt 25.12 / MT7603E, the kernel's association and 4-way-handshake state
+machine prints **only to the ring buffer**. Measured 2026-12-16 on
+`192.168.1.1`:
+
+- the kernel log showed `authenticated`, `RX AssocResp ... status=0 aid=3`,
+  `associated`, then `deauthenticated ... (Reason: 15=4WAY_HANDSHAKE_TIMEOUT)`,
+  repeated **121 times** over ~35 minutes;
+- `iw dev phy0-sta0 link` said `Not connected` — live state, no link;
+- `logread` carried **no** `wpa_supplicant` handshake line at all;
+- `iwinfo phy0-sta0 scan` showed the AP at **-37 dBm on channel 10**, psk.
+
+So the classifier, reading only scan + log + link, reported `ASSOC_TIMEOUT` and
+said it was not the password — while the node had demonstrably associated and was
+losing EAPOL. That verdict is the reason `dmesg` is now a gathered source:
+
+```sh
+dmesg | grep -E 'phy[0-9]+-sta[0-9]+' | tail -40
+```
+
+Read-only, on the unit, 40 lines. The role writes it as `dmesg.txt` next to
+`scan.txt` / `log.txt` / `link.txt` and passes it as `--dmesg`. If the ring has
+wrapped (or `dmesg` is restricted) the file is empty, which the classifier reads
+as "no kernel evidence" — never as a new verdict. A scan source cannot detect
+this class at all: a scan reports what the AP advertises, and the failure happens
+after the AP has already accepted the station.
 
 ## The three measured causes of ASSOC_TIMEOUT
 
@@ -79,7 +112,51 @@ PROBLEM: authentication to 'MyHotspot' times out with no saturation reported.
          limit, a MAC filter, or be unreachable from its side.
 ```
 
-## Two limitations worth knowing before you trust a CLEAN or BLOCKED
+## The one measured cause of HANDSHAKE_TIMEOUT
+
+### Association succeeds, EAPOL does not
+
+Measured 2026-12-16 on `192.168.1.1` (OpenWrt 25.12, MT7603E), 121 cycles:
+`authenticate` → `authenticated` → `RX AssocResp ... status=0 aid=3` →
+`associated` → `deauthenticated ... (Reason: 15=4WAY_HANDSHAKE_TIMEOUT)`. The AP
+was at `-37 dBm` on channel 10 and answered every frame that mattered — the
+station got an association ID (`aid=3`). The failure is inside the EAPOL
+exchange, which is the first point at which a key is used.
+
+```sh
+make sta-diagnose HOST=192.168.1.1 SSID=MyHotspot
+class: HANDSHAKE_TIMEOUT
+PROBLEM: 'MyHotspot' accepted the station and then dropped it before the 4-way
+         handshake completed (Reason: 15=4WAY_HANDSHAKE_TIMEOUT). Association
+         itself worked ... The likely cause IS the credential — a wrong
+         PSK/passphrase ... or a WPA2/WPA3 mode mismatch: an AP in WPA3 or
+         WPA2/WPA3 mixed mode requires PMF ... Retype the PSK, then force the
+         AP to plain WPA2-PSK (CCMP) with PMF optional. Retyping the password
+         for this class is NOT pointless.
+```
+
+`Reason: 2=PREV_AUTH_NOT_VALID` after a completed association also lands here:
+the AP dropped the station's auth entry between `AssocResp` and the first EAPOL
+frame. It is treated as an AP refusal instead — and does **not** land here — when
+the same buffer carries an `authentication ... rejected`/`denied` line or a
+`Reason: 9` deauth, because a MAC filter or a policy refusal is not a credential
+problem.
+
+A deauth with **no** completed association before it is still `ASSOC_TIMEOUT`,
+and it keeps the "not the password" advice. That is the shape the 2026-12-11
+fixtures were measured on, and it remains covered by tests as a negative control.
+
+## Three limitations worth knowing before you trust a CLEAN or BLOCKED
+
+### A scan cannot see the handshake at all
+
+`iwinfo` (the only scan that runs on a live STA vif) reports what the AP
+*advertises*: SSID, band, signal, encryption mode. The association and 4-way
+handshake happen afterwards, between the kernel and the AP, and print only in
+`dmesg`. So no scan source can detect `HANDSHAKE_TIMEOUT`, and no scan source can
+tell it apart from `ASSOC_TIMEOUT`. That is why the role gathers `dmesg` — and
+why a run against a unit whose ring has wrapped reports the class it can prove,
+not the class it cannot.
 
 ### iwinfo cannot see saturation
 
@@ -140,4 +217,4 @@ Expected for a client uplink: `sta.disabled=0`, AP `disabled=1`.
 - `docs/nr7101/PHONE-TETHER-UPLINK.md` — configuring the hotspot uplink itself
 - `ansible/roles/nr7101_sta_diagnose/` — the role
 - `tools/nadanada/plan-nr7101-sta.py` — the classifier
-- `tests/test_plan_nr7101_sta.py` — 34 hardware-free tests
+- `tests/test_plan_nr7101_sta.py` — 58 hardware-free tests

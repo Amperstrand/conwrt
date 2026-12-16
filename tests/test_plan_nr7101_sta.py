@@ -398,5 +398,208 @@ class TestLiveStateBeatsLog(unittest.TestCase):
         self.assertEqual(r["class"], "ASSOCIATED")
 
 
+# The exact kernel sequence measured on the unit on 2026-12-16 (OpenWrt 25.12,
+# MT7603E), repeated 121 times between 20:07 and 20:41. The important part is
+# the line order: association COMPLETES with aid=3, and only then does the
+# 4-way handshake die. Nothing in logread or `iw link` shows either half, so
+# the classifier used to report ASSOC_TIMEOUT and tell the operator the password
+# could not be the cause — while the node was failing EAPOL.
+DMESG_HANDSHAKE = """\
+phy0-sta0: authenticate with e8:8f:6f:e7:db:84 (local address=d4:1a:d1:d2:1a:79)
+phy0-sta0: send auth to e8:8f:6f:e7:db:84 (try 1/3)
+phy0-sta0: authenticated
+phy0-sta0: associating to AP e8:8f:6f:e7:db:84 with corrupt probe response
+phy0-sta0: associate with e8:8f:6f:e7:db:84 (try 1/3)
+phy0-sta0: RX AssocResp from e8:8f:6f:e7:db:84 (capab=0x411 status=0 aid=3)
+phy0-sta0: associated
+phy0-sta0: deauthenticated from e8:8f:6f:e7:db:84 (Reason: 15=4WAY_HANDSHAKE_TIMEOUT)
+"""
+
+# The AP as the unit saw it: associated-then-dropped, -37 dBm on ch10 with psk.
+# Placeholder SSID, no key material — a fixture must never carry a real PSK.
+STA_SCAN = """Cell 01 - Address: E8:8F:6F:E7:DB:84
+\t  ESSID: "BenchAP-2.4GHz"
+\t  Mode: Master  Frequency: 2.457 GHz  Band: 2.4 GHz  Channel: 10
+\t  Signal: -37 dBm  Quality: 70/70
+\t  Encryption: WPA2 PSK (CCMP)
+"""
+
+# No association line anywhere: the same AP, the same deauth, but the station
+# never got in. This is the shape ASSOC_TIMEOUT was measured on and it must
+# keep its verdict — including its "not the password" advice.
+DMESG_NEVER_ASSOCIATED = "\n".join(
+    line for line in DMESG_HANDSHAKE.splitlines()
+    if "associated" not in line and "AssocResp" not in line
+) + "\n"
+
+# Reason 2 (PREV_AUTH_NOT_VALID) after a completed association: the AP forgot
+# the station between the association and the handshake. Same remedy surface.
+DMESG_REASON2 = DMESG_HANDSHAKE.replace(
+    "(Reason: 15=4WAY_HANDSHAKE_TIMEOUT)", "(Reason: 2=PREV_AUTH_NOT_VALID)"
+)
+
+
+class TestHandshakeTimeout(unittest.TestCase):
+    """A 4-way handshake failure is visible only in dmesg on this image.
+
+    Measured 2026-12-16 on 192.168.1.1: 121 deauth Reason 15 cycles, association
+    completed with aid=3, `iw link` said "Not connected", and logread carried no
+    wpa_supplicant handshake line. The classifier called it ASSOC_TIMEOUT and
+    said the password could not help — the one piece of advice the kernel log
+    contradicts.
+    """
+
+    def test_association_then_deauth_reason_15_is_a_handshake_timeout(self):
+        r = sta.analyse(STA_SCAN, "", "BenchAP-2.4GHz", dmesg_text=DMESG_HANDSHAKE)
+        self.assertEqual(r["class"], "HANDSHAKE_TIMEOUT")
+
+    def test_the_verdict_names_the_credential(self):
+        r = sta.analyse(STA_SCAN, "", "BenchAP-2.4GHz", dmesg_text=DMESG_HANDSHAKE)
+        joined = " ".join(r["problems"]).lower()
+        self.assertIn("credential", joined)
+        self.assertTrue("psk" in joined or "passphrase" in joined, joined)
+
+    def test_the_verdict_does_not_say_the_password_cannot_help(self):
+        r = sta.analyse(STA_SCAN, "", "BenchAP-2.4GHz", dmesg_text=DMESG_HANDSHAKE)
+        joined = " ".join(r["problems"]).lower()
+        self.assertNotIn("cannot help", joined,
+                         "this class is exactly where the password CAN be the cause")
+        self.assertNotIn("not a credential problem", joined)
+
+    def test_it_is_blocked(self):
+        r = sta.analyse(STA_SCAN, "", "BenchAP-2.4GHz", dmesg_text=DMESG_HANDSHAKE)
+        self.assertFalse(r["clean"])
+
+    def test_the_ap_mode_is_named_as_the_other_cause(self):
+        r = sta.analyse(STA_SCAN, "", "BenchAP-2.4GHz", dmesg_text=DMESG_HANDSHAKE)
+        joined = " ".join(r["problems"]).upper()
+        self.assertIn("WPA3", joined)
+        self.assertIn("PMF", joined)
+
+    def test_a_note_says_dmesg_is_the_only_source(self):
+        r = sta.analyse(STA_SCAN, "", "BenchAP-2.4GHz", dmesg_text=DMESG_HANDSHAKE)
+        joined = " ".join(r["notes"]).lower()
+        self.assertIn("dmesg", joined)
+        self.assertIn("logread", joined)
+
+    def test_reason_2_without_an_ap_side_reject_is_a_handshake_timeout(self):
+        r = sta.analyse(STA_SCAN, "", "BenchAP-2.4GHz", dmesg_text=DMESG_REASON2)
+        self.assertEqual(r["class"], "HANDSHAKE_TIMEOUT")
+
+    # --- negative controls -------------------------------------------------
+
+    def test_without_any_association_line_it_stays_assoc_timeout(self):
+        r = sta.analyse(STA_SCAN, "", "BenchAP-2.4GHz", dmesg_text=DMESG_NEVER_ASSOCIATED)
+        self.assertEqual(r["class"], "ASSOC_TIMEOUT")
+
+    def test_no_association_keeps_the_auth_frame_advice(self):
+        # Negative control: with no completed association the verdict must still
+        # say the AP is not answering this station, and must NOT blame a
+        # credential — that advice belongs to HANDSHAKE_TIMEOUT alone.
+        r = sta.analyse(STA_SCAN, "", "BenchAP-2.4GHz", dmesg_text=DMESG_NEVER_ASSOCIATED)
+        joined = " ".join(r["problems"]).lower()
+        self.assertIn("not answering", joined)
+        self.assertNotIn("passphrase", joined)
+        self.assertNotIn("4-way handshake", joined)
+
+    def test_absent_dmesg_leaves_the_saturated_ap_verdict_alone(self):
+        r = sta.analyse(SCAN, LOG_TIMEOUT, "StarGate")
+        self.assertEqual(r["class"], "ASSOC_TIMEOUT")
+        self.assertTrue(r["saturated"])
+
+    def test_empty_dmesg_leaves_the_saturated_ap_verdict_alone(self):
+        r = sta.analyse(SCAN, LOG_TIMEOUT, "StarGate", dmesg_text="")
+        self.assertEqual(r["class"], "ASSOC_TIMEOUT")
+        self.assertTrue(r["saturated"])
+
+    def test_empty_dmesg_leaves_the_5ghz_verdict_alone(self):
+        r = sta.analyse(SCAN, LOG_TIMEOUT, "FiveOnly", dmesg_text="")
+        self.assertEqual(r["class"], "ASSOC_TIMEOUT")
+        self.assertTrue(r["band_mismatch_only"])
+
+    def test_empty_dmesg_leaves_a_working_link_alone(self):
+        r = sta.analyse(SCAN, LOG_CONNECTED, "hermes-lan-phone", sta_freq=2437.0,
+                        dmesg_text="")
+        self.assertEqual(r["class"], "ASSOCIATED")
+        self.assertTrue(r["clean"])
+
+    def test_live_link_still_outranks_a_historical_handshake_failure(self):
+        # dmesg is history like the log: an interface that IS connected wins.
+        link = ("Connected to 0e:f2:86:b8:c6:c5 (on phy0-sta0)\n"
+                "\tSSID: BenchAP-2.4GHz\n\tfreq: 2457.0\n")
+        r = sta.analyse(STA_SCAN, "", "BenchAP-2.4GHz", link_text=link,
+                        dmesg_text=DMESG_HANDSHAKE)
+        self.assertEqual(r["class"], "ASSOCIATED")
+
+
+class TestHandshakeCli(unittest.TestCase):
+    def run_cli(self, argv, stdin=""):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+            with mock.patch("sys.stdin", io.StringIO(stdin)):
+                rc = sta.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def _files(self, d):
+        import os
+        sp, lp, dp = (os.path.join(d, "scan.txt"), os.path.join(d, "log.txt"),
+                      os.path.join(d, "dmesg.txt"))
+        Path(sp).write_text(STA_SCAN)
+        Path(lp).write_text("")
+        Path(dp).write_text(DMESG_HANDSHAKE)
+        return sp, lp, dp
+
+    def test_cli_reads_dmesg_and_reports_the_handshake_class(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            sp, lp, dp = self._files(d)
+            rc, out, _ = self.run_cli(
+                ["--ssid", "BenchAP-2.4GHz", "--scan", sp, "--log", lp, "--dmesg", dp]
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("HANDSHAKE_TIMEOUT", out)
+        self.assertIn("credential", out.lower())
+
+    def test_cli_tolerates_an_empty_dmesg_file(self):
+        # The role writes dmesg.txt even when the ring has wrapped and grep
+        # matched nothing; that must not change the verdict.
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            sp, lp, dp = self._files(d)
+            Path(dp).write_text("")
+            Path(lp).write_text(LOG_TIMEOUT)
+            rc, out, _ = self.run_cli(
+                ["--ssid", "BenchAP-2.4GHz", "--scan", sp, "--log", lp, "--dmesg", dp]
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("ASSOC_TIMEOUT", out)
+
+    def test_cli_without_dmesg_is_unchanged(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            sp, lp, _dp = self._files(d)
+            Path(lp).write_text(LOG_TIMEOUT)
+            rc, out, _ = self.run_cli(["--ssid", "StarGate", "--scan", sp, "--log", lp])
+        self.assertEqual(rc, 1)
+        self.assertIn("ASSOC_TIMEOUT", out)
+
+    def test_cli_tolerates_a_dmesg_path_that_does_not_exist(self):
+        # A wrapped ring plus a failed ssh leaves no file at all; a missing
+        # dmesg must degrade to "no kernel evidence", never to a traceback.
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            sp, lp, _dp = self._files(d)
+            Path(lp).write_text(LOG_TIMEOUT)
+            rc, out, _ = self.run_cli(
+                ["--ssid", "StarGate", "--scan", sp, "--log", lp,
+                 "--dmesg", os.path.join(d, "absent.txt")]
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("ASSOC_TIMEOUT", out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

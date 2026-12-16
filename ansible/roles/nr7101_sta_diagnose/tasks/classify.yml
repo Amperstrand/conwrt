@@ -19,6 +19,8 @@
       - "{{ nr7101_sta_log_path }}"
       - --link
       - "{{ nr7101_sta_link_path }}"
+      - --dmesg
+      - "{{ nr7101_sta_dmesg_path }}"
       - --json
   delegate_to: localhost
   register: nr7101_sta_cli

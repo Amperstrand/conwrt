@@ -55,7 +55,8 @@
     msg: >-
       The STA leg for '{{ nr7101_sta_diagnose_ssid }}' is BLOCKED
       ({{ nr7101_sta_result['class'] }}). See the problems above — the first one
-      is the cause, and for ASSOC_TIMEOUT it is not the password.
+      is the cause. It is not the password for ASSOC_TIMEOUT, and it IS the
+      password (or the AP's WPA2/WPA3-PMF mode) for HANDSHAKE_TIMEOUT.
   when:
     - nr7101_sta_diagnose_fail_on_blocked | bool
     - not nr7101_sta_result.clean

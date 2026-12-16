@@ -2,14 +2,16 @@
 # Defaults for the NR7101 STA diagnosis role.
 #
 # WHAT THIS IS FOR
-# A Wi-Fi client leg that will not associate has two causes that produce the
-# SAME log line and are weeks apart in remedy:
+# A Wi-Fi client leg that will not associate has causes that produce the SAME
+# lines in `logread` and are weeks apart in remedy:
 #
-#   ASSOC_TIMEOUT  the AP never answers the authentication frame
-#   AUTH_FAIL      the AP answers and rejects the credential
+#   ASSOC_TIMEOUT      the AP never answers the authentication frame
+#   HANDSHAKE_TIMEOUT  the AP accepts the station and EAPOL then times out
+#   AUTH_FAIL          the AP answers and rejects the credential
 #
-# Retrying the password is the natural first move and is a guaranteed no-op for
-# the first class. Two measured ways to land in it on this hardware:
+# Retrying the password is the natural first move, a guaranteed no-op for the
+# first class, and the ONLY fix for the second and third. Two measured ways to
+# land in ASSOC_TIMEOUT on this hardware:
 #
 #   1. the AP is on 5 GHz and this radio has one 2.4 GHz band, so it is
 #      invisible — measured 2026-12-11: an AP that "would not authenticate"
@@ -17,8 +19,13 @@
 #   2. the AP has no airtime — measured the same day at channel utilisation
 #      254/255, where every auth frame timed out regardless of credentials.
 #
-# The role reads only. It gathers a scan and the association log, classifies
-# them, and refuses to touch the radio.
+# HANDSHAKE_TIMEOUT is only visible in `dmesg` (measured 2026-12-16: 121
+# Reason-15 cycles with `associated aid=3`, while logread had no handshake line),
+# which is why the role gathers the ring buffer too.
+#
+# The role reads only. It gathers a scan, the association log, the live link
+# state and the kernel ring buffer, classifies them, and refuses to touch the
+# radio.
 
 # Where the unit lives. No default: a diagnosis run against an unintended host
 # is worthless at best.

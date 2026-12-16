@@ -1,6 +1,6 @@
 ---
-# Gather two text blobs from the unit. Read-only by construction: `iwinfo scan`
-# and `logread` neither read nor write configuration.
+# Gather the text blobs from the unit. Read-only by construction: `iwinfo scan`,
+# `logread`, `iw link` and `dmesg` neither read nor write configuration.
 #
 # WHY iwinfo AND NOT `iw scan`
 # Measured 2026-12-11 on the bench unit: `iw dev phy0-sta0 scan` returns
@@ -76,6 +76,35 @@
   changed_when: false
   failed_when: false
 
+# The kernel ring buffer. THIS is where the association and 4-way-handshake
+# state machine speaks on this image, and nowhere else: measured 2026-12-16 on
+# 192.168.1.1, 121 repetitions of `authenticated -> associated (aid=3) ->
+# deauthenticated (Reason: 15=4WAY_HANDSHAKE_TIMEOUT)` while `logread` carried no
+# wpa_supplicant handshake line and `iw link` said "Not connected". Without this
+# read the role cannot tell an unanswered auth frame from a dead EAPOL exchange,
+# and those two have opposite password advice.
+#
+# Read-only: `dmesg` only reads. The grep and tail are applied on the unit so the
+# payload stays small, and `|| true` keeps a wrapped or restricted ring from
+# failing the run — an empty dmesg.txt is a normal finding and the classifier
+# treats it as "no kernel evidence".
+- name: Read the kernel association/handshake log
+  ansible.builtin.command:
+    argv:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - ConnectTimeout=10
+      - -o
+      - UserKnownHostsFile={{ nr7101_sta_diagnose_known_hosts }}
+      - root@{{ nr7101_sta_diagnose_host }}
+      - dmesg | grep -E 'phy[0-9]+-sta[0-9]+' | tail -40
+  delegate_to: localhost
+  register: nr7101_sta_dmesg
+  changed_when: false
+  failed_when: false
+
 # Distinguish "we could not reach the unit" from "the scan failed". The first
 # version of this role conflated them: `iw scan` exits 237 on a perfectly
 # healthy unit, and the guard reported that as `Could not reach`. A diagnosis
@@ -136,6 +165,11 @@
       dest: "{{ nr7101_sta_dir.path }}/log.txt"
     - content: "{{ nr7101_sta_link.stdout }}"
       dest: "{{ nr7101_sta_dir.path }}/link.txt"
+    # Always written, even when the ring wrapped and grep matched nothing: the
+    # classifier must be able to open it and see "no kernel evidence", not a
+    # missing path. That is also why the file is created before the CLI runs.
+    - content: "{{ nr7101_sta_dmesg.stdout | default('') }}"
+      dest: "{{ nr7101_sta_dir.path }}/dmesg.txt"
   loop_control:
     label: "{{ item.dest }}"
 
@@ -144,6 +178,8 @@
     nr7101_sta_scan_text: "{{ nr7101_sta_scan.stdout }}"
     nr7101_sta_log_text: "{{ nr7101_sta_log.stdout }}"
     nr7101_sta_link_text: "{{ nr7101_sta_link.stdout }}"
+    nr7101_sta_dmesg_text: "{{ nr7101_sta_dmesg.stdout | default('') }}"
     nr7101_sta_scan_path: "{{ nr7101_sta_dir.path }}/scan.txt"
     nr7101_sta_log_path: "{{ nr7101_sta_dir.path }}/log.txt"
     nr7101_sta_link_path: "{{ nr7101_sta_dir.path }}/link.txt"
+    nr7101_sta_dmesg_path: "{{ nr7101_sta_dir.path }}/dmesg.txt"
