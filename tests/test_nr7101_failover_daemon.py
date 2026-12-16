@@ -934,3 +934,111 @@ def test_the_backstop_survives_recovery_and_never_replaces_the_real_default(tmp_
     assert table.splitlines()[0].startswith("default via"), (
         "the real default must be the winning route, not the blackhole: " + table
     )
+
+
+# --- the record must not outlive the selection it describes (conwrt#1218) --
+#
+# conwrt#1211 made `--status` SAY when the state file disagrees with the live
+# policy, and made the converge delete the file when it moves the interface.
+# That covers a converge; it does not cover the state this unit has actually
+# been in: no eligible leg at all, for days. tick()'s no-selection branch
+# returned 1 without touching the file, so the record kept its active= and its
+# mode= for as long as the outage lasted:
+#
+#   /var/run/nr7101-failover.state   active=wwan0   mode=link
+#   uci get pbr.nr7101_lan.interface wwan
+#
+# — a leg the policy no longer names, claiming a level, on a node that had not
+# selected anything for 6,200 consecutive ticks in 26 h. `--status` printed
+# `state=stale(active=wwan0, live=wwan)` and `mode=stale` on every read of that
+# window, which is indistinguishable from the one-tick transient the marker was
+# meant to be. The no-selection branch therefore reconciles the record too:
+# active = the live policy leg, mode = unknown (no level was asserted). With no
+# policy leg at all, the file is removed rather than written with `active=`.
+
+
+def _state(tmp_path: pathlib.Path) -> str:
+    return (tmp_path / "state").read_text()
+
+
+def test_a_disagreeing_record_is_reconciled_on_a_no_selection_tick(tmp_path):
+    """The measured shape: the record names a leg the policy no longer has and
+    no leg is healthy. Leaving the selection alone is right; leaving the RECORD
+    alone is not — it must stop naming a leg nobody selected."""
+    h = _harness(tmp_path)
+    h["set"](f"pbr.{POLICY}.interface", "wwan0")
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, reach_ok=False)
+    (tmp_path / "state").write_text("active=wwan\nmode=link\n")
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 1, "no healthy leg must still be reported, not hidden"
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan0", (
+        "the reconciliation must not move the policy"
+    )
+    assert h["calls"]() == []
+    assert _state(tmp_path) == "active=wwan0\nmode=unknown\n", (
+        "a no-selection tick must reconcile the record to the live policy leg "
+        "and to mode=unknown; got: " + repr(_state(tmp_path))
+    )
+
+
+def test_a_dead_leg_loses_its_net_claim_on_a_no_selection_tick(tmp_path):
+    """Even an AGREEING record is stale in its mode: the leg the policy names
+    has just stopped carrying, and `mode=net` is a claim about this tick's
+    health that no selection is asserting."""
+    h = _harness(tmp_path)
+    h["set"](f"pbr.{POLICY}.interface", "wwan0")
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, reach_ok=False)
+    (tmp_path / "state").write_text("active=wwan0\nmode=net\n")
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 1, res.stdout + res.stderr
+    state = _state(tmp_path)
+    assert "active=wwan0" in state, state
+    for level in ("net", "reach", "link"):
+        assert f"mode={level}" not in state, (
+            f"a leg that is not being selected this tick still claims mode={level}: "
+            + repr(state)
+        )
+
+
+def test_a_policy_with_no_leg_removes_the_record_instead_of_writing_an_empty_active(tmp_path):
+    """`active=` with nothing after it is not a record of a selection: it is a
+    line that makes `--status` print an empty active leg. With no policy
+    interface the file has nothing true to say, so it goes away."""
+    h = _harness(tmp_path)
+    h["set"](f"pbr.{POLICY}.interface", "")
+    _leg(h, "wwan", up=False, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=False, dev="wwand0", probe_ok=False, reach_ok=False)
+    (tmp_path / "state").write_text("active=wwan\nmode=net\n")
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert not (tmp_path / "state").exists(), (
+        "an unset policy leg must remove the record; got: "
+        + repr(_state(tmp_path))
+    )
+
+
+def test_a_selecting_tick_still_records_the_real_level(tmp_path):
+    """The negative control for the reconciler: the selecting path must keep
+    recording the leg it actually picked and the level it picked it at. A
+    reconciler that stamped mode=unknown over a fresh `net` selection would make
+    the record permanently useless."""
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=True)
+
+    res = _run(h, "--once")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan0"
+    assert _state(tmp_path) == "active=wwan0\nmode=net\n", (
+        "a selecting tick must still name the picked leg and its level; got: "
+        + repr(_state(tmp_path))
+    )

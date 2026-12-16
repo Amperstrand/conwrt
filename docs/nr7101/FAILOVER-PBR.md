@@ -117,9 +117,42 @@ Two changes, so the record cannot contradict the node:
   leg as if it were the active one, and never its mode as if it described the
   node. A file that agrees is printed unchanged, so the marker means something;
 - the converge deletes the state file when it moves the policy's interface
-  (`state-cleared` in the task output). The next daemon tick is authoritative;
-  until then `--status` says `mode=unknown` rather than naming a leg nobody
-  selected.
+  (`state-cleared` in the task output).
+
+### The no-selection branch reconciles the record too (conwrt#1218)
+
+The two changes above cover a converge. They did not cover the state this unit
+has actually been in — no eligible leg at all, for days. `tick()`'s
+no-selection branch returned 1 **without touching the file**, so the record kept
+its `active=` and its `mode=` for as long as the outage lasted. Measured on
+192.168.1.1 on 2026-12-16, over a 26 h window with no eligible leg:
+
+```
+/var/run/nr7101-failover.state   active=wwan0   mode=link
+uci get pbr.nr7101_lan.interface wwan
+~6,200 consecutive no-selection ticks, every one of them returning 1
+```
+
+Every `--status` read in that window printed `state=stale(active=wwan0,
+live=wwan)` and `mode=stale`. That is indistinguishable from the intended
+one-tick transient the stale marker was meant to describe, and it names a leg
+the policy does not have.
+
+So the no-selection branch writes the record as well, through the same
+`state_record` helper `apply()` uses (one writer for the file):
+
+- `active` = the leg the live policy names, `mode=unknown` — no selection level
+  is being asserted on this tick, so a leg that has just stopped carrying must
+  not keep claiming `mode=net`, and the file must not keep naming a leg the
+  policy dropped;
+- with no policy interface at all, the file is **removed** rather than written
+  with an empty `active=` line, which would have `--status` print an empty
+  active leg.
+
+The stale marker is therefore a transient window in both branches: a converge
+clears the file, and the next tick — selecting or not — makes the record agree
+with the policy. The file is rewritten only when its content would change, so a
+converged unit still does not rewrite it every 15 s.
 
 ## The policy
 
@@ -322,6 +355,7 @@ eligible and would have passed `ifdown "wwan\r"`.
 | a pruned uci file did not retract the LIVE rule: fw4 re-applies the inlined `/usr/share/nftables.d/ruleset-post/30-pbr.nft`, and pbr refuses to rebuild with no uplink up (boot mode) | `uci show pbr` clean + live `comment "pbrprobe"` in `pbr_prerouting`; `/var/run/pbr.nft` absent (conwrt#1214) | `test_live_chain_gate_goes_red_on_a_foreign_policy_comment`, `test_live_chain_gate_is_green_when_only_the_owned_policy_is_live`, `test_live_chain_gate_fails_closed_when_the_chain_cannot_be_read`, `test_the_live_chain_gate_is_in_the_verify_path_and_names_the_snapshot` |
 | retracting the stale rule by deleting the whole snapshot left the pbr chains absent entirely | measured; a blind `rm` is not a retraction (conwrt#1214) | `test_flush_refuses_to_guess_when_the_snapshot_is_absent`, `test_flush_retracts_only_the_foreign_rule_and_emits_the_backup`, `test_flush_is_a_no_op_when_the_chain_is_already_clean`, `test_the_flush_is_opt_in_and_off_by_default` |
 | `--status` printed a state file that disagreed with the live policy | file `active=wwan0 mode=link` vs policy `wwan`; two active legs on one screen (conwrt#1211) | `test_status_reports_a_disagreeing_state_file_as_stale`, `test_status_prints_the_state_file_when_it_agrees_with_the_selection`, `test_status_calls_the_state_stale_when_the_policy_names_no_leg`, `test_rewriting_the_policy_interface_drops_the_stale_state_file`, `test_an_interface_that_does_not_move_keeps_the_state_file` |
+| the no-selection branch left the record untouched, so `mode=stale` was permanent during an outage instead of a one-tick transient, and the file kept naming a leg the policy had dropped | file `active=wwan0 mode=link` vs policy `wwan`, ~6,200 consecutive no-selection ticks in 26 h (conwrt#1218) | `test_a_disagreeing_record_is_reconciled_on_a_no_selection_tick`, `test_a_dead_leg_loses_its_net_claim_on_a_no_selection_tick`, `test_a_policy_with_no_leg_removes_the_record_instead_of_writing_an_empty_active`, `test_a_selecting_tick_still_records_the_real_level` |
 
 ## Known limits
 
