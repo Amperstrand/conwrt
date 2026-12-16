@@ -259,12 +259,35 @@ table_fail_closed() {
 	return 0
 }
 
+# THE ONE WRITER of the state file. The file is the daemon's MEMORY of the last
+# selection: `active=<leg>` then `mode=<net|reach|link|unknown>`. It is written
+# only when the record would actually CHANGE, so a converged unit does not
+# rewrite it on every tick, and an EMPTY leg removes it — `active=` with nothing
+# after it is not a record of anything, and `--status` would print an empty
+# active leg from it.
+state_record() {
+	_sr_leg="${1:-}"
+	_sr_mode="${2:-unknown}"
+	if [ -z "$_sr_leg" ]; then
+		rm -f "$STATE"
+		return 0
+	fi
+	_sr_want="active=$_sr_leg
+mode=$_sr_mode"
+	# Command substitution strips the trailing newline, so compare against the
+	# same shape the shell sees when it reads the file back.
+	if [ -f "$STATE" ] && [ "$(cat "$STATE" 2>/dev/null)" = "$_sr_want" ]; then
+		return 0
+	fi
+	printf 'active=%s\nmode=%s\n' "$_sr_leg" "$_sr_mode" > "$STATE"
+}
+
 apply() {
 	_want="$1"
 	_mode="$2"
 	_cur="$(current)"
 	if [ "$_want" = "$_cur" ]; then
-		printf 'active=%s\nmode=%s\n' "$_want" "$_mode" > "$STATE"
+		state_record "$_want" "$_mode"
 		return 0
 	fi
 	# Both ends of pbr's view must move together: `uplink_interface` is what
@@ -281,7 +304,7 @@ apply() {
 	# table from netifd without warning.
 	table_fail_closed "$_want"
 	log "switched uplink ${_cur:-none} -> $_want ($_mode)"
-	printf 'active=%s\nmode=%s\n' "$_want" "$_mode" > "$STATE"
+	state_record "$_want" "$_mode"
 }
 
 tick() {
@@ -306,6 +329,16 @@ tick() {
 		# closed instead of paying the carrier to blackhole it.
 		table_fail_closed "$(current)"
 		log "no healthy eligible leg (legs='${LEGS:-none}' target=$TARGET); selection left at '$(current)'"
+		# The SELECTION is left alone; the RECORD is not. No level is being
+		# asserted this tick, so a leg that has just stopped carrying must not
+		# keep claiming mode=net, and the record must not keep naming a leg the
+		# policy no longer has. Measured 2026-12-16 on this unit: file
+		# active=wwan0 mode=link vs policy wwan, ~6,200 consecutive no-selection
+		# ticks over 26 h, so `--status` read `mode=stale` for the whole window
+		# and the one-tick marker could never be told from the outage. Reconcile
+		# to the live policy leg at mode=unknown, which is the truth: a leg is
+		# pointed at, nothing was selected this tick, and the file says so.
+		state_record "$(current)" unknown
 		return 1
 	fi
 }
