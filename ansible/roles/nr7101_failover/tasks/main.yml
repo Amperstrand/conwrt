@@ -119,7 +119,8 @@
     for pair in "{{ role_path }}/files/nr7101-failover:/usr/bin/nr7101-failover" \
                 "{{ role_path }}/files/nr7101-failover.init:/etc/init.d/nr7101-failover" \
                 "{{ role_path }}/files/nr7101-zone-guard:/usr/sbin/nr7101-zone-guard" \
-                "{{ role_path }}/files/nr7101-pbr-ruleset:/usr/sbin/nr7101-pbr-ruleset"; do
+                "{{ role_path }}/files/nr7101-pbr-ruleset:/usr/sbin/nr7101-pbr-ruleset" \
+                "{{ role_path }}/files/nr7101-pbr-p2p-patch.uc:/usr/share/nr7101-pbr-p2p-patch.uc"; do
       src="${pair%%:*}"; dst="${pair#*:}"
       want="$(sha256sum "$src" | cut -d' ' -f1)"
       have="$(ssh $opts -p "$port" "$user@$host" "sha256sum $dst 2>/dev/null | cut -d' ' -f1" || true)"
@@ -136,6 +137,40 @@
   register: failover_files
   changed_when: "'changed=1' in failover_files.stdout"
   failed_when: failover_files.rc != 0
+
+- name: Patch pbr to accept a gateway-less point-to-point uplink (conwrt#1225)
+  # pbr 1.2.2's is_wan_up() requires a GATEWAY, and a p2p WWAN bearer has none
+  # (netifd reports nexthop 0.0.0.0, the kernel installs `default dev`). So a
+  # LINK-level selection never reaches the live ruleset: pbr prints "going back
+  # to boot mode" and leaves the PREVIOUS leg's `goto pbr_mark_*` in force.
+  # Measured on 192.168.1.1 on 2026-12-16 (conwrt#1225).
+  #
+  # The patch is applied once, only to the exact pbr init script this role was
+  # verified against (sha256 gate), is a no-op once its marker is present, and
+  # is syntax-checked after writing. A pbr package upgrade replaces the script;
+  # the converge then re-applies (or fails closed on an unknown sha256 rather
+  # than patching text it never read).
+  ansible.builtin.raw: |
+    set -e
+    target='{{ nr7101_failover_pbr_init }}'
+    backup='{{ nr7101_failover_pbr_init_backup }}'
+    patch='/usr/share/nr7101-pbr-p2p-patch.uc'
+    if grep -q 'nr7101-p2p' "$target" 2>/dev/null; then echo unchanged; exit 0; fi
+    have="$(sha256sum "$target" | cut -d' ' -f1)"
+    want='{{ nr7101_failover_pbr_init_sha256 }}'
+    if [ "$have" != "$want" ]; then
+      echo "pbr-init-sha-mismatch: have=$have want=$want"
+      exit 1
+    fi
+    cp -p "$target" "$backup" || exit 1
+    out="$(ucode "$patch" "$target")" || { echo "$out"; exit 1; }
+    echo "$out"
+    grep -q 'nr7101-p2p' "$target" || { echo "patch-marker-missing"; exit 1; }
+    sh -n "$target" || { echo "patch-syntax-fail"; exit 1; }
+    echo written
+  register: failover_pbr_patch
+  changed_when: "'written' in failover_pbr_patch.stdout"
+  failed_when: failover_pbr_patch.rc != 0
 
 - name: Write the failover configuration (idempotent)
   ansible.builtin.raw: |
@@ -545,7 +580,7 @@
   ansible.builtin.raw: |
     set -e
     /etc/init.d/pbr enable >/dev/null 2>&1 || true
-    changed='{{ 1 if (failover_pbr.changed or failover_fw.changed or failover_metric.changed) else 0 }}'
+    changed='{{ 1 if (failover_pbr.changed or failover_fw.changed or failover_metric.changed or failover_pbr_patch.changed) else 0 }}'
     live=0
     nft list chain inet fw4 pbr_prerouting >/dev/null 2>&1 && live=1
     if [ "$changed" = 0 ] && [ "$live" = 1 ]; then echo unchanged; exit 0; fi

@@ -130,192 +130,228 @@
   register: fo_counters_before
   changed_when: false
 
-- name: Take the trusted leg out of service
-  ansible.builtin.raw: |
-    sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
-    ifdown "$sel"
-    echo "downed=$sel"
-  register: fo_down
-  changed_when: true
+- name: Fault the trusted leg, prove the move, and restore it
+  block:
+  - name: Take the trusted leg out of service
+    ansible.builtin.raw: |
+      sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
+      ifdown "$sel"
+      echo "downed=$sel"
+    register: fo_down
+    changed_when: true
 
-- name: Wait for the daemon to move to the fallback leg
-  ansible.builtin.raw: |
-    other="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^other=//p')"
-    i=0
-    while [ "$i" -lt 20 ]; do
-      sel="$(/usr/bin/nr7101-failover --status | sed -n 's/^selected=//p' | head -1)"
-      [ "$sel" = "$other" ] && { echo "moved-to=$sel"; exit 0; }
-      i=$((i + 1))
-      sleep 5
-    done
-    echo "did-not-move expected=$other observed=$sel"
-    exit 1
-  register: fo_moved
-  changed_when: false
-  failed_when: fo_moved.rc != 0
+  - name: Wait for the daemon to move to the fallback leg
+    ansible.builtin.raw: |
+      other="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^other=//p')"
+      i=0
+      while [ "$i" -lt 20 ]; do
+        sel="$(/usr/bin/nr7101-failover --status | sed -n 's/^selected=//p' | head -1)"
+        [ "$sel" = "$other" ] && { echo "moved-to=$sel"; exit 0; }
+        i=$((i + 1))
+        sleep 5
+      done
+      echo "did-not-move expected=$other observed=$sel"
+      exit 1
+    register: fo_moved
+    changed_when: false
+    failed_when: fo_moved.rc != 0
 
-- name: Require the move to be recorded at a real selection level
-  # A move with no level would be a green status with no internet behind it.
-  # `link` is the honest label when the fallback is up with no first hop and no
-  # entitlement: the policy DID move, packets DID leave by it, and the line
-  # cannot carry them further. Reporting that as `net` is the substitution this
-  # whole daemon exists to prevent.
-  ansible.builtin.raw: |
-    out="$(/usr/bin/nr7101-failover --status)"
-    mode="$(printf '%s\n' "$out" | sed -n 's/^mode=//p' | head -1)"
-    case "$mode" in
-      net|reach|link) echo "selection-level=$mode" ;;
-      *) echo "no-selection-level (mode=$mode)"; printf '%s\n' "$out"; exit 1 ;;
-    esac
-  register: fo_level
-  changed_when: false
-  failed_when: fo_level.rc != 0
+  - name: Require the move to be recorded at a real selection level
+    # A move with no level would be a green status with no internet behind it.
+    # `link` is the honest label when the fallback is up with no first hop and no
+    # entitlement: the policy DID move, packets DID leave by it, and the line
+    # cannot carry them further. Reporting that as `net` is the substitution this
+    # whole daemon exists to prevent.
+    ansible.builtin.raw: |
+      out="$(/usr/bin/nr7101-failover --status)"
+      mode="$(printf '%s\n' "$out" | sed -n 's/^mode=//p' | head -1)"
+      case "$mode" in
+        net|reach|link) echo "selection-level=$mode" ;;
+        *) echo "no-selection-level (mode=$mode)"; printf '%s\n' "$out"; exit 1 ;;
+      esac
+    register: fo_level
+    changed_when: false
+    failed_when: fo_level.rc != 0
 
-- name: Assert the live policy and the marked route use the fallback device
-  # The selection is uci. This is the ruleset plus the route a marked packet
-  # actually takes. A policy that names the leg but whose table has no default
-  # (conwrt#1082) passes a uci check and blackholes the unit.
-  ansible.builtin.raw: |
-    policy='{{ nr7101_failover_policy }}'
-    other="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^other=//p')"
-    dev=""
-    for leg in {{ nr7101_failover_lan_legs | map(attribute='name') | join(' ') }}; do
-      [ "$leg" = "$other" ] && dev="$(ubus call network.interface.$leg status 2>/dev/null | jsonfilter -e '@.l3_device')"
-    done
-    [ -n "$dev" ] || { echo "no-device-for=$other"; exit 1; }
-    cur="$(uci -q get "pbr.$policy.interface")"
-    [ "$cur" = "$other" ] || { echo "policy-not-moved: $cur"; exit 1; }
-    mark="$(nft -a list chain inet fw4 pbr_prerouting 2>/dev/null \
-            | sed -n 's/.*goto pbr_mark_\(0x[0-9a-f]*\).*/\1/p' | head -1)"
-    [ -n "$mark" ] || { echo "no-policy-mark"; exit 1; }
-    route="$(ip route get {{ nr7101_failover_probe_target }} mark "$mark" 2>/dev/null)"
-    echo "$route" | grep -q "dev $dev " || {
-      echo "marked-route-does-not-use-$dev: $route"; exit 1; }
-    echo "fallback-device=$dev mark=$mark"
-    echo "marked-route=$route"
-  register: fo_route
-  changed_when: false
-  failed_when: fo_route.rc != 0
+  - name: Assert the live policy and the marked route use the fallback device
+    # The selection is uci. This is the ruleset plus the route a marked packet
+    # actually takes. A policy that names the leg but whose table has no default
+    # (conwrt#1082) passes a uci check and blackholes the unit.
+    ansible.builtin.raw: |
+      policy='{{ nr7101_failover_policy }}'
+      other="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^other=//p')"
+      dev=""
+      for leg in {{ nr7101_failover_lan_legs | map(attribute='name') | join(' ') }}; do
+        [ "$leg" = "$other" ] && dev="$(ubus call network.interface.$leg status 2>/dev/null | jsonfilter -e '@.l3_device')"
+      done
+      [ -n "$dev" ] || { echo "no-device-for=$other"; exit 1; }
+      cur="$(uci -q get "pbr.$policy.interface")"
+      [ "$cur" = "$other" ] || { echo "policy-not-moved: $cur"; exit 1; }
+      mark="$(nft -a list chain inet fw4 pbr_prerouting 2>/dev/null \
+              | sed -n 's/.*goto pbr_mark_\(0x[0-9a-f]*\).*/\1/p' | head -1)"
+      [ -n "$mark" ] || { echo "no-policy-mark"; exit 1; }
+      route="$(ip route get {{ nr7101_failover_probe_target }} mark "$mark" 2>/dev/null || true)"
+      if echo "$route" | grep -q "dev $dev "; then
+        echo "fallback-device=$dev mark=$mark"
+        echo "marked-route=$route"
+        exit 0
+      fi
+      # `ip route get <target> mark <mark>` prints NOTHING when the marked
+      # lookup lands on an `unreachable default` — which is exactly the
+      # fail-closed backstop the daemon installs in pbr_<leg> (the conwrt#1082
+      # leak guard). That is the guard working, but it also means no client
+      # packet leaves by a LINK-only fallback: the packet is dropped before it
+      # reaches the forward chain, so the packet-forward gate below cannot be
+      # satisfied either. Measured on 192.168.1.1 on 2026-12-16: the assertion
+      # reported `marked-route-does-not-use-wwand0: ` with an empty route and
+      # aborted the play. Name the state instead of a blank route.
+      if ip route show table "pbr_$other" 2>/dev/null | grep -qE '^(unreachable|blackhole) default'; then
+        echo "fallback-table-fail-closed=$other: the marked route is unreachable, no packet can leave by $dev (link-only fallback)"
+        exit 1
+      fi
+      echo "marked-route-does-not-use-$dev: $route"; exit 1
+    register: fo_route
+    changed_when: false
+    failed_when: fo_route.rc != 0
 
-- name: Find the controller interface on the unit's LAN
-  # A client packet is the only way to move a FORWARD counter. The interface
-  # used to reach the unit is exactly the LAN client interface.
-  ansible.builtin.shell: |
-    set -e
-    dev="$(ip -4 route get {{ ansible_host }} | sed -n 's/.*dev \([^ ]*\).*/\1/p' | head -1)"
-    [ -n "$dev" ] || { echo "no-local-route-to-the-unit"; exit 1; }
-    ip -4 addr show dev "$dev" | grep -q 'inet ' || { echo "no-address-on-$dev"; exit 1; }
-    echo "$dev"
-  args:
-    executable: /bin/sh
-  delegate_to: localhost
-  register: fo_client_dev
-  changed_when: false
-  failed_when: fo_client_dev.rc != 0
+  - name: Find the controller interface on the unit's LAN
+    # A client packet is the only way to move a FORWARD counter. The interface
+    # used to reach the unit is exactly the LAN client interface.
+    ansible.builtin.shell: |
+      set -e
+      dev="$(ip -4 route get {{ ansible_host }} | sed -n 's/.*dev \([^ ]*\).*/\1/p' | head -1)"
+      [ -n "$dev" ] || { echo "no-local-route-to-the-unit"; exit 1; }
+      ip -4 addr show dev "$dev" | grep -q 'inet ' || { echo "no-address-on-$dev"; exit 1; }
+      echo "$dev"
+    args:
+      executable: /bin/sh
+    delegate_to: localhost
+    register: fo_client_dev
+    changed_when: false
+    failed_when: fo_client_dev.rc != 0
 
-- name: Send real client traffic for the fallback leg to forward
-  ansible.builtin.shell: |
-    set -e
-    dev="$(echo '{{ fo_client_dev.stdout }}' | tr -d '[:space:]')"
-    target='{{ nr7101_failover_probe_target }}'
-    sudo -n ip route replace "$target/32" via {{ ansible_host }} dev "$dev" metric 5
-    trap 'sudo -n ip route del "$target/32" via {{ ansible_host }} dev "$dev" 2>/dev/null || true' EXIT INT TERM
-    ping -c 3 -W 2 "$target" >/dev/null 2>&1 || true
-  args:
-    executable: /bin/sh
-  delegate_to: localhost
-  register: fo_client_traffic
-  changed_when: false
-  failed_when: fo_client_traffic.rc != 0
+  - name: Send real client traffic for the fallback leg to forward
+    ansible.builtin.shell: |
+      set -e
+      dev="$(echo '{{ fo_client_dev.stdout }}' | tr -d '[:space:]')"
+      target='{{ nr7101_failover_probe_target }}'
+      sudo -n ip route replace "$target/32" via {{ ansible_host }} dev "$dev" metric 5
+      trap 'sudo -n ip route del "$target/32" via {{ ansible_host }} dev "$dev" 2>/dev/null || true' EXIT INT TERM
+      ping -c 3 -W 2 "$target" >/dev/null 2>&1 || true
+    args:
+      executable: /bin/sh
+    delegate_to: localhost
+    register: fo_client_traffic
+    changed_when: false
+    failed_when: fo_client_traffic.rc != 0
 
-- name: Read the per-leg forward counters after the fault traffic
-  ansible.builtin.raw: |
-    for dev in {{ nr7101_failover_legs | map(attribute='device') | join(' ') }}; do
-      n="$(nft list chain inet nr7101_failover legfwd 2>/dev/null \
-           | grep "oifname \"$dev\"" | sed -n 's/.*counter packets \([0-9]*\).*/\1/p' | head -1)"
-      echo "after.$dev=${n:-0}"
-    done
-  register: fo_counters_after
-  changed_when: false
+  - name: Read the per-leg forward counters after the fault traffic
+    ansible.builtin.raw: |
+      for dev in {{ nr7101_failover_legs | map(attribute='device') | join(' ') }}; do
+        n="$(nft list chain inet nr7101_failover legfwd 2>/dev/null \
+             | grep "oifname \"$dev\"" | sed -n 's/.*counter packets \([0-9]*\).*/\1/p' | head -1)"
+        echo "after.$dev=${n:-0}"
+      done
+    register: fo_counters_after
+    changed_when: false
 
-- name: Require the fallback leg to have forwarded the client packets
-  vars:
-    fo_other_dev: >-
-      {{ (nr7101_failover_legs | selectattr('name', 'equalto',
-            (fo_legs.stdout | regex_search('(?m)^other=(\\S+)', '\\1') | first))
-          | map(attribute='device') | first) }}
-    fo_before_n: >-
-      {{ fo_counters_before.stdout | regex_search('(?m)^before\\.' ~ fo_other_dev ~ '=(\\d+)\r?$', '\\1')
-         | first | default('0') | int }}
-    fo_after_n: >-
-      {{ fo_counters_after.stdout | regex_search('(?m)^after\\.' ~ fo_other_dev ~ '=(\\d+)\r?$', '\\1')
-         | first | default('0') | int }}
-  ansible.builtin.assert:
-    that:
-      - (fo_after_n - fo_before_n) >= 3
-    fail_msg: |
-      The policy moved but the fallback device {{ fo_other_dev }} forwarded
-      {{ fo_after_n | int - fo_before_n | int }} packets (need >= 3).
-      before: {{ fo_counters_before.stdout }}
-      after:  {{ fo_counters_after.stdout }}
-    success_msg: >-
-      {{ fo_other_dev }} forwarded {{ fo_after_n | int - fo_before_n | int }}
-      packets of real LAN client traffic while the trusted leg was down.
+  - name: Require the fallback leg to have forwarded the client packets
+    vars:
+      fo_other_dev: >-
+        {{ (nr7101_failover_legs | selectattr('name', 'equalto',
+              (fo_legs.stdout | regex_search('(?m)^other=(\\S+)', '\\1') | first))
+            | map(attribute='device') | first) }}
+      fo_before_n: >-
+        {{ fo_counters_before.stdout | regex_search('(?m)^before\\.' ~ fo_other_dev ~ '=(\\d+)\r?$', '\\1')
+           | first | default('0') | int }}
+      fo_after_n: >-
+        {{ fo_counters_after.stdout | regex_search('(?m)^after\\.' ~ fo_other_dev ~ '=(\\d+)\r?$', '\\1')
+           | first | default('0') | int }}
+    ansible.builtin.assert:
+      that:
+        - (fo_after_n - fo_before_n) >= 3
+      fail_msg: |
+        The policy moved but the fallback device {{ fo_other_dev }} forwarded
+        {{ fo_after_n | int - fo_before_n | int }} packets (need >= 3).
+        before: {{ fo_counters_before.stdout }}
+        after:  {{ fo_counters_after.stdout }}
+      success_msg: >-
+        {{ fo_other_dev }} forwarded {{ fo_after_n | int - fo_before_n | int }}
+        packets of real LAN client traffic while the trusted leg was down.
 
-- name: Restore the original leg
-  ansible.builtin.raw: |
-    sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
-    ifup "$sel"
-    echo "upped=$sel"
-  register: fo_up
-  changed_when: true
+  - name: Restore the original leg
+    ansible.builtin.raw: |
+      sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
+      ifup "$sel"
+      echo "upped=$sel"
+    register: fo_up
+    changed_when: true
 
-- name: Wait for the daemon to move back
-  ansible.builtin.raw: |
-    sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
-    i=0
-    while [ "$i" -lt 40 ]; do
-      now="$(/usr/bin/nr7101-failover --status | sed -n 's/^selected=//p' | head -1)"
-      [ "$now" = "$sel" ] && { echo "moved-back-to=$now"; exit 0; }
-      i=$((i + 1))
-      sleep 5
-    done
-    echo "did-not-move-back expected=$sel observed=$now"
-    exit 1
-  register: fo_back
-  changed_when: false
-  failed_when: fo_back.rc != 0
+  - name: Wait for the daemon to move back
+    ansible.builtin.raw: |
+      sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
+      i=0
+      while [ "$i" -lt 40 ]; do
+        now="$(/usr/bin/nr7101-failover --status | sed -n 's/^selected=//p' | head -1)"
+        [ "$now" = "$sel" ] && { echo "moved-back-to=$now"; exit 0; }
+        i=$((i + 1))
+        sleep 5
+      done
+      echo "did-not-move-back expected=$sel observed=$now"
+      exit 1
+    register: fo_back
+    changed_when: false
+    failed_when: fo_back.rc != 0
 
-- name: Assert the restored leg carries internet again
-  # The direction that CAN be closed end-to-end on this unit: the leg that has
-  # internet must have it back, measured from the node through that device.
-  ansible.builtin.raw: |
-    sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
-    dev="$(ubus call network.interface.$sel status 2>/dev/null | jsonfilter -e '@.l3_device')"
-    /usr/bin/nr7101-failover --status | grep -q '^mode=net$' || {
-      echo "restored but mode is not net"; /usr/bin/nr7101-failover --status; exit 1; }
-    # The probe must leave by the restored leg, not merely succeed. Reading the
-    # route the kernel would use is the difference between "internet works" and
-    # "internet works through this door"; the latter is what failover claims.
-    ip route get {{ nr7101_failover_probe_target }} oif "$dev" 2>/dev/null \
-      | grep -q "dev $dev " || {
-      echo "restored leg does not own the egress for the probe target"; exit 1; }
-    ping -c 3 -W 2 -I "$dev" {{ nr7101_failover_probe_target }} >/dev/null 2>&1 || {
-      echo "no-internet-through-$dev after restore"; exit 1; }
-    echo "internet-restored-via=$dev (egress=own)"
-  register: fo_internet
-  changed_when: false
-  failed_when: fo_internet.rc != 0
+  - name: Assert the restored leg carries internet again
+    # The direction that CAN be closed end-to-end on this unit: the leg that has
+    # internet must have it back, measured from the node through that device.
+    ansible.builtin.raw: |
+      sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
+      dev="$(ubus call network.interface.$sel status 2>/dev/null | jsonfilter -e '@.l3_device')"
+      /usr/bin/nr7101-failover --status | grep -q '^mode=net$' || {
+        echo "restored but mode is not net"; /usr/bin/nr7101-failover --status; exit 1; }
+      # The probe must leave by the restored leg, not merely succeed. Reading the
+      # route the kernel would use is the difference between "internet works" and
+      # "internet works through this door"; the latter is what failover claims.
+      ip route get {{ nr7101_failover_probe_target }} oif "$dev" 2>/dev/null \
+        | grep -q "dev $dev " || {
+        echo "restored leg does not own the egress for the probe target"; exit 1; }
+      ping -c 3 -W 2 -I "$dev" {{ nr7101_failover_probe_target }} >/dev/null 2>&1 || {
+        echo "no-internet-through-$dev after restore"; exit 1; }
+      echo "internet-restored-via=$dev (egress=own)"
+    register: fo_internet
+    changed_when: false
+    failed_when: fo_internet.rc != 0
 
-- name: Record the two-direction evidence
-  ansible.builtin.debug:
-    msg:
-      - "pre-fault: {{ fo_before.stdout_lines | join(' | ') }}"
-      - "fault: {{ fo_down.stdout | trim }}"
-      - "direction A->B: {{ fo_moved.stdout | trim }}"
-      - "level: {{ fo_level.stdout | trim }}"
-      - "policy: {{ fo_route.stdout_lines | join(' | ') }}"
-      - "packets: {{ fo_counters_before.stdout_lines | join(' ') }} -> {{ fo_counters_after.stdout_lines | join(' ') }}"
-      - "restore: {{ fo_up.stdout | trim }}"
-      - "direction B->A: {{ fo_back.stdout | trim }}"
-      - "internet: {{ fo_internet.stdout | trim }}"
+  - name: Record the two-direction evidence
+    ansible.builtin.debug:
+      msg:
+        - "pre-fault: {{ fo_before.stdout_lines | join(' | ') }}"
+        - "fault: {{ fo_down.stdout | trim }}"
+        - "direction A->B: {{ fo_moved.stdout | trim }}"
+        - "level: {{ fo_level.stdout | trim }}"
+        - "policy: {{ fo_route.stdout_lines | join(' | ') }}"
+        - "packets: {{ fo_counters_before.stdout_lines | join(' ') }} -> {{ fo_counters_after.stdout_lines | join(' ') }}"
+        - "restore: {{ fo_up.stdout | trim }}"
+        - "direction B->A: {{ fo_back.stdout | trim }}"
+        - "internet: {{ fo_internet.stdout | trim }}"
+
+  always:
+    - name: Restore the trusted leg even when a gate above failed
+      # A failed assertion inside the block aborts the play before the
+      # "Restore the original leg" task, so without this the `ifdown` above is
+      # never undone. Measured on 192.168.1.1 on 2026-12-16: the gate died at
+      # the marked-route assertion and the STA leg was left ifdown
+      # (network.wwan up=false, autostart=false, no IPv4) — the same residual
+      # that had already left this unit without any uplink for days. The
+      # restore is idempotent: on the passing path the leg is already up and
+      # this only reports it.
+      ansible.builtin.raw: |
+        sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
+        [ -n "$sel" ] || { echo "restore: no-trusted-leg-recorded"; exit 0; }
+        up="$(ubus call network.interface.$sel status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)"
+        if [ "$up" = true ]; then echo "restore: $sel already up"; exit 0; fi
+        ifup "$sel"
+        echo "restore: $sel brought back up"
+      changed_when: false

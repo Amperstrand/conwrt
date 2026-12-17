@@ -1042,3 +1042,29 @@ def test_a_selecting_tick_still_records_the_real_level(tmp_path):
         "a selecting tick must still name the picked leg and its level; got: "
         + repr(_state(tmp_path))
     )
+
+
+def test_a_link_selection_is_held_across_ticks_instead_of_degrading_to_unknown(tmp_path):
+    """conwrt#1226: `mode=link` must not be overwritten by the next tick.
+
+    Measured on 192.168.1.1 on 2026-12-16: `ifdown wwan` moved the policy to
+    `wwan0` and recorded mode=link; 40 s later the SAME selection read
+    mode=unknown, because the link rung asked "is the policy's leg up?" about
+    the leg it had just moved TO and fell into the no-selection branch. A
+    steady-state LINK fallback must keep naming its own level.
+    """
+    h = _harness(tmp_path)
+    _leg(h, "wwan", up=False, dev="phy0-sta0", probe_ok=False, reach_ok=False)
+    _leg(h, "wwan0", up=True, dev="wwand0", probe_ok=False, gateway=P2P_NEXTHOP)
+
+    first = _run(h, "--once")
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert h["value"](f"pbr.{POLICY}.interface") == "wwan0"
+    assert (tmp_path / "state").read_text() == "active=wwan0\nmode=link\n"
+
+    second = _run(h, "--once")
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert (tmp_path / "state").read_text() == "active=wwan0\nmode=link\n", (
+        "the held LINK selection degraded to unknown on the next tick"
+    )
+    assert h["calls"]() == ["reload"], "a held selection must not reload pbr every tick"
