@@ -17,6 +17,8 @@
 //!   everywhere std does.
 
 pub mod block;
+#[cfg(target_os = "linux")]
+pub mod dlink;
 pub mod execute;
 pub mod fingerprint;
 pub mod maas;
