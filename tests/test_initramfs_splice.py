@@ -155,7 +155,13 @@ def overlay_tree(root: Path) -> Path:
     (rc / "S99conwrt-self-install").symlink_to("../init.d/conwrt-self-install")
     ud = files / "etc" / "uci-defaults"
     ud.mkdir()
-    (ud / "99-conwrt-identity").write_text("uci set system.@system[0].hostname='x'\n")
+    ident = ud / "99-conwrt-identity"
+    ident.write_text("uci set system.@system[0].hostname='x'\n")
+    # PINNED, not inherited: without this the file takes whatever the caller's
+    # umask produced, so the suite passed under umask 022 and failed under the
+    # umask 002 that is the Debian/Ubuntu per-user default (#1216). Every other
+    # entry here is pinned for the same reason; this one was missed.
+    ident.chmod(0o644)
     return root
 
 
@@ -263,6 +269,28 @@ class TestInsertEntries:
 class TestOverlayEntries:
     ALL_NAMES = ["etc", "etc/init.d", "etc/init.d/conwrt-self-install", "etc/rc.d",
                  "etc/rc.d/S99conwrt-self-install", "etc/uci-defaults", "etc/uci-defaults/99-conwrt-identity"]
+
+    def test_overlay_tree_modes_do_not_depend_on_the_caller_umask(self, tmp_path):
+        """The fixture must pin every mode it asserts on (#1216).
+
+        A regular file created under umask 002 lands 0o664, so an unpinned
+        fixture passed on a umask-022 CI runner and failed on the umask-002
+        default of a Debian/Ubuntu user shell. Build the tree under both
+        umasks and require identical modes.
+        """
+        import os
+
+        def modes(umask: int) -> dict[str, int]:
+            d = tmp_path / f"umask-{umask:03o}"
+            d.mkdir()
+            old = os.umask(umask)
+            try:
+                root = overlay_tree(d)
+                return {e.path: e.mode for e in splice_mod.overlay_entries(root / "files")}
+            finally:
+                os.umask(old)
+
+        assert modes(0o022) == modes(0o002)
 
     def test_walk_orders_parents_first_and_classifies_types(self, tmp_path):
         root = overlay_tree(tmp_path)
