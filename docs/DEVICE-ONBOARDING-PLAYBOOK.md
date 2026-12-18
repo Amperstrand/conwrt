@@ -6,6 +6,7 @@ Where it sits: **after** discovery (`prompts/step-01`–`step-04`, read-only), *
 `docs/process.md` §4.5 (adoption), **before** any flash prompt (`prompts/serial-03/04`,
 `prompts/recovery-*`, `docs/zycast.md`). It is the pattern layer under `AGENTS.md` (the binding
 rules) — never a substitute for them. Operational form: `prompts/step-05-bank-and-qualify.md`.
+Campaign status and remaining milestones: `docs/NR7102-NR7103-PORTING-STATUS.md`.
 
 ---
 
