@@ -88,6 +88,14 @@ nr7101_failover_flush_stale_ruleset: false
 nr7101_failover_nft_snapshot: /usr/share/nftables.d/ruleset-post/30-pbr.nft
 nr7101_failover_policy_comment: NR7101 LAN failover
 
+# The pbr init script the #1225 p2p patch was verified against (pbr 1.2.2-r20
+# on OpenWrt 25.12.4). The role patches ONLY this exact file: an upgrade that
+# changes it fails closed instead of being edited with needles that no longer
+# match. Backup kept beside the unit's nft snapshot backups.
+nr7101_failover_pbr_init: /etc/init.d/pbr
+nr7101_failover_pbr_init_sha256: 04b003f230d63f51c28eb4d5978f71d82776909cccdd89ff89328bb3b1039fff
+nr7101_failover_pbr_init_backup: /etc/nr7101-failover/pbr.init.orig
+
 # The daemon's state file. The converge deletes it when it moves the policy's
 # interface (conwrt#1211), so the next tick is authoritative instead of a
 # `--status` that prints two different active legs.

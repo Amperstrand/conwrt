@@ -904,7 +904,7 @@ def test_verify_assertions_tolerate_a_stray_cr():
     """Defence in depth: a CR must not turn a green gate red (or vice versa)."""
     body = read(VERIFY)
     assert "(?m)^own_path=([2-9]|[1-9][0-9])\\r?$" in body
-    assert "=(\\\\d+)\\r?$" in body
+    assert "=(\\d+)\\r?$" in body
 
 
 # --- conwrt#1212: a converge that only owns ITS section is not a converge ----
@@ -1480,3 +1480,86 @@ def test_the_flush_is_opt_in_and_off_by_default():
     )
     body = read(TASKS)
     assert "nr7101_failover_flush_stale_ruleset" in body
+
+
+def test_verify_gate_restores_the_trusted_leg_even_when_a_gate_fails():
+    """A failed assertion after the `ifdown` must not leave the unit offline.
+
+    Measured on 192.168.1.1 on 2026-12-16: the gate died at the marked-route
+    assertion and the trusted STA leg stayed ifdown (network.wwan up=false,
+    autostart=false, no IPv4) — the same residual that had left the unit with
+    no uplink for days until `ifup wwan` was run by hand. The fault sequence
+    therefore lives in a `block:` and the restore runs in `always:`.
+    """
+    body = read(VERIFY)
+    assert "\n  block:\n" in body, "the fault sequence is not wrapped in a block"
+    assert "\n  always:\n" in body, "no always: restore — a failed gate leaves the leg down"
+    block, always = body.split("\n  always:\n", 1)
+    assert 'ifdown "$sel"' in block, "the fault is not inside the block"
+    assert 'ifup "$sel"' in always, "the always: section does not bring the trusted leg back"
+    assert "already up" in always, (
+        "the always restore must be idempotent so the passing path is not disturbed"
+    )
+
+
+def test_marked_route_gate_names_the_fail_closed_backstop_not_a_blank_route():
+    """A LINK-only fallback has an `unreachable default` in pbr_<leg>.
+
+    The daemon installs it on purpose (a marked packet must not fall through to
+    main, which on this unit is the metered line). `ip route get <target> mark
+    <mark>` then prints nothing — the old assertion reported
+    `marked-route-does-not-use-wwand0: ` with an empty route, which names no
+    cause. It must say the table is fail-closed instead.
+    """
+    body = read(VERIFY)
+    assert "fallback-table-fail-closed=" in body
+    assert "'^(unreachable|blackhole) default'" in body
+    assert 'ip route get {{ nr7101_failover_probe_target }} mark "$mark" 2>/dev/null || true' in body
+
+
+def test_pbr_p2p_patch_is_shipped_sha_gated_and_idempotent():
+    """conwrt#1225: pbr 1.2.2 refuses a gateway-less p2p uplink.
+
+    is_wan_up() requires a gateway, so a LINK selection never reaches the live
+    ruleset. The role ships a literal-string patcher, applied only to the exact
+    pbr init script it was verified against, and a no-op once its marker is
+    present. These assertions pin the three failure shapes that would make it
+    worse than no patch: no sha gate, no idempotence, no syntax check.
+    """
+    patcher = ROLE / "files/nr7101-pbr-p2p-patch.uc"
+    body = read(patcher)
+    tasks = read(TASKS)
+    defaults = read(DEFAULTS)
+    assert "nr7101-p2p" in body and "already-applied" in body
+    assert "pbr_p2p_dev_has_onlink_default" in body and "pbr_p2p_uplink_up" in body
+    # Fail closed when a needle count is unexpected (an upgrade changed the text).
+    assert "FAIL:is_wan_up-match=" in body and "FAIL:elif-match=" in body
+    assert "04b003f230d63f51c28eb4d5978f71d82776909cccdd89ff89328bb3b1039fff" in defaults
+    assert "pbr-init-sha-mismatch" in tasks, "the patch task has no sha gate"
+    assert "patch-marker-missing" in tasks, "no readback after patching"
+    assert "sh -n" in tasks, "the patched init script is not syntax-checked"
+    assert "grep -q 'nr7101-p2p'" in tasks, "not idempotent: re-applies every converge"
+    assert "nr7101-pbr-p2p-patch.uc:/usr/share/nr7101-pbr-p2p-patch.uc" in tasks, (
+        "the patcher is never pushed to the unit"
+    )
+
+
+def test_counter_vars_regex_is_single_escaped_in_the_jinja_string():
+    """The counter assertion's regexes went through Jinja AND Python regex.
+
+    Written `'(?m)^other=(\\\\S+)'` in the YAML block scalar, Jinja yields the
+    Python string `\\S+` — a literal backslash and S — so regex_search returns
+    None and templating dies with `'NoneType' object has no attribute 'group'`.
+    Measured on 192.168.1.1 on 2026-12-17: the gate passed the move, the level,
+    the marked route and the traffic step, then failed here. The variable
+    expressions must carry a SINGLE-escaped regex inside the Jinja literal.
+    """
+    body = read(VERIFY)
+    assert "regex_search('(?m)^other=(\\\\S+)'" not in body
+    assert "regex_search('(?m)^other=(\\S+)'" in body
+    assert "regex_search('(?m)^before\\\\.'" not in body
+    assert "'=(\\\\d+)" not in body, "capture groups are double-escaped in Jinja"
+    assert "regex_search('(?m)^other=(\\S+)', '\\\\1')" not in body, (
+        "regex_search's group argument is a Jinja string too: '\\\\1' reaches "
+        "it as two backslashes and AnsibleFilterError/AttributeError follows"
+    )

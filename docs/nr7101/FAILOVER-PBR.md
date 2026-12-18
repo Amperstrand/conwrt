@@ -350,6 +350,8 @@ eligible and would have passed `ifdown "wwan\r"`.
 | `already-installed` matched the substring test for a fresh install | every converge reported changed and re-ran the pbr reload | `test_pbr_install_is_not_changed_by_its_already_installed_branch` |
 | the unit's pty turned `raw` stdout into CRLF | `^own_path=2$` did not match `own_path=2\r\n`; a registered `wwan\r` would reach `ifdown` | `test_raw_output_from_the_unit_is_not_run_through_a_pty`, `test_verify_assertions_tolerate_a_stray_cr` |
 | the fail-closed backstop was re-installed and re-logged every tick | `ip route show table pbr_wwan` prints `... 42760 ` with a trailing space (BusyBox), so the `42760$` grep never matched | `test_a_backstop_with_busybox_trailing_space_is_not_reinstalled_every_tick` |
+| a failed assertion after the fault left the trusted leg ifdown | measured 2026-12-16: gate died at the marked-route assertion, `network.wwan up=false autostart=false`, no IPv4 | `test_verify_gate_restores_the_trusted_leg_even_when_a_gate_fails` |
+| the marked-route gate reported a blank route instead of the fail-closed table | `ip route get 1.1.1.1 mark 0x30000` -> Host is unreachable; `unreachable default` in `pbr_wwan0` | `test_marked_route_gate_names_the_fail_closed_backstop_not_a_blank_route` |
 | a converge owned only its own pbr policy, so foreign `policy`/`include` sections survived and kept steering LAN traffic | live `pbr.pbrprobe` (metered leg) + `pbr.inc1`; `goto pbr_mark_0x030000 comment "pbrprobe"`, `ip rule 29998 ... lookup pbr_wwan0`; converge still reported `unchanged` (conwrt#1212) | `test_foreign_policy_and_include_sections_are_deleted`, `test_the_owned_policy_is_never_pruned`, `test_prune_can_be_turned_off_by_the_operator`, `test_a_foreign_section_makes_a_converged_unit_change`, `test_prune_is_on_by_default` |
 | the prune matched only named `policy`/`include` sections, so an ANONYMOUS `pbr.@pbrprobe[0]=pbrprobe` survived `uci show` while pbr kept compiling it | measured after a successful converge; `uci show pbr` clean, chain still carried `goto pbr_mark_0x030000` (conwrt#1214) | `test_anonymous_and_other_non_config_sections_are_pruned`, `test_the_prune_keeps_the_config_section` |
 | a pruned uci file did not retract the LIVE rule: fw4 re-applies the inlined `/usr/share/nftables.d/ruleset-post/30-pbr.nft`, and pbr refuses to rebuild with no uplink up (boot mode) | `uci show pbr` clean + live `comment "pbrprobe"` in `pbr_prerouting`; `/var/run/pbr.nft` absent (conwrt#1214) | `test_live_chain_gate_goes_red_on_a_foreign_policy_comment`, `test_live_chain_gate_is_green_when_only_the_owned_policy_is_live`, `test_live_chain_gate_fails_closed_when_the_chain_cannot_be_read`, `test_the_live_chain_gate_is_in_the_verify_path_and_names_the_snapshot` |
@@ -357,6 +359,60 @@ eligible and would have passed `ifdown "wwan\r"`.
 | `--status` printed a state file that disagreed with the live policy | file `active=wwan0 mode=link` vs policy `wwan`; two active legs on one screen (conwrt#1211) | `test_status_reports_a_disagreeing_state_file_as_stale`, `test_status_prints_the_state_file_when_it_agrees_with_the_selection`, `test_status_calls_the_state_stale_when_the_policy_names_no_leg`, `test_rewriting_the_policy_interface_drops_the_stale_state_file`, `test_an_interface_that_does_not_move_keeps_the_state_file` |
 | the no-selection branch left the record untouched, so `mode=stale` was permanent during an outage instead of a one-tick transient, and the file kept naming a leg the policy had dropped | file `active=wwan0 mode=link` vs policy `wwan`, ~6,200 consecutive no-selection ticks in 26 h (conwrt#1218) | `test_a_disagreeing_record_is_reconciled_on_a_no_selection_tick`, `test_a_dead_leg_loses_its_net_claim_on_a_no_selection_tick`, `test_a_policy_with_no_leg_removes_the_record_instead_of_writing_an_empty_active`, `test_a_selecting_tick_still_records_the_real_level` |
 | a converge rewrote the STA SSID but kept the key it found, so another network's PSK travelled to the new SSID | unit held `ssid=EnterSSID-2.4GHz` + a non-empty key, role default target `StarGate`; old task only set `key` when empty (conwrt#1221) | `test_sta_ssid_change_with_a_foreign_key_fails_closed`, `test_sta_ssid_change_with_a_supplied_psk_rewrites_both`, `test_sta_ssid_change_can_keep_the_key_only_by_explicit_opt_in`, `test_sta_converge_with_matching_ssid_preserves_the_key` |
+| a LINK-level selection never reached the live ruleset: pbr 1.2.2 refuses a gateway-less p2p uplink and stays in boot mode, leaving the old leg's `goto pbr_mark_*` live | live `uci=pbr_wwan0` + chain `goto pbr_mark_0x020000`; pbr log "Unknown IPv4 Gateway ... going back to boot mode" (conwrt#1225) | `test_pbr_p2p_patch_is_shipped_sha_gated_and_idempotent` |
+| a steady-state LINK selection was overwritten to `mode=unknown` on the next tick | `ifdown wwan` -> `selected=wwan0 mode=link`; 40 s later `mode=unknown` (conwrt#1226) | `test_a_link_selection_is_held_across_ticks_instead_of_degrading_to_unknown` |
+
+### A failed gate restores the trusted leg, and reports a fail-closed fallback
+
+Measured on 192.168.1.1 on 2026-12-16. The gate died at the marked-route
+assertion (`marked-route-does-not-use-wwand0: ` — an empty route). Two defects,
+both fixed here:
+
+- the fault sequence had no cleanup, so the trusted STA leg stayed ifdown
+  (`network.wwan up=false`, `autostart=false`, no IPv4) — the same residual
+  that had left the unit with no uplink for days until `ifup wwan` was run by
+  hand. The fault sequence now runs in a `block:` and the `always:` restores
+  the trusted leg (idempotent: it reports `already up` on the passing path);
+- `ip route get <target> mark <mark>` prints NOTHING when the marked lookup
+  lands on the fail-closed `unreachable default` the daemon installs. That is
+  the leak guard working, not a missing route: the gate now names it
+  `fallback-table-fail-closed=<leg>` and says no packet can leave a LINK-only
+  fallback.
+
+The deeper cross-cutting findings this run measured are tracked separately:
+a LINK-level selection never reaches the live ruleset because pbr refuses a
+gateway-less p2p interface and stays in boot mode (conwrt#1225); the
+link-level record is overwritten to `mode=unknown` on the next tick
+(conwrt#1226); and the gate's packet step cannot pass on a link-only fallback
+because the fail-closed table drops before the forward counter (conwrt#1227).
+
+### The p2p uplink patch and the held LINK selection (conwrt#1225, #1226)
+
+pbr 1.2.2 refuses a gateway-less point-to-point uplink at three places in
+`/etc/init.d/pbr`: `is_wan_up()` requires a non-empty gateway (so
+`start_service()` prints "going back to boot mode" and leaves the PREVIOUS
+leg's `goto pbr_mark_*` in the live chain), `interface_routing()` only installs
+`default dev <dev>` for `POINTOPOINT` devices (wwand0 is not one), and the
+gateway warning fires for the same reason. Measured on 192.168.1.1 on
+2026-12-16: uci said `wwan0`, the chain still marked `br-lan` at `0x020000`.
+
+The role now ships
+`files/nr7101-pbr-p2p-patch.uc` (literal-string patcher, no regex, no line
+numbers; fails closed if any needle count is unexpected; idempotent via the
+`nr7101-p2p` marker). The converge applies it ONLY to the exact pbr init
+script it was verified against (`nr7101_failover_pbr_init_sha256`,
+`04b003f2…9fff`), keeping the original at
+`/etc/nr7101-failover/pbr.init.orig`, and syntax-checks the result with `sh -n`.
+A pbr package upgrade replaces the init script; the next converge either
+re-applies the patch or fails closed on an unknown sha256. One measured trap
+encoded in the patcher: BusyBox `ip -4 route show dev <d> table all` DROPS the
+`dev` token, so the on-link test reads the unfiltered table in awk.
+
+The standalone `LINK` rung in the daemon now holds a selection already recorded
+at `mode=link` on the candidate it names (conwrt#1226). Without that exception
+the rung fired once — `ifdown wwan` moved the policy to `wwan0`, recorded
+`mode=link` — and the next tick asked "is the policy's leg up?" about `wwan0`,
+got `yes`, refused the rung and reconciled the record to `mode=unknown`.
 
 ## Known limits
 

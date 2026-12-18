@@ -207,8 +207,27 @@ pick() {
 	[ -n "$_link" ] || return 1
 	# The gate: hold the selection while the policy's own leg is still up. Only
 	# a leg that is GONE justifies the last rung.
+	# The candidate ITSELF is the exception: without it the rung could fire
+	# once and never hold. Measured on 192.168.1.1 2026-12-16 (conwrt#1226):
+	# `ifdown wwan` moved the policy to `wwan0` and recorded `mode=link`;
+	# 40 s later the SAME selection read `mode=unknown`, because the next tick
+	# asked "is the policy's leg up?" about `wwan0` — the link candidate — got
+	# `yes`, refused the rung, fell into the no-selection branch, and
+	# reconciled the record to `unknown`. So a steady-state LINK fallback
+	# could not name its own level, and the both-directions gate could pass or
+	# fail on where in the 15 s tick window it happened to read.
 	_cur="$(current)"
-	if [ -n "$_cur" ] && leg_up "$_cur"; then return 1; fi
+	if [ -n "$_cur" ] && leg_up "$_cur"; then
+		# Only a selection ALREADY HELD at this level is held: the policy names
+		# the link candidate and the record says the last selection was made at
+		# `link`. Anything else still holds, so a single lost probe cannot move
+		# the LAN onto a line that is not carrying traffic.
+		if [ "$_cur" = "$_link" ] && [ "$(state_mode)" = link ]; then
+			printf '%s link' "$_link"
+			return 0
+		fi
+		return 1
+	fi
 	printf '%s link' "$_link"
 }
 
@@ -280,6 +299,13 @@ mode=$_sr_mode"
 		return 0
 	fi
 	printf 'active=%s\nmode=%s\n' "$_sr_leg" "$_sr_mode" > "$STATE"
+}
+
+# The recorded selection level, without loading the header: pick() needs it to
+# tell a LINK selection that is already held (conwrt#1226) from a stale policy.
+state_mode() {
+	[ -f "$STATE" ] || return 0
+	sed -n 's/^mode=//p' "$STATE" 2>/dev/null | head -1
 }
 
 apply() {
