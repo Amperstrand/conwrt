@@ -312,8 +312,9 @@ pub fn build_config(args: &RecoveryFlashArgs, recipe: &Recipe) -> RecoveryConfig
 /// Exit codes: `0` the flash started (and `--expect-ip`, when given,
 /// answered); `1` the operator stopped at the confirmation; `2` a gate
 /// or transport failure — a bad image, an unknown model, a used session
-/// marker, an unreachable unit, or an upload that broke off (the marker
-/// stays: power-cycle before trying again); `3` the unit refused the
+/// marker, an unreachable unit (no marker: nothing was sent), or an
+/// upload that broke off (the marker stays: power-cycle before trying
+/// again); `3` the unit refused the
 /// image; `4` the unit accepted it but no trigger started the flash
 /// (the session stays armed: `--trigger-only`, or a power-cycle);
 /// `5` the flash started but `--expect-ip` did not answer in time.
@@ -424,18 +425,51 @@ async fn wait_for_tcp(addr: SocketAddr, budget: Duration) -> bool {
     false
 }
 
+/// The one-upload-per-session gate. Either the operator confirms the
+/// unit was power-cycled — the marker is cleared, and a dry run says it
+/// would be — or the marker must not exist (`ARMED`, for a trigger-only
+/// run).
+fn session_gate(
+    args: &RecoveryFlashArgs,
+    marker: &SessionMarker,
+    server: Ipv4Addr,
+) -> Result<(), String> {
+    if args.trigger_only && args.ack_power_cycled {
+        return Err(String::from(
+            "--trigger-only needs the armed marker that --ack-power-cycled would clear: a power-cycle discards the accepted image, so run a full flash instead",
+        ));
+    }
+    if args.ack_power_cycled {
+        if args.dry_run {
+            println!(
+                "conwrt: dry run — the session marker {} would be cleared on your acknowledgement",
+                marker.path().display()
+            );
+            return Ok(());
+        }
+        marker
+            .clear()
+            .map_err(|e| format!("cannot clear the session marker: {e}"))?;
+        println!(
+            "conwrt: session marker cleared on your acknowledgement ({})",
+            marker.path().display()
+        );
+        return Ok(());
+    }
+    if args.trigger_only {
+        marker.armed(server).map_err(|e| e.to_string())
+    } else {
+        marker.check(server).map_err(|e| e.to_string())
+    }
+}
+
 fn execute(args: &RecoveryFlashArgs) -> Result<ExitCode, String> {
     let model = find_model(&args.models_dir, &args.model)?;
     let recipe = resolve_recipe(&model)?;
     let cfg = build_config(args, &recipe);
     let upload = image_to_flash(args)?;
     let marker = SessionMarker::for_config(&cfg);
-    // the error itself says how a used session is cleared
-    if args.trigger_only {
-        marker.armed(*cfg.server.ip()).map_err(|e| e.to_string())?;
-    } else {
-        marker.check(*cfg.server.ip()).map_err(|e| e.to_string())?;
-    }
+    session_gate(args, &marker, *cfg.server.ip())?;
 
     let client = cfg
         .client_ip
@@ -467,15 +501,6 @@ fn execute(args: &RecoveryFlashArgs) -> Result<ExitCode, String> {
         println!("{plan}");
         println!("conwrt: dry run — every gate passed; nothing was sent");
         return Ok(ExitCode::SUCCESS);
-    }
-    if args.ack_power_cycled {
-        marker
-            .clear()
-            .map_err(|e| format!("cannot clear the session marker: {e}"))?;
-        println!(
-            "conwrt: session marker cleared on your acknowledgement ({})",
-            marker.path().display()
-        );
     }
     if !args.yes && !confirm(&plan) {
         println!("conwrt: stopped at the confirmation; nothing was sent");
@@ -904,5 +929,91 @@ mod tests {
             }
             _ => panic!("the arguments landed on another command"),
         }
+    }
+
+    /// The shipped model's recipe and a fresh state directory, with
+    /// `extra` on the command line.
+    fn gate(extra: &[&str], dir: &Path) -> (RecoveryFlashArgs, Recipe, SessionMarker) {
+        let mut argv: Vec<&str> = vec!["conwrt", "--model", "dlink-covr-c1200-a1", "--iface", "lo"];
+        argv.extend_from_slice(extra);
+        let mut args = parse(argv).expect("arguments");
+        args.state_dir = Some(dir.to_path_buf());
+        let recipe =
+            resolve_recipe(&find_model(&corpus(), "dlink-covr-c1200-a1").expect("shipped"))
+                .expect("recipe");
+        let marker = SessionMarker::for_config(&build_config(&args, &recipe));
+        (args, recipe, marker)
+    }
+
+    fn spent(dir: &Path) {
+        std::fs::create_dir_all(dir).expect("state dir");
+        std::fs::write(
+            dir.join("recovery-192.168.0.50.used"),
+            "UPLOAD-STARTED 2026-12-18T16:19:36Z",
+        )
+        .expect("marker");
+    }
+
+    #[test]
+    fn a_used_session_is_cleared_only_on_the_acknowledged_power_cycle() {
+        let dir = tempfile::tempdir().expect("dir");
+        spent(dir.path());
+        let (mut args, recipe, marker) = gate(&[], dir.path());
+
+        let refused = session_gate(&args, &marker, recipe.server).expect_err("used session");
+        assert!(refused.contains("--ack-power-cycled"), "{refused}");
+        assert!(marker.path().exists(), "a refusal changes nothing");
+
+        // the acknowledgement used to sit behind the very gate it clears
+        args.ack_power_cycled = true;
+        session_gate(&args, &marker, recipe.server).expect("acknowledged");
+        assert!(!marker.path().exists(), "cleared");
+    }
+
+    #[test]
+    fn a_dry_run_clears_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        spent(dir.path());
+        let (args, recipe, marker) = gate(&["--ack-power-cycled", "--dry-run"], dir.path());
+
+        session_gate(&args, &marker, recipe.server).expect("would be cleared");
+
+        assert!(marker.path().exists(), "a dry run leaves the marker");
+    }
+
+    #[test]
+    fn a_trigger_needs_the_armed_marker_and_no_power_cycle() {
+        let dir = tempfile::tempdir().expect("dir");
+        spent(dir.path());
+        let (mut args, recipe, marker) = gate(&["--trigger-only"], dir.path());
+
+        // a spent-but-not-accepted session has nothing to trigger
+        assert!(
+            session_gate(&args, &marker, recipe.server).is_err(),
+            "UPLOAD-STARTED is not ARMED"
+        );
+
+        // the acknowledgement would throw the accepted image away
+        args.ack_power_cycled = true;
+        let refused = session_gate(&args, &marker, recipe.server).expect_err("contradiction");
+        assert!(refused.contains("--trigger-only"), "{refused}");
+        assert!(marker.path().exists(), "still there");
+
+        args.ack_power_cycled = false;
+        std::fs::write(marker.path(), "ARMED 2026-12-18T16:20:41Z").expect("armed");
+        session_gate(&args, &marker, recipe.server).expect("armed session");
+        assert!(
+            marker.path().exists(),
+            "a trigger-only run keeps its marker until the flash"
+        );
+    }
+
+    #[test]
+    fn a_fresh_session_passes_the_gate() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (args, recipe, marker) = gate(&[], dir.path());
+
+        session_gate(&args, &marker, recipe.server).expect("fresh");
+        assert!(!marker.path().exists());
     }
 }

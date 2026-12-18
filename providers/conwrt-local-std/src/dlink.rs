@@ -462,8 +462,8 @@ pub fn preflight(
 }
 
 /// The one-upload session marker: one file per recovery address, written
-/// before the POST leaves, cleared only by a confirmed flash or by the
-/// operator's `--ack-power-cycled`.
+/// once the unit has accepted the connection, cleared only by a confirmed
+/// flash or by the operator's `--ack-power-cycled`.
 #[derive(Debug, Clone)]
 pub struct SessionMarker {
     path: PathBuf,
@@ -1299,9 +1299,10 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// Flash `image` to the recovery server in `cfg`.
 ///
 /// The irreversible steps, in order: the session marker (one upload per
-/// recovery session), the paced POST, and — only after an accepted upload
-/// — the trigger. Every earlier failure leaves the unit in recovery mode,
-/// untouched.
+/// recovery session), written once the unit has accepted the connection,
+/// then the paced POST, and — only after an accepted upload — the trigger.
+/// Every earlier failure leaves the unit in recovery mode, untouched —
+/// and without a marker: a unit that is not listening has spent nothing.
 ///
 /// The upload connection never ends in an unnoticed FIN: in the server's
 /// `FINWT2` any packet closes the session and starts the flash, so our
@@ -1319,7 +1320,6 @@ pub async fn flash(
     let carrier_before = cfg.iface.as_deref().and_then(carrier_changes);
     let marker = SessionMarker::for_config(cfg);
     marker.check(*cfg.server.ip())?;
-    marker.write(&format!("UPLOAD-STARTED {}", utc_now()))?;
 
     let mut report = FlashReport {
         server: cfg.server,
@@ -1336,6 +1336,12 @@ pub async fn flash(
     let connect_started = Instant::now();
     let mut sock = PacedSocket::connect(cfg, &proc).await?;
     report.connect = connect_started.elapsed();
+    // A unit that is not listening spends nothing: the marker follows the
+    // accepted connection, and a marker that cannot be written aborts it.
+    if let Err(e) = marker.write(&format!("UPLOAD-STARTED {}", utc_now())) {
+        let _ = sock.close_with_rst();
+        return Err(e);
+    }
 
     let run = run_flash(
         cfg,
@@ -2123,6 +2129,28 @@ mod tests {
         assert!(
             !marker.path().exists(),
             "nothing was uploaded, no session used"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_unit_that_is_not_listening_leaves_no_session_marker() {
+        let img = image(256 * 1024);
+        // an address with nothing behind it
+        let mut cfg = RecoveryConfig::new(Ipv4Addr::LOCALHOST);
+        cfg.server = SocketAddrV4::new(Ipv4Addr::LOCALHOST, dead_port());
+        let dir = tempfile::tempdir().expect("state dir");
+        cfg.state_dir = Some(dir.path().to_path_buf());
+        let marker = SessionMarker::for_config(&cfg);
+
+        assert!(
+            flash(&img, &sha256(&img), &cfg, &mut Recorder::default())
+                .await
+                .is_err()
+        );
+
+        assert!(
+            !marker.path().exists(),
+            "nothing was uploaded, no session spent"
         );
     }
 
