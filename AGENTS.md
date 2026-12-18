@@ -1039,6 +1039,32 @@ Full evidence matrix: `models/dlink-covr-x1860-a1.json` bench_observations
    before flashing anything that has been dark — case-sealed, no-serial
    units have no second door.
 
+## D-Link COVR-C1200 A1 Recovery: Not the One-Request Class (2026-12-18)
+
+The five rules above describe the COVR-X1860's uIP server. The C1200 (ath79,
+QCA9563, 16 MB NOR) runs the GPL's tinytcp recovery server, and those rules
+are wrong for it in four places. Runbook: `docs/DLINK-C1200-RECOVERY-FLASH.md`.
+
+1. **Requests are cheap; uploads are not.** The server takes any number of
+   page loads, probes and resets in a session. It takes **one**
+   `POST /upgrade.cgi`: a second one — after an interrupted upload too — is
+   answered with "Firmware Invalid" and writes nothing. Every retry starts
+   with a power-cycle. `conwrt recovery-flash` keeps a session marker and
+   refuses the second upload until `--ack-power-cycled`.
+2. **The image is `factory.bin`** (envelope `SHRS`): never `recovery.bin`,
+   never an image for the MT7621/NAND COVR units.
+3. **The upload alone does not flash.** The write starts when the session
+   closes with the accepted image — any packet on the upload connection
+   after the loader's FIN, or a request whose FIN rides in the same segment
+   on a new connection. After an accepted upload, never close the upload
+   connection "to clean up": that close is a trigger nobody is watching.
+4. **Boot is about 2.5 minutes**, not 25: the unit goes dark a second after
+   the trigger and answers about 150 s later.
+5. **The first hardware run of `conwrt recovery-flash` is still pending.**
+   What flashed the unit is a paced raw-socket uploader; the command is
+   proven against a loopback stand-in of the GPL state machine. Rehearse
+   with `--dry-run` and treat the first run on a unit as an experiment.
+
 ## Long-Running Remote Work Dies With Its Pane (2026-10-14)
 
 Herdr panes churn (operator closes tabs, sessions restart). Anything
