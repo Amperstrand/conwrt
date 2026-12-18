@@ -405,6 +405,82 @@ def test_sta_converge_with_matching_ssid_preserves_the_key(tmp_path):
     assert not (h["stub"] / "uci.commits").exists()
 
 
+# --- conwrt#1231: a fail-closed guard must still say why it closed -------------
+#
+# Measured on 192.168.1.1 on 2026-12-18: the guard below refused a drifted SSID
+# exactly as #1221 asked, but because the whole raw body is `no_log: true` the
+# converge died with "the output has been hidden due to the fact that
+# 'no_log: true' was specified" and no reason. The decision is therefore lifted
+# into a second task that prints the sanitized token (two SSIDs, never the key).
+
+
+def _render_sta_guard(*, ssid: str = "StarGate", rc: int = 1,
+                      stdout: str = "") -> tuple[dict, str]:
+    """Render the reason task's message against a fake register."""
+    import yaml
+    from jinja2 import Environment
+
+    vars_ = {
+        "nr7101_failover_manage_sta": True,
+        "nr7101_failover_sta_ssid": ssid,
+        "failover_sta": {"rc": rc, "stdout": stdout},
+    }
+    for task in yaml.safe_load(TASKS.read_text()):
+        if "say why" in (task.get("name") or ""):
+            msg = Environment().from_string(task["ansible.builtin.fail"]["msg"]).render(**vars_)
+            return task, " ".join(msg.split())
+    raise AssertionError("the STA guard reason task is missing from main.yml")
+
+
+def test_sta_task_never_raises_from_inside_no_log():
+    """`no_log` censors the failure itself; the reason must come from elsewhere."""
+    import yaml
+
+    for task in yaml.safe_load(TASKS.read_text()):
+        if "Own the STA vif definition" in (task.get("name") or ""):
+            assert task.get("no_log") is True, task
+            assert task.get("failed_when") is False, (
+                "the no_log task must not fail on its own rc: the censored "
+                "result is what hid the reason (conwrt#1231)"
+            )
+            return
+    raise AssertionError("the STA vif task is missing from main.yml")
+
+
+def test_sta_guard_reason_task_is_visible_and_gated_on_the_register():
+    task, _ = _render_sta_guard()
+    assert "no_log" not in task, "the reason task must be visible to the operator"
+    when = task["when"]
+    assert any("failover_sta.rc" in str(cond) for cond in when), when
+    assert any("manage_sta" in str(cond) for cond in when), when
+
+
+def test_sta_guard_failure_names_both_ssids_and_never_the_key(tmp_path):
+    h = _sta_world(tmp_path)
+
+    res = _run_sta_task(h, ssid="StarGate")
+
+    assert res.returncode != 0, res.stdout + res.stderr
+    task, msg = _render_sta_guard(stdout=res.stdout)
+    assert "no_log" not in task
+    assert "sta-key-ambiguous" in msg, msg
+    assert "EnterSSID-2.4GHz" in msg and "StarGate" in msg, msg
+    assert "keep_sta_key" in msg and "sta_psk" in msg, msg
+    assert "old-network-secret" not in msg
+
+
+def test_sta_guard_missing_key_reason_is_actionable(tmp_path):
+    h = _sta_world(tmp_path, key="")
+
+    res = _run_sta_task(h, ssid="StarGate")
+
+    assert res.returncode != 0, res.stdout + res.stderr
+    assert "missing-sta-key" in res.stdout, res.stdout
+    _, msg = _render_sta_guard(stdout=res.stdout)
+    assert "missing-sta-key" in msg, msg
+    assert "sta_psk" in msg, msg
+
+
 # --- package install on a unit with no WAN -------------------------------
 
 
