@@ -550,21 +550,42 @@ fn execute(args: &RecoveryFlashArgs) -> Result<ExitCode, String> {
         }
     });
 
-    // what this run put on the link comes off whatever happened to the unit
+    // The run decides its exit code first — report, then the wait for the
+    // new firmware, which may need the addressing this run put on the link
+    // to reach the unit. What the run put on the link comes off after
+    // that, on every path.
+    let expect = args.expect_ip.map(|ip| (ip, args.expect_port));
+    let budget = Duration::from_secs(
+        args.expect_timeout
+            .unwrap_or(recipe.flash_time_seconds + 60),
+    );
+    let exit = after_the_run(&runtime, flashed, expect, budget);
     if let Some(link) = &link {
+        let undone = !link.undo_cmds().is_empty();
         for (cmd, outcome) in runtime.block_on(link.teardown()) {
             if let Err(e) = outcome {
                 eprintln!("conwrt: link teardown `{:?}` failed: {e}", cmd.join(" "));
             }
         }
+        if undone {
+            println!("conwrt: link: what this run added is off again");
+        }
     }
+    exit
+}
 
+/// The exit code of a run that has ended: its report, then — once the
+/// write was started — the wait for the new firmware, if one was asked
+/// for. Nothing is taken off the link here: that is the caller's last
+/// step, so that the wait keeps the path it needs.
+fn after_the_run(
+    runtime: &tokio::runtime::Runtime,
+    flashed: Result<conwrt_local_std::dlink::FlashReport, conwrt_local_std::dlink::FlashError>,
+    expect: Option<(Ipv4Addr, u16)>,
+    budget: Duration,
+) -> Result<ExitCode, String> {
     let report = flashed.map_err(|e| e.to_string())?;
     println!("conwrt: {report}");
-    let expect_budget = Duration::from_secs(
-        args.expect_timeout
-            .unwrap_or(recipe.flash_time_seconds + 60),
-    );
     match report.outcome {
         Outcome::Triggered => {}
         Outcome::NotArmed(_) => return Ok(ExitCode::from(3)),
@@ -575,20 +596,18 @@ fn execute(args: &RecoveryFlashArgs) -> Result<ExitCode, String> {
             return Ok(ExitCode::from(4));
         }
     }
-    if let Some(ip) = args.expect_ip {
-        println!("conwrt: waiting up to {expect_budget:?} for {ip} to answer");
-        let answered = runtime.block_on(wait_for_tcp(
-            SocketAddr::new(ip.into(), args.expect_port),
-            expect_budget,
-        ));
-        if !answered {
-            eprintln!(
-                "conwrt: {ip} did not answer within {expect_budget:?}; the flash was triggered — check the unit before doing anything else"
-            );
-            return Ok(ExitCode::from(5));
-        }
-        println!("conwrt: {ip} is up");
+    let Some((ip, port)) = expect else {
+        return Ok(ExitCode::SUCCESS);
+    };
+    println!("conwrt: waiting up to {budget:?} for {ip} to answer");
+    let answered = runtime.block_on(wait_for_tcp(SocketAddr::new(ip.into(), port), budget));
+    if !answered {
+        eprintln!(
+            "conwrt: {ip} did not answer within {budget:?}; the flash was triggered — check the unit before doing anything else"
+        );
+        return Ok(ExitCode::from(5));
     }
+    println!("conwrt: {ip} is up");
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1029,5 +1048,83 @@ mod tests {
 
         session_gate(&args, &marker, recipe.server).expect("fresh");
         assert!(!marker.path().exists());
+    }
+
+    /// A finished run's report, as `flash()` returns it once the trigger
+    /// took.
+    fn triggered() -> conwrt_local_std::dlink::FlashReport {
+        conwrt_local_std::dlink::FlashReport {
+            server: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 50), 0),
+            image_len: 1024 * 1024,
+            connect: Duration::ZERO,
+            upload: None,
+            listening_again: None,
+            triggers: Vec::new(),
+            dark_after: None,
+            outcome: Outcome::Triggered,
+            carrier_changes: None,
+        }
+    }
+
+    #[test]
+    fn a_triggered_run_ends_in_its_boot_check_verdict() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        // no --expect-ip: the run is over once the report is out
+        let exit = after_the_run(&runtime, Ok(triggered()), None, Duration::from_secs(1));
+        assert_eq!(exit.expect("report"), ExitCode::SUCCESS);
+
+        // Positive control: a port with a listener on it answers at once.
+        let open = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let open_port = open.local_addr().expect("addr").port();
+        let exit = after_the_run(
+            &runtime,
+            Ok(triggered()),
+            Some((Ipv4Addr::LOCALHOST, open_port)),
+            Duration::from_secs(5),
+        );
+        assert_eq!(exit.expect("report"), ExitCode::SUCCESS);
+        drop(open);
+
+        // a port that was free a moment ago: nothing answers there, so the
+        // wait runs out and the run says so with exit 5
+        let closed = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            probe.local_addr().expect("addr").port()
+        };
+        let exit = after_the_run(
+            &runtime,
+            Ok(triggered()),
+            Some((Ipv4Addr::LOCALHOST, closed)),
+            Duration::from_millis(1),
+        );
+        assert_eq!(exit.expect("report"), ExitCode::from(5));
+
+        // armed, not triggered: 4, and no boot check at all
+        let armed = conwrt_local_std::dlink::FlashReport {
+            outcome: Outcome::ArmedNotTriggered,
+            ..triggered()
+        };
+        let exit = after_the_run(
+            &runtime,
+            Ok(armed),
+            Some((Ipv4Addr::LOCALHOST, closed)),
+            Duration::ZERO,
+        );
+        assert_eq!(exit.expect("report"), ExitCode::from(4));
+
+        // a run that failed before any trigger: its error, not an exit code
+        let failed = after_the_run(
+            &runtime,
+            Err(conwrt_local_std::dlink::FlashError::Io {
+                op: String::from("connect"),
+                source: std::io::Error::other("refused"),
+            }),
+            None,
+            Duration::ZERO,
+        );
+        assert!(failed.expect_err("the run's error").contains("connect"));
     }
 }

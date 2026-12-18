@@ -129,7 +129,8 @@ supposed to have, and checks the envelope before the first packet.
    What it finds in place it uses and leaves alone — an address, a route,
    or the neighbor entry it wanted — and it prints what it added, so an
    interrupted run can be undone by hand. `--expect-ip <addr>` waits for
-   the new firmware afterwards.
+   the new firmware afterwards; what the run added stays until that wait
+   is over, so the check can use it.
 
 6. **Wait about 2.5 minutes.** The unit goes dark one second after the
    trigger, its link comes back after about 85 s, OpenWrt answers after about
