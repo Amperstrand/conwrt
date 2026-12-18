@@ -904,7 +904,7 @@ def test_verify_assertions_tolerate_a_stray_cr():
     """Defence in depth: a CR must not turn a green gate red (or vice versa)."""
     body = read(VERIFY)
     assert "(?m)^own_path=([2-9]|[1-9][0-9])\\r?$" in body
-    assert "=(\\\\d+)\\r?$" in body
+    assert "=(\\d+)\\r?$" in body
 
 
 # --- conwrt#1212: a converge that only owns ITS section is not a converge ----
@@ -1541,4 +1541,25 @@ def test_pbr_p2p_patch_is_shipped_sha_gated_and_idempotent():
     assert "grep -q 'nr7101-p2p'" in tasks, "not idempotent: re-applies every converge"
     assert "nr7101-pbr-p2p-patch.uc:/usr/share/nr7101-pbr-p2p-patch.uc" in tasks, (
         "the patcher is never pushed to the unit"
+    )
+
+
+def test_counter_vars_regex_is_single_escaped_in_the_jinja_string():
+    """The counter assertion's regexes went through Jinja AND Python regex.
+
+    Written `'(?m)^other=(\\\\S+)'` in the YAML block scalar, Jinja yields the
+    Python string `\\S+` — a literal backslash and S — so regex_search returns
+    None and templating dies with `'NoneType' object has no attribute 'group'`.
+    Measured on 192.168.1.1 on 2026-12-17: the gate passed the move, the level,
+    the marked route and the traffic step, then failed here. The variable
+    expressions must carry a SINGLE-escaped regex inside the Jinja literal.
+    """
+    body = read(VERIFY)
+    assert "regex_search('(?m)^other=(\\\\S+)'" not in body
+    assert "regex_search('(?m)^other=(\\S+)'" in body
+    assert "regex_search('(?m)^before\\\\.'" not in body
+    assert "'=(\\\\d+)" not in body, "capture groups are double-escaped in Jinja"
+    assert "regex_search('(?m)^other=(\\S+)', '\\\\1')" not in body, (
+        "regex_search's group argument is a Jinja string too: '\\\\1' reaches "
+        "it as two backslashes and AnsibleFilterError/AttributeError follows"
     )

@@ -259,13 +259,13 @@
     vars:
       fo_other_dev: >-
         {{ (nr7101_failover_legs | selectattr('name', 'equalto',
-              (fo_legs.stdout | regex_search('(?m)^other=(\\S+)', '\\1') | first))
+              (fo_legs.stdout | regex_search('(?m)^other=(\S+)', '\1') | first))
             | map(attribute='device') | first) }}
       fo_before_n: >-
-        {{ fo_counters_before.stdout | regex_search('(?m)^before\\.' ~ fo_other_dev ~ '=(\\d+)\r?$', '\\1')
+        {{ fo_counters_before.stdout | regex_search('(?m)^before\.' ~ fo_other_dev ~ '=(\d+)\r?$', '\1')
            | first | default('0') | int }}
       fo_after_n: >-
-        {{ fo_counters_after.stdout | regex_search('(?m)^after\\.' ~ fo_other_dev ~ '=(\\d+)\r?$', '\\1')
+        {{ fo_counters_after.stdout | regex_search('(?m)^after\.' ~ fo_other_dev ~ '=(\d+)\r?$', '\1')
            | first | default('0') | int }}
     ansible.builtin.assert:
       that:
