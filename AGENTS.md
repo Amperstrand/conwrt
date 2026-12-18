@@ -192,7 +192,7 @@ gate did not.
 - SSH key = you can actually reach it even if the password changes or IP shifts
 - Model JSON = you know what species of device it is, but not where THIS specific unit is
 
-**The discovery prompts (steps 01-04) are read-only by design.** Inventory and SSH key installation happen AFTER discovery, when you have access and are preparing for flashing. This is the gap between "I found and identified a device" and "I can flash and manage this device."
+**The discovery prompts (steps 01-04) are read-only by design.** Inventory and SSH key installation happen AFTER discovery, when you have access and are preparing for flashing. This is the gap between "I found and identified a device" and "I can flash and manage this device." **`prompts/step-05-bank-and-qualify.md` fills that gap: bank the device (read-only pulls, two verified copies), map its recovery ladder (every door PROVEN or RUMOR — an empty rung stops the work), and recommend the risk-ordered rehearsal ladder before any flash step.** The patterns, their reasoning, and the NR7102/NR7103 case studies: `docs/DEVICE-ONBOARDING-PLAYBOOK.md` (P1–P13 + the gate checklist — read it before onboarding any new device).
 
 ## Specimen Inventory and Network Details Belong in a Private Project, Not conwrt
 
