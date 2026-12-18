@@ -19,7 +19,10 @@ What counts:
   backup directory name that carried a full MAC). Longer runs (EUI-64,
   documentation examples) are not MACs;
 - ``89`` followed by 17-18 digits (an ICCID) or 30 digits (an EID), unless the
-  value is one of the synthetic placeholders listed below.
+  value is one of the synthetic placeholders listed below;
+- 15 digits on their own whose Luhn checksum is valid (an IMEI or IMEISV's
+  first half). A 15-digit run that fails the checksum, or that is part of a
+  longer run (a hash, a timestamp next to other digits), is not flagged.
 """
 
 import re
@@ -37,6 +40,7 @@ MAC_PREFIX_ALLOWLIST = (
     "11:22:33",  # documentation placeholder
     "52:54:00",  # QEMU's default OUI; the tails in the tree are 12:34:56
     "3e:85:be",  # the recovery-mode soft MAC of one D-Link model: model-wide
+    "00:aa:bb",  # the recovery-mode address of another D-Link model: model-wide
 )
 # Synthetic ICCID placeholders written by #644: 89, a test MCC, zeros.
 ICCID_SYNTHETIC = frozenset({"89470000000000000000", "89470000000000000001"})
@@ -44,6 +48,29 @@ ICCID_SYNTHETIC = frozenset({"89470000000000000000", "89470000000000000001"})
 _RUN = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[:-])+[0-9A-Fa-f]{2}(?![0-9A-Fa-f])")
 _PAIR = re.compile(r"^[0-9A-Fa-f]{2}$")
 _ICCID_OR_EID = re.compile(r"(?<![0-9A-Za-z])89(?:[0-9]{17,18}|[0-9]{30})(?![0-9A-Za-z])")
+_DIGITS15 = re.compile(r"(?<![0-9A-Za-z])[0-9]{15}(?![0-9A-Za-z])")
+
+
+def _luhn_ok(digits):
+    """Whether ``digits`` (a string) carries a valid Luhn checksum."""
+    total = 0
+    for i, d in enumerate(reversed(digits)):
+        n = int(d)
+        if i % 2:
+            n = n * 2
+            if n > 9:
+                n -= 9
+        total += n
+    return total % 10 == 0
+
+
+def _imeis(text):
+    """IMEI-shaped numbers in ``text``, each with the line it is on."""
+    return [
+        (text.count("\n", 0, m.start()) + 1, m.group(0))
+        for m in _DIGITS15.finditer(text)
+        if _luhn_ok(m.group(0))
+    ]
 
 
 def _macs(text):
@@ -98,6 +125,8 @@ def test_no_specimen_identifier_in_tracked_prose():
             if m.group(0) in ICCID_SYNTHETIC:
                 continue
             violations.append(f"{name}:{_lines(text, m.start())}: {len(m.group(0))}-digit 89... number (ICCID or EID)")
+        for line, _number in _imeis(text):
+            violations.append(f"{name}:{line}: 15-digit number with a valid checksum (IMEI)")
     assert not violations, "\n".join(
         [
             "Specimen identifiers in tracked prose. AGENTS.md keeps them in the private",
@@ -122,6 +151,15 @@ def test_detector_accepts_what_the_sweep_leaves_behind():
     assert _macs("- Backups: `backups/x-mac-02-00-00-<tail>-fw-384/`") == []
     assert _macs("`AA:BB:CC:12:34:56`") == []
     assert _macs("00:11:22:33:44:55:66:77:88") == []  # a documentation run, not a MAC
+
+
+def test_detector_sees_an_imei_only_when_the_checksum_holds():
+    # the example IMEI of the IMEI article; its last digit changed fails Luhn
+    assert _imeis("imei: 490154203237518") == [(1, "490154203237518")]
+    assert _imeis("imei 490154203237519") == []
+    # part of a longer run of digits or of a hex word: not an identifier
+    assert _imeis("id 123490154203237518") == []
+    assert _imeis("sha ab490154203237518cd") == []
 
 
 def test_detector_sees_an_iccid_or_eid_unless_it_is_a_placeholder():
