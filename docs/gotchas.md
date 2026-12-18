@@ -630,3 +630,49 @@ reload on such a box is a gamble.
 **What to do:** `df -k /tmp` is part of the pre-change readback on any
 router with months of uptime; clear stale staging (never another lane's
 live capture) before touching the firewall.
+
+## D-Link COVR-C1200 A1: a different recovery loader (2026-12-18)
+
+The C1200 is often lumped with the COVR-X1860 because both are D-Link
+COVR units with a recovery web page at `192.168.0.x`. Their bootloaders
+share nothing: the C1200 runs the GPL's tinytcp stack, the X1860 a
+one-request uIP server. Full procedure and the state machine:
+`docs/DLINK-C1200-RECOVERY-FLASH.md`.
+
+### One upload per recovery session — a retry is a power-cycle
+
+**Incident (2026-12-18):** a first upload was stopped by a client-side gate
+before its last bytes. The retry, minutes later in the same recovery
+session, was answered with "Firmware Invalid" in 2 s — the loader takes one
+upload per boot into recovery, complete or not, and refuses the rest.
+
+**Rule:** never send a second `POST /upgrade.cgi` into a session. An
+interrupted upload, a refused image, or a successful flash all end the
+session; the next attempt starts with a power-cycle. `conwrt
+recovery-flash` encodes this in a marker file and refuses until
+`--ack-power-cycled`.
+
+### The upload is not the trigger — closing the session is
+
+An accepted image sits in RAM while the loader waits for its session to
+close. Any packet on the upload connection after the loader's FIN starts
+the write, and so does a request whose FIN rides in the same segment on a
+new connection. A plain `close()` after a plain `write()` does not: the
+kernel sends two segments, and the loader ends in `CLOSING`, not
+`SCLOSE`.
+
+**Rule:** keep the upload connection open until the trigger is deliberate,
+and send the trigger with `TCP_CORK` (request and FIN in one segment) or
+let `conwrt recovery-flash` do it. The hardware-proven shape is the
+`[FP.] GET /bgb.jpg` on a new connection.
+
+### First boot: the overlay is RAM for ~80 s, and root has no password
+
+On ath79 with a jffs2 overlay the first boot logs `jffs2 not ready yet,
+using temporary tmpfs overlay` and switches to the real overlay about 80 s
+in. Anything configured earlier may be gone afterwards.
+
+**Rule:** wait for an uptime above 90 s before configuring. And a fresh
+image accepts root with an empty password (dropbear "none" auth): install a
+key and turn password authentication off as the first configuration step,
+on an isolated segment.

@@ -457,6 +457,8 @@ documentation that claimed serial was required.
 When a device is inaccessible, try methods in order of reliability.
 Model-specific consolidated runbook: `docs/DLINK-RECOVERY-FLASH-RUNBOOK.md`
 (D-Link COVR-X1860 recovery-flash — one-request server class).
+D-Link COVR-C1200 A1 (tinytcp recovery loader, a different class):
+`docs/DLINK-C1200-RECOVERY-FLASH.md`.
 
 ```
 Device inaccessible?

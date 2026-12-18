@@ -14,6 +14,11 @@ Evidence base: `models/dlink-covr-x1860-a1.json` `bench_observations`
 (real-Chromium driver: browser-cache drift fallback, local-form
 first-request-POST default, outcome classification).
 
+Not this species: the **COVR-C1200 A1** runs a different recovery server
+(the GPL's tinytcp stack — several requests per session, one upload, and a
+separate trigger that starts the write). Rule 1 below is false for it; its
+runbook is `docs/DLINK-C1200-RECOVERY-FLASH.md`.
+
 ---
 
 ## 1. When to recovery-flash (and when not to)
