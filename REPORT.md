@@ -552,3 +552,72 @@ Per file: daemon 33, role 80, zone-guard 30. Also clean:
   rewrite it again on the next netifd event — it will, which is why the flag is
   opt-in and the gate runs regardless.
 - Not done, by instruction: no converge, no unit contact, no merge.
+
+---
+
+# conwrt#1229 — the gate waits for the daemon's recorded mode
+
+Commit: `32c120cd` · Branch: `pr/nr7101-gate-wait-1229` (pushed to `fork`)
+PR: https://github.com/Amperstrand/conwrt/pull/1230
+
+## What changed
+
+`ansible/roles/nr7101_failover/tasks/verify.yml` — both wait loops in the
+both-directions gate:
+
+- "Wait for the daemon to move to the fallback leg": requires
+  `selected=<fallback>` **and** a recorded `mode=` in `net|reach|link`.
+- "Wait for the daemon to move back": requires `selected=<trusted>` **and**
+  `mode=net`.
+- Both time out reporting the last observed `selected=` and `mode=`
+  (`did-not-move expected=... observed=... mode=...`, likewise `-back`).
+- Every existing assertion is untouched and remains as strict as before.
+
+The race: `--status` prints `selected=` live from uci, while `apply()` commits
+uci before `pbr reload`, `table_fail_closed` and `state_record`; a loop that
+stopped at `selected=` could hand the next task `mode=stale` and fail a healthy
+failover (measured 192.168.1.1, 2026-12-18 05:36:22 UTC).
+
+`docs/nr7101/FAILOVER-PBR.md`: the gate contract now states the wait condition
+for both directions, and the defect table carries a #1229 row.
+
+## Tests (hardware-free)
+
+6 new regressions in `tests/test_nr7101_failover_role.py` render and execute the
+real wait task bodies against a stub `nr7101-failover --status` that replays the
+stale-then-settled window and counts polls:
+
+`test_move_wait_does_not_accept_selected_before_the_mode_is_recorded`,
+`test_move_wait_accepts_each_real_level`,
+`test_move_wait_reports_the_last_selected_and_mode_on_timeout`,
+`test_restore_wait_requires_mode_net_not_just_selected`,
+`test_restore_wait_times_out_with_the_last_observed_selected_and_mode`,
+`test_both_wait_loops_read_the_recorded_mode`.
+
+All six were observed FAILING against the pre-fix `verify.yml` (5 failed / 1
+passed: the `net|reach|link` acceptance case passed by construction because the
+old loop accepted any mode for the right `selected=`).
+
+```
+python3 -m pytest tests/test_nr7101_failover_role.py \
+  tests/test_nr7101_failover_daemon.py tests/test_nr7101_failover_zone_guard.py -q
+162 passed in 18.07s
+
+python3 -m pytest tests/test_nr7101_*.py tests/test_nr7101_failover_*.py -q
+407 passed in 63.35s
+
+ansible-playbook -i ansible/inventory/nr7101.yml \
+  ansible/playbooks/nr7101-failover.yml --syntax-check
+playbook: ansible/playbooks/nr7101-failover.yml   (rc=0)
+```
+
+cred-gate ran on commit: clean (30 literals checked, mode=staged).
+
+## Blocked / not verified
+
+- The whole `tests/` directory was NOT run to completion: it exceeded 180 s as
+  a foreground run and >7 min in the background and was killed. Every
+  `test_nr7101_*` file (407 tests) and the three named lane suites are green.
+- No hardware contact (unit 192.168.1.1 untouched, per instruction): the wait
+  loops were exercised only against a stub `--status` replaying the measured
+  window, not live against the daemon.
