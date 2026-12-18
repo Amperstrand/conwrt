@@ -35,6 +35,8 @@ use conwrt_core::{DeviceState, Profile, confirm, diagnose, plan_profile};
 use conwrt_local_std::fingerprint::fingerprint;
 
 mod analyze;
+#[cfg(target_os = "linux")]
+mod recovery_flash;
 mod watch;
 mod zycast;
 mod zycast_framework;
@@ -192,6 +194,19 @@ enum Command {
         /// Transcript file.
         #[arg(long, default_value = "/tmp/conwrt-flash-rescue.transcript")]
         transcript: String,
+    },
+    /// D-Link tinytcp recovery flash over kernel sockets: sha256 and
+    /// envelope gates, 512-byte chunks each waited for, then the
+    /// connection that starts the write. One upload per recovery
+    /// session. Today: dlink-covr-c1200-a1 (models that declare
+    /// `paced_upload`). The upload path is proven on hardware with the
+    /// raw-socket uploader; this kernel-socket port is proven against a
+    /// loopback stand-in of the GPL server, its first hardware run is
+    /// pending — rehearse with --dry-run first.
+    #[cfg(target_os = "linux")]
+    RecoveryFlash {
+        #[command(flatten)]
+        recovery_flash: recovery_flash::RecoveryFlashArgs,
     },
     /// Event-driven serial supervisor: watch the console for a boot
     /// signature and fire a staged recovery recipe the instant it
@@ -1593,6 +1608,8 @@ fn main() -> ExitCode {
             }
         }
         Command::Models { dir } => cmd_models_validate(&dir),
+        #[cfg(target_os = "linux")]
+        Command::RecoveryFlash { recovery_flash } => recovery_flash::run(recovery_flash),
         Command::Agent { command } => cmd_agent(command),
         Command::Maas { command } => cmd_maas(command),
         Command::Cache { command } => cmd_cache(command),
