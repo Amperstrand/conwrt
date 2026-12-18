@@ -1,0 +1,102 @@
+# NR7102 / NR7103 OpenWrt porting — campaign status, roadmap, and the safety/backup method
+
+Status snapshot: **2026-12-18** (checked with `date -u`). This is the public, species-level
+status surface; the live record (coordinator state, decision log, evidence, per-stage
+reports) lives in the private bench repository. Pattern background:
+`docs/DEVICE-ONBOARDING-PLAYBOOK.md` (the same campaign's distilled patterns, P1–P13).
+Species records land in `models/` at promotion — the sibling `zyxel-nr7101.json` is the
+promoted example of that final step.
+
+---
+
+## 1. Where each port stands
+
+| Device | Demonstrated so far | State today | Next milestone |
+|---|---|---|---|
+| **NR7102** (EN7565-class CPE; no serial; stock root via a TCP door; hardware watchdog bounds every boot window) | stock root; full bank; the RAM-boot rehearsal ladder through **S4-0 — the first RAM boot of an OpenWrt kernel on the unit (2026-12-18, one attempt)**; every launcher revision preserved whole under `superseded/`; checkers of record with two-way validation; the review chain; per-stage unattended waivers | unit idle on stock; launcher **revision 14 installed** as the binary of record; the revision-14 documents review in flight | **M2**: S2 and S3b re-run on revision 14 |
+| **NR7103** (MT6890-class, dual-slot; no usable serial; root obtained by a researched path, nothing flashed) | root; full bank with **two verified copies** and plainly-stated scope gaps; the boot chain decoded from the bank (preloader dual copies — see §4); the route-1 OpenWrt userland **built offline and boot-tested under QEMU** before any hardware session; the whole procedure chain written, risk-assessed, and reviewed | unit on stock, untouched; the approved sequence not yet started | **R1**: the read-only re-verification |
+
+## 2. Milestones to working OpenWrt
+
+### NR7102 — the RAM-boot rehearsal ladder (each rung: runbook written → reviewed by a different agent → ONE live attempt, judged by a pre-registered checker)
+
+- **M1 — DONE (2026-12-18):** S4-0, the first RAM boot of the OpenWrt kernel on the unit, via launcher revision 12 and the pairing of record (launcher + image + DTB, hashes pinned at every hop).
+- **M2 — IN FLIGHT:** revision-14 qualification — the documents review against the installed binary, then S2 and S3b re-run on revision 14 (a new binary re-runs the cheap gates before any new stage). Unattended per the owner's decision-log waiver.
+- **M3:** S4-1 — the kernel's earliest markers in RAM (the decompressor, the device tree, `prom_init`); the rung-2 runbook is written and reviewed first.
+- **M4:** the later rungs — the kernel to userspace init in RAM; the RAM-persistence probe (rehearsed offline, re-pointed for revision 14).
+- **M5:** the flash-write qualification — the reviewed procedure that writes OpenWrt persistently. **This rung, like every flash write on this device, is owner-gated by the lane's stop-list.**
+- **M6:** the first persistent OpenWrt boot, with the stock preserved as the fallback path.
+- **M7:** promotion — the species record in `models/`, the patches, and the upstreaming work (the EN7565 upstream research is banked).
+
+### NR7103 — route 1 (stock kernel + OpenWrt userland, written into the INACTIVE slot)
+
+- **R1:** the read-only re-verification (approved, read-only — the bank's fitness re-proven before anything else).
+- **R2:** the stock-image rehearsal.
+- **R3:** the RAM evaluation of the OpenWrt userland.
+- **R4:** the OpenWrt write into the inactive slot.
+- **R5:** the boot-slot trial — **owner-timed, never agent-timed**: the irreducible risk is the boot-area switch itself (not recoverable by power cycle; the only hardware door is a BootROM download window that exists solely in the older preloader copy — see §4).
+- **R6:** from route 1 to the full port (the feasibility study and community-port research are banked).
+
+## 3. Progress review — what the discipline caught
+
+Three real faults were caught by pre-registered gates with **zero wasted hardware attempts**
+(the unit's partitions verified unchanged at every stage):
+
+1. **A composition failure at the fit-commit** — an env file declared 3 of the 4 variables a
+   later block consumed; the session stopped at the dry-run gate, the unit untouched, the
+   attempt not consumed.
+2. **A checker-of-record false-DEVIATE on a CORRECT transcript** — a stale page-count literal
+   (the checker expected `1 page(s)`; the payload's real page list prints `2`). The
+   pre-registered STOP held; no launch was misjudged. The fix (round 5) tied the expected
+   count to the payload and added the cross-check.
+3. **A known review finding not carried forward** — a finding written hours earlier ("this
+   checker will DEVIATE on a correct S4-0 transcript") was carried by no document of the
+   following rounds. The lesson became the "open findings block instruments named as checker
+   of record" rule (playbook P9) and a recommended automated gate.
+
+## 4. The safety and backup steps, as practiced
+
+- **The stop-list** (owner-gated, never dispatched unattended without a decision-log row):
+  any flash write on the NR7102; the stock's firmware receiver; a second attempt of any
+  stage without an evaluation; the NR7103 boot-slot trial.
+- **Written risk assessment + a review by a different agent** before every live session; the
+  review must re-locate prior findings at the current text and must say safe.
+- **One attempt per stage, pre-registered verdicts** — the judgment instrument is fixed
+  before the attempt; deviations STOP the session; no retries without an evaluation.
+- **Tripwires** — partition-hash baselines read before and after every stage and compared
+  (`MATCH`/`SAME`), plus the explicit must-not-change list; the bank's own fitness is
+  re-proven before a campaign's first rung (R1 exists for this reason).
+- **The bank** — the full backup of every boot-deciding partition BEFORE any state-touching
+  work: two copies on different machines/volumes, each with `sha256sum -c` clean and its own
+  verification report; scope gaps stated plainly (NR7103: the large `user_data` partition is
+  banked as a peek; RPMB never banked, role unestablished — **no boot-deciding partition is
+  absent**). Banks move only with verify-then-remove tooling, and every text naming the old
+  path gets a dated note, never a silent rewrite.
+- **The dual-copy boot-chain analysis** (NR7103, from the bank's own bytes): a 2024 preloader
+  copy serves the running slot; a 2022 copy serves the other — the BootROM download window
+  exists ONLY in the 2022 copy, so a torn running preloader is "the one true brick" class.
+  The recovery ladder is derived from evidence like this, not from vendor documentation.
+- **The decision log** — the owner's rows (attendance waivers, NO-GO classes) are the only
+  source of "unattended is allowed"; launch messages carry the row's conditions verbatim.
+- **Evidence discipline** — manifests (`INDEX.md` + `SHA256SUMS`) at every milestone, a
+  commit per milestone, and an identifier scan before anything public (this document
+  included).
+
+## 5. The tooling the campaign used
+
+| Tool | What it does | What it proved | Where |
+|---|---|---|---|
+| `move-with-manifest.sh` | Archival moves: copy → verify EVERY file by sha256 AT the destination → only then remove the source; writes `INDEX.md` + `SHA256SUMS` at the destination; refuses non-empty targets | ~7,200 files moved across hosts in the 2026-12-18 storage consolidation with zero unverified deletions | private bench repo (methodology branch) |
+| `runbook-flow` prototype | Layer 1: static composition gates (cross-block variable/env-file flows, artifact references by sha256, placeholders, `bash -n`, a checker-of-record gate against an open-findings registry). Layer 2: execution against a recording stub with fail-closed fault injection; journal, evidence manifest, report, replay | 83 tests; independently reproduced on a second host; its Layer-1 target class is exactly the composition failure that stopped the live session (§3.1) | private bench repo (methodology branch) |
+| `evidence-index.py` | Compact evidence indexes and diffs over banked evidence | token/lookup efficiency for large evidence trees | private bench repo (methodology branch) |
+| Checkers of record (per revision) | Transcript judgment: MATCH on known-good, DEVIATE on mutants; fixture and mutant generators beside each checker | the §3.2 fault was found and closed by exactly this two-way discipline | the lane's test tree |
+| The tripwire | Partition-hash baselines with expected-directory manifests; read-only pulls compared before/after each stage | partitions verified unchanged at every stage of both campaigns | the lane's runbook tooling |
+| Pairing-of-record pinning | Launcher/trampoline/image identity (sha256, sizes, DTB offset) pinned at every hop — build host → staging host → unit — and re-verified on arrival | no artifact identity drift across 14 launcher revisions and every session | the lane's runbook gates |
+| The coordinator pattern | A coordinator-of-record session holding a regenerate-whole STATE file; hourly checkpoints; mission files with hard boundaries; at most one second-lane worker beside an operator; TUI session hygiene (`close-idle-tui.sh`) | 20+ agent sessions across two hosts with no cross-lane state leakage and no orphaned panes | this campaign's process (documented here as the pattern) |
+
+## 6. Reading order for a new campaign
+
+`AGENTS.md` (binding rules) → `docs/DEVICE-ONBOARDING-PLAYBOOK.md` (the patterns, P1–P13,
+with this campaign's case studies) → this document (where the campaign stands and what
+remains) → `prompts/step-05-bank-and-qualify.md` (the operational bridge) → the device
+specific runbooks in the private bench repo when operating on real hardware.
