@@ -312,12 +312,18 @@ and fails — a blind `rm` of the snapshot leaves the pbr chains absent entirely
 
 `nr7101_failover_verify=true` adds the both-directions gate:
 
-1. take the trusted leg down (`ifdown`), require the selection to move;
+1. take the trusted leg down (`ifdown`), require the selection to move, and wait
+   until the daemon has **finished** that move — `selected=<fallback>` *and* a
+   recorded `mode=` in `net`/`reach`/`link`. `selected=` is read live from uci
+   while `apply()` commits uci *before* `pbr reload` and `state_record`, so a
+   wait that stops at `selected=` hands the next assertion a `mode=stale` record
+   (conwrt#1229). A timeout fails with the last observed `selected=` + `mode=`;
 2. require the move to be recorded at a real level (`net` / `reach` / `link`);
 3. require the fallback device's per-leg forward counter to move by the number
    of packets a real LAN client sent — the policy naming a leg is not packets;
-4. restore it (`ifup`), require the selection to move back and the restored leg
-   to carry internet again.
+4. restore it (`ifup`), wait for the selection to move back **at `mode=net`**
+   (the same race: uci flips first, so `mode=stale` or `mode=link` is not a
+   finished restore), and require the restored leg to carry internet again.
 
 It refuses to run with fewer than two **steerable** legs (up, and the kernel
 would egress out of them). One leg proves nothing.
@@ -361,6 +367,7 @@ eligible and would have passed `ifdown "wwan\r"`.
 | a converge rewrote the STA SSID but kept the key it found, so another network's PSK travelled to the new SSID | unit held `ssid=EnterSSID-2.4GHz` + a non-empty key, role default target `StarGate`; old task only set `key` when empty (conwrt#1221) | `test_sta_ssid_change_with_a_foreign_key_fails_closed`, `test_sta_ssid_change_with_a_supplied_psk_rewrites_both`, `test_sta_ssid_change_can_keep_the_key_only_by_explicit_opt_in`, `test_sta_converge_with_matching_ssid_preserves_the_key` |
 | a LINK-level selection never reached the live ruleset: pbr 1.2.2 refuses a gateway-less p2p uplink and stays in boot mode, leaving the old leg's `goto pbr_mark_*` live | live `uci=pbr_wwan0` + chain `goto pbr_mark_0x020000`; pbr log "Unknown IPv4 Gateway ... going back to boot mode" (conwrt#1225) | `test_pbr_p2p_patch_is_shipped_sha_gated_and_idempotent` |
 | a steady-state LINK selection was overwritten to `mode=unknown` on the next tick | `ifdown wwan` -> `selected=wwan0 mode=link`; 40 s later `mode=unknown` (conwrt#1226) | `test_a_link_selection_is_held_across_ticks_instead_of_degrading_to_unknown` |
+| the both-directions gate polled `selected=` only, so it read a `mode=stale` record mid-`apply()` and failed a healthy failover | 192.168.1.1 2026-12-18 05:36:22 UTC: `selected=wwan0` with `state=stale(active=wwan, live=wwan0)` -> `no-selection-level (mode=stale)`; daemon log `switched uplink wwan -> wwan0 (link)` a moment later (conwrt#1229) | `test_move_wait_does_not_accept_selected_before_the_mode_is_recorded`, `test_move_wait_accepts_each_real_level`, `test_move_wait_reports_the_last_selected_and_mode_on_timeout`, `test_restore_wait_requires_mode_net_not_just_selected`, `test_restore_wait_times_out_with_the_last_observed_selected_and_mode`, `test_both_wait_loops_read_the_recorded_mode` |
 
 ### A failed gate restores the trusted leg, and reports a fail-closed fallback
 
