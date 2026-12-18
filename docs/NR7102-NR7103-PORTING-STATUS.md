@@ -14,7 +14,7 @@ promoted example of that final step.
 | Device | Demonstrated so far | State today | Next milestone |
 |---|---|---|---|
 | **NR7102** (EN7565-class CPE; no serial; stock root via a TCP door; hardware watchdog bounds every boot window) | stock root; full bank; the RAM-boot rehearsal ladder through **S4-0 — the first RAM boot of an OpenWrt kernel on the unit (2026-12-18, one attempt)**; every launcher revision preserved whole under `superseded/`; checkers of record with two-way validation; the review chain; per-stage unattended waivers | unit closed on its post-S3b boot (nothing of the session left on it or the staging host); launcher **revision 14 installed** as the binary of record; **revision-14 qualification COMPLETE: S2 (14:07:39 UTC) and S3b (15:32:39 UTC, the park + reset-test, the stock returned on a new boot in ~16.4 s) both PASSED by the letter — K5 closed** | **M3**: S4-1 (rung 2) — runbook + operator brief drafted, reviewed **GO-CONDITIONAL** (six conditions), the fix round applied and diff-checked; the first R-0″ image build **NO-GO'd by its review** (a marker-slot defect caught before any attempt — §3 item 4), the fix round running |
-| **NR7103** (MT6890-class, dual-slot; no usable serial; root obtained by a researched path, nothing flashed) | root; full bank with **two verified copies** and plainly-stated scope gaps; the boot chain decoded from the bank (preloader dual copies — see §4); the route-1 OpenWrt userland **built offline and boot-tested under QEMU** before any hardware session; the whole procedure chain written, risk-assessed, and reviewed | unit on stock, untouched; the approved sequence not yet started | **R1**: the read-only re-verification |
+| **NR7103** (MT6890-class, dual-slot; no usable serial; root obtained by a researched path, nothing flashed) | root; full bank with **two verified copies** and plainly-stated scope gaps; the boot chain decoded from the bank (preloader dual copies — see §4); the route-1 OpenWrt userland **built offline and boot-tested under QEMU** before any hardware session; the whole procedure chain written, risk-assessed, and reviewed | unit on stock; **route-1 step (i) the read-only re-verification PASSED (2026-12-18: the unit byte-exactly the banked reference state — the record S0, the GPT, all 39 rows); step (ii) the stock-image rehearsal PASSED (the FIRST write: the banked image re-written into the inactive slot, byte-identical end state, the A/B record never opened)**; step (iii) (the RAM chroot evaluation) running | **R2 → R3**: the remaining sequence steps, then the OpenWrt write |
 
 ## 2. Milestones to working OpenWrt
 
@@ -55,10 +55,17 @@ promoted example of that final step.
 
 ### NR7103 — route 1 (stock kernel + OpenWrt userland, written into the INACTIVE slot)
 
-- **R1:** the read-only re-verification (approved, read-only — the bank's fitness re-proven before anything else).
-- **R2:** the stock-image rehearsal.
-- **R3:** the RAM evaluation of the OpenWrt userland.
-- **R4:** the OpenWrt write into the inactive slot.
+- **R1 — DONE (2026-12-18):** the read-only re-verification — every gate green, the unit
+  byte-exactly the banked reference state (the A/B record S0, the GPT, 37/39 partition rows
+  MATCH + the 2 expected mounted-rw drifts; no write of any kind).
+- **R1.5 — DONE (2026-12-18):** the stock-image rehearsal — **the first write of the campaign**:
+  the banked stock image re-written into the INACTIVE `rootfs_b` (128 MiB in 9.15 s), read back
+  twice (the tool's and the unit's own hash) — **byte-identical end state, the A/B record never
+  opened, the unit on slot A throughout, no reboot.** The write class is exercised on hardware
+  with zero content change.
+- **R3 (running):** the RAM (chroot) evaluation of the OpenWrt userland under the running kernel
+  (zero write; the no-DHCP/no-RA gate operative).
+- **R4:** the OpenWrt write into the inactive slot (behind the owner's gate, after R3 green).
 - **R5:** the boot-slot trial — **owner-timed, never agent-timed**: the irreducible risk is the boot-area switch itself (not recoverable by power cycle; the only hardware door is a BootROM download window that exists solely in the older preloader copy — see §4).
 - **R6:** from route 1 to the full port (the feasibility study and community-port research are banked).
 
