@@ -13,7 +13,7 @@ promoted example of that final step.
 
 | Device | Demonstrated so far | State today | Next milestone |
 |---|---|---|---|
-| **NR7102** (EN7565-class CPE; no serial; stock root via a TCP door; hardware watchdog bounds every boot window) | stock root; full bank; the RAM-boot rehearsal ladder through **S4-0 — the first RAM boot of an OpenWrt kernel on the unit (2026-12-18, one attempt)**; every launcher revision preserved whole under `superseded/`; checkers of record with two-way validation; the review chain; per-stage unattended waivers | unit closed on its post-S3b boot (nothing of the session left on it or the staging host); launcher **revision 14 installed** as the binary of record; **revision-14 qualification COMPLETE: S2 (14:07:39 UTC) and S3b (15:32:39 UTC, the park + reset-test, the stock returned on a new boot in ~16.4 s) both PASSED by the letter — K5 closed** | **M3**: the S4-1 runbook (rung 2) |
+| **NR7102** (EN7565-class CPE; no serial; stock root via a TCP door; hardware watchdog bounds every boot window) | stock root; full bank; the RAM-boot rehearsal ladder through **S4-0 — the first RAM boot of an OpenWrt kernel on the unit (2026-12-18, one attempt)**; every launcher revision preserved whole under `superseded/`; checkers of record with two-way validation; the review chain; per-stage unattended waivers | unit closed on its post-S3b boot (nothing of the session left on it or the staging host); launcher **revision 14 installed** as the binary of record; **revision-14 qualification COMPLETE: S2 (14:07:39 UTC) and S3b (15:32:39 UTC, the park + reset-test, the stock returned on a new boot in ~16.4 s) both PASSED by the letter — K5 closed** | **M3**: S4-1 (rung 2) — runbook + operator brief drafted and independently reviewed **GO-CONDITIONAL** (six conditions); the fix round and the R-0″ image build commissioned (both offline) |
 | **NR7103** (MT6890-class, dual-slot; no usable serial; root obtained by a researched path, nothing flashed) | root; full bank with **two verified copies** and plainly-stated scope gaps; the boot chain decoded from the bank (preloader dual copies — see §4); the route-1 OpenWrt userland **built offline and boot-tested under QEMU** before any hardware session; the whole procedure chain written, risk-assessed, and reviewed | unit on stock, untouched; the approved sequence not yet started | **R1**: the read-only re-verification |
 
 ## 2. Milestones to working OpenWrt
@@ -22,7 +22,18 @@ promoted example of that final step.
 
 - **M1 — DONE (2026-12-18):** S4-0, the first RAM boot of the OpenWrt kernel on the unit, via launcher revision 12 and the pairing of record (launcher + image + DTB, hashes pinned at every hop).
 - **M2 — DONE (2026-12-18):** revision-14 qualification complete — the documents review delivered (GO-CONDITIONAL; 128/131 literals MATCH); **S2 PASSED by the letter (14:07:39 UTC, one attempt); S3b PASSED by the letter (15:32:39 UTC, one attempt: the park + reset-test, the 66-line live template complete, the stock returned on a NEW boot — `door ready` on the first attempt, reset-to-door ≈ 16.4 s; tripwire ten MATCHES before / ten SAME after, no crash record, `/data` unchanged, the unit closed clean). K5 is closed on revision 14.**
-- **M3:** S4-1 — the kernel's earliest markers in RAM (the decompressor, the device tree, `prom_init`); the rung-2 runbook is written and reviewed first.
+- **M3:** S4-1 — the kernel's earliest markers in RAM (the decompressor, the device tree,
+  `prom_init`). The rung-2 runbook + operator brief are DRAFTED (m023) and independently
+  reviewed **GO-CONDITIONAL** (m024, 2026-12-18): the observation channel is a RAM rendezvous
+  (kernel-side marker writes at PA 0x0c400000 + the door's `/dev/mem` read-back — the clock
+  alone cannot separate this rung from S4-0, netconsole registers too late, and the launcher
+  cannot see post-jump). Six launch-message conditions stand before any session: the OQ
+  dispositions (recorded, per the review), the R-0″ image (`ramboot_stop_at=2` + the marker
+  writes) built and reviewed under a non-colliding bank name, the rampersist probe run once
+  BEFORE the rung, the S1–S3 fix round diff-checked with the offline tests re-derived green,
+  S4-0-on-rev14's §G row 1 with its measured reset timing, and the GO row quoting the review
+  with the owner-fixed attendance. The fix round and the image build are commissioned (both
+  offline; the image gets its own review).
 - **M4:** the later rungs — the kernel to userspace init in RAM; the RAM-persistence probe (rehearsed offline, re-pointed for revision 14).
 - **M5:** the flash-write qualification — the reviewed procedure that writes OpenWrt persistently. **This rung, like every flash write on this device, is owner-gated by the lane's stop-list.**
 - **M6:** the first persistent OpenWrt boot, with the stock preserved as the fallback path.
