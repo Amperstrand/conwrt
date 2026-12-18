@@ -141,16 +141,30 @@
     changed_when: true
 
   - name: Wait for the daemon to move to the fallback leg
+    # conwrt#1229. `selected=` is read LIVE from uci, and apply() commits uci
+    # BEFORE `pbr reload` and `state_record`, so selected flips while the state
+    # file still names the old leg (`mode=stale`). The move is not done until
+    # the daemon has recorded a real level for the new leg; a wait that stops
+    # at selected alone hands the next assertion a stale record and fails a
+    # healthy failover. Measured on 192.168.1.1 on 2026-12-18 05:36:22 UTC.
     ansible.builtin.raw: |
       other="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^other=//p')"
       i=0
+      sel=""
+      mode=""
       while [ "$i" -lt 20 ]; do
-        sel="$(/usr/bin/nr7101-failover --status | sed -n 's/^selected=//p' | head -1)"
-        [ "$sel" = "$other" ] && { echo "moved-to=$sel"; exit 0; }
+        out="$(/usr/bin/nr7101-failover --status)"
+        sel="$(printf '%s\n' "$out" | sed -n 's/^selected=//p' | head -1)"
+        mode="$(printf '%s\n' "$out" | sed -n 's/^mode=//p' | head -1)"
+        if [ "$sel" = "$other" ]; then
+          case "$mode" in
+            net|reach|link) echo "moved-to=$sel mode=$mode"; exit 0 ;;
+          esac
+        fi
         i=$((i + 1))
         sleep 5
       done
-      echo "did-not-move expected=$other observed=$sel"
+      echo "did-not-move expected=$other observed=$sel mode=$mode"
       exit 1
     register: fo_moved
     changed_when: false
@@ -288,16 +302,26 @@
     changed_when: true
 
   - name: Wait for the daemon to move back
+    # conwrt#1229: same race as the forward wait — uci flips to the restored
+    # leg before the daemon has re-recorded the level. The restore is complete
+    # only when the recorded mode is `net`, not `stale` and not `link`/`reach`.
     ansible.builtin.raw: |
       sel="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^selected=//p')"
       i=0
+      now=""
+      mode=""
       while [ "$i" -lt 40 ]; do
-        now="$(/usr/bin/nr7101-failover --status | sed -n 's/^selected=//p' | head -1)"
-        [ "$now" = "$sel" ] && { echo "moved-back-to=$now"; exit 0; }
+        out="$(/usr/bin/nr7101-failover --status)"
+        now="$(printf '%s\n' "$out" | sed -n 's/^selected=//p' | head -1)"
+        mode="$(printf '%s\n' "$out" | sed -n 's/^mode=//p' | head -1)"
+        if [ "$now" = "$sel" ] && [ "$mode" = "net" ]; then
+          echo "moved-back-to=$now mode=$mode"
+          exit 0
+        fi
         i=$((i + 1))
         sleep 5
       done
-      echo "did-not-move-back expected=$sel observed=$now"
+      echo "did-not-move-back expected=$sel observed=$now mode=$mode"
       exit 1
     register: fo_back
     changed_when: false

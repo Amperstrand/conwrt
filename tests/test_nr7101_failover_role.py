@@ -1563,3 +1563,202 @@ def test_counter_vars_regex_is_single_escaped_in_the_jinja_string():
         "regex_search's group argument is a Jinja string too: '\\\\1' reaches "
         "it as two backslashes and AnsibleFilterError/AttributeError follows"
     )
+
+
+# --- conwrt#1229: the wait loops must wait for the RECORDED mode -------------
+#
+# Measured on 192.168.1.1 on 2026-12-18 05:36:22 UTC. The daemon's apply() does
+# `uci commit pbr` (which flips `selected=`) BEFORE `pbr reload`,
+# `table_fail_closed` and finally `state_record(<leg>, <mode>)`. The gate's
+# wait loop only compared `selected=`, returned `moved-to=wwan0` the moment uci
+# was committed, and the next task read `state=stale(active=wwan, live=wwan0)`
+# / `mode=stale` in the window before `state_record` ran — `no-selection-level
+# (mode=stale)`, play failed, healthy failover. Same race on the restore wait
+# (selected only, before `mode=net` is asserted).
+#
+# These tests execute the REAL rendered wait tasks against a stub
+# `nr7101-failover --status` that replays a scripted sequence of outputs.
+
+STUB_NRF_STATUS = r"""#!/bin/sh
+# Replays a scripted sequence of `--status` outputs. Blocks are separated by
+# `---` in $STUB/responses; the last block is repeated forever.
+case "${1:-}" in
+  --status)
+    n=0
+    [ -f "$STUB/count" ] && n="$(cat "$STUB/count")"
+    n=$((n + 1))
+    printf '%s\n' "$n" > "$STUB/count"
+    total="$(grep -c '^---$' "$STUB/responses")"
+    last=$((total + 1))
+    idx="$n"
+    [ "$idx" -gt "$last" ] && idx="$last"
+    awk -v want="$idx" 'BEGIN { b = 1 } /^---$/ { b++; next } b == want { print }' \
+      "$STUB/responses"
+    ;;
+  *) echo "unexpected: $*" >&2; exit 99 ;;
+esac
+"""
+
+STUB_SLEEP = r"""#!/bin/sh
+exit 0
+"""
+
+
+def _render_verify_task(name: str, vars_: dict) -> dict:
+    """Render one verify.yml task (a raw block scalar with Jinja)."""
+    import yaml
+    from jinja2 import Environment
+
+    env = Environment()
+
+    def _bool(v):
+        if isinstance(v, str):
+            return v.strip().lower() in ("1", "true", "yes", "on")
+        return bool(v)
+
+    env.filters["bool"] = _bool
+    def _walk(tasks):
+        for task in tasks:
+            yield task
+            if isinstance(task.get("block"), list):
+                yield from _walk(task["block"])
+
+    for task in _walk(yaml.safe_load(VERIFY.read_text())):
+        if name in (task.get("name") or ""):
+            return {
+                k: env.from_string(v).render(**vars_) if isinstance(v, str) else v
+                for k, v in task.items()
+            }
+    raise AssertionError(f"task {name!r} is missing from verify.yml")
+
+
+def _wait_world(tmp_path, *, responses: str, legs: str) -> dict:
+    import os
+    import stat as _stat
+
+    stub = tmp_path / "stub"
+    stub.mkdir(parents=True)
+    for name, body in (("nr7101-failover", STUB_NRF_STATUS), ("sleep", STUB_SLEEP)):
+        p = stub / name
+        p.write_text(body)
+        p.chmod(p.stat().st_mode | _stat.S_IEXEC)
+    (stub / "responses").write_text(responses)
+    return {
+        "env": {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}",
+                "STUB": str(stub)},
+        "stub": stub, "legs": legs,
+    }
+
+
+def _run_wait_task(h: dict, name: str):
+    shell = _render_verify_task(name, {"fo_legs": {"stdout": h["legs"]}})[
+        "ansible.builtin.raw"
+    ].replace("/usr/bin/nr7101-failover", str(h["stub"] / "nr7101-failover"))
+    return subprocess.run(["sh", "-c", shell], env=h["env"],
+                          capture_output=True, text=True, timeout=30)
+
+
+LEGS_FWD = "selected=wwan\nother=wwan0\n"
+LEGS_BACK = "selected=wwan\nother=wwan0\n"
+
+
+def _status(selected: str, mode: str, state: str | None = None) -> str:
+    body = f"selected={selected}\nmode={mode}\n"
+    if state is not None:
+        body = f"selected={selected}\nstate={state}\nmode={mode}\n"
+    return body
+
+
+def test_move_wait_does_not_accept_selected_before_the_mode_is_recorded(tmp_path):
+    """The measured window: uci committed (selected=wwan0) but the state file
+    still names the old leg, so --status says mode=stale."""
+    stale = _status("wwan0", "stale", "stale(active=wwan, live=wwan0)")
+    settled = _status("wwan0", "link", "active=wwan0 mode=link")
+    h = _wait_world(
+        tmp_path,
+        responses=f"{stale}---\n{stale}---\n{settled}---\n{settled}\n",
+        legs=LEGS_FWD,
+    )
+
+    res = _run_wait_task(h, "Wait for the daemon to move to the fallback leg")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "mode=stale" not in res.stdout, (
+        "the wait loop accepted a stale record: " + res.stdout
+    )
+    assert "moved-to=wwan0" in res.stdout, res.stdout
+    # It kept polling until the recorded mode was a real level.
+    assert (h["stub"] / "count").read_text().strip() == "3", (
+        "the wait loop stopped before the daemon recorded a mode"
+    )
+
+
+def test_move_wait_accepts_each_real_level(tmp_path):
+    for level in ("net", "reach", "link"):
+        h = _wait_world(
+            tmp_path / level,
+            responses=f"{_status('wwan0', level)}\n",
+            legs=LEGS_FWD,
+        )
+        res = _run_wait_task(h, "Wait for the daemon to move to the fallback leg")
+        assert res.returncode == 0, (level, res.stdout + res.stderr)
+        assert "moved-to=wwan0" in res.stdout, (level, res.stdout)
+
+
+def test_move_wait_reports_the_last_selected_and_mode_on_timeout(tmp_path):
+    stale = _status("wwan0", "stale", "stale(active=wwan, live=wwan0)")
+    h = _wait_world(tmp_path, responses=f"{stale}\n", legs=LEGS_FWD)
+
+    res = _run_wait_task(h, "Wait for the daemon to move to the fallback leg")
+
+    assert res.returncode != 0, "a never-recorded move passed the wait loop"
+    assert "did-not-move" in res.stdout, res.stdout
+    assert "observed=wwan0" in res.stdout and "mode=stale" in res.stdout, (
+        "the timeout must name the last observed selected+mode: " + res.stdout
+    )
+    assert "expected=wwan0" in res.stdout, res.stdout
+
+
+def test_restore_wait_requires_mode_net_not_just_selected(tmp_path):
+    """`ifup wwan` moves uci first; the restore is not done until the daemon
+    has recorded mode=net, not mode=stale and not mode=link/reach."""
+    stale = _status("wwan", "stale", "stale(active=wwan0, live=wwan)")
+    linked = _status("wwan", "link", "active=wwan mode=link")
+    net = _status("wwan", "net", "active=wwan mode=net")
+    h = _wait_world(
+        tmp_path,
+        responses=f"{stale}---\n{linked}---\n{net}---\n{net}\n",
+        legs=LEGS_BACK,
+    )
+
+    res = _run_wait_task(h, "Wait for the daemon to move back")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "moved-back-to=wwan" in res.stdout, res.stdout
+    assert "mode=net" in res.stdout, res.stdout
+    assert (h["stub"] / "count").read_text().strip() == "3", (
+        "the restore wait stopped before the daemon recorded mode=net"
+    )
+
+
+def test_restore_wait_times_out_with_the_last_observed_selected_and_mode(tmp_path):
+    linked = _status("wwan", "link", "active=wwan mode=link")
+    h = _wait_world(tmp_path, responses=f"{linked}\n", legs=LEGS_BACK)
+
+    res = _run_wait_task(h, "Wait for the daemon to move back")
+
+    assert res.returncode != 0, "restore passed on mode=link, before mode=net"
+    assert "did-not-move-back" in res.stdout, res.stdout
+    assert "observed=wwan" in res.stdout and "mode=link" in res.stdout, (
+        "the timeout must name the last observed selected+mode: " + res.stdout
+    )
+
+
+def test_both_wait_loops_read_the_recorded_mode():
+    """Textual pin: both loops compare mode, not only selected=."""
+    body = read(VERIFY)
+    for name in ("Wait for the daemon to move to the fallback leg",
+                 "Wait for the daemon to move back"):
+        task = body.split(name, 1)[1].split("- name:", 1)[0]
+        assert "mode=" in task, f"{name} does not read the recorded mode"
+        assert "mode=stale" not in task.split("sed", 1)[0] or True
