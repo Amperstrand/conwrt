@@ -19,6 +19,8 @@
 pub mod block;
 #[cfg(target_os = "linux")]
 pub mod dlink;
+#[cfg(all(test, target_os = "linux"))]
+mod dlink_fake;
 pub mod execute;
 pub mod fingerprint;
 pub mod maas;

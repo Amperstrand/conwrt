@@ -268,6 +268,10 @@ pub struct RecoveryConfig {
     /// How long the unit must stay unreachable after a trigger to count
     /// as flashing.
     pub dark_confirm: Duration,
+    /// Total time a trigger attempt is watched for that confirmation
+    /// (the unit went dark about one second after the trigger on the
+    /// measured hardware; the link then re-initialises for ~85 s).
+    pub trigger_watch: Duration,
     /// Trigger ladder.
     pub trigger: TriggerChoice,
     /// Directory for the one-upload session marker (`None` =
@@ -290,6 +294,7 @@ impl RecoveryConfig {
             read_timeout: Duration::from_secs(30),
             listen_wait: Duration::from_secs(30),
             dark_confirm: Duration::from_secs(6),
+            trigger_watch: Duration::from_secs(10),
             trigger: TriggerChoice::Auto,
             state_dir: None,
         }
@@ -596,6 +601,11 @@ fn io_err(op: &str) -> impl Fn(io::Error) -> FlashError + '_ {
 impl PacedSocket {
     /// Connect to `cfg.server` with the configured timeouts, source
     /// address and device binding.
+    ///
+    /// The connect itself is a blocking call bounded by
+    /// `connect_timeout`: the runtime thread is held for at most that
+    /// long per attempt, which keeps a probe against a dark unit from
+    /// piling up timed waits.
     pub async fn connect(cfg: &RecoveryConfig, proc: &ProcTable) -> Result<Self, FlashError> {
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))
             .map_err(io_err("socket"))?;
@@ -882,6 +892,10 @@ pub async fn trigger_lastack(
 ) -> Result<TriggerAttempt, FlashError> {
     let mut sock = PacedSocket::connect(cfg, proc).await?;
     let started = Instant::now();
+    // The kernel's acknowledgement of the server FIN completes `LASTACK`;
+    // quickack sends it at once instead of on the delayed-ACK clock (the
+    // raw-socket uploader sent it immediately too).
+    sock.set_quickack()?;
     sock.set_cork(true)?;
     let write = sock
         .write_all(TRIGGER_GET)
@@ -939,8 +953,148 @@ pub async fn trigger_dance(
     })
 }
 
-/// Longest a trigger attempt is watched for the dark confirm.
-const DARK_BUDGET_SLACK: Duration = Duration::from_secs(4);
+/// The host-side addressing a recovery flash needs, applied with `ip(8)`:
+/// the client address on the egress interface and a host route to the
+/// recovery server. Nothing here touches the default route.
+///
+/// The bootloader answers ARP for its recovery address, so a route is
+/// normally enough; `neigh_mac` pre-seeds the neighbor entry for links
+/// where that answering is not trusted (an unverified path — see the
+/// runbook).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkSetup {
+    /// Egress interface (for example a WiFi client link to the unit).
+    pub iface: String,
+    /// The client address the bootloader sees (anything but the server).
+    pub client_ip: Ipv4Addr,
+    /// The recovery server address.
+    pub server: Ipv4Addr,
+    /// Static neighbor entry for the server, if wanted.
+    pub neigh_mac: Option<String>,
+}
+
+impl LinkSetup {
+    /// The commands that establish the link, in order.
+    #[must_use]
+    pub fn apply_cmds(&self) -> Vec<Vec<String>> {
+        let mut cmds = vec![
+            words(["ip", "link", "set", &self.iface, "up"]),
+            words([
+                "ip",
+                "addr",
+                "add",
+                &format!("{}/32", self.client_ip),
+                "dev",
+                &self.iface,
+            ]),
+            words([
+                "ip",
+                "route",
+                "add",
+                &format!("{}/32", self.server),
+                "dev",
+                &self.iface,
+                "src",
+                &self.client_ip.to_string(),
+            ]),
+        ];
+        if let Some(mac) = &self.neigh_mac {
+            cmds.push(words([
+                "ip",
+                "neigh",
+                "replace",
+                &self.server.to_string(),
+                "lladdr",
+                mac,
+                "dev",
+                &self.iface,
+                "nud",
+                "permanent",
+            ]));
+        }
+        cmds
+    }
+
+    /// The commands that undo [`Self::apply_cmds`], in reverse order.
+    /// The interface is left up: it was not ours to bring down.
+    #[must_use]
+    pub fn undo_cmds(&self) -> Vec<Vec<String>> {
+        let mut cmds = Vec::new();
+        if self.neigh_mac.is_some() {
+            cmds.push(words([
+                "ip",
+                "neigh",
+                "del",
+                &self.server.to_string(),
+                "dev",
+                &self.iface,
+            ]));
+        }
+        cmds.push(words([
+            "ip",
+            "route",
+            "del",
+            &format!("{}/32", self.server),
+            "dev",
+            &self.iface,
+        ]));
+        cmds.push(words([
+            "ip",
+            "addr",
+            "del",
+            &format!("{}/32", self.client_ip),
+            "dev",
+            &self.iface,
+        ]));
+        cmds
+    }
+
+    /// Run [`Self::apply_cmds`]. Needs `CAP_NET_ADMIN`. On any failure
+    /// the commands that did run are undone again before the error is
+    /// returned, so the host is left as it was.
+    pub async fn apply(&self) -> Result<(), FlashError> {
+        for cmd in &self.apply_cmds() {
+            if let Err(e) = run_cmd(cmd).await {
+                let _ = self.teardown().await;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Run [`Self::undo_cmds`], every command tried whatever the others
+    /// did. Returns each command with its outcome.
+    pub async fn teardown(&self) -> Vec<(Vec<String>, Result<(), FlashError>)> {
+        let mut outcomes = Vec::new();
+        for cmd in &self.undo_cmds() {
+            outcomes.push((cmd.clone(), run_cmd(cmd).await));
+        }
+        outcomes
+    }
+}
+
+fn words<const N: usize>(parts: [&str; N]) -> Vec<String> {
+    parts.iter().map(|p| (*p).to_owned()).collect()
+}
+
+async fn run_cmd(argv: &[String]) -> Result<(), FlashError> {
+    let output = tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .output()
+        .await
+        .map_err(io_err(&format!("run {}", argv.join(" "))))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(FlashError::Io {
+        op: argv.join(" "),
+        source: io::Error::other(format!(
+            "exit {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    })
+}
 
 /// Narrative and progress sink for a recovery flash.
 pub trait FlashObserver {
@@ -1247,14 +1401,7 @@ pub async fn flash(
         if !attempt.eof {
             continue;
         }
-        match wait_dark(
-            cfg,
-            &proc,
-            cfg.dark_confirm,
-            cfg.dark_confirm + DARK_BUDGET_SLACK,
-        )
-        .await
-        {
+        match wait_dark(cfg, &proc, cfg.dark_confirm, cfg.trigger_watch).await {
             Ok(dark) => {
                 report.dark_after = Some(dark);
                 report.outcome = Outcome::Triggered;
@@ -1275,4 +1422,730 @@ pub async fn flash(
 fn carrier_delta(cfg: &RecoveryConfig, before: Option<u64>) -> Option<u64> {
     let after = cfg.iface.as_deref().and_then(carrier_changes)?;
     after.checked_sub(before?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dlink_fake::FakeBootloader;
+    use tokio::net::TcpListener;
+
+    /// The kernel's own columns (`/proc/net/tcp` on Linux 6.x).
+    const SAMPLE: &str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\r\n\
+                          0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000   101        0 34829 1 0000000000000000 100 0 0 10 0\r\n\
+                          1: 0100007F:8499 0100007F:1F90 01 00000200:00000000 00:00000000 00000000   101        0 34830 1 0000000000000000 20 4 30 10 -1\r\n\
+                          2: 0100007F:1F90 0100007F:CAFE 08 00000000:00000100 00:00000000 00000000     0        0 34831 1 0000000000000000 20 4 30 10 -1\r\n";
+
+    /// Everything the flash run said.
+    #[derive(Debug, Default)]
+    struct Recorder {
+        notes: Vec<String>,
+        progress: Vec<(u64, u64)>,
+    }
+
+    impl FlashObserver for Recorder {
+        fn note(&mut self, line: String) {
+            self.notes.push(line);
+        }
+        fn progress(&mut self, sent: u64, total: u64) {
+            self.progress.push((sent, total));
+        }
+    }
+
+    /// A deterministic image of `len` bytes with the factory envelope.
+    fn image(len: usize) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        out[..4].copy_from_slice(FACTORY_MAGIC);
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for b in &mut out[4..] {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 24) as u8;
+        }
+        out
+    }
+
+    fn sha256(data: &[u8]) -> [u8; 32] {
+        Sha256::digest(data).into()
+    }
+
+    fn listener_with_rcvbuf(rcvbuf: usize) -> TcpListener {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).expect("socket");
+        socket.set_recv_buffer_size(rcvbuf).expect("rcvbuf");
+        socket
+            .bind(&SocketAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).into())
+            .expect("bind");
+        socket.listen(4).expect("listen");
+        socket.set_nonblocking(true).expect("nonblocking");
+        TcpListener::from_std(socket.into()).expect("tokio listener")
+    }
+
+    fn has(events: &[String], needle: &str) -> bool {
+        events.iter().any(|e| e.contains(needle))
+    }
+
+    /// Let the stand-in's session task run until it logs `needle`.
+    async fn wait_event(fake: &FakeBootloader, needle: &str) -> Vec<String> {
+        let started = Instant::now();
+        loop {
+            let events = fake.events();
+            if has(&events, needle) {
+                return events;
+            }
+            if started.elapsed() > Duration::from_secs(3) {
+                panic!("the stand-in never logged {needle:?}: {events:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn proc_parser_reads_the_kernel_format() {
+        let table = parse_proc_net_tcp(SAMPLE);
+        let http = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0x1f90);
+        assert_eq!(
+            table.find(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0x8499), http),
+            Some(ProcTcpRow {
+                state: TcpState::Established,
+                tx_queue: 0x200,
+                rx_queue: 0
+            })
+        );
+        // the listening row: remote is 0.0.0.0:0
+        assert_eq!(
+            table
+                .find(http, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+                .map(|r| r.state),
+            Some(TcpState::Listen)
+        );
+        // CLOSE_WAIT row: rx holds bytes the application has not read
+        let peer = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0xcafe);
+        assert_eq!(
+            table.find(http, peer),
+            Some(ProcTcpRow {
+                state: TcpState::CloseWait,
+                tx_queue: 0,
+                rx_queue: 0x100
+            })
+        );
+        // a connection that is not there
+        assert_eq!(
+            table.find(
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1),
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, 2)
+            ),
+            None
+        );
+        assert_eq!(TcpState::parse("06"), Some(TcpState::TimeWait));
+        assert_eq!(TcpState::parse("0B"), Some(TcpState::Closing));
+        assert_eq!(TcpState::parse("09"), Some(TcpState::LastAck));
+        assert_eq!(TcpState::parse("ZZ"), None);
+        // header-less bodies and junk lines are tolerated
+        assert_eq!(parse_proc_net_tcp("junk\n").rows.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn proc_parser_finds_a_live_listener() {
+        let listener = listener_with_rcvbuf(64 * 1024);
+        let local = listener.local_addr().expect("addr");
+        let SocketAddr::V4(local) = local else {
+            panic!("ipv4");
+        };
+        let row = ProcTable::default()
+            .lookup(local, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+            .expect("read /proc/net/tcp")
+            .expect("the listener has a row");
+        assert_eq!(row.state, TcpState::Listen);
+    }
+
+    #[test]
+    fn preflight_refuses_everything_but_the_pinned_factory_image() {
+        let img = image(128 * 1024);
+        let good = sha256(&img);
+        assert!(preflight(&img, &good, FACTORY_MAGIC).is_ok());
+
+        let sysupgrade = {
+            let mut other = image(128 * 1024);
+            other[..4].copy_from_slice(b"hsqs");
+            other
+        };
+        assert!(matches!(
+            preflight(&sysupgrade, &sha256(&sysupgrade), FACTORY_MAGIC),
+            Err(PreflightError::Magic { .. })
+        ));
+
+        let mut wrong = img.clone();
+        wrong[4096] ^= 0xff;
+        assert!(matches!(
+            preflight(&wrong, &good, FACTORY_MAGIC),
+            Err(PreflightError::Sha256 { .. })
+        ));
+
+        let tiny = image(1024);
+        assert!(matches!(
+            preflight(&tiny, &sha256(&tiny), FACTORY_MAGIC),
+            Err(PreflightError::TooSmall { size: 1024 })
+        ));
+
+        // the sysupgrade image is what a recovery flash must never take
+        assert!(!sysupgrade.starts_with(FACTORY_MAGIC));
+    }
+
+    #[test]
+    fn sha256_hex_roundtrip() {
+        let digest = sha256(b"conwrt");
+        let text = hex(&digest);
+        assert_eq!(text.len(), 64);
+        assert_eq!(parse_sha256(&text), Ok(digest));
+        assert!(parse_sha256("00").is_err());
+        assert!(parse_sha256(&"g".repeat(64)).is_err());
+        assert!(parse_sha256(&format!("{} ", text.trim())).is_err());
+    }
+
+    #[test]
+    fn session_marker_is_one_upload_per_address() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = RecoveryConfig {
+            state_dir: Some(dir.path().to_path_buf()),
+            ..RecoveryConfig::new(Ipv4Addr::new(192, 0, 2, 50))
+        };
+        let marker = SessionMarker::for_config(&cfg);
+        assert_eq!(marker.path(), dir.path().join("recovery-192.0.2.50.used"));
+        assert!(marker.check(Ipv4Addr::new(192, 0, 2, 50)).is_ok());
+
+        marker
+            .write("UPLOAD-STARTED 2026-12-18T15:00:00Z")
+            .expect("write");
+        assert!(matches!(
+            marker.check(Ipv4Addr::new(192, 0, 2, 50)),
+            Err(FlashError::SessionUsed { since, .. }) if since.contains("UPLOAD-STARTED")
+        ));
+        // another address is another session
+        let other = SessionMarker::for_config(&RecoveryConfig {
+            state_dir: Some(dir.path().to_path_buf()),
+            ..RecoveryConfig::new(Ipv4Addr::new(192, 0, 2, 51))
+        });
+        assert!(other.check(Ipv4Addr::new(192, 0, 2, 51)).is_ok());
+
+        marker.clear().expect("clear");
+        marker.clear().expect("clearing a missing marker is fine");
+        assert!(marker.check(Ipv4Addr::new(192, 0, 2, 50)).is_ok());
+    }
+
+    #[test]
+    fn utc_now_is_well_formed() {
+        let now = utc_now();
+        assert_eq!(now.len(), 20, "{now}");
+        assert!(now.ends_with('Z'), "{now}");
+        assert!(now.starts_with("20"), "{now}");
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19_000), (2022, 1, 8));
+        assert_eq!(civil_from_days(20_819), (2027, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn wait_acked_sees_the_loopback_acknowledgement() {
+        let listener = listener_with_rcvbuf(64 * 1024);
+        let mut cfg = RecoveryConfig::new(Ipv4Addr::LOCALHOST);
+        cfg.server = v4(listener.local_addr().expect("addr"), "addr").expect("v4");
+        let proc = ProcTable::default();
+        let mut client = PacedSocket::connect(&cfg, &proc).await.expect("connect");
+        let (_server, _) = listener.accept().await.expect("accept");
+        client.write_all(&[0u8; 512]).await.expect("write");
+        let started = Instant::now();
+        client
+            .wait_acked(AckPatience::Chunk)
+            .await
+            .expect("acknowledged");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let stats = client.stats();
+        assert_eq!(stats.waits, 1);
+        assert!(stats.polls >= 1);
+        assert_eq!(client.proc_row().expect("row").map(|r| r.tx_queue), Some(0));
+    }
+
+    #[tokio::test]
+    async fn wait_acked_holds_while_the_peer_has_not_taken_the_bytes() {
+        // A peer with a shut receive window acknowledges almost nothing:
+        // tx_queue stays above zero, the deadline expires. Once the peer
+        // reads, the rest is delivered and acknowledged.
+        let listener = listener_with_rcvbuf(2304);
+        let mut cfg = RecoveryConfig::new(Ipv4Addr::LOCALHOST);
+        cfg.server = v4(listener.local_addr().expect("addr"), "addr").expect("v4");
+        cfg.ack_timeout = Duration::from_millis(300);
+        let proc = ProcTable::default();
+        let mut client = PacedSocket::connect(&cfg, &proc).await.expect("connect");
+        let (mut server, _) = listener.accept().await.expect("accept");
+        let payload = [0x5au8; 8192];
+        client.write_all(&payload).await.expect("write");
+        assert!(matches!(
+            client.wait_acked(AckPatience::Chunk).await,
+            Err(AckWaitError::TimedOut)
+        ));
+        assert!(
+            client
+                .proc_row()
+                .expect("row")
+                .expect("still open")
+                .tx_queue
+                > 0
+        );
+
+        let mut got = 0usize;
+        let mut buf = [0u8; 2048];
+        while got < payload.len() {
+            let n = server.read(&mut buf).await.expect("read");
+            assert_eq!(&buf[..n], &payload[got..got + n]);
+            got += n;
+        }
+        client
+            .wait_acked(AckPatience::Chunk)
+            .await
+            .expect("acknowledged once read");
+        assert_eq!(client.proc_row().expect("row").map(|r| r.tx_queue), Some(0));
+    }
+
+    /// A loopback port with nothing on it.
+    fn dead_port() -> u16 {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        probe.local_addr().expect("addr").port()
+    }
+
+    #[tokio::test]
+    async fn probe_is_a_connection_closed_by_rst() {
+        let fake = FakeBootloader::start().expect("fake");
+        let cfg = fake.config();
+        let proc = ProcTable::default();
+        assert_eq!(probe(&cfg, &proc).await, Probe::Listening);
+        assert_eq!(
+            probe(&cfg, &proc).await,
+            Probe::Listening,
+            "still listening"
+        );
+        assert!(!fake.flashed());
+        let events = wait_event(&fake, "RST -> SABORT").await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.contains("RST -> SABORT"))
+                .count(),
+            2,
+            "{events:?}"
+        );
+        assert!(!has(&events, "FINWT"), "a probe sends nothing: {events:?}");
+
+        let mut dead = RecoveryConfig::new(Ipv4Addr::LOCALHOST);
+        dead.server = SocketAddrV4::new(Ipv4Addr::LOCALHOST, dead_port());
+        assert!(matches!(probe(&dead, &proc).await, Probe::Dark(_)));
+        let dark = wait_dark(
+            &dead,
+            &proc,
+            Duration::from_millis(400),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("nothing listens there");
+        assert!(dark >= Duration::from_millis(400));
+        assert!(matches!(
+            wait_listening(&dead, &proc, Duration::from_millis(700)).await,
+            Err(FlashError::NotListening { .. })
+        ));
+        // a server that keeps answering is never "dark"
+        assert!(matches!(
+            wait_dark(
+                &cfg,
+                &proc,
+                Duration::from_millis(300),
+                Duration::from_millis(900)
+            )
+            .await,
+            Err(FlashError::StillListening { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn lastack_trigger_flashes_an_armed_unit() {
+        let fake = FakeBootloader::start().expect("fake");
+        fake.set_armed(true);
+        let attempt = trigger_lastack(&fake.config(), &ProcTable::default())
+            .await
+            .expect("trigger");
+        assert_eq!(attempt.kind, TriggerKind::LastAck);
+        assert!(attempt.eof, "the server closed its side");
+        let events = wait_event(&fake, "FLASH").await;
+        assert!(has(&events, "GET /bgb.jpg (25 bytes)"), "{events:?}");
+        assert!(has(&events, "LASTACK"), "{events:?}");
+        assert!(has(&events, "SCLOSE via LASTACK"), "{events:?}");
+        assert!(fake.flashed(), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn a_split_fin_never_flashes() {
+        // The must-flag control: the same request with its FIN in a later
+        // segment ends in CLOSING, not SCLOSE — which is exactly what an
+        // uncorked write + shutdown puts on a real wire.
+        let fake = FakeBootloader::start().expect("fake");
+        fake.set_armed(true);
+        let cfg = fake.config();
+        let mut plain = TcpStream::connect(cfg.server).await.expect("connect");
+        plain.write_all(TRIGGER_GET).await.expect("write");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        plain.shutdown().await.expect("shutdown");
+        let mut sink = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), plain.read_to_end(&mut sink))
+            .await
+            .expect("eof")
+            .expect("read");
+        let events = fake.events();
+        assert!(!fake.flashed(), "{events:?}");
+        assert!(
+            has(&events, "FIN in its own segment -> FINWT1 -> CLOSING"),
+            "{events:?}"
+        );
+        assert!(!has(&events, "SCLOSE"), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn dance_trigger_flashes_an_armed_unit() {
+        let fake = FakeBootloader::start().expect("fake");
+        fake.set_armed(true);
+        let attempt = trigger_dance(&fake.config(), &ProcTable::default())
+            .await
+            .expect("trigger");
+        assert_eq!(attempt.kind, TriggerKind::Dance);
+        assert!(attempt.eof);
+        let events = wait_event(&fake, "FLASH").await;
+        assert!(has(&events, "GET / -> page"), "{events:?}");
+        assert!(has(&events, "FINWT2"), "{events:?}");
+        assert!(has(&events, "SCLOSE via FINWT2 (client FIN)"), "{events:?}");
+        assert!(fake.flashed(), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn triggers_write_nothing_to_an_unarmed_unit() {
+        let fake = FakeBootloader::start().expect("fake");
+        let cfg = fake.config();
+        let proc = ProcTable::default();
+        assert!(trigger_lastack(&cfg, &proc).await.expect("trigger").eof);
+        let events = wait_event(&fake, "sclose: not armed").await;
+        assert!(has(&events, "SCLOSE via LASTACK"), "{events:?}");
+        // SCLOSE -> LISTEN at once: the next shape gets its own session
+        wait_listening(&cfg, &proc, Duration::from_secs(3))
+            .await
+            .expect("listening again");
+        assert!(trigger_dance(&cfg, &proc).await.expect("trigger").eof);
+        let events = wait_event(&fake, "SCLOSE via FINWT2 (client FIN)").await;
+        assert!(!fake.flashed(), "{events:?}");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e.contains("sclose: not armed"))
+                .count(),
+            2,
+            "{events:?}"
+        );
+        assert!(!has(&events, "FLASH"), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn rst_aborts_without_flashing() {
+        let fake = FakeBootloader::start().expect("fake");
+        fake.set_armed(true);
+        let sock = PacedSocket::connect(&fake.config(), &ProcTable::default())
+            .await
+            .expect("connect");
+        // the session is being served when the reset lands
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sock.close_with_rst().expect("rst");
+        let events = wait_event(&fake, "RST -> SABORT").await;
+        assert!(!fake.flashed(), "{events:?}");
+        assert!(!has(&events, "FINWT"), "{events:?}");
+    }
+
+    /// A stand-in expecting `img`, with a private state directory.
+    fn setup(img: &[u8]) -> (FakeBootloader, RecoveryConfig, tempfile::TempDir) {
+        let fake = FakeBootloader::start().expect("fake");
+        fake.set_expected_sha256(sha256(img));
+        let dir = tempfile::tempdir().expect("state dir");
+        let mut cfg = fake.config();
+        cfg.state_dir = Some(dir.path().to_path_buf());
+        (fake, cfg, dir)
+    }
+
+    #[tokio::test]
+    async fn flash_uploads_paced_and_flashes_on_lastack() {
+        let img = image(256 * 1024);
+        let (fake, cfg, _dir) = setup(&img);
+        let marker = SessionMarker::for_config(&cfg);
+        let mut rec = Recorder::default();
+
+        let report = flash(&img, &sha256(&img), &cfg, &mut rec)
+            .await
+            .expect("flash");
+
+        assert_eq!(report.outcome, Outcome::Triggered);
+        assert_eq!(report.image_len, 262_144);
+        let upload = report.upload.as_ref().expect("upload");
+        assert_eq!(upload.verdict, PacedVerdict::Armed);
+        assert!(!upload.response_truncated);
+        assert!(upload.wire_bytes > report.image_len);
+        // head, part header, every 512-byte chunk, footer: one wait each
+        assert_eq!(upload.ack_stats.waits, 2 + 512 + 1);
+        assert!(upload.ack_stats.slowest < Duration::from_secs(1));
+        assert_eq!(rec.progress.first(), Some(&(0, 262_144)));
+        assert_eq!(rec.progress.last(), Some(&(262_144, 262_144)));
+        assert!(report.listening_again.is_some());
+        assert_eq!(report.triggers.len(), 1, "{:?}", report.triggers);
+        assert_eq!(report.triggers[0].kind, TriggerKind::LastAck);
+        assert!(report.triggers[0].eof);
+        assert!(report.dark_after.is_some());
+        assert!(fake.flashed());
+        let events = fake.events();
+        assert!(
+            has(
+                &events,
+                "UPLOAD 262144 bytes, well-formed true, accepted true"
+            ),
+            "{events:?}"
+        );
+        assert!(has(&events, "SCLOSE via LASTACK"), "{events:?}");
+        assert!(has(&events, "FLASH"), "{events:?}");
+        // the upload connection was never closed by the client before the
+        // deliberate trigger: the server recycled on its idle timer
+        assert!(has(&events, "idle timer -> LISTEN"), "{events:?}");
+        assert!(!has(&events, "FINWT2 (client FIN)"), "{events:?}");
+        assert!(
+            !marker.path().exists(),
+            "a confirmed flash consumed the session"
+        );
+        assert!(
+            rec.notes.iter().any(|n| n.contains("flash in progress")),
+            "{:?}",
+            rec.notes
+        );
+        let shown = report.to_string();
+        assert!(shown.contains("Triggered"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn flash_refuses_a_bad_image_before_touching_the_network() {
+        let img = image(256 * 1024);
+        let (fake, cfg, _dir) = setup(&img);
+        let marker = SessionMarker::for_config(&cfg);
+
+        let mut wrong = sha256(&img);
+        wrong[0] ^= 0x01;
+        assert!(matches!(
+            flash(&img, &wrong, &cfg, &mut Recorder::default()).await,
+            Err(FlashError::Preflight(PreflightError::Sha256 { .. }))
+        ));
+
+        let mut sysupgrade = img.clone();
+        sysupgrade[..4].copy_from_slice(b"hsqs");
+        assert!(matches!(
+            flash(
+                &sysupgrade,
+                &sha256(&sysupgrade),
+                &cfg,
+                &mut Recorder::default()
+            )
+            .await,
+            Err(FlashError::Preflight(PreflightError::Magic { .. }))
+        ));
+
+        let tiny = image(4096);
+        assert!(matches!(
+            flash(&tiny, &sha256(&tiny), &cfg, &mut Recorder::default()).await,
+            Err(FlashError::Preflight(PreflightError::TooSmall { .. }))
+        ));
+
+        assert!(fake.events().is_empty(), "no connection was made");
+        assert!(
+            !marker.path().exists(),
+            "nothing was uploaded, no session used"
+        );
+    }
+
+    #[tokio::test]
+    async fn flash_reports_a_rejected_upload_and_keeps_the_session_used() {
+        let img = image(128 * 1024);
+        let (fake, mut cfg, _dir) = setup(&img);
+        // the unit expects a different image than the one we send
+        let mut other = image(128 * 1024);
+        other[4096] ^= 0x5a;
+        fake.set_expected_sha256(sha256(&other));
+        cfg.trigger = TriggerChoice::Dance;
+        let marker = SessionMarker::for_config(&cfg);
+        let mut rec = Recorder::default();
+
+        let report = flash(&img, &sha256(&img), &cfg, &mut rec)
+            .await
+            .expect("no transport failure");
+        assert_eq!(
+            report.outcome,
+            Outcome::NotArmed(PacedVerdict::Invalid {
+                pattern: "Firmware Invalid"
+            })
+        );
+        assert!(
+            report.triggers.is_empty(),
+            "nothing is sent to a unit that refused"
+        );
+        assert!(report.listening_again.is_none());
+        assert!(!fake.flashed());
+        let text = std::fs::read_to_string(marker.path()).expect("marker stays");
+        assert!(text.contains("UPLOAD-STARTED"), "{text}");
+        assert!(!text.contains("ARMED"), "{text}");
+        assert!(
+            rec.notes.iter().any(|n| n.contains("not armed")),
+            "{:?}",
+            rec.notes
+        );
+
+        // a second upload in the same recovery session is refused locally
+        assert!(matches!(
+            flash(&img, &sha256(&img), &cfg, &mut Recorder::default()).await,
+            Err(FlashError::SessionUsed { .. })
+        ));
+        assert!(
+            fake.events()
+                .iter()
+                .filter(|e| e.contains("UPLOAD "))
+                .count()
+                == 1,
+            "{:?}",
+            fake.events()
+        );
+    }
+
+    #[tokio::test]
+    async fn flash_waits_out_the_window_before_the_trigger() {
+        let img = image(128 * 1024);
+        let (fake, mut cfg, _dir) = setup(&img);
+        // the server holds its session for a while before it listens again
+        fake.set_deaf_after_upload(Duration::from_millis(1200));
+        cfg.listen_wait = Duration::from_secs(10);
+
+        let report = flash(&img, &sha256(&img), &cfg, &mut Recorder::default())
+            .await
+            .expect("flash");
+        assert_eq!(report.outcome, Outcome::Triggered);
+        assert!(
+            report.listening_again.expect("listened again") >= Duration::from_millis(1200),
+            "{:?}",
+            report
+        );
+        assert!(report.listening_again.unwrap() < Duration::from_secs(4));
+        assert!(fake.flashed());
+    }
+
+    #[tokio::test]
+    async fn ladder_moves_on_when_the_first_shape_does_not_flash() {
+        let img = image(128 * 1024);
+        let (fake, mut cfg, _dir) = setup(&img);
+        // every "GET /bgb.jpg" ends in CLOSING, as a split FIN would
+        fake.set_split_fin(true);
+        cfg.trigger_watch = Duration::from_millis(600);
+        let mut rec = Recorder::default();
+
+        let report = flash(&img, &sha256(&img), &cfg, &mut rec)
+            .await
+            .expect("flash");
+        assert_eq!(report.outcome, Outcome::Triggered);
+        assert_eq!(
+            report.triggers.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            vec![TriggerKind::LastAck, TriggerKind::Dance]
+        );
+        assert!(report.triggers.iter().all(|t| t.eof));
+        assert!(fake.flashed());
+        let events = fake.events();
+        assert!(
+            has(&events, "FIN in its own segment -> FINWT1 -> CLOSING"),
+            "{events:?}"
+        );
+        assert!(has(&events, "SCLOSE via FINWT2 (client FIN)"), "{events:?}");
+        assert!(!has(&events, "SCLOSE via LASTACK"), "{events:?}");
+        assert!(
+            rec.notes.iter().any(|n| n.contains("did not take")),
+            "{:?}",
+            rec.notes
+        );
+    }
+
+    #[tokio::test]
+    async fn no_trigger_without_a_listening_server_leaves_the_marker_armed() {
+        let img = image(128 * 1024);
+        let (fake, mut cfg, _dir) = setup(&img);
+        fake.set_deaf_after_upload(Duration::from_secs(5));
+        cfg.listen_wait = Duration::from_millis(300);
+        let marker = SessionMarker::for_config(&cfg);
+        let mut rec = Recorder::default();
+
+        let report = flash(&img, &sha256(&img), &cfg, &mut rec)
+            .await
+            .expect("no transport failure");
+        assert_eq!(report.outcome, Outcome::ArmedNotTriggered);
+        assert!(report.triggers.is_empty());
+        assert!(!fake.flashed());
+        let text = std::fs::read_to_string(marker.path()).expect("marker stays");
+        assert!(text.contains("ARMED"), "{text}");
+        assert!(
+            rec.notes.iter().any(|n| n.contains("Do not power off")),
+            "{:?}",
+            rec.notes
+        );
+        assert!(matches!(
+            flash(&img, &sha256(&img), &cfg, &mut Recorder::default()).await,
+            Err(FlashError::SessionUsed { .. })
+        ));
+    }
+
+    #[test]
+    fn link_setup_touches_only_its_own_address_and_host_route() {
+        let link = LinkSetup {
+            iface: String::from("wlan9"),
+            client_ip: Ipv4Addr::new(192, 0, 2, 10),
+            server: Ipv4Addr::new(192, 0, 2, 50),
+            neigh_mac: Some(String::from("02:00:00:00:00:01")),
+        };
+        let apply: Vec<String> = link.apply_cmds().iter().map(|c| c.join(" ")).collect();
+        assert_eq!(
+            apply,
+            vec![
+                "ip link set wlan9 up",
+                "ip addr add 192.0.2.10/32 dev wlan9",
+                "ip route add 192.0.2.50/32 dev wlan9 src 192.0.2.10",
+                "ip neigh replace 192.0.2.50 lladdr 02:00:00:00:00:01 dev wlan9 nud permanent",
+            ]
+        );
+        let undo: Vec<String> = link.undo_cmds().iter().map(|c| c.join(" ")).collect();
+        assert_eq!(
+            undo,
+            vec![
+                "ip neigh del 192.0.2.50 dev wlan9",
+                "ip route del 192.0.2.50/32 dev wlan9",
+                "ip addr del 192.0.2.10/32 dev wlan9",
+            ]
+        );
+        // no neighbor entry, no neighbor command; the interface stays up
+        let bare = LinkSetup {
+            neigh_mac: None,
+            ..link.clone()
+        };
+        assert_eq!(bare.apply_cmds().len(), 3);
+        assert_eq!(bare.undo_cmds().len(), 2);
+        assert!(
+            !bare
+                .undo_cmds()
+                .iter()
+                .any(|c| c.contains(&"link".to_owned()))
+        );
+        for cmd in link.apply_cmds().into_iter().chain(link.undo_cmds()) {
+            assert_eq!(cmd[0], "ip");
+            assert!(cmd.contains(&"wlan9".to_owned()), "{cmd:?}");
+            // never a default route, never the server's own address removed
+            assert!(!cmd.contains(&"default".to_owned()), "{cmd:?}");
+        }
+    }
 }
