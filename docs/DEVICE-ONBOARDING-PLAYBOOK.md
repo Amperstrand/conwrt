@@ -121,8 +121,9 @@ TCP "door" at kilobyte/s speeds; a hardware watchdog bounds every boot window.
 
 What the campaign did (the patterns in action): a RAM-boot rehearsal ladder (stage 0 gates →
 dry-runs → S2 → S3b → S4-0, the first RAM boot of an OpenWrt kernel on the unit, 2026-12-18 →
-S4-1 pending) driven by a launcher whose revisions (8 through 14) each live whole under
-`superseded/` with sources and manifests; the launcher+image pairing of record pinned by
+S4-1 pending) driven by a launcher whose every revision lives whole under `superseded/`
+(revision 12's set joined them at the revision-14 install — binaries, sources, build log,
+manifest); the launcher+image pairing of record pinned by
 sha256 at three hops; every live stage behind a written risk assessment, a review by a
 different agent, tripwire baselines on all partitions, and one attempt; the owner's decision
 log holds the attendance waivers stage by stage.
