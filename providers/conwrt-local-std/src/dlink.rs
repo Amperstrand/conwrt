@@ -19,8 +19,11 @@
 //! * After an accepted upload the server answers the page, then sends its
 //!   FIN; the session sits in `FINWT2` until either a 5 s idle timer
 //!   recycles it or ANY packet arrives — which flashes. So the upload
-//!   socket is never closed by this module: it is held open, untouched,
-//!   until the deliberate trigger.
+//!   socket is never closed to tidy up: it is held open, untouched, until
+//!   the deliberate trigger, and otherwise aborted with an RST. Every
+//!   socket of this module is abortive from [`PacedSocket::connect`] on,
+//!   so the close nobody asked for — a killed process, a dropped future —
+//!   is that RST and never a FIN.
 //! * A client RST aborts the server session without flashing and puts it
 //!   back in `LISTEN` at once (`tcp_Unthread` is `tcp_reset` in the timer
 //!   patch) — the probe's close.
@@ -32,9 +35,11 @@
 
 use std::fmt;
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use conwrt_executor::multipart::{BOUNDARY_PREFIX, Multipart, UPLOAD_FIELD};
@@ -593,6 +598,12 @@ pub struct AckStats {
 
 /// A connected TCP socket that can prove acknowledgement through
 /// `/proc/net/tcp`.
+///
+/// Abortive by default: it is created with `SO_LINGER` 0, so a close that
+/// is nobody's decision — a dropped future, a panic, a killed process (the
+/// kernel closes for it) — is an RST, and the server aborts its session
+/// instead of flashing unwatched. A FIN leaves this socket only through
+/// [`Self::shutdown_write`] and [`Self::close_with_fin`].
 pub struct PacedSocket {
     stream: TcpStream,
     local: SocketAddrV4,
@@ -637,6 +648,10 @@ impl PacedSocket {
     /// Connect to `cfg.server` with the configured timeouts, source
     /// address and device binding.
     ///
+    /// Set up here, before the first byte, so that no later path can
+    /// forget it: the socket closes with an RST unless a FIN is asked for
+    /// by name (see the type's documentation).
+    ///
     /// The connect itself is a blocking call bounded by
     /// `connect_timeout`: the runtime thread is held for at most that
     /// long per attempt, which keeps a probe against a dark unit from
@@ -660,6 +675,9 @@ impl PacedSocket {
         socket
             .set_nonblocking(true)
             .map_err(io_err("nonblocking"))?;
+        socket
+            .set_linger(Some(Duration::ZERO))
+            .map_err(io_err("SO_LINGER"))?;
         let stream = TcpStream::from_std(socket.into()).map_err(io_err("register with tokio"))?;
         let local = v4(
             stream.local_addr().map_err(io_err("local address"))?,
@@ -714,7 +732,8 @@ impl PacedSocket {
             .map_err(io_err("TCP_QUICKACK"))
     }
 
-    /// Send our FIN (`shutdown(WR)`).
+    /// Send our FIN (`shutdown(WR)`): the deliberate close trigger. Not
+    /// affected by the socket's abortive setting.
     pub async fn shutdown_write(&mut self) -> Result<(), FlashError> {
         self.stream.shutdown().await.map_err(io_err("shutdown"))
     }
@@ -740,11 +759,19 @@ impl PacedSocket {
         }
     }
 
-    /// Close with an RST (`SO_LINGER` 0): the server aborts its session
-    /// without flashing and listens again at once.
-    pub fn close_with_rst(self) -> Result<(), FlashError> {
+    /// Close with an RST: the socket was made abortive in
+    /// [`Self::connect`], so dropping it is the reset. The server aborts
+    /// its session without flashing and listens again at once.
+    pub fn close_with_rst(self) {
+        drop(self.stream);
+    }
+
+    /// Close with our FIN, as a deliberate trigger: lingering is switched
+    /// off for this one close, which is what a plain close of a socket
+    /// without unsent data has always put on the wire.
+    pub fn close_with_fin(self) -> Result<(), FlashError> {
         SockRef::from(&self.stream)
-            .set_linger(Some(Duration::ZERO))
+            .set_linger(None)
             .map_err(io_err("SO_LINGER"))?;
         drop(self.stream);
         Ok(())
@@ -836,9 +863,10 @@ pub enum Probe {
 pub async fn probe(cfg: &RecoveryConfig, proc: &ProcTable) -> Probe {
     match PacedSocket::connect(cfg, proc).await {
         Ok(sock) => {
-            // connected: the server listens. The RST is best-effort — a
-            // socket that was connected is evidence regardless.
-            let _ = sock.close_with_rst();
+            // connected: the server listens. The reset is the socket's
+            // ordinary close — a socket that was connected is evidence
+            // regardless.
+            sock.close_with_rst();
             Probe::Listening
         }
         Err(e) => Probe::Dark(e.to_string()),
@@ -947,6 +975,8 @@ pub async fn trigger_lastack(
     shutdown?;
     uncork?;
     let eof = sock.read_to_eof().await?;
+    // No reset behind the trigger that was just sent.
+    let _ = sock.close_with_fin();
     Ok(TriggerAttempt {
         kind: TriggerKind::LastAck,
         duration: started.elapsed(),
@@ -972,7 +1002,7 @@ pub async fn trigger_dance(
     if !eof {
         // No FIN from the server: closing normally would send ours into
         // `FINWT1` (-> `CLOSING`, no flash) — abort the session instead.
-        let _ = sock.close_with_rst();
+        sock.close_with_rst();
         return Ok(TriggerAttempt {
             kind: TriggerKind::Dance,
             duration: started.elapsed(),
@@ -982,8 +1012,9 @@ pub async fn trigger_dance(
     // Our acknowledgement of the server FIN is on the wire (quickack, and
     // the guard covers a delayed one): the server is in `FINWT2`.
     tokio::time::sleep(FINWT2_GUARD).await;
-    // Everything was read, so this close is a FIN, not an RST.
-    drop(sock);
+    // This close IS the trigger: everything was read, so it is our FIN
+    // and not a reset.
+    sock.close_with_fin()?;
     Ok(TriggerAttempt {
         kind: TriggerKind::Dance,
         duration: started.elapsed(),
@@ -995,10 +1026,16 @@ pub async fn trigger_dance(
 /// the client address on the egress interface and a host route to the
 /// recovery server. Nothing here touches the default route.
 ///
+/// A run owns only what it creates. It reads the link first
+/// ([`Self::probe`]) and uses what is already there without claiming it:
+/// an address, a route or the wanted neighbor entry it finds is left in
+/// place, by a setup that fails halfway as by a run that ends.
+///
 /// The bootloader answers ARP for its recovery address, so a route is
 /// normally enough; `neigh_mac` pre-seeds the neighbor entry for links
 /// where that answering is not trusted (an unverified path — see the
-/// runbook).
+/// runbook). Another entry found in its place is put back when the run
+/// ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkSetup {
     /// Egress interface (for example a WiFi client link to the unit).
@@ -1011,103 +1048,411 @@ pub struct LinkSetup {
     pub neigh_mac: Option<String>,
 }
 
-impl LinkSetup {
+/// What the link already carried when the run found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkBefore {
+    /// The client address is on the interface.
+    pub addr_present: bool,
+    /// A host route to the server leaves by the interface.
+    pub route_present: bool,
+    /// The interface's neighbor entry for the server, if any (read only
+    /// when a neighbor entry is wanted).
+    pub neigh: Option<NeighborEntry>,
+}
+
+impl LinkBefore {
+    /// A link that carries nothing of this run's addressing.
+    pub const EMPTY: Self = Self {
+        addr_present: false,
+        route_present: false,
+        neigh: None,
+    };
+}
+
+/// The interface's neighbor entry for the server, as `ip neigh show`
+/// prints it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeighborEntry {
+    /// Its link-layer address; `None` while resolution is pending, after
+    /// it failed, or for an entry that never resolves.
+    pub lladdr: Option<String>,
+    /// How it got into the table.
+    pub kind: NeighborKind,
+}
+
+/// How a neighbor entry got into the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NeighborKind {
+    /// Written by hand (`PERMANENT`).
+    Permanent,
+    /// Never resolved (`NOARP`).
+    Noarp,
+    /// Learned from the wire (`REACHABLE`, `STALE`, `DELAY`, `PROBE`).
+    Learned,
+    /// Being resolved, or resolution failed (`INCOMPLETE`, `FAILED`).
+    Unresolved,
+}
+
+impl NeighborKind {
+    /// The `nud` word that puts such an entry back (`None` for an entry
+    /// that had no link-layer address): a learned entry returns stale,
+    /// which is what an idle cache entry is.
+    #[must_use]
+    pub const fn restore_state(self) -> Option<&'static str> {
+        match self {
+            Self::Permanent => Some("permanent"),
+            Self::Noarp => Some("noarp"),
+            Self::Learned => Some("stale"),
+            Self::Unresolved => None,
+        }
+    }
+}
+
+impl NeighborEntry {
+    /// Read one line of `ip neigh show`: `<address> [lladdr <mac>] ...
+    /// <STATE>`. A line whose last word is not a known state is refused:
+    /// an entry this code cannot read is not one it may replace.
+    fn parse(line: &str) -> Result<Self, FlashError> {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let kind = match tokens.last().copied() {
+            Some("PERMANENT") => NeighborKind::Permanent,
+            Some("NOARP") => NeighborKind::Noarp,
+            Some("REACHABLE" | "STALE" | "DELAY" | "PROBE") => NeighborKind::Learned,
+            Some("INCOMPLETE" | "FAILED") => NeighborKind::Unresolved,
+            _ => {
+                return Err(FlashError::Io {
+                    op: String::from("ip neigh show"),
+                    source: io::Error::other(format!(
+                        "neighbor entry not understood: {line:?} — remove it, or run without a \
+                         neighbor address"
+                    )),
+                });
+            }
+        };
+        let lladdr = tokens
+            .iter()
+            .position(|token| *token == "lladdr")
+            .and_then(|at| tokens.get(at + 1))
+            .map(|mac| (*mac).to_owned());
+        Ok(Self { lladdr, kind })
+    }
+
+    /// The command that puts the entry back as it was. An entry that had
+    /// no link-layer address is deleted: the kernel resolves again.
+    fn restore_cmd(&self, server: Ipv4Addr, iface: &str) -> Vec<String> {
+        let server = server.to_string();
+        let Some(state) = self.kind.restore_state() else {
+            return words(["ip", "neigh", "del", &server, "dev", iface]);
+        };
+        let mut cmd = words(["ip", "neigh", "replace", &server]);
+        if let Some(mac) = &self.lladdr {
+            cmd.extend([String::from("lladdr"), mac.clone()]);
+        }
+        cmd.extend(words(["dev", iface, "nud", state]));
+        cmd
+    }
+
+    /// The entry as the operator would see it in the table.
+    fn describe(&self) -> String {
+        let state = match self.kind {
+            NeighborKind::Permanent => "PERMANENT",
+            NeighborKind::Noarp => "NOARP",
+            NeighborKind::Learned => "learned",
+            NeighborKind::Unresolved => "UNRESOLVED",
+        };
+        match &self.lladdr {
+            Some(mac) => format!("{state} {mac}"),
+            None => String::from(state),
+        }
+    }
+}
+
+/// One thing a run does to the link, with what takes it off again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkStep {
+    /// The command that does it.
+    pub apply: Vec<String>,
+    /// The command that undoes it — `None` for what is never undone.
+    pub undo: Option<Vec<String>>,
+}
+
+/// Everything one run does to the link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkPlan {
+    /// In order.
+    pub steps: Vec<LinkStep>,
+}
+
+impl LinkPlan {
     /// The commands that establish the link, in order.
     #[must_use]
     pub fn apply_cmds(&self) -> Vec<Vec<String>> {
-        let mut cmds = vec![
-            words(["ip", "link", "set", &self.iface, "up"]),
-            words([
-                "ip",
-                "addr",
-                "add",
-                &format!("{}/32", self.client_ip),
-                "dev",
-                &self.iface,
-            ]),
-            words([
-                "ip",
-                "route",
-                "add",
-                &format!("{}/32", self.server),
-                "dev",
-                &self.iface,
-                "src",
-                &self.client_ip.to_string(),
-            ]),
-        ];
-        if let Some(mac) = &self.neigh_mac {
-            cmds.push(words([
-                "ip",
-                "neigh",
-                "replace",
-                &self.server.to_string(),
-                "lladdr",
-                mac,
-                "dev",
-                &self.iface,
-                "nud",
-                "permanent",
-            ]));
-        }
-        cmds
+        self.steps.iter().map(|step| step.apply.clone()).collect()
     }
 
-    /// The commands that undo [`Self::apply_cmds`], in reverse order.
-    /// The interface is left up: it was not ours to bring down.
+    /// The commands that take off what [`Self::apply_cmds`] changed, in
+    /// reverse order.
     #[must_use]
     pub fn undo_cmds(&self) -> Vec<Vec<String>> {
-        let mut cmds = Vec::new();
-        if self.neigh_mac.is_some() {
-            cmds.push(words([
-                "ip",
-                "neigh",
-                "del",
-                &self.server.to_string(),
-                "dev",
-                &self.iface,
-            ]));
-        }
-        cmds.push(words([
-            "ip",
-            "route",
-            "del",
-            &format!("{}/32", self.server),
-            "dev",
-            &self.iface,
-        ]));
-        cmds.push(words([
-            "ip",
-            "addr",
-            "del",
-            &format!("{}/32", self.client_ip),
-            "dev",
-            &self.iface,
-        ]));
-        cmds
+        self.steps
+            .iter()
+            .rev()
+            .filter_map(|step| step.undo.clone())
+            .collect()
+    }
+}
+
+/// What one run put on the link, and what takes it off again. It exists
+/// only for a setup that succeeded, and holds the undo commands of the
+/// steps that ran — nothing else on the link is touched by it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LinkLease {
+    /// Oldest first; [`Self::teardown`] runs them the other way round.
+    undo: Vec<Vec<String>>,
+    /// What the run found in place and used as it was, one line each.
+    pub adopted: Vec<String>,
+}
+
+impl LinkLease {
+    /// The commands [`Self::teardown`] runs, newest first.
+    #[must_use]
+    pub fn undo_cmds(&self) -> Vec<&[String]> {
+        self.undo.iter().rev().map(Vec::as_slice).collect()
     }
 
-    /// Run [`Self::apply_cmds`]. Needs `CAP_NET_ADMIN`. On any failure
-    /// the commands that did run are undone again before the error is
-    /// returned, so the host is left as it was.
-    pub async fn apply(&self) -> Result<(), FlashError> {
-        for cmd in &self.apply_cmds() {
-            if let Err(e) = run_cmd(cmd).await {
-                let _ = self.teardown().await;
-                return Err(e);
-            }
-        }
-        Ok(())
-    }
-
-    /// Run [`Self::undo_cmds`], every command tried whatever the others
-    /// did. Returns each command with its outcome.
+    /// Run every undo command, each tried whatever the others did.
+    /// Returns each command with its outcome.
     pub async fn teardown(&self) -> Vec<(Vec<String>, Result<(), FlashError>)> {
         let mut outcomes = Vec::new();
-        for cmd in &self.undo_cmds() {
+        for cmd in self.undo.iter().rev() {
             outcomes.push((cmd.clone(), run_cmd(cmd).await));
         }
         outcomes
+    }
+}
+
+/// One command runner: the real one, or a test's.
+type StepRun<'a> = Pin<Box<dyn Future<Output = Result<(), FlashError>> + 'a>>;
+
+/// Run a plan's commands, keeping the undo command of every step that
+/// succeeded. A step that fails runs those (newest first) before its error
+/// is returned, which leaves nothing of this run on the link.
+async fn run_steps<F>(
+    plan: &LinkPlan,
+    mut run: F,
+    undo: &mut Vec<Vec<String>>,
+) -> Result<(), FlashError>
+where
+    F: FnMut(&[String]) -> StepRun<'_>,
+{
+    for step in &plan.steps {
+        if let Err(e) = run(&step.apply).await {
+            for cmd in undo.iter().rev() {
+                let _ = run(cmd).await;
+            }
+            undo.clear();
+            return Err(e);
+        }
+        if let Some(cmd) = &step.undo {
+            undo.push(cmd.clone());
+        }
+    }
+    Ok(())
+}
+
+impl LinkSetup {
+    /// Read the link with read-only `ip` queries.
+    pub async fn probe(&self) -> Result<LinkBefore, FlashError> {
+        let iface = &self.iface;
+        let addr = run_cmd_output(&words([
+            "ip",
+            "-o",
+            "-4",
+            "addr",
+            "show",
+            "dev",
+            iface,
+            "to",
+            &format!("{}/32", self.client_ip),
+        ]))
+        .await?;
+        let route = run_cmd_output(&words([
+            "ip",
+            "-4",
+            "route",
+            "show",
+            "exact",
+            &format!("{}/32", self.server),
+            "dev",
+            iface,
+        ]))
+        .await?;
+        let neigh = match &self.neigh_mac {
+            None => None,
+            Some(_) => {
+                // `nud all` is not optional: without it `ip neigh show`
+                // leaves out NOARP, FAILED and INCOMPLETE entries, and an
+                // entry not seen is an entry deleted instead of restored.
+                let table = run_cmd_output(&words([
+                    "ip",
+                    "-4",
+                    "-o",
+                    "neigh",
+                    "show",
+                    "to",
+                    &self.server.to_string(),
+                    "dev",
+                    iface,
+                    "nud",
+                    "all",
+                ]))
+                .await?;
+                match table.lines().find(|line| !line.trim().is_empty()) {
+                    None => None,
+                    Some(line) => Some(NeighborEntry::parse(line)?),
+                }
+            }
+        };
+        Ok(LinkBefore {
+            addr_present: !addr.trim().is_empty(),
+            route_present: !route.trim().is_empty(),
+            neigh,
+        })
+    }
+
+    /// What this run does to the link, given what it finds there
+    /// ([`Self::probe`]). Nothing already in place is added again or
+    /// taken off: an address, a route or the wanted neighbor entry is
+    /// used as it is, and any other neighbor entry is put back afterwards.
+    #[must_use]
+    pub fn plan(&self, before: &LinkBefore) -> LinkPlan {
+        let iface = &self.iface;
+        let mut steps = vec![LinkStep {
+            apply: words(["ip", "link", "set", iface, "up"]),
+            // the interface is not ours to bring down
+            undo: None,
+        }];
+        if !before.addr_present {
+            steps.push(LinkStep {
+                apply: words([
+                    "ip",
+                    "addr",
+                    "add",
+                    &format!("{}/32", self.client_ip),
+                    "dev",
+                    iface,
+                ]),
+                undo: Some(words([
+                    "ip",
+                    "addr",
+                    "del",
+                    &format!("{}/32", self.client_ip),
+                    "dev",
+                    iface,
+                ])),
+            });
+        }
+        if !before.route_present {
+            steps.push(LinkStep {
+                apply: words([
+                    "ip",
+                    "route",
+                    "add",
+                    &format!("{}/32", self.server),
+                    "dev",
+                    iface,
+                    "src",
+                    &self.client_ip.to_string(),
+                ]),
+                undo: Some(words([
+                    "ip",
+                    "route",
+                    "del",
+                    &format!("{}/32", self.server),
+                    "dev",
+                    iface,
+                ])),
+            });
+        }
+        if let Some(mac) = &self.neigh_mac {
+            let wanted = NeighborEntry {
+                lladdr: Some(mac.clone()),
+                kind: NeighborKind::Permanent,
+            };
+            if before.neigh.as_ref() != Some(&wanted) {
+                steps.push(LinkStep {
+                    apply: words([
+                        "ip",
+                        "neigh",
+                        "replace",
+                        &self.server.to_string(),
+                        "lladdr",
+                        mac,
+                        "dev",
+                        iface,
+                        "nud",
+                        "permanent",
+                    ]),
+                    undo: Some(match &before.neigh {
+                        Some(entry) => entry.restore_cmd(self.server, iface),
+                        None => {
+                            words(["ip", "neigh", "del", &self.server.to_string(), "dev", iface])
+                        }
+                    }),
+                });
+            }
+        }
+        LinkPlan { steps }
+    }
+
+    /// Read the link, then run the plan made from what it found. Needs
+    /// `CAP_NET_ADMIN`. A step that fails takes off what the steps before
+    /// it put on before the error is returned.
+    pub async fn apply(&self) -> Result<LinkLease, FlashError> {
+        let before = self.probe().await?;
+        let plan = self.plan(&before);
+        let mut lease = LinkLease {
+            undo: Vec::new(),
+            adopted: self.adopted(&before),
+        };
+        run_steps(&plan, |cmd| Box::pin(run_cmd(cmd)), &mut lease.undo).await?;
+        Ok(lease)
+    }
+
+    /// One line for everything the run uses without having put it there.
+    fn adopted(&self, before: &LinkBefore) -> Vec<String> {
+        let mut lines = Vec::new();
+        if before.addr_present {
+            lines.push(format!(
+                "address {}/32 is already on {}: used, left in place",
+                self.client_ip, self.iface
+            ));
+        }
+        if before.route_present {
+            lines.push(format!(
+                "a host route to {}/32 is already on {}: used, left in place",
+                self.server, self.iface
+            ));
+        }
+        if let (Some(mac), Some(entry)) = (&self.neigh_mac, &before.neigh) {
+            let wanted = entry.kind == NeighborKind::Permanent
+                && entry.lladdr.as_deref() == Some(mac.as_str());
+            if wanted {
+                lines.push(format!(
+                    "the neighbor entry for {} on {} is already PERMANENT {mac}: left in place",
+                    self.server, self.iface
+                ));
+            } else {
+                lines.push(format!(
+                    "the neighbor entry for {} on {} ({}) is replaced for this run and put back \
+                     when it ends",
+                    self.server,
+                    self.iface,
+                    entry.describe()
+                ));
+            }
+        }
+        lines
     }
 }
 
@@ -1116,22 +1461,27 @@ fn words<const N: usize>(parts: [&str; N]) -> Vec<String> {
 }
 
 async fn run_cmd(argv: &[String]) -> Result<(), FlashError> {
+    run_cmd_output(argv).await.map(|_| ())
+}
+
+/// Run `argv`; its standard output once it has succeeded.
+async fn run_cmd_output(argv: &[String]) -> Result<String, FlashError> {
     let output = tokio::process::Command::new(&argv[0])
         .args(&argv[1..])
         .output()
         .await
         .map_err(io_err(&format!("run {}", argv.join(" "))))?;
-    if output.status.success() {
-        return Ok(());
+    if !output.status.success() {
+        return Err(FlashError::Io {
+            op: argv.join(" "),
+            source: io::Error::other(format!(
+                "exit {}: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+        });
     }
-    Err(FlashError::Io {
-        op: argv.join(" "),
-        source: io::Error::other(format!(
-            "exit {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )),
-    })
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Narrative and progress sink for a recovery flash.
@@ -1308,7 +1658,10 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 /// `FINWT2` any packet closes the session and starts the flash, so our
 /// FIN on that connection is a trigger like any other — it is sent
 /// deliberately (the last rung of the automatic ladder) and observed, or
-/// the connection is aborted with an RST instead.
+/// the connection is aborted with an RST instead. That holds for a run
+/// that is interrupted, too: every socket of this module is created
+/// abortive ([`PacedSocket::connect`]), so the close nobody asked for —
+/// a killed process, a dropped future — is the RST, not the FIN.
 pub async fn flash(
     image: &[u8],
     expected_sha256: &[u8; 32],
@@ -1339,7 +1692,7 @@ pub async fn flash(
     // A unit that is not listening spends nothing: the marker follows the
     // accepted connection, and a marker that cannot be written aborts it.
     if let Err(e) = marker.write(&format!("UPLOAD-STARTED {}", utc_now())) {
-        let _ = sock.close_with_rst();
+        sock.close_with_rst();
         return Err(e);
     }
 
@@ -1354,8 +1707,9 @@ pub async fn flash(
     )
     .await;
     // From here on this connection is only ever aborted: a FIN would
-    // reach a server whose state we no longer observe.
-    let _ = sock.close_with_rst();
+    // reach a server whose state we no longer observe. (The socket would
+    // abort on its own if this line were never reached.)
+    sock.close_with_rst();
     run?;
     report.carrier_changes = carrier_delta(cfg, carrier_before);
     Ok(report)
@@ -2022,10 +2376,61 @@ mod tests {
             .expect("connect");
         // the session is being served when the reset lands
         tokio::time::sleep(Duration::from_millis(50)).await;
-        sock.close_with_rst().expect("rst");
+        sock.close_with_rst();
         let events = wait_event(&fake, "RST -> SABORT").await;
         assert!(!fake.flashed(), "{events:?}");
         assert!(!has(&events, "FINWT"), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_socket_resets_instead_of_closing() {
+        // The interrupt path: no code of ours runs, so the reset must be
+        // the socket's own doing. On the unit a FIN here would reach a
+        // server whose `FINWT2` flashes on any packet.
+        let fake = FakeBootloader::start().expect("fake");
+        fake.set_armed(true);
+        let sock = PacedSocket::connect(&fake.config(), &ProcTable::default())
+            .await
+            .expect("connect");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(sock);
+        let events = wait_event(&fake, "RST -> SABORT").await;
+        assert!(!fake.flashed(), "{events:?}");
+        assert!(!has(&events, "FINWT"), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn only_the_named_closes_put_a_fin_on_the_wire() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let mut cfg = RecoveryConfig::new(Ipv4Addr::LOCALHOST);
+        cfg.server = SocketAddrV4::new(
+            Ipv4Addr::LOCALHOST,
+            listener.local_addr().expect("addr").port(),
+        );
+        let proc = ProcTable::default();
+
+        // The close trigger: `shutdown(WR)` on a socket that stays open,
+        // so the EOF the peer sees is that FIN and nothing else.
+        let mut sock = PacedSocket::connect(&cfg, &proc).await.expect("connect");
+        let (mut peer, _) = listener.accept().await.expect("accept");
+        sock.shutdown_write().await.expect("FIN");
+        let mut sink = Vec::new();
+        peer.read_to_end(&mut sink)
+            .await
+            .expect("a FIN, not a reset");
+        assert!(sink.is_empty());
+
+        // The dance trigger's close.
+        let sock = PacedSocket::connect(&cfg, &proc)
+            .await
+            .expect("connect again");
+        let (mut peer, _) = listener.accept().await.expect("accept again");
+        sock.close_with_fin().expect("FIN close");
+        let mut sink = Vec::new();
+        peer.read_to_end(&mut sink)
+            .await
+            .expect("a FIN, not a reset");
+        assert!(sink.is_empty());
     }
 
     /// A stand-in expecting `img`, with a private state directory.
@@ -2402,17 +2807,34 @@ mod tests {
         assert!(marker.armed(server).is_ok());
     }
 
-    #[test]
-    fn link_setup_touches_only_its_own_address_and_host_route() {
-        let link = LinkSetup {
+    /// A setup wanting everything, for the link tests.
+    fn link_setup(neigh_mac: Option<&str>) -> LinkSetup {
+        LinkSetup {
             iface: String::from("wlan9"),
             client_ip: Ipv4Addr::new(192, 0, 2, 10),
             server: Ipv4Addr::new(192, 0, 2, 50),
-            neigh_mac: Some(String::from("02:00:00:00:00:01")),
-        };
-        let apply: Vec<String> = link.apply_cmds().iter().map(|c| c.join(" ")).collect();
+            neigh_mac: neigh_mac.map(String::from),
+        }
+    }
+
+    fn joined(cmds: &[Vec<String>]) -> Vec<String> {
+        cmds.iter().map(|cmd| cmd.join(" ")).collect()
+    }
+
+    fn entry(lladdr: Option<&str>, kind: NeighborKind) -> NeighborEntry {
+        NeighborEntry {
+            lladdr: lladdr.map(String::from),
+            kind,
+        }
+    }
+
+    #[test]
+    fn link_setup_touches_only_its_own_address_and_host_route() {
+        let link = link_setup(Some("02:00:00:00:00:01"));
+        // A link that carries none of it: everything is added.
+        let plan = link.plan(&LinkBefore::EMPTY);
         assert_eq!(
-            apply,
+            joined(&plan.apply_cmds()),
             vec![
                 "ip link set wlan9 up",
                 "ip addr add 192.0.2.10/32 dev wlan9",
@@ -2420,9 +2842,9 @@ mod tests {
                 "ip neigh replace 192.0.2.50 lladdr 02:00:00:00:00:01 dev wlan9 nud permanent",
             ]
         );
-        let undo: Vec<String> = link.undo_cmds().iter().map(|c| c.join(" ")).collect();
+        // ... and exactly that comes off again.
         assert_eq!(
-            undo,
+            joined(&plan.undo_cmds()),
             vec![
                 "ip neigh del 192.0.2.50 dev wlan9",
                 "ip route del 192.0.2.50/32 dev wlan9",
@@ -2430,10 +2852,7 @@ mod tests {
             ]
         );
         // no neighbor entry, no neighbor command; the interface stays up
-        let bare = LinkSetup {
-            neigh_mac: None,
-            ..link.clone()
-        };
+        let bare = link_setup(None).plan(&LinkBefore::EMPTY);
         assert_eq!(bare.apply_cmds().len(), 3);
         assert_eq!(bare.undo_cmds().len(), 2);
         assert!(
@@ -2442,12 +2861,369 @@ mod tests {
                 .iter()
                 .any(|c| c.contains(&"link".to_owned()))
         );
-        for cmd in link.apply_cmds().into_iter().chain(link.undo_cmds()) {
+        let all = plan
+            .apply_cmds()
+            .into_iter()
+            .chain(plan.undo_cmds())
+            .chain(bare.undo_cmds());
+        for cmd in all {
             assert_eq!(cmd[0], "ip");
             assert!(cmd.contains(&"wlan9".to_owned()), "{cmd:?}");
             // never a default route, never the server's own address removed
             assert!(!cmd.contains(&"default".to_owned()), "{cmd:?}");
         }
+    }
+
+    #[test]
+    fn what_the_run_finds_in_place_is_neither_added_nor_taken_off() {
+        let link = link_setup(None);
+        // The must-flag rows: the address, the route or both belong to
+        // someone else. A setup failure or the end of the run must not
+        // remove them.
+        let both = link.plan(&LinkBefore {
+            addr_present: true,
+            route_present: true,
+            neigh: None,
+        });
+        assert_eq!(joined(&both.apply_cmds()), vec!["ip link set wlan9 up"]);
+        assert!(both.undo_cmds().is_empty(), "{both:?}");
+
+        let address = link.plan(&LinkBefore {
+            addr_present: true,
+            route_present: false,
+            neigh: None,
+        });
+        assert_eq!(
+            joined(&address.apply_cmds()),
+            vec![
+                "ip link set wlan9 up",
+                "ip route add 192.0.2.50/32 dev wlan9 src 192.0.2.10",
+            ]
+        );
+        assert_eq!(
+            joined(&address.undo_cmds()),
+            vec!["ip route del 192.0.2.50/32 dev wlan9"]
+        );
+
+        let route = link.plan(&LinkBefore {
+            addr_present: false,
+            route_present: true,
+            neigh: None,
+        });
+        assert_eq!(
+            joined(&route.undo_cmds()),
+            vec!["ip addr del 192.0.2.10/32 dev wlan9"]
+        );
+    }
+
+    #[test]
+    fn another_neighbor_entry_is_put_back_as_it_was() {
+        let link = link_setup(Some("02:00:00:00:00:01"));
+        // the address and the route are in place, so the undo list below
+        // is the neighbor entry's alone
+        let in_place = |neigh| LinkBefore {
+            addr_present: true,
+            route_present: true,
+            neigh,
+        };
+        let undo = |neigh| joined(&link.plan(&in_place(neigh)).undo_cmds());
+        // every row replaces the entry for the run ...
+        let replaced = |neigh| {
+            link.plan(&in_place(Some(neigh)))
+                .apply_cmds()
+                .last()
+                .map(|cmd| cmd.join(" "))
+        };
+        for neigh in [
+            entry(Some("02:00:00:00:00:02"), NeighborKind::Learned),
+            entry(Some("02:00:00:00:00:03"), NeighborKind::Permanent),
+            entry(None, NeighborKind::Noarp),
+            entry(None, NeighborKind::Unresolved),
+        ] {
+            assert_eq!(
+                replaced(neigh.clone()).as_deref(),
+                Some(
+                    "ip neigh replace 192.0.2.50 lladdr 02:00:00:00:00:01 dev wlan9 nud permanent"
+                )
+            );
+        }
+        // ... and leaves the table as it found it:
+        // learned from the wire: back as an idle cache entry
+        assert_eq!(
+            undo(Some(entry(
+                Some("02:00:00:00:00:02"),
+                NeighborKind::Learned
+            ))),
+            vec!["ip neigh replace 192.0.2.50 lladdr 02:00:00:00:00:02 dev wlan9 nud stale"]
+        );
+        // written by hand: back by hand
+        assert_eq!(
+            undo(Some(entry(
+                Some("02:00:00:00:00:03"),
+                NeighborKind::Permanent
+            ))),
+            vec!["ip neigh replace 192.0.2.50 lladdr 02:00:00:00:00:03 dev wlan9 nud permanent"]
+        );
+        // never resolved: back as that
+        assert_eq!(
+            undo(Some(entry(None, NeighborKind::Noarp))),
+            vec!["ip neigh replace 192.0.2.50 dev wlan9 nud noarp"]
+        );
+        // pending or failed: nothing to put back, the kernel resolves again
+        assert_eq!(
+            undo(Some(entry(None, NeighborKind::Unresolved))),
+            vec!["ip neigh del 192.0.2.50 dev wlan9"]
+        );
+        // no entry at all: the one this run made is removed
+        assert_eq!(undo(None), vec!["ip neigh del 192.0.2.50 dev wlan9"]);
+    }
+
+    #[test]
+    fn the_wanted_neighbor_entry_is_left_alone() {
+        let link = link_setup(Some("02:00:00:00:00:01"));
+        let plan = link.plan(&LinkBefore {
+            neigh: Some(entry(Some("02:00:00:00:00:01"), NeighborKind::Permanent)),
+            ..LinkBefore::EMPTY
+        });
+        for cmd in plan.apply_cmds().iter().chain(&plan.undo_cmds()) {
+            assert!(!cmd.contains(&"neigh".to_owned()), "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn neighbor_lines_are_read_or_refused() {
+        // The shapes `ip neigh show` prints (iproute2 6.1), with the
+        // trailing space it leaves.
+        let read = |line: &str| NeighborEntry::parse(line).expect("read");
+        assert_eq!(
+            read("192.0.2.50 lladdr 02:00:00:00:00:02 REACHABLE "),
+            entry(Some("02:00:00:00:00:02"), NeighborKind::Learned)
+        );
+        assert_eq!(
+            read("192.0.2.50 dev wlan9 lladdr 02:00:00:00:00:02  used 7/7/6probes 1 STALE "),
+            entry(Some("02:00:00:00:00:02"), NeighborKind::Learned)
+        );
+        assert_eq!(
+            read("192.0.2.50 lladdr 02:00:00:00:00:03 PERMANENT "),
+            entry(Some("02:00:00:00:00:03"), NeighborKind::Permanent)
+        );
+        assert_eq!(
+            read("192.0.2.50 lladdr 02:00:00:00:00:04 NOARP "),
+            entry(Some("02:00:00:00:00:04"), NeighborKind::Noarp)
+        );
+        assert_eq!(
+            read("192.0.2.50 dev wlan9 FAILED "),
+            entry(None, NeighborKind::Unresolved)
+        );
+        // A line that is not understood is refused, never guessed at.
+        let refused = NeighborEntry::parse("192.0.2.50 lladdr 02:00:00:00:00:02 SOMEDAY ");
+        assert!(refused.is_err(), "{refused:?}");
+        assert!(NeighborEntry::parse("").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_setup_takes_off_only_what_it_had_put_on() {
+        let plan = link_setup(Some("02:00:00:00:00:01")).plan(&LinkBefore::EMPTY);
+        let mut ran: Vec<String> = Vec::new();
+        let mut undo = Vec::new();
+        let outcome = run_steps(
+            &plan,
+            |cmd| {
+                let text = cmd.join(" ");
+                ran.push(text.clone());
+                Box::pin(async move {
+                    match text.as_str() {
+                        "ip route add 192.0.2.50/32 dev wlan9 src 192.0.2.10" => {
+                            Err(FlashError::Io {
+                                op: text,
+                                source: io::Error::other("exit 2: RTNETLINK answers: File exists"),
+                            })
+                        }
+                        _ => Ok(()),
+                    }
+                })
+            },
+            &mut undo,
+        )
+        .await;
+        assert!(outcome.is_err());
+        // the steps before the failing one, in reverse, and nothing else:
+        // no neighbor was ever replaced, so none is touched
+        assert_eq!(
+            ran,
+            vec![
+                "ip link set wlan9 up",
+                "ip addr add 192.0.2.10/32 dev wlan9",
+                "ip route add 192.0.2.50/32 dev wlan9 src 192.0.2.10",
+                "ip addr del 192.0.2.10/32 dev wlan9",
+            ]
+        );
+        assert!(undo.is_empty(), "{undo:?}");
+
+        // A run that succeeds keeps exactly its own undo commands.
+        let mut ran: Vec<String> = Vec::new();
+        let mut undo = Vec::new();
+        run_steps(
+            &plan,
+            |cmd| {
+                ran.push(cmd.join(" "));
+                Box::pin(async { Ok(()) })
+            },
+            &mut undo,
+        )
+        .await
+        .expect("all steps");
+        assert_eq!(ran.len(), 4);
+        let lease = LinkLease {
+            undo,
+            adopted: Vec::new(),
+        };
+        assert_eq!(
+            lease
+                .undo_cmds()
+                .iter()
+                .map(|cmd| cmd.join(" "))
+                .collect::<Vec<_>>(),
+            vec![
+                "ip neigh del 192.0.2.50 dev wlan9",
+                "ip route del 192.0.2.50/32 dev wlan9",
+                "ip addr del 192.0.2.10/32 dev wlan9",
+            ]
+        );
+    }
+
+    /// The real `ip(8)`, against what the command strings above only
+    /// promise. Ignored by default: it needs root, and an interface named
+    /// in `CONWRT_LINK_IFACE` whose name starts with `conwrt-test-` —
+    /// which nobody has outside a throwaway network namespace:
+    ///
+    /// ```sh
+    /// ip netns add conwrt-link
+    /// ip netns exec conwrt-link ip link add conwrt-test-0 type dummy
+    /// ip netns exec conwrt-link cargo test -p conwrt-local-std real_ip -- --ignored
+    /// ip netns del conwrt-link
+    /// ```
+    #[tokio::test]
+    #[ignore = "needs root and a throwaway interface (see the test)"]
+    async fn real_ip_leaves_the_link_as_it_found_it() {
+        let Ok(iface) = std::env::var("CONWRT_LINK_IFACE") else {
+            return;
+        };
+        assert!(iface.starts_with("conwrt-test-"), "refusing {iface:?}");
+        async fn ip(args: &[&str]) {
+            let argv: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            run_cmd(&argv)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", argv.join(" ")));
+        }
+        let mut setup = link_setup(Some("02:00:00:00:00:01"));
+        setup.iface = iface.clone();
+        let wanted = entry(Some("02:00:00:00:00:01"), NeighborKind::Permanent);
+        let addressed = LinkBefore {
+            addr_present: true,
+            route_present: true,
+            neigh: None,
+        };
+
+        // 1. a link with nothing of it on: everything is this run's.
+        let lease = setup.apply().await.expect("apply");
+        assert!(lease.adopted.is_empty(), "{:?}", lease.adopted);
+        assert_eq!(
+            setup.probe().await.expect("probe"),
+            LinkBefore {
+                neigh: Some(wanted.clone()),
+                ..addressed
+            }
+        );
+        for (cmd, outcome) in lease.teardown().await {
+            outcome.unwrap_or_else(|e| panic!("{}: {e}", cmd.join(" ")));
+        }
+        assert_eq!(setup.probe().await.expect("probe"), LinkBefore::EMPTY);
+
+        // 2. addressing that was put there by hand: used, never removed.
+        ip(&["ip", "addr", "add", "192.0.2.10/32", "dev", &iface]).await;
+        ip(&[
+            "ip",
+            "route",
+            "add",
+            "192.0.2.50/32",
+            "dev",
+            &iface,
+            "src",
+            "192.0.2.10",
+        ])
+        .await;
+        ip(&[
+            "ip",
+            "neigh",
+            "replace",
+            "192.0.2.50",
+            "lladdr",
+            "02:00:00:00:00:01",
+            "dev",
+            &iface,
+            "nud",
+            "permanent",
+        ])
+        .await;
+        let lease = setup.apply().await.expect("apply");
+        assert!(lease.undo_cmds().is_empty(), "{:?}", lease.adopted);
+        assert_eq!(lease.adopted.len(), 3, "{:?}", lease.adopted);
+        assert!(lease.teardown().await.is_empty());
+        assert_eq!(
+            setup.probe().await.expect("probe"),
+            LinkBefore {
+                neigh: Some(wanted.clone()),
+                ..addressed
+            }
+        );
+
+        // 3. another entry written by hand: replaced for the run, back as
+        // it was afterwards. The NOARP row is the one that found the
+        // probe reading too little: `ip neigh show` hides such entries
+        // unless it is asked for `nud all`.
+        for (mac, kind, state) in [
+            ("02:00:00:00:00:03", NeighborKind::Permanent, "permanent"),
+            ("02:00:00:00:00:04", NeighborKind::Noarp, "noarp"),
+        ] {
+            ip(&[
+                "ip",
+                "neigh",
+                "replace",
+                "192.0.2.50",
+                "lladdr",
+                mac,
+                "dev",
+                &iface,
+                "nud",
+                state,
+            ])
+            .await;
+            let lease = setup.apply().await.expect("apply");
+            assert_eq!(
+                setup.probe().await.expect("probe").neigh,
+                Some(wanted.clone()),
+                "this run's entry while the run lasts"
+            );
+            for (cmd, outcome) in lease.teardown().await {
+                outcome.unwrap_or_else(|e| panic!("{}: {e}", cmd.join(" ")));
+            }
+            assert_eq!(
+                setup.probe().await.expect("probe").neigh,
+                Some(entry(Some(mac), kind)),
+                "the hand-written entry afterwards"
+            );
+            ip(&["ip", "neigh", "del", "192.0.2.50", "dev", &iface]).await;
+        }
+        ip(&["ip", "route", "del", "192.0.2.50/32", "dev", &iface]).await;
+        ip(&["ip", "addr", "del", "192.0.2.10/32", "dev", &iface]).await;
+
+        // 4. a setup that fails part-way takes off what it had put on.
+        let mut bad = link_setup(Some("not-a-link-layer-address"));
+        bad.iface = iface.clone();
+        let refused = bad.apply().await.expect_err("not a link-layer address");
+        assert!(refused.to_string().contains("neigh"), "{refused}");
+        assert_eq!(bad.probe().await.expect("probe"), LinkBefore::EMPTY);
     }
 
     #[test]

@@ -507,24 +507,38 @@ fn execute(args: &RecoveryFlashArgs) -> Result<ExitCode, String> {
         return Ok(ExitCode::from(1));
     }
 
-    let link = args.setup_link.then(|| LinkSetup {
-        iface: args.iface.clone(),
-        client_ip: cfg.client_ip.unwrap_or(recipe.client_ip),
-        server: *cfg.server.ip(),
-        neigh_mac: args.neigh_mac.clone(),
-    });
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("runtime: {e}"))?;
-    runtime
-        .block_on(async {
-            match &link {
-                None => Ok(()),
-                Some(link) => link.apply().await,
-            }
-        })
-        .map_err(|e| format!("link setup: {e}"))?;
+    // The run owns only what it puts on the link itself. An address, a
+    // route or the wanted neighbor entry it finds in place is used as it
+    // is, and nothing that was there before comes off.
+    let link = if args.setup_link {
+        let setup = LinkSetup {
+            iface: args.iface.clone(),
+            client_ip: cfg.client_ip.unwrap_or(recipe.client_ip),
+            server: *cfg.server.ip(),
+            neigh_mac: args.neigh_mac.clone(),
+        };
+        let lease = runtime
+            .block_on(setup.apply())
+            .map_err(|e| format!("link setup: {e}"))?;
+        for line in &lease.adopted {
+            println!("conwrt: link: {line}");
+        }
+        let undo: Vec<String> = lease.undo_cmds().iter().map(|cmd| cmd.join(" ")).collect();
+        if !undo.is_empty() {
+            println!(
+                "conwrt: link: what this run added comes off when it ends; if it is interrupted, \
+                 remove it with: {}",
+                undo.join(" && ")
+            );
+        }
+        Some(lease)
+    } else {
+        None
+    };
 
     let flashed = runtime.block_on(async {
         let mut printer = Printer {
@@ -536,7 +550,7 @@ fn execute(args: &RecoveryFlashArgs) -> Result<ExitCode, String> {
         }
     });
 
-    // the host's addressing is ours to remove whatever happened to the unit
+    // what this run put on the link comes off whatever happened to the unit
     if let Some(link) = &link {
         for (cmd, outcome) in runtime.block_on(link.teardown()) {
             if let Err(e) = outcome {

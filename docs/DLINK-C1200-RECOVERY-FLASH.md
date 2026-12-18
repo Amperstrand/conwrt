@@ -86,6 +86,14 @@ each one watched for the unit going dark. `--trigger lastack` or `--trigger
 dance` sends that shape and nothing else; the upload connection then ends
 with an RST, never with a FIN nobody is watching.
 
+That holds for a run that is interrupted, too. Every socket the command
+opens is created abortive (`SO_LINGER` 0) and sends its FIN only through a
+named call — the `lastack` shape, the dance's close, the last rung's
+`shutdown`. The close that nobody decided (Ctrl-C, a closed terminal, a
+dropped future: the kernel closes for the process) is therefore an RST. In
+the loader's packet handler the reset check comes before the state switch,
+so such a session ends in `ABORT`, never in an unwatched `SCLOSE`.
+
 ## 3. Image
 
 The loader wants the **signed `factory.bin`** — OpenWrt's image wrapped in
@@ -115,10 +123,13 @@ supposed to have, and checks the envelope before the first packet.
    ```
 
 5. **Flash**: the same command without `--dry-run`; type `flash` at the
-   prompt (or pass `--yes`). `--setup-link` adds the client address and a
-   host route for the run and removes them afterwards (needs `CAP_NET_ADMIN`);
-   without it the link must already be addressed. `--expect-ip <addr>` waits
-   for the new firmware afterwards.
+   prompt (or pass `--yes`). `--setup-link` puts the client address and a
+   host route on the interface for the run and takes them off afterwards
+   (needs `CAP_NET_ADMIN`); without it the link must already be addressed.
+   What it finds in place it uses and leaves alone — an address, a route,
+   or the neighbor entry it wanted — and it prints what it added, so an
+   interrupted run can be undone by hand. `--expect-ip <addr>` waits for
+   the new firmware afterwards.
 
 6. **Wait about 2.5 minutes.** The unit goes dark one second after the
    trigger, its link comes back after about 85 s, OpenWrt answers after about
@@ -166,6 +177,7 @@ final acknowledgement, 30 s for the response.
 | upload stops mid-way, transport error | the session is spent (a partial upload counts) | power-cycle into recovery, then `--ack-power-cycled` with the next flash |
 | "Firmware Invalid" after 2 s | this session already took an upload (rule 4) | power-cycle into recovery, `--ack-power-cycled` |
 | "Checksum validation failed" or "Update failure" | the loader checked the image and refused it | check the image is this model's `factory.bin`; power-cycle, `--ack-power-cycled` |
+| the command is interrupted after "upload accepted" (Ctrl-C, a closed terminal) | nothing was triggered: the connection ended with a reset and the loader aborted the session (section 2) | as for exit 4 — `--trigger-only` once the loader listens again, or power-cycle into recovery and `--ack-power-cycled` to abandon the session. Take off what `--setup-link` said it added |
 | exit 4: armed, no trigger took | the image is accepted and still in RAM | once the loader listens again: the same command with `--trigger-only`. Or power-cycle to abandon the session |
 | exit 5: started, no answer at `--expect-ip` | the write was triggered; the unit is rebooting or has a different address | find the unit (`192.168.1.1`, link-local IPv6) before doing anything else |
 
