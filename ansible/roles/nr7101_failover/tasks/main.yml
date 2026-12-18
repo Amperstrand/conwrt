@@ -529,7 +529,29 @@
   no_log: true
   register: failover_sta
   changed_when: "'written' in failover_sta.stdout"
-  failed_when: failover_sta.rc != 0
+  # Do NOT raise from inside this task: a failure under no_log censors the whole
+  # result, so the operator sees "the output has been hidden" and no reason
+  # (conwrt#1231). The decision is published by the next task instead, which
+  # prints only the sanitized token — the key is never in stdout.
+  failed_when: false
+
+- name: Refuse a STA key that belongs to another SSID, and say why
+  # conwrt#1231: the guard above is fail-closed, but everything it decides sits
+  # under no_log. Only sanitized values leave it (two SSIDs, or
+  # "missing-sta-key"), so this task can fail with a message an operator can act
+  # on without reading the role source.
+  when:
+    - nr7101_failover_manage_sta | bool
+    - failover_sta.rc | int != 0
+  ansible.builtin.fail:
+    msg: >-
+      STA vif guard refused to converge (rc={{ failover_sta.rc }}):
+      {{ failover_sta.stdout | trim | default('no reason emitted', true) }}.
+      No key is printed. If the existing key belongs to
+      {{ nr7101_failover_sta_ssid }}, opt in with
+      -e nr7101_failover_keep_sta_key=true; otherwise supply the right PSK at run
+      time with -e nr7101_failover_sta_psk=... (never commit it), or retarget the
+      SSID with -e nr7101_failover_sta_ssid=...
 
 - name: Restart the radio when the STA vif has no carrier (opt-in, device-scoped)
   # NEVER `wifi`/`wifi up`: that is network.wireless down+reload+up and

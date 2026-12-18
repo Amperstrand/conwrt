@@ -257,6 +257,14 @@ and writes nothing. Supply the PSK, or opt in with
 `nr7101_failover_keep_sta_key=true` when keeping the old key is truly intended
 (conwrt#1221).
 
+The decision itself is made under `no_log`, but the refusal is **reported** by a
+separate visible task that prints the sanitized reason and the two SSIDs
+(`STA vif guard refused to converge (rc=1): sta-key-ambiguous current-ssid=...
+target-ssid=...`). Failing from inside the `no_log` task would censor the result
+and leave the converge saying only "the output has been hidden" — a gate the
+operator has to reverse-engineer from the role source (conwrt#1231). The key
+value is never in that message; supply it at run time, never in a file.
+
 ## Install on a unit with no WAN
 
 `apk add pbr` fails with `unexpected end of file` when there is no uplink —
