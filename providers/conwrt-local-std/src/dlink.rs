@@ -64,6 +64,9 @@ pub const MIN_IMAGE_BYTES: usize = 64 * 1024;
 /// Default pacing: 512-byte writes, one acknowledgement each.
 pub const DEFAULT_CHUNK_BYTES: usize = 512;
 
+/// The path whose request, sent with its FIN, starts the flash.
+pub const TRIGGER_PATH: &str = "/bgb.jpg";
+
 /// `/proc/net/tcp` state codes (`include/net/tcp_states.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -345,6 +348,16 @@ pub enum FlashError {
         /// When the earlier run started.
         since: String,
     },
+    /// No upload was accepted in this recovery session, so there is
+    /// nothing a trigger could start.
+    #[error(
+        "no upload was accepted in the recovery session at {server}: there is nothing to \
+         trigger — run a full flash"
+    )]
+    NothingArmed {
+        /// The unit's recovery address.
+        server: Ipv4Addr,
+    },
     /// Socket failure.
     #[error("{op}: {source}")]
     Io {
@@ -505,6 +518,28 @@ impl SessionMarker {
             path: self.path.clone(),
             source,
         })
+    }
+
+    /// Whether the session holds an accepted image: the marker exists
+    /// and its phase is `ARMED`. What
+    /// [`trigger_armed`](crate::dlink::trigger_armed) needs; a marker
+    /// that only says `UPLOAD-STARTED` is a session whose upload did not
+    /// get that far.
+    pub fn armed(&self, server: Ipv4Addr) -> Result<(), FlashError> {
+        match fs::read_to_string(&self.path) {
+            Ok(text) if text.trim_start().starts_with("ARMED") => Ok(()),
+            Ok(since) => Err(FlashError::SessionUsed {
+                server,
+                since: since.trim().to_owned(),
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(FlashError::NothingArmed { server })
+            }
+            Err(source) => Err(FlashError::Marker {
+                path: self.path.clone(),
+                source,
+            }),
+        }
     }
 
     /// Remove the marker (a confirmed flash consumed the session).
@@ -868,6 +903,9 @@ pub enum TriggerKind {
     LastAck,
     /// Page, then a FIN into the server's `FINWT2`.
     Dance,
+    /// Our FIN on the upload connection itself: a server still holding
+    /// it in `FINWT2` closes on any packet.
+    Close,
 }
 
 /// One trigger attempt.
@@ -1262,8 +1300,14 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 ///
 /// The irreversible steps, in order: the session marker (one upload per
 /// recovery session), the paced POST, and — only after an accepted upload
-/// — the trigger connection. Every earlier failure leaves the unit in
-/// recovery mode, untouched.
+/// — the trigger. Every earlier failure leaves the unit in recovery mode,
+/// untouched.
+///
+/// The upload connection never ends in an unnoticed FIN: in the server's
+/// `FINWT2` any packet closes the session and starts the flash, so our
+/// FIN on that connection is a trigger like any other — it is sent
+/// deliberately (the last rung of the automatic ladder) and observed, or
+/// the connection is aborted with an RST instead.
 pub async fn flash(
     image: &[u8],
     expected_sha256: &[u8; 32],
@@ -1292,6 +1336,35 @@ pub async fn flash(
     let connect_started = Instant::now();
     let mut sock = PacedSocket::connect(cfg, &proc).await?;
     report.connect = connect_started.elapsed();
+
+    let run = run_flash(
+        cfg,
+        &proc,
+        &mut sock,
+        (image, expected_sha256),
+        &marker,
+        &mut report,
+        observer,
+    )
+    .await;
+    // From here on this connection is only ever aborted: a FIN would
+    // reach a server whose state we no longer observe.
+    let _ = sock.close_with_rst();
+    run?;
+    report.carrier_changes = carrier_delta(cfg, carrier_before);
+    Ok(report)
+}
+
+async fn run_flash(
+    cfg: &RecoveryConfig,
+    proc: &ProcTable,
+    sock: &mut PacedSocket,
+    pinned: (&[u8], &[u8; 32]),
+    marker: &SessionMarker,
+    report: &mut FlashReport,
+    observer: &mut dyn FlashObserver,
+) -> Result<(), FlashError> {
+    let (image, expected_sha256) = pinned;
     observer.note(format!(
         "connected to {} in {:?}; uploading {} bytes",
         cfg.server,
@@ -1317,13 +1390,13 @@ pub async fn flash(
     .with_max_chunk(cfg.chunk_bytes);
 
     let upload_started = Instant::now();
-    post.start(&mut sock).await.map_err(FlashError::Upload)?;
+    post.start(sock).await.map_err(FlashError::Upload)?;
     let mut sent = 0usize;
     let mut last_progress = Instant::now();
     observer.progress(0, image.len() as u64);
     while sent < image.len() {
         let take = cfg.chunk_bytes.min(image.len() - sent);
-        post.send_chunk(&mut sock, &image[sent..sent + take])
+        post.send_chunk(sock, &image[sent..sent + take])
             .await
             .map_err(FlashError::Upload)?;
         sent += take;
@@ -1334,7 +1407,7 @@ pub async fn flash(
     }
     observer.progress(sent as u64, image.len() as u64);
 
-    let (verdict, wire_bytes, response_truncated) = match post.finish(&mut sock).await {
+    let (verdict, wire_bytes, response_truncated) = match post.finish(sock).await {
         Ok(out) => (out.verdict, out.wire_bytes, false),
         Err(PacedError::Read) => {
             // The footer is acknowledged but the server did not close:
@@ -1355,68 +1428,154 @@ pub async fn flash(
     if verdict != PacedVerdict::Armed {
         observer.note(format!("server answered, not armed: {verdict:?}"));
         report.outcome = Outcome::NotArmed(verdict);
-        report.carrier_changes = carrier_delta(cfg, carrier_before);
-        return Ok(report);
+        return Ok(());
     }
     marker.write(&format!("ARMED {}", utc_now()))?;
     observer.note("upload accepted: the session is armed. Do not power off.".to_string());
 
-    // `sock` stays open and untouched from here on: closing it would send
-    // a FIN into the server's FINWT2 — a flash trigger of its own. The
-    // trigger below is the deliberate one.
-    match wait_listening(cfg, &proc, cfg.listen_wait).await {
+    // `sock` stays open and untouched until the trigger has been sent: a
+    // FIN on it is one of the triggers (the last rung below).
+    start_the_flash(cfg, marker, proc, report, observer, Some(sock)).await
+}
+
+/// Start the flash on a unit whose session already holds an accepted
+/// image — an earlier run that ended [`Outcome::ArmedNotTriggered`].
+/// Nothing is uploaded; the session marker must say `ARMED`.
+pub async fn trigger_armed(
+    cfg: &RecoveryConfig,
+    observer: &mut dyn FlashObserver,
+) -> Result<FlashReport, FlashError> {
+    let proc = ProcTable::default();
+    let carrier_before = cfg.iface.as_deref().and_then(carrier_changes);
+    let marker = SessionMarker::for_config(cfg);
+    marker.armed(*cfg.server.ip())?;
+    let mut report = FlashReport {
+        server: cfg.server,
+        image_len: 0,
+        connect: Duration::ZERO,
+        upload: None,
+        listening_again: None,
+        triggers: Vec::new(),
+        dark_after: None,
+        outcome: Outcome::ArmedNotTriggered,
+        carrier_changes: None,
+    };
+    observer.note(format!(
+        "triggering the armed session at {} (nothing is uploaded)",
+        cfg.server
+    ));
+    start_the_flash(cfg, &marker, &proc, &mut report, observer, None).await?;
+    report.carrier_changes = carrier_delta(cfg, carrier_before);
+    Ok(report)
+}
+
+/// Walk the trigger ladder until the unit goes dark.
+///
+/// Once the server listens again: the shapes `cfg.trigger` names, each
+/// on a new connection. If none of them starts the flash and the choice
+/// is automatic, the last rung is our FIN on `upload` (the connection
+/// the image went through): a server still holding it in `FINWT2`
+/// closes on any packet. `upload` is `None` when there is no such
+/// connection ([`trigger_armed`]).
+///
+/// Fills `listening_again`, `triggers`, `dark_after` and `outcome` of
+/// `report`, and clears the marker once the flash is confirmed.
+async fn start_the_flash(
+    cfg: &RecoveryConfig,
+    marker: &SessionMarker,
+    proc: &ProcTable,
+    report: &mut FlashReport,
+    observer: &mut dyn FlashObserver,
+    upload: Option<&mut PacedSocket>,
+) -> Result<(), FlashError> {
+    let listening = match wait_listening(cfg, proc, cfg.listen_wait).await {
         Ok(waited) => {
             report.listening_again = Some(waited);
             observer.note(format!("server listening again after {waited:?}"));
+            true
         }
         Err(e) => {
-            observer.note(format!("no deliberate trigger possible: {e}"));
-            report.carrier_changes = carrier_delta(cfg, carrier_before);
-            return Ok(report);
+            observer.note(format!("no trigger on a new connection possible: {e}"));
+            false
+        }
+    };
+    if listening {
+        let ladder: &[TriggerKind] = match cfg.trigger {
+            TriggerChoice::LastAck => &[TriggerKind::LastAck],
+            TriggerChoice::Dance => &[TriggerKind::Dance],
+            TriggerChoice::Auto => &[TriggerKind::LastAck, TriggerKind::Dance],
+        };
+        for kind in ladder {
+            let attempt = match kind {
+                TriggerKind::LastAck => trigger_lastack(cfg, proc).await,
+                TriggerKind::Dance => trigger_dance(cfg, proc).await,
+                TriggerKind::Close => continue,
+            };
+            let attempt = match attempt {
+                Ok(attempt) => attempt,
+                Err(e) => {
+                    observer.note(format!("trigger {kind:?} failed: {e}"));
+                    continue;
+                }
+            };
+            if observe_trigger(cfg, proc, attempt, marker, report, observer).await? {
+                return Ok(());
+            }
         }
     }
 
-    let ladder: &[TriggerKind] = match cfg.trigger {
-        TriggerChoice::LastAck => &[TriggerKind::LastAck],
-        TriggerChoice::Dance => &[TriggerKind::Dance],
-        TriggerChoice::Auto => &[TriggerKind::LastAck, TriggerKind::Dance],
+    let (TriggerChoice::Auto, Some(sock)) = (cfg.trigger, upload) else {
+        return Ok(());
     };
-    for kind in ladder {
-        let attempt = match kind {
-            TriggerKind::LastAck => trigger_lastack(cfg, &proc).await,
-            TriggerKind::Dance => trigger_dance(cfg, &proc).await,
-        };
-        let attempt = match attempt {
-            Ok(attempt) => attempt,
-            Err(e) => {
-                observer.note(format!("trigger {kind:?} failed: {e}"));
-                continue;
-            }
-        };
-        observer.note(format!(
-            "trigger {:?} sent ({:?}, server closed: {})",
-            attempt.kind, attempt.duration, attempt.eof
-        ));
-        report.triggers.push(attempt);
-        if !attempt.eof {
-            continue;
+    // Last rung: our FIN on the upload connection.
+    let started = Instant::now();
+    match sock.shutdown_write().await {
+        Ok(()) => {
+            let attempt = TriggerAttempt {
+                kind: TriggerKind::Close,
+                duration: started.elapsed(),
+                eof: true,
+            };
+            observe_trigger(cfg, proc, attempt, marker, report, observer).await?;
         }
-        match wait_dark(cfg, &proc, cfg.dark_confirm, cfg.trigger_watch).await {
-            Ok(dark) => {
-                report.dark_after = Some(dark);
-                report.outcome = Outcome::Triggered;
-                observer.note(format!(
-                    "the unit stopped answering {dark:?} after the trigger: flash in progress"
-                ));
-                marker.clear()?;
-                break;
-            }
-            Err(e) => observer.note(format!("trigger {kind:?} did not take: {e}")),
+        Err(e) => observer.note(format!("trigger {:?} failed: {e}", TriggerKind::Close)),
+    }
+    Ok(())
+}
+
+/// Record one sent trigger and watch for the unit going dark. `true`
+/// once the flash is confirmed to have started.
+async fn observe_trigger(
+    cfg: &RecoveryConfig,
+    proc: &ProcTable,
+    attempt: TriggerAttempt,
+    marker: &SessionMarker,
+    report: &mut FlashReport,
+    observer: &mut dyn FlashObserver,
+) -> Result<bool, FlashError> {
+    observer.note(format!(
+        "trigger {:?} sent ({:?}, server closed: {})",
+        attempt.kind, attempt.duration, attempt.eof
+    ));
+    report.triggers.push(attempt);
+    if !attempt.eof {
+        return Ok(false);
+    }
+    match wait_dark(cfg, proc, cfg.dark_confirm, cfg.trigger_watch).await {
+        Ok(dark) => {
+            report.dark_after = Some(dark);
+            report.outcome = Outcome::Triggered;
+            observer.note(format!(
+                "the unit stopped answering {dark:?} after the trigger: flash in progress"
+            ));
+            marker.clear()?;
+            Ok(true)
+        }
+        Err(e) => {
+            observer.note(format!("trigger {:?} did not take: {e}", attempt.kind));
+            Ok(false)
         }
     }
-    drop(sock);
-    report.carrier_changes = carrier_delta(cfg, carrier_before);
-    Ok(report)
 }
 
 fn carrier_delta(cfg: &RecoveryConfig, before: Option<u64>) -> Option<u64> {
@@ -2074,31 +2233,145 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_trigger_without_a_listening_server_leaves_the_marker_armed() {
+    async fn the_upload_connections_own_fin_starts_the_flash_when_the_server_never_listens_again() {
         let img = image(128 * 1024);
         let (fake, mut cfg, _dir) = setup(&img);
-        fake.set_deaf_after_upload(Duration::from_secs(5));
+        // the server holds its session longer than this run waits for a listener
+        fake.set_deaf_after_upload(Duration::from_millis(800));
         cfg.listen_wait = Duration::from_millis(300);
-        let marker = SessionMarker::for_config(&cfg);
         let mut rec = Recorder::default();
 
         let report = flash(&img, &sha256(&img), &cfg, &mut rec)
             .await
             .expect("no transport failure");
-        assert_eq!(report.outcome, Outcome::ArmedNotTriggered);
-        assert!(report.triggers.is_empty());
-        assert!(!fake.flashed());
-        let text = std::fs::read_to_string(marker.path()).expect("marker stays");
-        assert!(text.contains("ARMED"), "{text}");
-        assert!(
-            rec.notes.iter().any(|n| n.contains("Do not power off")),
-            "{:?}",
-            rec.notes
+        assert_eq!(report.outcome, Outcome::Triggered, "{report}");
+        assert!(report.listening_again.is_none());
+        assert_eq!(
+            report.triggers.iter().map(|t| t.kind).collect::<Vec<_>>(),
+            vec![TriggerKind::Close]
         );
+        assert!(fake.flashed());
+        let events = fake.events();
+        assert!(has(&events, "SCLOSE via FINWT2 (client FIN)"), "{events:?}");
+        assert!(
+            SessionMarker::for_config(&cfg)
+                .check(*cfg.server.ip())
+                .is_ok(),
+            "the flash consumed the session"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_single_shape_never_leaves_an_unnoticed_fin_behind() {
+        // the operator named one shape: it is the only trigger this run sends
+        let img = image(128 * 1024);
+        let (fake, mut cfg, _dir) = setup(&img);
+        fake.set_deaf_after_upload(Duration::from_millis(800));
+        cfg.listen_wait = Duration::from_millis(300);
+        cfg.trigger = TriggerChoice::LastAck;
+        let marker = SessionMarker::for_config(&cfg);
+
+        let report = flash(&img, &sha256(&img), &cfg, &mut Recorder::default())
+            .await
+            .expect("no transport failure");
+        assert_eq!(report.outcome, Outcome::ArmedNotTriggered, "{report}");
+        assert!(report.triggers.is_empty());
+        // the upload connection was aborted, not closed: still armed, still listening
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!fake.flashed(), "{:?}", fake.events());
+        let events = fake.events();
+        assert!(has(&events, "RST -> SABORT"), "{events:?}");
+        assert!(
+            std::fs::read_to_string(marker.path())
+                .expect("marker")
+                .contains("ARMED")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_armed_session_is_finished_without_a_second_upload() {
+        // the first run armed the unit but could not send its named trigger
+        let img = image(128 * 1024);
+        let (fake, mut cfg, _dir) = setup(&img);
+        fake.set_deaf_after_upload(Duration::from_millis(800));
+        cfg.listen_wait = Duration::from_millis(300);
+        cfg.trigger = TriggerChoice::LastAck;
+        let first = flash(&img, &sha256(&img), &cfg, &mut Recorder::default())
+            .await
+            .expect("flash");
+        assert_eq!(first.outcome, Outcome::ArmedNotTriggered);
+        assert!(!fake.flashed());
+
+        // back once the window has passed: a trigger, nothing else
+        cfg.listen_wait = Duration::from_secs(10);
+        cfg.trigger = TriggerChoice::Auto;
+        let mut rec = Recorder::default();
+        let second = trigger_armed(&cfg, &mut rec).await.expect("trigger");
+        assert_eq!(second.outcome, Outcome::Triggered);
+        assert!(second.upload.is_none(), "nothing was uploaded");
+        assert_eq!(second.image_len, 0);
+        assert_eq!(second.triggers[0].kind, TriggerKind::LastAck);
+        assert!(fake.flashed());
+        let uploads = fake
+            .events()
+            .iter()
+            .filter(|e| e.contains("UPLOAD "))
+            .count();
+        assert_eq!(uploads, 1, "a second upload must never happen");
+        // the flash consumed the session
+        assert!(
+            SessionMarker::for_config(&cfg)
+                .check(*cfg.server.ip())
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_trigger_needs_an_armed_marker() {
+        let img = image(64 * 1024);
+        let (fake, cfg, _dir) = setup(&img);
+        let marker = SessionMarker::for_config(&cfg);
+
+        // no session at all: nothing to trigger
+        let err = trigger_armed(&cfg, &mut Recorder::default())
+            .await
+            .expect_err("no marker");
+        assert!(matches!(err, FlashError::NothingArmed { .. }), "{err}");
+
+        // an upload that did not get as far as ARMED is no triggerable session
+        marker
+            .write("UPLOAD-STARTED 2026-12-18T13:22:33Z")
+            .expect("marker");
+        let err = trigger_armed(&cfg, &mut Recorder::default())
+            .await
+            .expect_err("marker says started only");
+        assert!(matches!(err, FlashError::SessionUsed { .. }), "{err}");
+
+        assert!(fake.events().is_empty(), "{:?}", fake.events());
+        assert!(!fake.flashed());
+    }
+
+    #[test]
+    fn marker_armed_tells_the_three_states_apart() {
+        let dir = tempfile::tempdir().expect("state dir");
+        let cfg = RecoveryConfig {
+            state_dir: Some(dir.path().to_path_buf()),
+            ..RecoveryConfig::new(Ipv4Addr::new(192, 0, 2, 50))
+        };
+        let marker = SessionMarker::for_config(&cfg);
+        let server = Ipv4Addr::new(192, 0, 2, 50);
+
         assert!(matches!(
-            flash(&img, &sha256(&img), &cfg, &mut Recorder::default()).await,
-            Err(FlashError::SessionUsed { .. })
+            marker.armed(server),
+            Err(FlashError::NothingArmed { server: at }) if at == server
         ));
+        marker.write("UPLOAD-STARTED x").expect("marker");
+        assert!(matches!(
+            marker.armed(server),
+            Err(FlashError::SessionUsed { since, .. }) if since.contains("UPLOAD-STARTED")
+        ));
+        marker.write("ARMED x").expect("marker");
+        assert!(marker.armed(server).is_ok());
     }
 
     #[test]
@@ -2147,5 +2420,14 @@ mod tests {
             // never a default route, never the server's own address removed
             assert!(!cmd.contains(&"default".to_owned()), "{cmd:?}");
         }
+    }
+
+    #[test]
+    fn trigger_request_is_the_declared_path_in_one_line() {
+        assert_eq!(
+            TRIGGER_GET,
+            format!("GET {TRIGGER_PATH} HTTP/1.0\r\n\r\n").as_bytes()
+        );
+        assert_eq!(DANCE_GET, b"GET / HTTP/1.0\r\n\r\n");
     }
 }
