@@ -94,6 +94,18 @@ Three real faults were caught by pre-registered gates with **zero wasted hardwar
 | Pairing-of-record pinning | Launcher/trampoline/image identity (sha256, sizes, DTB offset) pinned at every hop — build host → staging host → unit — and re-verified on arrival | no artifact identity drift across 14 launcher revisions and every session | the lane's runbook gates |
 | The coordinator pattern | A coordinator-of-record session holding a regenerate-whole STATE file; hourly checkpoints; mission files with hard boundaries; at most one second-lane worker beside an operator; TUI session hygiene (`close-idle-tui.sh`) | 20+ agent sessions across two hosts with no cross-lane state leakage and no orphaned panes | this campaign's process (documented here as the pattern) |
 
+## 5.5 The transfer-throughput lever (proven 2026-12-18)
+
+Every live session's slowest phase was the door push (~2.7 KB/s: the 7.9 MB payload ≈ 48 min). The
+offline census found the stock's userspace carries a full `curl` plus busybox `wget`/`nc`/`tftp`
+applets; the reviewed probe session (read-only checks + ONE RAM-only 1 MB test transfer,
+tripwire-bracketed) settled all three unknowns on the unit: the applets run, the unit can open
+outbound TCP to the staging host, and **the measured rate is > 1 MB/s — > 389× the door's rate**
+(the whole 1 MB test file inside one unit-clock second, a conservative floor; verification by
+size + md5 + the launcher's own sha256). Adopting the fast-path transfer (the unit PULLS the
+payload) in future runbooks is an owner decision on this proven lever, via its own reviewed
+procedure.
+
 ## 6. Reading order for a new campaign
 
 `AGENTS.md` (binding rules) → `docs/DEVICE-ONBOARDING-PLAYBOOK.md` (the patterns, P1–P13,
