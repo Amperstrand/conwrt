@@ -1,0 +1,147 @@
+{
+  "id": "dlink-covr-c1200-a1",
+  "lan_subnet": "10.96.58.0/24",
+  "vendor": "D-Link",
+  "description": "D-Link COVR-C1200",
+  "mac_oui": [
+    "0C:B6:D2"
+  ],
+  "openwrt": {
+    "target": "ath79/generic",
+    "device": "dlink,covr-c1200-a1",
+    "profile": "dlink_covr-c1200-a1",
+    "version": "25",
+    "release": "25.12.6",
+    "image_suffix": "squashfs-factory.bin",
+    "default_ip": "192.168.1.1",
+    "images": [
+      {
+        "name": "openwrt-25.12.6-ath79-generic-dlink_covr-c1200-a1-squashfs-sysupgrade.bin",
+        "type": "sysupgrade",
+        "sha256": "02427056263cf586cae1eb43c9b89599007f39df442082b2ba914a6c9c2a4490",
+        "size": 7602455
+      },
+      {
+        "name": "openwrt-25.12.6-ath79-generic-dlink_covr-c1200-a1-squashfs-factory.bin",
+        "type": "factory",
+        "sha256": "fdf869ddd45d12be2e8c73cade401daa086d45e2df03922f0647b3dd185dc040",
+        "size": 15992609
+      },
+      {
+        "name": "openwrt-25.12.6-ath79-generic-dlink_covr-c1200-a1-initramfs-kernel.bin",
+        "type": "kernel",
+        "sha256": "425c8d2f17d1ff0e68ee1266dafa76611101469d8409aac914bf5eb66858f07f",
+        "size": 7196440
+      }
+    ]
+  },
+  "_generated": {
+    "source": "imagebuilder profiles.json",
+    "version_number": "25.12.6",
+    "generated_keys": [
+      "id",
+      "vendor",
+      "description",
+      "openwrt"
+    ],
+    "note": "regeneration refreshes ONLY the generated_keys paths; hand-added keys (flash_methods, partition_layout, observations…) are preserved — see tests/test_model_gen.py"
+  },
+  "hardware": {
+    "soc": "QCA9563",
+    "flash": "NOR 16MB",
+    "ram": "128MB",
+    "ethernet_ports": "2x 1G via AR8337 (port 1 WAN, port 2 LAN)",
+    "wifi": "2.4GHz 802.11n 2x3:2 (QCA9563, ath9k) + 5GHz 802.11ac Wave 2 2x2:2 (QCA9886, ath10k-ct)",
+    "power": "USB Type-C 5V 3A (no PoE)"
+  },
+  "stock_default_ip": "192.168.0.50",
+  "flash_methods": {
+    "recovery-http": {
+      "description": "D-Link U-Boot recovery mode (hold reset while powering on). Recovery web UI at 192.168.0.50 with NO DHCP server. Flash the signed factory.bin (OpenWrt's recovery image wrapped in the D-Link SGE signature/envelope, first bytes SHRS; this model has no separate recovery.bin). The recovery HTTP stack stalls under modern TCP stacks: upload with a paced uploader (512-byte chunks, one ACK each) — `conwrt recovery-flash` (Rust, kernel sockets) or OpenWrt's dlink_recovery_upload.py — or a real Chromium posting a local form (scripts/flash/chromium_upload.py --endpoint http://192.168.0.50/upgrade.cgi). The upload alone does not start the write: the bootloader flashes when its session closes with an accepted image (see paced_upload). Perform a factory reset after the flash so OpenWrt restores its UCI defaults.",
+      "recovery_ip": "192.168.0.50",
+      "client_ip": "192.168.0.10",
+      "client_subnet": "255.255.255.0",
+      "openwrt_client_ip": "192.168.1.254",
+      "upload_endpoint": "/upgrade.cgi",
+      "upload_field": "firmware",
+      "trigger_flash_endpoint": "",
+      "recovery_image_magic": "SHRS",
+      "paced_upload": {
+        "chunk_bytes": 512,
+        "ack_timeout_seconds": 10,
+        "trailer_ack_timeout_seconds": 75,
+        "trigger": "auto",
+        "trigger_path": "/bgb.jpg",
+        "trigger_shapes": [
+          "lastack",
+          "dance"
+        ],
+        "notes": "The recipe `conwrt recovery-flash` implements; a model without this block is refused by that command. Server facts from the GPL sources (qca-legacy-uboot tcp patches), rehearsed on hardware around one full flash: ONE upload per recovery session (a second POST gets the 942-byte 'Firmware Invalid' page — power-cycle to re-arm); success page 1355 bytes with 'Upgrade successfully!'; the server answers the page's acknowledgement with a FIN and sits in FINWT2 for a 5 s idle timer; the flash (SCLOSE) starts from LASTACK on a request whose FIN rides in the same segment (TCP_CORK), or from FINWT2 on any packet after a page fetch — a request sent as data-then-FIN ends in CLOSING and never flashes. The lastack shape was verified in both an armed session and one left by an interrupted upload; in the latter the page dance does not even start (a pure ACK gets a bare ACK), which is why auto tries lastack first. Measured: trigger to link down ~1 s, link up ~85 s, OpenWrt reachable ~149 s; 16 MB uploads in 89-98 s over a WiFi client link, with about 100 retransmissions each and a slowest acknowledgement of 1.5 s."
+      },
+      "flash_time_seconds": 180,
+      "silence_timeout": 180,
+      "reset_instructions": "Power off. Press and hold the reset button, power on while holding it, keep holding until the recovery LED pattern appears, then release. The unit then serves its recovery web UI at 192.168.0.50 with no DHCP server — give the client a static 192.168.0.x/24 address (x != 50).",
+      "led_pattern": "recovery LED pattern not recorded; the recovery server answering at 192.168.0.50 is the arming check",
+      "resources_required": [
+        "power",
+        "button",
+        "recovery-subnet",
+        "packet-observer"
+      ],
+      "envelope": [
+        "image-type-factory"
+      ],
+      "notes": "Recipe from the OpenWrt device submission (commit ee69f81ca503, 2024-02-11): recovery UI at 192.168.0.50, POST factory.bin to /upgrade.cgi field 'firmware'; Chromium or curl used to work, modern Linux TCP stacks need the paced uploader. flash_time_seconds and silence_timeout were measured on hardware 2026-12-18 (trigger to OpenWrt reachable ~149 s)."
+    },
+    "sysupgrade": {
+      "description": "SSH sysupgrade from existing OpenWrt",
+      "command": "sysupgrade -n /tmp/firmware.bin",
+      "exit_code": 246,
+      "resources_required": [
+        "ssh-service"
+      ],
+      "envelope": [
+        "board-name-match"
+      ]
+    }
+  },
+  "signatures": {
+    "recovery": {
+      "source": "OpenWrt commit ee69f81ca503 (ath79: add support for D-Link COVR-C1200 A1) + dlink_recovery_upload.py (Daniel Linjama, MIT) for the same D-Link recovery class",
+      "recovery_ip": "192.168.0.50",
+      "dhcp_server": false,
+      "upload_endpoint": "/upgrade.cgi",
+      "upload_field": "firmware",
+      "upload_response_pattern": "Upgrade successfully!"
+    }
+  },
+  "capabilities": [
+    "ethernet",
+    "wifi"
+  ],
+  "detection": {
+    "vendor_subnets": [
+      "192.168.0.0/24"
+    ]
+  },
+  "warnings": [
+    "CRITICAL: this is an ath79 (QCA9563, 16MB NOR) board — never flash MT7621/NAND images or the COVR-X1860 recovery.bin. Different SoC and flash layout.",
+    "Recovery IP is 192.168.0.50 (NOT 192.168.0.1 like COVR-X1860) and the recovery image is the SIGNED factory.bin — this model has no recovery.bin.",
+    "The recovery server runs no DHCP: the client needs a static 192.168.0.x/24 address (not .50).",
+    "The recovery HTTP stack stalls under modern TCP stacks: use the paced uploader (one 512-byte chunk per ACK: `conwrt recovery-flash`, or OpenWrt's dlink_recovery_upload.py) or a real Chromium posting a local form (scripts/flash/chromium_upload.py). A stalled upload needs a power-cycle and re-arm.",
+    "One upload per recovery session: a second POST is answered with 'Firmware Invalid' and writes nothing. Power-cycle the unit to re-arm.",
+    "After flashing from stock firmware or the recovery UI, perform a factory reset so OpenWrt restores its UCI defaults (the OEM config partition is not part of factory.bin).",
+    "USB-C powered (5V 3A): no PoE. A bench switch port shows no PD for this unit.",
+    "Stock OpenWrt config speaks on port 2 (LAN, 192.168.1.1) after boot; port 1 is a DHCP-client WAN."
+  ],
+  "tested_hardware": {
+    "recovery-http": {
+      "tested": true,
+      "notes": "Exercised on hardware 2026-12-18: one full flash from the recovery loader with the paced raw-socket uploader (factory.bin, 512-byte chunks each waited for, then a GET /bgb.jpg request with its FIN on a new connection), ending in OpenWrt 25.12.6; the loader's session rules were rehearsed on the unit around it and the timings in paced_upload come from those runs. The kernel-socket implementation behind `conwrt recovery-flash` is validated against a loopback stand-in of the GPL server's session rules; its first hardware run is pending."
+    },
+    "sysupgrade": {
+      "tested": false,
+      "notes": "Standard OpenWrt sysupgrade path; not yet exercised by conwrt on this model."
+    }
+  }
+}
