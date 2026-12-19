@@ -558,42 +558,61 @@
   # destroys every vif (conwrt#1061). The ubus API takes {"device": "<radio>"},
   # not {"<radio>": {}} — the latter returns "Invalid argument" (measured).
   #
-  # Restoring the radio is not restoring the UPLINK. `network.wireless up`
-  # recreates the vif; the logical interface that owns the address and the
-  # default route is netifd's, and it stays down until it is brought up. A
-  # recovery that stops at the radio reports `recovered` while pbr still has no
-  # leg to route through — the shape #1182 recorded. `ifup <leg>` is the
-  # targeted way to do that: one interface, no wireless reload.
+  # A radio cycle recreates the vif but leaves the LOGICAL interface down
+  # (measured 2026-12-15: the vif came back, association only started after an
+  # explicit `ifup <leg>`). So `iw link` alone is not "recovered": a connected
+  # vif with no address is an uplink that produces nothing, and the health loop
+  # then retries forever. Both are required below — the vif must be associated
+  # AND the logical interface must hold an address and netifd must report up.
   when: nr7101_failover_recover_radio | bool
   ansible.builtin.raw: |
     set -u
     leg='{{ nr7101_failover_sta_leg }}'
     dev="$(uci -q get "network.$leg.device" || true)"
     [ -n "$dev" ] || { echo "no-sta-leg"; exit 0; }
-    if iw dev "$dev" link 2>/dev/null | grep -q '^Connected' \
-       && ubus call "network.interface.$leg" status 2>/dev/null | jsonfilter -e '@.up' | grep -qx true; then
-      echo "already-connected"; exit 0
+
+    # Already associated AND addressed: nothing to do.
+    if iw dev "$dev" link 2>/dev/null | grep -q '^Connected'; then
+      if ip -4 addr show dev "$dev" 2>/dev/null | grep -q 'inet ' \
+         && ubus call "network.interface.$leg" status 2>/dev/null | jsonfilter -e '@.up' | grep -qx true; then
+        echo "already-recovered"; exit 0
+      fi
+    else
+      ubus call network.wireless down '{"device":"{{ nr7101_failover_sta_radio }}"}' || exit 1
+      sleep 2
+      ubus call network.wireless up '{"device":"{{ nr7101_failover_sta_radio }}"}' || exit 1
+      sleep {{ nr7101_failover_radio_wait }}
     fi
-    ubus call network.wireless down '{"device":"{{ nr7101_failover_sta_radio }}"}'
-    sleep 2
-    ubus call network.wireless up '{"device":"{{ nr7101_failover_sta_radio }}"}'
-    # The vif exists now; the LOGICAL interface does not necessarily. Bring up
-    # exactly this one — never the whole wireless stack.
-    ifup "$leg" 2>/dev/null || true
+
+    # The logical interface, not just the vif. Scoped to the configured leg and
+    # never a bare `ifup`/`network restart` (the latter has cost SSH keys on
+    # this fleet).
+    ifup "$leg" >/dev/null 2>&1 || { echo "ifup-failed"; exit 1; }
+
+    # Wait for association AND an address. A vif without an address is not an
+    # uplink; reporting it as recovered hides the failure the caller must see.
     i=0
-    while [ "$i" -lt {{ nr7101_failover_radio_wait }} ]; do
+    while [ "$i" -lt {{ nr7101_failover_radio_retries }} ]; do
       if iw dev "$dev" link 2>/dev/null | grep -q '^Connected' \
+         && ip -4 addr show dev "$dev" 2>/dev/null | grep -q 'inet ' \
          && ubus call "network.interface.$leg" status 2>/dev/null | jsonfilter -e '@.up' | grep -qx true; then
         echo "recovered"
         exit 0
       fi
       i=$((i + 1))
-      sleep 1
+      sleep 2
     done
-    echo "still-down"
+
+    if ! iw dev "$dev" link 2>/dev/null | grep -q '^Connected'; then
+      echo "still-down:no-association"
+    elif ! ip -4 addr show dev "$dev" 2>/dev/null | grep -q 'inet '; then
+      echo "still-down:no-address"
+    else
+      echo "still-down:netifd-not-up"
+    fi
     exit 1
   register: failover_radio
-  changed_when: "'recovered' in failover_radio.stdout"
+  changed_when: "failover_radio.rc == 0 and 'recovered' in failover_radio.stdout_lines"
   failed_when: failover_radio.rc != 0
 
 - name: Enable and reload pbr only when needed (idempotent)

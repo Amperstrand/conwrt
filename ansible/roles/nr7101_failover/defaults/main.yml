@@ -142,6 +142,12 @@ nr7101_failover_keep_sta_key: false
 nr7101_failover_recover_radio: false
 nr7101_failover_radio_wait: 20
 
+# How many 2-second polls to wait for association AND an address after the
+# radio cycle. A vif that comes back without an address is not a recovered
+# uplink (measured 2026-12-15), so the task waits for both instead of asserting
+# on association alone. 8 polls ≈ 16 s on top of radio_wait.
+nr7101_failover_radio_retries: 8
+
 # Offline package bundle. An outdoor CPE is exactly the box that has no WAN
 # while you are installing its failover stack, and `apk add pbr` fails with
 # "unexpected end of file" in that state (measured). When this directory exists
