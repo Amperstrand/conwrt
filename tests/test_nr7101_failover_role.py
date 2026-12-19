@@ -25,6 +25,7 @@ DAEMON = ROLE / "files/nr7101-failover"
 INIT = ROLE / "files/nr7101-failover.init"
 PLAYBOOK = REPO / "ansible/playbooks/nr7101-failover.yml"
 MAKEFILE = REPO / "Makefile"
+DATAPLANE = REPO / "tests/test_nr7101_failover_dataplane.py"
 
 
 def read(path: pathlib.Path) -> str:
@@ -547,6 +548,49 @@ def test_role_installs_the_per_leg_forward_counters():
     assert "inet nr7101_failover" in body
     assert 'comment "nr7101-leg-' in body
     assert "type filter hook forward" in body
+
+
+def _dataplane_const(name):
+    m = re.search(rf'^{name} = "([^"]+)"', read(DATAPLANE), re.MULTILINE)
+    assert m, f"{name} not found in the executed dataplane suite"
+    return m.group(1)
+
+
+def test_the_executed_dataplane_suite_measures_the_ruleset_the_role_ships():
+    """The namespaces suite builds the ruleset BY HAND, "the role's ruleset,
+    verbatim" — and nothing linked the two texts.
+
+    Measured 2026-12-20: `tests/test_nr7101_failover_dataplane.py` declares
+    `TABLE = "inet nr7101_failover"` and `CHAIN = "legfwd"` as literals and writes
+    its own `comment "nr7101-leg-<name>"` f-string, while `tasks/main.yml` writes
+    the same three names into a template. Rename the chain or the counter comment
+    in the role and the executed proof stays green: it would be measuring a
+    ruleset the role no longer emits, which is the "green gate over the wrong
+    object" shape this lane has already paid for twice (conwrt#1082, conwrt#1214).
+
+    The executed suite is the only place the counter and the mark policy are RUN,
+    so it must read as a proof about the role's output — not about a copy of it.
+    """
+    tasks = read(TASKS)
+    chain = re.search(r"nft add chain inet (\S+) (\S+)", tasks)
+    assert chain, "the role no longer emits an `nft add chain inet <table> <chain>`"
+    role_table, role_chain = chain.group(1), chain.group(2)
+
+    assert _dataplane_const("TABLE") == f"inet {role_table}", (
+        "the executed suite measures a different table than the role creates"
+    )
+    assert _dataplane_const("CHAIN") == role_chain, (
+        "the executed suite counts on a different chain than the role creates"
+    )
+
+    role_comment = re.search(r'comment "(nr7101-leg-)\{\{', tasks)
+    assert role_comment, "the role no longer writes an nr7101-leg-<name> comment"
+    dataplane = read(DATAPLANE)
+    assert f'"{role_comment.group(1)}{{name}}"' in dataplane, (
+        "the executed suite attributes packets with a different counter comment "
+        "than the role writes; a counter the gate reads and the role does not "
+        "write is a gate that always reads zero"
+    )
 
 
 def test_verify_gate_is_both_directions():
