@@ -1,0 +1,1636 @@
+//! The compiler, end to end: profile file → live state → delta plan, and
+//! the properties the delta must hold.
+
+use std::collections::BTreeMap;
+
+use conwrt_core::plan::{Plan, PlanOp, ServiceAction, UciValue};
+use conwrt_core::{DeviceState, Unsupported};
+use conwrt_profiles::{
+    CompileError, Compiled, DIGEST_PLACEHOLDER, DesiredProfile, DriftItem, DriftKind,
+    HostSecretStore, LiveSection, LiveState, LiveValue, SCHEMA_VERSION, SECRET_SCHEME, Secret,
+    SecretError, SecretRef, SecretStore, carries_placeholders, compile, parse_profile,
+    render_collect_script, sha256_hex,
+};
+use conwrt_types::DeviceModel;
+
+const PROFILE: &str = r#"
+schema_version = "profile.v1"
+id = "ap"
+description = "a bridged AP"
+packages = ["ip-bridge"]
+
+[uci."wireless.radio0"]
+section_type = "wifi-device"
+channel = 11
+disabled = false
+maclist = ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"]
+
+[uci."wireless.ap"]
+section_type = "wifi-iface"
+ssid = "home"
+key = "secret://env/TEST_PSK"
+network = "lan"
+
+[uci."dhcp.@dnsmasq[0]"]
+domainneeded = true
+
+[uci_absent]
+sections = ["wireless.default_radio0"]
+options = ["wireless.radio0.legacy_rates"]
+
+[[services]]
+name = "odhcpd"
+enabled = false
+running = false
+
+[[services]]
+name = "dnsmasq"
+enabled = true
+running = true
+
+[hooks]
+wifi = true
+services = ["dnsmasq"]
+"#;
+
+const PSK: &str = "correct-horse-battery";
+
+/// A secret store with fixed contents: deterministic, parallel-safe.
+struct MapStore(BTreeMap<String, String>);
+
+impl MapStore {
+    fn with_test_secret() -> Self {
+        Self(BTreeMap::from([(
+            "secret://env/TEST_PSK".to_string(),
+            PSK.to_string(),
+        )]))
+    }
+}
+
+impl SecretStore for MapStore {
+    fn resolve(&self, reference: &SecretRef) -> Result<Secret, SecretError> {
+        self.0
+            .get(&reference.as_uri())
+            .ok_or_else(|| SecretError::NotFound(reference.as_uri()))
+            .and_then(|value| Secret::new(value.clone()))
+    }
+}
+
+fn model(version: &str, caps: &[&str]) -> DeviceModel {
+    let caps: Vec<String> = caps.iter().map(|c| format!("\"{c}\"")).collect();
+    let json = format!(
+        "{{\"id\":\"test-model\",\"vendor\":\"Test\",\"description\":\"d\",\
+          \"openwrt\":{{\"target\":\"x/y\",\"device\":\"t,d\",\"profile\":\"t_d\",\"version\":\"{version}\"}},\
+          \"capabilities\":[{}],\"mac_oui\":[]}}",
+        caps.join(", ")
+    );
+    serde_json::from_str(&json).expect("fixture model parses")
+}
+
+fn parse(text: &str) -> DesiredProfile {
+    parse_profile(text).unwrap_or_else(|error| panic!("profile must parse: {error}"))
+}
+
+fn compile_with(
+    profile: &DesiredProfile,
+    live: Option<&LiveState>,
+    store: Option<&dyn SecretStore>,
+) -> conwrt_profiles::Compiled {
+    compile(
+        profile,
+        live,
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        store,
+    )
+    .unwrap_or_else(|error| panic!("must compile: {error}"))
+}
+
+/// A device that matches `PROFILE` exactly, built by running the offline
+/// plan through the op interpreter — the same thing the executor does to
+/// a real device.
+fn synced_device(store: &MapStore) -> LiveState {
+    let mut live = base_device();
+    converge(&mut live, &parse(PROFILE), store);
+    live
+}
+
+/// One runner cycle on the model: compile against the live state,
+/// instantiate, apply, read the digests back.
+fn converge(live: &mut LiveState, profile: &DesiredProfile, store: &MapStore) {
+    let delta = compile_with(profile, Some(live), Some(store));
+    let exec = delta.instantiate();
+    let left = carries_placeholders(&exec);
+    assert!(
+        left.is_empty(),
+        "{left:?} — unresolved {:?} — checks {:?}",
+        delta.unresolved,
+        delta.plan.verification
+    );
+    apply(live, &exec);
+    refresh_digests(live, profile);
+}
+
+/// What any OpenWrt device has before the profile touches it: the init
+/// scripts the profile names, and the `dhcp` config with its one
+/// anonymous `dnsmasq` section — the section `dhcp.@dnsmasq[0]` names.
+fn base_device() -> LiveState {
+    let mut live = LiveState::default();
+    for name in ["dnsmasq", "odhcpd"] {
+        live.init_scripts.insert(name.into());
+        live.services.insert(
+            name.into(),
+            conwrt_profiles::LiveService {
+                enabled: true,
+                running: true,
+            },
+        );
+    }
+    live.uci.insert(
+        "dhcp".into(),
+        conwrt_profiles::LiveConfig {
+            sections: vec![LiveSection {
+                name: "@dnsmasq[0]".into(),
+                section_type: "dnsmasq".into(),
+                options: Vec::new(),
+            }],
+        },
+    );
+    live
+}
+
+fn set_option(section: &mut LiveSection, option: &str, value: &UciValue) {
+    let UciValue::Literal(text) = value else {
+        panic!("the interpreter only models literal values");
+    };
+    let new = LiveValue::Scalar(text.clone());
+    match section.options.iter_mut().find(|(name, _)| name == option) {
+        Some((_, current)) => *current = new,
+        None => section.options.push((option.to_string(), new)),
+    }
+}
+
+fn renumber(config: &mut conwrt_profiles::LiveConfig) {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for section in &mut config.sections {
+        if section.name.starts_with('@') {
+            let index = seen.entry(section.section_type.clone()).or_insert(0);
+            section.name = format!("@{}[{index}]", section.section_type);
+            *index += 1;
+        }
+    }
+}
+
+/// What the executor's script does to a device, modelled on the live
+/// state.
+fn apply(live: &mut LiveState, plan: &Plan) {
+    for op in &plan.ops {
+        match op {
+            PlanOp::EnsurePackage { name } => {
+                live.packages.insert(name.clone());
+            }
+            PlanOp::SetUciSection {
+                config,
+                section,
+                section_type,
+                options,
+            } => {
+                let exported = live.uci.entry(config.clone()).or_default();
+                let existing = exported.sections.iter().position(|s| &s.name == section);
+                let target = match existing {
+                    Some(index) => {
+                        exported.sections[index].section_type = section_type.clone();
+                        index
+                    }
+                    None => {
+                        exported.sections.push(LiveSection {
+                            name: section.clone(),
+                            section_type: section_type.clone(),
+                            options: Vec::new(),
+                        });
+                        exported.sections.len() - 1
+                    }
+                };
+                for (option, value) in options {
+                    set_option(&mut exported.sections[target], option, value);
+                }
+            }
+            PlanOp::SetUciOptions {
+                config,
+                section,
+                options,
+            } => {
+                let exported = live.uci.entry(config.clone()).or_default();
+                if let Some(target) = exported.sections.iter_mut().find(|s| &s.name == section) {
+                    for (option, value) in options {
+                        set_option(target, option, value);
+                    }
+                }
+            }
+            PlanOp::UciDeleteOption {
+                config,
+                section,
+                option,
+            } => {
+                if let Some(target) = live
+                    .uci
+                    .entry(config.clone())
+                    .or_default()
+                    .sections
+                    .iter_mut()
+                    .find(|s| &s.name == section)
+                {
+                    target.options.retain(|(name, _)| name != option);
+                }
+            }
+            PlanOp::UciAddList {
+                config,
+                section,
+                option,
+                value,
+            } => {
+                let exported = live.uci.entry(config.clone()).or_default();
+                if let Some(target) = exported.sections.iter_mut().find(|s| &s.name == section) {
+                    match target.options.iter_mut().find(|(name, _)| name == option) {
+                        Some((_, LiveValue::List(items))) => items.push(value.clone()),
+                        Some((_, current @ LiveValue::Scalar(_))) => {
+                            let LiveValue::Scalar(old) = &*current else {
+                                unreachable!()
+                            };
+                            *current = LiveValue::List(vec![old.clone(), value.clone()]);
+                        }
+                        None => target
+                            .options
+                            .push((option.clone(), LiveValue::List(vec![value.clone()]))),
+                    }
+                }
+            }
+            PlanOp::DeleteUciSection { config, section } => {
+                let exported = live.uci.entry(config.clone()).or_default();
+                exported.sections.retain(|s| &s.name != section);
+                renumber(exported);
+            }
+            PlanOp::Service { name, action } => {
+                let service =
+                    live.services
+                        .entry(name.clone())
+                        .or_insert(conwrt_profiles::LiveService {
+                            enabled: false,
+                            running: false,
+                        });
+                match action {
+                    ServiceAction::Enable => service.enabled = true,
+                    ServiceAction::Disable => service.enabled = false,
+                    ServiceAction::Start => service.running = true,
+                    ServiceAction::Stop => service.running = false,
+                    ServiceAction::Restart | ServiceAction::Reload => {}
+                }
+            }
+            PlanOp::CommitUci { .. } | PlanOp::Shell { .. } => {}
+            other => panic!("the profile compiler never emits {other}"),
+        }
+    }
+}
+
+/// What the collector does after an apply: the digest of every
+/// secret-valued option, from the value now on the device.
+fn refresh_digests(live: &mut LiveState, profile: &DesiredProfile) {
+    for (key, _) in profile.secret_keys() {
+        let (config, rest) = key.split_once('.').expect("config");
+        let (section, option) = rest.rsplit_once('.').expect("option");
+        let value = live
+            .section(config, section)
+            .and_then(|section| section.options.iter().find(|(name, _)| name == option))
+            .map(|(_, value)| value);
+        *live.digests.entry(key).or_insert(None) = match value {
+            None => None,
+            Some(LiveValue::Scalar(text)) => Some(sha256_hex(text.as_bytes())),
+            Some(LiveValue::List(items)) => Some(sha256_hex(items.join(" ").as_bytes())),
+        };
+    }
+}
+
+fn targets(drift: &[conwrt_profiles::DriftItem]) -> Vec<&str> {
+    drift.iter().map(|item| item.target.as_str()).collect()
+}
+
+fn option_of<'a>(
+    live: &'a LiveState,
+    config: &str,
+    section: &str,
+    option: &str,
+) -> Option<&'a LiveValue> {
+    live.section(config, section)
+        .and_then(|section| section.options.iter().find(|(name, _)| name == option))
+        .map(|(_, value)| value)
+}
+
+fn assert_pairing(plan: &Plan) {
+    assert_eq!(
+        plan.ops.is_empty(),
+        plan.verification.is_empty(),
+        "every op is paired with its proof:\n{}",
+        plan.ops
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    for check in &plan.verification {
+        assert!(check.command.ends_with("&& echo ok"), "{}", check.command);
+        assert_eq!(check.expect_contains, "ok");
+    }
+}
+
+#[test]
+fn offline_render_is_the_full_idempotent_plan_with_placeholders() {
+    let compiled = compile_with(&parse(PROFILE), None, None);
+    let plan = &compiled.plan;
+
+    assert_eq!(compiled.profile_id, format!("{SCHEMA_VERSION}:ap"));
+    assert!(plan.ops.iter().all(|op| !matches!(
+        op,
+        PlanOp::Service {
+            action: ServiceAction::Restart,
+            ..
+        }
+    )));
+    assert!(!plan.restarts_network());
+    // every declared item is listed, all as "not compared"
+    assert!(
+        compiled
+            .drift
+            .iter()
+            .all(|item| item.kind == DriftKind::Unverified)
+    );
+    assert_eq!(
+        targets(&compiled.drift),
+        vec![
+            "package ip-bridge",
+            "dhcp.@dnsmasq[0]",
+            "wireless.ap",
+            "wireless.radio0",
+            "wireless.default_radio0",
+            "wireless.radio0.legacy_rates",
+            "service odhcpd enabled",
+            "service odhcpd running",
+            "service dnsmasq enabled",
+            "service dnsmasq running",
+        ]
+    );
+    // packages, then sections, then lists, then deletes, then commits,
+    // then services, then hooks
+    let shape: Vec<String> = plan
+        .ops
+        .iter()
+        .map(|op| {
+            match op {
+                PlanOp::EnsurePackage { .. } => "package",
+                PlanOp::SetUciSection { section, .. } => match section.as_str() {
+                    "radio0" => "create radio0",
+                    "ap" => "create ap",
+                    _ => "create ?",
+                },
+                PlanOp::SetUciOptions { section, .. } => match section.as_str() {
+                    "@dnsmasq[0]" => "set @dnsmasq[0]",
+                    _ => "set ?",
+                },
+                PlanOp::UciDeleteOption { option, .. } => match option.as_str() {
+                    "maclist" => "delete maclist",
+                    "legacy_rates" => "delete legacy_rates",
+                    _ => "delete ?",
+                },
+                PlanOp::UciAddList { .. } => "add_list",
+                PlanOp::DeleteUciSection { .. } => "delete section",
+                PlanOp::CommitUci { config } => match config.as_str() {
+                    "wireless" => "commit wireless",
+                    "dhcp" => "commit dhcp",
+                    _ => "commit ?",
+                },
+                PlanOp::Service { name, action } => return format!("service {name} {action}"),
+                PlanOp::Shell { command } => return format!("shell {command}"),
+                other => panic!("unexpected {other}"),
+            }
+            .to_string()
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            "package",
+            // every uci mutation, then every deletion — a positional
+            // reference never survives a deleted predecessor
+            "set @dnsmasq[0]",
+            "create ap",
+            "create radio0",
+            "delete maclist",
+            "add_list",
+            "add_list",
+            "delete legacy_rates",
+            "delete section",
+            "commit dhcp",
+            "commit wireless",
+            "service odhcpd disable",
+            "service odhcpd stop",
+            "service dnsmasq enable",
+            "service dnsmasq start",
+            "service dnsmasq reload",
+            "shell wifi reload",
+        ]
+    );
+    assert_eq!(
+        plan.rollback_limits().committed_configs,
+        vec!["dhcp".to_string(), "wireless".to_string()]
+    );
+    assert_pairing(plan);
+    // a positional reference is not created by a plan: say so
+    assert_eq!(
+        plan.warnings,
+        vec![
+            "dhcp.@dnsmasq[0] is matched by position: this plan does not create it, and applies \
+              wherever that position is on the device — compare against a live state (check) \
+              before applying"
+                .to_string()
+        ]
+    );
+
+    // the secret stays a reference, and its proof a placeholder
+    let placeholders = carries_placeholders(plan);
+    assert_eq!(placeholders.len(), 2, "{placeholders:?}");
+    assert!(placeholders.contains(&"secret://env/TEST_PSK".to_string()));
+    assert!(placeholders[1].starts_with("secret-digest:secret://env/TEST_PSK"));
+    let rendered = format!("{:?}", plan.ops);
+    assert!(rendered.contains("secret://env/TEST_PSK"));
+    assert!(!rendered.contains(PSK));
+    assert!(!rendered.contains(&sha256_hex(PSK.as_bytes())));
+}
+
+#[test]
+fn option_deletions_run_before_the_section_deletions_that_would_move_them() {
+    // wireless, in export order: radio0 (wifi-device), default_radio0,
+    // guest, ap — every one after the first a wifi-iface, so
+    // `@wifi-iface[1]` is `guest`
+    let store = MapStore::with_test_secret();
+    let mut live = synced_device(&store);
+    {
+        let exported = live.uci.get_mut("wireless").unwrap();
+        let at = exported
+            .sections
+            .iter()
+            .position(|s| s.name == "ap")
+            .expect("ap");
+        // the named `default_radio0` is `@wifi-iface[0]`; the anonymous
+        // one after it — the one to strip an option from — is `@wifi-iface[1]`
+        exported.sections.insert(
+            at,
+            LiveSection {
+                name: "default_radio0".into(),
+                section_type: "wifi-iface".into(),
+                options: Vec::new(),
+            },
+        );
+        exported.sections.insert(
+            at + 1,
+            LiveSection {
+                name: "@wifi-iface[1]".into(),
+                section_type: "wifi-iface".into(),
+                options: vec![("disabled".into(), LiveValue::Scalar("1".into()))],
+            },
+        );
+    }
+    let text = r#"
+schema_version = "profile.v1"
+id = "prune"
+description = "remove the interfaces this AP must not serve"
+
+[uci_absent]
+sections = [
+    "wireless.default_radio0",
+    "wireless.ap",
+    "dhcp.lan",
+]
+options = [
+    "wireless.radio0.legacy_rates",
+    "wireless.@wifi-iface[1].disabled",
+]
+"#;
+    let profile = parse(text);
+    live.uci
+        .get_mut("dhcp")
+        .unwrap()
+        .sections
+        .push(LiveSection {
+            name: "lan".into(),
+            section_type: "dhcp".into(),
+            options: Vec::new(),
+        });
+    set_scalar(&mut live, "wireless", "radio0", "legacy_rates", "1");
+
+    let compiled = compile_with(&profile, Some(&live), Some(&store));
+    // the report follows the profile
+    assert_eq!(
+        targets(&compiled.drift),
+        vec![
+            "wireless.default_radio0",
+            "wireless.ap",
+            "dhcp.lan",
+            "wireless.radio0.legacy_rates",
+            "wireless.@wifi-iface[1].disabled",
+        ]
+    );
+    // the ops do not: every option deletion first
+    let shape: Vec<String> = compiled
+        .plan
+        .ops
+        .iter()
+        .map(|op| match op {
+            PlanOp::UciDeleteOption {
+                section, option, ..
+            } => {
+                format!("delete option {section}.{option}")
+            }
+            PlanOp::DeleteUciSection { section, .. } => format!("delete section {section}"),
+            other => other.to_string(),
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            "delete option radio0.legacy_rates",
+            "delete option @wifi-iface[1].disabled",
+            "delete section default_radio0",
+            "delete section ap",
+            "delete section lan",
+            "uci commit wireless",
+            "uci commit dhcp",
+        ]
+    );
+    apply(&mut live, &compiled.instantiate());
+    // had the sections gone first, the anonymous section would have been
+    // `@wifi-iface[0]` by the time its option was deleted: two sections
+    // left, and the survivor carries no option
+    let wireless = &live.uci["wireless"];
+    let mut names: Vec<&str> = wireless.sections.iter().map(|s| s.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["@wifi-iface[0]", "radio0"]);
+    assert!(
+        wireless.sections[0].options.is_empty(),
+        "{:?}",
+        wireless.sections[0]
+    );
+    // the declared deletions landed, and nothing else did
+    assert!(option_of(&live, "wireless", "radio0", "legacy_rates").is_none());
+    assert_eq!(
+        option_of(&live, "wireless", "radio0", "channel"),
+        Some(&LiveValue::Scalar("11".into()))
+    );
+    assert!(live.section("dhcp", "lan").is_none());
+    let after = compile_with(&profile, Some(&live), Some(&store));
+    assert!(after.in_sync(), "still drifting: {:?}", after.drift);
+}
+
+#[test]
+fn a_synced_device_yields_an_empty_plan() {
+    let store = MapStore::with_test_secret();
+    let live = synced_device(&store);
+    let compiled = compile_with(&parse(PROFILE), Some(&live), Some(&store));
+
+    assert!(compiled.in_sync());
+    assert!(compiled.plan.ops.is_empty());
+    assert!(compiled.plan.verification.is_empty());
+    assert!(compiled.drift.is_empty());
+    assert!(compiled.unresolved.is_empty());
+    // 1 package + 2 sections (types) + 3 + 3 options + 1 anonymous section
+    // option + 1 absent section + 1 absent option + 4 service states
+    assert_eq!(compiled.declared, 1 + 2 + 3 + 3 + 1 + 1 + 1 + 4);
+    assert!(compiled.plan.warnings.is_empty());
+}
+
+#[test]
+fn the_delta_contains_only_what_differs() {
+    let store = MapStore::with_test_secret();
+    let mut live = synced_device(&store);
+    live.packages.clear();
+    if let Some(LiveValue::Scalar(channel)) =
+        option_of(&live, "wireless", "radio0", "channel").cloned()
+    {
+        set_scalar(&mut live, "wireless", "radio0", "channel", "1");
+        let _ = channel;
+    }
+    set_scalar(&mut live, "wireless", "ap", "ssid", "guest");
+    set_list(
+        &mut live,
+        "wireless",
+        "radio0",
+        "maclist",
+        ["aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:01"],
+    );
+    // undeclared state: must be left alone and never reported
+    set_scalar(&mut live, "wireless", "radio0", "htmode", "HT20");
+    live.uci
+        .get_mut("wireless")
+        .unwrap()
+        .sections
+        .push(LiveSection {
+            name: "default_radio0".into(),
+            section_type: "wifi-iface".into(),
+            options: Vec::new(),
+        });
+    live.services.get_mut("odhcpd").unwrap().enabled = true;
+    live.services.get_mut("odhcpd").unwrap().running = true;
+    live.services.get_mut("dnsmasq").unwrap().running = false;
+
+    let compiled = compile_with(&parse(PROFILE), Some(&live), Some(&store));
+    assert_eq!(
+        targets(&compiled.drift),
+        vec![
+            "package ip-bridge",
+            "wireless.ap.ssid",
+            "wireless.radio0.channel",
+            "wireless.radio0.maclist",
+            "wireless.default_radio0",
+            "service odhcpd enabled",
+            "service odhcpd running",
+            "service dnsmasq running",
+        ]
+    );
+    let shape: Vec<String> = compiled
+        .plan
+        .ops
+        .iter()
+        .map(|op| match op {
+            PlanOp::SetUciOptions {
+                section, options, ..
+            } => {
+                format!("set {section}.{}", options[0].0)
+            }
+            PlanOp::UciAddList { .. } => "add_list".to_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            "install package ip-bridge",
+            "set ap.ssid",
+            "set radio0.channel",
+            "uci delete wireless.radio0.maclist",
+            "add_list",
+            "add_list",
+            "uci delete section wireless.default_radio0",
+            "uci commit wireless",
+            "service odhcpd disable",
+            "service odhcpd stop",
+            "service dnsmasq start",
+            "service dnsmasq reload",
+            "shell: wifi reload",
+        ]
+    );
+    // by name: the report's order is the profile's, not the ops'
+    fn item<'a>(compiled: &'a Compiled, target: &str) -> &'a DriftItem {
+        compiled
+            .drift
+            .iter()
+            .find(|item| item.target == target)
+            .unwrap_or_else(|| panic!("no drift item for {target}: {:?}", compiled.drift))
+    }
+    let channel = item(&compiled, "wireless.radio0.channel");
+    assert_eq!(channel.detail, "live `1`; declared `11`");
+    assert_eq!(channel.kind, DriftKind::Different);
+    assert_eq!(
+        item(&compiled, "wireless.default_radio0").kind,
+        DriftKind::Unexpected
+    );
+    assert_pairing(&compiled.plan);
+
+    // and it converges: apply the delta, read the device again, nothing left
+    let exec = compiled.instantiate();
+    assert!(carries_placeholders(&exec).is_empty());
+    apply(&mut live, &exec);
+    refresh_digests(&mut live, &parse(PROFILE));
+    let after = compile_with(&parse(PROFILE), Some(&live), Some(&store));
+    assert!(after.in_sync(), "still drifting: {:?}", after.drift);
+    // the undeclared option survived untouched
+    assert_eq!(
+        option_of(&live, "wireless", "radio0", "htmode"),
+        Some(&LiveValue::Scalar("HT20".into()))
+    );
+    assert_eq!(
+        option_of(&live, "wireless", "radio0", "maclist"),
+        Some(&LiveValue::List(vec![
+            "aa:bb:cc:dd:ee:01".into(),
+            "aa:bb:cc:dd:ee:02".into()
+        ]))
+    );
+}
+
+fn set_scalar(live: &mut LiveState, config: &str, section: &str, option: &str, text: &str) {
+    let target = live
+        .uci
+        .entry(config.to_string())
+        .or_default()
+        .sections
+        .iter_mut()
+        .find(|s| s.name == section)
+        .unwrap_or_else(|| panic!("section {config}.{section}"));
+    match target.options.iter_mut().find(|(name, _)| name == option) {
+        Some((_, current)) => *current = LiveValue::Scalar(text.to_string()),
+        None => target
+            .options
+            .push((option.to_string(), LiveValue::Scalar(text.to_string()))),
+    }
+}
+
+fn set_list<const N: usize>(
+    live: &mut LiveState,
+    config: &str,
+    section: &str,
+    option: &str,
+    items: [&str; N],
+) {
+    let target = live
+        .uci
+        .entry(config.to_string())
+        .or_default()
+        .sections
+        .iter_mut()
+        .find(|s| s.name == section)
+        .unwrap_or_else(|| panic!("section {config}.{section}"));
+    let list = LiveValue::List(items.iter().map(|item| item.to_string()).collect());
+    match target.options.iter_mut().find(|(name, _)| name == option) {
+        Some((_, current)) => *current = list,
+        None => target.options.push((option.to_string(), list)),
+    }
+}
+
+#[test]
+fn scalar_over_list_and_list_over_scalar_delete_first() {
+    let store = MapStore::with_test_secret();
+    let mut live = synced_device(&store);
+    set_list(&mut live, "wireless", "radio0", "channel", ["11"]);
+    set_scalar(
+        &mut live,
+        "wireless",
+        "radio0",
+        "maclist",
+        "aa:bb:cc:dd:ee:01",
+    );
+
+    let compiled = compile_with(&parse(PROFILE), Some(&live), Some(&store));
+    assert_eq!(
+        targets(&compiled.drift),
+        vec!["wireless.radio0.channel", "wireless.radio0.maclist"]
+    );
+    let shape: Vec<String> = compiled
+        .plan
+        .ops
+        .iter()
+        .map(|op| match op {
+            PlanOp::SetUciOptions {
+                section, options, ..
+            } => {
+                format!("set {section}.{}", options[0].0)
+            }
+            other => other.to_string(),
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        vec![
+            "uci delete wireless.radio0.channel",
+            "set radio0.channel",
+            "uci delete wireless.radio0.maclist",
+            "uci add_list wireless.radio0.maclist=aa:bb:cc:dd:ee:01",
+            "uci add_list wireless.radio0.maclist=aa:bb:cc:dd:ee:02",
+            "uci commit wireless",
+            "service dnsmasq reload",
+            "shell: wifi reload",
+        ]
+    );
+    let exec = compiled.instantiate();
+    apply(&mut live, &exec);
+    refresh_digests(&mut live, &parse(PROFILE));
+    assert!(compile_with(&parse(PROFILE), Some(&live), Some(&store)).in_sync());
+    assert_eq!(
+        option_of(&live, "wireless", "radio0", "channel"),
+        Some(&LiveValue::Scalar("11".into()))
+    );
+}
+
+#[test]
+fn secrets_compare_by_digest_and_never_appear_anywhere() {
+    let store = MapStore::with_test_secret();
+    let mut live = synced_device(&store);
+
+    // same secret on the device: nothing to do for it
+    let in_sync = compile_with(&parse(PROFILE), Some(&live), Some(&store));
+    assert!(!targets(&in_sync.drift).contains(&"wireless.ap.key"));
+
+    // a different value on the device
+    set_scalar(&mut live, "wireless", "ap", "key", "wrong-password");
+    refresh_digests(&mut live, &parse(PROFILE));
+    let compiled = compile_with(&parse(PROFILE), Some(&live), Some(&store));
+    let key = compiled
+        .drift
+        .iter()
+        .find(|item| item.target == "wireless.ap.key")
+        .expect("key drifts");
+    assert_eq!(key.kind, DriftKind::Different);
+    assert_eq!(key.detail, "digest differs from the secret's");
+    // neither the live value, nor the secret, nor any digest is printed
+    let everything = format!("{compiled:?} {:?} {:?}", compiled.drift, compiled.plan);
+    for forbidden in [
+        "wrong-password",
+        PSK,
+        &sha256_hex(PSK.as_bytes()),
+        &sha256_hex(b"wrong-password"),
+    ] {
+        assert!(
+            !everything.contains(forbidden),
+            "leaked {forbidden:?}:\n{everything}"
+        );
+    }
+    // the redacted plan names the reference; only instantiate() fills it
+    let placeholders = carries_placeholders(&compiled.plan);
+    assert_eq!(placeholders.len(), 2, "{placeholders:?}");
+    let exec = compiled.instantiate();
+    assert!(carries_placeholders(&exec).is_empty());
+    let set = exec
+        .ops
+        .iter()
+        .find_map(|op| match op {
+            PlanOp::SetUciOptions { options, .. } => Some(options.clone()),
+            _ => None,
+        })
+        .expect("the key set");
+    assert!(matches!(&set[0].1, UciValue::Literal(text) if text == PSK));
+    let proof = &exec.verification[0];
+    assert!(
+        proof
+            .command
+            .contains(&format!("= '{}'", sha256_hex(PSK.as_bytes())))
+    );
+    assert!(proof.command.contains("tr -d '\\n' | sha256sum"));
+    // the redacted proof names the reference instead of the digest
+    let redacted = &compiled.plan.verification[0];
+    assert!(
+        redacted
+            .command
+            .contains("'secret-digest:secret://env/TEST_PSK'")
+    );
+    assert!(!redacted.command.contains(&sha256_hex(PSK.as_bytes())));
+
+    apply(&mut live, &exec);
+    refresh_digests(&mut live, &parse(PROFILE));
+    assert!(compile_with(&parse(PROFILE), Some(&live), Some(&store)).in_sync());
+
+    // an absent option is "missing", and gets created
+    live.uci
+        .get_mut("wireless")
+        .unwrap()
+        .sections
+        .iter_mut()
+        .find(|s| s.name == "ap")
+        .unwrap()
+        .options
+        .retain(|(name, _)| name != "key");
+    live.digests.insert("wireless.ap.key".into(), None);
+    let compiled = compile_with(&parse(PROFILE), Some(&live), Some(&store));
+    let key = compiled
+        .drift
+        .iter()
+        .find(|item| item.target == "wireless.ap.key")
+        .expect("key drifts");
+    assert_eq!(key.kind, DriftKind::Missing);
+}
+
+#[test]
+fn an_unresolvable_secret_is_reported_not_guessed() {
+    let live = synced_device(&MapStore::with_test_secret());
+    let empty = MapStore(BTreeMap::new());
+    let compiled = compile_with(&parse(PROFILE), Some(&live), Some(&empty));
+
+    assert_eq!(compiled.unresolved.len(), 1);
+    assert!(
+        compiled.unresolved[0].starts_with("wireless.ap.key: secret://env/TEST_PSK ("),
+        "{:?}",
+        compiled.unresolved
+    );
+    // the option is neither compared nor changed
+    assert!(!targets(&compiled.drift).contains(&"wireless.ap.key"));
+    assert!(compiled.plan.ops.is_empty());
+    // and the plan still refuses to be applied as-is
+    assert!(carries_placeholders(&compiled.plan).is_empty());
+}
+
+#[test]
+fn secret_like_live_values_are_hidden_in_the_report() {
+    let text = PROFILE.replace(
+        "[uci.\"dhcp.@dnsmasq[0]\"]",
+        "[uci.\"wireless.gate\"]\nsection_type = \"wifi-iface\"\npassword = \"new-password\"\n\n[uci.\"dhcp.@dnsmasq[0]\"]",
+    );
+    let store = MapStore::with_test_secret();
+    let profile = parse(&text);
+    let mut live = base_device();
+    converge(&mut live, &profile, &store);
+    set_scalar(&mut live, "wireless", "gate", "password", "old-password");
+
+    let compiled = compile_with(&profile, Some(&live), Some(&store));
+    let item = compiled
+        .drift
+        .iter()
+        .find(|item| item.target == "wireless.gate.password")
+        .expect("password drifts");
+    assert_eq!(item.detail, "live <hidden>; declared <hidden>");
+    // the plan itself still carries the declared value: that is what it
+    // is for
+    assert!(compiled.plan.ops.iter().any(|op| {
+        op.to_string()
+            .contains("wireless.gate.password=new-password")
+    }));
+}
+
+#[test]
+fn gates_refuse_the_device_before_anything_is_compared() {
+    let store = MapStore::with_test_secret();
+    let live = synced_device(&store);
+    let profile = parse(PROFILE);
+
+    let error = compile(
+        &profile,
+        Some(&live),
+        &DeviceState::SshOnly,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect_err("unconfirmed device");
+    assert_eq!(
+        error,
+        CompileError::Unsupported(Unsupported::UnconfirmedDeviceState(DeviceState::SshOnly))
+    );
+
+    let wants_wifi = parse(&PROFILE.replace("packages = [", "requires = [\"wifi\"]\npackages = ["));
+    let error = compile(
+        &wants_wifi,
+        Some(&live),
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect_err("no wifi capability");
+    assert_eq!(
+        error,
+        CompileError::Unsupported(Unsupported::MissingCapability {
+            model: "test-model".into(),
+            capability: "wifi".into()
+        })
+    );
+    compile(
+        &wants_wifi,
+        Some(&live),
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &["wifi"]),
+        None,
+    )
+    .expect("the capability is there");
+
+    let floor = parse(&PROFILE.replace("packages = [", "min_openwrt = \"25.12\"\npackages = ["));
+    let error = compile(
+        &floor,
+        Some(&live),
+        &DeviceState::OpenWrt,
+        &model("24.10.2", &[]),
+        None,
+    )
+    .expect_err("too old");
+    assert_eq!(
+        error,
+        CompileError::Unsupported(Unsupported::OpenWrtTooOld {
+            have: "24.10.2".into(),
+            need: "25.12".into()
+        })
+    );
+    compile(
+        &floor,
+        Some(&live),
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect("new enough");
+    compile(
+        &floor,
+        Some(&live),
+        &DeviceState::OpenWrt,
+        &model("26", &[]),
+        None,
+    )
+    .expect("a branch track above the floor is fine");
+
+    // an incomplete read is refused in the same place
+    let broken = LiveState::parse("@conwrt begin\n@packages\nbusybox\n");
+    let error = compile(
+        &profile,
+        Some(&broken),
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect_err("truncated collector output");
+    assert_eq!(
+        error,
+        CompileError::LiveState(
+            "the device state could not be read completely: collector output truncated (end marker missing)"
+                .into()
+        )
+    );
+}
+
+#[test]
+fn contradictions_with_the_device_are_refused_not_planned_around() {
+    let store = MapStore::with_test_secret();
+    let profile = parse(PROFILE);
+    let mut live = synced_device(&store);
+
+    // a section without section_type that the device does not have
+    live.uci.get_mut("dhcp").unwrap().sections.clear();
+    let error = compile(
+        &profile,
+        Some(&live),
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect_err("anonymous section gone");
+    assert_eq!(
+        error,
+        CompileError::Conflict(
+            "dhcp.@dnsmasq[0] does not exist on the device and declares no section_type to \
+             create it — add section_type, or name a section the device has"
+                .into()
+        )
+    );
+    live.uci.insert(
+        "dhcp".into(),
+        base_device().uci.remove("dhcp").expect("the base has dhcp"),
+    );
+
+    // a section of another type under the declared name
+    live.uci
+        .get_mut("wireless")
+        .unwrap()
+        .sections
+        .iter_mut()
+        .find(|s| s.name == "ap")
+        .unwrap()
+        .section_type = "wifi-device".into();
+    let error = compile(
+        &profile,
+        Some(&live),
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect_err("type clash");
+    assert_eq!(
+        error,
+        CompileError::Conflict(
+            "wireless.ap exists on the device as `wifi-device` but the profile declares it \
+             `wifi-iface` — remove it first (uci_absent) or use another section name"
+                .into()
+        )
+    );
+    live.uci
+        .get_mut("wireless")
+        .unwrap()
+        .sections
+        .iter_mut()
+        .find(|s| s.name == "ap")
+        .unwrap()
+        .section_type = "wifi-iface".into();
+
+    // a declared service without an init script
+    live.init_scripts.remove("odhcpd");
+    let error = compile(
+        &profile,
+        Some(&live),
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect_err("no init script");
+    assert_eq!(
+        error,
+        CompileError::Conflict(
+            "service odhcpd is declared but the device has no /etc/init.d/odhcpd".into()
+        )
+    );
+    live.init_scripts.insert("odhcpd".into());
+
+    // a reload hook without an init script
+    live.init_scripts.remove("dnsmasq");
+    let hook_only = parse(
+        r#"
+schema_version = "profile.v1"
+id = "hook-only"
+description = "a reload hook on a service the profile does not declare"
+
+[uci."dhcp.@dnsmasq[0]"]
+domainneeded = false
+
+[hooks]
+services = ["dnsmasq"]
+"#,
+    );
+    let error = compile(
+        &hook_only,
+        Some(&live),
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect_err("no init script for the hook");
+    assert_eq!(
+        error,
+        CompileError::Conflict(
+            "hooks name service dnsmasq but the device has no /etc/init.d/dnsmasq".into()
+        )
+    );
+}
+
+#[test]
+fn a_created_section_is_proved_option_by_option() {
+    let store = MapStore::with_test_secret();
+    let mut live = synced_device(&store);
+    let exported = live.uci.get_mut("wireless").unwrap();
+    exported.sections.retain(|s| s.name != "ap");
+    live.digests.insert("wireless.ap.key".into(), None);
+
+    let compiled = compile_with(&parse(PROFILE), Some(&live), Some(&store));
+    let item = &compiled.drift[0];
+    assert_eq!(item.target, "wireless.ap");
+    assert_eq!(item.kind, DriftKind::Missing);
+    assert_eq!(
+        item.detail,
+        "section absent; create as `wifi-iface` with 3 option(s)"
+    );
+    // one op (plus the placeholder digest); type + one proof per option
+    let creates = compiled
+        .plan
+        .ops
+        .iter()
+        .filter(|op| matches!(op, PlanOp::SetUciSection { .. }))
+        .count();
+    assert_eq!(creates, 1);
+    let descriptions: Vec<&str> = compiled
+        .plan
+        .verification
+        .iter()
+        .map(|check| check.description.as_str())
+        .collect();
+    assert_eq!(
+        descriptions,
+        vec![
+            "wireless.ap is set",
+            "wireless.ap.key carries secret secret://env/TEST_PSK",
+            "wireless.ap.network is set",
+            "wireless.ap.ssid is set",
+        ]
+    );
+    assert_pairing(&compiled.plan);
+}
+
+#[test]
+fn convergence_from_every_starting_point() {
+    let store = MapStore::with_test_secret();
+    let profile = parse(PROFILE);
+
+    // a device with the base and nothing of the profile
+    let bare = base_device();
+    // a device with junk state next to the base
+    let mut partial = base_device();
+    partial.packages.insert("busybox".into());
+    partial.services.get_mut("dnsmasq").unwrap().enabled = false;
+    partial.services.get_mut("odhcpd").unwrap().running = false;
+    // a wrong device: every value wrong, lists as scalars, junk sections
+    let mut wrong = synced_device(&store);
+    set_scalar(&mut wrong, "wireless", "radio0", "channel", "36");
+    set_scalar(&mut wrong, "wireless", "radio0", "maclist", "junk");
+    set_list(&mut wrong, "wireless", "ap", "ssid", ["a", "b"]);
+    set_scalar(&mut wrong, "wireless", "ap", "key", "nope");
+    set_list(
+        &mut wrong,
+        "dhcp",
+        "@dnsmasq[0]",
+        "domainneeded",
+        ["0", "0"],
+    );
+    set_scalar(&mut wrong, "wireless", "radio0", "legacy_rates", "1");
+    wrong
+        .uci
+        .get_mut("wireless")
+        .unwrap()
+        .sections
+        .push(LiveSection {
+            name: "default_radio0".into(),
+            section_type: "wifi-iface".into(),
+            options: Vec::new(),
+        });
+    wrong.services.get_mut("odhcpd").unwrap().enabled = true;
+    wrong.services.get_mut("dnsmasq").unwrap().running = false;
+    wrong.services.remove("dnsmasq");
+    // anonymous sections before the target: the index must still land
+    // an extra anonymous section ahead of the target: the index must
+    // still land on position 0, whatever sits there
+    let mut shifted = synced_device(&store);
+    shifted.uci.get_mut("dhcp").unwrap().sections.insert(
+        0,
+        LiveSection {
+            name: "@dnsmasq[0]".into(),
+            section_type: "dnsmasq".into(),
+            options: vec![("domainneeded".into(), LiveValue::Scalar("0".into()))],
+        },
+    );
+    for (name, mut start) in [
+        ("bare", bare),
+        ("partial", partial),
+        ("wrong", wrong),
+        ("shifted", shifted),
+    ] {
+        refresh_digests(&mut start, &profile);
+        let mut rounds = 0;
+        let mut live = start;
+        loop {
+            let compiled = compile_with(&profile, Some(&live), Some(&store));
+            assert_pairing(&compiled.plan);
+            assert!(
+                compiled.unresolved.is_empty(),
+                "{name}: {:?}",
+                compiled.unresolved
+            );
+            if compiled.in_sync() {
+                break;
+            }
+            let exec = compiled.instantiate();
+            assert!(carries_placeholders(&exec).is_empty(), "{name}");
+            apply(&mut live, &exec);
+            refresh_digests(&mut live, &profile);
+            rounds += 1;
+            assert!(
+                rounds <= 2,
+                "{name}: not converging; still drifting: {:?}",
+                compiled.drift
+            );
+        }
+        assert_eq!(rounds, 1, "{name}: one delta must be enough");
+        assert!(live.packages.contains("ip-bridge"), "{name}");
+        assert!(
+            !live.section("wireless", "default_radio0").is_some(),
+            "{name}"
+        );
+        assert_eq!(
+            option_of(&live, "dhcp", "@dnsmasq[0]", "domainneeded"),
+            Some(&LiveValue::Scalar("1".into())),
+            "{name}: the positional reference must land on the right section"
+        );
+        let dnsmasq = live.services["dnsmasq"];
+        assert!(dnsmasq.enabled && dnsmasq.running, "{name}");
+        let odhcpd = live.services["odhcpd"];
+        assert!(!odhcpd.enabled && !odhcpd.running, "{name}");
+    }
+}
+
+#[test]
+fn staged_changes_and_channel_hooks_are_called_out() {
+    let store = MapStore::with_test_secret();
+    let mut live = synced_device(&store);
+    live.staged_changes
+        .push("wireless.radio0.channel='1'".into());
+    set_scalar(&mut live, "wireless", "radio0", "channel", "1");
+
+    let compiled = compile_with(&parse(PROFILE), Some(&live), Some(&store));
+    assert_eq!(
+        compiled.plan.warnings,
+        vec![String::from(
+            "1 staged uci change(s) are pending on the device; the live view is the merged one, \
+             and an apply discards them for the configs it commits"
+        )]
+    );
+
+    // a reload of `network` is not a restart: no deadman, so say so
+    let text = PROFILE.replace("services = [\"dnsmasq\"]", "services = [\"network\"]");
+    let networked = parse(&text);
+    let mut live = synced_device(&store);
+    live.init_scripts.insert("network".into());
+    set_scalar(&mut live, "wireless", "radio0", "channel", "1");
+    let compiled = compile_with(&networked, Some(&live), Some(&store));
+    assert!(compiled.plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::Service { name, action: ServiceAction::Reload } if name == "network"
+    )));
+    assert!(!compiled.plan.restarts_network());
+    assert!(!compiled.plan.rollback_limits().deadman_armed);
+    assert_eq!(
+        compiled.plan.warnings,
+        vec![String::from(
+            "reloading `network` can move or sever the management channel; this plan arms no \
+             deadman — check its rollback limits before applying"
+        )]
+    );
+}
+
+#[test]
+fn the_collector_script_only_reads() {
+    let script = render_collect_script(&parse(PROFILE));
+    for line in script.lines() {
+        let command = line.trim_start();
+        for verb in [
+            "uci set ",
+            "uci commit",
+            "uci delete",
+            "uci add_list",
+            "uci revert",
+            "apk add",
+            "apk del",
+            "opkg install",
+            "opkg remove",
+            "reboot",
+            "wifi",
+            " >/etc/",
+            "rm ",
+            "mv ",
+            "sysupgrade",
+        ] {
+            assert!(
+                !command.contains(verb),
+                "the collector must not contain {verb:?}: {line:?}"
+            );
+        }
+    }
+    // and it asks for exactly what the profile needs
+    for needle in [
+        "echo '@conwrt begin'",
+        "apk info 2>/dev/null",
+        "[ -e \"/etc/init.d/dnsmasq\" ]",
+        "[ -e \"/etc/init.d/odhcpd\" ]",
+        "if \"/etc/init.d/odhcpd\" enabled",
+        "if \"/etc/init.d/odhcpd\" running",
+        "uci -q export 'wireless'",
+        "uci -q export 'dhcp'",
+        "v=$(uci -q get 'wireless.ap.key')",
+        "| sha256sum | cut -d' ' -f1",
+        "echo '@changes'",
+        "uci -q changes 2>/dev/null",
+        "echo '@conwrt end'",
+    ] {
+        assert!(script.contains(needle), "missing {needle:?} in:\n{script}");
+    }
+    // every secret key has a digest line, and only those
+    let digest_lines = script
+        .lines()
+        .filter(|line| line.starts_with("v=$(uci -q get "))
+        .count();
+    assert_eq!(digest_lines, 1);
+}
+
+#[test]
+fn the_parsed_collector_output_feeds_the_compiler() {
+    // a real collector transcript, shaped like what OpenWrt prints
+    let transcript = "\
+@conwrt begin
+@packages
+apk-mbedtls
+base-files
+ip-bridge
+@init
+dnsmasq 1
+odhcpd 1
+@services
+odhcpd 1 1
+dnsmasq 1 1
+@uci
+@config wireless
+package wireless
+
+config wifi-device 'radio0'
+	option channel '11'
+	option disabled '0'
+	list maclist 'aa:bb:cc:dd:ee:02'
+	list maclist 'aa:bb:cc:dd:ee:01'
+
+config wifi-iface 'default_radio0'
+	option device 'radio0'
+
+config wifi-iface 'ap'
+	option ssid 'home'
+	option key 'not-the-secret'
+	option network 'lan'
+
+config wifi-iface 'ghost'
+	option ssid 'other'
+
+@config dhcp
+package dhcp
+
+config dnsmasq
+	option domainneeded '1'
+
+config dhcp 'wan'
+	option dhcpv6 'server'
+
+@digests
+wireless.ap.key 0000000000000000000000000000000000000000000000000000000000000000
+@changes
+@conwrt end
+";
+    let store = MapStore::with_test_secret();
+    let live = LiveState::parse(transcript);
+    assert!(live.parse_errors.is_empty(), "{:?}", live.parse_errors);
+    let compiled = compile_with(&parse(PROFILE), Some(&live), Some(&store));
+    assert_eq!(
+        targets(&compiled.drift),
+        vec![
+            "wireless.ap.key",
+            "wireless.radio0.maclist",
+            "wireless.default_radio0",
+            "service odhcpd enabled",
+            "service odhcpd running",
+        ]
+    );
+    // `ghost` is undeclared: never reported, never touched
+    assert!(!format!("{:?}", compiled.plan).contains("other"));
+    assert!(
+        compiled
+            .plan
+            .ops
+            .iter()
+            .all(|op| !op.to_string().contains("ghost"))
+    );
+}
+
+#[test]
+fn a_live_state_without_a_secret_store_reports_every_secret_unresolved() {
+    let profile = parse(PROFILE);
+    let store = MapStore::with_test_secret();
+    // both secret paths: the section exists, and the section is created
+    let existing = synced_device(&store);
+    let created = base_device();
+    for (name, live) in [("existing", &existing), ("created", &created)] {
+        let compiled = compile_with(&profile, Some(live), None);
+        assert_eq!(
+            compiled.unresolved,
+            vec![format!(
+                "wireless.ap.key: {SECRET_SCHEME}env/TEST_PSK (no secret store was given)"
+            )],
+            "{name}"
+        );
+        // an existing section reports the option; a created one is one
+        // drift item, the section
+        let reported = compiled
+            .drift
+            .iter()
+            .find(|item| {
+                item.target
+                    == if name == "existing" {
+                        "wireless.ap.key"
+                    } else {
+                        "wireless.ap"
+                    }
+            })
+            .unwrap_or_else(|| panic!("{name}: {:?}", compiled.drift));
+        assert_eq!(
+            reported.kind,
+            if name == "existing" {
+                DriftKind::Unverified
+            } else {
+                DriftKind::Missing
+            },
+            "{name}"
+        );
+        assert_eq!(
+            reported.detail,
+            if name == "existing" {
+                "not compared (no secret store)"
+            } else {
+                "section absent; create as `wifi-iface` with 3 option(s)"
+            },
+            "{name}"
+        );
+        // and what it planned may not be applied
+        let exec = compiled.instantiate();
+        assert_eq!(
+            carries_placeholders(&exec),
+            vec![
+                format!("{SECRET_SCHEME}env/TEST_PSK"),
+                format!("{DIGEST_PLACEHOLDER}{SECRET_SCHEME}env/TEST_PSK' && echo ok")
+            ],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn carries_placeholders_flags_exactly_the_uninstantiated_parts() {
+    fn options(pairs: &[(&str, &str)]) -> Vec<(String, UciValue)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.to_string(), UciValue::Literal(value.to_string())))
+            .collect()
+    }
+    let reference = format!("{SECRET_SCHEME}env/X");
+    let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let plan = Plan {
+        profile_id: "profile.v1:table".into(),
+        model_id: "test-model".into(),
+        ops: vec![],
+        verification: vec![],
+        warnings: vec![],
+    };
+    // MUST stay silent: an empty plan (the rows below prove this is not
+    // an empty control)
+    assert_eq!(carries_placeholders(&plan), Vec::<String>::new());
+
+    let mut must_flag: Vec<(&str, Plan)> = Vec::new();
+    let mut base = plan.clone();
+    base.ops.push(PlanOp::SetUciSection {
+        config: "wireless".into(),
+        section: "ap".into(),
+        section_type: "wifi-iface".into(),
+        options: options(&[("ssid", "home"), ("key", &reference)]),
+    });
+    must_flag.push(("a reference in a created section", base));
+    let mut base = plan.clone();
+    base.ops.push(PlanOp::SetUciOptions {
+        config: "wireless".into(),
+        section: "ap".into(),
+        options: options(&[("key", &reference)]),
+    });
+    must_flag.push(("a reference in a set-options op", base));
+    let mut base = plan.clone();
+    base.verification
+        .push(conwrt_core::plan::VerificationCheck {
+            description: "wireless.ap.key carries secret".into(),
+            // the exact shape the compiler emits: the placeholder in quotes
+            command: format!("test \"$(true)\" = '{DIGEST_PLACEHOLDER}{reference}' && echo ok"),
+            expect_contains: "ok".into(),
+        });
+    must_flag.push(("a digest placeholder in a proof, quoted", base));
+    let mut base = plan.clone();
+    base.verification
+        .push(conwrt_core::plan::VerificationCheck {
+            description: "wireless.ap.key carries secret".into(),
+            command: format!("test x = {DIGEST_PLACEHOLDER}{reference} && echo ok"),
+            expect_contains: "ok".into(),
+        });
+    must_flag.push(("a digest placeholder in a proof, bare", base));
+    for (row, plan) in &must_flag {
+        assert!(
+            !carries_placeholders(plan).is_empty(),
+            "MUST flag, flagged nothing: {row}"
+        );
+    }
+
+    let mut must_stay_silent: Vec<(&str, Plan)> = Vec::new();
+    let mut base = plan.clone();
+    base.ops.push(PlanOp::SetUciSection {
+        config: "wireless".into(),
+        section: "ap".into(),
+        section_type: "wifi-iface".into(),
+        options: options(&[
+            ("ssid", "home"),
+            // look-alikes: not a reference, not a placeholder
+            ("key", "my-secret-value"),
+            ("note", "secret:"),
+            ("other", "see secret:// later"),
+            ("digest", DIGEST_PLACEHOLDER),
+        ]),
+    });
+    must_stay_silent.push(("secret-ish literals", base));
+    let mut base = plan.clone();
+    base.verification
+        .push(conwrt_core::plan::VerificationCheck {
+            description: "wireless.ap.key carries secret secret://env/X".into(),
+            command: format!("test \"$(true)\" = '{digest}' && echo ok"),
+            expect_contains: "ok".into(),
+        });
+    must_stay_silent.push(("an instantiated proof", base));
+    for (row, plan) in &must_stay_silent {
+        assert_eq!(
+            carries_placeholders(plan),
+            Vec::<String>::new(),
+            "MUST stay silent, flagged: {row}"
+        );
+    }
+}
+
+#[test]
+fn the_host_store_is_wired_for_cli_use() {
+    let store = HostSecretStore;
+    let missing = SecretRef::Env("CONWRT_PROFILE_TEST_UNSET_9c1f".into());
+    assert_eq!(
+        store.resolve(&missing),
+        Err(SecretError::NotFound(
+            "secret://env/CONWRT_PROFILE_TEST_UNSET_9c1f".into()
+        ))
+    );
+}
