@@ -34,7 +34,8 @@ pub mod parse;
 pub mod secrets;
 
 pub use compile::{
-    CompileError, Compiled, DIGEST_PLACEHOLDER, DriftItem, DriftKind, carries_placeholders, compile,
+    CompileError, Compiled, DIGEST_PLACEHOLDER, DriftItem, DriftKind, carries_placeholders,
+    compile, staged_the_apply_would_commit,
 };
 pub use desired::{
     DesiredProfile, Hooks, Module, ProfileError, ProfileHeader, ProfileValue, SCHEMA_VERSION,

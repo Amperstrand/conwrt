@@ -9,7 +9,7 @@ use conwrt_profiles::{
     CompileError, Compiled, DIGEST_PLACEHOLDER, DesiredProfile, DriftItem, DriftKind,
     HostSecretStore, LiveSection, LiveState, LiveValue, SCHEMA_VERSION, SECRET_SCHEME, Secret,
     SecretError, SecretRef, SecretStore, carries_placeholders, compile, parse_profile,
-    render_collect_script, sha256_hex,
+    render_collect_script, sha256_hex, staged_the_apply_would_commit,
 };
 use conwrt_types::DeviceModel;
 
@@ -994,15 +994,19 @@ fn gates_refuse_the_device_before_anything_is_compared() {
     )
     .expect("the capability is there");
 
+    // the floor is judged against the release the DEVICE reports; the
+    // model's claim is only what an offline render falls back to
     let floor = parse(&PROFILE.replace("packages = [", "min_openwrt = \"25.12\"\npackages = ["));
+    let mut device = live.clone();
+    device.release = Some("24.10.2".into());
     let error = compile(
         &floor,
-        Some(&live),
+        Some(&device),
         &DeviceState::OpenWrt,
-        &model("24.10.2", &[]),
+        &model("25.12.6", &[]),
         None,
     )
-    .expect_err("too old");
+    .expect_err("the device is too old, whatever the model claims");
     assert_eq!(
         error,
         CompileError::Unsupported(Unsupported::OpenWrtTooOld {
@@ -1010,22 +1014,66 @@ fn gates_refuse_the_device_before_anything_is_compared() {
             need: "25.12".into()
         })
     );
-    compile(
+    for fine in ["25.12.0", "25.12.6", "26"] {
+        device.release = Some(fine.into());
+        compile(
+            &floor,
+            Some(&device),
+            &DeviceState::OpenWrt,
+            &model("24.10.2", &[]),
+            None,
+        )
+        .expect("a device newer than its model's claim passes");
+    }
+    device.release = Some("SNAPSHOT".into());
+    let error = compile(
         &floor,
-        Some(&live),
+        Some(&device),
         &DeviceState::OpenWrt,
         &model("25.12.6", &[]),
         None,
     )
-    .expect("new enough");
-    compile(
+    .expect_err("a snapshot has no version order");
+    assert!(
+        matches!(error, CompileError::Conflict(ref why) if why.contains("SNAPSHOT")),
+        "{error}"
+    );
+    device.release = None;
+    let error = compile(
         &floor,
-        Some(&live),
+        Some(&device),
         &DeviceState::OpenWrt,
-        &model("26", &[]),
+        &model("25.12.6", &[]),
         None,
     )
-    .expect("a branch track above the floor is fine");
+    .expect_err("a device that reports no release cannot prove the floor");
+    assert!(
+        matches!(error, CompileError::LiveState(ref why) if why.contains("did not report")),
+        "{error}"
+    );
+    compile(
+        &floor,
+        None,
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect("offline: the model's claim is new enough");
+    let error = compile(
+        &floor,
+        None,
+        &DeviceState::OpenWrt,
+        &model("24.10.2", &[]),
+        None,
+    )
+    .expect_err("offline: the model's claim is too old");
+    assert_eq!(
+        error,
+        CompileError::Unsupported(Unsupported::OpenWrtTooOld {
+            have: "24.10.2".into(),
+            need: "25.12".into()
+        })
+    );
 
     // an incomplete read is refused in the same place
     let broken = LiveState::parse("@conwrt begin\n@packages\nbusybox\n");
@@ -1306,16 +1354,26 @@ fn staged_changes_and_channel_hooks_are_called_out() {
     let mut live = synced_device(&store);
     live.staged_changes
         .push("wireless.radio0.channel='1'".into());
+    live.staged_changes
+        .push("system.system.hostname='other'".into());
     set_scalar(&mut live, "wireless", "radio0", "channel", "1");
 
     let compiled = compile_with(&parse(PROFILE), Some(&live), Some(&store));
     assert_eq!(
         compiled.plan.warnings,
         vec![String::from(
-            "1 staged uci change(s) are pending on the device; the live view is the merged one, \
-             and an apply discards them for the configs it commits"
+            "2 staged uci change(s) are pending on the device; the live view is the merged one, \
+             and committing their config would keep them for good — commit or revert them first"
         )]
     );
+    // `uci commit <config>` writes the WHOLE staging delta of a config:
+    // the pending change in wireless would be kept by this plan's commit,
+    // the one in system (which the plan does not touch) would not
+    assert_eq!(
+        staged_the_apply_would_commit(&live, &compiled.plan),
+        vec!["wireless.radio0.channel='1'"]
+    );
+    assert!(staged_the_apply_would_commit(&synced_device(&store), &compiled.plan).is_empty());
 
     // a reload of `network` is not a restart: no deadman, so say so
     let text = PROFILE.replace("services = [\"dnsmasq\"]", "services = [\"network\"]");
@@ -1370,6 +1428,8 @@ fn the_collector_script_only_reads() {
     // and it asks for exactly what the profile needs
     for needle in [
         "echo '@conwrt begin'",
+        "r=$( . /etc/openwrt_release 2>/dev/null && echo \"${DISTRIB_RELEASE:-}\" )",
+        "echo \"@release $r\"",
         "apk info 2>/dev/null",
         "[ -e \"/etc/init.d/dnsmasq\" ]",
         "[ -e \"/etc/init.d/odhcpd\" ]",
@@ -1391,6 +1451,41 @@ fn the_collector_script_only_reads() {
         .filter(|line| line.starts_with("v=$(uci -q get "))
         .count();
     assert_eq!(digest_lines, 1);
+}
+
+#[test]
+fn the_collector_release_line_works_under_a_real_shell() {
+    // 2026-12-19: the first form sourced the file in a plain subshell and
+    // left the parent's variable empty — every live unit reported no
+    // release. A scripted collector output cannot see that; a shell can.
+    let script = render_collect_script(&parse(PROFILE));
+    let line = script
+        .lines()
+        .find(|line| line.starts_with("r=$( . /etc/openwrt_release"))
+        .expect("the release line");
+    let echo = script
+        .lines()
+        .find(|line| line.trim_start().starts_with("echo \"@release"))
+        .expect("the release marker line");
+    let release = tempfile::NamedTempFile::new().expect("temp file");
+    std::fs::write(
+        release.path(),
+        "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.6'\n",
+    )
+    .expect("write the release file");
+    let run = |path: &str| {
+        let text = format!("{}\n{}", line.replace("/etc/openwrt_release", path), echo);
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&text)
+            .output()
+            .expect("the host has a POSIX sh");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    assert_eq!(run(release.path().to_str().unwrap()), "@release 25.12.6\n");
+    // absent file (stock firmware): the marker is still printed, empty
+    assert_eq!(run("/nonexistent/openwrt_release"), "@release \n");
 }
 
 #[test]

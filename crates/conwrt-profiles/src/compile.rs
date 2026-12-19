@@ -216,9 +216,10 @@ fn gate(
     profile: &DesiredProfile,
     device: &DeviceState,
     model: &DeviceModel,
-) -> Result<(), Unsupported> {
+    live: Option<&LiveState>,
+) -> Result<(), CompileError> {
     if *device != DeviceState::OpenWrt {
-        return Err(Unsupported::UnconfirmedDeviceState(*device));
+        return Err(Unsupported::UnconfirmedDeviceState(*device).into());
     }
     let tags = model.capability_tags();
     for tag in &profile.requires {
@@ -226,22 +227,87 @@ fn gate(
             return Err(Unsupported::MissingCapability {
                 model: model.id.clone(),
                 capability: tag.clone(),
-            });
+            }
+            .into());
         }
     }
-    if let Some(floor) = profile.min_openwrt.as_deref() {
-        let have = parse_openwrt_version(&model.openwrt.version);
-        let need = parse_openwrt_version(floor);
-        if let (Some(have), Some(need)) = (have, need) {
-            if have < need {
-                return Err(Unsupported::OpenWrtTooOld {
-                    have: model.openwrt.version.clone(),
-                    need: floor.to_string(),
-                });
+    gate_version_floor(profile, model, live)?;
+    Ok(())
+}
+
+/// The profile's `min_openwrt` floor. Against a live device the judge is
+/// the release the device REPORTS — the model's claim can be stale (a
+/// sysupgraded unit); only an offline render falls back to the claim.
+fn gate_version_floor(
+    profile: &DesiredProfile,
+    model: &DeviceModel,
+    live: Option<&LiveState>,
+) -> Result<(), CompileError> {
+    let Some(floor) = profile.min_openwrt.as_deref() else {
+        return Ok(());
+    };
+    let need = parse_openwrt_version(floor);
+    let Some(live) = live else {
+        if let Some(have) = parse_openwrt_version(&model.openwrt.version) {
+            if let Some(need) = need {
+                if have < need {
+                    return Err(Unsupported::OpenWrtTooOld {
+                        have: model.openwrt.version.clone(),
+                        need: floor.to_string(),
+                    }
+                    .into());
+                }
             }
         }
+        return Ok(());
+    };
+    let Some(reported) = live.release.as_deref() else {
+        return Err(CompileError::LiveState(format!(
+            "the device did not report its OpenWrt release, so the profile's floor \
+             (min_openwrt = {floor:?}) cannot be checked"
+        )));
+    };
+    match parse_openwrt_version(reported) {
+        Some(have) if Some(have) >= need => Ok(()),
+        Some(_) => Err(Unsupported::OpenWrtTooOld {
+            have: reported.to_string(),
+            need: floor.to_string(),
+        }
+        .into()),
+        None => Err(CompileError::Conflict(format!(
+            "the profile requires OpenWrt {floor} or newer and the device reports release \
+             `{reported}`, which cannot be ordered against it — remove min_openwrt for this device"
+        ))),
     }
-    Ok(())
+}
+
+/// Staged uci changes an apply would commit for good: every pending
+/// change in a config the plan commits (`uci commit <config>` writes the
+/// WHOLE staging delta of that config, not only the plan's own edits).
+/// Non-empty means do not apply: have the operator commit or revert them
+/// first.
+#[must_use]
+pub fn staged_the_apply_would_commit<'a>(live: &'a LiveState, plan: &Plan) -> Vec<&'a str> {
+    let committed: Vec<&str> = plan
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            PlanOp::CommitUci { config } => Some(config.as_str()),
+            _ => None,
+        })
+        .collect();
+    live.staged_changes
+        .iter()
+        .filter(|line| {
+            let config = line
+                .trim_start_matches(['-', '+'])
+                .split('.')
+                .next()
+                .unwrap_or_default();
+            committed.contains(&config)
+        })
+        .map(String::as_str)
+        .collect()
 }
 
 fn sq(text: &str) -> String {
@@ -927,7 +993,7 @@ pub fn compile(
     model: &DeviceModel,
     secrets: Option<&dyn SecretStore>,
 ) -> Result<Compiled, CompileError> {
-    gate(profile, device, model)?;
+    gate(profile, device, model, live)?;
     if let Some(live) = live {
         if !live.parse_errors.is_empty() {
             return Err(CompileError::LiveState(format!(
@@ -969,7 +1035,7 @@ pub fn compile(
         if !live.staged_changes.is_empty() {
             warnings.push(format!(
                 "{} staged uci change(s) are pending on the device; the live view is the merged one, \
-                 and an apply discards them for the configs it commits",
+                 and committing their config would keep them for good — commit or revert them first",
                 live.staged_changes.len()
             ));
         }

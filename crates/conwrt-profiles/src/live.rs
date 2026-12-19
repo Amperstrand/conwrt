@@ -98,6 +98,9 @@ pub struct LiveState {
     pub digests: BTreeMap<String, Option<String>>,
     /// `uci changes` output: changes staged but not committed.
     pub staged_changes: Vec<String>,
+    /// The release the device reports (`DISTRIB_RELEASE`), or `None`
+    /// when `/etc/openwrt_release` is absent or unreadable.
+    pub release: Option<String>,
     /// Anything in the collector output that could not be understood. A
     /// non-empty list means the state is incomplete and must not be
     /// planned against.
@@ -125,6 +128,7 @@ impl fmt::Debug for LiveState {
             .field("packages", &self.packages.len())
             .field("digests", &self.digests.len())
             .field("staged_changes", &self.staged_changes.len())
+            .field("release", &self.release)
             .field("parse_errors", &self.parse_errors)
             .finish()
     }
@@ -140,6 +144,15 @@ pub fn render_collect_script(profile: &DesiredProfile) -> String {
          \x20# and the staged-change list. Nothing here writes.\n",
     );
     script.push_str(&format!("echo '{BEGIN}'\n"));
+
+    // the release the DEVICE runs. The file is sourced inside a command
+    // substitution: nothing of it leaks into the collector's variables,
+    // and the value is captured where it is set (a plain subshell would
+    // leave the parent's variable empty — seen on a live unit)
+    script.push_str(
+        "r=$( . /etc/openwrt_release 2>/dev/null && echo \"${DISTRIB_RELEASE:-}\" )\n\
+         \x20echo \"@release $r\"\n",
+    );
 
     script.push_str(
         "if command -v apk >/dev/null 2>&1; then\n\
@@ -247,6 +260,10 @@ impl LiveState {
                     "uci" => Part::Uci,
                     "digests" => Part::Digests,
                     "changes" => Part::Changes,
+                    "release" => {
+                        state.release = (!argument.is_empty()).then(|| argument.to_string());
+                        Part::None
+                    }
                     "config" if !argument.is_empty() => {
                         config = Some(argument.to_string());
                         state.uci.entry(argument.to_string()).or_default();
@@ -572,6 +589,7 @@ mod tests {
 
     fn collect_output() -> String {
         "@conwrt begin\n\
+         @release 25.12.6\n\
          @packages\n\
          apk-mbedtls\n\
          base-files\n\
@@ -632,6 +650,19 @@ mod tests {
         );
         assert_eq!(live.digests["wireless.other.key"], None);
         assert!(live.staged_changes.is_empty());
+        // the release the device reports, not the one a model claims
+        assert_eq!(live.release.as_deref(), Some("25.12.6"));
+    }
+
+    #[test]
+    fn a_device_that_reports_no_release_has_none() {
+        // stock firmware: the file is there but says something else, or
+        // is absent — the marker line is still printed, with nothing after
+        let stock = LiveState::parse("@conwrt begin\n@release \n@conwrt end\n");
+        assert!(stock.parse_errors.is_empty(), "{:?}", stock.parse_errors);
+        assert_eq!(stock.release, None);
+        let snapshot = LiveState::parse("@conwrt begin\n@release SNAPSHOT\n@conwrt end\n");
+        assert_eq!(snapshot.release.as_deref(), Some("SNAPSHOT"));
     }
 
     #[test]
