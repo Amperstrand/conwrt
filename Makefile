@@ -448,6 +448,10 @@ failover-tests: ## NR7101: hardware-free tests for the failover role
 	@python3 -m pytest tests/test_nr7101_failover_role.py -q
 ## Usage: make failover-tests
 
+failover-dataplane: ## NR7101: execute the leg counter + mark policy on a real kernel (netns, needs sudo -n)
+	@python3 -m pytest tests/test_nr7101_failover_dataplane.py -v
+## Usage: make failover-dataplane
+
 phone-uplink-tests: ## NR7101: hardware-free tests for the phone-hotspot uplink role
 	@python3 -m pytest tests/test_nr7101_phone_uplink_role.py -q
 ## Usage: make phone-uplink-tests
