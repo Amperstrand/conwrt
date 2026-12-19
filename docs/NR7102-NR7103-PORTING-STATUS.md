@@ -177,3 +177,19 @@ procedure.
 with this campaign's case studies) → this document (where the campaign stands and what
 remains) → `prompts/step-05-bank-and-qualify.md` (the operational bridge) → the device
 specific runbooks in the private bench repo when operating on real hardware.
+
+## 5.6 The methodology workstream (complete and merged, 2026-12-19)
+
+The owner's §3–§8 methodology charter is delivered and **merged into the bench repo**: the
+review-process retrospective with a machine-readable taxonomy of 857 findings across 26 lane
+documents (vm-01); the automation-tools comparison — 30 requirements anchored in this lane's own
+implementations, 33 tools, the verdict *extend pytest, keep the runbook format's safety
+semantics, labgrid+flock for ownership* (vm-02); an executable runbook prototype (83 tests) that
+detects exactly the composition class which stopped a live session (vm-03); the
+simulation-coverage matrix — 150 cells distinguishing what offline harnesses prove from the
+silicon-only facts, with the fork-path defect (found only on hardware) closed offline since
+(vm-04); the storage/efficiency report and a verified reaping plan — ~339 GB reclaimable, ~354 GB
+owner-gated, ai-legion urgent at 99% (vm-05 + vm-07); and the cross-device reuse matrix with the
+per-family generalization ledger — the "same-board sibling" assumption refuted, family facts to
+enter new profiles as hypothesis only (vm-06). The A–H deliverable map of the owner's brief §10
+is complete.
