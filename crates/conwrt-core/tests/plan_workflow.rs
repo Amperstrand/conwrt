@@ -56,6 +56,7 @@ fn sqm_plan_ops_are_typed_and_ordered() {
             PlanOp::SetUciSection { .. } => "section",
             PlanOp::SetUciOptions { .. } => "options",
             PlanOp::UciDeleteOption { .. } => "delete-option",
+            PlanOp::DeleteUciSection { .. } => "delete-section",
             PlanOp::UciAddList { .. } => "add-list",
             PlanOp::ResetUciConfig { .. } => "reset-config",
             PlanOp::CleanupUciSections { .. } => "cleanup",

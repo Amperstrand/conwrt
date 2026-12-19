@@ -1,0 +1,33 @@
+[package]
+name = "conwrt-profiles"
+description = "Declared-state device profiles (ADR-0006): the profile.v1 data model, validator, cross-module conflict detection, secret references, live-state model and the compiler to a conwrt-core plan (Tier-A: no_std + alloc)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["std"]
+# Host secret stores (process environment, files).
+std = ["conwrt-core/std", "conwrt-types/std"]
+# TOML parsing: a checked walk over the `toml` crate's parse tree.
+toml = ["dep:toml"]
+
+[dependencies]
+conwrt-core = { path = "../conwrt-core", default-features = false }
+conwrt-types = { path = "../conwrt-types", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+toml = { version = "1.1", default-features = false, features = [
+  "std",
+  "parse",
+  "serde",
+], optional = true }
+
+[dev-dependencies]
+conwrt-profiles = { path = ".", features = ["toml"] }
+serde_json = { workspace = true }
+tempfile = "3"
+
+[lints]
+workspace = true
