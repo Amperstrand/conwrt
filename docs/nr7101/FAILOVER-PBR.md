@@ -276,6 +276,49 @@ The role's own convergence is not evidence. On the node it asserts:
 - the daemon is in the process table;
 - `nr7101-failover --status` reports leg health and the selected leg.
 
+### The measurement, executed on a real kernel (no unit)
+
+Everything above is read off a unit, and the unit is not always on the bench —
+nor does it always have two healthy legs, which is what the both-directions gate
+needs (#1232). The two objects the evidence rests on had therefore never been
+*run* anywhere: the `oifname <dev> counter` rules in `legfwd` were asserted to
+exist in a listing, and the mark-to-table policy was asserted to have been
+written in uci. A rule in a listing is not a rule that counts.
+
+`tests/test_nr7101_failover_dataplane.py` executes them against a real kernel in
+throwaway network namespaces: a client namespace, a router namespace carrying
+the role's exact table/chain/comment names, and two leg namespaces that **both**
+hold the sink address on `lo`. Whichever leg the policy marks, a real UDP socket
+in that leg receives the packet, so "the traffic moved" is a receipt count in one
+namespace and a zero in the other — not a route lookup.
+
+Five tests, each with its own positive control:
+
+- the forward counter attributes the packets to the leg that carried them, and
+  the other leg's counter does not move;
+- a policy rewrite moves traffic A → B → A, with receipts required each time
+  (this is the assertion that can go red in both directions);
+- an empty policy table falls through to `main` and leaks — the kernel behaviour
+  behind the backstop above, asserted rather than assumed, so a future rework
+  cannot treat an empty table as a blackhole;
+- the `unreachable default` backstop stops that leak even with a `main` default
+  present;
+- `add chain ... fwd` is refused by the kernel and `legfwd` is accepted, which
+  pins the defect that killed the first live converge (nft 1.1.6: *unexpected
+  fwd*).
+
+The suite can fail. Two mutations were applied and measured: making the policy
+rewrite a no-op failed three tests, and pointing the second leg's rule at the
+empty table failed the both-directions test. A green run therefore means the
+mark reached the dataplane.
+
+What it does not prove: that either leg has internet. That is still the node's
+question, and `tasks/verify.yml` is still what answers it.
+
+```
+make failover-dataplane                              # seconds, needs sudo -n
+```
+
 ### A uci prune does not retract a live rule (conwrt#1214)
 
 pbr compiles every section it finds, so the converge deletes every section in
