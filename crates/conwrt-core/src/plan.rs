@@ -30,7 +30,10 @@ use planners::*;
 pub use profiles::*;
 pub use render::render_shell;
 use types::*;
-pub use types::{Plan, PlanOp, Profile, ServiceAction, UciValue, Unsupported, VerificationCheck};
+pub use types::{
+    NotReverted, Plan, PlanOp, Profile, RollbackLimits, ServiceAction, UciValue, Unsupported,
+    VerificationCheck, parse_openwrt_version,
+};
 
 #[cfg(test)]
 mod tests;
