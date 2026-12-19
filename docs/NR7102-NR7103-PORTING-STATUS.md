@@ -54,11 +54,18 @@ promoted example of that final step.
   INSTALLED** — the probe re-runs as a new session when the owner speaks. **S4-0 on
   revision 14 ran (2026-12-19 01:04Z): the launch was template-perfect, but the stock
   never returned by itself — the designed PoE recovery brought the unit back intact (all
-  partitions unchanged, no crash record); T_max was not measured, and the watchdog net
-  the ladder rests on now stands one-against-one.** The owner has heard this; the
-  ladder's live steps (the probe re-run, S4-1, the later rungs) await their decision.
-  The fast-path transfer (the owner's adoption of the proven > 389× lever) is authored
-  in the session texts, gated by its own review.
+  partitions unchanged, no crash record); T_max was not measured.** The owner has heard
+  this; the ladder's live steps await their decision. **The follow-up analysis
+  (`re/freeze-analysis-20261219.md` + `re/reset-path-read-20261219.md`) reframed the
+  question: the prior rung's 48.7 s "consistent with" reading was probably the
+  rehearsal kernel's own panic reset, not the watchdog — the freeze was the first clean
+  test of the designed exit and it is negative (nothing disarmed the watchdog; no
+  unprepared expiry reset is documented in the banked source). The decisive experiment
+  is a one-line sub-threshold probe (a < 3 s watchdog window, the proven regime) —
+  decisive both ways; the owner's decision packet (the outcome, the analysis, the
+  annex, the ready stack) is complete and banked.** The fast-path transfer (the owner's
+  adoption of the proven > 389× lever) is authored in the session texts and cleared by
+  its review.
 - **M4:** the later rungs — the kernel to userspace init in RAM; the RAM-persistence probe (rehearsed offline, re-pointed for revision 14).
 - **M5:** the flash-write qualification — the reviewed procedure that writes OpenWrt persistently. **This rung, like every flash write on this device, is owner-gated by the lane's stop-list.**
 - **M6:** the first persistent OpenWrt boot, with the stock preserved as the fallback path.
