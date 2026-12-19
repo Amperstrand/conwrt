@@ -1796,3 +1796,36 @@ description = "d"
     );
 }
 
+#[test]
+fn the_shipped_example_is_a_valid_profile() {
+    // docs/PROFILE-V1.md points at it; it must never drift from the parser
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/profile.v1/dumb-ap.toml");
+    let text = std::fs::read_to_string(&path).expect("examples/profile.v1/dumb-ap.toml");
+    let profile = parse(&text);
+    assert_eq!(profile.id, "dumb-ap");
+    assert_eq!(profile.model.as_deref(), Some("dlink-covr-x1860-a1"));
+    assert_eq!(profile.state.uci.len(), 2);
+    assert_eq!(
+        profile.state.uci_absent.sections,
+        ["wireless.default_radio0"]
+    );
+    assert!(profile.state.hooks.wifi);
+    // and it renders: an offline plan with a proof for every operation
+    let offline = compile(
+        &profile,
+        None,
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect("the example renders");
+    assert_eq!(
+        offline.plan.ops.is_empty(),
+        offline.plan.verification.is_empty()
+    );
+    assert!(offline.plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::Shell { command } if command == "wifi reload"
+    )));
+}

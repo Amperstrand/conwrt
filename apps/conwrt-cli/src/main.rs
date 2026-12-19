@@ -16,6 +16,10 @@
 //! - `conwrt maas flash …` / `conwrt maas vm …` — MAAS portable-lab
 //!   operations (#169): the verify→write→verify→inject disk pipeline and
 //!   the VM lifecycle (create/list/describe/destroy) over a region API.
+//! - `conwrt profile render|check|apply --profile FILE --model-id ID` — a
+//!   declared-state file (`profile.v1`, ADR-0006) against one device:
+//!   rendered offline, read back as a delta, or applied and read again
+//!   (exit 0 only when the second read shows no drift).
 
 use clap::{Parser, Subcommand, ValueEnum};
 use conwrt_core::mock::{MockProber, NamedScenario};
@@ -34,7 +38,10 @@ use conwrt_core::ssh::{HostKeyView, TrustMode, TrustStore};
 use conwrt_core::{DeviceState, Profile, confirm, diagnose, plan_profile};
 use conwrt_local_std::fingerprint::{board_matches, board_name_or_device, fingerprint};
 
+use desired::ProfileAction;
+
 mod analyze;
+mod desired;
 #[cfg(target_os = "linux")]
 mod recovery_flash;
 mod watch;
@@ -579,6 +586,15 @@ enum Command {
         /// CONWRT_SSH_PASSWORD as fallback).
         #[arg(long)]
         password: Option<String>,
+    },
+    /// A declared-state file (`profile.v1`, ADR-0006) against one device:
+    /// `render` it offline, `check` the device against it, or `apply` it.
+    /// `apply` sends nothing without --execute, and exits 0 only when a
+    /// second read of the device shows no drift. Host keys are strict
+    /// here: pin one (--trust-host-key) or have it stored.
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
     },
     Plan {
         #[command(flatten)]
@@ -1805,6 +1821,24 @@ fn main() -> ExitCode {
             scenario,
             dir,
         } => cmd_plan(profile_args, &model_id, ip, scenario, &dir),
+        Command::Profile { action } => {
+            let (action, target, execute) = action.split();
+            desired::cmd_profile(desired::ProfileFileArgs {
+                action,
+                execute,
+                file: target.profile,
+                model_id: target.model_id,
+                ip: target.ip,
+                port: target.port,
+                user: target.user,
+                key: target.key,
+                password: target.password,
+                trust_host_key: target.trust_host_key,
+                learn_host_key: target.learn_host_key,
+                relearn_host_key: target.relearn_host_key,
+                dir: target.dir,
+            })
+        }
     }
 }
 fn load_registry(dir: &Path) -> (conwrt_types::registry::ModelRegistry, PathBuf) {
@@ -2137,7 +2171,7 @@ fn cmd_fingerprint(
     );
     ExitCode::SUCCESS
 }
-fn store_forget(addr: &str) {
+pub(crate) fn store_forget(addr: &str) {
     use conwrt_core::ssh::TrustStore;
     // The relearn hatch is operator-visible by contract — a failed
     // forget must be visible too, not a silent no-op (Codex P1 on #207).
@@ -3882,7 +3916,7 @@ fn cmd_agent(command: AgentCommand) -> ExitCode {
 /// After a successful connection, persist a first-use host key so the
 /// trust ladder's changed-key refusal protects *later* invocations
 /// (TOFU with a throwaway store accepts any spoofed endpoint once).
-fn persist_new_host_key(
+pub(crate) fn persist_new_host_key(
     kh_path: &Path,
     addr: &str,
     key: &HostKeyView,

@@ -1,0 +1,38 @@
+# A `profile.v1` file: a 2.4 GHz access point on one radio. See
+# docs/PROFILE-V1.md. Values that start with `secret://` are references
+# resolved on the host at apply time — the value never enters this file.
+#
+#   conwrt profile render --profile examples/profile.v1/dumb-ap.toml \
+#       --model-id dlink-covr-x1860-a1
+#
+# The SSID and the key are placeholders: copy the file, make it yours.
+
+schema_version = "profile.v1"
+id = "dumb-ap"
+description = "one radio as a 2.4 GHz access point"
+model = "dlink-covr-x1860-a1"
+min_openwrt = "24.10"
+
+[uci."wireless.radio0"]
+section_type = "wifi-device"
+type = "mac80211"
+band = "2g"
+htmode = "HE20"
+channel = "11"
+disabled = "0"
+
+[uci."wireless.ap"]
+section_type = "wifi-iface"
+device = "radio0"
+network = "lan"
+mode = "ap"
+ssid = "example"
+encryption = "psk2"
+key = "secret://file/etc/conwrt/dumb-ap.psk"
+
+# the vendor's default network, whichever position it is at
+[uci_absent]
+sections = ["wireless.default_radio0"]
+
+[hooks]
+wifi = true

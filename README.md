@@ -45,6 +45,7 @@ Other entry points:
 | `python3 scripts/conwrt_tui.py` | Interactive discovery TUI (preview/dry-run by design) |
 | `conwrt flash --model-id ID --request-image` | Direct flash of a known model |
 | `conwrt asu-preview --model-id ID` | Offline: the ASU build `--request-image` would request — POST body, defaults script, cache key, first-boot steps; no network (docs/FAST-TEST-IMAGES.md) |
+| `conwrt profile render|check|apply --profile FILE --model-id ID` | A declared-state file (`profile.v1`) against one device: the plan offline, the difference on the wire, apply and read again (docs/PROFILE-V1.md) |
 
 Dark or just-flashed unit (the detection-and-recovery first moves, in order — see docs/DETECTION-RECOVERY-TOOLING.md):
 
@@ -470,6 +471,18 @@ python3 scripts/router-fingerprint.py --ip 192.168.1.1 --output fingerprint.json
 | `--serial SPEC` | Optional serial boot-milestone monitor: `tcp://HOST:PORT[,baud]` (serial bridge, baud ignored) or `/dev/path[,baud]` — milestones detected from the serial stream alongside pcap; serial wins conflicts |
 | `--transport ssh\|ubus` | Transport for `configure` command: SSH shell or ubus HTTP |
 | `--version` | Print version and exit |
+
+### Apply a declared-state profile
+
+```bash
+# the difference between the device and the file — changes nothing
+conwrt profile check --profile my-ap.toml --model-id ID --ip 192.168.1.1 --trust-host-key SHA256:…
+# apply it, then read the device again: exit 0 only when nothing is left to do
+conwrt profile apply --profile my-ap.toml --model-id ID --ip 192.168.1.1 --trust-host-key SHA256:… --execute
+```
+
+What a `profile.v1` file can declare, what is refused before anything is
+sent, and the exit codes: [docs/PROFILE-V1.md](docs/PROFILE-V1.md).
 
 ### Root password after a flash (2026-12-06)
 

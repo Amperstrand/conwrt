@@ -780,6 +780,7 @@ dependencies = [
  "conwrt-local-std",
  "conwrt-maas",
  "conwrt-probe-core",
+ "conwrt-profiles",
  "conwrt-protocols",
  "conwrt-serial",
  "conwrt-types",
