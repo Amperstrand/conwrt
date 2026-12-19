@@ -24,6 +24,7 @@ mod dlink_fake;
 pub mod execute;
 pub mod fingerprint;
 pub mod maas;
+pub mod profile;
 pub mod specimen;
 pub mod ssh;
 pub mod trust;

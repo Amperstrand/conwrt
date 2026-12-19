@@ -839,6 +839,7 @@ dependencies = [
  "conwrt-core",
  "conwrt-executor",
  "conwrt-maas",
+ "conwrt-profiles",
  "conwrt-types",
  "httparse",
  "httpmock",

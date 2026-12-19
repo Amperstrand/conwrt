@@ -11,6 +11,7 @@ repository.workspace = true
 conwrt-core = { path = "../../crates/conwrt-core" }
 conwrt-executor = { path = "../../crates/conwrt-executor" }
 conwrt-maas = { path = "../../crates/conwrt-maas" }
+conwrt-profiles = { path = "../../crates/conwrt-profiles" }
 conwrt-types = { path = "../../crates/conwrt-types" }
 httparse = "1"
 nix = { version = "0.29", features = ["fs"] }
@@ -23,6 +24,7 @@ thiserror = "2"
 tokio = { workspace = true }
 
 [dev-dependencies]
+conwrt-profiles = { path = "../../crates/conwrt-profiles", features = ["toml"] }
 httpmock = "0.7"
 rand = "0.10"
 serde_json = { workspace = true }

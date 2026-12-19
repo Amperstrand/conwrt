@@ -149,6 +149,13 @@ impl Compiled {
         self.plan.ops.is_empty()
     }
 
+    /// Every resolved secret value. For redacting a transcript that might
+    /// echo a command line; nothing else needs the values outside this
+    /// module.
+    pub fn secret_values(&self) -> impl Iterator<Item = &str> {
+        self.resolved.values().map(Secret::expose)
+    }
+
     /// The plan the executor may run: the redacted plan with every secret
     /// reference replaced by its value and every digest placeholder by its
     /// digest. References that did not resolve stay as placeholders —

@@ -32,7 +32,7 @@ use conwrt_core::plan::{
 };
 use conwrt_core::ssh::{HostKeyView, TrustMode, TrustStore};
 use conwrt_core::{DeviceState, Profile, confirm, diagnose, plan_profile};
-use conwrt_local_std::fingerprint::fingerprint;
+use conwrt_local_std::fingerprint::{board_matches, board_name_or_device, fingerprint};
 
 mod analyze;
 #[cfg(target_os = "linux")]
@@ -3904,33 +3904,6 @@ fn persist_new_host_key(
         key.fingerprint,
         kh_path.display()
     );
-}
-
-/// The modeled board name: `/tmp/sysinfo/board_name` reports the
-/// `openwrt.board_name` value (e.g. `AAOB`), NOT the image/DTS `device`
-/// id — older models without a modeled board name fall back to `device`.
-fn board_name_or_device(model: &conwrt_types::DeviceModel) -> &str {
-    model
-        .openwrt
-        .board_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|b| !b.is_empty())
-        .unwrap_or(&model.openwrt.device)
-}
-
-/// Live board_name acceptance: the modeled `board_name` when present,
-/// with the DTS `device` id accepted as an alias (some builds report
-/// the DTS name where board.json uses a short board id).
-fn board_matches(model: &conwrt_types::DeviceModel, board: &str) -> bool {
-    let modeled = board_name_or_device(model);
-    board == modeled
-        || board == model.openwrt.device
-        || model
-            .openwrt
-            .board_names
-            .as_deref()
-            .is_some_and(|names| names.iter().any(|name| name == board))
 }
 
 // ---------------------------------------------------------------------------
