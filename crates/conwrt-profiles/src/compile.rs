@@ -736,6 +736,7 @@ fn compile_uci(
             (None, _) => {
                 out.declared += usize::from(section.section_type.is_some()) + section.options.len();
                 let (ops, checks) = full_section(section, None, true, out);
+                let declares_something = !ops.is_empty();
                 out.change(
                     target,
                     DriftKind::Unverified,
@@ -743,7 +744,12 @@ fn compile_uci(
                     ops,
                     checks,
                 );
-                out.touch(&section.config);
+                // a section that declares no type and no option only
+                // asserts that it exists: nothing to write, so nothing
+                // to commit (an empty commit would be an op without a proof)
+                if declares_something {
+                    out.touch(&section.config);
+                }
             }
             (Some(_), None) => {
                 let Some(section_type) = &section.section_type else {

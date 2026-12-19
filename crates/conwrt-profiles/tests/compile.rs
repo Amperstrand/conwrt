@@ -1729,3 +1729,70 @@ fn the_host_store_is_wired_for_cli_use() {
         ))
     );
 }
+
+#[test]
+fn a_section_that_only_asserts_it_exists_plans_nothing() {
+    // found by the CLI's own tests (2026-12-19): an empty table touched
+    // its config offline, and the render planned a commit with no proof
+    let profile = parse(
+        r#"
+schema_version = "profile.v1"
+id = "exists"
+description = "d"
+
+[uci."wireless.radio1"]
+"#,
+    );
+    let offline = compile(
+        &profile,
+        None,
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect("renders");
+    assert!(offline.plan.ops.is_empty());
+    assert!(offline.plan.verification.is_empty());
+    assert_eq!(offline.declared, 0);
+    assert_eq!(
+        offline.drift,
+        vec![DriftItem {
+            target: "wireless.radio1".into(),
+            kind: DriftKind::Unverified,
+            detail: "0 declared option(s), not compared".into(),
+        }]
+    );
+
+    // present on the device: nothing to do, nothing declared
+    let present = LiveState::parse(
+        "@conwrt begin\n@uci\n@config wireless\npackage wireless\n\nconfig wifi-device 'radio1'\n\x20option type 'mac80211'\n@conwrt end\n",
+    );
+    let live = compile(
+        &profile,
+        Some(&present),
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect("compiles");
+    assert!(live.in_sync(), "{:?}", live.drift);
+    assert!(live.drift.is_empty(), "{:?}", live.drift);
+    assert_eq!(live.declared, 0);
+
+    // absent on the device: the assertion fails, loudly
+    let absent =
+        LiveState::parse("@conwrt begin\n@uci\n@config wireless\npackage wireless\n@conwrt end\n");
+    let error = compile(
+        &profile,
+        Some(&absent),
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect_err("the section is not there");
+    assert!(
+        matches!(error, CompileError::Conflict(ref why) if why.contains("wireless.radio1 does not exist")),
+        "{error}"
+    );
+}
+
