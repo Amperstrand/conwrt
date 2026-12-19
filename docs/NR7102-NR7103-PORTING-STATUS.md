@@ -1,6 +1,6 @@
 # NR7102 / NR7103 OpenWrt porting — campaign status, roadmap, and the safety/backup method
 
-Status snapshot: **2026-12-18** (checked with `date -u`). This is the public, species-level
+Status snapshot: **2026-12-19** (checked with `date -u`). This is the public, species-level
 status surface; the live record (coordinator state, decision log, evidence, per-stage
 reports) lives in the private bench repository. Pattern background:
 `docs/DEVICE-ONBOARDING-PLAYBOOK.md` (the same campaign's distilled patterns, P1–P13).
@@ -10,6 +10,8 @@ promoted example of that final step.
 ---
 
 ## 1. Where each port stands
+
+*Updated 2026-12-19: §7 carries the S4-0 freeze outcome and the approved reset-hypothesis experiments (NR7102), and the native-RAM feasibility with its QEMU rehearsal (NR7103); the table below is the 2026-12-18 picture.*
 
 | Device | Demonstrated so far | State today | Next milestone |
 |---|---|---|---|
@@ -193,3 +195,64 @@ owner-gated, ai-legion urgent at 99% (vm-05 + vm-07); and the cross-device reuse
 per-family generalization ledger — the "same-board sibling" assumption refuted, family facts to
 enter new profiles as hypothesis only (vm-06). The A–H deliverable map of the owner's brief §10
 is complete.
+
+## 7. 2026-12-19 — the freeze, the reset-hypothesis experiments, and the NR7103 native-RAM route
+
+**NR7102 — the S4-0 freeze (2026-12-19, 01:04 UTC, one attempt).** The launch was template-perfect: the dry
+run's hard gate green, the live transcript matching the checker of record to the last line before the drop
+(the park in 10 ms; the wire ended after the other three VPEs were parked). **The stock did not come back by
+itself.** The unit was recovered by the runbook's last rung — one PoE cycle — and closed clean. So the first
+RAM boot of an OpenWrt kernel on this unit ended in a freeze, and the earlier revision-12 return, read at the
+time as "the hardware watchdog expired and reset", is **no longer a proven warm exit**.
+
+**What the analysis changed.** Re-reading the kernel's reset path against the freeze produced a different
+attribution: that return was most likely a *panic reset* — on this SoC the kernel's `panic()` path is a single
+store to the reset-control register — rather than the watchdog expiring. The hypothesis had never been
+tested directly. The decision package the owner approved on 2026-12-19 is therefore **two one-attempt
+experiments inside the same S4-0 envelope**, each behind its own adversarial review and GO row:
+
+1. **The deliberate-panic probe** — an image whose kernel panics deliberately at the first checkpoint, so
+   that the reset path is exercised on purpose. The reading is the clock: a return before any watchdog
+   window means the register resets; a return inside the watchdog band is inconclusive (pre-registered, not
+   interpreted); no return is the freeze again, with the PoE rung as exercised.
+2. **The sub-threshold probe** — a one-instruction fork of the launcher's trampoline (launcher revision 16)
+   that loads the watchdog below its threshold for the first time, at a longer interval than the stock
+   firmware's own prepared arm. Its review states the caveat plainly: whether the window is truly
+   sub-threshold depends on a bus clock that has never been read on the unit.
+
+**What the review chain caught — the most useful result of the day.** The first panic-probe image was
+returned **NO-GO**: its command-line token never parsed, because the kernel's number parser read past the
+space into the next token and returned an error. The deliberate panic would never have fired, and the
+session would have re-run the freeze and been read as a refuted hypothesis. The reviewer proved it three
+independent ways by executing the image's own code; nothing had touched the unit. The rework added a parse
+helper and a new build gate that *executes* the parse on the linked command line, with a negative control
+that fails on the defective image; the re-review returned GO-CONDITIONAL, its conditions on the launch text
+and the record. The lesson is now a lane rule: **no candidate reaches a reviewer before its own gates —
+including one that executes the new code on the built bytes, with negative controls — have been run.**
+
+Launcher revision 16 was built, reviewed (GO-CONDITIONAL) and conditioned in parallel; it is not installed.
+The deliberate-panic session was dispatched on 2026-12-19; its result is recorded in the private decision
+log and will be summarized here in the next update.
+
+**NR7103 — the native-RAM route, rehearsed.** The feasibility study closed the clean paths one by one from
+banked bytes: the stock kernel has `CONFIG_KEXEC` unset and it cannot be supplied as a module; the
+NR7102-style userspace launcher has no write primitive on arm64; the BootROM download window sits behind a
+forbidden persistent boot-selection change; the chroot cannot hand over without kexec. The one genuinely
+non-persistent route is **a kexec-class handover implemented as an unsigned kernel module** — the vendor
+kernel accepts unsigned, version-matched modules. Its **QEMU dress rehearsal passed** on a stock-class 4.19
+kernel: the module loads without a signature, resolves the unexported reset symbols by name at run time
+under KASLR, parks the other CPUs, turns the MMU off through its own trampoline, and jumps into the OpenWrt
+6.6 kernel, which boots to a root shell with SSH listening. The rehearsal caught four real module bugs
+offline. It has **not** run on hardware. The design review — the lane's decode-before-probe gate: the load
+path, the handover sequence against the kernel's own kexec code, the failure model, and the
+persistent-state question — is the next step; any device session needs the owner's explicit go, and a
+permanent install is outside the current directive.
+
+**How far a permanent install is — stated plainly.** Neither OpenWrt has run to a working system on its
+hardware yet. The NR7102's bootloader falls back only on an *invalid* image (a valid image that hangs early
+is unrecoverable without a serial console whose pads are not yet located); the NR7103's
+three-failed-starts slot switch is decoded but has never been observed live. A ranked list of what most
+reduces the brick risk on these two devices — a proven second door first; verified backups with a restore
+drill; a full RAM boot with a management door before any image sits in a bootable slot; staging only into
+the non-booting slot; a counted trial boot; a hang that must cause a reset; a read-back after every write
+— is banked beside this report in the bench repository.
