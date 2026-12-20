@@ -461,7 +461,7 @@ pub struct Fingerprint {
 /// A bootloader family: what its receivers can and cannot do.
 ///
 /// Sources for capability claims are listed per family; the database lives
-/// in `models/fingerprints.json`.
+/// in `crates/conwrt-zycast/profiles/fingerprints.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BootloaderFamily {
@@ -472,6 +472,11 @@ pub struct BootloaderFamily {
     pub description: String,
     /// Known observed banner/version strings of this family.
     pub fingerprints: Vec<Fingerprint>,
+    /// Identify this family only when EVERY fingerprint string occurs in the
+    /// dump. For layout patterns ("BL2", "FIP"): three bytes mean nothing on
+    /// their own and occur by chance in any compressed image.
+    #[serde(default)]
+    pub match_all: bool,
     /// Whether the multicast (zycast) receiver is present in this family.
     pub multicast_receiver: bool,
     /// Whether received images are verified against a digital signature
@@ -483,7 +488,7 @@ pub struct BootloaderFamily {
     pub notes: String,
 }
 
-/// The fingerprint database, `models/fingerprints.json`.
+/// The fingerprint database, `crates/conwrt-zycast/profiles/fingerprints.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FingerprintDb {
@@ -493,18 +498,27 @@ pub struct FingerprintDb {
 
 impl FingerprintDb {
     /// Find the first family whose fingerprint strings occur in `dump`.
-    /// Returns the family and the matched string.
+    /// A family matches when one of its strings occurs, or all of them when
+    /// it is a layout pattern (`match_all`). Returns the family and the
+    /// matched string.
     pub fn identify(&self, dump: &[u8]) -> Option<(&BootloaderFamily, &str)> {
         // Cheap substring search without requiring the data to be valid UTF-8.
-        for fam in &self.families {
-            for fp in &fam.fingerprints {
-                let needle = fp.string.as_bytes();
-                if !needle.is_empty() && dump.windows(needle.len()).any(|w| w == needle) {
-                    return Some((fam, fp.string.as_str()));
-                }
+        let occurs = |string: &str| {
+            let needle = string.as_bytes();
+            !needle.is_empty() && dump.windows(needle.len()).any(|w| w == needle)
+        };
+        self.families.iter().find_map(|fam| {
+            let hits: Vec<&Fingerprint> = fam
+                .fingerprints
+                .iter()
+                .filter(|fp| occurs(&fp.string))
+                .collect();
+            let first = hits.first()?;
+            if fam.match_all && hits.len() != fam.fingerprints.len() {
+                return None;
             }
-        }
-        None
+            Some((fam, first.string.as_str()))
+        })
     }
 
     /// Look up a family by id.
