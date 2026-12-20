@@ -2,14 +2,14 @@
   "id": "zyxel-ex5700-telenor",
   "lan_subnet": "10.13.237.0/24",
   "vendor": "Zyxel",
-  "description": "EX5700 (Telenor) — MediaTek MT7986B, WiFi 6 tri-band",
+  "description": "EX5700 (Telenor) — MediaTek MT7986, WiFi 6E tri-band (2.4 + 5 + 6 GHz)",
   "openwrt": {
     "target": "mediatek/filogic",
     "device": "zyxel,ex5700-telenor",
     "default_ip": "192.168.1.1",
     "profile": "zyxel_ex5700-telenor",
     "version": "25",
-    "release": "24.10.2"
+    "release": "25.12.6"
   },
   "hardware": {
     "soc": "MT7986B (Filogic 830) quad-core Cortex-A53",
