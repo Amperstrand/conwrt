@@ -365,9 +365,12 @@ pub fn run_cycle(
     };
 
     // 3. a still-armed deadman from an earlier apply means a pending
-    // rollback: re-applying would cancel it and snapshot the modified
-    // state — wait for the window instead
-    if payload.deadman && deadman_is_armed() {
+    // rollback: applying ANYTHING now races the revert — a non-deadman
+    // payload that touches a snapshotted config could pass its checks
+    // and be persisted, only for the outstanding rollback to overwrite
+    // it (the device would sit divergent from its recorded state).
+    // Wait for the window to fire or be cancelled first.
+    if deadman_is_armed() {
         return Ok(Outcome::RollbackPending {
             epoch: payload.epoch,
         });

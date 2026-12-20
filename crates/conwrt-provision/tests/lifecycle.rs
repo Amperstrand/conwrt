@@ -509,10 +509,17 @@ fn the_deadman_protocol_end_to_end_fails_closed() {
         "the severed-path epoch did not advance"
     );
 
-    // 3. a still-armed window blocks the NEXT apply (re-arming would
-    // cancel the pending rollback and snapshot the modified state)
+    // 3. a still-armed window blocks the NEXT apply — deadman or NOT:
+    // even a plain payload racing the revert could pass checks and be
+    // persisted, then overwritten by the rollback (divergent state)
     let mut transport = HttpTransport::new(fixture.bound);
     seal_to_store(&fixture.store, &arming(3, "deadman-3"));
+    assert_eq!(
+        run_cycle(&agent, &state_path, &mut transport).unwrap(),
+        Outcome::RollbackPending { epoch: 3 }
+    );
+    // and the same refusal for a NON-deadman payload
+    seal_to_store(&fixture.store, &payload(3, "plain-3", uci));
     assert_eq!(
         run_cycle(&agent, &state_path, &mut transport).unwrap(),
         Outcome::RollbackPending { epoch: 3 }
