@@ -1,0 +1,128 @@
+# A `profile.v1` file: a WiFi **repeater/extender** — one box bridged into
+# the house LAN over a WDS (4-address) link on a dedicated backhaul radio,
+# rebroadcasting the house SSIDs on the client radios. Field-proven shape
+# (2026-12-20, EX5700 pair: gangap + gangap-ext, OpenWrt 25.12.6).
+# See docs/PROFILE-V1.md and docs/REPEATER-BACKHAUL.md.
+#
+#   conwrt profile render --profile examples/profile.v1/wds-repeater.toml \
+#       --model-id zyxel-ex5700-telenor
+#
+# Placeholders to make yours: ssid/key values, channels, the mgmt-door IP,
+# the backhaul SSID. The keys are `secret://` references — never values.
+#
+# What this shape encodes (each line field-proven):
+#   - br-lan keeps only lan2..4; lan1 becomes an isolated management door
+#     (static 192.168.1.1/24) that works even when the backhaul is down.
+#   - network.lan is a DHCP client ON THE BRIDGE: the repeater gets its
+#     house address through the backhaul, like any other client.
+#   - dnsmasq is bound to lo and DHCP/RA/DHCPv6 are off: a bridge is never
+#     a DHCP/RA authority (the rogue-DHCP rule; a fresh OpenWrt is armed).
+#   - radio1 (6 GHz here) is the backhaul STA: `wds = "1"` + `sae`.
+#     6 GHz allows ONLY SAE (or OWE) — psk2 is not permitted on that band.
+#   - w2/w5 rebroadcast the house SSIDs with the same keys, on channels
+#     offset from the main AP (roaming clients, less co-channel noise).
+#   - `uci_absent.options` removes network.lan.ipaddr/ip6assign (the
+#     default static remnants) and any radio-level `disabled`.
+#
+# The AP side of the pair is examples/profile.v1/wds-backhaul-ap.toml.
+
+schema_version = "profile.v1"
+id = "wds-repeater"
+description = "repeater: WDS 6 GHz backhaul STA + rebroadcast APs + lan1 mgmt door"
+model = "zyxel-ex5700-telenor"
+min_openwrt = "24.10"
+
+[uci."system.@system[0]"]
+hostname = "repeater"
+
+# --- the bridge: lan2..4 only (lan1 leaves it, see network.mgmt) -------
+# (positional sections: matched by position, never created)
+[uci."network.@device[0]"]
+name = "br-lan"
+type = "bridge"
+ports = ["lan2", "lan3", "lan4"]
+
+# the bridge itself is a DHCP client in the house network (via the air)
+[uci."network.lan"]
+device = "br-lan"
+proto = "dhcp"
+
+# --- the wired management door: lan1, isolated, static -----------------
+[uci."network.mgmt"]
+section_type = "interface"
+device = "lan1"
+proto = "static"
+ipaddr = "192.168.1.1/24"
+
+# ssh to the mgmt door must be accepted (default lan zone, positional)
+[uci."firewall.@zone[0]"]
+network = ["lan", "mgmt"]
+
+# --- a bridge is never a DHCP/RA authority -----------------------------
+[uci."dhcp.lan"]
+ignore = "1"
+ra = "disabled"
+dhcpv6 = "disabled"
+
+[uci."dhcp.@dnsmasq[0]"]
+interface = "lo"
+
+# --- radios: 2.4 + 5 rebroadcast, 6 is the backhaul STA ----------------
+[uci."wireless.radio0"]
+band = "2g"
+htmode = "HE20"
+channel = "11"
+country = "NO"
+
+[uci."wireless.radio1"]
+band = "6g"
+htmode = "HE80"
+channel = "auto"
+country = "NO"
+
+[uci."wireless.radio2"]
+band = "5g"
+htmode = "HE80"
+channel = "100"
+country = "NO"
+
+[uci."wireless.w2"]
+section_type = "wifi-iface"
+device = "radio0"
+mode = "ap"
+ssid = "home-2"
+encryption = "psk2"
+key = "secret://file/etc/conwrt/home.psk"
+network = "lan"
+
+[uci."wireless.w5"]
+section_type = "wifi-iface"
+device = "radio2"
+mode = "ap"
+ssid = "home-5"
+encryption = "psk2"
+key = "secret://file/etc/conwrt/home.psk"
+network = "lan"
+
+# the backhaul: WDS station on the dedicated radio, bridged into br-lan
+[uci."wireless.backhaul"]
+section_type = "wifi-iface"
+device = "radio1"
+mode = "sta"
+ssid = "home-backhaul"
+encryption = "sae"
+key = "secret://file/etc/conwrt/backhaul.psk"
+wds = "1"
+network = "lan"
+
+[uci_absent]
+sections = ["wireless.default_radio0", "wireless.default_radio1", "wireless.default_radio2"]
+options = [
+  "network.lan.ipaddr",
+  "network.lan.ip6assign",
+  "wireless.radio1.disabled",
+]
+
+[hooks]
+wifi = true
+services = ["network"]

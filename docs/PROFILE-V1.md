@@ -5,6 +5,13 @@ sections and options, services — and `conwrt profile` reconciles one
 device with it: read the device, print the difference, apply only that,
 prove it by reading again (ADR-0006).
 
+Beyond the single-radio `examples/profile.v1/dumb-ap.toml`, two composed
+examples build a **WDS repeater pair** (a backhaul link on a dedicated
+radio, the house SSIDs rebroadcast, an isolated lan1 mgmt door):
+`examples/profile.v1/wds-repeater.toml` +
+`examples/profile.v1/wds-backhaul-ap.toml`, with the pairing discipline
+and the hardware findings in `docs/REPEATER-BACKHAUL.md`.
+
 ```
 conwrt profile render --profile ap.toml --model-id <id>            # offline: the plan
 conwrt profile check  --profile ap.toml --model-id <id> --ip <ip>  # the difference

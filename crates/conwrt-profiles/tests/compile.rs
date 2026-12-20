@@ -1829,3 +1829,120 @@ fn the_shipped_example_is_a_valid_profile() {
         PlanOp::Shell { command } if command == "wifi reload"
     )));
 }
+
+#[test]
+fn the_shipped_wds_examples_are_valid_profiles() {
+    // docs/REPEATER-BACKHAUL.md points at both; they must never drift
+    // from the parser or the compiler. Field-proven shape: 2026-12-20,
+    // EX5700 pair, OpenWrt 25.12.6 (gangap + gangap-ext).
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/profile.v1");
+
+    let repeater_text =
+        std::fs::read_to_string(root.join("wds-repeater.toml")).expect("wds-repeater.toml");
+    let repeater = parse(&repeater_text);
+    assert_eq!(repeater.id, "wds-repeater");
+    assert_eq!(repeater.model.as_deref(), Some("zyxel-ex5700-telenor"));
+    assert_eq!(repeater.state.uci.len(), 13);
+    assert_eq!(
+        repeater.state.uci_absent.sections,
+        [
+            "wireless.default_radio0",
+            "wireless.default_radio1",
+            "wireless.default_radio2"
+        ]
+    );
+    assert_eq!(
+        repeater.state.uci_absent.options,
+        [
+            "network.lan.ipaddr",
+            "network.lan.ip6assign",
+            "wireless.radio1.disabled"
+        ]
+    );
+    assert!(repeater.state.hooks.wifi);
+    assert_eq!(repeater.state.hooks.services, ["network"]);
+
+    let offline = compile(
+        &repeater,
+        None,
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect("the repeater example renders");
+    assert_eq!(
+        offline.plan.ops.is_empty(),
+        offline.plan.verification.is_empty()
+    );
+    // the WDS flag rides the backhaul STA section
+    assert!(offline.plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::SetUciSection { section, options, .. }
+            if section == "backhaul"
+                && options.contains(&("wds".to_string(), UciValue::Literal("1".to_string())))
+                && options.contains(&("mode".to_string(), UciValue::Literal("sta".to_string())))
+    )));
+    // the bridge ports are a proper uci list: delete first, then append
+    let ports: Vec<&str> = offline
+        .plan
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            PlanOp::UciAddList { section, option, value, .. }
+                if section == "@device[0]" && option == "ports" =>
+            {
+                Some(value.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ports, ["lan2", "lan3", "lan4"]);
+    // the isolated lan1 mgmt door
+    assert!(offline.plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::SetUciSection { section, options, .. }
+            if section == "mgmt"
+                && options.contains(&("ipaddr".to_string(), UciValue::Literal("192.168.1.1/24".to_string())))
+                && options.contains(&("device".to_string(), UciValue::Literal("lan1".to_string())))
+    )));
+    // the rogue-DHCP disarm (a bridge is never a DHCP/RA authority)
+    assert!(offline.plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::SetUciOptions { config, section, options, .. }
+            if config == "dhcp" && section == "lan"
+                && options.contains(&("ignore".to_string(), UciValue::Literal("1".to_string())))
+    )));
+    assert!(offline.plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::SetUciOptions { config, section, options, .. }
+            if config == "dhcp" && section == "@dnsmasq[0]"
+                && options.contains(&("interface".to_string(), UciValue::Literal("lo".to_string())))
+    )));
+
+    let ap_text = std::fs::read_to_string(root.join("wds-backhaul-ap.toml"))
+        .expect("wds-backhaul-ap.toml");
+    let ap = parse(&ap_text);
+    assert_eq!(ap.id, "wds-backhaul-ap");
+    assert_eq!(ap.state.uci.len(), 2);
+    assert_eq!(
+        ap.state.uci_absent.options,
+        ["wireless.radio1.disabled"]
+    );
+    let offline_ap = compile(&ap, None, &DeviceState::OpenWrt, &model("25.12.6", &[]), None)
+        .expect("the backhaul-ap example renders");
+    assert!(offline_ap.plan.ops.iter().any(|op| matches!(
+        op,
+        PlanOp::SetUciSection { section, options, .. }
+            if section == "backhaul"
+                && options.contains(&("wds".to_string(), UciValue::Literal("1".to_string())))
+                && options.contains(&("mode".to_string(), UciValue::Literal("ap".to_string())))
+                && options.contains(&("encryption".to_string(), UciValue::Literal("sae".to_string())))
+    )));
+    // the fragment arms the radio: the disabled flag must go
+    assert!(offline_ap
+        .plan
+        .ops
+        .iter()
+        .any(|op| matches!(op, PlanOp::UciDeleteOption { option, .. } if option == "disabled")));
+}
