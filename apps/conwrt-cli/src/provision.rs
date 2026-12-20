@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use conwrt_core::DeviceState;
-use conwrt_core::plan::render_shell;
+use conwrt_core::plan::{deadman_window_secs, render_apply_script_windowed};
 use conwrt_profiles::{carries_placeholders, compile, parse_profile};
 use conwrt_provision::agent::now_unix;
 use conwrt_provision::envelope::{Envelope, Payload};
@@ -85,6 +85,12 @@ pub struct EnvelopeArgs {
     /// The store directory; the envelope lands in `envelopes/<mac12>.json`.
     #[arg(long)]
     out: PathBuf,
+    /// The deadman window (seconds) baked into a network-restarting
+    /// payload's revert timer; the device reverts at expiry unless the
+    /// agent cancels after verification (default: the
+    /// CONWRT_DEADMAN_WINDOW env, else 300).
+    #[arg(long)]
+    deadman_window: Option<u64>,
 }
 
 /// Dispatch one action.
@@ -202,11 +208,19 @@ fn build(args: EnvelopeArgs) -> ExitCode {
         }
     };
 
+    // the guarded lifecycle, the SAME script the SSH executor would
+    // run: staged-uci revert before mutation, and — when the plan
+    // restarts networking — the deadman arm. The agent cancels after
+    // verification; a severed channel leaves the deadman armed and the
+    // device reverts at window expiry instead of staying wedged.
+    let window = args.deadman_window.unwrap_or_else(deadman_window_secs);
+    let deadman = plan.restarts_network();
     let payload = Payload {
         profile_id: compiled.profile_id.clone(),
         model_id: model.id.clone(),
         epoch,
-        script: render_shell(&plan),
+        script: render_apply_script_windowed(&plan, window),
+        deadman,
         checks: plan
             .verification
             .iter()
@@ -230,12 +244,17 @@ fn build(args: EnvelopeArgs) -> ExitCode {
     }
     let pub_hex = fleet_public_hex(&seed);
     println!(
-        "sealed epoch {epoch} for {mac12} into {} ({} checks) — fleet pub {pub_hex}",
+        "sealed epoch {epoch} for {mac12} into {} ({} checks{}) — fleet pub {pub_hex}",
         args.out
             .join("envelopes")
             .join(format!("{mac12}.json"))
             .display(),
-        payload.checks.len()
+        payload.checks.len(),
+        if deadman {
+            format!(", deadman armed: {window}s revert window")
+        } else {
+            String::new()
+        }
     );
     ExitCode::SUCCESS
 }

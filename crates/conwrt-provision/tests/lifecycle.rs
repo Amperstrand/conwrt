@@ -11,7 +11,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use conwrt_provision::agent::{
-    AgentState, HttpTransport, Outcome, Transport, load_agent, load_state, run_cycle,
+    Ack, AgentState, CycleError, HttpTransport, Outcome, Transport, TransportError, load_agent,
+    load_state, run_cycle,
 };
 use conwrt_provision::envelope::{Envelope, EnvelopeError, Payload, PayloadCheck};
 use conwrt_provision::keys::{device_key, fleet_signing_key};
@@ -92,6 +93,7 @@ fn payload(epoch: u64, ssid: &str, uci: &str) -> Payload {
         script: format!(
             "#!/bin/sh\nset -e\n{uci} set wireless.ap.ssid='{ssid}'\n{uci} commit wireless\n"
         ),
+        deadman: false,
         checks: vec![PayloadCheck {
             description: "wireless.ap.ssid is set".into(),
             command: format!("test \"$({uci} -q get 'wireless.ap.ssid')\" = '{ssid}' && echo ok"),
@@ -273,15 +275,16 @@ fn an_unknown_device_gets_a_404_and_a_failing_check_fails_loudly() {
             failed: vec!["wireless.ap.ssid is set".into()]
         }
     );
-    assert!(
-        !state_path.exists(),
+    assert_eq!(
+        load_state(&state_path).unwrap().applied_epoch,
+        0,
         "a failed check does not advance the applied epoch"
     );
     let ack = fixture.store.get_ack(MAC).expect("the failure ack landed");
     assert!(!ack.checks[0].pass);
 
     // and the state file parse of an absent file is fresh state
-    assert_eq!(load_state(&state_path).applied_epoch, 0);
+    assert_eq!(load_state(&state_path).unwrap().applied_epoch, 0);
 }
 
 /// The serving host never needs keys: serving works with an empty store
@@ -338,4 +341,190 @@ fn the_server_answers_routes_the_agent_relies_on() {
         .unwrap();
     let _ = raw.read_to_end(&mut response);
     assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 404"));
+}
+
+/// A transport whose ack POST fails once: the applied epoch is recorded
+/// with a PENDING ack, and the NEXT cycle delivers it without re-running
+/// the payload (the eventual-consistency of the ledger).
+#[test]
+fn a_failed_ack_is_retied_next_cycle_without_rerunning_the_payload() {
+    struct FlakyAck<T: Transport> {
+        inner: T,
+        fail_ack: std::cell::Cell<bool>,
+        acks: std::cell::RefCell<Vec<u64>>,
+    }
+    impl<T: Transport> Transport for FlakyAck<T> {
+        fn fetch_envelope(&mut self, mac12: &str) -> Result<Vec<u8>, TransportError> {
+            self.inner.fetch_envelope(mac12)
+        }
+        fn send_ack(&mut self, mac12: &str, ack: &Ack) -> Result<(), TransportError> {
+            if self.fail_ack.get() {
+                self.fail_ack.set(false);
+                return Err(TransportError::Io("the ack POST died".into()));
+            }
+            self.acks.borrow_mut().push(ack.epoch);
+            self.inner.send_ack(mac12, ack)
+        }
+    }
+
+    let fixture = Fixture::new("pending-ack");
+    let device = fixture.device_root();
+    let uci_state = device.join("uci-state");
+    fs::write(&uci_state, b"").unwrap();
+    let stub = write_stub_uci(&device, &uci_state);
+    let uci = stub.to_str().expect("utf8");
+    pin_agent(&device);
+    let agent = load_agent(
+        MAC,
+        &device.join("device.key"),
+        &device.join("fleet.pub"),
+        &device,
+    )
+    .expect("agent config");
+    let state_path = device.join("provision.json");
+
+    seal_to_store(&fixture.store, &payload(1, "pending-1", uci));
+    let mut transport = FlakyAck {
+        inner: HttpTransport::new(fixture.bound),
+        fail_ack: std::cell::Cell::new(true),
+        acks: std::cell::RefCell::new(Vec::new()),
+    };
+
+    // cycle 1: applies and verifies; the ack POST dies
+    assert_eq!(
+        run_cycle(&agent, &state_path, &mut transport).unwrap(),
+        Outcome::Applied {
+            epoch: 1,
+            checks_passed: 1
+        }
+    );
+    let state = load_state(&state_path).unwrap();
+    assert_eq!(state.applied_epoch, 1, "the epoch is recorded");
+    assert!(
+        state.pending_ack.is_some(),
+        "the undelivered ack is retained"
+    );
+    assert!(fixture.store.get_ack(MAC).is_none(), "nothing landed yet");
+
+    // cycle 2: the pending ack is delivered FIRST (the outcome says
+    // so), the same epoch is not re-applied, and the payload never
+    // re-runs
+    let applied_before = fs::read_to_string(&uci_state).unwrap();
+    assert_eq!(
+        run_cycle(&agent, &state_path, &mut transport).unwrap(),
+        Outcome::AckRecovered { epoch: 1 }
+    );
+    assert_eq!(
+        fs::read_to_string(&uci_state).unwrap(),
+        applied_before,
+        "the payload did not re-run"
+    );
+    let state = load_state(&state_path).unwrap();
+    assert!(state.pending_ack.is_none(), "the pending ack cleared");
+    let ack = fixture.store.get_ack(MAC).expect("the ack finally landed");
+    assert_eq!(ack.epoch, 1);
+    assert_eq!(*transport.acks.borrow(), vec![1]);
+}
+
+/// A deadman-armed payload only completes when the cancel handshake is
+/// CONFIRMED by the device. The test arms the real /tmp/conwrt-deadman
+/// layout by hand (one test owns the global path at a time).
+#[test]
+fn a_deadman_armed_payload_completes_only_on_a_confirmed_cancel() {
+    let guard = std::fs::create_dir_all("/tmp/conwrt-deadman/current");
+    assert!(guard.is_ok(), "arm the layout");
+    fs::write("/tmp/conwrt-deadman/current/armed", b"").unwrap();
+    let cancel = "/tmp/conwrt-deadman/current/cancel";
+
+    let fixture = Fixture::new("deadman");
+    let device = fixture.device_root();
+    let uci_state = device.join("uci-state");
+    fs::write(&uci_state, b"").unwrap();
+    let stub = write_stub_uci(&device, &uci_state);
+    let uci = stub.to_str().expect("utf8");
+    pin_agent(&device);
+    let agent = load_agent(
+        MAC,
+        &device.join("device.key"),
+        &device.join("fleet.pub"),
+        &device,
+    )
+    .expect("agent config");
+    let state_path = device.join("provision.json");
+    let mut transport = HttpTransport::new(fixture.bound);
+
+    // an armed deadman + a deadman-flagged payload: cancel confirmed,
+    // epoch completes, the ack records the cancel
+    let mut armed_payload = payload(1, "deadman-1", uci);
+    armed_payload.deadman = true;
+    seal_to_store(&fixture.store, &armed_payload);
+    assert_eq!(
+        run_cycle(&agent, &state_path, &mut transport).unwrap(),
+        Outcome::Applied {
+            epoch: 1,
+            checks_passed: 1
+        }
+    );
+    assert!(Path::new(cancel).exists(), "the handshake won the mv");
+    let ack = fixture.store.get_ack(MAC).expect("the ack");
+    assert!(ack.deadman_cancelled);
+
+    // re-arm, then a payload whose cancel CANNOT be confirmed (the
+    // window already rolled back: armed is gone): the epoch does NOT
+    // complete
+    fs::remove_file(cancel).unwrap();
+    let mut rolled = payload(2, "deadman-2", uci);
+    rolled.deadman = true;
+    seal_to_store(&fixture.store, &rolled);
+    let outcome = run_cycle(&agent, &state_path, &mut transport).unwrap();
+    assert!(
+        matches!(outcome, Outcome::CheckFailures { .. }),
+        "{outcome:?}"
+    );
+    let failed = match outcome {
+        Outcome::CheckFailures { failed, .. } => failed,
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        failed.iter().any(|f| f.contains("deadman cancel")),
+        "{failed:?}"
+    );
+    assert_eq!(
+        load_state(&state_path).unwrap().applied_epoch,
+        1,
+        "the unconfirmed-cancel epoch did not advance"
+    );
+
+    let _ = std::fs::remove_dir_all("/tmp/conwrt-deadman");
+}
+
+/// Malformed state is a hard error, never fresh state (treating it as
+/// epoch 0 would re-apply older desired state); an absent file is.
+#[test]
+fn a_malformed_state_file_refuses_instead_of_resetting() {
+    let fixture = Fixture::new("malformed");
+    let device = fixture.device_root();
+    let state_path = device.join("provision.json");
+    fs::write(&state_path, b"{ this is not json").unwrap();
+    let error = load_state(&state_path).unwrap_err();
+    assert!(error.contains("malformed agent state"), "{error}");
+    // and run_cycle surfaces it as a State error, not a cycle outcome
+    pin_agent(&device);
+    let agent = load_agent(
+        MAC,
+        &device.join("device.key"),
+        &device.join("fleet.pub"),
+        &device,
+    )
+    .expect("agent config");
+    let mut transport = HttpTransport::new(fixture.bound);
+    match run_cycle(&agent, &state_path, &mut transport) {
+        Err(CycleError::State(message)) => {
+            assert!(message.contains("malformed"), "{message}");
+        }
+        other => panic!("expected a state error, got {other:?}"),
+    }
+    // absent is fresh
+    let fresh = load_state(&device.join("absent.json")).unwrap();
+    assert_eq!(fresh.applied_epoch, 0);
 }

@@ -158,6 +158,82 @@ fn envelope_seals_the_instantiated_plan_and_hides_the_secret() {
 }
 
 #[test]
+fn a_network_restarting_profile_seals_the_deadman_lifecycle() {
+    let dir = scratch("deadman");
+    // hooks.services = ["network"]: the plan reloads networking, so the
+    // sealed script must be the GUARDED lifecycle — the deadman arm
+    // (snapshot + detached revert + cancel window), not a bare plan
+    let file = dir.join("network-profile.toml");
+    std::fs::write(
+        &file,
+        r#"
+schema_version = "profile.v1"
+id = "net-ap"
+description = "a network-reloading AP"
+model = "dlink-covr-x1860-a1"
+
+[uci."wireless.ap"]
+section_type = "wifi-iface"
+ssid = "provisioned"
+key = "secret://env/CONWRT_PROFILE_TEST_PSK"
+network = "lan"
+
+[hooks]
+services = ["network"]
+"#,
+    )
+    .expect("write the profile");
+    let (salt, seed) = fleet_files(&dir);
+    let out = dir.join("store");
+    let output = conwrt()
+        .args(["provision", "envelope"])
+        .arg("--profile")
+        .arg(&file)
+        .args(["--model-id", MODEL])
+        .args(["--mac", MAC])
+        .args(["--epoch", "1"])
+        .arg("--fleet-salt-file")
+        .arg(&salt)
+        .arg("--signing-key-file")
+        .arg(&seed)
+        .arg("--out")
+        .arg(&out)
+        .args(["--deadman-window", "120"])
+        .args(["--dir", &repo_models()])
+        .output()
+        .expect("run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("deadman armed"), "{stdout}");
+
+    let payload = open_envelope(&dir);
+    assert!(payload.deadman, "the payload declares the arm");
+    assert!(
+        payload.script.contains("/tmp/conwrt-deadman"),
+        "the sealed script arms the deadman:\n{}",
+        payload.script
+    );
+    assert!(
+        payload.script.contains("revert.sh"),
+        "the detached revert script is staged"
+    );
+    assert!(
+        payload.script.contains("revert staged uci baselines"),
+        "the staged-uci revert preamble is present"
+    );
+    // 120s window, 5s poll → 24 polls baked into the revert loop
+    assert!(
+        payload.script.contains("-lt 24"),
+        "the window is the argument: {}",
+        "120s"
+    );
+}
+
+#[test]
 fn a_stale_epoch_is_refused_at_build_time() {
     let dir = scratch("stale");
     build_envelope(&dir, "7");
@@ -362,6 +438,7 @@ fn the_store_layout_is_envelopes_and_acks() {
             pass: true,
         }],
         applied: true,
+        deadman_cancelled: true,
         sent_unix: 42,
     };
     store.put_ack(MAC12, &ack).unwrap();

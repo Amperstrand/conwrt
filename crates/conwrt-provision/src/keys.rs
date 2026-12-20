@@ -21,10 +21,10 @@ use sha2::Sha256;
 pub enum KeyError {
     /// The MAC is not 12 lowercase hex characters.
     Mac(String),
-    /// The fleet salt is not 8-128 chars of `[A-Za-z0-9_-]`
-    /// (single-quote shell-safe — the same rule as identity v1's
-    /// device-side shell).
-    Salt(String),
+    /// The fleet salt is not the accepted shape. The VALUE is never
+    /// carried (it is secret material — an error that prints it would
+    /// leak it into terminal and automation logs).
+    Salt,
     /// A key file does not carry the expected 64 hex characters.
     KeyFile(String),
 }
@@ -33,9 +33,9 @@ impl fmt::Display for KeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Mac(m) => write!(f, "device must be 12 lowercase hex characters, got {m:?}"),
-            Self::Salt(s) => write!(
+            Self::Salt => write!(
                 f,
-                "fleet salt must be 8-128 chars of [A-Za-z0-9_-], got {s:?}"
+                "fleet salt must be 8-128 chars of [A-Za-z0-9_-] (single-quote shell-safe)"
             ),
             Self::KeyFile(s) => write!(f, "key material must be 64 hex characters, got {s:?}"),
         }
@@ -70,7 +70,7 @@ fn checked(mac12: &str, salt: &str) -> Result<(), KeyError> {
         return Err(KeyError::Mac(mac12.to_string()));
     }
     if !salt_is_valid(salt) {
-        return Err(KeyError::Salt(salt.to_string()));
+        return Err(KeyError::Salt);
     }
     Ok(())
 }

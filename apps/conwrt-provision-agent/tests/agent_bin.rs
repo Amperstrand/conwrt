@@ -37,6 +37,7 @@ fn payload(epoch: u64, uci: &str, ssid: &str) -> Payload {
         model_id: "test-model".into(),
         epoch,
         script: format!("#!/bin/sh\nset -e\n{uci} set wireless.ap.ssid='{ssid}'\n"),
+        deadman: false,
         checks: vec![PayloadCheck {
             description: "the option is set".into(),
             command: format!("test \"$({uci} -q get 'wireless.ap.ssid')\" = '{ssid}'"),

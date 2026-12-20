@@ -1,27 +1,36 @@
 //! The device-side client core: fetch → verify → open → apply →
-//! checks → ack → state. Transport-agnostic: the caller supplies the
-//! transport (HTTP in production, a directory in tests), everything
-//! else is plain functions over bytes and files.
+//! checks → (cancel the deadman) → ack → state. Transport-agnostic:
+//! the caller supplies the transport (HTTP in production, a directory
+//! in tests), everything else is plain functions over bytes and files.
 //!
 //! Fail-closed: nothing is applied unsigned, an epoch that is not
 //! strictly newer than the applied one is a healthy `NoChange`, and a
-//! failed check makes the ack say so — never a silent success.
+//! failed check makes the ack say so — never a silent success. A
+//! deadman-armed payload is only a success once its cancel handshake
+//! is confirmed by the device (an unconfirmed cancel is a pending
+//! revert, never a success — the same contract as the SSH executor).
 
 use std::fs;
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::envelope::{Envelope, EnvelopeError, Payload, PayloadCheck};
 use crate::keys::{KeyError, clean_mac, hex, parse_key32};
 
+/// Connect timeout for one HTTP round trip.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Read/write timeout for one HTTP round trip.
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Why a fetch or ack could not happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportError {
-    /// TCP connect/write/read failure.
+    /// TCP connect/write/read failure or timeout.
     Io(String),
     /// A non-200 status line.
     Status(u16),
@@ -44,18 +53,20 @@ impl std::error::Error for TransportError {}
 /// How one cycle ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// The payload applied and every check passed.
+    /// The payload applied, every check passed, and any deadman was
+    /// confirmed cancelled.
     Applied {
         /// The epoch that was applied.
         epoch: u64,
         /// How many verification checks passed.
         checks_passed: usize,
     },
-    /// Every check ran; the failures are named.
+    /// Checks ran and named failures, or the deadman cancel was not
+    /// confirmed (a pending revert): the epoch did NOT complete.
     CheckFailures {
         /// The epoch that was attempted.
         epoch: u64,
-        /// The descriptions of the checks that failed.
+        /// The descriptions of the checks that failed (or the cancel).
         failed: Vec<String>,
     },
     /// Already at this epoch or newer: nothing to do.
@@ -67,10 +78,17 @@ pub enum Outcome {
     },
     /// The envelope was fetched but refused (nothing ran).
     Refused(EnvelopeError),
+    /// A retriable ack was delivered this cycle (the apply itself had
+    /// already succeeded on an earlier one).
+    AckRecovered {
+        /// The epoch whose ack finally landed.
+        epoch: u64,
+    },
 }
 
 /// The agent's persisted state: the last epoch it applied, with the
-/// envelope digest it came from.
+/// envelope digest it came from, and an ack that was applied-and-verified
+/// but not yet acknowledged server-side (retried on later cycles).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentState {
     /// The epoch of the last applied payload.
@@ -79,17 +97,16 @@ pub struct AgentState {
     pub envelope_digest: String,
     /// When the last ack was sent, unix seconds.
     pub last_ack_unix: u64,
+    /// An applied-and-verified ack that could not be delivered: sent
+    /// on the next cycle instead of re-running the payload.
+    pub pending_ack: Option<Ack>,
 }
 
 impl AgentState {
     /// Fresh state for a device that has applied nothing.
     #[must_use]
     pub fn fresh() -> Self {
-        Self {
-            applied_epoch: 0,
-            envelope_digest: String::new(),
-            last_ack_unix: 0,
-        }
+        Self::default()
     }
 }
 
@@ -104,6 +121,11 @@ pub struct Ack {
     pub checks: Vec<AckCheck>,
     /// Whether the payload script itself ran without error.
     pub applied: bool,
+    /// Whether the deadman cancel was confirmed (only meaningful when
+    /// the payload armed one; an unconfirmed cancel is a pending
+    /// revert, not a success).
+    #[serde(default)]
+    pub deadman_cancelled: bool,
     /// When the ack was sent, unix seconds.
     pub sent_unix: u64,
 }
@@ -156,23 +178,58 @@ pub fn load_agent(
     })
 }
 
-/// Read the state file, or fresh state when absent.
-pub fn load_state(path: &Path) -> AgentState {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+/// Read the state file. Absent = a first run (fresh state); present but
+/// unreadable or malformed is an ERROR, not fresh state — silently
+/// treating corruption as epoch 0 would re-apply older desired state.
+pub fn load_state(path: &Path) -> Result<AgentState, String> {
+    match fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AgentState::fresh()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+        Ok(text) => serde_json::from_str(&text).map_err(|e| {
+            format!(
+                "{}: malformed agent state ({e}) — refusing to treat it as fresh; \
+                     inspect or delete it deliberately",
+                path.display()
+            )
+        }),
+    }
 }
 
-/// Persist the state file.
-pub fn save_state(path: &Path, state: &AgentState) -> std::io::Result<()> {
+/// Persist the state file atomically: a temp file in the same
+/// directory, then rename — a crash mid-write can never truncate the
+/// previous applied epoch away.
+pub fn save_state(path: &Path, state: &AgentState) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::write(
-        path,
-        serde_json::to_vec_pretty(state).expect("state serializes"),
-    )
+    let temp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+    write_private(&temp, &bytes).map_err(|e| format!("{}: {e}", temp.display()))?;
+    fs::rename(&temp, path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Write `bytes` to a NEW file with mode 0600 (created before any data
+/// is written — the payload's plaintext is never briefly world-readable
+/// under a default umask, and a pre-existing file is an error, not
+/// something to overwrite).
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    fn create(path: &Path) -> std::io::Result<std::fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        options.open(path)
+    }
+    #[cfg(not(unix))]
+    fn create(path: &Path) -> std::io::Result<std::fs::File> {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+    }
+    let mut file = create(path)?;
+    file.write_all(bytes)
 }
 
 /// Verify and open an envelope for this agent, checking the epoch
@@ -194,15 +251,27 @@ pub fn accept(
     Ok(payload)
 }
 
-/// Apply a payload: stage the script 0600, run it with `sh`, then run
-/// every check. Returns the per-check results and whether the script
-/// itself succeeded.
+/// Apply a payload: stage the script as a fresh 0600 file, run it with
+/// `sh`, then run every check. Returns the script's exit status and
+/// the per-check results (a failed script fails every check — the
+/// device state is indeterminate, so a passing command would be a lie).
 pub fn apply_payload(agent: &Agent, payload: &Payload) -> (bool, Vec<AckCheck>) {
-    let script_path = agent.scratch_dir.join("conwrt-provision-apply.sh");
-    let write = fs::write(&script_path, &payload.script)
-        .and_then(|_| set_private(&script_path))
-        .and_then(|_| std::process::Command::new("sh").arg(&script_path).status());
-    let script_ok = matches!(write, Ok(status) if status.success());
+    let script_path = agent.scratch_dir.join(format!(
+        "conwrt-provision-{}-{}.sh",
+        payload.epoch,
+        std::process::id()
+    ));
+    let staged = write_private(&script_path, payload.script.as_bytes());
+    let script_ok = match staged {
+        Err(e) => {
+            eprintln!("conwrt-provision: cannot stage the script: {e}");
+            false
+        }
+        Ok(()) => Command::new("sh")
+            .arg(&script_path)
+            .status()
+            .is_ok_and(|status| status.success()),
+    };
     let checks = payload
         .checks
         .iter()
@@ -225,82 +294,149 @@ pub fn apply_payload(agent: &Agent, payload: &Payload) -> (bool, Vec<AckCheck>) 
     (script_ok, checks)
 }
 
-/// Run one full cycle against a transport. The state is read from and
-/// written to `state_path`; the ack is sent when something was applied
-/// (a `NoChange` cycle acks nothing — the server's ledger records
-/// progress, not heartbeats).
+/// Cancel an armed deadman: the atomic handshake. `true` only when the
+/// device CONFIRMED the cancel (`deadman-cancelled` echoed — the mv
+/// won, or the cancel already existed in this generation); an armed
+/// window that already started rolling back fails here.
+pub fn cancel_deadman() -> bool {
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(conwrt_core::plan::deadman_cancel_cmd())
+        .output();
+    matches!(&output, Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).contains("deadman-cancelled"))
+}
+
+/// Run one full cycle against a transport. Reads and writes the state
+/// at `state_path`; a pending ack from an earlier cycle is retried
+/// BEFORE anything else (the payload already ran — re-running it is
+/// exactly what the pending flag exists to avoid).
 pub fn run_cycle(
     agent: &Agent,
     state_path: &Path,
     transport: &mut dyn Transport,
 ) -> Result<Outcome, CycleError> {
-    let state = load_state(state_path);
+    let mut state = load_state(state_path).map_err(CycleError::State)?;
+
+    // 1. deliver any pending ack first (a still-failing ack is not an
+    // error to the cycle: the next cycle retries it)
+    let mut recovered_ack: Option<u64> = None;
+    if let Some(pending) = state.pending_ack.clone()
+        && transport.send_ack(&agent.mac12, &pending).is_ok()
+    {
+        recovered_ack = Some(pending.epoch);
+        state.pending_ack = None;
+        state.last_ack_unix = now_unix();
+        save_state(state_path, &state).map_err(CycleError::State)?;
+    }
+
+    // 2. fetch, verify, open
     let fetched = transport
         .fetch_envelope(&agent.mac12)
         .map_err(CycleError::Transport)?;
     let payload = match accept(agent, &state, &fetched) {
         Ok(payload) => payload,
         Err(EnvelopeError::Stale { envelope, applied }) => {
-            return Ok(Outcome::NoChange {
-                epoch: envelope,
-                applied,
+            return Ok(match recovered_ack {
+                // nothing new to apply, but an earlier ack finally
+                // landed: say so instead of a bare no-op
+                Some(epoch) => Outcome::AckRecovered { epoch },
+                None => Outcome::NoChange {
+                    epoch: envelope,
+                    applied,
+                },
             });
         }
         Err(e) => return Ok(Outcome::Refused(e)),
     };
+
+    // 3. apply + checks
     let (applied, checks) = apply_payload(agent, &payload);
     let all_passed = checks.iter().all(|check| check.pass);
+
+    // 4. the deadman cancel — only a confirmed cancel completes an
+    // armed payload (the executor's contract: an unconfirmed cancel is
+    // a pending revert, never a success)
+    let deadman_cancelled = if applied && all_passed && payload.deadman {
+        cancel_deadman()
+    } else {
+        !payload.deadman
+    };
+    let mut failed: Vec<String> = checks
+        .iter()
+        .filter(|check| !check.pass)
+        .map(|check| check.description.clone())
+        .collect();
+    if applied && all_passed && payload.deadman && !deadman_cancelled {
+        failed.push("the deadman cancel was not confirmed (revert pending)".into());
+    }
+
+    let complete = applied && all_passed && deadman_cancelled;
+    let checks_passed = checks.len();
     let ack = Ack {
         device: agent.mac12.clone(),
         epoch: payload.epoch,
         checks,
         applied,
+        deadman_cancelled,
         sent_unix: now_unix(),
     };
-    if applied && all_passed {
-        let next = AgentState {
-            applied_epoch: payload.epoch,
-            envelope_digest: hex(&sha256(&fetched)),
-            last_ack_unix: ack.sent_unix,
-        };
-        save_state(state_path, &next).map_err(|e| CycleError::Io(e.to_string()))?;
+
+    // 5. persist the epoch with the ack as PENDING (state first: if
+    // the ack POST dies, the epoch must still be recorded so the
+    // payload never re-runs; the ack is retried by step 1)
+    if complete {
+        state.applied_epoch = payload.epoch;
+        state.envelope_digest = hex(&sha256(&fetched));
+        state.pending_ack = Some(ack.clone());
     }
-    transport
-        .send_ack(&agent.mac12, &ack)
-        .map_err(CycleError::Transport)?;
-    if applied && all_passed {
+    save_state(state_path, &state).map_err(CycleError::State)?;
+
+    // 6. send the ack (clearing the pending flag on success)
+    if transport.send_ack(&agent.mac12, &ack).is_ok() && complete {
+        if let Ok(mut next) = load_state(state_path) {
+            if next.pending_ack.as_ref() == Some(&ack) {
+                next.pending_ack = None;
+                next.last_ack_unix = ack.sent_unix;
+                save_state(state_path, &next).map_err(CycleError::State)?;
+            }
+        }
+    }
+
+    if complete {
         Ok(Outcome::Applied {
             epoch: payload.epoch,
-            checks_passed: ack.checks.len(),
+            checks_passed,
+        })
+    } else if failed.is_empty() {
+        // the script itself failed
+        Ok(Outcome::CheckFailures {
+            epoch: payload.epoch,
+            failed: vec!["the apply script failed".into()],
         })
     } else {
         Ok(Outcome::CheckFailures {
             epoch: payload.epoch,
-            failed: ack
-                .checks
-                .iter()
-                .filter(|check| !check.pass)
-                .map(|check| check.description.clone())
-                .collect(),
+            failed,
         })
     }
 }
 
-/// Why a cycle could not complete at all (transport or state I/O —
-/// refusals are healthy `Outcome::Refused`, not this).
+/// Why a cycle could not complete at all (transport, state I/O or a
+/// corrupt state — refusals are healthy `Outcome::Refused`, not this).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CycleError {
     /// Fetch/ack transport failure.
     Transport(TransportError),
-    /// State or staging I/O failure.
-    Io(String),
+    /// The state file could not be read or written (a malformed state
+    /// is a hard stop: treating it as fresh would re-apply old state).
+    State(String),
 }
 
 impl std::fmt::Display for CycleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Transport(e) => write!(f, "{e}"),
-            Self::Io(s) => write!(f, "agent I/O failed: {s}"),
+            Self::State(s) => write!(f, "agent state: {s}"),
         }
     }
 }
@@ -339,7 +475,9 @@ impl Transport for HttpTransport {
 
 /// Minimal HTTP/1.1 client over `std::net` — no TLS: the signature is
 /// the authenticity layer, the AEAD the confidentiality layer, and the
-/// provisioning VLAN is isolated (see docs/PROVISION-V1.md).
+/// provisioning VLAN is isolated (see docs/PROVISION-V1.md). Every
+/// connect/read/write is bounded: a stalling server is a transport
+/// error the poll loop recovers from, never a stuck agent.
 #[derive(Debug, Clone)]
 pub struct HttpTransport {
     server: SocketAddr,
@@ -357,8 +495,14 @@ impl HttpTransport {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<HttpResponse, TransportError> {
-        let mut stream = TcpStream::connect(self.server)
+        let mut stream = TcpStream::connect_timeout(&self.server, CONNECT_TIMEOUT)
             .map_err(|e| TransportError::Io(format!("connect {}: {e}", self.server)))?;
+        stream
+            .set_read_timeout(Some(IO_TIMEOUT))
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+        stream
+            .set_write_timeout(Some(IO_TIMEOUT))
+            .map_err(|e| TransportError::Io(e.to_string()))?;
         use std::io::{Read, Write};
         let mut request =
             format!("{method} {path} HTTP/1.1\r\nHost: conwrt-provision\r\nConnection: close\r\n");
@@ -433,20 +577,6 @@ pub fn now_unix() -> u64 {
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     use sha2::Digest;
     sha2::Sha256::digest(bytes).into()
-}
-
-/// chmod 600 on POSIX.
-#[cfg(unix)]
-fn set_private(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-}
-
-#[allow(clippy::unnecessary_wraps)]
-#[cfg(not(unix))]
-fn set_private(path: &Path) -> std::io::Result<()> {
-    let _ = path;
-    Ok(())
 }
 
 /// Resolve `host:port` to the first socket address.

@@ -18,6 +18,7 @@ use alloc::format;
 use alloc::string::ToString;
 use conwrt_types::DeviceModel;
 
+mod deadman;
 mod net_roles_bodies;
 mod plan_cellular_bodies;
 mod planners;
@@ -26,6 +27,10 @@ mod render;
 mod types;
 
 // Re-exports: every historical `crate::plan::X` path keeps working.
+pub use deadman::{
+    DEADMAN_DIR, DEADMAN_WINDOW_ENV, RECOVERY_POLL_ENV, deadman_cancel_cmd,
+    deadman_complete_probe_cmd, deadman_window_secs, render_apply_script_windowed,
+};
 use planners::*;
 pub use profiles::*;
 pub use render::render_shell;

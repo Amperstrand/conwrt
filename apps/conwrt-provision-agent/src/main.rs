@@ -121,6 +121,10 @@ fn main() -> ExitCode {
                 println!("nothing to do: epoch {epoch} <= applied {applied}");
                 ExitCode::SUCCESS
             }
+            Ok(Outcome::AckRecovered { epoch }) => {
+                println!("ack for epoch {epoch} delivered (a retried send)");
+                ExitCode::SUCCESS
+            }
             Ok(Outcome::CheckFailures { epoch, failed }) => {
                 eprintln!("epoch {epoch} applied but checks failed: {failed:?}");
                 ExitCode::FAILURE
@@ -143,6 +147,9 @@ fn main() -> ExitCode {
                     println!("applied epoch {epoch} ({checks_passed} checks green)");
                 }
                 Ok(Outcome::NoChange { .. }) => {}
+                Ok(Outcome::AckRecovered { epoch }) => {
+                    println!("ack for epoch {epoch} delivered (a retried send)");
+                }
                 Ok(Outcome::CheckFailures { epoch, failed }) => {
                     eprintln!("epoch {epoch}: checks failed: {failed:?}");
                 }

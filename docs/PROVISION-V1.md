@@ -33,8 +33,9 @@ The device side is `conwrt-provision-agent` (apps/conwrt-provision-agent)
                                                                    verify sig
                                                                    open with K_d
                                                                    epoch > applied?
-                                                                   sh script
+                                                                   run the guarded script
                                                                    run checks
+                                                                   cancel the deadman
                                                                    POST ack ────► ack ledger
    conwrt profile check (SSH)  ◄────────────────────────────────  converged state
    the independent oracle
@@ -63,6 +64,37 @@ The device side is `conwrt-provision-agent` (apps/conwrt-provision-agent)
    independent channel from delivery: a forged ack cannot fake
    convergence.
 
+## The guarded apply
+
+The payload's script is the SAME guarded lifecycle the SSH executor
+runs (`conwrt profile apply --execute`): staged-uci revert before the
+first mutation, and — when the plan restarts networking — the deadman
+(snapshot + detached revert script + cancel window,
+`conwrt-core/plan/deadman.rs`). The agent cancels the deadman with the
+atomic handshake once every check passes; an **unconfirmed cancel is a
+pending revert, never a success** — the epoch does not complete and the
+ack says so. A delivery channel that dies mid-apply leaves the deadman
+armed: the device reverts to the pre-apply state at window expiry
+instead of staying wedged. `--deadman-window` on the builder (default
+`CONWRT_DEADMAN_WINDOW`, 300 s).
+
+## Delivery details that fail closed
+
+- **Pending acks**: the applied epoch is persisted with its ack
+  *pending* before the POST; a transport failure retries it on the next
+  cycle without re-running the payload (re-running is exactly what the
+  pending flag exists to avoid).
+- **Atomic state**: the state file is written temp-then-rename; a
+  present-but-malformed state is a hard error, never fresh state —
+  silently treating corruption as epoch 0 would re-apply older desired
+  state.
+- **Private staging**: the apply script is a fresh 0600 file (created
+  before any plaintext byte is written), removed after apply.
+- **Bounded transport**: every connect/read/write is timeout-bounded —
+  a stalling server is a transport error the poll loop recovers from.
+- **Server truthfulness**: an ack that cannot be recorded (store
+  failure) gets HTTP 500, not 204 — the device keeps it pending.
+
 ## The envelope
 
 ```json
@@ -79,9 +111,10 @@ The device side is `conwrt-provision-agent` (apps/conwrt-provision-agent)
 }
 ```
 
-The payload is JSON: `{profile_id, model_id, epoch, script, checks}` —
-`script` is the rendered apply script (BusyBox `ash`, `set -e`), the
-same artifact `conwrt profile render` prints; `checks` are the plan's
+The payload is JSON: `{profile_id, model_id, epoch, script, deadman,
+checks}` — `script` is the rendered guarded apply script (BusyBox `ash`,
+`set -e`), the same artifact `conwrt profile render` prints; `deadman`
+says whether it armed the revert window; `checks` are the plan's
 read-only verification commands. Secrets appear only inside the sealed
 payload — and after apply, in the device's uci, which is the existing
 profile.v1 secret model (device-side digest checks prove them).

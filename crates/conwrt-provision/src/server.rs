@@ -148,10 +148,16 @@ fn handle(store: Store, mut stream: TcpStream) -> std::io::Result<()> {
         }
         ("POST", "ack", Some(mac12)) if crate::keys::mac_is_valid(mac12) => {
             match post_body(&raw).and_then(|body| serde_json::from_slice::<Ack>(&body).ok()) {
-                Some(ack) if ack.device == mac12 => {
-                    let _ = store.put_ack(mac12, &ack);
-                    reply(204, "text/plain", b"")
-                }
+                Some(ack) if ack.device == mac12 => match store.put_ack(mac12, &ack) {
+                    Ok(()) => reply(204, "text/plain", b""),
+                    // the ledger was NOT updated: tell the device so it
+                    // keeps the ack pending and retries — a 204 here
+                    // would silently lose the only record of progress
+                    Err(e) => {
+                        eprintln!("ack store write failed for {mac12}: {e}");
+                        reply(500, "text/plain", b"ack not recorded\n")
+                    }
+                },
                 _ => reply(400, "text/plain", b"malformed ack\n"),
             }
         }

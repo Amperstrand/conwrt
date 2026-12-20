@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::keys::{fleet_signing_key, fleet_verifying_key, hex, random_nonce};
 
-/// The payload an envelope carries: an instantiated profile plan.
+/// The payload an envelope carries: an instantiated profile plan,
+/// sealed with its guarded lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Payload {
     /// The profile this plan came from (`profile.v1:<id>`).
@@ -24,8 +25,15 @@ pub struct Payload {
     pub model_id: String,
     /// Monotonic per device: the agent applies only strictly greater.
     pub epoch: u64,
-    /// The rendered apply script (BusyBox `ash`, `set -e`).
+    /// The rendered apply script (BusyBox `ash`, `set -e`) — the SAME
+    /// guarded lifecycle the SSH executor runs: staged-uci revert
+    /// before the first mutation, and the deadman arm when the plan
+    /// restarts networking.
     pub script: String,
+    /// Whether the script armed a deadman: the agent MUST cancel it
+    /// (the atomic handshake) once the checks pass, or the device
+    /// reverts at the baked window expiry.
+    pub deadman: bool,
     /// The plan's read-only verification commands; all must pass.
     pub checks: Vec<PayloadCheck>,
 }
@@ -262,6 +270,7 @@ mod tests {
             model_id: "test-model".into(),
             epoch,
             script: "#!/bin/sh\ntrue\n".into(),
+            deadman: false,
             checks: vec![PayloadCheck {
                 description: "true".into(),
                 command: "true".into(),
