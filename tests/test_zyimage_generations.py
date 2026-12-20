@@ -40,9 +40,15 @@ def build(
     chip: bytes = b"MT7621A",
     version: bytes = b"V1.00(TEST.0)C0",
     tail: bytes = b"",
+    tail_text_len: int | None = None,
     fw_encrypt: int = 0,
 ) -> bytes:
-    """Assemble a vendor-style image with both CRC fields computed the vendor way."""
+    """Assemble a vendor-style image with both CRC fields computed the vendor way.
+
+    ``tail_text_len`` is what the vendor writes at +0x88: the length of the
+    base64 text inside the tail. ``None`` leaves the field at 0, the way a
+    builder that does not describe its tail would.
+    """
     _, len_h, order = gen.GENERATIONS[magic]
     order = ">" if order == "big" else "<"
     rule = gen.model_rule(board.decode())
@@ -52,6 +58,7 @@ def build(
     header[16:24] = b"5.0.0.0\n"
     header[96:96 + len(b"3 6035 122 0\n")] = b"3 6035 122 0\n"
     struct.pack_into(order + "I", header, gen.FW_ENCRYPT_FIELD, fw_encrypt)
+    struct.pack_into(order + "I", header, gen.TAIL_TEXT_LEN_FIELD, tail_text_len or 0)
     header[260:268] = chip.ljust(8, b"\0")[:8]
     header[268:284] = board.ljust(16, b"\0")[:16]
     header[284:288] = model_id_bytes
@@ -96,15 +103,34 @@ def fixture_plain() -> bytes:
 @pytest.fixture(name="encrypted")
 def fixture_encrypted() -> bytes:
     payload = b"Salted__" + bytes(range(8)) + b"\x9f" * 300
-    tail = bytes([0x0D, 0x66, 0xD4, 0x7D, 0xFF, 0x00]) + wrapped_base64(b"\x0a\xec" + b"\x11" * 254)
+    text = wrapped_base64(b"\x0a\xec" + b"\x11" * 254)
+    tail = bytes([0x0D, 0x66, 0xD4, 0x7D, 0xFF, 0x00]) + text
     return build(
         gen.MAGIC_HDR0,
         payload,
         board=b"NR5101",
         model_id_bytes=b"\x01\x00\x01\x05",
         tail=tail,
+        tail_text_len=len(text),
         fw_encrypt=1,
         version=b"V1.00(ABVC.6)C1",
+    )
+
+
+@pytest.fixture(name="nr7103_like")
+def fixture_nr7103_like() -> bytes:
+    """The NR7103's shape: a 25-byte prefix whose last two bytes are base64 characters."""
+    text = wrapped_base64(bytes(range(256)) * 2)
+    prefix = bytes([0x8C, 0x76, 0x3E, 0x1C, 0x78, 0x55, 0xCB, 0xAA, 0xBB, 0x4C, 0xAD, 0x01, 0x72, 0x87, 0xF9, 0x70, 0xB0, 0x3E, 0x10, 0xE0, 0xFB, 0x33, 0x21]) + b"xS"
+    return build(
+        gen.MAGIC_HDR0,
+        b"Salted__" + bytes(range(8)) + b"\x9f" * 300,
+        board=b"NR7103",
+        chip=b"mt6890",
+        tail=prefix + text,
+        tail_text_len=len(text),
+        fw_encrypt=1,
+        version=b"V1.00(ACCZ.1)C0",
     )
 
 
@@ -137,7 +163,14 @@ def test_encrypted_generation_reports_the_tail_and_the_reversed_model_id(encrypt
     assert (info["crc32_h_ok"], info["crc32_p_ok"]) == (True, True)  # the image CRC covers the tail
     assert info["payload_encrypted"] is True
     assert info["fw_encrypt"] == 1
-    assert info["signature_tail"] == {"length": 6 + len(wrapped_base64(b"x" * 256)), "prefix_bytes": 6, "base64_chars": 344, "decoded_bytes": 256}
+    assert info["signature_tail"] == {
+        "length": 356,
+        "prefix_bytes": 6,
+        "prefix_hex": "0d 66 d4 7d ff 00",
+        "prefix_source": "header +0x88",
+        "base64_chars": 344,
+        "decoded_bytes": 256,
+    }
     mid = sub(info, "model_id")
     assert (mid["le"], mid["be"], mid["nibble_gate_sees"], mid["byte_order_of_rule_value"]) == (0x05010001, 0x01000105, "1015", "le")
 
@@ -149,6 +182,35 @@ def test_hdr2_generation_parses_little_endian(hdr2: bytes) -> None:
     assert (info["chipid"], info["version"]) == ("en7565", "1.00(ABYD.2)C0")
     assert sub(info, "payload")["class"] == "lzma-alone"
     assert sub(info, "model_id")["byte_order_of_rule_value"] == "be"  # the id is big-endian even here
+
+
+def test_the_header_field_splits_a_prefix_that_ends_in_base64_characters(nr7103_like: bytes) -> None:
+    info = gen.parse(nr7103_like)
+    assert info["signature_tail"] == {
+        "length": 720,
+        "prefix_bytes": 25,
+        "prefix_hex": "8c 76 3e 1c 78 55 cb aa bb 4c ad 01 72 87 f9 70 b0 3e 10 e0 fb 33 21 78 53",
+        "prefix_source": "header +0x88",
+        "base64_chars": 684,
+        "decoded_bytes": 512,
+    }
+
+
+def test_without_the_header_field_the_prefix_is_only_guessed(encrypted: bytes, nr7103_like: bytes) -> None:
+    def strip_field(image: bytes) -> bytes:
+        """Zero the +0x88 field and take the header CRC again, the vendor way."""
+        header = bytearray(image[: gen.GENERATIONS[image[:4]][1]])
+        struct.pack_into(">I", header, gen.TAIL_TEXT_LEN_FIELD, 0)
+        struct.pack_into(">I", header, gen.CRC_FIELD, 0)
+        struct.pack_into(">I", header, gen.CRC_FIELD, gen.crc32_register(bytes(header)))
+        return bytes(header) + image[len(header) :]
+
+    # a prefix of non-base64 bytes is still found
+    tail = sub(gen.parse(strip_field(encrypted)), "signature_tail")
+    assert (tail["prefix_bytes"], tail["prefix_source"], tail["decoded_bytes"]) == (6, "guessed from character classes", 256)
+    # the NR7103's last two prefix bytes are base64 characters: the guess swallows them
+    tail = sub(gen.parse(strip_field(nr7103_like)), "signature_tail")
+    assert (tail["prefix_bytes"], tail["prefix_source"], tail["base64_chars"], tail["decoded_bytes"]) == (23, "guessed from character classes", 686, None)
 
 
 @pytest.mark.parametrize("offset", ["payload", "tail"])
@@ -202,6 +264,7 @@ def test_corrupt_uimage_crcs_are_reported_not_hidden() -> None:
         ("LTE5398-M904", 0x05030908),
         ("LTE3301-PLUS", 0x03030001),
         ("LTE7490-M904", 0x07040900),
+        ("LTE7480-M804", 0x07040800),  # a prediction too: its profile has no model id
         ("EX5601-T0", 0x05060001),  # a prediction: no artifact has been read
         ("WSM20", None),
         ("DX5401-B1", 0x05040001),  # a prediction as well
@@ -212,6 +275,16 @@ def test_model_id_rule(model: str, expected: int | None) -> None:
     measured = gen.MEASURED.get(model)
     if measured is not None:
         assert measured[0] == expected, f"{model}: MEASURED table disagrees with the rule"
+
+
+def test_a_prediction_is_never_reported_as_measured() -> None:
+    # The LTE7480-M804's 0x07040800 was once listed as measured, sourced to a
+    # profile that holds no model id: no artifact carries that value.
+    assert "LTE7480-M804" not in gen.MEASURED
+    out = run_cli("model-id", "LTE7480-M804")
+    assert out.returncode == 0
+    assert b"0x07040800" in out.stdout and b"PREDICTION" in out.stdout
+    assert b"measured" not in out.stdout
 
 
 def test_measured_table_only_names_rule_consistent_models() -> None:
@@ -261,11 +334,12 @@ def test_cli_exit_codes_and_json(tmp_path: Path, plain: bytes, encrypted: bytes)
 
 
 REAL_IMAGES = {
-    # md5: (generation, board, version, chip, fw_encrypt, payload class, model-id byte order, tail length)
-    "78a2a82d03ed31e49f8b26cde9c1cfda": ("hdr0-380-be", "NR5101", "V1.00(ABVC.6)C1", "MT7621A", 1, "encrypted", "le", 370),
-    "181854aa26948eb96e764817843ec2b1": ("hdr0-380-be", "LTE5388-M804", "V1.00(ABSQ.4)C0", "MT7621A", 0, "uimage", "be", 0),
-    "596ef2320bba4b0452c497368512830a": ("hdr2-656-le", "NR7102", "1.00(ABYD.2)C0", "en7565", 0, "lzma-alone", "be", 0),
-    "155cdb07d95bf3b634c8a559274be3b0": ("hdr0-380-be", "NR7103", "V1.00(ACCZ.1)C0", "mt6890", 1, "encrypted", "be", 720),
+    # md5: (generation, board, version, chip, fw_encrypt, payload class, model-id byte order,
+    #       tail length, prefix bytes, bytes the base64 decodes to)
+    "78a2a82d03ed31e49f8b26cde9c1cfda": ("hdr0-380-be", "NR5101", "V1.00(ABVC.6)C1", "MT7621A", 1, "encrypted", "le", 370, 20, 256),
+    "181854aa26948eb96e764817843ec2b1": ("hdr0-380-be", "LTE5388-M804", "V1.00(ABSQ.4)C0", "MT7621A", 0, "uimage", "be", 0, 0, None),
+    "596ef2320bba4b0452c497368512830a": ("hdr2-656-le", "NR7102", "1.00(ABYD.2)C0", "en7565", 0, "lzma-alone", "be", 0, 0, None),
+    "155cdb07d95bf3b634c8a559274be3b0": ("hdr0-380-be", "NR7103", "V1.00(ACCZ.1)C0", "mt6890", 1, "encrypted", "be", 720, 25, 512),
 }
 
 
@@ -281,13 +355,14 @@ def test_real_vendor_images_match_the_recorded_facts() -> None:
     assert not missing, f"not found under {directory}: {missing}"
     for digest, path in found.items():
         info = gen.parse(path.read_bytes())
-        generation, board, version, chip, enc, payload_class, order, tail = REAL_IMAGES[digest]
+        generation, board, version, chip, enc, payload_class, order, tail, prefix, decoded = REAL_IMAGES[digest]
         assert info["md5"] == digest
         assert (info["crc32_h_ok"], info["crc32_p_ok"], info["length_ok"]) == (True, True, True), path
         assert (info["generation"], info["boardid"], info["version"], info["chipid"]) == (generation, board, version, chip), path
         payload = sub(info, "payload")
         assert (info["fw_encrypt"], payload["class"]) == (enc, payload_class), path
         assert sub(info, "model_id")["byte_order_of_rule_value"] == order, path
-        assert (sub(info, "signature_tail") if info["signature_tail"] is not None else {}).get("length", 0) == tail, path
+        block = sub(info, "signature_tail") if info["signature_tail"] is not None else {}
+        assert (block.get("length", 0), block.get("prefix_bytes", 0), block.get("decoded_bytes")) == (tail, prefix, decoded), path
         if payload_class == "uimage":
             assert (payload["hcrc_ok"], payload["dcrc_ok"]) == (True, True), path

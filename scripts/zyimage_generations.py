@@ -24,8 +24,13 @@ flash path cares about:
 * plain — a classic 64-byte uImage (both CRCs verify) or a bare LZMA-alone
   stream. ``scripts/zyfw_unpack.py`` can take these apart.
 * encrypted — an OpenSSL ``Salted__`` blob, flagged by ``fw_encrypt = 1`` at
-  +0x84, followed by a block of newline-wrapped base64 (256 opaque bytes,
-  RSA-2048 sized, on the NR5101) that nothing here verifies.
+  +0x84, followed by a block of newline-wrapped base64 that nothing here
+  verifies: a short binary prefix, then the text. The header's +0x88 field
+  gives the length of that text, line breaks included (0 when nothing follows
+  the payload), so the prefix is ``tail length - +0x88``. It decodes to 256
+  opaque bytes (RSA-2048 sized) on the NR5101 and to 512 (RSA-4096 sized) on
+  the NR7103, whose prefix ends in two bytes that are base64 characters — a
+  character-class guess would split that one wrongly.
 
 The model id follows one rule across generations: the last four digits of the
 model name, one BCD digit per byte (NR7101 -> 0x07010001). The VALUE is
@@ -68,7 +73,7 @@ LEN_P_FIELD = 80
 FW_ENCRYPT_FIELD = 0x84
 MODEL_ID_FIELD = 0x11C
 KERNEL_CHKSUM_FIELD = 0x16C
-SIGNATURE_PREFIX_MAX = 32  # signature tails start with a short binary prefix, then base64
+TAIL_TEXT_LEN_FIELD = 0x88  # bytes after the payload's binary prefix: the base64 text, line breaks included
 
 # magic -> (generation name, header length, integer byte order)
 GENERATIONS: dict[bytes, tuple[str, int, str]] = {
@@ -82,7 +87,6 @@ MEASURED: dict[str, tuple[int, str]] = {
     "NR7101": (0x07010001, "OpenWrt zytrx.c board table (in-repo oracle copy)"),
     "LTE3301-PLUS": (0x03030001, "OpenWrt zytrx.c board table (in-repo oracle copy)"),
     "LTE5398-M904": (0x05030908, "OpenWrt zytrx.c board table (in-repo oracle copy)"),
-    "LTE7480-M804": (0x07040800, "conwrt profile zyxel-lte7480-m804.json; not in the in-repo oracle table"),
     "LTE7490-M904": (0x07040900, "OpenWrt zytrx.c board table (in-repo oracle copy)"),
     "NR5101": (0x05010001, "vendor image V1.00(ABVC.6)C1"),
     "LTE5388-M804": (0x05030808, "vendor image 1.00(ABSQ.4)C0"),
@@ -188,22 +192,33 @@ def _lzma_note(stream: bytes) -> str | None:
     return f"props {props:#04x} (lc{lc}/lp{lp}/pb{pb}), dictionary {dict_size >> 20} MiB"
 
 
-def _signature_tail(tail: bytes) -> dict[str, object]:
+def _signature_tail(tail: bytes, text_len: int) -> dict[str, object]:
     """Describe the block that follows an encrypted payload.
 
     The NR5101 carries a 20-byte binary prefix plus newline-wrapped base64
-    that decodes to 256 opaque bytes (RSA-2048 sized, not DER). The NR7103
-    carries a 720-byte block of the same shape whose base64 does not decode
-    cleanly. The role of these blocks is undecoded, so only the shape is
-    reported; nothing here verifies a signature.
+    that decodes to 256 opaque bytes (RSA-2048 sized, not DER); the NR7103 a
+    25-byte prefix and 684 characters that decode to 512. The role of the
+    block is undecoded, so only the shape is reported; nothing here verifies
+    a signature.
+
+    ``text_len`` is the header's +0x88 field. When it fits the block it is
+    exact, which matters because a prefix can end in bytes that are base64
+    characters; otherwise the prefix is guessed from character classes.
     """
     alphabet = set(string.ascii_letters + string.digits + "+/=")
-    junk = [i for i, c in enumerate(tail) if chr(c) not in alphabet and c not in (10, 13)]
-    prefix = junk[-1] + 1 if junk else 0
+    if 0 < text_len <= len(tail):
+        prefix = len(tail) - text_len
+        source = "header +0x88"
+    else:
+        junk = [i for i, c in enumerate(tail) if chr(c) not in alphabet and c not in (10, 13)]
+        prefix = junk[-1] + 1 if junk else 0
+        source = "guessed from character classes"
     compact = bytes(c for c in tail[prefix:] if c not in (10, 13))
     info: dict[str, object] = {
         "length": len(tail),
         "prefix_bytes": prefix,
+        "prefix_hex": tail[:prefix].hex(" "),
+        "prefix_source": source,
         "base64_chars": len(compact),
         "decoded_bytes": None,
     }
@@ -243,7 +258,7 @@ def parse(data: bytes) -> dict[str, object]:
     payload = data[len_h : len_h + len_p]
     tail = data[len_h + len_p : crc_end] if len_t > len_h + len_p else b""
     payload_info = _payload_class(payload)
-    signature = _signature_tail(tail) if tail else None
+    signature = _signature_tail(tail, u32(TAIL_TEXT_LEN_FIELD)) if tail else None
     return {
         "file_size": len(data),
         "md5": hashlib.md5(data).hexdigest(),
@@ -298,10 +313,10 @@ def _print_report(info: dict[str, object]) -> None:
         print("tail after payload: none")
     else:
         assert isinstance(tail, dict)
-        line = f"tail after payload: {tail['length']} bytes ({tail['prefix_bytes']}-byte prefix + {tail['base64_chars']} base64 characters)"
+        line = f"tail after payload: {tail['length']} bytes ({tail['prefix_bytes']}-byte prefix + {tail['base64_chars']} base64 characters"
         if tail["decoded_bytes"]:
             line += f", decodes to {tail['decoded_bytes']} opaque bytes"
-        line += " — role not decoded"
+        line += f"; prefix {tail['prefix_source']}) — role not decoded"
         print(line)
     if info["payload_encrypted"]:
         print("note           : encrypted package — a receiver that refuses encrypted firmware will refuse this file as shipped")

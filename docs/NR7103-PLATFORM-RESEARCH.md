@@ -147,10 +147,10 @@ image path): rides the OpenWrt `econet`/en7580-MIPS community work; see
   behind flash paths 4. Not relevant to the root/fastboot paths.
   Correction, 2026-12-20: the public `V1.00(ACCZ.1)C0` package was parsed
   offline (MD5 `155cdb07d95bf3b634c8a559274be3b0`): chipid `mt6890`, model id
-  `0x07010003`, `fw_encrypt` = 1, and 720 bytes after the payload (a 23-byte
-  prefix and base64 that does not decode cleanly). Calling that block an
-  "RSA-signature tail" was an inference from its size; nothing verifies it,
-  and the multicast receiver does not look at it. Tool:
+  `0x07010003`, `fw_encrypt` = 1, and 720 bytes after the payload: a 25-byte
+  binary prefix and 684 base64 characters that decode to 512 opaque bytes.
+  Calling that block an "RSA-signature tail" was an inference from its size;
+  nothing verifies it, and the multicast receiver does not look at it. Tool:
   `scripts/zyimage_generations.py`.
 
 ## 7. Kernel-module inventory (bringup reference)
