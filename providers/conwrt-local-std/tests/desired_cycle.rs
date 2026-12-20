@@ -382,7 +382,9 @@ async fn staged_changes_the_plan_would_commit_stop_the_apply() {
     match &error {
         ProfileRunError::Staged { count, lines } => {
             assert_eq!(*count, 1);
-            assert_eq!(lines, "wireless.radio0.txpower='20'");
+            // only the option PATH — the staged value is device data
+            // and never reaches a log
+            assert_eq!(lines, "wireless.radio0.txpower");
         }
         other => panic!("{other:?}"),
     }

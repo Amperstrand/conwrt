@@ -186,7 +186,8 @@ pub enum ProfileRunError {
     Staged {
         /// How many.
         count: usize,
-        /// The staged lines, as `uci changes` prints them.
+        /// The staged option PATHS (`uci changes` minus the values: a
+        /// staged value is device data and can be a credential).
         lines: String,
     },
     /// The instantiated plan still carries a secret URI or a digest
