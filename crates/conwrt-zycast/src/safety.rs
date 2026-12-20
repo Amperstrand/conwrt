@@ -237,6 +237,10 @@ pub fn evaluate(
                 "valid HDR0 image ({} bytes, both CRCs verified)",
                 img.data.len()
             )),
+            ImageKind::Hdr2 { .. } => GateStatus::Pass(format!(
+                "valid HDR2 image ({} bytes, both CRCs verified)",
+                img.data.len()
+            )),
             ImageKind::UImage { .. } if ov.allow_raw => GateStatus::Warn(
                 "raw uImage accepted via --allow-raw (no zytrx header: the \
                  receiver cannot verify it, and neither can we)"

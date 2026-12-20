@@ -42,6 +42,7 @@ use desired::ProfileAction;
 
 mod analyze;
 mod desired;
+mod hdr2;
 #[cfg(target_os = "linux")]
 mod recovery_flash;
 mod watch;
@@ -498,6 +499,12 @@ enum Command {
         /// `zytrx` subcommand.
         #[command(subcommand)]
         command: zytrx::ZytrxCommand,
+    },
+    /// Zyxel `HDR2` (EcoNet generation) firmware image tooling (`check`, `build`).
+    Hdr2 {
+        /// `hdr2` subcommand.
+        #[command(subcommand)]
+        command: hdr2::Hdr2Command,
     },
     /// Automated firmware/bootloader binary analysis (`image`, `bootloader`).
     Analyze {
@@ -1752,6 +1759,13 @@ fn main() -> ExitCode {
             })
         }
         Command::Zytrx { command } => match zytrx::run(command) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("conwrt: error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        Command::Hdr2 { command } => match hdr2::run(command) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("conwrt: error: {e}");
