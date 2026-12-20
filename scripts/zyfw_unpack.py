@@ -62,6 +62,9 @@ def parse_zytrx(data: bytes) -> dict[str, object]:
     header = bytearray(data[:ZYTRX_LEN])
     header[372:376] = b"\0\0\0\0"
     payload = data[len_h : len_h + len_p]
+    # encrypted packages (NR5101, NR7103) append a block after the payload;
+    # the image CRC at +0x0c is taken to len_t, over that block as well
+    body = data[len_h:len_t]
     return {
         "file_size": len(data),
         "len_h": len_h,
@@ -73,7 +76,7 @@ def parse_zytrx(data: bytes) -> dict[str, object]:
         "version": cstr(data[296:328]),
         "kernel_chksum": f"{struct.unpack('>I', data[364:368])[0]:#010x}",
         "payload_len_ok": len(payload) == len_p,
-        "payload_crc_ok": len(payload) == len_p and crc32_register(payload) == crc32_p,
+        "payload_crc_ok": len(body) == len_t - len_h and crc32_register(body) == crc32_p,
         "header_crc_ok": crc32_register(bytes(header)) == stored_h,
     }
 
