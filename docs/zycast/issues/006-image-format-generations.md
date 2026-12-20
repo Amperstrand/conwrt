@@ -139,8 +139,10 @@ They arm late and listen **once** per boot:
 | NR7103 `sbin/zyMultiboot` | `etc/rc3.d/S00zymtbtd.sh` on a normal boot | one `select`, 10 s, or `atoi(argv[2])` when the daemon is started with a second argument; nothing received → exit and the boot continues | strips the 380-byte header into `/tmp/sysupgrade.bin`, touches `/xnvfile/.upgraded_halt`, runs `/sbin/sysupgrade` |
 
 So the sender must already be streaming when the window opens, and a second attempt
-needs a reboot. On the NR7103 the halt file changes the next boot: the launcher then
-skips the daemon and shows the success pattern instead.
+needs a reboot. On the NR7103 the boot after an accepted transfer is not a normal
+one (corrected 2026-12-21): the launcher deletes the halt file, shows the success
+pattern and then blocks until the unit is power-cycled; the daemon listens again
+on the boot after that.
 
 What `/sbin/sysupgrade` accepts on the NR7103 is not a plain OpenWrt sysupgrade
 image. `platform_check_image` only tests for the gzip magic, and both upgrade paths

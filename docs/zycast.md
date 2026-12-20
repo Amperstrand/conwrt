@@ -5,6 +5,7 @@
 > - `docs/zycast/compatibility-matrix.md` — graded compatibility matrix across 14 Zyxel models (`crates/conwrt-zycast/profiles/`); its mechanical cells are pinned to the profiles by a test
 > - `docs/zycast/device-status.md` — per model: what is tested on hardware, what is hypothesized, what conwrt does today, and the next step (the ladder from hypothesized to tested)
 > - `docs/zycast/issues/006-image-format-generations.md` — the vendor image generations (plain, `HDR2`, encrypted) and why a signed package does not mean the multicast receiver checks signatures
+> - `docs/zycast/nr7102-nr7103-brick-review.md` — every write path on the two owner-gated units, what is left if a result does not boot, and the rules for any future send
 > - The open questions are GitHub issues #1267 to #1274; `docs/zycast/device-status.md` lists them with what each takes. Each issue is written to be worked from on its own.
 > - `docs/zycast/architecture.md` — layered Rust architecture (`conwrt zycast`, `conwrt zytrx`, `conwrt analyze`)
 > - `docs/zycast/lte5388-m804-report.md` — LTE5388-M804 research report and field record
