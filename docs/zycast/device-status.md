@@ -137,16 +137,24 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
   id `NR7102`, model id `0x07010002`; a 656-byte little-endian header with the
   on-disk magic `HDR2`; a plain LZMA payload; no encryption.
 - Known (stock firmware, decoded): the receiver is a userspace daemon,
-  `usr/sbin/zyMultiboot`, started by rcS late in boot. It listens for a few
-  seconds, so the sender must already be streaming when it arms; after a complete
-  transfer it writes **only the Kernel partition** with `mtd`, prints PASS or FAIL,
-  and then parks until the unit is power-cycled. Flags must be `0x00`: `0x01` is a
-  persistent engineering write on this model, which is why the profile's default
-  flags are now empty. The bench record counts seven accepted transfers for the
+  `usr/sbin/zyMultiboot`, started by rcS late in boot. It arms only once
+  `/proc/uptime` passes 55 s and then listens once, for 3 s, so the sender must
+  already be streaming when the window opens; after a complete transfer it writes
+  **only the Kernel partition** with `mtd`, prints PASS or FAIL, and then parks
+  until the unit is power-cycled. Flags must be `0x00`: `0x01` is a persistent
+  engineering write on this model, which is why the profile's default flags are
+  now empty. The bench record counts seven accepted transfers for the
   2026-12-13/14 campaign.
-- Unknown: the bootloader's own multicast client (there is one in the bootloader
-  image, but it is gated behind a serial console that has not been located); so
-  there is no known rescue path if a written image is valid but hangs.
+- Known (2026-12-20, static, from a Bootloader partition dump): the bootloader
+  is ZyXEL's zloader with a `Multiboot client version: 2.0`, reached by the serial
+  command `ATMB`. Its boot-time check of Kernel and Kernel2 is an `HDR2` check
+  (magic, length, image CRC, and an RSA step only when a hardware strap bit is
+  set). Its multicast client is not an `HDR2` route: the function that validates
+  and writes its downloads wants the older big-endian header, so by static reading
+  it rejects the vendor's own package. `docs/zycast/re-findings.md`, section 7.
+- Unknown: whether the bootloader's client ever runs without the serial console
+  (none has been located), so there is still no known rescue path if a written
+  image is valid but hangs. Nothing from the bootloader has been captured.
 - conwrt today: the profile carries the identity, but `zytrx build`, `analyze image`
   and the gates only know the 380-byte generation. Nothing can be validated or sent
   except as a raw image behind two overrides.
@@ -171,8 +179,15 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
   that did not flash. The package is still the rollback artifact for the web and
   USB paths — just not for multicast.
 - Unknown: whether a *plain* image with the right model id would be accepted (never
-  tried; the unit is owner-gated); the write targets; the arming time (the daemon
-  starts late in boot; the bench record has captures).
+  tried; the unit is owner-gated).
+- Known (2026-12-20, decoded to the instructions): the daemon listens once per
+  boot, for 10 s, and exits when nothing arrives, so the boot continues. After an
+  accepted transfer it strips the 380-byte header, touches
+  `/xnvfile/.upgraded_halt` — from the next boot on, the launcher skips the daemon
+  and shows the success pattern instead — and runs `/sbin/sysupgrade`. That takes
+  a gzip tar whose member names select the partitions to write, not a plain OpenWrt
+  sysupgrade image (`docs/zycast/issues/006-image-format-generations.md`, section
+  3). The stock package is encrypted, so its own member list has not been read.
 - Next step: framework work only. The correction to the earlier platform write-up is
   in `docs/NR7103-PLATFORM-RESEARCH.md` (dated note of 2026-12-20).
 

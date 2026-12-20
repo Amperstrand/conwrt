@@ -110,8 +110,21 @@ experimental boot).
    > no `ucert` binary). So the stock package, being encrypted, is refused by
    > this receiver — consistent with the multicast send of it that did not
    > flash — and whether a plain image with the right model id would be
-   > accepted is untested. The ladder's ranking stands: this is a userspace
-   > daemon that needs a bootable stock system, and the unit is owner-gated.
+    > accepted is untested. The ladder's ranking stands: this is a userspace
+    > daemon that needs a bootable stock system, and the unit is owner-gated.
+
+    > **Second pass, 2026-12-20** (the daemon, its launcher and the sysupgrade
+    > scripts were decoded). The daemon listens **once** per boot, for 10 s, and
+    > exits when nothing arrives. After an accepted transfer it strips the
+    > 380-byte header into `/tmp/sysupgrade.bin`, touches
+    > `/xnvfile/.upgraded_halt` and runs `/sbin/sysupgrade`; on the next boot the
+    > launcher sees the halt file, skips the daemon and shows the success pattern.
+    > `sysupgrade` there takes a gzip tar whose member names select the
+    > partitions (`boot*.img`, `*.squashfs`, `lk*.img`, `tee*.img`, `modem*.img`
+    > and others), each extracted to its partition with `tar -xzf … -O | dd`; a
+    > plain OpenWrt sysupgrade image is not that. So a multicast payload for this
+    > model would be such a tar in a plain 380-byte header with the right model id
+    > — a design question for the owner before any transfer (#1271).
 
 Recovery material: the full partition backup (53 files, SHA256-verified)
 restores any partition byte-for-byte via paths 1 or 2.
