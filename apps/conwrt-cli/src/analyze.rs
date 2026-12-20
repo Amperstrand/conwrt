@@ -340,10 +340,17 @@ fn analyze_bootloader(
                 let _ = printable;
             }
         }
-        println!(
-            "bootbase partition expected at {:#x} ({} bytes)",
-            p.partitions[0].offset, p.partitions[0].size
-        );
+        if p.partitions.is_empty() {
+            println!(
+                "note      : profile {} has no partition table, so offsets cannot be mapped",
+                p.model
+            );
+        } else {
+            println!(
+                "bootbase partition expected at {:#x} ({} bytes)",
+                p.partitions[0].offset, p.partitions[0].size
+            );
+        }
     } else if full_flash {
         println!("note      : pass --profile <model> to map offsets onto partitions");
     }

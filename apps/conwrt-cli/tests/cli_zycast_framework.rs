@@ -531,3 +531,27 @@ fn legacy_flat_zycast_validate_remains_compatible() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("all gates passed"));
 }
+
+#[test]
+fn analyze_bootloader_handles_a_profile_without_a_partition_table() {
+    // Several profiles carry no partitions (NR7102, NR7103, NR5101,
+    // LTE7480-M804, NR7302); --profile used to index partitions[0].
+    let dir = tmpdir("analyze");
+    let dump = dir.join("dump.bin");
+    let bytes: Vec<u8> = (0..65_536u32).map(|i| i as u8).collect();
+    std::fs::write(&dump, bytes).unwrap();
+    let out = conwrt()
+        .args([
+            "analyze",
+            "bootloader",
+            dump.to_str().unwrap(),
+            "--profile",
+            "nr7102",
+            "--full-flash",
+        ])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("has no partition table"), "{text}");
+}

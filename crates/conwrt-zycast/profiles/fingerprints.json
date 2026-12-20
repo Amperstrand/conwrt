@@ -51,14 +51,16 @@
       "description": "ARM Trusted Firmware boot chain (BL2 + FIP) without a Zyxel zloader/Multiboot partition: no zycast receiver expected.",
       "fingerprints": [
         { "string": "BL2", "where_": "partition label in flash layout / DTS" },
-        { "string": "FIP", "where_": "partition label in flash layout / DTS" }
+        { "string": "FIP", "where_": "partition label in flash layout / DTS" },
+        { "string": "u-boot-env", "where_": "partition label in the flash layout / DTS" }
       ],
+      "match_all": true,
       "multicast_receiver": false,
       "signature_gate": false,
       "sources": [
         "https://github.com/openwrt/openwrt/blob/master/target/linux/mediatek/dts/mt7986a-zyxel-ex5700-telenor.dts"
       ],
-      "notes": "Layout signature rather than a string banner: a flash dump whose partition table starts with BL2/u-boot-env/Factory/FIP (no 'zloader' partition) is the counter-example to 'Zyxel = zycast-capable'. Example: EX5700-Telenor (MT7986A)."
+      "notes": "Layout signature rather than a string banner: a flash dump whose partition table starts with BL2/u-boot-env/Factory/FIP (no 'zloader' partition) is the counter-example to 'Zyxel = zycast-capable'. Example: EX5700-Telenor (MT7986A). match_all is set because 'BL2' and 'FIP' are three bytes each and occur by chance in any compressed image (the NR7102 vendor firmware used to be reported as this family); a dump is identified only when all three layout strings occur."
     }
   ]
 }

@@ -119,7 +119,7 @@ pub fn load_profile_file(path: &Path) -> Result<Profile, ProfileError> {
     Profile::from_json(&text)
 }
 
-/// The bootloader family fingerprint database (`models/fingerprints.json`).
+/// The bootloader family fingerprint database (`profiles/fingerprints.json`).
 ///
 /// Used by the binary-analysis tooling to identify a bootloader dump and
 /// map it onto the family capabilities (and, transitively, the candidate
@@ -157,5 +157,37 @@ mod tests {
         let db = fingerprints();
         assert!(!db.families.is_empty());
         assert!(db.families.iter().any(|f| f.id == "zloader-1.30-multiboot"));
+    }
+
+    #[test]
+    fn short_layout_strings_do_not_identify_a_family_on_their_own() {
+        // "BL2" and "FIP" are three bytes each: they occur by chance in any
+        // compressed image (the NR7102 vendor firmware was reported as this
+        // family before match_all existed).
+        let db = fingerprints();
+        let mut blob = vec![0u8; 4096];
+        blob[100..103].copy_from_slice(b"BL2");
+        blob[200..203].copy_from_slice(b"FIP");
+        assert!(db.identify(&blob).is_none());
+    }
+
+    #[test]
+    fn a_layout_pattern_needs_all_of_its_strings() {
+        let db = fingerprints();
+        let layout = b"mtdparts=nand0:BL2@0(1m),u-boot-env@100000(512k),Factory@180000(2m),FIP@370000(2m),ubi@580000";
+        let (family, hit) = db
+            .identify(layout)
+            .expect("the BL2/FIP layout is identified when all its strings occur");
+        assert_eq!(family.id, "atf-bl2-fip");
+        assert_eq!(hit, "BL2");
+    }
+
+    #[test]
+    fn every_match_all_family_has_more_than_one_string() {
+        for family in &fingerprints().families {
+            if family.match_all {
+                assert!(family.fingerprints.len() > 1, "{}", family.id);
+            }
+        }
     }
 }

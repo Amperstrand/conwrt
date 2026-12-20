@@ -88,6 +88,21 @@ class TestZyfwUnpack:
         assert (tmp_path / "rootfs.cpio").read_bytes().startswith(b"070701")
         assert (tmp_path / "zytrx.json").is_file()
 
+    def test_image_crc_covers_a_trailing_block(self) -> None:
+        # the shape of the NR5101/NR7103 packages: the CRC at +0x0c runs to len_t, past len_p
+        base = vendor_image()
+        tail = b"\x0d" * 20 + b"QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\n"
+        data = bytearray(base + tail)
+        struct.pack_into(">I", data, 8, len(data))
+        struct.pack_into(">I", data, 12, zyfw_unpack.crc32_register(bytes(data[zyfw_unpack.ZYTRX_LEN :])))
+        header = bytearray(data[: zyfw_unpack.ZYTRX_LEN])
+        header[372:376] = b"\x00" * 4
+        struct.pack_into(">I", data, 372, zyfw_unpack.crc32_register(bytes(header)))
+        zt = zyfw_unpack.parse_zytrx(bytes(data))
+        assert isinstance(zt, dict)
+        assert (zt["payload_len_ok"], zt["payload_crc_ok"], zt["header_crc_ok"]) == (True, True, True)
+        assert zt["len_p"] == len(base) - zyfw_unpack.ZYTRX_LEN
+
     def test_rejects_non_zytrx_and_flags_corruption(self) -> None:
         with pytest.raises(ValueError):
             zyfw_unpack.parse_zytrx(b"HDR0" + b"\x00" * 400)
