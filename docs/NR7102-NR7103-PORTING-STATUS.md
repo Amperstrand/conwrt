@@ -286,3 +286,35 @@ behaviour — the backstop for a hang *before* the checkpoint — remains the op
 what the second approved experiment (the sub-threshold watchdog reload, launcher revision 16) measures.
 Revision 16 is built, reviewed, conditioned and installed as the host-side binary of record; its session
 follows behind its own GO row.
+
+## 9. 2026-12-20 — the sub-threshold probe: POSITIVE — the pair complete, two designed warm exits
+
+The second approved experiment ran on 2026-12-20 at 04:39 UTC, one attempt, inside the same envelope and
+again in the push form, with launcher revision 16 — the build whose trampoline differs from every earlier
+revision by one instruction: the watchdog is loaded with a short countdown (about 0.7–2 s across the
+candidate clock band) instead of the stock's long one. **The stock system was back 15.7 s after the drop —
+where the fork predicted, not in the stock's own long-reload band (33–39 s).** In the review's
+pre-registered words: *the reset came from the sub-threshold expiry — the fork's mechanism works on silicon.*
+The transcript matched the checker of record line for line, the dry run had passed, the unit's own checksum
+of the launcher (read on the unit before the launch) confirmed the forked binary, and all ten boot-critical
+partitions were identical before and after; the unit closed clean with no power cycle.
+
+**What it shows, and what it does not.** On one observation: the trampoline's watchdog reload takes on this
+silicon and its expiry resets. It does not show the bus clock itself — the review's caveat is bound to the
+reading (*the window is sub-threshold if and only if the unit's bus clock exceeds 66.7 MHz — never read on
+the unit; the window sits in a gap, not the stock's proven regime*), so a clock inside the candidate band is
+an inference from the timing, not a measurement; nor the stock firmware's prepared reset arm; nor whether
+the watchdog's threshold stage is edge- or level-triggered (a positive is decisive regardless of that).
+
+**The pair together.** Three RAM boots on this unit have now been template-perfect — the kernel boots, parks
+the other three cores in about 10 ms, and reaches its checkpoint — and there are **two demonstrated ways to
+hand the unit back to stock from inside the RAM-booted kernel**: a deliberate panic (17.7 s) and the
+trampoline's short watchdog reload (15.7 s). **The earlier freeze was an exit-design fact, not a boot
+problem:** the pre-fork reload's long countdown crosses the watchdog threshold; the short one does not.
+
+**What remains before the next rung.** The next live steps are owner decisions, each behind its own review
+and GO row: a longer RAM boot using the demonstrated deliberate reset as its exit; the RAM-persistence
+re-run on the new launcher; and two short qualification sessions last run on the older launcher. On the
+NR7103, the module-handover design's first two offline conditions closed under emulation — the vendor's
+module layout recovered from the stock bytes, the silent no-init load reproduced and fixed, the reset and
+the jump to the 6.6 kernel with its door both passing — and nothing has run on that unit.
