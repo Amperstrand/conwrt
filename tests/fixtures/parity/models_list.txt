@@ -20,7 +20,7 @@ ubnt-edgerouter-6p                        Ubiquiti      octeon/generic          
 ubnt-edgerouter-x                         Ubiquiti      ramips/mt7621           [sysupgrade]  EdgeRouter X (ER-X) — MediaTek MT7621A, 5x GbE, no WiFi
 virtual-x86-64                            QEMU          x86/64                  [sysupgrade]  Virtual x86_64 OpenWrt instance (QEMU/KVM) for CI testing
 zte-mf286d                                ZTE           ipq40xx/generic         [sysupgrade, tftp-blank-download, zte-suf-root-uimage]  MF286D LTE cat.12 router (IPQ4019 + MDM9650 modem, Nordic/Telia carrier family)
-zyxel-ex5700-telenor                      Zyxel         mediatek/filogic        [sysupgrade]  EX5700 (Telenor) — MediaTek MT7986B, WiFi 6 tri-band
+zyxel-ex5700-telenor                      Zyxel         mediatek/filogic        [sysupgrade]  EX5700 (Telenor) — MediaTek MT7986, WiFi 6E tri-band (2.4 + 5 + 6 GHz)
 zyxel-gs1900-24e                          Zyxel         realtek/rtl838x         [mtd-write, oem-http, serial-tftp-openwrt, sysupgrade]  GS1900-24E 24-port managed gigabit switch, Realtek RTL8382M
 zyxel-gs1900-8hp-a1                       Zyxel         realtek/rtl838x         [mtd-write, oem-http, serial-tftp-openwrt, sysupgrade]  GS1900-8HP A1 (formerly v2) 8-port PoE+ managed gigabit switch, Realtek RTL8380M, 70W PoE budget
 zyxel-gs1900-8hp-b1                       Zyxel         realtek/rtl838x         [mtd-write, oem-http, serial-tftp-openwrt, sysupgrade]  GS1900-8HP B1 (formerly v1) 8-port PoE+ managed gigabit switch, Realtek RTL8380M, 70W PoE budget
