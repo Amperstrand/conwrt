@@ -6,6 +6,16 @@
 
 use conwrt_protocols::zyhdr2::{HEADER_LEN, Hdr2Header, check};
 
+/// The names of the gates an image fails.
+fn failed_gates(image: &[u8]) -> Vec<&'static str> {
+    check(image, None, None)
+        .gates()
+        .iter()
+        .filter(|(_, gate)| gate.is_err())
+        .map(|(name, _)| *name)
+        .collect()
+}
+
 #[test]
 fn stock_hdr2_images_parse_and_pass_the_receiver_gates() {
     let Ok(dir) = std::env::var("CONWRT_ZY_IMAGES") else {
@@ -39,9 +49,7 @@ fn stock_hdr2_images_parse_and_pass_the_receiver_gates() {
         // and nothing else.
         let mut damaged = data.clone();
         damaged[HEADER_LEN + 5] ^= 0x80;
-        let damaged_report = check(&damaged, None, None);
-        assert!(damaged_report.image_crc.is_err(), "{}", name);
-        assert!(damaged_report.header_crc.is_ok(), "{}", name);
+        assert_eq!(failed_gates(&damaged), ["image CRC"], "{}", name);
 
         // A partition dump: the image followed by what the partition holds
         // after it. The range the bootloader checks still verifies; the
@@ -49,9 +57,7 @@ fn stock_hdr2_images_parse_and_pass_the_receiver_gates() {
         // as it stands.
         let mut padded = data.clone();
         padded.extend_from_slice(&[0xFFu8; 4096]);
-        let padded_report = check(&padded, None, None);
-        assert!(padded_report.image_crc.is_ok(), "{}", name);
-        assert!(padded_report.length.is_err(), "{}", name);
+        assert_eq!(failed_gates(&padded), ["file length"], "{}", name);
     }
     assert!(used > 0, "no HDR2 image found in {dir}");
 }

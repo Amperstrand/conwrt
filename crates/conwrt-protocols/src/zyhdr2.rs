@@ -684,7 +684,7 @@ mod tests {
         let mut h = [0u8; HEADER_LEN];
         h[0..4].copy_from_slice(&MAGIC);
         put_le32(&mut h, OFF_LEN_H, HEADER_LEN as u32);
-        put_le32(&mut h, OFF_LEN_T, 0x10f6_531);
+        put_le32(&mut h, OFF_LEN_T, 0x010f_6531);
         h[OFF_VER_INT..OFF_VER_INT + 8].copy_from_slice(b"5.0.0.0\n");
         h[OFF_VER_EXT] = b'\n';
         h[OFF_CODE..OFF_CODE + 13].copy_from_slice(b"3 6035 122 0\n");
