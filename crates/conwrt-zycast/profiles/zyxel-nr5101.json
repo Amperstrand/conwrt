@@ -6,7 +6,7 @@
   "zytrx": {
     "board_id": "NR5101",
     "chip_id": "MT7621A",
-    "model_id": null
+    "model_id": "0x05010001"
   },
   "hardware": {
     "soc": null,
@@ -24,7 +24,7 @@
     "writes_both_partitions": true,
     "write_map": {},
     "max_image_bytes": null,
-    "bootloader_family": "zloader-1.30-multiboot",
+    "bootloader_family": "unknown",
     "signature_gate": false,
     "default_flags": ["set-debug"],
     "country_code": "FF"
@@ -33,8 +33,9 @@
   "evidence": {
     "grade": "unverified",
     "sources": [
-      "https://www.zyxel.com/global/en/products/mobile-broadband/nr5101"
+      "https://www.zyxel.com/global/en/products/mobile-broadband/nr5101",
+      "https://download.zyxel.com/NR5101/firmware/NR5101_V1.00(ABVC.6)C1.zip"
     ],
-    "notes": "Indoor sibling of the NR7101, same product generation. No OpenWrt support upstream (no DTS in the OpenWrt tree), no zytrx model id published, no zycast report found. Requires --allow-unverified and manual serial-console confirmation of 'Multiboot Listening...' before any send attempt."
+    "notes": "Indoor sibling of the NR7101 on the same SoC: the vendor image V1.00(ABVC.6)C1 carries chipid MT7621A, boardid NR5101 and model id 0x05010001. No OpenWrt support upstream (no DTS in the OpenWrt tree), no zycast report found, and the receiver has never been captured: until 2026-12-20 the bootloader family was assumed to be the NR7101's, which is why the family is now 'unknown'. Two vendor facts matter: (1) the package is an ENCRYPTED one (fw_encrypt 1, OpenSSL Salted__ payload, a 370-byte block after the payload), the newer generation that the NR7103's stock multicast daemon refuses outright; a stock NR5101 may or may not accept it over multicast; (2) this builder stores the model id LITTLE-ENDIAN (bytes 01 00 01 05), while conwrt's 'zytrx build' writes 0x05010001 big-endian (05 01 00 01) like the NR7101 vendor tool. A receiver that compares the field as a little-endian integer would refuse a conwrt-built image with 'Wrong Model ID' (harmless, nothing written); a receiver that uses the NR7101's digit gate would accept it. Either way nothing is known about the write targets, the listen window or the flags on this model. Requires --allow-unverified and manual serial-console confirmation before any send attempt; the first thing to capture is the boot log at power-on (bootloader-level 'Multiboot Listening' versus a userspace zyMultiboot). Next steps: docs/zycast/device-status.md."
   }
 }

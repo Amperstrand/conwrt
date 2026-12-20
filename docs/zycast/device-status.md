@@ -1,0 +1,297 @@
+# Zyxel zycast device status: what is tested, what is hypothesized, and the next step
+
+Status date: 2026-12-20. Scope: every model in the profile registry
+(`crates/conwrt-zycast/profiles/`), which is what `conwrt zycast profiles` lists.
+Companion records: `compatibility-matrix.md` (one line per model, kept in step with
+the profiles by a test), `issues/006-image-format-generations.md` (why the vendor
+images differ and what that means for a multicast flash), `docs/NR7102-NR7103-PORTING-STATUS.md`
+(the two owner-gated units). Everything here is species-level: no unit identifiers,
+no bench addresses.
+
+---
+
+## 0. How to read this
+
+"Tested like the NR7101" means three separate things, and a model can have one
+without the others. Each row below is graded on all three:
+
+| axis | question | values |
+| --- | --- | --- |
+| **Receiver evidence** | what has actually been *seen* on this model | **tested** (a zycast flash accepted on real hardware) · **tested-negative** (a transfer tried, refused or not accepted) · **field** (third parties flash it with the reference tool) · **decoded** (the receiver binary was read, nothing accepted) · **documented** (an authoritative source says it works) · **hypothesized** (nothing on this model) |
+| **Write map** | do we know which flash offsets a transfer rewrites | **serial-verified** · **inferred** (same board or same family) · **unknown** |
+| **conwrt** | what `conwrt zycast` does with the profile today | see the table |
+
+The grade column is the profile's `evidence.grade` and is pinned to the registry by
+`crates/conwrt-zycast/tests/matrix_sync.rs`.
+
+Two kinds of receiver exist and they are not interchangeable:
+
+- **Bootloader-level** (NR7101, and the MT7621 LTE family by inference): the
+  receiver lives in the bootloader and runs on every boot. It is a *rescue path*:
+  it works when the installed firmware is dead.
+- **Stock-userspace** (NR7102, NR7103): the receiver is a daemon inside the
+  running vendor firmware, started late in boot. It is an *install path only*: it
+  needs a bootable stock system, it writes one slot, and an image that is accepted
+  but hangs cannot be recovered through it.
+
+## 1. Status at a glance
+
+<!-- status-table-start -->
+| model | grade | platform | receiver evidence | write map | like the NR7101? | conwrt today | next step | prompt |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| NR7101 | proven | MT7621AT, plain `0RDH` package | tested (flash proven on hardware; receiver serial-verified) | serial-verified: Kernel + Kernel2 | it is the baseline | `send` by default; simulator on | nothing for zycast | — |
+| LTE5388-M804 | proven | MT7621A, plain `0RDH` package | tested (zycast flash accepted 2026-12-13, then a permanent OpenWrt install) | inferred (same board as LTE5398-M904) | yes at the flash level; no serial capture of the receiver | `send` by default; simulator on | optional: dump the bootloader from the running unit to confirm the family | `prompts/zycast-01-offline-evidence.md` (dump variant) |
+| LTE5398-M904 | documented | MT7621AT, plain generation (upstream images) | documented by the OpenWrt port author; never exercised by this project | inferred (family) | expected to be; not shown | `send` by default; simulator on | the cheapest model to turn into "tested": serial header known (J5, 57600 8N1) | `prompts/zycast-02-first-transfer.md` |
+| LTE7480-M804 | documented | outdoor sibling of the LTE5388-M804 | documented by a community port; thread not archived | unknown | probably not the same bootloader chain; unknown | `send` by default (no model id: `--allow-unknown-model`); simulator off | a human archives the install thread; then dump the bootloader for the write map | `prompts/zycast-01-offline-evidence.md` |
+| NR7302 | field-tested | SoC not recorded; no serial, no geometry | field (third-party guide, reference tool, 1–2 h) | unknown | unknown: nothing captured, and the guide's 1–2 hours is far slower than the NR7101's minutes | `send` by default at 20 ms pacing (no model id: `--allow-unknown-model`); simulator off | from a unit that already runs a custom image: dump the bootloader and `/proc/mtd` | `prompts/zycast-01-offline-evidence.md` (dump variant) |
+| LTE3301-PLUS | derived | MT7621A, upstream images | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | confirm the upstream install instructions name zycast, then a first transfer with serial attached | `prompts/zycast-02-first-transfer.md` |
+| LTE7490-M904 | derived | MT7621A, upstream images | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | same as LTE3301-PLUS | `prompts/zycast-02-first-transfer.md` |
+| NR7102 | derived | EcoNet EN7565, `HDR2` package | tested on hardware, but through the stock-userspace daemon (bench record, seven transfers of 2026-12-13/14) | unknown to conwrt (the daemon writes Kernel only) | no: other container, other receiver class | nothing sends without `--allow-unverified` and `--allow-raw`; simulator off; conwrt cannot build or check an `HDR2` image | framework work first (issue 006, W1 and W3); hardware is owner-gated | `docs/NR7102-NR7103-PORTING-STATUS.md` |
+| NR7103 | blocked | MediaTek MT6890, encrypted `0RDH` package | decoded (receiver binary read); tested-negative once (the vendor's encrypted package did not flash) | unknown | no | refuses (blocked) | framework work only; hardware is owner-gated | `docs/NR7102-NR7103-PORTING-STATUS.md` |
+| NR5101 | unverified | MT7621A, encrypted package (`fw_encrypt` 1) | hypothesized (nothing captured) | unknown | unknown: same SoC, newer package generation | `send` with `--allow-unverified`; simulator off; a conwrt-built image carries the model id in the other byte order from the vendor's | capture the boot log at power-on (bootloader-level or userspace receiver?); then dump the bootloader | `prompts/serial-02-bootloader-explore.md` |
+| WSM20 | unverified | MT7621A (Multy M1), zloader 2.x | hypothesized (no zycast evidence at all) | inferred (DTS only) | no evidence either way | `send` with `--allow-unverified` and `--allow-unknown-model`; simulator on | parse the vendor package, then dump the bootloader | `prompts/zycast-01-offline-evidence.md` |
+| EX5601-T0 | unverified | MT7986A (Filogic 830), zloader chain; Multiboot 1.6 suspected | hypothesized gate: its sibling DX5401-B1 was refused | unknown | no | refuses (signature gate; no override) | decode the Multiboot 1.6 signature check from a bootloader dump; use the upstream install path meanwhile | `prompts/re-04-bootloader-reflash-lab.md` |
+| DX5401-B1 | blocked | Multiboot 1.6 | tested-negative (third party, serial-captured: "Verifying Digital Signature") | unknown | no | refuses (blocked) | nothing for zycast unless the signed format is decoded | `prompts/re-04-bootloader-reflash-lab.md` |
+| EX5700 | blocked | MT7986A (Filogic 830), BL2/FIP chain | not a zycast device (no receiver on this chain) | unknown | no | refuses (blocked) | use the upstream install path | — |
+<!-- status-table-end -->
+
+Two more models are named by the NR7302 guide as behaving like it, the **NR7301**
+and the **NR7303**. Neither has a profile. The model-id rule predicts `0x07030001`
+and `0x07030003`; neither has been read off an image, so they stay predictions.
+
+## 2. What is known and unknown, per model
+
+### NR7101 — the baseline (tested)
+
+- Known: the bootloader's receiver ("Z-LOADER V1.30", "Multiboot Listening") runs
+  on every boot with a window of about 7 s; the transfer is verified by two CRCs and
+  the model id; both kernel slots are written; bad blocks are skipped. Serial logs
+  and the working procedure are in `docs/zycast.md` and the handbook.
+- Unknown: nothing that blocks a flash.
+- conwrt: full support (profile, simulator, sender).
+
+### LTE5388-M804 — tested, without the serial proof
+
+- Known: the vendor package is the plain generation (380-byte big-endian header,
+  uImage "OpenWrt Linux-3.10.14", both CRCs verify); a zycast transfer of a
+  re-headered recovery image was accepted on a real unit on 2026-12-13 and the unit
+  then ran a permanent OpenWrt install
+  (`lte5388-m804-report.md`, `docs/lte5388-m804/LTE5388-M804-BRINGUP.md`).
+- Unknown: the receiver's own output. The write map is the LTE5398-M904's, taken
+  from the device tree and corroborated by the outcome, not read off the wire.
+- Next step (optional, read-only): from the running unit,
+  `dd if=/dev/mtd0ro bs=64k count=8 of=bootloader.bin` then
+  `conwrt analyze bootloader bootloader.bin` — that turns the inferred family into
+  an identified one.
+
+### LTE5398-M904 — documented, the cheapest next "tested"
+
+- Known: upstream OpenWrt support; the port author's statement that it is flashed
+  "the same way the NR7101 can"; the serial header (J5, 57600 8N1) and the
+  bootloader's TFTP address; the full partition layout from the DTS.
+- Unknown: no conwrt transfer has been run; no serial capture of a receive.
+- Next step: a first transfer with the console attached, following
+  `prompts/zycast-02-first-transfer.md`. It is the lowest-risk candidate because the
+  serial console and a TFTP fallback both exist.
+
+### LTE7480-M804 — documented, thin
+
+- Known: a community port installs it in two stages (an initramfs image by the web
+  GUI or by "the tool"); the model id `0x07040800` is recorded in the profile, but
+  it is not in the in-repo copy of the upstream zytrx table.
+- Unknown: the write map, the bootloader family, whether "the tool" is zycast.
+- Next step: archive the thread (it sits behind an anti-bot wall); then dump the
+  bootloader from a unit.
+
+### NR7302 — field-tested with the reference tool
+
+- Known: a third-party guide flashes it with the OpenWrt reference `zycast` tool at
+  20 ms pacing for 1–2 hours on an isolated switch; the LED pattern that means
+  success.
+- Unknown: the chip, the model id (the rule predicts `0x07030002`; never read off an
+  image), the write map, the bootloader. conwrt therefore has no simulator for it
+  and no size cap.
+- Next step: from a unit that already runs a custom image (the guide's), dump the
+  bootloader partition and `/proc/mtd`; run `conwrt analyze bootloader` on the dump.
+  That one read-only step gives the family and, with the partition list, the geometry.
+
+### LTE3301-PLUS and LTE7490-M904 — derived
+
+- Known: upstream OpenWrt support; both are in the upstream zytrx table with model
+  ids `0x03030001` and `0x07040900`; DTS geometry.
+- Unknown: any zycast transfer on these models.
+- Next step: read the upstream commit or wiki page for each. If it names the zycast
+  procedure as the install method, the grade rises to documented. Then a first
+  transfer with serial attached.
+
+### NR7102 — tested on hardware, but not the way the NR7101 is
+
+- Known (vendor package V1.00(ABYD.2)C0, parsed offline): chip id `en7565`, board
+  id `NR7102`, model id `0x07010002`; a 656-byte little-endian header with the
+  on-disk magic `HDR2`; a plain LZMA payload; no encryption.
+- Known (stock firmware, decoded): the receiver is a userspace daemon,
+  `usr/sbin/zyMultiboot`, started by rcS late in boot. It listens for a few
+  seconds, so the sender must already be streaming when it arms; after a complete
+  transfer it writes **only the Kernel partition** with `mtd`, prints PASS or FAIL,
+  and then parks until the unit is power-cycled. Flags must be `0x00`: `0x01` is a
+  persistent engineering write on this model, which is why the profile's default
+  flags are now empty. The bench record counts seven accepted transfers for the
+  2026-12-13/14 campaign.
+- Unknown: the bootloader's own multicast client (there is one in the bootloader
+  image, but it is gated behind a serial console that has not been located); so
+  there is no known rescue path if a written image is valid but hangs.
+- conwrt today: the profile carries the identity, but `zytrx build`, `analyze image`
+  and the gates only know the 380-byte generation. Nothing can be validated or sent
+  except as a raw image behind two overrides.
+- Next step: framework work — `HDR2` support (issue 006, W1) and a profile contract
+  for userspace receivers (W3). Any send on a real unit is owner-gated: the stock
+  receiver is on the campaign stop-list.
+
+### NR7103 — decoded, blocked
+
+- Known (public package V1.00(ACCZ.1)C0): chip id `mt6890`, model id `0x07010003`;
+  the payload is encrypted (`fw_encrypt` = 1) and a 720-byte block follows it.
+- Known (banked stock rootfs, decoded): the receiver is a userspace daemon,
+  `sbin/zyMultiboot`, started by `etc/rc3.d/S00zymtbtd.sh` on a normal boot. Its
+  strings name what it enforces: the `zyx` packet signature, the `0RDH` magic, the
+  model id, the header CRC and the image CRC. It refuses encrypted images outright
+  ("Multiboot doesn't support encrypted firmware now! Stop upgrade.") and then hands
+  the file to `/sbin/sysupgrade`. It contains no signature verification; the RSA and
+  AES gate is on the web-upgrade path (`zcmd`, `chkinfo`, `/etc/pubKey.pem`).
+- Consequence: the vendor's own public package, being encrypted, is refused by the
+  stock receiver as shipped. That is consistent with the one multicast send of it
+  that did not flash. The package is still the rollback artifact for the web and
+  USB paths — just not for multicast.
+- Unknown: whether a *plain* image with the right model id would be accepted (never
+  tried; the unit is owner-gated); the write targets; the arming time (the daemon
+  starts late in boot; the bench record has captures).
+- Next step: framework work only. The correction to the earlier platform write-up is
+  in `docs/NR7103-PLATFORM-RESEARCH.md` (dated note of 2026-12-20).
+
+### NR5101 — hypothesized, with two concrete obstacles
+
+- Known (public package V1.00(ABVC.6)C1): MT7621A, model id `0x05010001`, kernel
+  4.4.198. The package is encrypted (`Salted__` payload, `fw_encrypt` = 1) with a
+  370-byte block after the payload. And this builder stores the model id
+  **little-endian** (bytes `01 00 01 05`), unlike every other vendor image seen.
+- Unknown: everything about the receiver. Is it in the bootloader (like the NR7101)
+  or a userspace daemon (like the NR7103)? Does it refuse encrypted images too?
+  Would it accept a plain one? Nothing has been captured.
+- What follows: a conwrt-built image carries the model id big-endian
+  (`05 01 00 01`). A receiver comparing the field as a little-endian integer would
+  refuse it as the wrong model — harmless, nothing written. A receiver using the
+  NR7101's digit gate would accept it. Either way the first step is a capture, not a
+  send.
+- Next step: serial console at power-on (baud unknown: try 57600 and 115200) and look
+  for the receiver's banner; with stock root, `ls /sbin/zyMultiboot /usr/sbin/zyMultiboot`
+  and `cat /proc/mtd`, then dump the bootloader. The per-profile byte order for
+  `zytrx build` is issue 006, W2.
+
+### WSM20 — hypothesized
+
+- Known: MT7621A, a zloader 2.x bootloader (the family record lists no multicast
+  receiver for it), DTS partition layout, upstream OpenWrt support.
+- Unknown: whether any multicast receiver exists; the write map (the DTS is not the
+  bootloader's map); the model id (the rule does not apply to the name).
+- Next step: `python3 scripts/zyimage_generations.py parse` on the vendor package;
+  read the upstream install instructions; dump the bootloader.
+
+### EX5601-T0 and DX5401-B1 — the signed family
+
+- Known: the bootloader family "Multiboot client version: 1.6" receives the stream
+  and rejects unsigned images at "Verifying Digital Signature". This is captured on
+  a DX5401-B1 by a third party; for the EX5601-T0 it is inferred from the shared
+  family and the `zloader` partition in its stock DTS. conwrt treats both as gated
+  and has no override for it.
+- Unknown: the signature format and whether anything but the vendor can produce an
+  acceptable image.
+- Next step: decode the check from a bootloader dump before anything else; until
+  then these are not zycast candidates and OpenWrt goes in by the upstream
+  install path.
+
+### EX5700 — not a zycast device
+
+- Known: Telenor variant on the MT7986A / Filogic 830 platform with a BL2/FIP boot
+  chain and no zloader partition. It is the counter-example to "Zyxel means zycast".
+- Next step: none for zycast.
+
+## 3. The ladder from hypothesized to tested
+
+Each rung changes what the profile may claim. Do them in order; a rung that is
+skipped leaves the model at the lower grade.
+
+| rung | needs | what you do | what it establishes | risk |
+| --- | --- | --- | --- | --- |
+| 1. Offline | the vendor package | `python3 scripts/zyimage_generations.py parse <vendor.bin>`; put chip id, model id and byte order into the profile's `zytrx` block | identity and container generation; whether the package is encrypted | none |
+| 2. Fingerprint | a unit with root or serial (read-only) | dump the bootloader partition; `conwrt analyze bootloader <dump>`; with `/proc/mtd`, fill `partitions` and the write map | the bootloader family; the simulator becomes usable | none |
+| 3. Listen window | a serial console | capture the boot log at power-on; for a userspace receiver, capture the daemon's start | where the receiver lives and when it arms | none without a send |
+| 4. First transfer | everything above, a rollback artifact, an isolated segment | `conwrt zycast validate` → `simulate` → `observe` → `send --dry-run` → `send` | **tested**: grade `proven` with the capture, serial log and post-boot proof banked | the family's brick class |
+
+Rung 1 is free of hardware and is the one to do for every model that has a public
+package; `prompts/zycast-01-offline-evidence.md` is the brief. Rung 4 is
+`prompts/zycast-02-first-transfer.md`; it must not be run on the NR7102 or the NR7103
+without a row in the owner's decision log.
+
+## 4. The commands, per situation
+
+```sh
+# what conwrt knows today
+conwrt zycast profiles
+
+# a vendor package, offline (both CRCs, identity, generation, encryption)
+python3 scripts/zyimage_generations.py parse V1.00\(ABVC.6\)C1.bin
+python3 scripts/zyimage_generations.py model-id NR5101 WSM20
+
+# a plain-generation package, unpacked (kernel config, initramfs)
+python3 scripts/zyfw_unpack.py 100ABSQ4C0.bin out/
+
+# a bootloader dump
+conwrt analyze bootloader bootloader.bin
+
+# build and check an image for a model of the plain generation
+conwrt zytrx build --profile lte5398-m904 --sw-version "9.99(TEST.0)" payload.bin --output recovery.bin
+conwrt analyze image recovery.bin
+
+# the gates, without traffic
+conwrt zycast validate --profile lte5398-m904 recovery.bin
+conwrt zycast send --profile lte5398-m904 --dry-run recovery.bin
+
+# the receiver simulator: a synthetic image of the given size, no traffic
+conwrt zycast simulate --profile lte5398-m904 --image-size 8000000
+
+# passive: is anything else sending on the flashing port?
+conwrt zycast observe --seconds 60
+```
+
+`zytrx build` writes the 380-byte big-endian header. For the NR7102 (`HDR2`) it
+builds an image of the wrong generation, and for the NR5101 it writes the model id in
+the byte order the vendor did not use. Both are open work items in issue 006.
+
+## 5. Corrections made on 2026-12-20
+
+The research session of 2026-12-20 moved several models; these records changed with
+it, and each change says what was wrong before:
+
+- `zyxel-nr7102.json` said MT7621A and the NR7101's bootloader family. Both were
+  assumptions; the vendor package says otherwise.
+- `zyxel-nr7103.json` said "no zytrx model id is known" and "vendor firmware not
+  published". The public package exists and carries the id.
+- `zyxel-nr5101.json` assumed the NR7101's bootloader family. Nothing supports that;
+  the family is now `unknown`.
+- `zyxel-lte5388-m804.json` was still `derived` although the flash had been accepted
+  the same day; it is `proven` now.
+- `docs/NR7103-PLATFORM-RESEARCH.md` said the multicast path enforces the RSA and
+  AES gate. It does not; a dated note is appended there.
+
+## Sources
+
+- Vendor packages parsed offline on 2026-12-20 (MD5 in `tests/test_zyimage_generations.py`):
+  NR5101 V1.00(ABVC.6)C1, LTE5388-M804 1.00(ABSQ.4)C0, NR7102 V1.00(ABYD.2)C0 from
+  `https://download.zyxel.com/<model>/firmware/`; NR7103 V1.00(ACCZ.1)C0 from the
+  campaign's banked copy.
+- NR7103 stock rootfs and the NR7102 stock receiver: the private bench record; the
+  facts above are the species-level extract.
+- `docs/zycast/lte5388-m804-report.md`, `docs/lte5388-m804/LTE5388-M804-BRINGUP.md`
+  (LTE5388-M804), `docs/zycast/issues/001`–`004` (earlier findings),
+  `docs/NR7102-NR7103-PORTING-STATUS.md`, `docs/NR7103-PLATFORM-RESEARCH.md`.
+- The sources listed per row in `compatibility-matrix.md`.
