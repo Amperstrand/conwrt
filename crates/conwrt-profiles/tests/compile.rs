@@ -1835,8 +1835,7 @@ fn the_shipped_wds_examples_are_valid_profiles() {
     // docs/REPEATER-BACKHAUL.md points at both; they must never drift
     // from the parser or the compiler. Field-proven shape: 2026-12-20,
     // EX5700 pair, OpenWrt 25.12.6 (gangap + gangap-ext).
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../examples/profile.v1");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/profile.v1");
 
     let repeater_text =
         std::fs::read_to_string(root.join("wds-repeater.toml")).expect("wds-repeater.toml");
@@ -1889,11 +1888,12 @@ fn the_shipped_wds_examples_are_valid_profiles() {
         .ops
         .iter()
         .filter_map(|op| match op {
-            PlanOp::UciAddList { section, option, value, .. }
-                if section == "@device[0]" && option == "ports" =>
-            {
-                Some(value.as_str())
-            }
+            PlanOp::UciAddList {
+                section,
+                option,
+                value,
+                ..
+            } if section == "@device[0]" && option == "ports" => Some(value.as_str()),
             _ => None,
         })
         .collect();
@@ -1920,17 +1920,20 @@ fn the_shipped_wds_examples_are_valid_profiles() {
                 && options.contains(&("interface".to_string(), UciValue::Literal("lo".to_string())))
     )));
 
-    let ap_text = std::fs::read_to_string(root.join("wds-backhaul-ap.toml"))
-        .expect("wds-backhaul-ap.toml");
+    let ap_text =
+        std::fs::read_to_string(root.join("wds-backhaul-ap.toml")).expect("wds-backhaul-ap.toml");
     let ap = parse(&ap_text);
     assert_eq!(ap.id, "wds-backhaul-ap");
     assert_eq!(ap.state.uci.len(), 2);
-    assert_eq!(
-        ap.state.uci_absent.options,
-        ["wireless.radio1.disabled"]
-    );
-    let offline_ap = compile(&ap, None, &DeviceState::OpenWrt, &model("25.12.6", &[]), None)
-        .expect("the backhaul-ap example renders");
+    assert_eq!(ap.state.uci_absent.options, ["wireless.radio1.disabled"]);
+    let offline_ap = compile(
+        &ap,
+        None,
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect("the backhaul-ap example renders");
     assert!(offline_ap.plan.ops.iter().any(|op| matches!(
         op,
         PlanOp::SetUciSection { section, options, .. }
@@ -1940,9 +1943,11 @@ fn the_shipped_wds_examples_are_valid_profiles() {
                 && options.contains(&("encryption".to_string(), UciValue::Literal("sae".to_string())))
     )));
     // the fragment arms the radio: the disabled flag must go
-    assert!(offline_ap
-        .plan
-        .ops
-        .iter()
-        .any(|op| matches!(op, PlanOp::UciDeleteOption { option, .. } if option == "disabled")));
+    assert!(
+        offline_ap
+            .plan
+            .ops
+            .iter()
+            .any(|op| matches!(op, PlanOp::UciDeleteOption { option, .. } if option == "disabled"))
+    );
 }
