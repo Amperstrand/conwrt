@@ -118,7 +118,9 @@ experimental boot).
     > exits when nothing arrives. After an accepted transfer it strips the
     > 380-byte header into `/tmp/sysupgrade.bin`, touches
     > `/xnvfile/.upgraded_halt` and runs `/sbin/sysupgrade`; on the next boot the
-    > launcher sees the halt file, skips the daemon and shows the success pattern.
+    > launcher deletes the halt file, shows the success pattern and then blocks
+    > until the unit is power-cycled (corrected 2026-12-21), and the daemon
+    > listens again on the boot after that.
     > `sysupgrade` there takes a gzip tar whose member names select the
     > partitions (`boot*.img`, `*.squashfs`, `lk*.img`, `tee*.img`, `modem*.img`
     > and others), each extracted to its partition with `tar -xzf … -O | dd`; a

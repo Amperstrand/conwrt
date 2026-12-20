@@ -4,9 +4,10 @@ Status date: 2026-12-20. Scope: every model in the profile registry
 (`crates/conwrt-zycast/profiles/`), which is what `conwrt zycast profiles` lists.
 Companion records: `compatibility-matrix.md` (one line per model, kept in step with
 the profiles by a test), `issues/006-image-format-generations.md` (why the vendor
-images differ and what that means for a multicast flash), `docs/NR7102-NR7103-PORTING-STATUS.md`
-(the two owner-gated units). Everything here is species-level: no unit identifiers,
-no bench addresses.
+images differ and what that means for a multicast flash), `nr7102-nr7103-brick-review.md`
+(the write paths of the two owner-gated units, reviewed 2026-12-21),
+`docs/NR7102-NR7103-PORTING-STATUS.md` (the campaign state of those units).
+Everything here is species-level: no unit identifiers, no bench addresses.
 
 ---
 
@@ -183,11 +184,18 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
 - Known (2026-12-20, decoded to the instructions): the daemon listens once per
   boot, for 10 s, and exits when nothing arrives, so the boot continues. After an
   accepted transfer it strips the 380-byte header, touches
-  `/xnvfile/.upgraded_halt` — from the next boot on, the launcher skips the daemon
-  and shows the success pattern instead — and runs `/sbin/sysupgrade`. That takes
-  a gzip tar whose member names select the partitions to write, not a plain OpenWrt
-  sysupgrade image (`docs/zycast/issues/006-image-format-generations.md`, section
-  3). The stock package is encrypted, so its own member list has not been read.
+  `/xnvfile/.upgraded_halt` and runs `/sbin/sysupgrade`. That takes a gzip tar
+  whose member names select the partitions to write, not a plain OpenWrt sysupgrade
+  image (`docs/zycast/issues/006-image-format-generations.md`, section 3). The
+  stock package is encrypted, so its own member list has not been read.
+- Corrected 2026-12-21 (the 2026-12-20 note said the launcher skips the daemon
+  from then on): the boot after an accepted transfer is not a normal one.
+  `S00zymtbtd.sh` is the first script of run level 3; it deletes the halt file,
+  shows the success pattern and then blocks in a foreground loop until the unit is
+  power-cycled. Nothing later in that boot runs. After the power cycle the file is
+  gone and the daemon listens again — whatever the transfer did or did not write.
+- The write paths of both units and what is left if a result does not boot:
+  `docs/zycast/nr7102-nr7103-brick-review.md`.
 - Next step: framework work only. The correction to the earlier platform write-up is
   in `docs/NR7103-PLATFORM-RESEARCH.md` (dated note of 2026-12-20).
 

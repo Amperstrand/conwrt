@@ -160,6 +160,32 @@ then slave, and prints `no choose any image ,error!` when both fail.
 | the decompressed kernel must not overlap the bootloader's RAM image | `boot.img decompress kernel error, overlap bootram image.` | P | 0x83FB864C–0x83FB8680 |
 | `kernelChksum` (+0x16c) | never read | P | no instruction forms the header address +0x16c; every 0x16c displacement in the stage is stack-relative |
 
+**Which image is tried, and in what order (added 2026-12-21).** The handler behind
+the three call sites above is the bootloader's `linux` console command
+(command-table entry at file offset 0x3F494: handler 0x83FB1B94).
+
+| Claim | Status | Evidence |
+|---|---|---|
+| It checks the image at `*(0x840103DC) + *(0x840103E0)` first: the flash base plus the boot partition offset | P | 0x83FB1C2C, 0x83FB1C34 |
+| The boot partition offset is the `Kernel` partition's. It has exactly two writers in the stage: the result of the partition lookup 0x83FCF0DC (`Kernel`, string 0x83FF4270, lookup helper 0x83FCEF5C), stored at 0x83FCF418; and the constant 3 for the SoC class where bit 2 of `*(0xBFA10114)` is clear, at 0x83FB7CFC | P | every `sw` to 0x840103E0 in the stage |
+| When that check fails the handler moves to `Kernel2`: base + off(Kernel) + off(Kernel2) − off(Kernel), from the lookups 0x83FCF104 (`Kernel2`, string 0x83FF4288) and 0x83FCF0B4 (`Kernel`) | P | 0x83FB1BFC–0x83FB1C28 |
+| It then calls the check with 0 again and with 1 (0x83FB1E20, 0x83FB1E30); argument 1 verifies the image at `Kernel2`. Success prints `from main` (0x83FF1B5C) or `from slave` (0x83FF1B68) and stores a marker byte, 0 or 1, at one below the header's +0x80 value (0x80002000 in the stock header; what reads the marker was not traced) | P (the store), I (its meaning) | 0x83FB1E48, 0x83FB1EE8 |
+| When both fail it returns −1 to the command loop | P | 0x83FB1E3C–0x83FB1E44 |
+| Nothing else selects the image: the handler reads only the chip id (`*(0xBFB00064)`), the strap-class bit (`*(0xBFA10114)`) and `*(0xBFB40004)`. No reset-cause register, no watchdog status, no boot counter | P | every hardware address formed in 0x83FB1B94–0x83FB1F6C |
+| The `boot flag` and `MSTC … commit` messages are dead in this build: no instruction forms their addresses | P | strings @0x83FF3549, @0x83FF35AD, @0x83FF35E5, @0x83FF3646, @0x83FF8A41, @0x83FF8A5D; search over every `lui` + `addiu`/`ori` pair with either 16-bit high half |
+| A `TC Rescue Page` exists (HTML from file offset 0x46B3A), served by 0x83FCDD80 (callers 0x83FBDF80, 0x83FBE458). What starts it was not traced | X | strings; call sites |
+
+**Consequence:** `Kernel2` is booted only when the image in `Kernel` fails the
+check in the table above. An image that passes it and hangs is booted again on
+every reset. The stock userspace daemon writes `Kernel`. See
+`docs/zycast/nr7102-nr7103-brick-review.md`.
+
+**The CRC arithmetic, reproduced on the stock images (added 2026-12-21).** On both
+banked stock images +0x0c equals the raw CRC register (poly 0xEDB88320, no final
+XOR) over `[0x290, len_t)`, and +0x174 equals the same register over the 656-byte
+header with +0x174 zeroed. [P] The `len_p` field (+0x50) does not equal
+`len_t − 0x290` on one of the two; neither receiver reads it. [P]
+
 ### 7.2 What the serial and multicast upgrade path checks
 
 Function 0x83FE2FD8 validates and then writes (call to 0x83FE2C60 at 0x83FE3288).
