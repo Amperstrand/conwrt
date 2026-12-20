@@ -116,8 +116,6 @@ impl World {
             .arg(self.dir.join("fleet.pub"))
             .arg("--state")
             .arg(&self.state_file)
-            .arg("--scratch")
-            .arg(&self.dir)
             .arg("--once")
             .output()
             .expect("run the agent binary")

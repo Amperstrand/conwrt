@@ -13,7 +13,7 @@
 use std::fs;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -84,6 +84,14 @@ pub enum Outcome {
         /// The epoch whose ack finally landed.
         epoch: u64,
     },
+    /// A deadman window from an earlier apply is still armed: applying
+    /// now would cancel a pending rollback and snapshot the modified
+    /// state. Nothing ran; the next cycle (after the window fires or is
+    /// cancelled) re-offers the same epoch.
+    RollbackPending {
+        /// The epoch the server offered (not applied).
+        epoch: u64,
+    },
 }
 
 /// The agent's persisted state: the last epoch it applied, with the
@@ -148,9 +156,6 @@ pub struct Agent {
     pub device_key: [u8; 32],
     /// The fleet public key, raw.
     pub fleet_pub: [u8; 32],
-    /// Where the apply script is staged (a 0600 file, tmpfs in
-    /// production).
-    pub scratch_dir: PathBuf,
 }
 
 /// Load the agent's keypair from its config files.
@@ -158,7 +163,6 @@ pub fn load_agent(
     mac: &str,
     device_key_path: &Path,
     fleet_pub_path: &Path,
-    scratch_dir: &Path,
 ) -> Result<Agent, KeyError> {
     let mac12 = clean_mac(mac);
     if !crate::keys::mac_is_valid(&mac12) {
@@ -174,7 +178,6 @@ pub fn load_agent(
         mac12,
         device_key,
         fleet_pub,
-        scratch_dir: scratch_dir.to_path_buf(),
     })
 }
 
@@ -203,6 +206,10 @@ pub fn save_state(path: &Path, state: &AgentState) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let temp = path.with_extension("json.tmp");
+    // an interrupted earlier write may have left the temp file behind;
+    // it was never authoritative (the rename is the commitment), so
+    // remove it before recreating
+    let _ = fs::remove_file(&temp);
     let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
     write_private(&temp, &bytes).map_err(|e| format!("{}: {e}", temp.display()))?;
     fs::rename(&temp, path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -251,27 +258,27 @@ pub fn accept(
     Ok(payload)
 }
 
-/// Apply a payload: stage the script as a fresh 0600 file, run it with
-/// `sh`, then run every check. Returns the script's exit status and
-/// the per-check results (a failed script fails every check — the
-/// device state is indeterminate, so a passing command would be a lie).
-pub fn apply_payload(agent: &Agent, payload: &Payload) -> (bool, Vec<AckCheck>) {
-    let script_path = agent.scratch_dir.join(format!(
-        "conwrt-provision-{}-{}.sh",
-        payload.epoch,
-        std::process::id()
-    ));
-    let staged = write_private(&script_path, payload.script.as_bytes());
-    let script_ok = match staged {
-        Err(e) => {
-            eprintln!("conwrt-provision: cannot stage the script: {e}");
-            false
+/// Apply a payload: run the script through `sh -s` with the script on
+/// stdin — the SAME invocation shape the SSH executor uses, which the
+/// deadman's revert script verifies before killing a runaway apply
+/// (`^sh -s`, Codex #597's process-ownership guard). No file is staged:
+/// the plaintext never touches disk.
+pub fn apply_payload(_agent: &Agent, payload: &Payload) -> (bool, Vec<AckCheck>) {
+    use std::io::Write as _;
+    let script_ok = (|| -> Option<bool> {
+        let mut child = Command::new("sh")
+            .arg("-s")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| eprintln!("conwrt-provision: cannot run the script: {e}"))
+            .ok()?;
+        {
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            let _ = stdin.write_all(payload.script.as_bytes());
         }
-        Ok(()) => Command::new("sh")
-            .arg(&script_path)
-            .status()
-            .is_ok_and(|status| status.success()),
-    };
+        Some(child.wait().is_ok_and(|status| status.success()))
+    })()
+    .unwrap_or(false);
     let checks = payload
         .checks
         .iter()
@@ -290,8 +297,16 @@ pub fn apply_payload(agent: &Agent, payload: &Payload) -> (bool, Vec<AckCheck>) 
             },
         )
         .collect();
-    let _ = fs::remove_file(&script_path);
     (script_ok, checks)
+}
+
+/// Is a deadman window STILL ARMED on this device? While one is, a new
+/// apply must not run: re-arming would cancel the pending rollback and
+/// snapshot the already-modified state (the revert would restore the
+/// failure, not the original). Wait for the window to fire or be
+/// cancelled first.
+pub fn deadman_is_armed() -> bool {
+    Path::new("/tmp/conwrt-deadman/current/armed").exists()
 }
 
 /// Cancel an armed deadman: the atomic handshake. `true` only when the
@@ -349,15 +364,36 @@ pub fn run_cycle(
         Err(e) => return Ok(Outcome::Refused(e)),
     };
 
-    // 3. apply + checks
+    // 3. a still-armed deadman from an earlier apply means a pending
+    // rollback: re-applying would cancel it and snapshot the modified
+    // state — wait for the window instead
+    if payload.deadman && deadman_is_armed() {
+        return Ok(Outcome::RollbackPending {
+            epoch: payload.epoch,
+        });
+    }
+
+    // 4. apply + checks
     let (applied, checks) = apply_payload(agent, &payload);
     let all_passed = checks.iter().all(|check| check.pass);
 
-    // 4. the deadman cancel — only a confirmed cancel completes an
-    // armed payload (the executor's contract: an unconfirmed cancel is
-    // a pending revert, never a success)
+    // 5. the deadman cancel — ONLY after the management path is proven
+    // through the POST-apply state (AGENTS reachability gate): the
+    // checks read uci values, so a network change that severed the
+    // provisioning path can still pass them; cancelling recovery then
+    // would strand the device. The probe is a fresh fetch through the
+    // new state — failure leaves the deadman armed to revert.
     let deadman_cancelled = if applied && all_passed && payload.deadman {
-        cancel_deadman()
+        let path_verified = transport.fetch_envelope(&agent.mac12).is_ok();
+        if path_verified {
+            cancel_deadman()
+        } else {
+            eprintln!(
+                "conwrt-provision: the management path did not verify after apply — \
+                 recovery stays armed"
+            );
+            false
+        }
     } else {
         !payload.deadman
     };
@@ -367,7 +403,10 @@ pub fn run_cycle(
         .map(|check| check.description.clone())
         .collect();
     if applied && all_passed && payload.deadman && !deadman_cancelled {
-        failed.push("the deadman cancel was not confirmed (revert pending)".into());
+        failed.push(
+            "the management path did not verify or the cancel was not confirmed —              recovery stays armed"
+                .into(),
+        );
     }
 
     let complete = applied && all_passed && deadman_cancelled;
@@ -381,7 +420,7 @@ pub fn run_cycle(
         sent_unix: now_unix(),
     };
 
-    // 5. persist the epoch with the ack as PENDING (state first: if
+    // 6. persist the epoch with the ack as PENDING (state first: if
     // the ack POST dies, the epoch must still be recorded so the
     // payload never re-runs; the ack is retried by step 1)
     if complete {
@@ -391,7 +430,7 @@ pub fn run_cycle(
     }
     save_state(state_path, &state).map_err(CycleError::State)?;
 
-    // 6. send the ack (clearing the pending flag on success)
+    // 7. send the ack (clearing the pending flag on success)
     if transport.send_ack(&agent.mac12, &ack).is_ok() && complete {
         if let Ok(mut next) = load_state(state_path) {
             if next.pending_ack.as_ref() == Some(&ack) {

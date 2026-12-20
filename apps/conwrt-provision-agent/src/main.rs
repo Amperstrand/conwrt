@@ -15,7 +15,6 @@
 //!     --device-key /etc/conwrt/device.key \
 //!     --fleet-pubkey /etc/conwrt/fleet.pub \
 //!     --state /etc/conwrt/provision.json \
-//!     --scratch /tmp \
 //!     --interval 30
 //! ```
 //!
@@ -32,7 +31,6 @@ struct Args {
     device_key: PathBuf,
     fleet_pubkey: PathBuf,
     state: PathBuf,
-    scratch: PathBuf,
     interval: Option<u64>,
 }
 
@@ -42,7 +40,6 @@ fn parse_args() -> Result<Args, String> {
     let mut device_key = None;
     let mut fleet_pubkey = None;
     let mut state = None;
-    let mut scratch = None;
     let mut interval: Option<u64> = None;
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
@@ -53,7 +50,7 @@ fn parse_args() -> Result<Args, String> {
             "--device-key" => device_key = Some(PathBuf::from(value()?)),
             "--fleet-pubkey" => fleet_pubkey = Some(PathBuf::from(value()?)),
             "--state" => state = Some(PathBuf::from(value()?)),
-            "--scratch" => scratch = Some(PathBuf::from(value()?)),
+
             "--interval" => {
                 let text = value()?;
                 interval = Some(
@@ -75,7 +72,7 @@ fn parse_args() -> Result<Args, String> {
         device_key: device_key.ok_or("--device-key is required")?,
         fleet_pubkey: fleet_pubkey.ok_or("--fleet-pubkey is required")?,
         state: state.ok_or("--state is required")?,
-        scratch: scratch.unwrap_or_else(|| PathBuf::from("/tmp")),
+
         interval,
     })
 }
@@ -88,12 +85,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let agent = match load_agent(
-        &args.device_mac,
-        &args.device_key,
-        &args.fleet_pubkey,
-        &args.scratch,
-    ) {
+    let agent = match load_agent(&args.device_mac, &args.device_key, &args.fleet_pubkey) {
         Ok(agent) => agent,
         Err(error) => {
             eprintln!("conwrt-provision-agent: config: {error}");
@@ -125,6 +117,13 @@ fn main() -> ExitCode {
                 println!("ack for epoch {epoch} delivered (a retried send)");
                 ExitCode::SUCCESS
             }
+            Ok(Outcome::RollbackPending { epoch }) => {
+                // a pending recovery window owns the device: wait it out
+                println!(
+                    "rollback window still armed — epoch {epoch} not applied; retry after the window"
+                );
+                ExitCode::SUCCESS
+            }
             Ok(Outcome::CheckFailures { epoch, failed }) => {
                 eprintln!("epoch {epoch} applied but checks failed: {failed:?}");
                 ExitCode::FAILURE
@@ -149,6 +148,9 @@ fn main() -> ExitCode {
                 Ok(Outcome::NoChange { .. }) => {}
                 Ok(Outcome::AckRecovered { epoch }) => {
                     println!("ack for epoch {epoch} delivered (a retried send)");
+                }
+                Ok(Outcome::RollbackPending { epoch }) => {
+                    eprintln!("rollback window still armed — epoch {epoch} not applied; waiting");
                 }
                 Ok(Outcome::CheckFailures { epoch, failed }) => {
                     eprintln!("epoch {epoch}: checks failed: {failed:?}");

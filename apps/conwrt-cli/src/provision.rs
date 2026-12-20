@@ -359,14 +359,23 @@ fn acks(dir: PathBuf) -> ExitCode {
 fn keygen(out: PathBuf) -> ExitCode {
     let seed = random32();
     let text = conwrt_provision::keys::hex(&seed);
-    if let Err(e) = std::fs::write(&out, &text) {
+    // create 0600 BEFORE any secret byte is written (a 0644-then-chmod
+    // window leaks the seed on umask-022 hosts), and propagate failures
+    #[cfg(unix)]
+    let write = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&out)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
+    };
+    #[cfg(not(unix))]
+    let write = std::fs::write(&out, &text);
+    if let Err(e) = write {
         eprintln!("write {}: {e}", out.display());
         return ExitCode::from(2);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600));
     }
     println!(
         "fleet seed written to {} (0600) — keep it SOPS-encrypted in the private store, never in this repo",

@@ -136,13 +136,8 @@ fn the_full_lifecycle_eventually_delivers_two_epochs_and_then_rests() {
     let uci = stub.to_str().expect("a UTF-8 temp path");
     pin_agent(&device);
 
-    let agent = load_agent(
-        MAC,
-        &device.join("device.key"),
-        &device.join("fleet.pub"),
-        &device,
-    )
-    .expect("agent config");
+    let agent = load_agent(MAC, &device.join("device.key"), &device.join("fleet.pub"))
+        .expect("agent config");
     let state_path = device.join("provision.json");
     let mut transport = HttpTransport::new(fixture.bound);
 
@@ -246,13 +241,8 @@ fn an_unknown_device_gets_a_404_and_a_failing_check_fails_loudly() {
     let stub = write_stub_uci(&device, &uci_state);
     let uci = stub.to_str().expect("a UTF-8 temp path");
     pin_agent(&device);
-    let agent = load_agent(
-        MAC,
-        &device.join("device.key"),
-        &device.join("fleet.pub"),
-        &device,
-    )
-    .expect("agent config");
+    let agent = load_agent(MAC, &device.join("device.key"), &device.join("fleet.pub"))
+        .expect("agent config");
     let state_path = device.join("provision.json");
     let mut transport = HttpTransport::new(fixture.bound);
 
@@ -374,13 +364,8 @@ fn a_failed_ack_is_retied_next_cycle_without_rerunning_the_payload() {
     let stub = write_stub_uci(&device, &uci_state);
     let uci = stub.to_str().expect("utf8");
     pin_agent(&device);
-    let agent = load_agent(
-        MAC,
-        &device.join("device.key"),
-        &device.join("fleet.pub"),
-        &device,
-    )
-    .expect("agent config");
+    let agent = load_agent(MAC, &device.join("device.key"), &device.join("fleet.pub"))
+        .expect("agent config");
     let state_path = device.join("provision.json");
 
     seal_to_store(&fixture.store, &payload(1, "pending-1", uci));
@@ -426,15 +411,34 @@ fn a_failed_ack_is_retied_next_cycle_without_rerunning_the_payload() {
     assert_eq!(*transport.acks.borrow(), vec![1]);
 }
 
-/// A deadman-armed payload only completes when the cancel handshake is
-/// CONFIRMED by the device. The test arms the real /tmp/conwrt-deadman
-/// layout by hand (one test owns the global path at a time).
+/// A deadman-armed payload completes only through the full protocol:
+/// the script arms the window, the checks pass, the MANAGEMENT PATH is
+/// re-probed post-apply (a severed path leaves recovery engaged), and
+/// the atomic cancel is confirmed. One test owns /tmp/conwrt-deadman.
 #[test]
-fn a_deadman_armed_payload_completes_only_on_a_confirmed_cancel() {
-    let guard = std::fs::create_dir_all("/tmp/conwrt-deadman/current");
-    assert!(guard.is_ok(), "arm the layout");
-    fs::write("/tmp/conwrt-deadman/current/armed", b"").unwrap();
-    let cancel = "/tmp/conwrt-deadman/current/cancel";
+fn the_deadman_protocol_end_to_end_fails_closed() {
+    let _ = std::fs::remove_dir_all("/tmp/conwrt-deadman");
+
+    /// fetch fails after N successes (N=1: the cycle's own fetch works,
+    /// the post-apply probe dies — the severed-management-path case).
+    struct ProbeBreak<T: Transport> {
+        inner: T,
+        fetches: std::cell::Cell<usize>,
+        break_after: usize,
+    }
+    impl<T: Transport> Transport for ProbeBreak<T> {
+        fn fetch_envelope(&mut self, mac12: &str) -> Result<Vec<u8>, TransportError> {
+            let n = self.fetches.get();
+            if n >= self.break_after {
+                return Err(TransportError::Io("the path is severed".into()));
+            }
+            self.fetches.set(n + 1);
+            self.inner.fetch_envelope(mac12)
+        }
+        fn send_ack(&mut self, mac12: &str, ack: &Ack) -> Result<(), TransportError> {
+            self.inner.send_ack(mac12, ack)
+        }
+    }
 
     let fixture = Fixture::new("deadman");
     let device = fixture.device_root();
@@ -443,21 +447,24 @@ fn a_deadman_armed_payload_completes_only_on_a_confirmed_cancel() {
     let stub = write_stub_uci(&device, &uci_state);
     let uci = stub.to_str().expect("utf8");
     pin_agent(&device);
-    let agent = load_agent(
-        MAC,
-        &device.join("device.key"),
-        &device.join("fleet.pub"),
-        &device,
-    )
-    .expect("agent config");
+    let agent = load_agent(MAC, &device.join("device.key"), &device.join("fleet.pub"))
+        .expect("agent config");
     let state_path = device.join("provision.json");
-    let mut transport = HttpTransport::new(fixture.bound);
 
-    // an armed deadman + a deadman-flagged payload: cancel confirmed,
-    // epoch completes, the ack records the cancel
-    let mut armed_payload = payload(1, "deadman-1", uci);
-    armed_payload.deadman = true;
-    seal_to_store(&fixture.store, &armed_payload);
+    // a payload whose script arms the window itself (the stand-in for
+    // the real arm block: the protocol file the agent interacts with)
+    let arming = |epoch: u64, ssid: &str| {
+        let mut payload = payload(epoch, ssid, uci);
+        payload.deadman = true;
+        payload.script.push_str(
+            "mkdir -p /tmp/conwrt-deadman/current\n: > /tmp/conwrt-deadman/current/armed\n",
+        );
+        payload
+    };
+
+    // 1. the happy path: arm → checks → probe OK → cancel CONFIRMED
+    let mut transport = HttpTransport::new(fixture.bound);
+    seal_to_store(&fixture.store, &arming(1, "deadman-1"));
     assert_eq!(
         run_cycle(&agent, &state_path, &mut transport).unwrap(),
         Outcome::Applied {
@@ -465,34 +472,56 @@ fn a_deadman_armed_payload_completes_only_on_a_confirmed_cancel() {
             checks_passed: 1
         }
     );
-    assert!(Path::new(cancel).exists(), "the handshake won the mv");
+    assert!(Path::new("/tmp/conwrt-deadman/current/cancel").exists());
     let ack = fixture.store.get_ack(MAC).expect("the ack");
     assert!(ack.deadman_cancelled);
+    assert_eq!(load_state(&state_path).unwrap().applied_epoch, 1);
 
-    // re-arm, then a payload whose cancel CANNOT be confirmed (the
-    // window already rolled back: armed is gone): the epoch does NOT
-    // complete
-    fs::remove_file(cancel).unwrap();
-    let mut rolled = payload(2, "deadman-2", uci);
-    rolled.deadman = true;
-    seal_to_store(&fixture.store, &rolled);
-    let outcome = run_cycle(&agent, &state_path, &mut transport).unwrap();
-    assert!(
-        matches!(outcome, Outcome::CheckFailures { .. }),
-        "{outcome:?}"
-    );
+    // 2. the severed path: the script arms, checks pass, but the
+    // post-apply probe FAILS — no cancel, the epoch does not advance,
+    // the window stays armed (recovery will revert)
+    fs::remove_file("/tmp/conwrt-deadman/current/cancel").unwrap();
+    let mut severed = ProbeBreak {
+        inner: HttpTransport::new(fixture.bound),
+        fetches: std::cell::Cell::new(0),
+        break_after: 1,
+    };
+    seal_to_store(&fixture.store, &arming(2, "deadman-2"));
+    let outcome = run_cycle(&agent, &state_path, &mut severed).unwrap();
     let failed = match outcome {
-        Outcome::CheckFailures { failed, .. } => failed,
-        other => panic!("{other:?}"),
+        Outcome::CheckFailures { epoch, failed } => {
+            assert_eq!(epoch, 2);
+            failed
+        }
+        other => panic!("expected check failures, got {other:?}"),
     };
     assert!(
-        failed.iter().any(|f| f.contains("deadman cancel")),
+        failed.iter().any(|f| f.contains("management path")),
         "{failed:?}"
+    );
+    assert!(
+        Path::new("/tmp/conwrt-deadman/current/armed").exists(),
+        "recovery stays armed"
     );
     assert_eq!(
         load_state(&state_path).unwrap().applied_epoch,
         1,
-        "the unconfirmed-cancel epoch did not advance"
+        "the severed-path epoch did not advance"
+    );
+
+    // 3. a still-armed window blocks the NEXT apply (re-arming would
+    // cancel the pending rollback and snapshot the modified state)
+    let mut transport = HttpTransport::new(fixture.bound);
+    seal_to_store(&fixture.store, &arming(3, "deadman-3"));
+    assert_eq!(
+        run_cycle(&agent, &state_path, &mut transport).unwrap(),
+        Outcome::RollbackPending { epoch: 3 }
+    );
+    // nothing ran: the marker still holds epoch 2's value
+    assert!(
+        fs::read_to_string(&uci_state)
+            .unwrap()
+            .contains("wireless.ap.ssid=deadman-2")
     );
 
     let _ = std::fs::remove_dir_all("/tmp/conwrt-deadman");
@@ -510,13 +539,8 @@ fn a_malformed_state_file_refuses_instead_of_resetting() {
     assert!(error.contains("malformed agent state"), "{error}");
     // and run_cycle surfaces it as a State error, not a cycle outcome
     pin_agent(&device);
-    let agent = load_agent(
-        MAC,
-        &device.join("device.key"),
-        &device.join("fleet.pub"),
-        &device,
-    )
-    .expect("agent config");
+    let agent = load_agent(MAC, &device.join("device.key"), &device.join("fleet.pub"))
+        .expect("agent config");
     let mut transport = HttpTransport::new(fixture.bound);
     match run_cycle(&agent, &state_path, &mut transport) {
         Err(CycleError::State(message)) => {

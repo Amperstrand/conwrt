@@ -14,7 +14,6 @@ conwrt-provision-agent --server 192.168.102.1:8080 \
     --device-key /etc/conwrt/device.key \
     --fleet-pubkey /etc/conwrt/fleet.pub \
     --state /etc/conwrt/provision.json \
-    --scratch /tmp \
     [--interval 30 | --once]
 ```
 
@@ -26,8 +25,8 @@ conwrt-provision-agent --server 192.168.102.1:8080 \
 - `--fleet-pubkey`: 64 hex chars, the fleet's Ed25519 public key —
   baked on every device, not secret.
 - `--state`: the agent's persisted `{applied_epoch, …}`; delete it to
-  force a re-apply.
-- `--scratch`: where the apply script is staged (use tmpfs: `/tmp`).
+  force a re-apply. The apply script itself never touches disk — it
+  runs through `sh -s` stdin (the deadman's verified process shape).
 - `--interval N`: the poll loop (with N≥1). Without it (or with
   `--once`): one cycle, then exit — the init.d/cron shape.
 
