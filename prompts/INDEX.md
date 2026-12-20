@@ -6,13 +6,16 @@ series; RE entries distill the ZTE MF286D campaign (2026-11).
 
 ## Context files (read first)
 
-- [CONTEXT-footguns.md](CONTEXT-footguns.md) — 20 bench/RE footguns, each
+- [CONTEXT-footguns.md](CONTEXT-footguns.md) — bench/RE footguns, each
   paid for: firewall masking, IP-alias traps, runt frames, cold-boot
   delays, derived client identities, single-threaded web servers,
-  checksum-first downloads, tmpfs purges, two-repo discipline.
+  checksum-first downloads, tmpfs purges, two-repo discipline, and the
+  zycast set (24–29): sibling assumptions, signed packages, model-id byte
+  order, silence after a stream, drifting tables, short fingerprints.
 - [CONTEXT-re-methods.md](CONTEXT-re-methods.md) — technique notes:
   handler-table walking, sink-string triage, PIC literal-pool xrefs,
-  qemu-user execution, known-plaintext delta RE, observable ladders.
+  qemu-user execution, known-plaintext delta RE, observable ladders,
+  vendor package triage (Zyxel zytrx generations).
 
 ## Serial console missions (device-peripheral lane)
 
@@ -39,6 +42,16 @@ generic bring-up flow.
 | [re-04-bootloader-reflash-lab](re-04-bootloader-reflash-lab.md) | running vendor TFTP/recovery reflash flows safely | MF286D no-serial install |
 | [re-05-firmware-delta-analysis](re-05-firmware-delta-analysis.md) | vendor OTA delta acquisition + format cracking (known-plaintext method) | MF286D B07→B14 ladder |
 | [re-06-variant-and-modem-research](re-06-variant-and-modem-research.md) | two-SoC products, carrier variants, feature enablement (voice/remote-SIM) | MF286D phone lines |
+
+## Zycast missions (Zyxel multicast flash lane)
+
+Reference: `docs/zycast/device-status.md` (per model: what is tested, what is
+hypothesized, the next step) and `docs/zycast/issues/006-image-format-generations.md`.
+
+| Prompt | Use when | Origin |
+|---|---|---|
+| [zycast-01-offline-evidence](zycast-01-offline-evidence.md) | a Zyxel model's profile is unverified or derived, its bootloader family or model id is unknown: read the vendor package and the bootloader dump, offline and read-only | 2026-12 known-unknowns session (NR7102, NR7103, NR5101 packages) |
+| [zycast-02-first-transfer](zycast-02-first-transfer.md) | the first zycast flash of a model on the bench: preconditions, rehearsal, the send, the verdict table | LTE5388-M804, 2026-12-13 |
 
 Conventions: every prompt is species-agnostic (no payloads, no unit
 identifiers — those stay in the private research repos); each ends with

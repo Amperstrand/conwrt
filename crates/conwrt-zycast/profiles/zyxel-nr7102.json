@@ -5,8 +5,8 @@
   "profile_version": 1,
   "zytrx": {
     "board_id": "NR7102",
-    "chip_id": "MT7621A",
-    "model_id": null
+    "chip_id": "en7565",
+    "model_id": "0x07010002"
   },
   "hardware": {
     "soc": null,
@@ -21,12 +21,12 @@
     "chunk_size": 1024,
     "packet_delay_ms": 10,
     "supported_types": ["ras"],
-    "writes_both_partitions": true,
+    "writes_both_partitions": false,
     "write_map": {},
     "max_image_bytes": null,
-    "bootloader_family": "zloader-1.30-multiboot",
+    "bootloader_family": "unknown-multiboot",
     "signature_gate": false,
-    "default_flags": ["set-debug"],
+    "default_flags": [],
     "country_code": "FF"
   },
   "partitions": [],
@@ -34,8 +34,9 @@
     "grade": "derived",
     "sources": [
       "https://forum.openwrt.org/t/method-to-flash-any-nr7101/168033",
-      "https://www.zyxel.com/global/en/products/mobile-broadband/nr7101"
+      "https://www.zyxel.com/global/en/products/mobile-broadband/nr7101",
+      "https://download.zyxel.com/NR7102/firmware/NR7102_V1.00(ABYD.2)C0.zip"
     ],
-    "notes": "Current member of the NR7101 outdoor router family (listed alongside NR7101 on Zyxel's product pages) and covered by the same community supervisor-access procedure as the NR7101/NR7103 ('For NR7101/7102/7103 without knowing passwords', forum thread 168033). No zytrx model id is published for it and no direct zycast flash is documented: derived grade, write map unknown, simulator unavailable. Sending requires --allow-unverified after checking your unit."
+    "notes": "NOT an NR7101: the vendor image V1.00(ABYD.2)C0 carries chipid 'en7565' (EcoNet EN7565), boardid NR7102 and model id 0x07010002 (bytes 07 01 00 02), in a DIFFERENT container generation: on-disk magic 'HDR2' (48 44 52 32), a 656-byte header with little-endian integers, a plain LZMA-alone payload, fw_encrypt 0. Until 2026-12-20 this profile carried MT7621A and the NR7101's bootloader family; both were assumptions. Receiver: the stock firmware runs a USERSPACE multicast daemon (usr/sbin/zyMultiboot, same wire protocol as the NR7101: 225.0.0.0:5631) that accepts HDR2 images, writes ONLY the Kernel partition with mtd and then parks until a power cycle; the bench record counts seven accepted transfers for the 2026-12-13/14 campaign. That is an install path that needs a bootable stock system, not a rescue path like the NR7101's bootloader receiver, and a valid image that hangs early cannot be recovered without a serial console. Flags must be 0x00 (flag 0x01 is a persistent 'MRD' engineering write on this model), hence the empty default_flags. conwrt cannot build or validate HDR2 today: this profile sends nothing without --allow-unverified AND --allow-raw, and the stock receiver is owner-gated on the campaign stop-list (docs/NR7102-NR7103-PORTING-STATUS.md). Next steps: docs/zycast/device-status.md; container generations: docs/zycast/issues/006-image-format-generations.md."
   }
 }

@@ -147,6 +147,37 @@ Traps, each earned in the live run:
 
 ## The boot experiment (one power-cycle, both paths)
 
+### Hardware day: the runbook
+
+Everything is rehearsed in VMs; the board is the only unverified witness.
+The owner's part is two physical actions; the rest is watching pre-armed
+servers. The stick is already in the Pi (verified, EEPROM package staged).
+
+**Owner (2 actions):**
+
+1. Ethernet cable: Pi → the laptop's built-in RJ45 (`enp0s31f6`).
+2. Power-cycle the Pi (unplug 5 s, plug back).
+
+**Then say "done."** The watcher reports within minutes:
+
+| Signal | Path confirmed | EEPROM state | Next |
+|---|---|---|---|
+| TFTP fetches (`config.txt`, `kernel8.img`...) in the dnsmasq log | netboot rescue | the firmware predates USB boot **and** netboot is in `BOOT_ORDER` — rare | SSH to the rescue; the EEPROM package still applies from the stick later |
+| DHCP lease `192.168.99.100`, no TFTP | **the stick booted** (EEPROM ≥ 2020-09-03) | the first boot just applied `0xf241` permanently | `ssh pi@192.168.99.100`; `pi_boot.py probe`; the board is now netboot-rescuable forever |
+| carrier up, 90 s of silence | EEPROM predates USB **and** network (`0xf41`, no net in order) | untouched | **SD bootstrap** is the only path: flash a microSD the same way (the reader is on the laptop) |
+| no carrier | L1 problem (cable/port) | — | re-seat, try again |
+
+One power-cycle tests both paths because the stick's first successful boot
+writes the EEPROM fix either way. If the silence branch hits, the microSD
+flash is the same `pi_media_flash.sh` flow with an SD-card reader instead
+of a USB writer — the card, not the stick, is in the Pi for the retry.
+
+**Why the rehearsal matters:** `scripts/test-qemu-pi.sh` (seedling) passed
+the complete flow in emulated arm64 the day before — release → boot →
+pointer → QR → signer → NBD erofs → login — so the remaining risk is L1
+(cable, port, power) and the EEPROM vintage, both of which the table above
+discriminates.
+
 Cable the Pi to the laptop **and** give it the flashed medium, then
 power-cycle once:
 

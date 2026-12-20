@@ -319,6 +319,36 @@ question, and `tasks/verify.yml` is still what answers it.
 make failover-dataplane                              # seconds, needs sudo -n
 ```
 
+#### The suite copied the role's rule names, so it could prove the wrong ruleset (conwrt#1254)
+
+The namespace suite builds the ruleset **by hand** — its own comment says "the
+role's ruleset, verbatim" — with `TABLE = "inet nr7101_failover"`,
+`CHAIN = "legfwd"` and a literal `comment "nr7101-leg-<name>"` f-string. Nothing
+linked those literals to `tasks/main.yml`, which writes the same three names
+into a template.
+
+That is a silent-drift hole of exactly the shape this lane has already paid for
+twice (conwrt#1082 — a policy whose table had no default; conwrt#1214 — a live
+rule the uci no longer contained): the only place the counter and the mark
+policy are *executed* could keep passing while measuring a ruleset the role no
+longer ships. A gate that reads a counter the role does not write always reads
+zero and never fails.
+
+`test_the_executed_dataplane_suite_measures_the_ruleset_the_role_ships` pins the
+coupling. It extracts the table and chain from the role's
+`nft add chain inet <table> <chain>` line and the counter comment prefix from
+`comment "nr7101-leg-{{ leg.name }}"`, and requires the executed suite's
+literals to equal them. Both mutations were run and observed red:
+
+- chain `legfwd` → `legfwd2` in the role: *"the executed suite counts on a
+  different chain than the role creates"*;
+- comment `nr7101-leg-` → `nr7101-legx-` in the role: *"the role no longer writes
+  an nr7101-leg-<name> comment"*.
+
+Still true and unchanged: this proves the **dataplane**, not the internet. The
+internet half is the node's question, and the node needs two steerable legs to
+answer it (conwrt#1232).
+
 ### A uci prune does not retract a live rule (conwrt#1214)
 
 pbr compiles every section it finds, so the converge deletes every section in

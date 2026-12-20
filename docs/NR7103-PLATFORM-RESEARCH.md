@@ -96,6 +96,23 @@ experimental boot).
    PoE) both enforce the vendor's RSA+AES image gates — not usable for
    custom images; irrelevant given 1–2.
 
+   > **Correction, 2026-12-20** (the receiver binary was read; see
+   > `docs/zycast/issues/006-image-format-generations.md`). Only the web
+   > upgrade enforces the RSA+AES gate (`zcmd`, `chkinfo`,
+   > `/etc/pubKey.pem`). The multicast receiver, `sbin/zyMultiboot`, has no
+   > signature check. Its strings show five gates — the `zyx` packet
+   > signature, the `0RDH` magic, the model id, the header CRC and the image
+   > CRC — and one refusal: an encrypted image ("Multiboot doesn't support
+   > encrypted firmware now! Stop upgrade.", taken from `fw_encrypt` at
+   > +0x84). It then hands the file to `/sbin/sysupgrade`, whose `fwtool`
+   > signature and metadata checks are conditional on `REQUIRE_IMAGE_SIGNATURE`
+   > and `REQUIRE_IMAGE_METADATA`, which the stock scripts never set (there is
+   > no `ucert` binary). So the stock package, being encrypted, is refused by
+   > this receiver — consistent with the multicast send of it that did not
+   > flash — and whether a plain image with the right model id would be
+   > accepted is untested. The ladder's ranking stands: this is a userspace
+   > daemon that needs a bootable stock system, and the unit is owner-gated.
+
 Recovery material: the full partition backup (53 files, SHA256-verified)
 restores any partition byte-for-byte via paths 1 or 2.
 
@@ -128,6 +145,13 @@ image path): rides the OpenWrt `econet`/en7580-MIPS community work; see
 - Firmware image format (vendor upgrade packages): zytrx 380-byte header +
   OpenSSL "Salted__"-encrypted payload + RSA-signature tail — the gates
   behind flash paths 4. Not relevant to the root/fastboot paths.
+  Correction, 2026-12-20: the public `V1.00(ACCZ.1)C0` package was parsed
+  offline (MD5 `155cdb07d95bf3b634c8a559274be3b0`): chipid `mt6890`, model id
+  `0x07010003`, `fw_encrypt` = 1, and 720 bytes after the payload: a 25-byte
+  binary prefix and 684 base64 characters that decode to 512 opaque bytes.
+  Calling that block an "RSA-signature tail" was an inference from its size;
+  nothing verifies it, and the multicast receiver does not look at it. Tool:
+  `scripts/zyimage_generations.py`.
 
 ## 7. Kernel-module inventory (bringup reference)
 

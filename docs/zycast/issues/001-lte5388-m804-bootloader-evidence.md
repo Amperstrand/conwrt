@@ -12,6 +12,13 @@ and `scripts/zyfw_unpack.py`). A first zycast transfer was attempted the same
 day; the unit sat in its bootloader afterwards, as this bootloader
 generation does after a multicast write, and awaits a power cycle by hand.
 
+**Update 2026-12-20:** the power cycle was done and the unit booted the
+initramfs (`docs/lte5388-m804/LTE5388-M804-BRINGUP.md`); the profile is
+`proven`. Still open in this issue: the bootloader dump itself — from the
+running unit, `dd if=/dev/mtd0ro of=bootloader.bin` then
+`conwrt analyze bootloader bootloader.bin`. That is the one remaining step
+and it is read-only.
+
 Still open, in order of value:
 
 1. Power-cycle the unit and record what boots (serial console if possible).

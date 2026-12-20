@@ -101,3 +101,41 @@ detail); session references live in the private research repos.
     only ship tuned audio profiles — 436/438 changed files in the MF286D
     B10→B11 delta were `.acdb` audio calibration. Check file-level
     changelogs before assuming binary security changes.
+
+24. **"Tested like the NR7101" is three questions, not one.** A model can
+    have a proven receiver, an unknown write map and no tool support at the
+    same time (NR7102: accepted on hardware, unknown offsets, conwrt cannot
+    build its container). Grade each axis separately. The NR7102 profile
+    carried the NR7101's SoC and bootloader family for months on the strength
+    of "same product family"; its vendor package said EcoNet EN7565 and a
+    different container. Read the package before the family tree.
+25. **A signed, encrypted vendor package says nothing about the multicast
+    receiver.** The web-upgrade path and the multicast path are different
+    programs with different gates. NR7103: RSA+AES on the web path, and no
+    signature check at all in the multicast daemon — which instead refuses
+    encrypted images, including the vendor's own package. Decode the
+    receiver binary's strings before theorising about gates, and never
+    promote "the package is signed" to "the receiver verifies signatures".
+26. **A model id is four bytes and builders disagree on their order.** The
+    rule (four digits of the model number, one decimal digit per byte) fits
+    eight anchors — and the NR5101's builder wrote it little-endian anyway.
+    Read every field in all plausible orders before deciding which one the
+    receiver compares; a rule's prediction never becomes a profile field.
+27. **Silence after the stream is not a verdict — and "unconfirmed" has a
+    due date.** The LTE5388-M804 sat in its bootloader after a correct write
+    and booted the initramfs only after one power cycle by hand; the record
+    said "acceptance unconfirmed" and stayed that way after the outcome was
+    known. Verdict only after the stream plus ten minutes and one final
+    cycle; close the record the moment the outcome exists.
+28. **A hand-written table derived from data is wrong eventually.** The
+    compatibility matrix said the LTE5388-M804 was "derived" after its flash
+    had been accepted, and the profile said so too. Pin such tables to the
+    data with a test that fails when they disagree
+    (`crates/conwrt-zycast/tests/matrix_sync.rs`), or they will be wrong on
+    the day someone reads them.
+29. **A short string identifies nothing.** "BL2" and "FIP" are three bytes
+    each and occur by chance in any compressed image — the fingerprint
+    database reported the NR7102 vendor firmware as an ARM Trusted Firmware
+    chain. A banner must be banner-length; a layout pattern must require all
+    of its strings. When an identifier prints a family, look at which string
+    matched before believing it.

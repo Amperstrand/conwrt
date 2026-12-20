@@ -79,6 +79,14 @@ capture path proven).
   transfer counts as **attempted, acceptance unconfirmed**: the silence is
   also what a receiver that never completed a pass would look like.
 
+> **Outcome (recorded 2026-12-20; the event is of 2026-12-13):** the unit was
+> power-cycled and booted the OpenWrt initramfs; it was then sysupgraded to a
+> permanent OpenWrt 25.12.6 install
+> (`docs/lte5388-m804/LTE5388-M804-BRINGUP.md`). The transfer is **accepted**.
+> The silence after the stream was this bootloader generation's power-cycle
+> pattern, not a failed pass — which is why the verdict rule is "stream plus
+> ten minutes, then one final cycle", never the silence alone.
+
 ## 5. What would raise the grade
 
 1. Power-cycle the unit and record what boots (serial console if possible).
@@ -92,3 +100,9 @@ capture path proven).
 `crates/conwrt-zycast/profiles/zyxel-lte5388-m804.json` — grade `derived`,
 `ras` type, write map and size cap from the same-board sibling layout,
 simulator available. Sending requires `--allow-unverified`.
+
+Since 2026-12-20 the grade is `proven` and sending no longer requires
+`--allow-unverified`. The write map is still the same-board sibling layout,
+corroborated by the outcome rather than read off the wire; step 2 above (dump
+the bootloader, `conwrt analyze bootloader`) is what would turn it into
+serial-verified evidence.

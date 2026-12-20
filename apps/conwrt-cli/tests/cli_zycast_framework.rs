@@ -42,7 +42,7 @@ fn simulate_can_rehearse_a_derived_profile_with_the_override() {
     // A simulation sends no packets. Without the override the grade gate
     // made rehearsal impossible for exactly the unproven models.
     let plain = conwrt()
-        .args(["zycast", "simulate", "--profile", "lte5388-m804"])
+        .args(["zycast", "simulate", "--profile", "lte7490-m904"])
         .output()
         .unwrap();
     assert!(!plain.status.success());
@@ -52,7 +52,7 @@ fn simulate_can_rehearse_a_derived_profile_with_the_override() {
             "zycast",
             "simulate",
             "--profile",
-            "lte5388-m804",
+            "lte7490-m904",
             "--allow-unverified",
             "--late-join-after",
             "500",
@@ -67,6 +67,23 @@ fn simulate_can_rehearse_a_derived_profile_with_the_override() {
         String::from_utf8_lossy(&with.stderr)
     );
     let text = String::from_utf8_lossy(&with.stdout);
+    assert!(text.contains("\"success\": true"), "{}", text);
+}
+
+#[test]
+fn a_flash_accepted_on_hardware_simulates_without_the_override() {
+    // LTE5388-M804 was `derived` until its zycast flash was accepted on
+    // 2026-12-13; a proven profile must not keep asking for the override.
+    let out = conwrt()
+        .args(["zycast", "simulate", "--profile", "lte5388-m804"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("\"success\": true"), "{}", text);
 }
 
@@ -404,14 +421,15 @@ fn unverified_profile_send_is_refused() {
     );
     // (later steps fail loudly if the build broke)
 
-    // NR5101 is unverified: refused without the override, allowed with it
-    // (image is raw for that profile — no model id — so also allow that).
+    // WSM20 is unverified and carries no model id: refused without the
+    // override, allowed with it (the image carries another model's id, so
+    // --allow-unknown-model is needed as well).
     let out = conwrt()
         .args([
             "zycast",
             "validate",
             "--profile",
-            "nr5101",
+            "wsm20",
             image.to_str().unwrap(),
         ])
         .output()
@@ -423,11 +441,73 @@ fn unverified_profile_send_is_refused() {
             "zycast",
             "validate",
             "--profile",
-            "nr5101",
+            "wsm20",
             "--allow-unverified",
-            "--allow-raw",
             "--allow-unknown-model",
             image.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+#[test]
+fn a_profile_model_id_refuses_another_models_image_despite_every_override() {
+    // NR5101 is unverified AND carries a measured model id. An NR7101 image
+    // must be refused on the model-id gate even with all three overrides,
+    // and an image built for the NR5101 must pass validation with them.
+    let dir = tmpdir("model-id");
+    let payload = dir.join("payload.bin");
+    std::fs::write(&payload, vec![0x22u8; 1024]).unwrap();
+    let foreign = dir.join("nr7101.bin");
+    let own = dir.join("nr5101.bin");
+    for (profile, out) in [("nr7101", &foreign), ("nr5101", &own)] {
+        let status = conwrt()
+            .args([
+                "zytrx",
+                "build",
+                "--profile",
+                profile,
+                "--sw-version",
+                "x",
+                payload.to_str().unwrap(),
+                "--output",
+                out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "zytrx build failed for {profile}");
+    }
+
+    let out = conwrt()
+        .args([
+            "zycast",
+            "validate",
+            "--profile",
+            "nr5101",
+            "--allow-unverified",
+            "--allow-unknown-model",
+            foreign.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("model-id") && text.contains("FAIL"), "{text}");
+
+    let out = conwrt()
+        .args([
+            "zycast",
+            "validate",
+            "--profile",
+            "nr5101",
+            "--allow-unverified",
+            own.to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -530,4 +610,28 @@ fn legacy_flat_zycast_validate_remains_compatible() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("all gates passed"));
+}
+
+#[test]
+fn analyze_bootloader_handles_a_profile_without_a_partition_table() {
+    // Several profiles carry no partitions (NR7102, NR7103, NR5101,
+    // LTE7480-M804, NR7302); --profile used to index partitions[0].
+    let dir = tmpdir("analyze");
+    let dump = dir.join("dump.bin");
+    let bytes: Vec<u8> = (0..65_536u32).map(|i| i as u8).collect();
+    std::fs::write(&dump, bytes).unwrap();
+    let out = conwrt()
+        .args([
+            "analyze",
+            "bootloader",
+            dump.to_str().unwrap(),
+            "--profile",
+            "nr7102",
+            "--full-flash",
+        ])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("has no partition table"), "{text}");
 }

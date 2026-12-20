@@ -2,15 +2,24 @@
 
 > **Multi-platform framework docs**:
 > - `docs/zycast/handbook.md` — generalized protocol reference and per-model operations handbook
-> - `docs/zycast/compatibility-matrix.md` — graded compatibility matrix across 14 Zyxel models (`crates/conwrt-zycast/profiles/`)
+> - `docs/zycast/compatibility-matrix.md` — graded compatibility matrix across 14 Zyxel models (`crates/conwrt-zycast/profiles/`); its mechanical cells are pinned to the profiles by a test
+> - `docs/zycast/device-status.md` — per model: what is tested on hardware, what is hypothesized, what conwrt does today, and the next step (the ladder from hypothesized to tested)
+> - `docs/zycast/issues/006-image-format-generations.md` — the vendor image generations (plain, `HDR2`, encrypted) and why a signed package does not mean the multicast receiver checks signatures
+> - The open questions are GitHub issues #1267 to #1274; `docs/zycast/device-status.md` lists them with what each takes. Each issue is written to be worked from on its own.
 > - `docs/zycast/architecture.md` — layered Rust architecture (`conwrt zycast`, `conwrt zytrx`, `conwrt analyze`)
 > - `docs/zycast/lte5388-m804-report.md` — LTE5388-M804 research report and field record
 > - `docs/zycast/issues/` — open research & simulator tracking items
 >
 > **Image tools** (pure Python, no device access): `scripts/zyfw_unpack.py`
-> unpacks a vendor firmware image offline (zytrx identity, kernel config,
-> initramfs rootfs); `scripts/zytrx_repack_sysupgrade.py` re-headers the
+> unpacks a plain-generation vendor firmware image offline (zytrx identity,
+> kernel config, initramfs rootfs); `scripts/zyimage_generations.py` parses
+> any ZyXEL vendor package (both header generations, CRCs, identity, model-id
+> byte order, encryption); `scripts/zytrx_repack_sysupgrade.py` re-headers the
 > kernel inside an OpenWrt sysupgrade tar for a same-board model.
+>
+> **Mission briefs**: `prompts/zycast-01-offline-evidence.md` (no hardware
+> risk: vendor package and bootloader dump), `prompts/zycast-02-first-transfer.md`
+> (the first flash on a model).
 
 ## 1. Overview
 
@@ -235,7 +244,7 @@ pre-built, sha-pinned alternative for repeat provisioners.
 
 | Feature | Go (`cmd/zycast/`) | C (via `scripts/zycast.py`) | Python (`scripts/zycast.py` fallback) | Rust (`conwrt-protocols::zycast` core + `conwrt zycast` CLI) |
 |---------|-------------------|---------------------------|--------------------------------------|--------------------------------------|
-| **Status** | **TESTED on hardware** | Reference, untested on our hardware | Untested | Wire-parity proven vs Go (lo + qemu-mipsel capture: byte-identical packets); no hardware flash yet |
+| **Status** | **TESTED on hardware** | Reference, untested on our hardware | Untested | Wire-parity proven vs Go (lo + qemu-mipsel capture: byte-identical packets); flashed hardware: NR7101 (2026-11-09, section 1b), LTE5388-M804 (2026-12-13, `docs/zycast/lte5388-m804-report.md`) |
 | **Binary size** | 3.1 MB (stripped, MIPS) | ~50 KB | N/A (interpreted) | 1.45 MB (stripped, x86_64) |
 | **Cross-compile** | Single command | Requires C compiler on host | No compilation | mipsel needs the soft-float musl SDK lane (see below) |
 | **Dependencies** | None (static) | C compiler + socket headers | Python 3 stdlib only | `socket2` (SO_BINDTODEVICE), `clap` |
