@@ -1,6 +1,6 @@
 # NR7102 / NR7103 OpenWrt porting — campaign status, roadmap, and the safety/backup method
 
-Status snapshot: **2026-12-19** (checked with `date -u`). This is the public, species-level
+Status snapshot: **2026-12-20** (checked with `date -u`). This is the public, species-level
 status surface; the live record (coordinator state, decision log, evidence, per-stage
 reports) lives in the private bench repository. Pattern background:
 `docs/DEVICE-ONBOARDING-PLAYBOOK.md` (the same campaign's distilled patterns, P1–P13).
@@ -256,3 +256,33 @@ reduces the brick risk on these two devices — a proven second door first; veri
 drill; a full RAM boot with a management door before any image sits in a bootable slot; staging only into
 the non-booting slot; a counted trial boot; a hang that must cause a reset; a read-back after every write
 — is banked beside this report in the bench repository.
+
+## 8. 2026-12-20 — the deliberate-panic probe: POSITIVE — a designed warm exit exists
+
+The first of the two approved experiments ran on 2026-12-19 at 23:43 UTC, one attempt, inside the S4-0 envelope
+and in the push form the earlier session had used. The RAM-booted kernel reached its first checkpoint, parked
+the other three cores in 10 ms, panicked deliberately, and the panic path's single store to the SoC's
+reset-control register reset the unit: **the stock system was back 17.7 s after the drop — before any watchdog
+window.** In the review's pre-registered words: *a reset before any watchdog window — the register resets:
+H1's link, and a designed warm exit exists.* The transcript matched the checker of record line for line, the
+dry run had passed its hard gate beforehand, and all ten boot-critical partitions were identical before and
+after; the unit closed clean on the boot its own reset produced, with no power cycle. The session took
+2 h 03 min in total, against the earlier frozen session's 2 h 31 min.
+
+**What it shows, and what it does not.** The store resets this SoC, and a deliberate panic at a checkpoint is
+a designed way to hand a unit back to stock from a RAM-booted OpenWrt kernel — on ONE observation (± 1.5 s).
+It does not show that the earlier revision-12 return was the same mechanism (still the best fit), anything
+about the hardware watchdog's own arm, or the stock firmware's prepared reset. The reading also carried a
+pre-registered ambiguity — a refused launch can return at about the same time — and the rule settled it in
+advance: in that band the transcript decides, and it showed the park and no refusal.
+
+**A second result beside it.** This was the installed launcher revision 15's first time on hardware; its
+launch stages and the park were template-perfect, exactly as its review's written disposition had predicted
+from the source identity with the silicon-proven revision 14.
+
+**What it changes.** The earlier freeze was an exit problem, not a boot problem: the kernel boots and parks
+correctly; what was missing was a way back. That way now exists and is demonstrated. The watchdog's own
+behaviour — the backstop for a hang *before* the checkpoint — remains the open question, and it is exactly
+what the second approved experiment (the sub-threshold watchdog reload, launcher revision 16) measures.
+Revision 16 is built, reviewed, conditioned and installed as the host-side binary of record; its session
+follows behind its own GO row.
