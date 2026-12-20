@@ -71,6 +71,10 @@ pub const EMBEDDED: &[(&str, &str)] = &[
         "zyxel-dx5401-b1.json",
         include_str!("../profiles/zyxel-dx5401-b1.json"),
     ),
+    (
+        "zyxel-lte3316-m604.json",
+        include_str!("../profiles/zyxel-lte3316-m604.json"),
+    ),
 ];
 
 type RegistryMap = BTreeMap<String, Profile>;
