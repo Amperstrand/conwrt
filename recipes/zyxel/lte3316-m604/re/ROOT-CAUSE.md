@@ -33,8 +33,10 @@ receivers read byte 20). This bootloader is the older MitraStar dialect.
   countdown (6 × 1 s), which EXTENDS while the receiver is active.
 - Type switch (byte 19): 0x01→bootbase(0), 0x02→rom(3), 0x04→RAS(1),
   0x08→romd(2), 0x20→(5), 0x80→(7) — the last two are the "RAS2" paths.
-- Per-packet checksum: one's-complement sum vs BE16 at bytes 4-6 (the
-  same convention as zycast.c — pending hardware confirmation).
+- Per-packet checksum (DECODED from file 0x24464): sum all payload bytes
+  into u32, fold ONCE ((sum>>16)+sum), truncate to u16, **NO complement** —
+  bit-identical to zycast.c's chksum and conwrt-protocols' checksum().
+  (The first v2-sender draft wrongly complemented; fixed + re-validated.)
 - Chunks: stored at recv_buf + packet_id*1024; recv_buf = RAM/2 +
   0x80100000 (128 MB unit → 0x84100000).
 - Size cap: file_len ≤ 0x3200000 (50 MB).

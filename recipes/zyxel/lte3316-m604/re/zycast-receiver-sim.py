@@ -18,12 +18,10 @@ CHUNK = 1024
 
 
 def ones_complement_sum(data: bytes) -> int:
-    s = 0
-    for b in data:
-        s += b
-    while s >> 16:
-        s = (s & 0xFFFF) + (s >> 16)
-    return (~s) & 0xFFFF
+    # single fold, no complement — matches the receiver (file 0x24464)
+    # and the zycast.c / conwrt-protocols reference semantics
+    s = sum(data)
+    return ((s >> 16) + s) & 0xFFFF
 
 
 class Receiver:

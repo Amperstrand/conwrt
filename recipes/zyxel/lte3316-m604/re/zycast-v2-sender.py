@@ -46,13 +46,12 @@ TYPE_RAS = 0x04
 
 
 def ones_complement_sum(data: bytes) -> int:
-    s = 0
-    for b in data:
-        s += b
-    # fold to 16 bits with end-around carry, then complement
-    while s >> 16:
-        s = (s & 0xFFFF) + (s >> 16)
-    return (~s) & 0xFFFF
+    # The receiver's checksum (bootloader file 0x24464, decoded):
+    #   sum all bytes into u32, fold the top half into the bottom ONCE,
+    #   truncate to u16 — NO final complement. Identical to the zycast.c
+    #   reference and conwrt-protocols' checksum().
+    s = sum(data)
+    return ((s >> 16) + s) & 0xFFFF
 
 
 def build_packet(chunk: bytes, packet_id: int, file_len: int, image_type: int,
