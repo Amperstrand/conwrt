@@ -183,9 +183,13 @@ pub fn render_collect_script(profile: &DesiredProfile) -> String {
 
     script.push_str("echo '@uci'\n");
     for config in profile.touched_configs() {
+        // a failed export is only "missing" when the file is absent: a
+        // config that exists but cannot be exported (malformed UCI) is
+        // an unreadable state, and planning against it must refuse
         script.push_str(&format!(
             "echo '@config {config}'\n\
-             \x20uci -q export '{config}' 2>/dev/null || echo '@config-missing {config}'\n"
+             \x20uci -q export '{config}' 2>/dev/null || {{ [ -e '/etc/config/{config}' ] \
+             && echo '@config-error {config}' || echo '@config-missing {config}'; }}\n"
         ));
     }
 
@@ -272,6 +276,17 @@ impl LiveState {
                     "config-missing" if !argument.is_empty() => {
                         // recorded as present-with-no-sections: "the
                         // device has no such config" is a known state
+                        state.uci.entry(argument.to_string()).or_default();
+                        Part::Uci
+                    }
+                    "config-error" if !argument.is_empty() => {
+                        // the config exists but its export failed: the
+                        // state is unreadable, not empty — refusal, not
+                        // a green "converged" report
+                        state.parse_errors.push(format!(
+                            "config {argument} exists on the device but could not be exported \
+                             (unreadable or malformed)"
+                        ));
                         state.uci.entry(argument.to_string()).or_default();
                         Part::Uci
                     }
@@ -373,14 +388,23 @@ impl LiveState {
         state
     }
 
-    /// One exported section, by config and section reference.
+    /// One exported section, by config and section reference. A
+    /// positional `@type[index]` resolves against the export order —
+    /// the index counts every section of that type, named ones
+    /// included (the same numbering `parse_export` assigns), so a
+    /// positional reference can select a named section.
     #[must_use]
     pub fn section(&self, config: &str, section: &str) -> Option<&LiveSection> {
-        self.uci
-            .get(config)?
-            .sections
-            .iter()
-            .find(|live| live.name == section)
+        let sections = &self.uci.get(config)?.sections;
+        if let Some(positional) = section.strip_prefix('@') {
+            let (section_type, index) = positional.rsplit_once('[')?;
+            let index: usize = index.strip_suffix(']')?.parse().ok()?;
+            return sections
+                .iter()
+                .filter(|live| live.section_type == section_type)
+                .nth(index);
+        }
+        sections.iter().find(|live| live.name == section)
     }
 }
 
@@ -652,6 +676,69 @@ mod tests {
         assert!(live.staged_changes.is_empty());
         // the release the device reports, not the one a model claims
         assert_eq!(live.release.as_deref(), Some("25.12.6"));
+    }
+
+    #[test]
+    fn a_positional_reference_resolves_across_named_sections() {
+        // parse_export numbers anonymous positions counting named
+        // sections of the same type; the lookup must resolve the same
+        // way, or a `@type[index]` that lands on a named section is
+        // reported missing and present-declarations fail to compile
+        let output = "@conwrt begin\n\
+                      @uci\n\
+                      @config wireless\n\
+                      config wifi-iface 'default_radio0'\n\
+                      \x20option ssid 'first'\n\
+                      config wifi-iface\n\
+                      \x20option ssid 'second'\n\
+                      @conwrt end\n";
+        let live = LiveState::parse(output);
+        assert!(live.parse_errors.is_empty(), "{:?}", live.parse_errors);
+
+        let ssid = |section: &str| {
+            live.section("wireless", section)
+                .and_then(|s| s.options.iter().find(|(name, _)| name == "ssid"))
+                .map(|(_, value)| value.clone())
+        };
+        // named sections are found by name...
+        assert_eq!(
+            ssid("default_radio0"),
+            Some(LiveValue::Scalar("first".into()))
+        );
+        // ...and by the position the export order gives them: index 0
+        // counts the named section, index 1 the anonymous one
+        assert_eq!(
+            ssid("@wifi-iface[0]"),
+            Some(LiveValue::Scalar("first".into()))
+        );
+        assert_eq!(
+            ssid("@wifi-iface[1]"),
+            Some(LiveValue::Scalar("second".into()))
+        );
+        assert!(ssid("@wifi-iface[2]").is_none());
+        // a non-existent name still resolves to nothing
+        assert!(live.section("wireless", "nosuch").is_none());
+    }
+
+    #[test]
+    fn a_config_that_exists_but_cannot_be_exported_is_an_error() {
+        // `@config-missing` is a known-empty state; `@config-error` is an
+        // unreadable one — planning against it must refuse, not report
+        // convergence over sections that were never inspected
+        let output = collect_output().replace("@config-missing mesh11sd", "@config-error mesh11sd");
+        let live = LiveState::parse(&output);
+        assert_eq!(
+            live.parse_errors,
+            vec![
+                "config mesh11sd exists on the device but could not be exported (unreadable or \
+                 malformed)"
+                    .to_string()
+            ],
+            "{:?}",
+            live.uci.keys().collect::<Vec<_>>()
+        );
+        // the config is still recorded, so the error names a real target
+        assert!(live.uci.contains_key("mesh11sd"));
     }
 
     #[test]

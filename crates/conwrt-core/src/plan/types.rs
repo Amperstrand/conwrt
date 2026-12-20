@@ -581,16 +581,22 @@ impl fmt::Display for RollbackLimits {
 impl Plan {
     /// Does this plan restart networking (the channel-severing class)?
     ///
-    /// One definition for planner, executor and rollback report: the typed
-    /// op (`Service { network, Restart }`) and the verbatim escape hatch
-    /// (`/etc/init.d/network restart` inside a `Shell` payload).
+    /// One definition for planner, executor and rollback report: the
+    /// typed op (`Service { network, Restart | Reload }` — a netifd
+    /// reload applies interface changes the same way a restart does)
+    /// and the verbatim escape hatch (`/etc/init.d/network restart` or
+    /// `reload` inside a `Shell` payload).
     #[must_use]
     pub fn restarts_network(&self) -> bool {
         self.ops.iter().any(|op| match op {
             PlanOp::Service { name, action } => {
-                name == "network" && *action == ServiceAction::Restart
+                name == "network"
+                    && matches!(action, ServiceAction::Restart | ServiceAction::Reload)
             }
-            PlanOp::Shell { command } => command.contains("/etc/init.d/network restart"),
+            PlanOp::Shell { command } => {
+                command.contains("/etc/init.d/network restart")
+                    || command.contains("/etc/init.d/network reload")
+            }
             _ => false,
         })
     }

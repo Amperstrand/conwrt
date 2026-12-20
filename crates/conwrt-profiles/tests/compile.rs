@@ -905,6 +905,94 @@ fn secrets_compare_by_digest_and_never_appear_anywhere() {
 }
 
 #[test]
+fn a_secret_reference_with_shell_specials_still_instantiates() {
+    // `secret_check` renders the digest placeholder through `sq()`: the
+    // instantiation lookup must match that escaped form, or a reference
+    // containing an apostrophe never replaces and a valid plan is refused
+    let uri = "secret://file/etc/conwrt/operator's.psk";
+    let store = MapStore(BTreeMap::from([(uri.to_string(), PSK.to_string())]));
+    let profile = parse(&PROFILE.replace("secret://env/TEST_PSK", uri));
+
+    // the device does not have the secret option yet: the plan carries
+    // the proof, and it must instantiate despite the apostrophe
+    let live = base_device();
+    let compiled = compile_with(&profile, Some(&live), Some(&store));
+    let exec = compiled.instantiate();
+    assert!(
+        carries_placeholders(&exec).is_empty(),
+        "{:?}",
+        exec.verification
+    );
+    let proof = exec
+        .verification
+        .iter()
+        .find(|check| check.command.contains("tr -d '\\n' | sha256sum"))
+        .expect("the secret digest proof");
+    assert!(
+        proof
+            .command
+            .contains(&format!("= '{}'", sha256_hex(PSK.as_bytes())))
+    );
+    // and the loop actually converges
+    let mut converged = base_device();
+    converge(&mut converged, &profile, &store);
+    assert!(compile_with(&profile, Some(&converged), Some(&store)).in_sync());
+}
+
+#[test]
+fn prefix_sharing_secret_references_instantiate_independently() {
+    // `secret://env/WIFI_PSK` is a URI prefix of `WIFI_PSK_5`: the
+    // replacement must match the complete quoted placeholder, or the
+    // shorter reference's digest lands inside the longer one's proof
+    let store = MapStore(BTreeMap::from([
+        ("secret://env/TEST_PSK".to_string(), PSK.to_string()),
+        (
+            "secret://env/WIFI_PSK".to_string(),
+            "second-secret".to_string(),
+        ),
+        (
+            "secret://env/WIFI_PSK_5".to_string(),
+            "third-secret".to_string(),
+        ),
+    ]));
+    let text = PROFILE.replace(
+        "[uci.\"dhcp.@dnsmasq[0]\"]",
+        "[uci.\"wireless.w5\"]\nsection_type = \"wifi-iface\"\n\
+         key = \"secret://env/WIFI_PSK_5\"\n\n[uci.\"dhcp.@dnsmasq[0]\"]",
+    );
+    let profile = parse(&text);
+
+    let live = base_device();
+    let compiled = compile_with(&profile, Some(&live), Some(&store));
+    let exec = compiled.instantiate();
+    assert!(
+        carries_placeholders(&exec).is_empty(),
+        "{:?}",
+        exec.verification
+    );
+    for (secret, key) in [
+        (PSK, "wireless.ap.key"),
+        ("third-secret", "wireless.w5.key"),
+    ] {
+        let proof = exec
+            .verification
+            .iter()
+            .find(|check| check.command.contains(&format!("uci -q get '{key}'")))
+            .unwrap_or_else(|| panic!("the proof for {key}: {:?}", exec.verification));
+        let digest = sha256_hex(secret.as_bytes());
+        assert!(
+            proof.command.contains(&digest),
+            "{digest} missing from {:?}",
+            proof.command
+        );
+    }
+    // the prefix-sharing shorter reference resolved to its own secret
+    // and never corrupted the longer one's proof
+    let everything = format!("{exec:?}");
+    assert!(!everything.contains("secret-digest:"));
+}
+
+#[test]
 fn an_unresolvable_secret_is_reported_not_guessed() {
     let live = synced_device(&MapStore::with_test_secret());
     let empty = MapStore(BTreeMap::new());
@@ -1207,6 +1295,109 @@ services = ["dnsmasq"]
 }
 
 #[test]
+fn a_service_its_own_package_installs_bootstraps_instead_of_refusing() {
+    // packages compile before services, so a same-named package+service
+    // pair must plan against a device that has neither yet: the install
+    // runs first, and the service op fails under `set -e` if the script
+    // is still missing afterwards
+    let profile = parse(
+        r#"
+schema_version = "profile.v1"
+id = "bootstrap"
+description = "a service its own package installs"
+
+packages = ["mwan3"]
+
+[[services]]
+name = "mwan3"
+enabled = true
+running = true
+"#,
+    );
+    let live = base_device();
+    assert!(!live.init_scripts.contains("mwan3"));
+
+    let compiled = compile_with(&profile, Some(&live), None);
+    let install = compiled
+        .plan
+        .ops
+        .iter()
+        .position(|op| matches!(op, PlanOp::EnsurePackage { name } if name == "mwan3"))
+        .expect("the package install");
+    let enable = compiled
+        .plan
+        .ops
+        .iter()
+        .position(|op| matches!(op, PlanOp::Service { name, .. } if name == "mwan3"))
+        .expect("the service op");
+    assert!(install < enable, "install must precede the service ops");
+    // the pre-install state is unknown, not converged
+    let item = compiled
+        .drift
+        .iter()
+        .find(|item| item.target == "service mwan3 enabled")
+        .expect("the service drifts");
+    assert_eq!(item.kind, DriftKind::Unverified);
+    assert_eq!(item.detail, "enabled state unknown");
+    // and the proof still demands the service on after installation
+    assert!(
+        compiled
+            .plan
+            .verification
+            .iter()
+            .any(|check| check.command.contains("/etc/init.d/mwan3"))
+    );
+
+    // the same shape without the package stays a refusal
+    let bare = parse(
+        r#"
+schema_version = "profile.v1"
+id = "bare"
+description = "a service nothing installs"
+
+[[services]]
+name = "mwan3"
+enabled = true
+"#,
+    );
+    let error = compile(
+        &bare,
+        Some(&live),
+        &DeviceState::OpenWrt,
+        &model("25.12.6", &[]),
+        None,
+    )
+    .expect_err("nothing installs it");
+    assert_eq!(
+        error,
+        CompileError::Conflict(
+            "service mwan3 is declared but the device has no /etc/init.d/mwan3".into()
+        )
+    );
+
+    // a reload hook supplied by a planned package is bootstrap-able too
+    let hook = parse(
+        r#"
+schema_version = "profile.v1"
+id = "hook"
+description = "a hook its own package installs"
+
+packages = ["mwan3"]
+
+[uci."mwan3.rule"]
+section_type = "rule"
+
+[hooks]
+services = ["mwan3"]
+"#,
+    );
+    let compiled = compile_with(&hook, Some(&live), None);
+    assert!(compiled.plan.ops.iter().any(
+        |op| matches!(op, PlanOp::Service { name, action: ServiceAction::Reload } if name == "mwan3")
+    ));
+}
+
+#[test]
 fn a_created_section_is_proved_option_by_option() {
     let store = MapStore::with_test_secret();
     let mut live = synced_device(&store);
@@ -1368,14 +1559,17 @@ fn staged_changes_and_channel_hooks_are_called_out() {
     );
     // `uci commit <config>` writes the WHOLE staging delta of a config:
     // the pending change in wireless would be kept by this plan's commit,
-    // the one in system (which the plan does not touch) would not
+    // the one in system (which the plan does not touch) would not.
+    // Only the option PATH is reported — the staged value is device data
+    // (a credential can be staged out-of-band) and must not reach logs.
     assert_eq!(
         staged_the_apply_would_commit(&live, &compiled.plan),
-        vec!["wireless.radio0.channel='1'"]
+        vec!["wireless.radio0.channel"]
     );
     assert!(staged_the_apply_would_commit(&synced_device(&store), &compiled.plan).is_empty());
 
-    // a reload of `network` is not a restart: no deadman, so say so
+    // a reload of `network` is the channel-severing class too: the
+    // deadman arms for it (netifd reload applies interface changes)
     let text = PROFILE.replace("services = [\"dnsmasq\"]", "services = [\"network\"]");
     let networked = parse(&text);
     let mut live = synced_device(&store);
@@ -1386,13 +1580,13 @@ fn staged_changes_and_channel_hooks_are_called_out() {
         op,
         PlanOp::Service { name, action: ServiceAction::Reload } if name == "network"
     )));
-    assert!(!compiled.plan.restarts_network());
-    assert!(!compiled.plan.rollback_limits().deadman_armed);
+    assert!(compiled.plan.restarts_network());
+    assert!(compiled.plan.rollback_limits().deadman_armed);
     assert_eq!(
         compiled.plan.warnings,
         vec![String::from(
-            "reloading `network` can move or sever the management channel; this plan arms no \
-             deadman — check its rollback limits before applying"
+            "reloading `network` can move or sever the management channel; the plan arms the \
+             network deadman for it — cancel the timer once the new state is verified"
         )]
     );
 }
@@ -1437,6 +1631,10 @@ fn the_collector_script_only_reads() {
         "if \"/etc/init.d/odhcpd\" running",
         "uci -q export 'wireless'",
         "uci -q export 'dhcp'",
+        // a failed export distinguishes unreadable from absent
+        "[ -e '/etc/config/wireless' ]",
+        "echo '@config-error wireless'",
+        "echo '@config-missing wireless'",
         "v=$(uci -q get 'wireless.ap.key')",
         "| sha256sum | cut -d' ' -f1",
         "echo '@changes'",
@@ -1486,6 +1684,66 @@ fn the_collector_release_line_works_under_a_real_shell() {
     assert_eq!(run(release.path().to_str().unwrap()), "@release 25.12.6\n");
     // absent file (stock firmware): the marker is still printed, empty
     assert_eq!(run("/nonexistent/openwrt_release"), "@release \n");
+}
+
+#[test]
+fn the_collector_distinguishes_unreadable_configs_from_missing_ones() {
+    // a failed `uci export` is only "missing" when the file is absent —
+    // a config that exists but cannot be exported is an error state.
+    // Verified under a real shell with a stub `uci` that always fails.
+    let script = render_collect_script(&parse(PROFILE));
+    let line = script
+        .lines()
+        .find(|line| line.trim_start().starts_with("uci -q export 'wireless'"))
+        .expect("the wireless export line");
+    assert!(line.contains("@config-error wireless"), "{line}");
+
+    let stub = tempfile::tempdir().expect("temp dir");
+    let uci = stub.path().join("uci");
+    std::fs::write(&uci, "#!/bin/sh\nexit 1\n").expect("write the uci stub");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&uci, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stub executable");
+    }
+
+    let run = |path: &str| {
+        let text = line
+            .trim_start()
+            .replace(
+                "uci -q export",
+                format!("{}/uci -q export", stub.path().display()).as_str(),
+            )
+            .replace("/etc/config/wireless", path);
+        let output = std::process::Command::new("sh")
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    stub.path().display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .arg("-c")
+            .arg(&text)
+            .output()
+            .expect("the host has a POSIX sh");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    // the file exists but the export fails: unreadable, not missing
+    let existing = tempfile::NamedTempFile::new().expect("temp file");
+    assert_eq!(
+        run(existing.path().to_str().unwrap()),
+        "@config-error wireless\n"
+    );
+    // the file is absent too: a known-empty config
+    assert_eq!(
+        run("/nonexistent/config/wireless"),
+        "@config-missing wireless\n"
+    );
 }
 
 #[test]
@@ -1856,7 +2114,9 @@ fn the_shipped_wds_examples_are_valid_profiles() {
         [
             "network.lan.ipaddr",
             "network.lan.ip6assign",
-            "wireless.radio1.disabled"
+            "wireless.radio0.disabled",
+            "wireless.radio1.disabled",
+            "wireless.radio2.disabled"
         ]
     );
     assert!(repeater.state.hooks.wifi);

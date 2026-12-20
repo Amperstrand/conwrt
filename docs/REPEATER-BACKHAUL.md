@@ -36,12 +36,16 @@ The link's width/channel are **AP-authoritative**: the STA follows
 whatever the AP beacons, and a STA-side change is inert until the AP
 moves. Therefore:
 
-1. **Repeater first, behind a revert timer.** Apply the repeater profile,
-   then arm a self-revert so a failed experiment cannot strand the unit:
+1. **Repeater first, behind a revert timer.** Snapshot the CURRENT
+   (known-good) wireless config and arm the self-revert BEFORE applying
+   the profile — an armed-after-the-fact timer would restore the new,
+   possibly failing configuration, and a severed management channel
+   leaves no way to arm it at all:
    `cp /etc/config/wireless /tmp/wl-good; setsid sh -c 'sleep 150; cp
-   /tmp/wl-good /etc/config/wireless; wifi reload' &` — kill it only once
-   the new state is verified. (No `nohup` on stock busybox; `setsid`
-   survives the SSH session. `pkill` is missing too — kill by PID.)
+   /tmp/wl-good /etc/config/wireless; wifi reload' &`, then apply the
+   repeater profile, and kill the timer (by PID — `pkill` is missing on
+   stock busybox) only once the new state is verified. (No `nohup` on
+   stock busybox; `setsid` survives the SSH session.)
 2. **AP second.** The AP is reachable through its own client radios even
    when the backhaul is down, so it can always be reverted directly.
 3. If the pair does not come up cleanly: revert the AP, let the

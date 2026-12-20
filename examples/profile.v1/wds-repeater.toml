@@ -117,10 +117,16 @@ network = "lan"
 
 [uci_absent]
 sections = ["wireless.default_radio0", "wireless.default_radio1", "wireless.default_radio2"]
+# every radio's `disabled` must go, not only the backhaul one: a fresh
+# flash may ship the client radios disabled (no country code), and the
+# compiler preserves undeclared options — convergence would then hold
+# while no rebroadcast AP comes up
 options = [
   "network.lan.ipaddr",
   "network.lan.ip6assign",
+  "wireless.radio0.disabled",
   "wireless.radio1.disabled",
+  "wireless.radio2.disabled",
 ]
 
 [hooks]

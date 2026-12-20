@@ -3590,7 +3590,9 @@ fn rollback_limits_network_restart_arms_the_deadman() {
     assert!(limits.not_reverted.is_empty());
     assert!(limits.to_string().starts_with("deadman armed"));
 
-    // the verbatim escape hatch arms it too; a reload does not
+    // the verbatim escape hatch arms it too, and so does a typed Reload
+    // (a netifd reload applies interface changes like a restart —
+    // review finding 2026-12-20: the Reload case skipped the deadman)
     assert!(
         ops_plan(vec![PlanOp::Shell {
             command: "/etc/init.d/network restart".into()
@@ -3598,7 +3600,13 @@ fn rollback_limits_network_restart_arms_the_deadman() {
         .restarts_network()
     );
     assert!(
-        !ops_plan(vec![PlanOp::Service {
+        ops_plan(vec![PlanOp::Shell {
+            command: "/etc/init.d/network reload".into()
+        }])
+        .restarts_network()
+    );
+    assert!(
+        ops_plan(vec![PlanOp::Service {
             name: "network".into(),
             action: ServiceAction::Reload,
         }])

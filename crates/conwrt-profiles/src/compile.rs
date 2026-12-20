@@ -180,10 +180,16 @@ impl Compiled {
         }
         for check in &mut plan.verification {
             for (uri, secret) in &self.resolved {
-                let placeholder = format!("{DIGEST_PLACEHOLDER}{uri}");
+                // `secret_check` renders the placeholder through `sq()`:
+                // look for (and replace) the same escaped form, or a
+                // reference containing an apostrophe never matches and
+                // the plan is refused as if the secret were unresolved.
+                // The digest goes back in quoted, so commands for
+                // apostrophe-free references render byte-identically.
+                let placeholder = sq(&format!("{DIGEST_PLACEHOLDER}{uri}"));
                 if check.command.contains(&placeholder) {
                     let digest = secret.sha256_hex();
-                    check.command = check.command.replace(&placeholder, &digest);
+                    check.command = check.command.replace(&placeholder, &sq(&digest));
                 }
             }
         }
@@ -292,9 +298,10 @@ fn gate_version_floor(
 /// change in a config the plan commits (`uci commit <config>` writes the
 /// WHOLE staging delta of that config, not only the plan's own edits).
 /// Non-empty means do not apply: have the operator commit or revert them
-/// first.
+/// first. Only the option PATH is reported: the staged value is device
+/// data and may be a credential staged out-of-band.
 #[must_use]
-pub fn staged_the_apply_would_commit<'a>(live: &'a LiveState, plan: &Plan) -> Vec<&'a str> {
+pub fn staged_the_apply_would_commit(live: &LiveState, plan: &Plan) -> Vec<String> {
     let committed: Vec<&str> = plan
         .ops
         .iter()
@@ -313,7 +320,7 @@ pub fn staged_the_apply_would_commit<'a>(live: &'a LiveState, plan: &Plan) -> Ve
                 .unwrap_or_default();
             committed.contains(&config)
         })
-        .map(String::as_str)
+        .map(|line| line.split('=').next().unwrap_or(line).to_string())
         .collect()
 }
 
@@ -917,9 +924,17 @@ fn compile_services(
         let name = service.name.as_str();
         let current = match live {
             Some(live) if !live.init_scripts.contains(name) => {
-                return Err(CompileError::Conflict(format!(
-                    "service {name} is declared but the device has no /etc/init.d/{name}"
-                )));
+                // the init script is absent pre-install: bootstrap-able
+                // only when this profile installs the same-named package
+                // first (packages compile before services, and the
+                // service op itself fails under `set -e` if the script
+                // is still missing after installation)
+                if !state.packages.iter().any(|package| package == name) {
+                    return Err(CompileError::Conflict(format!(
+                        "service {name} is declared but the device has no /etc/init.d/{name}"
+                    )));
+                }
+                None
             }
             Some(live) => live.services.get(name),
             None => None,
@@ -963,16 +978,26 @@ fn compile_hooks(
         return Ok(());
     }
     for name in &profile.state.hooks.services {
-        if live.is_some_and(|live| !live.init_scripts.contains(name)) {
+        if live.is_some_and(|live| !live.init_scripts.contains(name))
+            && !profile.state.packages.iter().any(|package| package == name)
+        {
             return Err(CompileError::Conflict(format!(
                 "hooks name service {name} but the device has no /etc/init.d/{name}"
             )));
         }
         if CHANNEL_HOOKS.contains(&name.as_str()) {
-            warnings.push(format!(
-                "reloading `{name}` can move or sever the management channel; this plan arms \
-                 no deadman — check its rollback limits before applying"
-            ));
+            // `network` reloads arm the network deadman (the snapshot +
+            // revert timer); dropbear/firewall reloads do not
+            warnings.push(if name == "network" {
+                "reloading `network` can move or sever the management channel; the plan arms \
+                 the network deadman for it — cancel the timer once the new state is verified"
+                    .to_string()
+            } else {
+                format!(
+                    "reloading `{name}` can move or sever the management channel; this plan \
+                     arms no deadman — check its rollback limits before applying"
+                )
+            });
         }
         out.ops.push(PlanOp::Service {
             name: name.clone(),
