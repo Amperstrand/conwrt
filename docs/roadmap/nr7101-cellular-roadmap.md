@@ -13,8 +13,9 @@ the code is written.**
 
 ```
 N0 decision ──► N1 adopt wwand ──► N2 eSIM via wwand ──► N3 metered uplink
-                                          │
-                                          └──► N4 bonding prerequisites ──► N5 bond
+                    │                     │
+                    │                     └──► N4 bonding prerequisites ──► N5 bond
+                    └──► N1b failover (pbr + a through-leg probe)
 ```
 
 ---
@@ -161,6 +162,40 @@ empty data block, udhcpc has no lease and the netdev has no address — filed as
 1000/1000 MB, `bundleActive: false`, **26.8 h** left. N1's traffic criterion
 remains unmet and the top-up remains the first blocker. Record:
 [eighth read](../nr7101/NR7101-WWAND-ADOPTION.md#2026-12-11-eighth-read--the-fallback-leg-associates-and-stalls-at-dhcp-and-the-pin-is-re-checked-from-the-host).
+
+---
+
+## N1b — Reliable multi-uplink failover (pbr + a health probe)
+
+The unit has two uplinks and no failover, and the preferred one lies: a leg can
+be admin-up, hold an address, answer its own gateway and carry nothing — see
+[FAILOVER-PBR](../nr7101/FAILOVER-PBR.md). mwan3 is out of scope here for disk
+reasons (19.7 MiB of dependencies against ~4.3 MB free overlay), not preference.
+pbr is 34 KB and nft-native, but it is a **policy router with no probe**, so the
+probe is ours: `/usr/bin/nr7101-failover` probes *through* each leg
+(`ping -I <device>`), requires netifd `up`, and rewrites the policy only when
+the winner changes. It ships as `ansible/roles/nr7101_failover`.
+
+**Exit:** with two steerable legs, breaking the selected leg moves forwarded
+traffic onto the other leg and restoring it moves the traffic back — measured
+from outside the play (a receipt on the other leg, not a PLAY RECAP) — and the
+converge is idempotent on a second run.
+
+**Met:** the role and its daemon (merged, `13a5a0cd` plus the follow-up fixes in
+#1213, #1220, #1224, #1228, #1230, #1239); the fail-closed backstop that stops
+an empty policy table falling through to the metered line; idempotent converge
+measured on the unit 2026-12-14..18; and the executed dataplane suite
+(`make failover-dataplane`) — five tests on a real kernel in throwaway
+namespaces, each with a positive control, two mutations measured red, and since
+#1255 pinned to the rule names the role itself emits (#1254).
+
+**Not met:** the both-directions run *on the unit*. The bench has one healthy
+leg at a time — the cellular line is unentitled (N1) and the STA leg has been
+the only one carrying — so the second direction has nothing to move to
+([#1232](https://github.com/Amperstrand/conwrt/issues/1232)). The hardware-free
+execution of the same two objects is what stands in for it until a second
+steerable leg exists; it does not prove either leg has internet, which stays the
+node gate's question.
 
 ---
 
