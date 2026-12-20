@@ -127,3 +127,61 @@ vs `$s1` ambiguity at 0x8402f554/0x8402f588 was settled by capstone: `$s0`).
 | RAS container = OpenWRT "zytrx" format: magic@+0 BE, len_h@+4, len_t@+8, **crc32_p@+0xc**, modelid@+0x11c (BCD), swVersionInt@+0x128 (first 3 bytes = RMA/MFG marker), swVersionExt@+0x148, **crc32_h@+0x174**, total 0x17c; CRC = CRC-32/IEEE reflected (u-boot crc32 == zytrx.c crc32buf) | P | stage-2 field offsets match zytrx.c struct exactly (0x11c/0x128/0x174/0x17c/0x0c); checksum API via gp+0x94→FUN_84030c3c |
 | Model gate detail: `sprintf("%x", img[0x11c]<<12\|img[0x11d]<<8\|img[0x11e]<<4\|img[0x11f])` strcmp vs flash model (S+0xd60, "7101"); NR7101 modelid = 0x07010001 | P | 0x8402f248-0x8402f2bc; zytrx.c boards[] |
 | **Deliverables: `SPEC.md` (canonical wire protocol), `TOOLING.md` (Rust sender improvements)** | — | this lane |
+
+## 7. NR7102 bootloader (2026-12-20): ZyXEL's zloader on the EcoNet platform, statically decoded
+
+A different bootloader from the one above, read the same way: statically, from a
+512 KiB Bootloader partition dump of the NR7102 (banked, read-only; species-level
+facts only). Nothing in this section has been seen on a serial console. Addresses
+are virtual; add the load base **0x83FB0000** to get them from the file offsets of
+the decompressed stage 2.
+
+| Claim | Status | Evidence |
+|---|---|---|
+| The partition is an `ECNT` container holding two LZMA-alone streams: stage 1 at 0x400 (31,904 B decompressed) and stage 2 at 0x20114 (394,160 B) | P | LZMA headers at those offsets; both decompress cleanly |
+| Stage 2 is ZyXEL's zloader, little-endian MIPS32, linked at 0x83FB0000, built 07/13/2021 15:07:49 | P | banner format `ZyXEL zloader v%d.%d.%d (%s - %s)` @0x83FF72F2 with its date and time strings; every string reference in the code resolves at this base |
+| It carries a multicast client: `Multiboot client version: 2.0` @0x83FF858C, `Start multiboot procedure, should be finish in %d minutes...` @0x83FF83CE, serial command `ATMB [x,y] upgrade firmware image by multiboot` @0x83FF8044 | P | strings; the AT-command table (file 0x410F0 on) pairs each command with its help text and handler |
+| Partition layout it prints: `512k[Config],256k[Factory],30m[Kernel],30m[Kernel2],1m[wwan],16m[data],1m[rom-d],512k[reserve],0[romfile]` | P | string @0x83FF43AC |
+| Not the NR7101's family: stage 2 has no `Multiboot Listening`, no `Z-LOADER` and no `zyx` string; `conwrt analyze bootloader` names no family on the dump because the strings sit inside the LZMA streams | P | string census of both decompressed stages; the dump's plain bytes contain neither family's strings |
+| `Kernel Checksum : %08x` and `RootFS Checksum : %08x` are printed from the bootloader's own environment block (0x840F0AD4, +0xac and +0xb0), not from an image header | P | format strings and their argument loads |
+
+### 7.1 What the boot path checks (Kernel and Kernel2)
+
+Function 0x83FB7CBC; argument 0 selects Kernel ("main"), 1 selects Kernel2
+("slave"). The boot code at 0x83FB1BF0, 0x83FB1E20 and 0x83FB1E30 tries main,
+then slave, and prints `no choose any image ,error!` when both fail.
+
+| Gate | Reject message | Status | Evidence |
+|---|---|---|---|
+| magic (+0x00), read little-endian, == 0x32524448 and total length (+0x08) ≥ 0x290 | `main tclinux.bin magic or len check error!` | P | 0x83FB80A4, 0x83FB80AC |
+| payload `[0x290, +0x08)` copied to RAM | `main tclinux.bin read error!` | P | copy helper 0x83FBDB60, call at 0x83FB80E8 |
+| CRC-32 of that copy == +0x0c — the CRC of the **compressed** payload | `main tclinux.bin crc check error!`, `slave tclinux.bin crc check error!` | P | 0x83FB8120, 0x83FB8580 |
+| only if bit 6 of `*(0xBFB00284)` is set: an RSA verification of the 276 bytes at header `[0x17c, 0x290)` over the payload. The bit is a hardware register whose state on a stock unit is unobserved; the vendor package carries zeros there | `%s kernel image verify fail:0x%x` with `main` or `slave` | P (code), I (state of the bit) | 0x83FB85B0–0x83FB8614, verify wrapper 0x83FCA914; RSA object names `sha256WithRSAEncryption`, `RSASSA-PSS`, `rsaEncryption` in the stage |
+| the decompressed kernel must not overlap the bootloader's RAM image | `boot.img decompress kernel error, overlap bootram image.` | P | 0x83FB864C–0x83FB8680 |
+| `kernelChksum` (+0x16c) | never read | P | no instruction forms the header address +0x16c; every 0x16c displacement in the stage is stack-relative |
+
+### 7.2 What the serial and multicast upgrade path checks
+
+Function 0x83FE2FD8 validates and then writes (call to 0x83FE2C60 at 0x83FE3288).
+`ATUR` uses it (handler 0x83FDF630, call at 0x83FDF6D4) and so does the multicast
+client (call at 0x83FE1598), which passes 1 in its fourth argument and thereby
+disables the model check.
+
+| Gate | Reject message | Status | Evidence |
+|---|---|---|---|
+| header length (+0x04), read big-endian, == 0x17c or 0x100. The message names other values than the code accepts | `Wrong header size %lu! should be %lu or %lu`, printed with 0x290 and 0x100 | P | 0x83FE303C–0x83FE3098; string @0x83FF89B0 |
+| magic (+0x00), read big-endian, == 0x32524448, i.e. bytes `32 52 44 48` on disk | `Wrong magic number 0x%08X! should be 0x%08X` | P | 0x83FE309C–0x83FE30E8; string @0x83FF89E0 |
+| CRC-32 of `[header length, end of file)` == +0x0c; CRC-32 of the 380-byte header with its +0x174 zeroed == +0x174 | `Wrong image checksum 0x%08X! should be 0x%08X`, `Wrong header checksum 0x%08X, should be 0x%08X` | P | 0x83FE30F0, 0x83FE3150–0x83FE31B0; strings @0x83FF8910, @0x83FF8A10 |
+| model id (+0x11c, 4 bytes) equal to the flashed id, unless disabled | `Wrong model ID!` / `Ignore checking model ID!` | P | 0x83FE31B4–0x83FE3204; flashed id at 0x840F0B40; `ATDC` = `disable check model mechanism` |
+| upgrade counter (+0x124) incremented while below 999, header CRC computed again | — | P | 0x83FE3210–0x83FE3268 |
+
+**Consequence, by static reading and never observed:** this path cannot accept the
+vendor's own `HDR2` package. A 656-byte header fails the first gate, because the
+code compares with 0x17c and 0x100 although its message says 0x290; and an image
+that passes the length gate needs a big-endian magic that no vendor package read so
+far carries. On this build the `HDR2` format is handled by the boot path and by the
+stock userspace daemon, not by the bootloader's multicast client. A second helper
+(0x83FE2DCC) is called on every downloaded file before the validation and deals
+with flash page buffers; it was not traced to its end. Whether the client ever runs
+without the serial command, and for how long (`Hit any key to stop autoboot:%3d`),
+was not traced either.
