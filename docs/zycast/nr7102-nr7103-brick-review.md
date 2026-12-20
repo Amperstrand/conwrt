@@ -153,12 +153,14 @@ that has been rehearsed offline and named in an owner's row.
   the stock images are banked in two places.
 - **conwrt, the NR7103 profile:** grade `blocked`; `send` refuses and no flag
   lifts it.
-- **conwrt, the NR7102 profile:** grade `derived`; `send` needs both
-  `--allow-unverified` and `--allow-raw`, so nothing goes by default. Two gaps:
-  an `HDR2` file is not parsed, so conwrt cannot check the CRCs the receivers
-  check before a send (#1267), and nothing in code knows about the stop-list: the
-  two flags are the only barrier (#1269). Both are being closed; this section is
-  updated when they are.
+- **conwrt, the NR7102 profile:** grade `derived`; `send` needs
+  `--allow-unverified`, so nothing goes by default. Since 2026-12-21
+  `conwrt hdr2 check` evaluates an `HDR2` image against exactly the gates the
+  daemon and the bootloader's boot path apply, `hdr2 build` derives an image
+  from a stock header, and `analyze image` and the send gates recognise the
+  format (#1267). That closes the gap where a file could be sent without its
+  CRCs ever being checked here. One gap remains: nothing in code knows about the
+  stop-list, so the one flag is the only barrier (#1269).
 
 ## 5. Recovery artifacts, checked 2026-12-21 (read-only)
 

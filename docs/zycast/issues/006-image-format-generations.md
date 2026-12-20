@@ -1,6 +1,6 @@
 # 006 — Vendor image generations: what "signed" does and does not mean for zycast
 
-Status: OPEN (research integrated 2026-12-20). The work items in section 6 are
+Status: OPEN (research integrated 2026-12-20; W1 done 2026-12-21). The work items in section 6 are
 tracked as GitHub issues #1267 to #1274. Predecessors: issue 001 (NR7101
 bootloader write map), issue 002 (bootloader dump request), issue 003 (NR5101), issue
 004 (EX5700). Per-model consequences: `docs/zycast/device-status.md`.
@@ -50,9 +50,10 @@ What differs:
   sibling's.
 - **Encryption.** `fw_encrypt` = 1 marks an encrypted payload. Such a package
   cannot be unpacked without the device key; identity is read from the header only.
-- **Header generation.** `HDR2` is little-endian and 656 bytes long. conwrt's
-  `zytrx build`, `analyze image` and the image gates know only the 380-byte
-  generation.
+- **Header generation.** `HDR2` is little-endian and 656 bytes long.
+  `conwrt hdr2 check` and `conwrt hdr2 build` handle it (2026-12-21); `zytrx
+  build` builds only the 380-byte generation, and `analyze image` and the send
+  gates recognise both.
 - **`kernelChksum`** (+0x16c): no tested formula reproduces the vendor values
   (`0x0a00ebb2`, `0xdcd063bb`, `0x84643e91`, `0xf9dbd300`), and no receiver
   examined reads the field (W5 below). A conwrt image can keep the dummy.
@@ -187,7 +188,21 @@ These did not survive:
 
 ## 6. Work items (open)
 
-- **W1 — `HDR2` in conwrt** (#1267). Teach `zytrx build`, `analyze image` and the
+- **W1 — `HDR2` in conwrt** (#1267). **Done 2026-12-21, no hardware.**
+  `conwrt hdr2 check` evaluates an image against exactly the gates below, one
+  result per gate, and exits non-zero when a receiver would refuse it.
+  `conwrt hdr2 build` wraps a payload in a header derived from a stock header
+  that verifies by itself: it sets the lengths, both CRCs, the model id and the
+  version, zeroes the signature block and the tail length, and keeps everything
+  else from the template (the kernel load address, the product code, `chipid`,
+  `boardid`), because those fields are not modelled. `analyze image` and the
+  send gates classify the format and read its model id. The oracle is the public
+  NR7102 package and cuts of two banked stock slots: all three parse and pass
+  every gate, and a flipped payload byte fails only the image CRC. What this
+  does not do: prove that a built image boots. The NR7102 profile still needs
+  `--allow-unverified` and the stock receiver stays on the campaign stop-list.
+  The earlier text of this item follows.
+  Teach `zytrx build`, `analyze image` and the
   image gates the 656-byte little-endian generation, with the NR7102 package as the
   oracle. Until then the NR7102 profile can only send raw images behind two
   overrides. Another lane is working on this model (#1233); #1267 is the shared

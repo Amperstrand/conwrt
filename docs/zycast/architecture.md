@@ -4,7 +4,7 @@
 
 ```
 apps/conwrt-cli            zycast send/validate/profiles/simulate/observe
-                           zytrx build/info, analyze image/bootloader
+                           zytrx build/info, hdr2 check/build, analyze image/bootloader
         │
 crates/conwrt-zycast       profile registry (embedded models/*.json)
                            safety gates + flash mutex
@@ -15,6 +15,7 @@ crates/conwrt-zycast       profile registry (embedded models/*.json)
 crates/conwrt-protocols    no_std: zycast packets + checksum
                            receiver state machine (rollback model)
                            zytrx (HDR0) header + vendor CRC-32
+                           zyhdr2 (HDR2) header, receiver gates, template builder
 ```
 
 ## Key design decisions (the audit items, addressed)
