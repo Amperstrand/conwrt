@@ -1,6 +1,7 @@
 # 006 — Vendor image generations: what "signed" does and does not mean for zycast
 
-Status: OPEN (research integrated 2026-12-20). Predecessors: issue 001 (NR7101
+Status: OPEN (research integrated 2026-12-20). The work items in section 6 are
+tracked as GitHub issues #1267 to #1274. Predecessors: issue 001 (NR7101
 bootloader write map), issue 002 (bootloader dump request), issue 003 (NR5101), issue
 004 (EX5700). Per-model consequences: `docs/zycast/device-status.md`.
 
@@ -16,8 +17,8 @@ alike and are not:
 | --- | --- | --- | --- | --- | --- | --- |
 | LTE5388-M804 1.00(ABSQ.4)C0 | `181854aa26948eb96e764817843ec2b1` | `30 52 44 48` | 380 B, big-endian | uImage "OpenWrt Linux-3.10.14" (hcrc and dcrc verify) around an LZMA-alone stream | nothing | 0 |
 | NR7102 V1.00(ABYD.2)C0 | `596ef2320bba4b0452c497368512830a` | `48 44 52 32` ("HDR2") | 656 B, **little-endian** | bare LZMA-alone stream | nothing | 0 |
-| NR5101 V1.00(ABVC.6)C1 | `78a2a82d03ed31e49f8b26cde9c1cfda` | `30 52 44 48` | 380 B, big-endian | OpenSSL `Salted__` container | 370 bytes: a 20-byte prefix and base64 that decodes to 256 opaque bytes | 1 |
-| NR7103 V1.00(ACCZ.1)C0 | `155cdb07d95bf3b634c8a559274be3b0` | `30 52 44 48` | 380 B, big-endian | OpenSSL `Salted__` container | 720 bytes: a 23-byte prefix and base64 that does not decode cleanly | 1 |
+| NR5101 V1.00(ABVC.6)C1 | `78a2a82d03ed31e49f8b26cde9c1cfda` | `30 52 44 48` | 380 B, big-endian | OpenSSL `Salted__` container | 370 bytes: a 20-byte prefix and 344 base64 characters that decode to 256 opaque bytes | 1 |
+| NR7103 V1.00(ACCZ.1)C0 | `155cdb07d95bf3b634c8a559274be3b0` | `30 52 44 48` | 380 B, big-endian | OpenSSL `Salted__` container | 720 bytes: a 25-byte prefix and 684 base64 characters that decode to 512 opaque bytes | 1 |
 
 What is the same in all four:
 
@@ -29,6 +30,14 @@ What is the same in all four:
   digit per byte (NR7101 → `0x07010001`, LTE5388-M804 → `0x05030808`). Eight
   anchors agree: four from the upstream zytrx table (NR7101, LTE3301-PLUS,
   LTE5398-M904, LTE7490-M904) and four from the vendor packages above.
+- The field offsets are the same in both header generations; only the magic, the
+  integer byte order and the header length differ. The 276 bytes beyond +0x17c of
+  an `HDR2` header are zero. The table below the differences lists them.
+- The block after the payload is described by the header: +0x88 gives the length
+  of its base64 text, line breaks included, so the prefix is `tail length − +0x88`.
+  The NR7103's prefix ends in two bytes that are base64 characters (`78 53`); a
+  character-class guess splits that block two bytes early and then cannot decode
+  it.
 
 What differs:
 
@@ -46,6 +55,43 @@ What differs:
   generation.
 - **`kernelChksum`** (+0x16c): no tested formula reproduces the vendor values
   (`0x0a00ebb2`, `0xdcd063bb`, `0x84643e91`, `0xf9dbd300`). Unknown.
+- **The model id is four digit bytes, not an integer.** The NR7102's header stores
+  every integer little-endian and still carries `07 01 00 02` in digit order. The
+  NR5101's reversed bytes are therefore a builder's choice, not a consequence of
+  its header's byte order.
+
+### The header, field by field
+
+Read off the NR7102 (`HDR2`) and the LTE5388-M804 (`0RDH`) packages. The field
+names in code font are the upstream `zytrx.c` struct's. That struct calls +0x60 to
++0x104 one field, `code`; the vendor images keep four things there, named here.
+
+| offset | size | field | NR7102 `HDR2` | LTE5388-M804 `0RDH` |
+| --- | --- | --- | --- | --- |
+| +0x00 | 4 | magic | `48 44 52 32` | `30 52 44 48` |
+| +0x04 | 4 | `len_h` | 656 | 380 |
+| +0x08 | 4 | `len_t` | 17,799,910 | 22,666,371 |
+| +0x0c | 4 | `crc32_p`, over `[len_h, len_t)` | `0x75968e26` | `0xb0b80ad7` |
+| +0x10 | 32 | `verInt` | `5.0.0.0` | `5.0.0.0` |
+| +0x30 | 32 | `verExt` | a new line | a new line |
+| +0x50 | 4 | `len_p`, the payload length | 17,799,254 | 22,665,991 |
+| +0x60 | 32 | build code | `3 6035 122 0` | `3 6035 122 0` |
+| +0x80 | 4 | load address | `0x80002000` | 0 |
+| +0x84 | 4 | `fw_encrypt` | 0 | 0 |
+| +0x88 | 4 | length of the base64 text after the payload | 0 | 0 |
+| +0x8c | 120 | zero | zero | zero |
+| +0x104 | 8 | `chipid` | `en7565` | `MT7621A` |
+| +0x10c | 16 | `boardid` | `NR7102` | `LTE5388-M804` |
+| +0x11c | 4 | `modelid`, one digit per byte | `07 01 00 02` | `05 03 08 08` |
+| +0x128 | 32 | `swVersionInt` | `1.00(ABYD.2)C0` | `V1.00(ABSQ.4)C0` |
+| +0x148 | 32 | `swVersionExt` | the same | the same |
+| +0x16c | 4 | `kernelChksum` | `0xdcd063bb` | `0x0a00ebb2` |
+| +0x174 | 4 | `crc32_h`, over the header with this field zeroed | `0x25fa5375` | `0xfea91f27` |
+| +0x17c | 276 | zero; outside the 380-byte header | zero | — |
+
+Everything else in the header (the upstream padding fields) is zero in all three
+packages. Beyond its own identity, lengths and CRCs, the NR5101 differs in three
+fields: `fw_encrypt` 1, +0x88 = 350, and the reversed model id.
 
 ## 2. What a signed package does not prove
 
@@ -93,7 +139,8 @@ These did not survive:
 | an "`0RDH` mixed-endian variant" | the magic is the canonical `0x30524448` stored big-endian in all three `0RDH` images. What is mixed is the NR5101's model-id field |
 | "signature gating is firmware-generation, not SoC" (NR5101 blocked as structurally impossible) | the NR5101 receiver has never been captured. An encrypted and signed package proves a gate on the web path only. Grade stays `unverified` |
 | "model id = last four digits of the model name" | the four digits of the model *number*. LTE5388-M804 is `0x05030808`, not "8804" |
-| "370-byte signature block, base64 → 256 B = RSA-2048" | the size is right; the decoded bytes are opaque, not a DER object. The NR7103's 720-byte block does not decode cleanly. Nothing here verifies a signature |
+| "370-byte signature block, base64 → 256 B = RSA-2048" | the size is right; the decoded bytes are opaque, not a DER object. The NR7103's block decodes too (512 bytes) once its 25-byte prefix is split with the header's +0x88 field. Nothing here verifies a signature |
+| "the LTE7480-M804's model id 0x07040800 is known" | a prediction from the rule: no package has been read and the profile has no model id |
 | NR7102 "same bootloader family as the NR7101" (the old profile) | EcoNet EN7565, `HDR2` container, userspace receiver |
 | NR7103 "no model id known, vendor firmware not published" (the old profile) | `0x07010003`, read off the public package |
 | LTE5388-M804 "acceptance unconfirmed" (the old matrix row) | accepted 2026-12-13; permanent install done |
@@ -115,20 +162,24 @@ These did not survive:
 
 ## 6. Work items (open)
 
-- **W1 — `HDR2` in conwrt.** Teach `zytrx build`, `analyze image` and the image
-  gates the 656-byte little-endian generation, with the NR7102 package as the
+- **W1 — `HDR2` in conwrt** (#1267). Teach `zytrx build`, `analyze image` and the
+  image gates the 656-byte little-endian generation, with the NR7102 package as the
   oracle. Until then the NR7102 profile can only send raw images behind two
-  overrides.
-- **W2 — model-id byte order per profile.** `zytrx build` always writes big-endian.
-  A profile field is needed for builders that store it the other way (NR5101),
-  before any NR5101 image is built.
-- **W3 — a contract for stock-userspace receivers.** Arming late in boot, a short
+  overrides. Another lane is working on this model (#1233); #1267 is the shared
+  record.
+- **W2 — model-id byte order per profile** (#1268). `zytrx build` always writes
+  digit order. A profile field is needed for builders that store it the other way
+  (NR5101), before any NR5101 image is built.
+- **W3 — a contract for stock-userspace receivers** (#1269). Arming late in boot, a short
   listen window, a single-slot write, a park after the write. The simulator and the
   gates model the bootloader class only.
-- **W4 — the Multiboot 1.6 signature format** (DX5401-B1, EX5601-T0). Decode it
-  from a bootloader dump before considering any transfer.
-- **W5 — `kernelChksum`.** Unknown formula; find out whether any receiver checks
-  it before spending time on it.
+- **W4 — the Multiboot 1.6 signature format** (DX5401-B1, EX5601-T0) (#1272).
+  Decode it from a bootloader dump before considering any transfer.
+- **W5 — `kernelChksum`** (#1268). Unknown formula; find out whether any receiver
+  checks it before spending time on it.
+- Outside this document: the NR5101's receiver (#1270), the NR7103 plain-image
+  question (#1271), the offline evidence round (#1273), the next first transfers
+  (#1274). `docs/zycast/device-status.md` section 6 lists them all.
 - Not a work item: unpacking an encrypted package without the device key. Read the
   identity from the header instead.
 

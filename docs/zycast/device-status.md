@@ -67,6 +67,12 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
   on every boot with a window of about 7 s; the transfer is verified by two CRCs and
   the model id; both kernel slots are written; bad blocks are skipped. Serial logs
   and the working procedure are in `docs/zycast.md` and the handbook.
+- Known (2026-12-20): the fingerprints were run on a real Bootloader partition dump
+  of this model (the 512 KiB donor image that `docs/zycast/re-findings.md` is based
+  on): `conwrt analyze bootloader` names the family through "Multiboot Listening".
+  The other string, "Z-LOADER V1.30", is what the console prints from the format
+  `Z-LOADER V%d.%02d | %s %s`; it never occurs in a dump. No other family's strings
+  have been checked against a dump.
 - Unknown: nothing that blocks a flash.
 - conwrt: full support (profile, simulator, sender).
 
@@ -97,8 +103,9 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
 ### LTE7480-M804 — documented, thin
 
 - Known: a community port installs it in two stages (an initramfs image by the web
-  GUI or by "the tool"); the model id `0x07040800` is recorded in the profile, but
-  it is not in the in-repo copy of the upstream zytrx table.
+  GUI or by "the tool"). No vendor package has been read for this model and the
+  profile has no model id; the rule would give `0x07040800`, which is a prediction,
+  not a value.
 - Unknown: the write map, the bootloader family, whether "the tool" is zycast.
 - Next step: archive the thread (it sits behind an anti-bot wall); then dump the
   bootloader from a unit.
@@ -150,7 +157,8 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
 ### NR7103 — decoded, blocked
 
 - Known (public package V1.00(ACCZ.1)C0): chip id `mt6890`, model id `0x07010003`;
-  the payload is encrypted (`fw_encrypt` = 1) and a 720-byte block follows it.
+  the payload is encrypted (`fw_encrypt` = 1) and a 720-byte block follows it (a
+  25-byte binary prefix and 684 base64 characters that decode to 512 opaque bytes).
 - Known (banked stock rootfs, decoded): the receiver is a userspace daemon,
   `sbin/zyMultiboot`, started by `etc/rc3.d/S00zymtbtd.sh` on a normal boot. Its
   strings name what it enforces: the `zyx` packet signature, the `0RDH` magic, the
@@ -172,7 +180,8 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
 
 - Known (public package V1.00(ABVC.6)C1): MT7621A, model id `0x05010001`, kernel
   4.4.198. The package is encrypted (`Salted__` payload, `fw_encrypt` = 1) with a
-  370-byte block after the payload. And this builder stores the model id
+  370-byte block after the payload (a 20-byte prefix and base64 that decodes to 256
+  opaque bytes). And this builder stores the model id
   **little-endian** (bytes `01 00 01 05`), unlike every other vendor image seen.
 - Unknown: everything about the receiver. Is it in the bootloader (like the NR7101)
   or a userspace daemon (like the NR7103)? Does it refuse encrypted images too?
@@ -282,6 +291,27 @@ it, and each change says what was wrong before:
   the same day; it is `proven` now.
 - `docs/NR7103-PLATFORM-RESEARCH.md` said the multicast path enforces the RSA and
   AES gate. It does not; a dated note is appended there.
+- A later pass the same day: the LTE7480-M804's model id was listed as measured,
+  sourced to a profile that holds none. It is the rule's prediction.
+  The NR7103's block after the payload was called "not decodable"; it decodes to
+  512 bytes once its 25-byte prefix is split with the header's +0x88 field.
+
+## 6. Open questions, as GitHub issues
+
+Each issue carries what is known, what is not, and the commands that produced the
+facts, so that a session that starts from the issue alone can work on it.
+Species-level only: nothing in them identifies a unit.
+
+| issue | question | what it takes |
+| --- | --- | --- |
+| #1267 | the NR7102's `HDR2` image: conwrt cannot build or validate it | no hardware for the builder; a unit only for a send that needs the owner's go |
+| #1268 | `zytrx build` writes the model id in digit order whatever the model, and a dummy `kernelChksum` | no hardware |
+| #1269 | a contract for userspace receivers (NR7102, NR7103) in the simulator and the send gates | no hardware |
+| #1270 | the NR5101's receiver: nothing is known; capture the boot log and read the stock daemon | a serial console, listening only |
+| #1271 | would the NR7103's daemon accept a plain image? Design first; the owner decides before any transfer | no hardware until then |
+| #1272 | the Multiboot 1.6 signature check (DX5401-B1, EX5601-T0) | a bootloader dump |
+| #1273 | the offline evidence round: one real dump fingerprinted, ten packages never parsed | a unit for `dd` and `/proc/mtd`, read-only |
+| #1274 | first transfers: LTE5398-M904, then LTE3301-PLUS and LTE7490-M904 | a bench unit with a serial console |
 
 ## Sources
 
