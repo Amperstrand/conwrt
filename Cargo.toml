@@ -13,9 +13,11 @@ members = [
     "crates/conwrt-probe-core",
     "crates/conwrt-profiles",
     "crates/conwrt-zycast",
+    "crates/conwrt-provision",
     "providers/conwrt-local-std",
     "apps/conwrt-cli",
     "apps/conwrt-agent",
+    "apps/conwrt-provision-agent",
 ]
 # Tier-C firmware (ADR-0002): no_std MCU builds that must never enter
 # host `cargo test --workspace`. CI builds them explicitly with --target and

@@ -1,0 +1,459 @@
+//! The device-side client core: fetch → verify → open → apply →
+//! checks → ack → state. Transport-agnostic: the caller supplies the
+//! transport (HTTP in production, a directory in tests), everything
+//! else is plain functions over bytes and files.
+//!
+//! Fail-closed: nothing is applied unsigned, an epoch that is not
+//! strictly newer than the applied one is a healthy `NoChange`, and a
+//! failed check makes the ack say so — never a silent success.
+
+use std::fs;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::envelope::{Envelope, EnvelopeError, Payload, PayloadCheck};
+use crate::keys::{KeyError, clean_mac, hex, parse_key32};
+
+/// Why a fetch or ack could not happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportError {
+    /// TCP connect/write/read failure.
+    Io(String),
+    /// A non-200 status line.
+    Status(u16),
+    /// The response could not be parsed.
+    Parse(String),
+}
+
+impl std::fmt::Display for TransportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(s) => write!(f, "transport failed: {s}"),
+            Self::Status(code) => write!(f, "unexpected HTTP status {code}"),
+            Self::Parse(s) => write!(f, "unparseable response: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {}
+
+/// How one cycle ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The payload applied and every check passed.
+    Applied {
+        /// The epoch that was applied.
+        epoch: u64,
+        /// How many verification checks passed.
+        checks_passed: usize,
+    },
+    /// Every check ran; the failures are named.
+    CheckFailures {
+        /// The epoch that was attempted.
+        epoch: u64,
+        /// The descriptions of the checks that failed.
+        failed: Vec<String>,
+    },
+    /// Already at this epoch or newer: nothing to do.
+    NoChange {
+        /// The epoch the server offered.
+        epoch: u64,
+        /// The epoch the agent has applied.
+        applied: u64,
+    },
+    /// The envelope was fetched but refused (nothing ran).
+    Refused(EnvelopeError),
+}
+
+/// The agent's persisted state: the last epoch it applied, with the
+/// envelope digest it came from.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgentState {
+    /// The epoch of the last applied payload.
+    pub applied_epoch: u64,
+    /// SHA-256 of the last applied envelope, hex.
+    pub envelope_digest: String,
+    /// When the last ack was sent, unix seconds.
+    pub last_ack_unix: u64,
+}
+
+impl AgentState {
+    /// Fresh state for a device that has applied nothing.
+    #[must_use]
+    pub fn fresh() -> Self {
+        Self {
+            applied_epoch: 0,
+            envelope_digest: String::new(),
+            last_ack_unix: 0,
+        }
+    }
+}
+
+/// The ack the device posts after a cycle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ack {
+    /// The device, mac12.
+    pub device: String,
+    /// The epoch the ack is about.
+    pub epoch: u64,
+    /// Per-check results, in payload order.
+    pub checks: Vec<AckCheck>,
+    /// Whether the payload script itself ran without error.
+    pub applied: bool,
+    /// When the ack was sent, unix seconds.
+    pub sent_unix: u64,
+}
+
+/// One check result in an ack.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AckCheck {
+    /// What the check proves (copied from the payload).
+    pub description: String,
+    /// Exit 0?
+    pub pass: bool,
+}
+
+/// What the agent needs to run.
+#[derive(Debug, Clone)]
+pub struct Agent {
+    /// This device's mac12 — the envelope must name it.
+    pub mac12: String,
+    /// The AEAD key, raw.
+    pub device_key: [u8; 32],
+    /// The fleet public key, raw.
+    pub fleet_pub: [u8; 32],
+    /// Where the apply script is staged (a 0600 file, tmpfs in
+    /// production).
+    pub scratch_dir: PathBuf,
+}
+
+/// Load the agent's keypair from its config files.
+pub fn load_agent(
+    mac: &str,
+    device_key_path: &Path,
+    fleet_pub_path: &Path,
+    scratch_dir: &Path,
+) -> Result<Agent, KeyError> {
+    let mac12 = clean_mac(mac);
+    if !crate::keys::mac_is_valid(&mac12) {
+        return Err(KeyError::Mac(mac.to_string()));
+    }
+    let key_text = fs::read_to_string(device_key_path)
+        .map_err(|_| KeyError::KeyFile(device_key_path.display().to_string()))?;
+    let device_key = parse_key32(key_text.trim())?;
+    let pub_text = fs::read_to_string(fleet_pub_path)
+        .map_err(|_| KeyError::KeyFile(fleet_pub_path.display().to_string()))?;
+    let fleet_pub = parse_key32(pub_text.trim())?;
+    Ok(Agent {
+        mac12,
+        device_key,
+        fleet_pub,
+        scratch_dir: scratch_dir.to_path_buf(),
+    })
+}
+
+/// Read the state file, or fresh state when absent.
+pub fn load_state(path: &Path) -> AgentState {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Persist the state file.
+pub fn save_state(path: &Path, state: &AgentState) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(
+        path,
+        serde_json::to_vec_pretty(state).expect("state serializes"),
+    )
+}
+
+/// Verify and open an envelope for this agent, checking the epoch
+/// against the applied state. On success the payload is ready to apply.
+pub fn accept(
+    agent: &Agent,
+    state: &AgentState,
+    envelope_bytes: &[u8],
+) -> Result<Payload, EnvelopeError> {
+    let envelope: Envelope = serde_json::from_slice(envelope_bytes)
+        .map_err(|e| EnvelopeError::Payload(e.to_string()))?;
+    let payload = envelope.open(&agent.mac12, &agent.device_key, &agent.fleet_pub)?;
+    if payload.epoch <= state.applied_epoch {
+        return Err(EnvelopeError::Stale {
+            envelope: payload.epoch,
+            applied: state.applied_epoch,
+        });
+    }
+    Ok(payload)
+}
+
+/// Apply a payload: stage the script 0600, run it with `sh`, then run
+/// every check. Returns the per-check results and whether the script
+/// itself succeeded.
+pub fn apply_payload(agent: &Agent, payload: &Payload) -> (bool, Vec<AckCheck>) {
+    let script_path = agent.scratch_dir.join("conwrt-provision-apply.sh");
+    let write = fs::write(&script_path, &payload.script)
+        .and_then(|_| set_private(&script_path))
+        .and_then(|_| std::process::Command::new("sh").arg(&script_path).status());
+    let script_ok = matches!(write, Ok(status) if status.success());
+    let checks = payload
+        .checks
+        .iter()
+        .map(
+            |PayloadCheck {
+                 description,
+                 command,
+             }| AckCheck {
+                description: description.clone(),
+                pass: script_ok
+                    && Command::new("sh")
+                        .arg("-c")
+                        .arg(command)
+                        .status()
+                        .is_ok_and(|status| status.success()),
+            },
+        )
+        .collect();
+    let _ = fs::remove_file(&script_path);
+    (script_ok, checks)
+}
+
+/// Run one full cycle against a transport. The state is read from and
+/// written to `state_path`; the ack is sent when something was applied
+/// (a `NoChange` cycle acks nothing — the server's ledger records
+/// progress, not heartbeats).
+pub fn run_cycle(
+    agent: &Agent,
+    state_path: &Path,
+    transport: &mut dyn Transport,
+) -> Result<Outcome, CycleError> {
+    let state = load_state(state_path);
+    let fetched = transport
+        .fetch_envelope(&agent.mac12)
+        .map_err(CycleError::Transport)?;
+    let payload = match accept(agent, &state, &fetched) {
+        Ok(payload) => payload,
+        Err(EnvelopeError::Stale { envelope, applied }) => {
+            return Ok(Outcome::NoChange {
+                epoch: envelope,
+                applied,
+            });
+        }
+        Err(e) => return Ok(Outcome::Refused(e)),
+    };
+    let (applied, checks) = apply_payload(agent, &payload);
+    let all_passed = checks.iter().all(|check| check.pass);
+    let ack = Ack {
+        device: agent.mac12.clone(),
+        epoch: payload.epoch,
+        checks,
+        applied,
+        sent_unix: now_unix(),
+    };
+    if applied && all_passed {
+        let next = AgentState {
+            applied_epoch: payload.epoch,
+            envelope_digest: hex(&sha256(&fetched)),
+            last_ack_unix: ack.sent_unix,
+        };
+        save_state(state_path, &next).map_err(|e| CycleError::Io(e.to_string()))?;
+    }
+    transport
+        .send_ack(&agent.mac12, &ack)
+        .map_err(CycleError::Transport)?;
+    if applied && all_passed {
+        Ok(Outcome::Applied {
+            epoch: payload.epoch,
+            checks_passed: ack.checks.len(),
+        })
+    } else {
+        Ok(Outcome::CheckFailures {
+            epoch: payload.epoch,
+            failed: ack
+                .checks
+                .iter()
+                .filter(|check| !check.pass)
+                .map(|check| check.description.clone())
+                .collect(),
+        })
+    }
+}
+
+/// Why a cycle could not complete at all (transport or state I/O —
+/// refusals are healthy `Outcome::Refused`, not this).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CycleError {
+    /// Fetch/ack transport failure.
+    Transport(TransportError),
+    /// State or staging I/O failure.
+    Io(String),
+}
+
+impl std::fmt::Display for CycleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(e) => write!(f, "{e}"),
+            Self::Io(s) => write!(f, "agent I/O failed: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for CycleError {}
+
+/// The transport the agent talks to.
+pub trait Transport {
+    /// Fetch this device's envelope bytes (404 → `Status`).
+    fn fetch_envelope(&mut self, mac12: &str) -> Result<Vec<u8>, TransportError>;
+    /// Post the ack.
+    fn send_ack(&mut self, mac12: &str, ack: &Ack) -> Result<(), TransportError>;
+}
+
+impl Transport for HttpTransport {
+    fn fetch_envelope(&mut self, mac12: &str) -> Result<Vec<u8>, TransportError> {
+        let path = format!("/device/{mac12}/envelope");
+        let response = self.round_trip("GET", &path, None)?;
+        match response.status {
+            200 => Ok(response.body),
+            404 => Err(TransportError::Status(404)),
+            other => Err(TransportError::Status(other)),
+        }
+    }
+
+    fn send_ack(&mut self, mac12: &str, ack: &Ack) -> Result<(), TransportError> {
+        let path = format!("/device/{mac12}/ack");
+        let body = serde_json::to_vec(ack).expect("ack serializes");
+        let response = self.round_trip("POST", &path, Some(&body))?;
+        match response.status {
+            200 | 204 => Ok(()),
+            other => Err(TransportError::Status(other)),
+        }
+    }
+}
+
+/// Minimal HTTP/1.1 client over `std::net` — no TLS: the signature is
+/// the authenticity layer, the AEAD the confidentiality layer, and the
+/// provisioning VLAN is isolated (see docs/PROVISION-V1.md).
+#[derive(Debug, Clone)]
+pub struct HttpTransport {
+    server: SocketAddr,
+}
+
+impl HttpTransport {
+    /// The server to talk to.
+    pub fn new(server: SocketAddr) -> Self {
+        Self { server }
+    }
+
+    fn round_trip(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, TransportError> {
+        let mut stream = TcpStream::connect(self.server)
+            .map_err(|e| TransportError::Io(format!("connect {}: {e}", self.server)))?;
+        use std::io::{Read, Write};
+        let mut request =
+            format!("{method} {path} HTTP/1.1\r\nHost: conwrt-provision\r\nConnection: close\r\n");
+        if let Some(body) = body {
+            request.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body.len()
+            ));
+        }
+        request.push_str("\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .and_then(|_| match body {
+                Some(body) => stream.write_all(body),
+                None => Ok(()),
+            })
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|e| TransportError::Io(e.to_string()))?;
+        HttpResponse::parse(&raw)
+    }
+}
+
+/// A parsed HTTP response (status + body).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    /// The numeric status.
+    pub status: u16,
+    /// The body bytes.
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn parse(raw: &[u8]) -> Result<Self, TransportError> {
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| TransportError::Parse("no header terminator".into()))?;
+        let head = String::from_utf8_lossy(&raw[..split]).to_string();
+        let body = raw[split + 4..].to_vec();
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or_else(|| TransportError::Parse(format!("no status line: {head:?}")))?;
+        // honor Content-Length: the server may keep the connection
+        // semantics we asked to close, but a length is a length
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length:").map(str::trim))
+            .and_then(|v| v.parse::<usize>().ok());
+        let body = match length {
+            Some(length) if length <= body.len() => body[..length].to_vec(),
+            _ => body,
+        };
+        Ok(Self { status, body })
+    }
+}
+
+/// Unix seconds now.
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+/// SHA-256, hex (the digest the state records).
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
+}
+
+/// chmod 600 on POSIX.
+#[cfg(unix)]
+fn set_private(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[allow(clippy::unnecessary_wraps)]
+#[cfg(not(unix))]
+fn set_private(path: &Path) -> std::io::Result<()> {
+    let _ = path;
+    Ok(())
+}
+
+/// Resolve `host:port` to the first socket address.
+pub fn resolve(address: &str) -> Result<SocketAddr, TransportError> {
+    address
+        .to_socket_addrs()
+        .map_err(|e| TransportError::Io(format!("{address}: {e}")))?
+        .next()
+        .ok_or_else(|| TransportError::Io(format!("{address}: no address")))
+}

@@ -1,0 +1,195 @@
+# Encrypted desired-state provisioning (`provision.v1`)
+
+`profile.v1` says what a router should *be*. `provision.v1` is its
+delivery layer: eventual delivery of the desired state to a device over
+a network the fleet does not trust — sealed per device, signed by the
+fleet, applied and proven by the device itself.
+
+```
+conwrt provision envelope --profile ap.toml --model-id <id> --mac <mac> \
+    --epoch auto --fleet-salt-file <file> --signing-key-file <file> \
+    --out envelopes/          # seal one device's desired state
+conwrt provision serve --dir envelopes --bind 192.168.102.1:8080
+conwrt provision acks --dir envelopes
+conwrt provision keygen --out fleet-seed
+```
+
+The device side is `conwrt-provision-agent` (apps/conwrt-provision-agent)
+— `--once` for init.d/cron, `--interval N` for the long-running loop.
+
+```
+   host (builds)                    provisioning VLAN              device
+   ─────────────                    ─────────────────              ──────
+   profile.v1 + secret refs
+        │ conwrt profile compile + instantiate (ADR-0006)
+        ▼
+   plan: script + checks ──seal──► envelope {epoch, ct, sig}
+        │                            │  ChaCha20-Poly1305 under K_d
+        │                            │  Ed25519 by the fleet key
+        ▼                            ▼
+   envelopes/<mac12>.json ──serve──► GET /device/<mac12>/envelope
+                                    (ciphertext only, no keys on the
+                                     serving host)
+                                                                   verify sig
+                                                                   open with K_d
+                                                                   epoch > applied?
+                                                                   sh script
+                                                                   run checks
+                                                                   POST ack ────► ack ledger
+   conwrt profile check (SSH)  ◄────────────────────────────────  converged state
+   the independent oracle
+```
+
+## The lifecycle
+
+1. **Adoption.** The device's MAC (`mac12` — the label the operator can
+   read before it boots) is recorded; the per-device key is derived
+   host-side and injected with the agent config at flash/adoption time
+   (`/etc/conwrt/device.key`, mode 0600). Field key-distribution without
+   pre-shared trust is TOFB's job (ADR-0013) — the envelope format is
+   key-agnostic; only the delivery of `K_d` changes.
+2. **Build.** `conwrt provision envelope` compiles the profile, resolves
+   secret references host-side (ADR-0006: the value never enters a plan,
+   a log or an error), instantiates the plan, and seals the payload.
+3. **Serve.** `conwrt provision serve` answers `GET` with the envelope
+   bytes. The serving host holds **only ciphertext** — envelopes are
+   built where the keys live, and neither the fleet salt nor any device
+   key is needed to serve.
+4. **Apply.** The agent on the device verifies the signature **before**
+   decrypting (no decryption oracle for a rogue server), refuses
+   replayed or older epochs, applies the script with `sh`, runs the
+   read-only verification checks, and acknowledges with their results.
+5. **Verify.** The host's oracle is `conwrt profile check` over SSH — an
+   independent channel from delivery: a forged ack cannot fake
+   convergence.
+
+## The envelope
+
+```json
+{
+  "schema": "provision.v1",
+  "device": "aabbccddeeff",
+  "profile_id": "profile.v1:lab-ap",
+  "model_id": "extreme-ws-ap3915i",
+  "epoch": 2,
+  "created": "2026-12-20T17:40:00Z",
+  "nonce": "…base64, 12 bytes…",
+  "ciphertext": "…base64: payload || Poly1305 tag…",
+  "signature": "…base64: Ed25519 over the canonical header||nonce||ciphertext…"
+}
+```
+
+The payload is JSON: `{profile_id, model_id, epoch, script, checks}` —
+`script` is the rendered apply script (BusyBox `ash`, `set -e`), the
+same artifact `conwrt profile render` prints; `checks` are the plan's
+read-only verification commands. Secrets appear only inside the sealed
+payload — and after apply, in the device's uci, which is the existing
+profile.v1 secret model (device-side digest checks prove them).
+
+**Encrypt-then-sign.** The signature covers the header, nonce and
+ciphertext, so the agent authenticates the envelope before spending
+decryption effort, and the signature binds the epoch (replay protection)
+and the device (misdelivery is caught by the agent's own `device`
+match). AEAD failure and signature failure are distinct, fail-closed
+errors.
+
+**Epochs** are monotonic per device. The agent applies only strictly
+greater epochs; equal or lower is `NoChange`. Rotating desired state is
+a new epoch; rolling back is also a new epoch (with the previous
+payload), never a stale resend.
+
+## Keys
+
+- **Per-device key** `K_d` = 32 bytes of
+  `HKDF-SHA256(ikm = fleet salt, salt = mac12, info = "conwrt-provision-v1:envelope")`
+  — the RFC 5869 construction of `conwrt-core`'s identity v2 (same
+  extract-then-expand shape, a new domain), deliberately not the frozen
+  v1/v2 password domains: those keep their jobs, HKDF info separation
+  keeps this one from ever colliding with them.
+- **Fleet signing key**: an Ed25519 seed, held SOPS-encrypted in the
+  private bench store (conwrt-bench `secrets/`, name-matched by its
+  `.sops.yaml`); the public key is baked with the agent config on every
+  device and is not secret.
+- Nothing secret ships in this repository; CI uses generated test keys.
+
+## Transport
+
+Plain HTTP/1.1 on the isolated provisioning VLAN (P0):
+
+- `GET /device/<mac12>/envelope` → `200` + envelope bytes, or `404`
+- `POST /device/<mac12>/ack` → `{epoch, checks: [{description, pass}]}` —
+  telemetry for the ledger
+
+No TLS at this stage: authenticity is the Ed25519 signature (verified
+before decrypt), confidentiality is the AEAD, and the VLAN is an
+isolated bench bay. TLS is added when the transport leaves the bench.
+The ack is unauthenticated by design in P0 — it is telemetry; the
+convergence oracle is `conwrt profile check` on its own channel.
+
+## The agent
+
+`conwrt-provision-agent` — a small static binary for the device:
+
+- config: `--server ip:port`, `--device-mac mac12` (identity pin; the
+  envelope's `device` must match), `--device-key /etc/conwrt/device.key`,
+  `--fleet-pubkey /etc/conwrt/fleet.pub`, `--state /etc/conwrt/provision.json`
+- `--once` for init.d/cron; `--interval SECS` for the long-running loop
+  with jitter
+- state: `{applied_epoch, envelope_digest, last_ack}` — plain JSON;
+  deleting it forces a re-apply
+- the payload script runs via `sh` from a 0600 file in `/tmp` (tmpfs),
+  removed after apply; the checks run after and all must pass for the
+  ack to say so
+- fail-closed: bad signature, wrong device, AEAD failure, stale epoch —
+  each refuses with a distinct message; nothing is ever applied unsigned
+
+## What the encryption buys
+
+- **Serve-host compromise** → ciphertext only; no keys on the server.
+- **VLAN capture** → ciphertext + metadata (`mac12`, epoch); no secrets.
+- **Wrong device / key mixup** → AEAD open fails; nothing runs.
+- **Rogue server or MITM** → signature verification fails; refuse.
+- **Replay / rollback** → epoch monotonicity; a stale envelope is
+  `NoChange`.
+- **One device compromised** → that device's key and its own secrets
+  (uci already held them); HKDF separation leaves every other device
+  alone.
+- **Fleet salt compromised** → all envelopes decryptable: keep it
+  offline, SOPS-encrypted; rotation is a new `provision.v2` domain.
+
+## Segment discipline
+
+The provisioning network is an isolated bench bay VLAN (the
+rogue-DHCP rule: one DHCP authority per segment — the bench switch's
+per-bay dnsmasq). The DUT's own profile carries `dhcp.lan.ignore='1'`
+and RA-off, per the standing rules; a profile that would make the
+device a DHCP authority on a shared segment is a review-time refusal,
+not an agent-time one.
+
+## Recovery
+
+The agent is one more client of the same convergent machinery: apply is
+idempotent, `conwrt profile check` is the oracle, and a plan that
+restarts networking arms the same deadman as a direct apply
+(`CONWRT_DEADMAN_WINDOW`). Agent state is plain JSON; the envelope
+store is a directory of files. Nothing about the delivery layer
+introduces an unrecoverable state.
+
+## P1 / P2 (hardware and persistence)
+
+- **P1**: the agent cross-compiled for the DUT arch, the ws3915i seated
+  in bench bay 1002 over ethernet first, then the provisioning SSID on
+  a bench AP bridged to the bay VLAN — zero-touch from power-on to a
+  converged, `profile check`-green device.
+- **P2**: `provisiond` init.d service + uci config on the device; the
+  eventual-delivery demonstration — host changes the desired state, the
+  device's next poll applies the delta, the oracle returns to green.
+
+## Relation to prior art in this repo
+
+- ADR-0006 (profiles): the payload IS an instantiated profile plan.
+- ADR-0013 (TOFB): the future field path for `K_d` delivery; nothing
+  here conflicts — the envelope is key-delivery-agnostic.
+- `scripts/derive_device_secret.py`: the Nostr-lineage HKDF twin; this
+  design follows the conwrt-canonical identity construction instead,
+  and the two never share a domain.

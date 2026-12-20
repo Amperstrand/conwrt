@@ -1,0 +1,341 @@
+//! The P0 end-to-end proof, in one test: build → seal → serve → fetch →
+//! verify → open → apply → checks → ack → eventual delivery of a second
+//! epoch → NoChange → refusals. The "device" is a scratch directory
+//! with a stub `uci` — the apply script and checks run through the real
+//! `sh`, exactly as they would on OpenWrt. The stub is referenced by
+//! absolute path (the real payload's bare `uci` resolves through the
+//! device's own PATH).
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use conwrt_provision::agent::{
+    AgentState, HttpTransport, Outcome, Transport, load_agent, load_state, run_cycle,
+};
+use conwrt_provision::envelope::{Envelope, EnvelopeError, Payload, PayloadCheck};
+use conwrt_provision::keys::{device_key, fleet_signing_key};
+use conwrt_provision::server::{Store, serve_background};
+
+const MAC: &str = "aabbccddeeff";
+const FLEET_SALT: &str = "test-fleet-salt-1";
+/// A TEST-ONLY fleet signing seed (never a real key).
+const FLEET_SEED: [u8; 32] = [7u8; 32];
+
+struct Fixture {
+    root: PathBuf,
+    store: Store,
+    bound: SocketAddr,
+}
+
+impl Fixture {
+    fn new(tag: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("conwrt-provision-e2e-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = Store::new(&root).expect("store dir");
+        let bound = serve_background(store.clone(), "127.0.0.1:0".parse().unwrap())
+            .expect("bind an ephemeral port");
+        Self { root, store, bound }
+    }
+
+    fn device_root(&self) -> PathBuf {
+        let dir = self.root.join("device");
+        fs::create_dir_all(&dir).expect("device dir");
+        dir
+    }
+}
+
+/// Write the stub `uci` the payload script and checks talk to.
+fn write_stub_uci(dir: &Path, state: &Path) -> PathBuf {
+    let stub = dir.join("uci");
+    fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\n\
+             state='{state}'\n\
+             [ \"$1\" = \"-q\" ] && shift\n\
+             cmd=\"$1\"; shift\n\
+             case \"$cmd\" in\n\
+               commit) exit 0 ;;\n\
+               set)\n\
+                 key=\"${{1%%=*}}\"; val=\"${{1#*=}}\"\n\
+                 grep -v \"^$key=\" \"$state\" > \"$state.tmp\" 2>/dev/null || true\n\
+                 mv \"$state.tmp\" \"$state\"\n\
+                 echo \"$key=$val\" >> \"$state\"\n\
+                 ;;\n\
+               get)\n\
+                 val=$(grep \"^$1=\" \"$state\" 2>/dev/null | tail -1 | cut -d= -f2-)\n\
+                 [ -n \"$val\" ] || exit 1\n\
+                 echo \"$val\"\n\
+                 ;;\n\
+               *) exit 1 ;;\n\
+             esac\n",
+            state = state.display()
+        ),
+    )
+    .expect("write the uci stub");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    }
+    stub
+}
+
+/// A payload that sets and proves one uci option.
+fn payload(epoch: u64, ssid: &str, uci: &str) -> Payload {
+    Payload {
+        profile_id: "profile.v1:e2e".into(),
+        model_id: "test-model".into(),
+        epoch,
+        script: format!(
+            "#!/bin/sh\nset -e\n{uci} set wireless.ap.ssid='{ssid}'\n{uci} commit wireless\n"
+        ),
+        checks: vec![PayloadCheck {
+            description: "wireless.ap.ssid is set".into(),
+            command: format!("test \"$({uci} -q get 'wireless.ap.ssid')\" = '{ssid}' && echo ok"),
+        }],
+    }
+}
+
+/// Pin the agent's config files into the device dir.
+fn pin_agent(dir: &Path) {
+    let key = device_key(MAC, FLEET_SALT).expect("device key");
+    fs::write(dir.join("device.key"), conwrt_provision::keys::hex(&key)).unwrap();
+    let pub_bytes = ed25519_pub(&FLEET_SEED);
+    fs::write(
+        dir.join("fleet.pub"),
+        conwrt_provision::keys::hex(&pub_bytes),
+    )
+    .unwrap();
+}
+
+fn ed25519_pub(seed: &[u8; 32]) -> [u8; 32] {
+    use ed25519_dalek::VerifyingKey;
+    VerifyingKey::from(&fleet_signing_key(seed)).to_bytes()
+}
+
+fn seal_to_store(store: &Store, payload: &Payload) -> Vec<u8> {
+    let key = device_key(MAC, FLEET_SALT).unwrap();
+    let envelope = Envelope::seal(payload, MAC, &key, &FLEET_SEED, 1_700_000_000);
+    let bytes = serde_json::to_vec(&envelope).unwrap();
+    store.put_envelope(MAC, &bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn the_full_lifecycle_eventually_delivers_two_epochs_and_then_rests() {
+    let fixture = Fixture::new("lifecycle");
+    let device = fixture.device_root();
+    let uci_state = device.join("uci-state");
+    fs::write(&uci_state, b"").unwrap();
+    let stub = write_stub_uci(&device, &uci_state);
+    let uci = stub.to_str().expect("a UTF-8 temp path");
+    pin_agent(&device);
+
+    let agent = load_agent(
+        MAC,
+        &device.join("device.key"),
+        &device.join("fleet.pub"),
+        &device,
+    )
+    .expect("agent config");
+    let state_path = device.join("provision.json");
+    let mut transport = HttpTransport::new(fixture.bound);
+
+    // epoch 1: seal, fetch, apply, ack
+    let envelope_bytes = seal_to_store(&fixture.store, &payload(1, "provisioned-1", uci));
+    let serialized = String::from_utf8_lossy(&envelope_bytes).to_string();
+    assert!(
+        !serialized.contains("provisioned-1"),
+        "the sealed envelope must not carry the payload plaintext:\n{serialized}"
+    );
+    assert_eq!(
+        run_cycle(&agent, &state_path, &mut transport).unwrap(),
+        Outcome::Applied {
+            epoch: 1,
+            checks_passed: 1
+        }
+    );
+    assert_eq!(
+        fs::read_to_string(&uci_state).unwrap(),
+        "wireless.ap.ssid=provisioned-1\n"
+    );
+    let state: AgentState =
+        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+    assert_eq!(state.applied_epoch, 1);
+    let ack = fixture.store.get_ack(MAC).expect("the ack landed");
+    assert_eq!(ack.epoch, 1);
+    assert!(ack.applied);
+    assert_eq!(ack.checks.len(), 1);
+    assert!(ack.checks[0].pass);
+    assert!(
+        !serde_json::to_string(&ack)
+            .unwrap()
+            .contains("provisioned-1"),
+        "the ack carries check results, never values"
+    );
+
+    // epoch 2: the host changes the desired state; the device's next
+    // cycle delivers it — the eventual-delivery property
+    seal_to_store(&fixture.store, &payload(2, "provisioned-2", uci));
+    assert_eq!(
+        run_cycle(&agent, &state_path, &mut transport).unwrap(),
+        Outcome::Applied {
+            epoch: 2,
+            checks_passed: 1
+        }
+    );
+    assert_eq!(
+        fs::read_to_string(&uci_state).unwrap(),
+        "wireless.ap.ssid=provisioned-2\n"
+    );
+
+    // a third cycle with nothing new: healthy NoChange, no ack churn
+    assert_eq!(
+        run_cycle(&agent, &state_path, &mut transport).unwrap(),
+        Outcome::NoChange {
+            epoch: 2,
+            applied: 2
+        }
+    );
+
+    // a tampered signature is refused, nothing runs, state unchanged
+    let mut tampered: Envelope = serde_json::from_slice(&envelope_bytes).unwrap();
+    let first = if tampered.signature.starts_with('0') {
+        '1'
+    } else {
+        '0'
+    };
+    tampered.signature.replace_range(0..1, &first.to_string());
+    let bytes = serde_json::to_vec(&tampered).unwrap();
+    fixture.store.put_envelope(MAC, &bytes).unwrap();
+    assert_eq!(
+        run_cycle(&agent, &state_path, &mut transport).unwrap(),
+        Outcome::Refused(EnvelopeError::Signature)
+    );
+
+    // a wrong fleet entirely: same refusal
+    let other_seed = [9u8; 32];
+    let key = device_key(MAC, FLEET_SALT).unwrap();
+    let wrong = Envelope::seal(&payload(3, "attacker-3", uci), MAC, &key, &other_seed, 1);
+    fixture
+        .store
+        .put_envelope(MAC, &serde_json::to_vec(&wrong).unwrap())
+        .unwrap();
+    assert_eq!(
+        run_cycle(&agent, &state_path, &mut transport).unwrap(),
+        Outcome::Refused(EnvelopeError::Signature)
+    );
+    assert_eq!(
+        fs::read_to_string(&uci_state).unwrap(),
+        "wireless.ap.ssid=provisioned-2\n",
+        "nothing ran for the forged envelopes"
+    );
+}
+
+#[test]
+fn an_unknown_device_gets_a_404_and_a_failing_check_fails_loudly() {
+    let fixture = Fixture::new("refusals");
+    let device = fixture.device_root();
+    let uci_state = device.join("uci-state");
+    fs::write(&uci_state, b"").unwrap();
+    let stub = write_stub_uci(&device, &uci_state);
+    let uci = stub.to_str().expect("a UTF-8 temp path");
+    pin_agent(&device);
+    let agent = load_agent(
+        MAC,
+        &device.join("device.key"),
+        &device.join("fleet.pub"),
+        &device,
+    )
+    .expect("agent config");
+    let state_path = device.join("provision.json");
+    let mut transport = HttpTransport::new(fixture.bound);
+
+    // nothing served for this device yet: the transport says 404
+    assert_eq!(
+        transport.fetch_envelope(MAC).unwrap_err(),
+        conwrt_provision::agent::TransportError::Status(404)
+    );
+
+    // a payload whose check fails: the ack says so, the state does NOT
+    // advance, the next cycle would retry — and the script's value is
+    // never reported as converged
+    let mut failing = payload(1, "failing-1", uci);
+    failing.checks[0].command = "false".into();
+    seal_to_store(&fixture.store, &failing);
+    assert_eq!(
+        run_cycle(&agent, &state_path, &mut transport).unwrap(),
+        Outcome::CheckFailures {
+            epoch: 1,
+            failed: vec!["wireless.ap.ssid is set".into()]
+        }
+    );
+    assert!(
+        !state_path.exists(),
+        "a failed check does not advance the applied epoch"
+    );
+    let ack = fixture.store.get_ack(MAC).expect("the failure ack landed");
+    assert!(!ack.checks[0].pass);
+
+    // and the state file parse of an absent file is fresh state
+    assert_eq!(load_state(&state_path).applied_epoch, 0);
+}
+
+/// The serving host never needs keys: serving works with an empty store
+/// and the store API is plain files.
+#[test]
+fn the_store_round_trips_envelopes_and_acks_as_files() {
+    let fixture = Fixture::new("store");
+    assert!(fixture.store.get_envelope(MAC).is_none());
+    assert!(fixture.store.get_ack(MAC).is_none());
+    seal_to_store(&fixture.store, &payload(1, "store-1", "/bin/true"));
+    assert!(fixture.store.get_envelope(MAC).is_some());
+    // and the served bytes decrypt with the right key
+    let bytes = fixture.store.get_envelope(MAC).unwrap();
+    let envelope: Envelope = serde_json::from_slice(&bytes).unwrap();
+    let key = device_key(MAC, FLEET_SALT).unwrap();
+    let opened = envelope
+        .open(MAC, &key, &ed25519_pub(&FLEET_SEED))
+        .expect("the served bytes open");
+    assert_eq!(opened, payload(1, "store-1", "/bin/true"));
+}
+
+/// A direct hit on the server: routes, statuses, bodies.
+#[test]
+fn the_server_answers_routes_the_agent_relies_on() {
+    let fixture = Fixture::new("server");
+    let mut transport = HttpTransport::new(fixture.bound);
+    // unknown device: 404 through the agent's own transport
+    assert_eq!(
+        transport.fetch_envelope(MAC).unwrap_err(),
+        conwrt_provision::agent::TransportError::Status(404)
+    );
+    seal_to_store(&fixture.store, &payload(1, "server-1", "/bin/true"));
+    let bytes = transport.fetch_envelope(MAC).expect("served");
+    assert!(serde_json::from_slice::<Envelope>(&bytes).is_ok());
+    // a bad ack: 400, not a crash
+    let mut raw = std::net::TcpStream::connect(fixture.bound).unwrap();
+    use std::io::Write;
+    raw.write_all(
+        b"POST /device/aabbccddeeff/ack HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot json!",
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    raw.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    use std::io::Read;
+    let _ = raw.read_to_end(&mut response);
+    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 400"));
+    // unknown route: 404
+    let mut raw = std::net::TcpStream::connect(fixture.bound).unwrap();
+    raw.write_all(b"GET /other HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = Vec::new();
+    raw.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let _ = raw.read_to_end(&mut response);
+    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 404"));
+}

@@ -1,0 +1,397 @@
+//! `conwrt provision` — the host half of `provision.v1`
+//! (docs/PROVISION-V1.md): build a sealed envelope from a profile, run
+//! the serving store, read the ack ledger, generate a fleet key.
+//!
+//! The envelope builder is the only place where the fleet salt, the
+//! fleet signing seed and a profile's secret references meet: the
+//! payload is an instantiated plan (ADR-0006 — the value never enters a
+//! plan, a log or an error), sealed per device and signed. The serving
+//! store holds ciphertext only.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use conwrt_core::DeviceState;
+use conwrt_core::plan::render_shell;
+use conwrt_profiles::{carries_placeholders, compile, parse_profile};
+use conwrt_provision::agent::now_unix;
+use conwrt_provision::envelope::{Envelope, Payload};
+use conwrt_provision::keys::{
+    clean_mac, device_key, fleet_public_hex, mac_is_valid, parse_key32, random32,
+};
+use conwrt_provision::server::Store;
+
+use crate::load_registry;
+
+/// Which `conwrt provision` action to run.
+#[derive(Debug, Clone, clap::Subcommand)]
+pub enum ProvisionAction {
+    /// Build one device's sealed envelope from a profile (offline, like
+    /// `profile render` — the device is not contacted).
+    Envelope {
+        #[command(flatten)]
+        args: EnvelopeArgs,
+    },
+    /// Serve envelopes and record acks (ciphertext only; no keys are
+    /// read or held here).
+    Serve {
+        /// The store directory (`envelope --out DIR` wrote there).
+        #[arg(long)]
+        dir: PathBuf,
+        /// `ip:port` to bind — the provisioning VLAN interface.
+        #[arg(long)]
+        bind: String,
+    },
+    /// Print the ack ledger.
+    Acks {
+        /// The store directory.
+        #[arg(long)]
+        dir: PathBuf,
+    },
+    /// Generate a fresh fleet signing seed (a 0600 file; keep it
+    /// SOPS-encrypted in the private store, never in this repo).
+    Keygen {
+        /// Where to write the seed (hex).
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+#[derive(Debug, Clone, clap::Args)]
+pub struct EnvelopeArgs {
+    /// The profile.v1 file.
+    #[arg(long)]
+    profile: PathBuf,
+    /// The model registry directory.
+    #[arg(long, default_value = "models")]
+    dir: PathBuf,
+    /// The model the profile compiles for.
+    #[arg(long)]
+    model_id: String,
+    /// The target device's MAC (`AA:BB:…` or mac12).
+    #[arg(long)]
+    mac: String,
+    /// The epoch of this desired state: strictly greater than what the
+    /// device already applied. `auto` = one past the store's current
+    /// envelope for this device.
+    #[arg(long)]
+    epoch: Option<String>,
+    /// The fleet salt (8-128 chars), read from this file's first line.
+    #[arg(long)]
+    fleet_salt_file: PathBuf,
+    /// The fleet signing seed (64 hex chars), read from this file.
+    #[arg(long)]
+    signing_key_file: PathBuf,
+    /// The store directory; the envelope lands in `envelopes/<mac12>.json`.
+    #[arg(long)]
+    out: PathBuf,
+}
+
+/// Dispatch one action.
+pub(crate) fn cmd_provision(action: ProvisionAction) -> ExitCode {
+    match action {
+        ProvisionAction::Envelope { args } => build(args),
+        ProvisionAction::Serve { dir, bind } => serve(dir, bind),
+        ProvisionAction::Acks { dir } => acks(dir),
+        ProvisionAction::Keygen { out } => keygen(out),
+    }
+}
+
+fn build(args: EnvelopeArgs) -> ExitCode {
+    let text = match std::fs::read_to_string(&args.profile) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("cannot read {}: {e}", args.profile.display());
+            return ExitCode::from(2);
+        }
+    };
+    let profile = match parse_profile(&text) {
+        Ok(profile) => profile,
+        Err(e) => {
+            eprintln!("{}: {e}", args.profile.display());
+            return ExitCode::from(2);
+        }
+    };
+    let (registry, _) = load_registry(&args.dir);
+    let Some(model) = registry.models().iter().find(|m| m.id == args.model_id) else {
+        eprintln!(
+            "unknown model {:?} in {} — `conwrt models` lists them",
+            args.model_id,
+            args.dir.display()
+        );
+        return ExitCode::from(2);
+    };
+    if let Some(declared) = profile.model.as_deref()
+        && declared != model.id
+    {
+        eprintln!(
+            "refused: the profile is written for model {declared:?}, not {:?}",
+            model.id
+        );
+        return ExitCode::from(2);
+    }
+
+    let mac12 = clean_mac(&args.mac);
+    if !mac_is_valid(&mac12) {
+        eprintln!("--mac must be a MAC address, got {:?}", args.mac);
+        return ExitCode::from(2);
+    }
+    let salt = match read_secret_line(&args.fleet_salt_file) {
+        Ok(salt) => salt,
+        Err(e) => {
+            eprintln!("--fleet-salt-file: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let seed = match read_key32(&args.signing_key_file) {
+        Ok(seed) => seed,
+        Err(e) => {
+            eprintln!("--signing-key-file: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let key = match device_key(&mac12, &salt) {
+        Ok(key) => key,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    // compile with the host secret store, like `profile render`, but
+    // instantiate: the envelope carries the resolved plan, and an
+    // unresolvable secret refuses before anything is sealed
+    let compiled = match compile(
+        &profile,
+        None,
+        &DeviceState::OpenWrt,
+        model,
+        Some(&conwrt_profiles::HostSecretStore),
+    ) {
+        Ok(compiled) => compiled,
+        Err(e) => {
+            eprintln!("planning refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let plan = compiled.instantiate();
+    let unresolved = carries_placeholders(&plan);
+    if !unresolved.is_empty() {
+        eprintln!(
+            "refused: the plan still carries placeholders: {}",
+            unresolved.join(", ")
+        );
+        return ExitCode::from(1);
+    }
+    for warning in &plan.warnings {
+        eprintln!("WARNING: {warning}");
+    }
+
+    let store = match Store::new(&args.out) {
+        Ok(store) => store,
+        Err(e) => {
+            eprintln!("--out {}: {e}", args.out.display());
+            return ExitCode::from(2);
+        }
+    };
+    let epoch = match resolve_epoch(&args.epoch, &store, &mac12) {
+        Ok(epoch) => epoch,
+        Err(message) => {
+            eprintln!("{message}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let payload = Payload {
+        profile_id: compiled.profile_id.clone(),
+        model_id: model.id.clone(),
+        epoch,
+        script: render_shell(&plan),
+        checks: plan
+            .verification
+            .iter()
+            .map(|check| conwrt_provision::envelope::PayloadCheck {
+                description: check.description.clone(),
+                command: check.command.clone(),
+            })
+            .collect(),
+    };
+    let envelope = Envelope::seal(&payload, &mac12, &key, &seed, now_unix());
+    let bytes = match serde_json::to_vec_pretty(&envelope) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("serialize: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = store.put_envelope(&mac12, &bytes) {
+        eprintln!("write {}: {e}", args.out.display());
+        return ExitCode::from(2);
+    }
+    let pub_hex = fleet_public_hex(&seed);
+    println!(
+        "sealed epoch {epoch} for {mac12} into {} ({} checks) — fleet pub {pub_hex}",
+        args.out
+            .join("envelopes")
+            .join(format!("{mac12}.json"))
+            .display(),
+        payload.checks.len()
+    );
+    ExitCode::SUCCESS
+}
+
+fn serve(dir: PathBuf, bind: String) -> ExitCode {
+    let store = match Store::new(&dir) {
+        Ok(store) => store,
+        Err(e) => {
+            eprintln!("--dir {}: {e}", dir.display());
+            return ExitCode::from(2);
+        }
+    };
+    match bind.parse() {
+        Ok(address) => {
+            let server = match conwrt_provision::server::Server::bind(store, address) {
+                Ok(server) => server,
+                Err(e) => {
+                    eprintln!("bind {bind:?}: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            let address = server
+                .local_addr()
+                .map_err(|e| {
+                    eprintln!("local_addr: {e}");
+                    ExitCode::from(2)
+                })
+                .expect("just bound");
+            eprintln!(
+                "serving {} (ciphertext only) on {address} — Ctrl-C to stop",
+                dir.display()
+            );
+            match server.serve_forever() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("serve: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Err(_) => {
+            eprintln!("--bind must be ip:port, got {bind:?}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn acks(dir: PathBuf) -> ExitCode {
+    let store = match Store::new(&dir) {
+        Ok(store) => store,
+        Err(e) => {
+            eprintln!("--dir {}: {e}", dir.display());
+            return ExitCode::from(2);
+        }
+    };
+    let acks_dir = dir.join("acks");
+    let mut devices: Vec<String> = std::fs::read_dir(&acks_dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| {
+                    entry
+                        .path()
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    devices.sort();
+    if devices.is_empty() {
+        println!("no acks yet");
+        return ExitCode::SUCCESS;
+    }
+    for device in devices {
+        match store.get_ack(&device) {
+            Some(ack) => {
+                let pass = ack.checks.iter().filter(|c| c.pass).count();
+                println!(
+                    "{device}: epoch {} — {}/{} checks pass{}",
+                    ack.epoch,
+                    pass,
+                    ack.checks.len(),
+                    if ack.applied {
+                        ""
+                    } else {
+                        " (apply script FAILED)"
+                    }
+                );
+                for check in &ack.checks {
+                    if !check.pass {
+                        println!("  FAILED: {}", check.description);
+                    }
+                }
+            }
+            None => println!("{device}: unreadable ack"),
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn keygen(out: PathBuf) -> ExitCode {
+    let seed = random32();
+    let text = conwrt_provision::keys::hex(&seed);
+    if let Err(e) = std::fs::write(&out, &text) {
+        eprintln!("write {}: {e}", out.display());
+        return ExitCode::from(2);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600));
+    }
+    println!(
+        "fleet seed written to {} (0600) — keep it SOPS-encrypted in the private store, never in this repo",
+        out.display()
+    );
+    let pub_hex = fleet_public_hex(&seed);
+    println!("fleet pub (bake on devices): {pub_hex}");
+    ExitCode::SUCCESS
+}
+
+fn resolve_epoch(epoch: &Option<String>, store: &Store, mac12: &str) -> Result<u64, String> {
+    let current = store
+        .get_envelope(mac12)
+        .and_then(|bytes| serde_json::from_slice::<Envelope>(&bytes).ok())
+        .map(|envelope| envelope.epoch)
+        .unwrap_or(0);
+    match epoch.as_deref() {
+        None | Some("auto") => Ok(current + 1),
+        Some(text) => text
+            .parse()
+            .map_err(|_| format!("--epoch must be a number or `auto`, got {text:?}"))
+            .and_then(|epoch: u64| {
+                if epoch <= current {
+                    Err(format!(
+                        "epoch {epoch} is not newer than the store's {current} — the device would refuse it as stale"
+                    ))
+                } else {
+                    Ok(epoch)
+                }
+            }),
+    }
+}
+
+/// Read a secret from a one-line file (never a CLI argument).
+fn read_secret_line(path: &std::path::Path) -> Result<String, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let line = text.lines().next().unwrap_or_default().trim().to_string();
+    if line.is_empty() {
+        return Err(format!("{} is empty", path.display()));
+    }
+    Ok(line)
+}
+
+fn read_key32(path: &std::path::Path) -> Result<[u8; 32], String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    parse_key32(text.trim()).map_err(|e| format!("{}: {e}", path.display()))
+}

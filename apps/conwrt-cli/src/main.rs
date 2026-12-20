@@ -39,9 +39,11 @@ use conwrt_core::{DeviceState, Profile, confirm, diagnose, plan_profile};
 use conwrt_local_std::fingerprint::{board_matches, board_name_or_device, fingerprint};
 
 use desired::ProfileAction;
+use provision::ProvisionAction;
 
 mod analyze;
 mod desired;
+mod provision;
 #[cfg(target_os = "linux")]
 mod recovery_flash;
 mod watch;
@@ -595,6 +597,13 @@ enum Command {
     Profile {
         #[command(subcommand)]
         action: ProfileAction,
+    },
+    /// The provision.v1 delivery layer (docs/PROVISION-V1.md): seal a
+    /// profile into a per-device envelope, serve the store, read the
+    /// ack ledger, generate a fleet key.
+    Provision {
+        #[command(subcommand)]
+        action: ProvisionAction,
     },
     Plan {
         #[command(flatten)]
@@ -1839,6 +1848,7 @@ fn main() -> ExitCode {
                 dir: target.dir,
             })
         }
+        Command::Provision { action } => provision::cmd_provision(action),
     }
 }
 fn load_registry(dir: &Path) -> (conwrt_types::registry::ModelRegistry, PathBuf) {
