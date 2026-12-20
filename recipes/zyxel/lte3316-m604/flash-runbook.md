@@ -1,7 +1,28 @@
 # Zyxel LTE3316-M604 — stock → OpenWrt flash runbook
 
-Status: **DRAFT 2026-12-20 (first bring-up in flight)** — validated facts
-marked [V], expectations marked [E]. Update after hardware validation.
+Status: **2026-12-20 — first flash attempt left the box serial-gated** (see
+LESSONS below). Validated facts marked [V], expectations marked [E].
+
+## LESSONS (paid for 2026-12-20 — the slot-2 brick)
+
+1. **The dual-image fallback only catches VALIDATION failures.** A kernel
+   that hangs *after* a successful U-Boot handoff is invisible to the
+   bootloader: no slot flip, no watchdog re-arm, no auto-TFTP. "Slot-1 is
+   my fallback" covers bad magic/CRC — nothing else. The first flash of a
+   new port MUST be a RAM boot (menu option 1) or carried with the serial
+   door already attached — the AGENTS.md escape-hatch rule, verbatim.
+2. **A brand-new NAND driver at subsys_initcall is a boot-critical
+   dependency.** The first hardware contact of mt7620_nand.c on this board
+   happened INSIDE the first boot. Build it as a module for the first
+   bring-up image; insmod from a running system where a crash is observable
+   and recoverable.
+3. **The bootloader has NO boot counter** (the "3"-threshold in the boot
+   code is a menu argument, not a retry count). Power-cycling does NOT
+   revert slot selection. Verified by 5.5-min frozen-link watch (0 carrier
+   changes, 0 packets) and static analysis.
+4. **U-Boot network defaults: device 192.168.1.1, server 192.168.1.3** —
+   stage the TFTP server + a .3 alias on the host BEFORE the serial
+   session, so menu option 1/2 is a 30-second recovery.
 
 ## The device
 
