@@ -73,3 +73,39 @@ Key technique: the debug/log strings in the update binary contain the
 entire header field vocabulary (state=0 through state=6 in ZTE's ZFUSDK
 named every writeUnitHeader field). Read the binary's log formats before
 fighting the binary format.
+
+## Vendor package triage (see zycast-01)
+
+A vendor upgrade package answers identity questions in minutes, with no
+device and no risk. For Zyxel's `zytrx` containers:
+
+- **Checksum before parsing.** `md5sum` against the vendor's release note
+  first; a redirect page saved as a `.bin` parses as nothing and wastes an
+  hour.
+- **The magic on disk is text, the value is not.** `30 52 44 48` ("0RDH") is
+  the u32 `0x30524448` stored big-endian. ASCII "HDR0" is the byte-swapped
+  form, which no receiver accepts; "HDR2" is another generation entirely
+  (656-byte header, little-endian integers). Do not generalise one to the
+  other.
+- **CRC convention:** zlib's CRC-32 with the final XOR undone. The header CRC
+  (at +0x174) covers the header with its own field zeroed; the image CRC (at
+  +0x0c) runs to `len_t`, past `len_p` when a block follows the payload.
+  Tool: `scripts/zyimage_generations.py`.
+- **`fw_encrypt` (+0x84) = 1** marks an OpenSSL `Salted__` payload. It cannot
+  be unpacked without the device key; read chip id, board id, model id and
+  version from the header (they are clear text) and stop.
+- **Read the model id (+0x11c) three ways** — big-endian, little-endian, and
+  the NR7101 bootloader's per-byte digit gate — before deciding which reading
+  a receiver compares. The vendor builders do not agree.
+- **The receiver binary names its own gates.** `strings` on the multicast
+  daemon (the stock rootfs ships it as `zyMultiboot`) lists every check it
+  prints: signature of the packet, image magic, model id, two CRCs, and any
+  refusal. Same principle as the OTA section above: read the log formats
+  before fighting the binary format.
+- **Where the receiver lives decides what a flash is worth.** A receiver in
+  the bootloader (runs on every boot) is a rescue path. A daemon started by
+  an rc script inside the stock firmware is an install path only: it needs a
+  bootable stock system, arms late, and generally writes one slot.
+- **Keep the artifacts out of the repo.** Tests that need real packages pick
+  them by MD5 from a directory named in an environment variable and skip
+  otherwise (`tests/test_zyimage_generations.py`).

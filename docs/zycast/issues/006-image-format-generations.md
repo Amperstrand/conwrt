@@ -1,0 +1,145 @@
+# 006 — Vendor image generations: what "signed" does and does not mean for zycast
+
+Status: OPEN (research integrated 2026-12-20). Predecessors: issue 001 (NR7101
+bootloader write map), issue 002 (bootloader dump request), issue 003 (NR5101), issue
+004 (EX5700). Per-model consequences: `docs/zycast/device-status.md`.
+
+## 1. The finding
+
+"Zyxel firmware is a 380-byte `0RDH` header around a uImage, and the bootloader
+flashes it if the CRCs and the model id pass" is true for the NR7101 and its MT7621
+LTE siblings. It is not a property of Zyxel firmware. Four public vendor packages
+were parsed offline on 2026-12-20 and they fall into three generations that look
+alike and are not:
+
+| model, version | MD5 | on-disk magic | header | payload | after the payload | `fw_encrypt` |
+| --- | --- | --- | --- | --- | --- | --- |
+| LTE5388-M804 1.00(ABSQ.4)C0 | `181854aa26948eb96e764817843ec2b1` | `30 52 44 48` | 380 B, big-endian | uImage "OpenWrt Linux-3.10.14" (hcrc and dcrc verify) around an LZMA-alone stream | nothing | 0 |
+| NR7102 V1.00(ABYD.2)C0 | `596ef2320bba4b0452c497368512830a` | `48 44 52 32` ("HDR2") | 656 B, **little-endian** | bare LZMA-alone stream | nothing | 0 |
+| NR5101 V1.00(ABVC.6)C1 | `78a2a82d03ed31e49f8b26cde9c1cfda` | `30 52 44 48` | 380 B, big-endian | OpenSSL `Salted__` container | 370 bytes: a 20-byte prefix and base64 that decodes to 256 opaque bytes | 1 |
+| NR7103 V1.00(ACCZ.1)C0 | `155cdb07d95bf3b634c8a559274be3b0` | `30 52 44 48` | 380 B, big-endian | OpenSSL `Salted__` container | 720 bytes: a 23-byte prefix and base64 that does not decode cleanly | 1 |
+
+What is the same in all four:
+
+- Both CRC fields are zlib's CRC-32 with the final XOR undone
+  (`zlib.crc32(data) ^ 0xFFFFFFFF`). The header CRC at +0x174 covers the header
+  with its own field zeroed; the image CRC at +0x0c covers `[len_h, len_t)`, which
+  **includes** the block after the payload when there is one.
+- The model id follows one rule: the four digits of the model number, one decimal
+  digit per byte (NR7101 → `0x07010001`, LTE5388-M804 → `0x05030808`). Eight
+  anchors agree: four from the upstream zytrx table (NR7101, LTE3301-PLUS,
+  LTE5398-M904, LTE7490-M904) and four from the vendor packages above.
+
+What differs:
+
+- **Byte order of the model id.** The NR5101 builder stores it little-endian
+  (`01 00 01 05`); every other image seen stores the four digit bytes in order
+  (`07 01 00 01` for the NR7101). The NR7101
+  bootloader's gate reads the four bytes as four digits in file order, which would
+  turn the NR5101's own package into "1005" — so that model's receiver must read the
+  field differently. A receiver's model-id check cannot be assumed from its
+  sibling's.
+- **Encryption.** `fw_encrypt` = 1 marks an encrypted payload. Such a package
+  cannot be unpacked without the device key; identity is read from the header only.
+- **Header generation.** `HDR2` is little-endian and 656 bytes long. conwrt's
+  `zytrx build`, `analyze image` and the image gates know only the 380-byte
+  generation.
+- **`kernelChksum`** (+0x16c): no tested formula reproduces the vendor values
+  (`0x0a00ebb2`, `0xdcd063bb`, `0x84643e91`, `0xf9dbd300`). Unknown.
+
+## 2. What a signed package does not prove
+
+The natural inference — "the vendor package is encrypted and carries an RSA-sized
+block, therefore the multicast receiver checks a signature" — is false for the one
+receiver that has been read. The NR7103's stock multicast receiver is a userspace
+daemon, `sbin/zyMultiboot`. Its strings show five checks: the `zyx` packet
+signature, the `0RDH` magic, the model id, the header CRC and the image CRC — and a
+refusal of encrypted images ("Multiboot doesn't support encrypted firmware now!
+Stop upgrade."). It has no signature verification; the RSA and AES gate is on the
+web-upgrade path (`zcmd`, `chkinfo`, `/etc/pubKey.pem`).
+
+Two consequences:
+
+1. The NR7103's own public package is refused by its own multicast receiver as
+   shipped. That matches the one multicast send of it that did not flash. The
+   package remains the rollback artifact for the web and USB paths.
+2. A model's gates must be read from its receiver, or captured on its serial
+   console. The vendor package shows what the *web* path accepts, not what the
+   *multicast* path does.
+
+## 3. Where the receivers live
+
+| class | models | runs | what it is good for |
+| --- | --- | --- | --- |
+| bootloader-level | NR7101 (proven); MT7621 LTE family by inference | in the bootloader, on every boot (NR7101: about 7 s) | a rescue path: works with dead firmware |
+| stock-userspace | NR7102 (`usr/sbin/zyMultiboot`), NR7103 (`sbin/zyMultiboot`) | a daemon in the running vendor firmware, started late in boot | an install path only: needs a bootable stock system; one slot is written; no recovery from an image that is accepted but hangs |
+| signed | DX5401-B1 (captured), EX5601-T0 (inferred) | "Multiboot client version: 1.6" | nothing for an unsigned image: refused at "Verifying Digital Signature" |
+
+The NR7102's daemon writes only the Kernel partition with `mtd` and then parks until
+a power cycle; flags must be `0x00` (`0x01` is a persistent engineering write on that
+model). The NR7103's hands the file to `/sbin/sysupgrade`, where the `fwtool`
+signature and metadata checks are conditional on `REQUIRE_IMAGE_SIGNATURE` and
+`REQUIRE_IMAGE_METADATA`, which its scripts never set, and there is no `ucert`
+binary.
+
+## 4. Corrections to the 2026-12-20 session report
+
+The research session's report reached the repository as notes; its claims were
+re-checked against the four packages before anything was written into a profile.
+These did not survive:
+
+| the report said | what the artifacts show |
+| --- | --- |
+| an "`0RDH` mixed-endian variant" | the magic is the canonical `0x30524448` stored big-endian in all three `0RDH` images. What is mixed is the NR5101's model-id field |
+| "signature gating is firmware-generation, not SoC" (NR5101 blocked as structurally impossible) | the NR5101 receiver has never been captured. An encrypted and signed package proves a gate on the web path only. Grade stays `unverified` |
+| "model id = last four digits of the model name" | the four digits of the model *number*. LTE5388-M804 is `0x05030808`, not "8804" |
+| "370-byte signature block, base64 → 256 B = RSA-2048" | the size is right; the decoded bytes are opaque, not a DER object. The NR7103's 720-byte block does not decode cleanly. Nothing here verifies a signature |
+| NR7102 "same bootloader family as the NR7101" (the old profile) | EcoNet EN7565, `HDR2` container, userspace receiver |
+| NR7103 "no model id known, vendor firmware not published" (the old profile) | `0x07010003`, read off the public package |
+| LTE5388-M804 "acceptance unconfirmed" (the old matrix row) | accepted 2026-12-13; permanent install done |
+
+## 5. Tooling
+
+- `scripts/zyimage_generations.py parse <image.bin>` — generation, both CRCs,
+  identity, the three readings of the model-id bytes, payload class, the block after
+  the payload. Exit 0 only when both CRCs verify.
+  `model-id <MODEL>` — the rule, and whether the value was measured or is a
+  prediction.
+- `tests/test_zyimage_generations.py` — synthetic images of all three generations.
+  With `CONWRT_ZY_IMAGES=<dir>` pointing at the four vendor files it also checks the
+  table in section 1 (picked by MD5; skipped otherwise).
+- `scripts/zyfw_unpack.py` — its image CRC now runs to `len_t`, so an encrypted
+  package no longer reports a false mismatch. It unpacks the plain generation only.
+- `crates/conwrt-zycast/tests/matrix_sync.rs` — the compatibility matrix and the
+  status table cannot drift from the profiles again.
+
+## 6. Work items (open)
+
+- **W1 — `HDR2` in conwrt.** Teach `zytrx build`, `analyze image` and the image
+  gates the 656-byte little-endian generation, with the NR7102 package as the
+  oracle. Until then the NR7102 profile can only send raw images behind two
+  overrides.
+- **W2 — model-id byte order per profile.** `zytrx build` always writes big-endian.
+  A profile field is needed for builders that store it the other way (NR5101),
+  before any NR5101 image is built.
+- **W3 — a contract for stock-userspace receivers.** Arming late in boot, a short
+  listen window, a single-slot write, a park after the write. The simulator and the
+  gates model the bootloader class only.
+- **W4 — the Multiboot 1.6 signature format** (DX5401-B1, EX5601-T0). Decode it
+  from a bootloader dump before considering any transfer.
+- **W5 — `kernelChksum`.** Unknown formula; find out whether any receiver checks
+  it before spending time on it.
+- Not a work item: unpacking an encrypted package without the device key. Read the
+  identity from the header instead.
+
+## Sources
+
+- Vendor packages: `https://download.zyxel.com/{LTE5388-M804,NR7102,NR5101}/firmware/`
+  (file names in the table above; the NR5101 release note carries its MD5); the
+  NR7103 package from the campaign's banked copy.
+- Upstream `zytrx.c` board table (in-repo oracle copy:
+  `crates/conwrt-zycast/tests/oracle/zytrx.c`).
+- NR7103 stock rootfs (banked): `sbin/zyMultiboot`, `sbin/sysupgrade`,
+  `lib/upgrade/fwtool.sh`, `etc/rc3.d/S00zymtbtd.sh`.
+- NR7102 stock receiver: the private bench record (decode of `usr/sbin/zyMultiboot`
+  and a transfer campaign); species-level facts only are quoted here.

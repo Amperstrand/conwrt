@@ -1,33 +1,60 @@
-# Zyxel bootloader compatibility matrix
+# Zyxel zycast compatibility matrix
 
-Generated from `crates/conwrt-zycast/profiles/*.json` (the embedded profile registry). Grades:
-**proven** > **field-tested** > **documented** > **derived** > **unverified** > **blocked**.
+One row per model in the embedded profile registry (`crates/conwrt-zycast/profiles/`).
+The table is written by hand and kept in step with the profiles by
+`crates/conwrt-zycast/tests/matrix_sync.rs`: the **grade**, **bootloader family**,
+**size cap**, **signature gate** and **simulator** cells are read from the registry and
+must match it exactly, so editing a profile without editing its row fails the test.
+The other cells are evidence prose. What is known and unknown for each model, and the
+next step for it, is in `device-status.md`; why the vendor images differ is in
+`issues/006-image-format-generations.md`.
+
+Grades: **proven** > **field-tested** > **documented** > **derived** > **unverified** >
+**blocked** (`EvidenceGrade` in `crates/conwrt-zycast/src/profile.rs`). The first three
+send by default; `derived` and `unverified` need `--allow-unverified`; `blocked`
+refuses. A signature gate has no override.
+
+- **signature gate**: `yes` means conwrt refuses unsigned images for the model with no
+  override. Whether that is observed or inferred is in the notes.
+- **simulator**: `✔` means the profile carries flash geometry, so
+  `conwrt zycast simulate` can run once the gates allow the profile at all.
 
 | model | grade | bootloader family | zycast `ras` | write map known | size cap | signature gate | OpenWrt | simulator | notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| NR7101 | proven | zloader-1.30-multiboot | ✔ | Kernel@0x140000 + Kernel2@0x2140000 (serial-verified, dual write) | 0x1EC0000 | no | upstream (ramips/mt7621) | ✔ | baseline; Z-LOADER V1.30; bad block 0x440000 skipped on hardware; writes BOTH partitions |
-| NR7302 | field-tested | unknown-multiboot | ✔ (field procedure) | unknown | unknown | no | no | ✖ | xpla guide: `zycast -t 20 -f`, 1–2 h, isolated switch; applies to NR7301/7303 |
-| LTE5398-M904 | documented | zloader-1.30-multiboot | ✔ (bmork: "same way the NR7101 can") | family layout (unverified for this model) | 0x1EC0000 | no | upstream (PR #13594) | ✔ | zytrx id 0x05030908; TFTP bootloader IP 10.10.10.13; serial 57600 8N1 @ J5 |
-| LTE5388-M804 | derived | unknown-multiboot | ✔ inferred from the same-board siblings; first transfer 2026-12-13, acceptance unconfirmed (unit awaits a power cycle by hand) | family layout (same board as LTE5398-M904) | 0x1EC0000 | no | none upstream; LTE5398-M904 images re-headered | ✔ | vendor image: MT7621A, model id 0x05030808, same board as LTE5398-M904; no serial capture; see docs/zycast/lte5388-m804-report.md |
-| LTE7480-M804 | documented | unknown-multiboot | ✔ (eko.one.pl thread 25161: initramfs via GUI or the tool) | unknown | unknown | no | external port (eko thread) | ✖ | outdoor Telenor unit; thread behind anti-bot — details from indexed snippets |
-| LTE3301-PLUS | derived | zloader-1.30-multiboot | ✔ (inferred from zytrx family) | family layout (DTS) | 0x1EC0000 | no | upstream (ramips/mt7621) | ✔ | zytrx id 0x03030001; DTS layout differs slightly (kernel2 lower-case, no rom-d) |
-| LTE7490-M904 | derived | zloader-1.30-multiboot | ✔ (inferred) | family layout (DTS) | 0x1EC0000 | no | upstream (ramips/mt7621) | ✔ | zytrx id 0x07040900 |
-| NR7102 | derived | zloader-1.30-multiboot | ✔ (inferred from family) | unknown | unknown | no | no | ✖ | same generation per companion-access procedure covering NR7101/02/03 |
-| WSM20 (Multy M1) | unverified | zloader-2.x | ? | unknown (DTS layout only) | 0x2800000 | no | upstream (ramips/mt7621) | ✖ | no zycast evidence at all; DTS ≠ bootloader map |
-| NR5101 | unverified | zloader-1.30-multiboot (assumed) | ? | unknown | unknown | no | no | ✖ | indoor sibling of NR7101; nothing published |
-| EX5601-T0 | unverified | multiboot-1.6-signed | ? (refused: signature risk) | — | 0x4000000 | **suspected** (family rejects unsigned) | upstream (mediatek/filogic) | ✖ (refuses) | has `zloader` partition in stock DTS; sibling DX5401 rejects unsigned images at flash time |
-| EX5700 (Telenor) | blocked | atf-bl2-fip | ✖ (no receiver expected) | — | — | — | upstream (mediatek/filogic) | ✖ (refuses) | BL2/FIP chain, no zloader partition; counter-example to "Zyxel = zycast" |
-| NR7103 | blocked | unknown (not the NR7101's chain) | ✖ (reported: ISP units, no multicast taken) | unknown | unknown | no | no | ✖ (refuses) | boot ROM banner is MediaTek/Airoha-style ('F0: 102B 0000 … Jump to BL'), not U-Boot 1.1.3 + Z-LOADER; NR7101 images do not fit; no vendor firmware published; stock web UI on HTTPS 443, may come up with no IPv4 (reach it on the IPv6 link-local); needs serial or the admin password |
-| DX5401-B1 | blocked | multiboot-1.6-signed | transfer works, **flash refused** | — | — | **yes** (serial-captured) | no | ✖ (refuses) | "Multiboot client version: 1.6" receives stream, rejects at "Verifying Digital Signature" |
+| DX5401-B1 | blocked | multiboot-1.6-signed | transfer works, **flash refused** | — | unknown | yes | no | ✖ | third-party serial capture: "Multiboot client version: 1.6" receives the stream and rejects it at "Verifying Digital Signature"; the gate is observed on this model |
+| EX5601-T0 | unverified | multiboot-1.6-signed | ? | — | 0x4000000 | yes | upstream (mediatek/filogic) | ✔ | the gate is SUSPECTED here, not observed: taken from the sibling DX5401-B1's capture and the shared family; the stock DTS has a `zloader` partition; use the upstream install path |
+| EX5700 | blocked | atf-bl2-fip | ✖ (no receiver on this chain) | — | unknown | yes | upstream (mediatek/filogic) | ✔ | Telenor variant on MT7986A: BL2/FIP chain, no zloader partition — the counter-example to "Zyxel = zycast". The gate flag only makes the refusal unconditional; the family record says there is no receiver to verify anything. Not a zycast candidate |
+| LTE3301-PLUS | derived | zloader-1.30-multiboot | ✔ (inferred) | family layout (DTS) | 0x1ec0000 | no | upstream (ramips/mt7621) | ✔ | model id 0x03030001 from the upstream zytrx.c board table; DTS layout differs slightly (kernel2 lower-case, no rom-d); no transfer recorded |
+| LTE5388-M804 | proven | unknown-multiboot | ✔ (zycast flash accepted 2026-12-13) | family layout (same board as LTE5398-M904; not read off the wire) | 0x1ec0000 | no | none upstream; LTE5398-M904 images re-headered | ✔ | stock → zycast → initramfs → sysupgrade completed on a real unit (`lte5388-m804-report.md`, `docs/lte5388-m804/`); no serial capture of the receiver; vendor image: MT7621A, model id 0x05030808, plain uImage generation |
+| LTE5398-M904 | documented | zloader-1.30-multiboot | ✔ (bmork: "same way the NR7101 can") | family layout (unverified for this model) | 0x1ec0000 | no | upstream (PR #13594) | ✔ | model id 0x05030908; TFTP bootloader IP 10.10.10.13; serial 57600 8N1 @ J5; not exercised over zycast by this project |
+| LTE7480-M804 | documented | unknown-multiboot | ✔ (eko.one.pl thread 25161: initramfs via GUI or the tool) | unknown | unknown | no | external port (eko thread) | ✖ | outdoor Telenor unit; thread behind anti-bot — details from indexed snippets; no geometry |
+| LTE7490-M904 | derived | zloader-1.30-multiboot | ✔ (inferred) | family layout (DTS) | 0x1ec0000 | no | upstream (ramips/mt7621) | ✔ | model id 0x07040900 from the upstream zytrx.c board table; no transfer recorded |
+| NR5101 | unverified | unknown | ? | unknown | unknown | no | no | ✖ | MT7621A like the NR7101, but a newer vendor package generation: encrypted, with a block after the payload, and the model id stored little-endian (0x05010001 as bytes 01 00 01 05); the receiver has never been captured; nothing is known about its write targets or flags |
+| NR7101 | proven | zloader-1.30-multiboot | ✔ | Kernel@0x140000 + Kernel2@0x2140000 (serial-verified, dual write) | 0x1ec0000 | no | upstream (ramips/mt7621) | ✔ | baseline; Z-LOADER V1.30; bad block 0x440000 skipped on hardware; writes BOTH partitions; a bootloader-level receiver on every boot |
+| NR7102 | derived | unknown-multiboot | receiver proven on hardware, conwrt path unsupported | unknown (the stock daemon writes Kernel only) | unknown | no | no | ✖ | NOT an NR7101: EcoNet EN7565, vendor container "HDR2" (656-byte little-endian header, plain LZMA). The receiver is a userspace daemon in the stock firmware (`usr/sbin/zyMultiboot`), proven by a bench campaign; flags must be 0x00. conwrt can neither build nor validate HDR2: nothing sends without `--allow-unverified` and `--allow-raw`; owner-gated |
+| NR7103 | blocked | unknown | ✖ (receiver decoded; nothing ever accepted) | unknown | unknown | no | no | ✖ | MT6890, Airoha boot ROM — not the NR7101 chain. Vendor package encrypted (`fw_encrypt` 1). The stock userspace daemon `sbin/zyMultiboot` checks the magic, the model id and both CRCs, has NO signature check, and refuses encrypted images, including the vendor's own package. Owner-gated |
+| NR7302 | field-tested | unknown-multiboot | ✔ (field procedure) | unknown | unknown | no | no | ✖ | xpla guide: `zycast -t 20 -f`, 1–2 h, isolated switch; the guide says most findings also apply to NR7301/NR7303; no serial capture, no geometry; the model id has never been read off an image |
+| WSM20 | unverified | zloader-2.x | ? | unknown (DTS layout only) | 0x2800000 | no | upstream (ramips/mt7621) | ✔ | Multy M1; no zycast evidence at all; DTS ≠ bootloader map; the family record lists no multicast receiver |
 
-## Bootloader families (models/fingerprints.json)
+NR7301 and NR7303 are named by the NR7302 guide as behaving like it; they have no
+profile and no measured model id.
+
+## Bootloader families (`crates/conwrt-zycast/profiles/fingerprints.json`)
+
+The first token of the receiver and signature-gate cells is pinned to the family
+records by the same test.
 
 | family | receiver | signature gate | identified by | evidence |
 | --- | --- | --- | --- | --- |
 | zloader-1.30-multiboot | ✔ | no | "Z-LOADER V1.30", "Multiboot Listening", "Image checking PASS" | NR7101 serial capture (forum thread 168033) |
-| multiboot-1.6-signed | ✔ | **yes** | "Multiboot client version: 1.6", "Found the DIGITAL SIGN HEADER", "Verifying Digital Signature" | DX5401-B1 serial capture (EX5601 thread #113) |
-| zloader-2.x | ? | ? | "ZyXEL zloader v2.02" | NBG6716 patchwork; investigate before use |
-| atf-bl2-fip | ✖ | — | BL2/u-boot-env/Factory/FIP partition pattern | EX5700-Telenor DTS |
+| multiboot-1.6-signed | ✔ | yes | "Multiboot client version: 1.6", "Found the DIGITAL SIGN HEADER", "Verifying Digital Signature" | DX5401-B1 serial capture (EX5601 thread, post 113) |
+| zloader-2.x | ✖ (none found so far) | no (nothing to verify) | "ZyXEL zloader v2.02" | NBG6716 patchwork; investigate before use |
+| atf-bl2-fip | ✖ | no (no receiver) | "BL2", "FIP", "u-boot-env" — all three must occur; they are three bytes each and match compressed data by chance | EX5700-Telenor DTS |
+
+Not in the database, used by profiles as free text: `unknown-multiboot` (a multicast
+receiver is known to exist, the bootloader strings were never captured) and `unknown`.
+The stock-userspace receivers of the NR7102 and NR7103 are not bootloader families at
+all: they live in the vendor firmware and are described in `device-status.md`.
 
 ## Sources
 
@@ -40,4 +67,5 @@ Generated from `crates/conwrt-zycast/profiles/*.json` (the embedded profile regi
 - https://forum.openwrt.org/t/adding-openwrt-support-for-zyxel-ex5601-t0/155914/113 (DX5401-B1 signature rejection)
 - https://gist.github.com/theodric/c8f280ead3b5ae1b4b1d6c4cf2d9420e (NR7103 ISP-lock reports)
 - https://download.zyxel.com/LTE5388-M804/firmware/ (vendor images: zytrx identity and board evidence for the LTE5388-M804)
+- https://download.zyxel.com/NR7102/firmware/NR7102_V1.00(ABYD.2)C0.zip and https://download.zyxel.com/NR5101/firmware/NR5101_V1.00(ABVC.6)C1.zip (vendor images parsed 2026-12-20)
 - OpenWrt DTS files under target/linux/{ramips,mediatek}/ (partition layouts)
