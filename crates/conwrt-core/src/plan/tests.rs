@@ -3463,3 +3463,209 @@ fn mesh11sd_daemon_stall_fix_block_mirrors_python_and_rides_second() {
     let off = render("0");
     assert!(off.contains("leading-zero ULA fix") && !off.contains("head -n 2243"));
 }
+
+// ---- declared-state IR additions (ADR-0006, #113): delete-section,
+// service stop/disable, rollback limits ----
+
+fn ops_plan(ops: Vec<PlanOp>) -> Plan {
+    Plan {
+        profile_id: "test".into(),
+        model_id: "test-model".into(),
+        ops,
+        verification: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+#[test]
+fn delete_section_renders_idempotent_and_quotes_anonymous_refs() {
+    let plan = ops_plan(vec![
+        PlanOp::DeleteUciSection {
+            config: "wireless".into(),
+            section: "default_radio0".into(),
+        },
+        PlanOp::DeleteUciSection {
+            config: "dhcp".into(),
+            section: "@dnsmasq[1]".into(),
+        },
+        PlanOp::CommitUci {
+            config: "wireless".into(),
+        },
+    ]);
+    assert_eq!(
+        format!("{}", plan.ops[0]),
+        "uci delete section wireless.default_radio0"
+    );
+    let script = render_shell(&plan);
+    // `|| true`: a missing section is not an apply failure (idempotent retry).
+    assert!(script.contains("uci -q delete wireless.default_radio0 || true\n"));
+    assert!(script.contains("uci -q delete dhcp.@dnsmasq[1] || true\n"));
+    assert!(script.contains("# uci delete section wireless.default_radio0\n"));
+}
+
+#[test]
+fn service_stop_and_disable_render_init_script_verbs() {
+    let plan = ops_plan(vec![
+        PlanOp::Service {
+            name: "odhcpd".into(),
+            action: ServiceAction::Stop,
+        },
+        PlanOp::Service {
+            name: "odhcpd".into(),
+            action: ServiceAction::Disable,
+        },
+    ]);
+    assert_eq!(format!("{}", plan.ops[0]), "service odhcpd stop");
+    assert_eq!(format!("{}", plan.ops[1]), "service odhcpd disable");
+    let script = render_shell(&plan);
+    assert!(script.contains("# service odhcpd stop\n/etc/init.d/odhcpd stop\n"));
+    assert!(script.contains("# service odhcpd disable\n/etc/init.d/odhcpd disable\n"));
+}
+
+#[test]
+fn rollback_limits_commit_only_plan_is_not_covered() {
+    let plan = ops_plan(vec![
+        PlanOp::EnsurePackage {
+            name: "ip-bridge".into(),
+        },
+        PlanOp::SetUciOptions {
+            config: "wireless".into(),
+            section: "radio0".into(),
+            options: vec![("channel".into(), UciValue::Literal("11".into()))],
+        },
+        PlanOp::CommitUci {
+            config: "wireless".into(),
+        },
+        PlanOp::Service {
+            name: "odhcpd".into(),
+            action: ServiceAction::Disable,
+        },
+        PlanOp::Shell {
+            command: "wifi reload".into(),
+        },
+    ]);
+    let limits = plan.rollback_limits();
+    // The deadman arms only for the network-restart class: a commit-only
+    // plan leaves its commits committed whatever happens after the script.
+    assert!(!limits.deadman_armed);
+    assert_eq!(limits.committed_configs, vec!["wireless".to_string()]);
+    assert_eq!(
+        limits.not_reverted,
+        vec![
+            NotReverted::Package {
+                name: "ip-bridge".into()
+            },
+            NotReverted::Service {
+                name: "odhcpd".into(),
+                action: ServiceAction::Disable
+            },
+            NotReverted::Shell {
+                command: "wifi reload".into()
+            },
+        ]
+    );
+    let said = limits.to_string();
+    assert!(said.starts_with("deadman NOT armed"));
+    assert!(said.contains("uci commits (wireless) stay committed"));
+    assert!(said.contains(
+        "never reverted: package install ip-bridge, service odhcpd disable, shell `wifi reload`"
+    ));
+}
+
+#[test]
+fn rollback_limits_network_restart_arms_the_deadman() {
+    let restart = ops_plan(vec![
+        PlanOp::CommitUci {
+            config: "network".into(),
+        },
+        PlanOp::Service {
+            name: "network".into(),
+            action: ServiceAction::Restart,
+        },
+    ]);
+    let limits = restart.rollback_limits();
+    assert!(limits.deadman_armed);
+    assert_eq!(limits.committed_configs, vec!["network".to_string()]);
+    // a restart is an action, not state the revert would have to undo
+    assert!(limits.not_reverted.is_empty());
+    assert!(limits.to_string().starts_with("deadman armed"));
+
+    // the verbatim escape hatch arms it too, and so does a typed Reload
+    // (a netifd reload applies interface changes like a restart —
+    // review finding 2026-12-20: the Reload case skipped the deadman)
+    assert!(
+        ops_plan(vec![PlanOp::Shell {
+            command: "/etc/init.d/network restart".into()
+        }])
+        .restarts_network()
+    );
+    assert!(
+        ops_plan(vec![PlanOp::Shell {
+            command: "/etc/init.d/network reload".into()
+        }])
+        .restarts_network()
+    );
+    assert!(
+        ops_plan(vec![PlanOp::Service {
+            name: "network".into(),
+            action: ServiceAction::Reload,
+        }])
+        .restarts_network()
+    );
+    assert!(
+        !ops_plan(vec![PlanOp::Service {
+            name: "dnsmasq".into(),
+            action: ServiceAction::Restart,
+        }])
+        .restarts_network()
+    );
+}
+
+#[test]
+fn rollback_limits_dedupe_configs_and_list_enable_start() {
+    let plan = ops_plan(vec![
+        PlanOp::CommitUci {
+            config: "dhcp".into(),
+        },
+        PlanOp::CommitUci {
+            config: "system".into(),
+        },
+        PlanOp::CommitUci {
+            config: "dhcp".into(),
+        },
+        PlanOp::Service {
+            name: "dnsmasq".into(),
+            action: ServiceAction::Enable,
+        },
+        PlanOp::Service {
+            name: "dnsmasq".into(),
+            action: ServiceAction::Start,
+        },
+        PlanOp::Service {
+            name: "dnsmasq".into(),
+            action: ServiceAction::Reload,
+        },
+    ]);
+    let limits = plan.rollback_limits();
+    assert_eq!(
+        limits.committed_configs,
+        vec!["dhcp".to_string(), "system".to_string()]
+    );
+    assert_eq!(limits.not_reverted.len(), 2);
+    assert!(
+        limits
+            .to_string()
+            .ends_with("service dnsmasq enable, service dnsmasq start")
+    );
+
+    // nothing changed at all: the statement still says so, explicitly
+    let empty = ops_plan(Vec::new()).rollback_limits();
+    assert!(empty.committed_configs.is_empty());
+    assert!(empty.not_reverted.is_empty());
+    assert_eq!(
+        empty.to_string(),
+        "deadman NOT armed (the plan does not restart `network`): uci commits (none) \
+         stay committed whatever happens after the script — undo by changing the \
+         profile and re-applying; nothing else is changed"
+    );
+}

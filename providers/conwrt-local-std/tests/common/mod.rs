@@ -15,6 +15,26 @@ use tokio::net::TcpListener;
 
 pub const FIXTURE_PASSWORD: &str = "bench-password";
 
+/// One scripted reply to an exec request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptedReply {
+    pub exit_code: u32,
+    pub stdout: String,
+    /// Sent on the extended-data channel (stderr) before the stdout.
+    pub stderr: String,
+}
+
+impl ScriptedReply {
+    /// A reply with only stdout.
+    pub fn new(exit_code: u32, stdout: &str) -> Self {
+        Self {
+            exit_code,
+            stdout: stdout.to_string(),
+            stderr: String::new(),
+        }
+    }
+}
+
 /// Per-channel scp state for the fixture.
 #[derive(Debug)]
 pub enum SinkState {
@@ -60,7 +80,37 @@ pub struct FixtureServer {
     /// `sh -s` scripts whose channel closes WITHOUT an exit status —
     /// the #555 "channel died mid-script" class (fate unknown).
     pub drop_scripts: Arc<Mutex<Vec<String>>>,
+    /// Replies served IN ORDER: each entry answers the first later request
+    /// whose text equals its key (an exec command, or the script fed to
+    /// `sh -s`), then is consumed. Consulted after `exec_responses`, so
+    /// the same text can answer differently on its second run (the
+    /// collector before and after an apply).
+    pub exec_sequence: Arc<Mutex<Vec<(String, ScriptedReply)>>>,
+    /// Every exec request in arrival order — the command, or the script
+    /// that was fed to `sh -s`.
+    pub journal: Arc<Mutex<Vec<String>>>,
     roles: HashMap<ChannelId, ChannelRole>,
+}
+
+impl FixtureServer {
+    /// The reply scripted for `key`: the standing table first, then the
+    /// ordered sequence (which consumes its entry).
+    fn take_reply(&self, key: &str) -> Option<ScriptedReply> {
+        let standing = self
+            .exec_responses
+            .lock()
+            .expect("exec_responses")
+            .get(key)
+            .cloned();
+        if let Some((exit_code, stdout)) = standing {
+            return Some(ScriptedReply::new(exit_code, &stdout));
+        }
+        let mut sequence = self.exec_sequence.lock().expect("exec_sequence");
+        let index = sequence
+            .iter()
+            .position(|(candidate, _)| candidate == key)?;
+        Some(sequence.remove(index).1)
+    }
 }
 
 impl russh::server::Handler for FixtureServer {
@@ -92,21 +142,20 @@ impl russh::server::Handler for FixtureServer {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let request = String::from_utf8_lossy(request).into_owned();
-        {
-            let scripted = self
-                .exec_responses
-                .lock()
-                .expect("exec_responses")
-                .get(&request)
-                .cloned();
-            if let Some((exit_code, stdout)) = scripted {
-                session.channel_success(channel)?;
-                session.data(channel, stdout.into_bytes())?;
-                session.exit_status_request(channel, exit_code)?;
-                session.eof(channel)?;
-                session.close(channel)?;
-                return Ok(());
+        // a `sh -s` exec is journalled by the script it was fed (at EOF)
+        if request.trim() != "sh -s" {
+            self.journal.lock().expect("journal").push(request.clone());
+        }
+        if let Some(reply) = self.take_reply(&request) {
+            session.channel_success(channel)?;
+            if !reply.stderr.is_empty() {
+                session.extended_data(channel, 1, reply.stderr.as_bytes().to_vec())?;
             }
+            session.data(channel, reply.stdout.into_bytes())?;
+            session.exit_status_request(channel, reply.exit_code)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            return Ok(());
         }
         if request.trim() == "sh -s" {
             session.channel_success(channel)?;
@@ -217,23 +266,24 @@ impl russh::server::Handler for FixtureServer {
                 .expect("drop_scripts")
                 .iter()
                 .any(|s| s == &script);
+            self.journal.lock().expect("journal").push(script.clone());
             if dropped {
                 // close with NO data and NO exit status — the client sees
                 // a channel that vanished mid-script (fate unknown)
                 session.close(channel)?;
                 return Ok(());
             }
-            let scripted = self
-                .exec_responses
-                .lock()
-                .expect("exec_responses")
-                .get(&script)
-                .cloned();
-            if let Some((exit_code, stdout)) = scripted {
-                session.data(channel, stdout.into_bytes())?;
-                session.exit_status_request(channel, exit_code)?;
-            } else {
-                session.exit_status_request(channel, 127)?;
+            match self.take_reply(&script) {
+                Some(reply) => {
+                    if !reply.stderr.is_empty() {
+                        session.extended_data(channel, 1, reply.stderr.as_bytes().to_vec())?;
+                    }
+                    session.data(channel, reply.stdout.into_bytes())?;
+                    session.exit_status_request(channel, reply.exit_code)?;
+                }
+                None => {
+                    session.exit_status_request(channel, 127)?;
+                }
             }
             session.eof(channel)?;
             session.close(channel)?;
@@ -346,6 +396,8 @@ pub struct Fixture {
     pub exec_responses: Arc<Mutex<HashMap<String, (u32, String)>>>,
     pub auth_attempts: Arc<AtomicUsize>,
     pub drop_scripts: Arc<Mutex<Vec<String>>>,
+    pub exec_sequence: Arc<Mutex<Vec<(String, ScriptedReply)>>>,
+    pub journal: Arc<Mutex<Vec<String>>>,
 }
 
 impl Fixture {
@@ -354,6 +406,8 @@ impl Fixture {
         let exec_responses: Arc<Mutex<HashMap<String, (u32, String)>>> = Arc::default();
         let auth_attempts: Arc<AtomicUsize> = Arc::default();
         let drop_scripts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let exec_sequence: Arc<Mutex<Vec<(String, ScriptedReply)>>> = Arc::default();
+        let journal: Arc<Mutex<Vec<String>>> = Arc::default();
         let config = Arc::new(server::Config {
             auth_rejection_time: std::time::Duration::ZERO,
             keys: vec![
@@ -372,6 +426,8 @@ impl Fixture {
         let server_exec = Arc::clone(&exec_responses);
         let server_auth = Arc::clone(&auth_attempts);
         let server_drop = Arc::clone(&drop_scripts);
+        let server_sequence = Arc::clone(&exec_sequence);
+        let server_journal = Arc::clone(&journal);
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let handler = FixtureServer {
@@ -379,6 +435,8 @@ impl Fixture {
                     exec_responses: Arc::clone(&server_exec),
                     auth_attempts: Arc::clone(&server_auth),
                     drop_scripts: Arc::clone(&server_drop),
+                    exec_sequence: Arc::clone(&server_sequence),
+                    journal: Arc::clone(&server_journal),
                     roles: HashMap::new(),
                 };
                 let config = Arc::clone(&config);
@@ -393,7 +451,36 @@ impl Fixture {
             exec_responses,
             auth_attempts,
             drop_scripts,
+            exec_sequence,
+            journal,
         }
+    }
+
+    /// Script replies served in order: the first later request equal to
+    /// each key gets its reply (see `exec_sequence`).
+    pub fn set_exec_responses_in_order(&self, replies: &[(&str, u32, &str)]) {
+        let mut sequence = self.exec_sequence.lock().expect("exec_sequence");
+        sequence.extend(replies.iter().map(|(key, exit_code, stdout)| {
+            ((*key).to_string(), ScriptedReply::new(*exit_code, stdout))
+        }));
+    }
+
+    /// One ordered reply carrying stderr too.
+    pub fn set_exec_reply_in_order(&self, key: &str, reply: ScriptedReply) {
+        self.exec_sequence
+            .lock()
+            .expect("exec_sequence")
+            .push((key.to_string(), reply));
+    }
+
+    /// Every exec request so far, in arrival order.
+    pub fn journal(&self) -> Vec<String> {
+        self.journal.lock().expect("journal").clone()
+    }
+
+    /// Ordered replies that no request has consumed yet.
+    pub fn pending_sequence(&self) -> usize {
+        self.exec_sequence.lock().expect("exec_sequence").len()
     }
 
     /// Make the NEXT `sh -s` carrying exactly `script` close without an

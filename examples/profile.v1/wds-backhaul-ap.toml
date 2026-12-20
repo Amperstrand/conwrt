@@ -1,0 +1,42 @@
+# A `profile.v1` file: the AP SIDE of a WDS backhaul pair — a fragment
+# that arms one (usually idle) radio of an existing AP as the 4-address
+# WDS/SAE endpoint the repeater attaches to. Field-proven 2026-12-20
+# (gangap, EX5700, OpenWrt 25.12.6: radio1 6 GHz, ~514/669 Mbit/s TCP).
+#
+# A profile only touches what it declares — applying this to an AP that
+# already serves its client SSIDs changes nothing else (the repeater side
+# is examples/profile.v1/wds-repeater.toml; the pairing discipline and the
+# hardware findings are in docs/REPEATER-BACKHAUL.md).
+#
+#   conwrt profile check  --profile examples/profile.v1/wds-backhaul-ap.toml \
+#       --model-id zyxel-ex5700-telenor --ip <ap-ip>
+
+schema_version = "profile.v1"
+id = "wds-backhaul-ap"
+description = "AP side: WDS/SAE backhaul AP on the 6 GHz radio (fragment)"
+model = "zyxel-ex5700-telenor"
+min_openwrt = "24.10"
+
+[uci."wireless.radio1"]
+band = "6g"
+htmode = "HE80"
+channel = "auto"
+country = "NO"
+
+# the backhaul AP: WDS mode creates a dynamic 4-address station interface
+# per associated repeater, bridged into br-lan — the L2 extension
+[uci."wireless.backhaul"]
+section_type = "wifi-iface"
+device = "radio1"
+mode = "ap"
+ssid = "home-backhaul"
+encryption = "sae"
+key = "secret://file/etc/conwrt/backhaul.psk"
+wds = "1"
+network = "lan"
+
+[uci_absent]
+options = ["wireless.radio1.disabled"]
+
+[hooks]
+wifi = true

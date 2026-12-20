@@ -206,6 +206,13 @@ pub fn render_shell(plan: &Plan) -> String {
                     uci_key(option)
                 ));
             }
+            PlanOp::DeleteUciSection { config, section } => {
+                let section = uci_section_ref(section);
+                script.push_str(&format!(
+                    "# uci delete section {config}.{section}\nuci -q delete {config}.{section} \
+ || true\n\n"
+                ));
+            }
             PlanOp::UciAddList {
                 config,
                 section,
@@ -254,6 +261,8 @@ pub fn render_shell(plan: &Plan) -> String {
                     ServiceAction::Restart => "restart",
                     ServiceAction::Start => "start",
                     ServiceAction::Reload => "reload",
+                    ServiceAction::Stop => "stop",
+                    ServiceAction::Disable => "disable",
                 };
                 script.push_str(&format!(
                     "# service {name} {action}\n/etc/init.d/{} {}\n\n",

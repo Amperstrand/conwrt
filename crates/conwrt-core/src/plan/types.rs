@@ -230,7 +230,7 @@ impl Profile {
 
 /// Parse an OpenWrt version string into (major, minor?) — `24.10.2` →
 /// `(24, Some(10))`, `25` → `(25, None)`, `snapshot`/junk → `None`.
-pub(super) fn parse_openwrt_version(v: &str) -> Option<(u32, Option<u32>)> {
+pub fn parse_openwrt_version(v: &str) -> Option<(u32, Option<u32>)> {
     let mut parts = v.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next().and_then(|m| m.parse().ok());
@@ -249,6 +249,10 @@ pub enum ServiceAction {
     /// Re-read config without the full teardown of a restart (1.x
     /// `network reload`, used by tollgate-cellular).
     Reload,
+    /// Stop now (declared-state profiles: `running = false`).
+    Stop,
+    /// Disable at boot (declared-state profiles: `enabled = false`).
+    Disable,
 }
 
 impl fmt::Display for ServiceAction {
@@ -258,6 +262,8 @@ impl fmt::Display for ServiceAction {
             ServiceAction::Restart => write!(f, "restart"),
             ServiceAction::Start => write!(f, "start"),
             ServiceAction::Reload => write!(f, "reload"),
+            ServiceAction::Stop => write!(f, "stop"),
+            ServiceAction::Disable => write!(f, "disable"),
         }
     }
 }
@@ -344,6 +350,14 @@ pub enum PlanOp {
         section: String,
         /// Option to remove.
         option: String,
+    },
+    /// Delete one whole section by name or anonymous reference
+    /// (idempotent: a missing section is not an error).
+    DeleteUciSection {
+        /// UCI config name.
+        config: String,
+        /// Section reference — named (`lan`) or anonymous (`@dnsmasq[0]`).
+        section: String,
     },
     /// Append a value to a UCI list option.
     UciAddList {
@@ -436,6 +450,9 @@ impl fmt::Display for PlanOp {
                 section,
                 option,
             } => write!(f, "uci delete {config}.{section}.{option}"),
+            PlanOp::DeleteUciSection { config, section } => {
+                write!(f, "uci delete section {config}.{section}")
+            }
             PlanOp::UciAddList {
                 config,
                 section,
@@ -478,6 +495,151 @@ pub struct Plan {
     /// Non-fatal advisories (e.g. the 24.x deprecation warning) —
     /// rendered as comments, never as commands.
     pub warnings: Vec<String>,
+}
+
+/// State an executor never restores when a plan fails, by op kind
+/// (ADR-0006: the plan must say what it cannot roll back BEFORE it
+/// applies).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotReverted {
+    /// A package the plan installs stays installed.
+    Package {
+        /// opkg/apk package name.
+        name: String,
+    },
+    /// A service the plan enables/disables/starts/stops keeps that state.
+    Service {
+        /// Init script name.
+        name: String,
+        /// The action whose effect stays.
+        action: ServiceAction,
+    },
+    /// A raw shell op — whatever it wrote, it wrote.
+    Shell {
+        /// The command (first line).
+        command: String,
+    },
+}
+
+/// What the executor will and will not restore if this plan fails
+/// (`Plan::rollback_limits`). The executor's revert preamble only discards
+/// *staged* uci; its device-side deadman restores *committed* uci — and
+/// only for plans that restart `network` (the channel-severing class).
+/// Everything else a plan changes stays changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RollbackLimits {
+    /// True when the plan restarts `network` — the only class for which
+    /// the executor arms its device-side revert.
+    pub deadman_armed: bool,
+    /// UCI configs the plan commits — the only state a deadman revert
+    /// restores.
+    pub committed_configs: Vec<String>,
+    /// What no failure path restores.
+    pub not_reverted: Vec<NotReverted>,
+}
+
+impl fmt::Display for RollbackLimits {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let configs = if self.committed_configs.is_empty() {
+            "none"
+        } else {
+            &self.committed_configs.join(", ")
+        };
+        if self.deadman_armed {
+            write!(
+                f,
+                "deadman armed: the device reverts its pre-apply uci ({configs}) \
+                 unless the apply is confirmed within the window"
+            )?;
+        } else {
+            write!(
+                f,
+                "deadman NOT armed (the plan does not restart `network`): uci \
+                 commits ({configs}) stay committed whatever happens after the \
+                 script — undo by changing the profile and re-applying"
+            )?;
+        }
+        if self.not_reverted.is_empty() {
+            write!(f, "; nothing else is changed")?;
+        } else {
+            write!(f, "; never reverted: ")?;
+            for (i, item) in self.not_reverted.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                match item {
+                    NotReverted::Package { name } => write!(f, "package install {name}")?,
+                    NotReverted::Service { name, action } => write!(f, "service {name} {action}")?,
+                    NotReverted::Shell { command } => write!(f, "shell `{command}`")?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Plan {
+    /// Does this plan restart networking (the channel-severing class)?
+    ///
+    /// One definition for planner, executor and rollback report: the
+    /// typed op (`Service { network, Restart | Reload }` — a netifd
+    /// reload applies interface changes the same way a restart does)
+    /// and the verbatim escape hatch (`/etc/init.d/network restart` or
+    /// `reload` inside a `Shell` payload).
+    #[must_use]
+    pub fn restarts_network(&self) -> bool {
+        self.ops.iter().any(|op| match op {
+            PlanOp::Service { name, action } => {
+                name == "network"
+                    && matches!(action, ServiceAction::Restart | ServiceAction::Reload)
+            }
+            PlanOp::Shell { command } => {
+                command.contains("/etc/init.d/network restart")
+                    || command.contains("/etc/init.d/network reload")
+            }
+            _ => false,
+        })
+    }
+
+    /// The rollback declaration ADR-0006 requires a plan to carry before
+    /// it applies: which uci configs a deadman would restore, whether the
+    /// deadman arms at all, and what no failure path restores.
+    #[must_use]
+    pub fn rollback_limits(&self) -> RollbackLimits {
+        let mut committed_configs: Vec<String> = Vec::new();
+        let mut not_reverted: Vec<NotReverted> = Vec::new();
+        for op in &self.ops {
+            match op {
+                PlanOp::CommitUci { config } => {
+                    if !committed_configs.contains(config) {
+                        committed_configs.push(config.clone());
+                    }
+                }
+                PlanOp::EnsurePackage { name } => {
+                    not_reverted.push(NotReverted::Package { name: name.clone() })
+                }
+                PlanOp::Service { name, action } => match action {
+                    ServiceAction::Enable
+                    | ServiceAction::Disable
+                    | ServiceAction::Start
+                    | ServiceAction::Stop => not_reverted.push(NotReverted::Service {
+                        name: name.clone(),
+                        action: *action,
+                    }),
+                    ServiceAction::Restart | ServiceAction::Reload => {}
+                },
+                PlanOp::Shell { command } => not_reverted.push(NotReverted::Shell {
+                    command: command.lines().next().unwrap_or_default().to_string(),
+                }),
+                _ => {}
+            }
+        }
+        RollbackLimits {
+            deadman_armed: self.restarts_network(),
+            committed_configs,
+            not_reverted,
+        }
+    }
 }
 
 /// Why a profile cannot be planned for this device/model.
