@@ -77,7 +77,9 @@ accepted transfers in the bench record), which is what makes it dangerous: an
 contains.
 
 **Rollback artifact.** A stock RAS image is the first `len_t` bytes of a banked
-`Kernel` or `Kernel2` dump; everything after `len_t` is 0xFF padding. Checked
+`Kernel` or `Kernel2` dump. What the partition holds after `len_t` is not part
+of the image: 0xFF up to an erase-block boundary, then old bytes (mostly
+zeros). A whole partition dump is therefore not a valid multicast file. Checked
 against the receivers' arithmetic on both banked stock images: +0x174 equals the
 raw CRC register over the 656-byte header with that field zeroed, and +0x0c
 equals the raw CRC register over `[0x290, len_t)`, which is the same range the
