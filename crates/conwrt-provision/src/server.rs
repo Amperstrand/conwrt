@@ -11,8 +11,8 @@
 //! POST /device/<mac12>/ack        → 204, the ack appended to the ledger
 //! ```
 
-use std::fs;
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -35,10 +35,12 @@ impl Store {
         })
     }
 
-    /// Write one device's envelope (the sealed JSON).
+    /// Write one device's envelope (the sealed JSON). A device polling
+    /// during a rebuild reads either the previous envelope or the new one,
+    /// never a truncated file.
     pub fn put_envelope(&self, mac12: &str, bytes: &[u8]) -> std::io::Result<()> {
-        fs::write(
-            self.root.join("envelopes").join(format!("{mac12}.json")),
+        write_atomically(
+            &self.root.join("envelopes").join(format!("{mac12}.json")),
             bytes,
         )
     }
@@ -51,7 +53,10 @@ impl Store {
     /// Record the latest ack for a device.
     pub fn put_ack(&self, mac12: &str, ack: &Ack) -> std::io::Result<()> {
         let bytes = serde_json::to_vec_pretty(ack).expect("ack serializes");
-        fs::write(self.root.join("acks").join(format!("{mac12}.json")), bytes)
+        write_atomically(
+            &self.root.join("acks").join(format!("{mac12}.json")),
+            &bytes,
+        )
     }
 
     /// Read a device's latest ack.
@@ -59,6 +64,37 @@ impl Store {
         let bytes = fs::read(self.root.join("acks").join(format!("{mac12}.json"))).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
+}
+
+/// Write `bytes` to `path` whole: a reader sees the previous file or the
+/// new one, never a partial one. `fs::write` truncates the target first,
+/// so a write that fails part-way (a full disk, a process killed between
+/// builds) leaves no valid file — for an envelope that is a store with no
+/// desired state for that device. The bytes go to a temporary file in the
+/// same directory, which is renamed over `path` only once it is complete;
+/// a failed write removes the temporary file and leaves `path` as it was.
+fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomically_with(path, |file| file.write_all(bytes))
+}
+
+/// [`write_atomically`] with the writing done by `fill`.
+fn write_atomically_with(
+    path: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let written = (|| {
+        let mut file = File::create(&tmp)?;
+        fill(&mut file)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// A bound provisioning server: `bind` first (the caller can report the
@@ -244,5 +280,62 @@ mod tests {
         assert!(text.contains("Content-Length: 2\r\n"));
         let empty = reply(204, "text/plain", b"");
         assert!(String::from_utf8_lossy(&empty).starts_with("HTTP/1.1 204 No Content\r\n"));
+    }
+
+    // A write that fails part-way leaves the previous file, whole, and
+    // no temporary file behind; a write that completes replaces it whole.
+    #[test]
+    fn a_failed_write_leaves_the_previous_file_and_no_temporary() {
+        let dir =
+            std::env::temp_dir().join(format!("conwrt-provision-store-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("aabbccddeeff.json");
+        write_atomically(&path, b"the previous envelope").unwrap();
+
+        let failed = write_atomically_with(&path, |file| {
+            file.write_all(b"the new envel")?;
+            Err(io::Error::other("the disk filled up"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"the previous envelope");
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from("aabbccddeeff.json")]);
+
+        write_atomically(&path, b"the new envelope").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"the new envelope");
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from("aabbccddeeff.json")]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_store_replaces_an_envelope_whole() {
+        let dir =
+            std::env::temp_dir().join(format!("conwrt-provision-replace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Store::new(&dir).unwrap();
+        store
+            .put_envelope("aabbccddeeff", b"{\"epoch\":1}")
+            .unwrap();
+        store
+            .put_envelope("aabbccddeeff", b"{\"epoch\":2}")
+            .unwrap();
+        assert_eq!(
+            store.get_envelope("aabbccddeeff").unwrap(),
+            b"{\"epoch\":2}"
+        );
+        let left: Vec<_> = fs::read_dir(dir.join("envelopes"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from("aabbccddeeff.json")]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
