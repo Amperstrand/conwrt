@@ -11,10 +11,12 @@
 //! | gate              | fails when                                                 |
 //! |-------------------|------------------------------------------------------------|
 //! | profile           | the profile's evidence grade requires an explicit override |
+//! | hold              | the profile carries a send hold and `--release-hold` was not given |
+//! | receiver          | never fails: a warning that the receiver is a daemon in the vendor firmware, an install path and not a rescue path |
 //! | signature         | the device's bootloader verifies signatures (unsigned = dead end) |
 //! | image-type        | the requested image type is not accepted by this profile   |
 //! | bootbase          | a bootloader image is requested (needs `allow_bootbase` on profile AND CLI) |
-//! | image-header      | the image is not a fully valid `HDR0` image (unless raw allowed) |
+//! | image-header      | the image is not a fully valid image of the generation the receiver takes (unless raw allowed) |
 //! | model-id          | the image's model id does not match the profile (or is unknown) |
 //! | size              | the image does not fit the bootloader's write targets        |
 //! | erase-flags       | destructive post-transfer flags were requested              |
@@ -32,7 +34,7 @@
 //! deliberately ephemeral source port).
 
 use crate::image::{ImageKind, LoadedImage};
-use crate::profile::Profile;
+use crate::profile::{AfterWrite, ImageFormat, ModelIdOrder, Profile, ReceiverClass};
 use conwrt_protocols::zycast_wire::ImageType;
 use std::fmt;
 use std::fs::File;
@@ -53,6 +55,9 @@ pub struct Overrides {
     /// `--allow-unverified`: use a profile whose evidence grade is
     /// `derived` or `unverified`.
     pub allow_unverified: bool,
+    /// `--release-hold`: release the profile's send hold. Only for whoever
+    /// holds the authorization the hold names.
+    pub release_hold: bool,
     /// `--erase-rom`: erase the "rom" (data) partition after transfer.
     pub erase_rom: bool,
     /// `--erase-romd`: erase the "rom-d" partition after transfer.
@@ -138,6 +143,27 @@ fn summarize(notes: &str) -> String {
     }
 }
 
+/// The image-header outcome for an image of the other container
+/// generation than the receiver takes.
+fn generation_mismatch(ov: &Overrides, image: &str, profile: &Profile) -> GateStatus {
+    let what = format!(
+        "{}, but {} takes {}; its receiver checks the magic and refuses the other",
+        image,
+        profile.model,
+        profile.image_format().description()
+    );
+    if ov.allow_raw {
+        GateStatus::Warn(format!(
+            "{what}. Accepted via --allow-raw: expect a refusal on the unit"
+        ))
+    } else {
+        GateStatus::Fail(format!(
+            "{what}. Build it with {} instead",
+            profile.image_format().builder()
+        ))
+    }
+}
+
 /// Evaluate every gate for sending `image` of `image_type` under `profile`.
 ///
 /// `image` is `None` for erase-only operations (no transfer, only
@@ -180,6 +206,55 @@ pub fn evaluate(
     gates.push(Gate {
         name: "profile",
         status: grade_gate,
+    });
+
+    // --- hold gate ------------------------------------------------------
+    if let Some(hold) = &profile.zycast.send_hold {
+        gates.push(Gate {
+            name: "hold",
+            status: if ov.release_hold {
+                GateStatus::Warn(format!("hold released by --release-hold: {hold}"))
+            } else {
+                GateStatus::Fail(format!(
+                    "profile is held: {hold}. --release-hold is for whoever holds \
+                     that authorization"
+                ))
+            },
+        });
+    }
+
+    // --- receiver gate --------------------------------------------------
+    let rx = profile.receiver.as_ref();
+    let receiver_gate = match rx.map(|r| r.class) {
+        None | Some(ReceiverClass::Bootloader) => {
+            GateStatus::Pass("bootloader-level receiver: it listens on every boot".into())
+        }
+        Some(ReceiverClass::Userspace) => {
+            let timing = match (rx.unwrap().arms_after_s, rx.unwrap().waits_s) {
+                (Some(arm), Some(wait)) => {
+                    format!(
+                        "it arms {arm} s after power-on and then waits {wait} s for a first packet"
+                    )
+                }
+                (Some(arm), None) => format!("it arms {arm} s after power-on"),
+                (None, Some(wait)) => format!("once started, it waits {wait} s for a first packet"),
+                (None, None) => "its arm time was not measured".to_string(),
+            };
+            let after = if profile.after_write() == AfterWrite::Parks {
+                "and accepts nothing more until a power cycle"
+            } else {
+                ""
+            };
+            GateStatus::Warn(format!(
+                "a daemon in the stock firmware, an install path and not a rescue \
+                 path: {timing}, once per boot{after}. An image it accepts and that \
+                 then hangs leaves no stock system to receive a rollback"
+            ))
+        }
+    };
+    gates.push(Gate {
+        name: "receiver",
+        status: receiver_gate,
     });
 
     // --- signature gate ------------------------------------------------
@@ -232,9 +307,23 @@ pub fn evaluate(
 
     // --- image-header gate ----------------------------------------------
     if let Some(img) = image {
+        let wants = profile.image_format();
         let status = match &img.kind {
+            // A valid image of the other generation is refused by the
+            // receiver: it checks the magic before anything else.
+            ImageKind::Zytrx { .. } if wants == ImageFormat::Hdr2 => {
+                generation_mismatch(ov, "a valid plain-generation (HDR0) image", profile)
+            }
+            ImageKind::Hdr2 { .. } if wants == ImageFormat::Zytrx => {
+                generation_mismatch(ov, "a valid HDR2 image", profile)
+            }
             ImageKind::Zytrx { .. } => GateStatus::Pass(format!(
                 "valid HDR0 image ({} bytes, both CRCs verified)",
+                img.data.len()
+            )),
+            ImageKind::Hdr2 { .. } => GateStatus::Pass(format!(
+                "valid HDR2 image ({} bytes, both CRCs verified), the generation \
+                 this receiver takes",
                 img.data.len()
             )),
             ImageKind::UImage { .. } if ov.allow_raw => GateStatus::Warn(
@@ -272,25 +361,40 @@ pub fn evaluate(
         });
 
         // --- model-id gate -----------------------------------------------
-        let expected = profile.model_id();
+        // Compared over the four bytes as the file stores them, in the byte
+        // order the profile names (`model_id_order`).
+        let expected = profile.model_id_in_file();
         let got = img.model_id();
         let status = match (expected, got) {
             (Some(exp), Some(g)) => {
                 if exp == g {
                     GateStatus::Pass(format!(
-                        "image model id {:#010x} matches {}",
-                        g, profile.model
+                        "image model id {:#010x} matches {} ({} order)",
+                        g, profile.model, profile.zytrx.model_id_order
                     ))
                 } else {
-                    GateStatus::Fail(format!(
+                    let mut msg = format!(
                         "image model id {:#010x} ({}) does not match the selected \
-                         profile {} ({:#010x}). Flashing another model's image is \
-                         the classic way to brick a device.",
+                         profile {} ({:#010x}, {} order). Flashing another model's \
+                         image is the classic way to brick a device.",
                         g,
                         img.board_id().unwrap_or("?"),
                         profile.model,
-                        exp
-                    ))
+                        exp,
+                        profile.zytrx.model_id_order
+                    );
+                    let other_order = match profile.zytrx.model_id_order {
+                        ModelIdOrder::Digits => profile.model_id().map(u32::swap_bytes),
+                        ModelIdOrder::Reversed => profile.model_id(),
+                    };
+                    if other_order == Some(g) {
+                        msg.push_str(&format!(
+                            " It carries this profile's own digits in the other byte \
+                             order; profile {} stores them in {} order.",
+                            profile.model, profile.zytrx.model_id_order
+                        ));
+                    }
+                    GateStatus::Fail(msg)
                 }
             }
             (None, Some(g)) => {
@@ -505,6 +609,31 @@ mod tests {
     }
 
     #[test]
+    fn reversed_model_id_order_is_compared_in_the_profiles_order() {
+        let json = crate::profile::tests::MINIMAL.replace(
+            "\"model_id\": \"0x01020304\"",
+            "\"model_id\": \"0x05010001\", \"model_id_order\": \"reversed\"",
+        );
+        let p = Profile::from_json(&json).unwrap();
+        assert_eq!(p.model_id_in_file(), Some(0x0100_0105));
+
+        // The four digit bytes as the vendor package stores them.
+        let good = zytrx_image(0x0100_0105, "TEST-1", 4096);
+        let g = evaluate(&p, ImageType::Ras, Some(&good), &Overrides::default());
+        assert!(g.ok(), "{}", g);
+
+        // The same digits in digit order: this model's number, wrong bytes.
+        let wrong = zytrx_image(0x0501_0001, "TEST-1", 4096);
+        let g = evaluate(&p, ImageType::Ras, Some(&wrong), &Overrides::default());
+        let first = g.first_failure().expect("the gate refuses");
+        assert_eq!(first.name, "model-id");
+        match &first.status {
+            GateStatus::Fail(m) => assert!(m.contains("other byte order"), "{m}"),
+            other => panic!("expected a failure, got {:?}", other),
+        }
+    }
+
+    #[test]
     fn raw_image_needs_override() {
         let p = profile();
         let img = LoadedImage {
@@ -555,6 +684,145 @@ mod tests {
         let img = zytrx_image(0x0102_0304, "TEST-1", 4096);
         let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
         assert!(g.first_failure().unwrap().name == "signature");
+    }
+
+    fn gate<'a>(g: &'a Gates, name: &str) -> &'a Gate {
+        g.gates
+            .iter()
+            .find(|g| g.name == name)
+            .expect("gate exists")
+    }
+
+    #[test]
+    fn a_held_profile_is_refused_until_released() {
+        let mut p = profile();
+        p.zycast.send_hold = Some("a row in the decision log".into());
+        let img = zytrx_image(0x0102_0304, "TEST-1", 4096);
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
+        assert!(!g.ok());
+        assert_eq!(g.first_failure().unwrap().name, "hold");
+        // --allow-unverified does not lift a hold; only --release-hold does.
+        let still = Overrides {
+            allow_unverified: true,
+            ..Overrides::default()
+        };
+        let g1 = evaluate(&p, ImageType::Ras, Some(&img), &still);
+        assert_eq!(g1.first_failure().unwrap().name, "hold");
+        let released = Overrides {
+            release_hold: true,
+            ..Overrides::default()
+        };
+        let g2 = evaluate(&p, ImageType::Ras, Some(&img), &released);
+        assert!(g2.ok(), "{}", g2);
+        assert!(matches!(gate(&g2, "hold").status, GateStatus::Warn(_)));
+        // A profile without a hold has no hold gate at all.
+        let g3 = evaluate(
+            &profile(),
+            ImageType::Ras,
+            Some(&img),
+            &Overrides::default(),
+        );
+        assert!(g3.gates.iter().all(|g| g.name != "hold"));
+    }
+
+    fn userspace(kind: crate::profile::ImageFormat) -> Profile {
+        let mut p = profile();
+        p.image_format = Some(kind);
+        p.receiver = Some(crate::profile::Receiver {
+            class: crate::profile::ReceiverClass::Userspace,
+            arms_after_s: Some(55),
+            waits_s: Some(3),
+            after_write: crate::profile::AfterWrite::Parks,
+        });
+        p
+    }
+
+    #[test]
+    fn a_userspace_receiver_warns_and_never_fails_on_its_own() {
+        let p = userspace(ImageFormat::Zytrx);
+        let img = zytrx_image(0x0102_0304, "TEST-1", 4096);
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
+        assert!(g.ok(), "{}", g);
+        match &gate(&g, "receiver").status {
+            GateStatus::Warn(m) => {
+                assert!(
+                    m.contains("55 s after power-on") && m.contains("3 s"),
+                    "{m}"
+                );
+                assert!(m.contains("not a rescue path"), "{m}");
+            }
+            other => panic!("expected a warning, got {other:?}"),
+        }
+        // The bootloader-level default passes silently.
+        let g0 = evaluate(
+            &profile(),
+            ImageType::Ras,
+            Some(&img),
+            &Overrides::default(),
+        );
+        assert!(matches!(gate(&g0, "receiver").status, GateStatus::Pass(_)));
+    }
+
+    fn hdr2_image(model_id: u32, size: usize) -> LoadedImage {
+        use conwrt_protocols::zyhdr2::{self, Hdr2Header};
+        let mut template = [0u8; zyhdr2::HEADER_LEN];
+        template[..4].copy_from_slice(&zyhdr2::MAGIC);
+        let len = (zyhdr2::HEADER_LEN as u32).to_le_bytes();
+        template[zyhdr2::OFF_LEN_H..zyhdr2::OFF_LEN_H + 4].copy_from_slice(&len);
+        let crc = zyhdr2::header_crc(&template).to_le_bytes();
+        template[zyhdr2::OFF_CRC32_H..zyhdr2::OFF_CRC32_H + 4].copy_from_slice(&crc);
+        let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let mut hdr = [0u8; zyhdr2::HEADER_LEN];
+        Hdr2Header::build_from_template(&template, &payload, model_id, "1.00(ABYD.2)C0", &mut hdr)
+            .expect("template build");
+        let mut data = Vec::new();
+        data.extend_from_slice(&hdr);
+        data.extend_from_slice(&payload);
+        LoadedImage {
+            path: "<hdr2>".into(),
+            kind: crate::image::classify(&data).unwrap(),
+            data,
+        }
+    }
+
+    #[test]
+    fn an_image_of_the_other_generation_is_refused() {
+        // An HDR0 image for a model whose daemon wants HDR2 …
+        let p = userspace(ImageFormat::Hdr2);
+        let img = zytrx_image(0x0102_0304, "TEST-1", 4096);
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
+        let first = g.first_failure().unwrap();
+        assert_eq!(first.name, "image-header");
+        assert!(first.to_string().contains("conwrt hdr2 build"), "{first}");
+        // … and an HDR2 image for a model of the plain generation.
+        let img2 = hdr2_image(0x0102_0304, 4096);
+        let g2 = evaluate(
+            &profile(),
+            ImageType::Ras,
+            Some(&img2),
+            &Overrides::default(),
+        );
+        let first = g2.first_failure().unwrap();
+        assert_eq!(first.name, "image-header");
+        assert!(first.to_string().contains("conwrt zytrx build"), "{first}");
+        // --allow-raw carries the operator's own judgement, as a warning.
+        let ov = Overrides {
+            allow_raw: true,
+            ..Overrides::default()
+        };
+        let g3 = evaluate(&p, ImageType::Ras, Some(&img), &ov);
+        assert!(g3.ok(), "{}", g3);
+        assert!(matches!(
+            gate(&g3, "image-header").status,
+            GateStatus::Warn(_)
+        ));
+        // The matching generation passes and says so.
+        let g4 = evaluate(&p, ImageType::Ras, Some(&img2), &Overrides::default());
+        assert!(g4.ok(), "{}", g4);
+        assert!(matches!(
+            gate(&g4, "image-header").status,
+            GateStatus::Pass(_)
+        ));
     }
 
     #[test]

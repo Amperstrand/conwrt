@@ -5,8 +5,9 @@
 > - `docs/zycast/compatibility-matrix.md` — graded compatibility matrix across 14 Zyxel models (`crates/conwrt-zycast/profiles/`); its mechanical cells are pinned to the profiles by a test
 > - `docs/zycast/device-status.md` — per model: what is tested on hardware, what is hypothesized, what conwrt does today, and the next step (the ladder from hypothesized to tested)
 > - `docs/zycast/issues/006-image-format-generations.md` — the vendor image generations (plain, `HDR2`, encrypted) and why a signed package does not mean the multicast receiver checks signatures
+> - `docs/zycast/nr7102-nr7103-brick-review.md` — every write path on the two owner-gated units, what is left if a result does not boot, and the rules for any future send
 > - The open questions are GitHub issues #1267 to #1274; `docs/zycast/device-status.md` lists them with what each takes. Each issue is written to be worked from on its own.
-> - `docs/zycast/architecture.md` — layered Rust architecture (`conwrt zycast`, `conwrt zytrx`, `conwrt analyze`)
+> - `docs/zycast/architecture.md` — layered Rust architecture (`conwrt zycast`, `conwrt zytrx`, `conwrt hdr2`, `conwrt analyze`)
 > - `docs/zycast/lte5388-m804-report.md` — LTE5388-M804 research report and field record
 > - `docs/zycast/issues/` — open research & simulator tracking items
 >
@@ -444,3 +445,24 @@ was from another ZyXEL family and would have refused real NR7101 images),
 and `--expect-model <hex>` refuses BEFORE multicast any image whose RAS
 model-ID field would be refused at flash-commit ("Wrong Model ID!!" —
 the wrong-unit class). For NR7101: `--expect-model 7101`.
+
+## A receiver that is a daemon, not the bootloader (NR7102, NR7103)
+
+Everything above describes a bootloader-level receiver: it listens on every boot,
+and an unbounded sender is a reflash loop. The NR7102 and the NR7103 run the
+other kind: a daemon in the stock firmware, started late in boot, that listens
+**once per boot** and then takes **one** transfer per power cycle. The profile's
+`receiver` block carries what was measured of it.
+
+- Start the sender **first**, then power the unit on. On the NR7102 the daemon
+  arms when `/proc/uptime` passes 55 s and waits 3 s for a first packet.
+- A bounded stream must still be running then. `conwrt zycast send` refuses a
+  stream that ends before the window and names the loop count that covers it;
+  the dry run prints the start rule and whether the loops reach the window.
+- The receiver's check at completion is the one of its generation: both CRCs and
+  the model id for the plain generation, the daemon's five gates for `HDR2`.
+- It is an install path and not a rescue path: it needs a bootable stock system.
+  `docs/zycast/nr7102-nr7103-brick-review.md` says what is left when a written
+  image does not boot.
+- The NR7102 profile carries a send hold that names the campaign stop-list:
+  `send` and `validate` refuse until `--release-hold`.

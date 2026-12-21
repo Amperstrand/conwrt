@@ -1,6 +1,7 @@
 # 006 — Vendor image generations: what "signed" does and does not mean for zycast
 
-Status: OPEN (research integrated 2026-12-20). The work items in section 6 are
+Status: OPEN (research integrated 2026-12-20; W1 and W3 done 2026-12-21). The work items in
+section 6 are
 tracked as GitHub issues #1267 to #1274. Predecessors: issue 001 (NR7101
 bootloader write map), issue 002 (bootloader dump request), issue 003 (NR5101), issue
 004 (EX5700). Per-model consequences: `docs/zycast/device-status.md`.
@@ -27,9 +28,25 @@ What is the same in all four:
   with its own field zeroed; the image CRC at +0x0c covers `[len_h, len_t)`, which
   **includes** the block after the payload when there is one.
 - The model id follows one rule: the four digits of the model number, one decimal
-  digit per byte (NR7101 → `0x07010001`, LTE5388-M804 → `0x05030808`). Eight
+  digit per byte (NR7101 → `0x07010001`, LTE5388-M804 → `0x05030808`). Twelve
   anchors agree: four from the upstream zytrx table (NR7101, LTE3301-PLUS,
-  LTE5398-M904, LTE7490-M904) and four from the vendor packages above.
+  LTE5398-M904, LTE7490-M904), four from the vendor packages above, and four
+  more read on 2026-12-21 (the LTE5398-M904's, the LTE7490-M904's, the
+  LTE3301-PLUS's and the NR7101's own packages, the last in two versions), all
+  in digit order. One package disagrees: the
+  LTE7480-M804's V1.00(ABRA.9)C0 carries `07 04 08 01` where the rule gives
+  `07 04 08 00`. The package is the fact for that model; the rule stays until a
+  second example shows a pattern, and `zyimage_generations.py model-id
+  LTE7480-M804` says `RULE BROKEN`. The profile takes the package's value as
+  its `model_id` (decided 2026-12-21): a built image carries the vendor's
+  bytes, and the send gate compares against them.
+- The rule describes the four bytes of the `HDR0` and `HDR2` headers only. A
+  public copy of the vendor's build tree for the EX5601-T0 (V5.70(ACDZ.0)C0)
+  packs a different record into its upgrade image: 256 bytes of `zyfwinfo`
+  with the product name, two firmware versions, a checksum each for the kernel
+  and the root file system, and a four-character model id, `4A01` there. No
+  rule built from a model's digits applies to that. No package of that kind
+  has been read.
 - The field offsets are the same in both header generations; only the magic, the
   integer byte order and the header length differ. The 276 bytes beyond +0x17c of
   an `HDR2` header are zero. The table below the differences lists them.
@@ -50,11 +67,13 @@ What differs:
   sibling's.
 - **Encryption.** `fw_encrypt` = 1 marks an encrypted payload. Such a package
   cannot be unpacked without the device key; identity is read from the header only.
-- **Header generation.** `HDR2` is little-endian and 656 bytes long. conwrt's
-  `zytrx build`, `analyze image` and the image gates know only the 380-byte
-  generation.
+- **Header generation.** `HDR2` is little-endian and 656 bytes long.
+  `conwrt hdr2 check` and `conwrt hdr2 build` handle it (2026-12-21); `zytrx
+  build` builds only the 380-byte generation, and `analyze image` and the send
+  gates recognise both.
 - **`kernelChksum`** (+0x16c): no tested formula reproduces the vendor values
-  (`0x0a00ebb2`, `0xdcd063bb`, `0x84643e91`, `0xf9dbd300`). Unknown.
+  (`0x0a00ebb2`, `0xdcd063bb`, `0x84643e91`, `0xf9dbd300`), and no receiver
+  examined reads the field (W5 below). A conwrt image can keep the dummy.
 - **The model id is four digit bytes, not an integer.** The NR7102's header stores
   every integer little-endian and still carries `07 01 00 02` in digit order. The
   NR5101's reversed bytes are therefore a builder's choice, not a consequence of
@@ -120,6 +139,7 @@ Two consequences:
 | bootloader-level | NR7101 (proven); MT7621 LTE family by inference | in the bootloader, on every boot (NR7101: about 7 s) | a rescue path: works with dead firmware |
 | stock-userspace | NR7102 (`usr/sbin/zyMultiboot`), NR7103 (`sbin/zyMultiboot`) | a daemon in the running vendor firmware, started late in boot | an install path only: needs a bootable stock system; one slot is written; no recovery from an image that is accepted but hangs |
 | signed | DX5401-B1 (captured), EX5601-T0 (inferred) | "Multiboot client version: 1.6" | nothing for an unsigned image: refused at "Verifying Digital Signature" |
+| bootloader-level, a second kind | NR7102 (the bootloader's own client, decoded statically from a partition dump; never captured) | the serial command `ATMB` | not a route for a vendor-format image: its validator wants the older big-endian header (W1) |
 
 The NR7102's daemon writes only the Kernel partition with `mtd` and then parks until
 a power cycle; flags must be `0x00` (`0x01` is a persistent engineering write on that
@@ -127,6 +147,29 @@ model). The NR7103's hands the file to `/sbin/sysupgrade`, where the `fwtool`
 signature and metadata checks are conditional on `REQUIRE_IMAGE_SIGNATURE` and
 `REQUIRE_IMAGE_METADATA`, which its scripts never set, and there is no `ucert`
 binary.
+
+Both stock-userspace daemons were decoded to the instruction level on 2026-12-20.
+They arm late and listen **once** per boot:
+
+| daemon | when it arms | the window | after a complete, accepted transfer |
+| --- | --- | --- | --- |
+| NR7102 `usr/sbin/zyMultiboot` | `rcS` starts it last; it loops on `sleep 2` until `/proc/uptime` passes 55 s | one `select`, 3 s ("Waiting %d secs"); nothing received → `exit 1` and the boot continues | `mtd write /tmp/tclinux.bin Kernel` (a RAS2 image goes to `Kernel2`), prints PASS or FAIL, then parks |
+| NR7103 `sbin/zyMultiboot` | `etc/rc3.d/S00zymtbtd.sh` on a normal boot | one `select`, 10 s, or `atoi(argv[2])` when the daemon is started with a second argument; nothing received → exit and the boot continues | strips the 380-byte header into `/tmp/sysupgrade.bin`, touches `/xnvfile/.upgraded_halt`, runs `/sbin/sysupgrade` |
+
+So the sender must already be streaming when the window opens, and a second attempt
+needs a reboot. On the NR7103 the boot after an accepted transfer is not a normal
+one (corrected 2026-12-21): the launcher deletes the halt file, shows the success
+pattern and then blocks until the unit is power-cycled; the daemon listens again
+on the boot after that.
+
+What `/sbin/sysupgrade` accepts on the NR7103 is not a plain OpenWrt sysupgrade
+image. `platform_check_image` only tests for the gzip magic, and both upgrade paths
+(`do_upgrade_ab`, `do_upgrade`) take a **gzip tar whose member names select the
+partitions**: `boot*.img`, `*.squashfs`, `lk*.img`, `tee*.img`, `modem*.img`,
+`mcupm*`, `sspm*`, `medmcu*`, `preloader_*.bin`, among others, each extracted with
+`tar -xzf … -O | dd of=<partition>`. A multicast payload for the NR7103 is therefore
+such a tar wrapped in a plain 380-byte header, which is the design question of
+#1271.
 
 ## 4. Corrections to the 2026-12-20 session report
 
@@ -140,7 +183,7 @@ These did not survive:
 | "signature gating is firmware-generation, not SoC" (NR5101 blocked as structurally impossible) | the NR5101 receiver has never been captured. An encrypted and signed package proves a gate on the web path only. Grade stays `unverified` |
 | "model id = last four digits of the model name" | the four digits of the model *number*. LTE5388-M804 is `0x05030808`, not "8804" |
 | "370-byte signature block, base64 → 256 B = RSA-2048" | the size is right; the decoded bytes are opaque, not a DER object. The NR7103's block decodes too (512 bytes) once its 25-byte prefix is split with the header's +0x88 field. Nothing here verifies a signature |
-| "the LTE7480-M804's model id 0x07040800 is known" | a prediction from the rule: no package has been read and the profile has no model id |
+| "the LTE7480-M804's model id 0x07040800 is known" | a prediction from the rule: no package has been read and the profile has no model id. Read on 2026-12-21: the package carries `07 04 08 01`, so the prediction was wrong for this model; the profile took the package's value the same day |
 | NR7102 "same bootloader family as the NR7101" (the old profile) | EcoNet EN7565, `HDR2` container, userspace receiver |
 | NR7103 "no model id known, vendor firmware not published" (the old profile) | `0x07010003`, read off the public package |
 | LTE5388-M804 "acceptance unconfirmed" (the old matrix row) | accepted 2026-12-13; permanent install done |
@@ -162,21 +205,87 @@ These did not survive:
 
 ## 6. Work items (open)
 
-- **W1 — `HDR2` in conwrt** (#1267). Teach `zytrx build`, `analyze image` and the
+- **W1 — `HDR2` in conwrt** (#1267). **Done 2026-12-21, no hardware.**
+  `conwrt hdr2 check` evaluates an image against exactly the gates below, one
+  result per gate, and exits non-zero when a receiver would refuse it.
+  `conwrt hdr2 build` wraps a payload in a header derived from a stock header
+  that verifies by itself: it sets the lengths, both CRCs, the model id and the
+  version, zeroes the signature block and the tail length, and keeps everything
+  else from the template (the kernel load address, the product code, `chipid`,
+  `boardid`), because those fields are not modelled. `analyze image` and the
+  send gates classify the format and read its model id. The oracle is the public
+  NR7102 package and cuts of two banked stock slots: all three parse and pass
+  every gate, and a flipped payload byte fails only the image CRC. What this
+  does not do: prove that a built image boots. The NR7102 profile still needs
+  `--allow-unverified` and the stock receiver stays on the campaign stop-list.
+  The earlier text of this item follows.
+  Teach `zytrx build`, `analyze image` and the
   image gates the 656-byte little-endian generation, with the NR7102 package as the
   oracle. Until then the NR7102 profile can only send raw images behind two
   overrides. Another lane is working on this model (#1233); #1267 is the shared
   record.
-- **W2 — model-id byte order per profile** (#1268). `zytrx build` always writes
-  digit order. A profile field is needed for builders that store it the other way
+  Known offline (2026-12-20): what an `HDR2` image has to satisfy on the NR7102.
+  The stock daemon checks the model id, the `HDR2` magic, the header CRC over
+  656 bytes, the image CRC over `[656, end of file)` and the `zyx` signature; it
+  never reads `kernelChksum`, `chipid`, `boardid` or `fw_encrypt`. The boot-time
+  check of Kernel and Kernel2 (`docs/zycast/re-findings.md`, section 7.1) checks
+  the magic, the total length and the image CRC of the compressed payload, and then
+  — only when a hardware strap bit is set — an RSA signature in header bytes
+  `[0x17c, 0x290)`, which are zero in the vendor package. The bootloader's own
+  multicast client is not an `HDR2` route: the function that validates and writes
+  its downloads (shared with `ATUR`) accepts a 380- or 256-byte big-endian header
+  only (`re-findings.md`, section 7.2).
+- **W2 — model-id byte order per profile** (#1268). **Done 2026-12-21, no
+  hardware.** `zytrx build` always wrote digit order. The profile now carries
+  `zytrx.model_id_order` (`digits`, the default; `reversed` for the NR5101),
+  and `zytrx build` and the model-id gate use it. A built NR5101 image carries
+  `01 00 01 05`, the bytes of its vendor package; the NR5101's digits in NR7101
+  order are refused, with a message that names the order. Every other profile
+  keeps digit order, as before, and `analyze image` reads the field both ways
+  and notes a profile of the other order. What this does not do: say which
+  reading the NR5101's receiver uses (#1270). The earlier text of this item
+  follows.
+  A profile field is needed for builders that store it the other way
   (NR5101), before any NR5101 image is built.
-- **W3 — a contract for stock-userspace receivers** (#1269). Arming late in boot, a short
-  listen window, a single-slot write, a park after the write. The simulator and the
-  gates model the bootloader class only.
+- **W3 — a contract for stock-userspace receivers** (#1269). **Done
+  2026-12-21, no hardware.** The profile carries `receiver` (class, arm time,
+  wait, what follows a write), `image_format` and an optional `send_hold`. For
+  a receiver with a measured arm time the plan refuses a stream that ends before
+  the window, the simulator places the window on the sender's clock and reports
+  whether the stream reached it, and the receiver's check at completion is the
+  one of its generation. The NR7102 profile carries its window (55 s, 3 s, one
+  write to `Kernel`, then a park), its partition layout and a send hold that
+  names the campaign stop-list. The NR7103 carries its class and its 10 s
+  window; with no measured arm time the simulator refuses it rather than guess.
+  Measured off the stock firmware (table in section 3): one window per boot, 3 s
+  on the NR7102 after 55 s of uptime, 10 s on the NR7103 from runlevel 3.
 - **W4 — the Multiboot 1.6 signature format** (DX5401-B1, EX5601-T0) (#1272).
   Decode it from a bootloader dump before considering any transfer.
 - **W5 — `kernelChksum`** (#1268). Unknown formula; find out whether any receiver
   checks it before spending time on it.
+  Answered 2026-12-20: none of the receivers read does. The NR7101 bootloader
+  never loads +0x16c; the NR7102 daemon, the NR7103 daemon and the NR7102
+  bootloader have no access to the field either. On the hardware side, the donor
+  NR7101's Kernel and Kernel2 slots both hold conwrt-built images whose
+  `kernelChksum` is the dummy `0x12345678` (`swVersionInt`
+  `9.99(ABUV.9)OpenWrt-recovery` in Kernel2, header CRC valid), and Kernel2 is
+  written by the bootloader's receiver (`re-findings.md`, section 3). The dummy
+  is safe to send.
+  The formula itself stays unknown and no longer matters. On the NR7102 the value
+  is a function of the kernel binary alone: the vendor package and the banked
+  copy of the same release have byte-identical kernels (6,909,872 bytes, a raw
+  MIPS `vmlinux.bin` with an appended device tree) and different root file
+  systems, and share `0xdcd063bb`; the banked Kernel2 is another kernel build
+  with another value, `0x7a90498f`. The value is not a CRC of those bytes: with
+  two kernels of equal length as test vectors, the linearity of a CRC rules out
+  every CRC-32 polynomial tried (the standard one and eight others, either bit
+  order, any init and final XOR) over the whole kernel, the kernel without its
+  device tree, and padded or truncated variants. Nor is it a byte or word sum,
+  an Adler-32, or any four consecutive bytes of an MD5, SHA-1 or SHA-2 digest of
+  them. It is probably computed over a build artifact that is not in the image.
+  Since 2026-12-21 `conwrt zytrx info` and `conwrt analyze image` print the
+  field with a note that it is a dummy and that no receiver read so far loads
+  it.
 - Outside this document: the NR5101's receiver (#1270), the NR7103 plain-image
   question (#1271), the offline evidence round (#1273), the next first transfers
   (#1274). `docs/zycast/device-status.md` section 6 lists them all.
@@ -194,3 +303,7 @@ These did not survive:
   `lib/upgrade/fwtool.sh`, `etc/rc3.d/S00zymtbtd.sh`.
 - NR7102 stock receiver: the private bench record (decode of `usr/sbin/zyMultiboot`
   and a transfer campaign); species-level facts only are quoted here.
+- NR7102 bootloader and the two NR7102 kernel partitions, and the NR7101 donor's
+  two kernel-slot heads (banked, read-only): decompressed and decoded statically
+  on 2026-12-20; `docs/zycast/re-findings.md`, section 7, carries the bootloader
+  gates.

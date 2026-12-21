@@ -519,6 +519,72 @@ fn a_profile_model_id_refuses_another_models_image_despite_every_override() {
 }
 
 #[test]
+fn zytrx_build_writes_the_model_id_in_the_profiles_byte_order() {
+    use conwrt_protocols::zytrx::{HEADER_LEN, OFF_MODELID, ZytrxHeader};
+    // The NR5101's vendor package stores its four model-id digits reversed
+    // (`01 00 01 05`); the NR7101's stores them in digit order
+    // (`07 01 00 01`). `zytrx build` follows the profile either way.
+    let dir = tmpdir("model-id-order");
+    let payload = dir.join("payload.bin");
+    std::fs::write(&payload, vec![0x33u8; 1024]).unwrap();
+    for (profile, want) in [
+        ("nr5101", [0x01, 0x00, 0x01, 0x05]),
+        ("nr7101", [0x07, 0x01, 0x00, 0x01]),
+    ] {
+        let out = dir.join(format!("{profile}.bin"));
+        let status = conwrt()
+            .args([
+                "zytrx",
+                "build",
+                "--profile",
+                profile,
+                "--sw-version",
+                "x",
+                payload.to_str().unwrap(),
+                "--output",
+                out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "zytrx build failed for {profile}");
+        let data = std::fs::read(&out).unwrap();
+        assert_eq!(&data[OFF_MODELID..OFF_MODELID + 4], &want[..], "{profile}");
+    }
+
+    // The NR5101's digits in the NR7101's order, as an older build wrote
+    // them: analyze still names the profile and says the gate refuses it.
+    let mut hdr = [0u8; HEADER_LEN];
+    ZytrxHeader::build(
+        &[0x33u8; 1024],
+        "NR5101",
+        "MT7621A",
+        0x0501_0001,
+        "x",
+        &mut hdr,
+    );
+    let mut old = hdr.to_vec();
+    old.extend_from_slice(&[0x33u8; 1024]);
+    let old_path = dir.join("nr5101-digit-order.bin");
+    std::fs::write(&old_path, &old).unwrap();
+    let out = conwrt()
+        .args(["analyze", "image", old_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("matches profile 'NR5101'"), "{text}");
+    assert!(
+        text.contains(
+            "note: profile NR5101 stores its model id in reversed order \
+             (0x01000105); the send gate refuses these bytes"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("kernelCs  : 0x12345678 (the dummy"), "{text}");
+}
+
+#[test]
 fn signature_gated_profile_send_is_refused() {
     let dir = tmpdir("sig");
     let payload = dir.join("payload.bin");
@@ -614,8 +680,8 @@ fn legacy_flat_zycast_validate_remains_compatible() {
 
 #[test]
 fn analyze_bootloader_handles_a_profile_without_a_partition_table() {
-    // Several profiles carry no partitions (NR7102, NR7103, NR5101,
-    // LTE7480-M804, NR7302); --profile used to index partitions[0].
+    // Several profiles carry no partitions (NR7103, NR5101, LTE7480-M804,
+    // NR7302); --profile used to index partitions[0].
     let dir = tmpdir("analyze");
     let dump = dir.join("dump.bin");
     let bytes: Vec<u8> = (0..65_536u32).map(|i| i as u8).collect();
@@ -626,7 +692,7 @@ fn analyze_bootloader_handles_a_profile_without_a_partition_table() {
             "bootloader",
             dump.to_str().unwrap(),
             "--profile",
-            "nr7102",
+            "nr7103",
             "--full-flash",
         ])
         .output()
@@ -634,4 +700,301 @@ fn analyze_bootloader_handles_a_profile_without_a_partition_table() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{text}");
     assert!(text.contains("has no partition table"), "{text}");
+}
+
+/// Compress `bytes` as an LZMA-alone stream of unknown length, as liblzma
+/// writes one.
+fn lzma_alone(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let options = xz2::stream::LzmaOptions::new_preset(6).unwrap();
+    let stream = xz2::stream::Stream::new_lzma_encoder(&options).unwrap();
+    let mut encoder = xz2::write::XzEncoder::new_stream(Vec::new(), stream);
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn a_bootloader_that_hides_its_banner_in_an_lzma_stage_is_identified() {
+    // The NR7102's Bootloader partition is an ECNT container whose stages
+    // are LZMA-alone streams: a plain string search finds no family in it.
+    let dir = tmpdir("analyze-lzma");
+    let mut stage = vec![0u8; 20_000];
+    stage[300..313].copy_from_slice(b"ZyXEL zloader");
+    let client = b"Multiboot client version: 2.0";
+    stage[900..900 + client.len()].copy_from_slice(client);
+    let mut dump = vec![0u8; 0x400];
+    dump[..4].copy_from_slice(b"ECNT");
+    dump.extend(lzma_alone(&stage));
+    let path = dir.join("bootloader.bin");
+    std::fs::write(&path, &dump).unwrap();
+
+    let out = conwrt()
+        .args([
+            "analyze",
+            "bootloader",
+            path.to_str().unwrap(),
+            "--profile",
+            "nr7102",
+            "--full-flash",
+        ])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("container : ECNT"), "{text}");
+    assert!(
+        text.contains("lzma      : 1 stream(s): 0x400 (20000 bytes)"),
+        "{text}"
+    );
+    assert!(text.contains("family    : zloader-2.0-multiboot"), "{text}");
+    assert!(text.contains("inside the LZMA stream at 0x400"), "{text}");
+    assert!(text.contains("\"NR7102\""), "{text}");
+    assert!(
+        text.contains("bootloader   0x00000000..0x00080000  head: ECNT"),
+        "{text}"
+    );
+
+    // The banner alone is not the family: both strings must occur.
+    let mut banner_only = vec![0u8; 0x400];
+    banner_only[..4].copy_from_slice(b"ECNT");
+    banner_only.extend(lzma_alone(&stage[..800]));
+    let path = dir.join("banner-only.bin");
+    std::fs::write(&path, &banner_only).unwrap();
+    let out = conwrt()
+        .args(["analyze", "bootloader", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("unidentified"), "{text}");
+    assert!(
+        text.contains("the LZMA streams above were searched too"),
+        "{text}"
+    );
+    assert!(!text.contains("profiles  :"), "{text}");
+}
+
+/// A synthetic HDR2 image for the NR7102, as the simulator builds one.
+fn hdr2_image(dir: &std::path::Path) -> std::path::PathBuf {
+    let p = conwrt_zycast::registry::get("nr7102").expect("NR7102 profile");
+    let path = dir.join("Kernel.hdr2");
+    std::fs::write(
+        &path,
+        conwrt_zycast::sim::make_test_image(p, 8192, "9.99(CLI.1)conwrt"),
+    )
+    .unwrap();
+    path
+}
+
+/// A plain-generation (`HDR0`) image with a given model id.
+fn hdr0_image(modelid: u32, version: &str) -> Vec<u8> {
+    let payload = vec![0x44u8; 1024];
+    let mut hdr = [0u8; conwrt_protocols::zytrx::HEADER_LEN];
+    conwrt_protocols::zytrx::ZytrxHeader::build(
+        &payload, "NR7102", "en7565", modelid, version, &mut hdr,
+    );
+    let mut image = hdr.to_vec();
+    image.extend_from_slice(&payload);
+    image
+}
+
+#[test]
+fn a_held_profile_refuses_to_send_until_released() {
+    // The NR7102's stock receiver is on the campaign stop-list: the profile
+    // carries a hold, and only --release-hold lifts it.
+    let dir = tmpdir("held");
+    let image = hdr2_image(&dir);
+    let base = [
+        "zycast",
+        "send",
+        "--profile",
+        "nr7102",
+        "--allow-unverified",
+        "--dry-run",
+        "--interface",
+        "127.0.0.1",
+    ];
+
+    let out = conwrt()
+        .args(base)
+        .arg(image.to_str().unwrap())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("hold") && text.contains("--release-hold"),
+        "{text}"
+    );
+
+    // Released: a small image at the default 15 loops ends long before the
+    // daemon arms, so the plan itself is refused and names what would work.
+    let out = conwrt()
+        .args(base)
+        .args(["--release-hold"])
+        .arg(image.to_str().unwrap())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("arms 55 s after power-on and then waits 3 s") && text.contains("--loops"),
+        "{text}"
+    );
+
+    // With enough loops the dry run prints the receiver's rule.
+    let out = conwrt()
+        .args(base)
+        .args(["--release-hold", "--loops", "400"])
+        .arg(image.to_str().unwrap())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("receiver      : a daemon in the stock firmware, an install path"),
+        "{text}"
+    );
+    assert!(
+        text.contains("arms 55 s after power-on, then waits 3 s for a first packet"),
+        "{text}"
+    );
+    assert!(
+        text.contains("start rule    : start this sender FIRST, then power the unit on"),
+        "{text}"
+    );
+    assert!(
+        text.contains("window cover  : 400 loops keep the stream up for"),
+        "{text}"
+    );
+
+    // A plain-generation image with this model's id is refused all the
+    // same: the daemon reads the magic before anything else.
+    let plain = dir.join("plain.bin");
+    std::fs::write(&plain, hdr0_image(0x0701_0002, "1.00(ABYD.2)C0")).unwrap();
+    let out = conwrt()
+        .args(base)
+        .args(["--release-hold", "--loops", "400"])
+        .arg(plain.to_str().unwrap())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("conwrt hdr2 build"), "{text}");
+}
+
+#[test]
+fn a_userspace_receiver_is_simulated_on_its_own_clock() {
+    // The daemon arms 55 s after power-on: 15 short loops never reach it,
+    // the report says so and the command exits non-zero.
+    let short = conwrt()
+        .args([
+            "zycast",
+            "simulate",
+            "--profile",
+            "nr7102",
+            "--allow-unverified",
+            "--loops",
+            "15",
+            "--image-size",
+            "1024",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !short.status.success(),
+        "a stream that misses the window is not a rehearsal"
+    );
+    let text = String::from_utf8_lossy(&short.stdout);
+    assert!(text.contains("\"success\": false"), "{}", text);
+    assert!(text.contains("\"covered\": false"), "{}", text);
+    assert!(text.contains("\"class\": \"userspace\""), "{}", text);
+    let err = String::from_utf8_lossy(&short.stderr);
+    assert!(err.contains("the stream ends after"), "{}", err);
+
+    let full = conwrt()
+        .args([
+            "zycast",
+            "simulate",
+            "--profile",
+            "nr7102",
+            "--allow-unverified",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let text = String::from_utf8_lossy(&full.stdout);
+    assert!(text.contains("\"success\": true"), "{}", text);
+    assert!(text.contains("\"covered\": true"), "{}", text);
+    assert!(text.contains("\"class\": \"userspace\""), "{}", text);
+}
+
+#[test]
+fn builders_refuse_a_profile_of_the_other_generation() {
+    let dir = tmpdir("generations");
+    let payload = dir.join("payload.bin");
+    std::fs::write(&payload, vec![0x55u8; 1024]).unwrap();
+
+    // The NR7102 takes HDR2: the plain builder says which one to use.
+    let out = conwrt()
+        .args([
+            "zytrx",
+            "build",
+            "--profile",
+            "nr7102",
+            "--sw-version",
+            "x",
+            payload.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("conwrt hdr2 build"), "{text}");
+
+    // An NR7101 profile is refused by the HDR2 builder, before any
+    // template is read.
+    let out = conwrt()
+        .args([
+            "hdr2",
+            "build",
+            "--profile",
+            "nr7101",
+            "--template",
+            payload.to_str().unwrap(),
+            payload.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("conwrt zytrx build"), "{text}");
 }

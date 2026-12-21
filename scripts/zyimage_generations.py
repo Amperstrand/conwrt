@@ -33,10 +33,12 @@ flash path cares about:
   character-class guess would split that one wrongly.
 
 The model id follows one rule across generations: the last four digits of the
-model name, one BCD digit per byte (NR7101 -> 0x07010001). The VALUE is
-stable; the BYTE ORDER of the field is not — the NR5101 builder stores it
-little-endian (``01 00 01 05``), the others big-endian. ``parse`` prints all
-three readings and says which one matches the rule.
+model name, one BCD digit per byte (NR7101 -> 0x07010001). The BYTE ORDER
+of the field is not stable — the NR5101 builder stores it reversed (``01 00
+01 05``), the others in digit order — and one package breaks the rule itself:
+the LTE7480-M804's carries ``07 04 08 01`` where the rule gives ``07 04 08
+00``. ``parse`` prints all three readings and says which one matches the
+rule; ``model-id`` says ``RULE BROKEN`` for that model.
 
 Nothing here executes vendor code or touches a device.
 
@@ -84,14 +86,21 @@ GENERATIONS: dict[bytes, tuple[str, int, str]] = {
 # Model ids that were READ off an artifact, with what the artifact was. The
 # rule's output for any other name is a prediction, and ``model-id`` says so.
 MEASURED: dict[str, tuple[int, str]] = {
-    "NR7101": (0x07010001, "OpenWrt zytrx.c board table (in-repo oracle copy)"),
-    "LTE3301-PLUS": (0x03030001, "OpenWrt zytrx.c board table (in-repo oracle copy)"),
-    "LTE5398-M904": (0x05030908, "OpenWrt zytrx.c board table (in-repo oracle copy)"),
-    "LTE7490-M904": (0x07040900, "OpenWrt zytrx.c board table (in-repo oracle copy)"),
+    "NR7101": (0x07010001, "OpenWrt zytrx.c board table and vendor images V1.00(ABUV.11)C0, V1.00(ABUV.8)C0"),
+    "LTE3301-PLUS": (0x03030001, "OpenWrt zytrx.c board table and vendor image V1.00(ABQU.9)C0"),
+    "LTE5398-M904": (0x05030908, "OpenWrt zytrx.c board table and vendor image V1.00(ABQV.6)C0"),
+    "LTE7490-M904": (0x07040900, "OpenWrt zytrx.c board table and vendor image 1.00(ABQY.7)C0"),
     "NR5101": (0x05010001, "vendor image V1.00(ABVC.6)C1"),
     "LTE5388-M804": (0x05030808, "vendor image 1.00(ABSQ.4)C0"),
     "NR7102": (0x07010002, "vendor image V1.00(ABYD.2)C0"),
     "NR7103": (0x07010003, "vendor image V1.00(ACCZ.1)C0"),
+}
+
+# Models whose read artifact carries a model id OTHER than the rule's value.
+# The artifact is the fact for that model; the rule stays as it is until a
+# second example shows a pattern.
+EXCEPTIONS: dict[str, tuple[int, str]] = {
+    "LTE7480-M804": (0x07040801, "vendor image V1.00(ABRA.9)C0 (md5 91e5052a8e490740e8d97bc63e7a6845)"),
 }
 
 
@@ -348,6 +357,9 @@ def main(argv: list[str]) -> int:
             line = f"{model:<16} {rule:#010x}  big-endian bytes {rule.to_bytes(4, 'big').hex(' ')}"
             if model in MEASURED and MEASURED[model][0] == rule:
                 line += f"  measured: {MEASURED[model][1]}"
+            elif model in EXCEPTIONS:
+                value, source = EXCEPTIONS[model]
+                line += f"  RULE BROKEN: the {source} carries {value:#010x} (bytes {value.to_bytes(4, 'big').hex(' ')})"
             else:
                 line += "  PREDICTION from the rule — never read off an image"
             print(line)

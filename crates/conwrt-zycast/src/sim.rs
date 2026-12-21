@@ -29,13 +29,29 @@
 //! * the receiver model recovers from packet loss and late join through
 //!   sequence rollback and loop repetition, matching the behaviour
 //!   captured on real hardware.
+//!
+//! ## Two kinds of receiver
+//!
+//! * A bootloader-level receiver (every profile without a `receiver`
+//!   block) listens from the first datagram and flashes on every boot.
+//! * A daemon in the vendor firmware (`receiver.class = "userspace"`)
+//!   arms `arms_after_s` after power-on, waits `waits_s` for a first
+//!   packet, takes one transfer and, when it parks, is deaf until a power
+//!   cycle. The simulator puts every datagram on a virtual clock — the
+//!   plan's pacing — and feeds only what falls inside that window; the
+//!   report says when the sender's loops would end before it opens.
+//!
+//! The image check at completion is the one the profile's receiver makes:
+//! both `HDR0` CRCs and the model id for the plain generation, the daemon's
+//! five gates for `HDR2` (`image_format`).
 
-use crate::profile::{Profile, image_type_from_name};
+use crate::profile::{AfterWrite, ImageFormat, Profile, ReceiverClass, image_type_from_name};
 use crate::safety::Overrides;
 use crate::transport::PacketSink;
-use crate::zycast::{FileInput, SendOptions, build_plan, execute};
+use crate::zycast::{FileInput, LOOP_GAP_MS, SendOptions, build_plan, execute};
 use conwrt_protocols::zycast_fsm::{ReceiverConfig, ReceiverStateMachine, RxEvent};
 use conwrt_protocols::zycast_wire::{HEADER_LEN, Header, ImageType};
+use conwrt_protocols::zyhdr2::{self, Hdr2Header};
 use conwrt_protocols::zytrx::{self, ZytrxHeader};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -214,6 +230,9 @@ pub enum SimEvent {
     },
     /// The flash write would have gone out of bounds.
     FlashError(String),
+    /// The datagram arrived while the receiver was not listening: before
+    /// the window of a daemon that arms late, or after it parked.
+    NotListening(&'static str),
 }
 
 /// Simulator statistics, serializable for reports.
@@ -249,6 +268,12 @@ pub struct ReceiverSim {
     /// Whether the bootloader checks the image's `HDR0` model id against
     /// this profile (conservative default: yes).
     pub strict_model_id: bool,
+    /// A daemon that arms late has taken its first datagram.
+    engaged: bool,
+    /// When that happened, in milliseconds on the sender's clock.
+    engaged_at: Option<u64>,
+    /// The receiver accepted a transfer and parks: deaf until a power cycle.
+    parked: bool,
 }
 
 impl ReceiverSim {
@@ -279,12 +304,45 @@ impl ReceiverSim {
             counters: SimStats::default(),
             completed: Vec::new(),
             strict_model_id: true,
+            engaged: false,
+            engaged_at: None,
+            parked: false,
         }
     }
 
     /// The profile driving this simulator.
     pub fn profile(&self) -> &Profile {
         &self.profile
+    }
+
+    /// Whether the receiver parked after an accepted transfer and takes
+    /// nothing more until a power cycle.
+    pub fn is_parked(&self) -> bool {
+        self.parked
+    }
+
+    /// When a late-arming receiver took its first datagram, in
+    /// milliseconds on the sender's clock.
+    pub fn engaged_at_ms(&self) -> Option<u64> {
+        self.engaged_at
+    }
+
+    /// The receiver's window on the sender's clock, in milliseconds, as
+    /// `[open, close)`: the unit was powered on when the sender started.
+    /// `open` is `None` when the arm time was not measured; `close` is
+    /// `None` when the window does not close before a first packet, and
+    /// for a bootloader-level receiver, which always listens.
+    pub fn window_ms(&self) -> (Option<u64>, Option<u64>) {
+        match self.profile.receiver.as_ref() {
+            Some(rx) => (
+                rx.arms_after_s.map(|s| s * 1000),
+                match (rx.arms_after_s, rx.waits_s) {
+                    (Some(arm), Some(waits)) => Some((arm + waits) * 1000),
+                    _ => None,
+                },
+            ),
+            None => (Some(0), None),
+        }
     }
 
     /// Access the virtual NAND.
@@ -316,8 +374,35 @@ impl ReceiverSim {
         }
     }
 
-    /// Feed one raw datagram into the receiver. Returns the event.
+    /// Feed one raw datagram into the receiver as if it arrived now.
     pub fn feed_datagram(&mut self, buf: &[u8]) -> SimEvent {
+        self.feed_datagram_at(buf, None)
+    }
+
+    /// Feed one raw datagram that left the sender `at_ms` milliseconds
+    /// after the sender started. A receiver that arms after power-on takes
+    /// datagrams only from its window on; fed without a clock, it takes
+    /// the first datagram as the start of its window.
+    pub fn feed_datagram_at(&mut self, buf: &[u8], at_ms: Option<u64>) -> SimEvent {
+        if self.parked {
+            return SimEvent::NotListening(
+                "after an accepted transfer the receiver parks until a power cycle",
+            );
+        }
+        if self.profile.receiver_class() == ReceiverClass::Userspace && !self.engaged {
+            let (open, close) = self.window_ms();
+            let in_window = match (at_ms, open) {
+                (Some(t), Some(open)) => t >= open && close.is_none_or(|c| t < c),
+                // No clock, or an arm time nobody measured: the first
+                // datagram opens the window.
+                _ => true,
+            };
+            if !in_window {
+                return SimEvent::NotListening("before the receiver's window");
+            }
+            self.engaged = true;
+            self.engaged_at = at_ms;
+        }
         self.counters.datagrams_seen += 1;
         let Ok(header) = Header::parse(buf) else {
             return SimEvent::Malformed("bad magic or short header");
@@ -350,15 +435,50 @@ impl ReceiverSim {
                 self.buffer.extend_from_slice(payload);
                 let data = std::mem::take(&mut self.buffer);
                 self.counters.bytes_reassembled += data.len() as u64;
-                match self.commit(image_type, data) {
+                let event = match self.commit(image_type, data) {
                     SimEvent::Flashed { bytes, .. } => SimEvent::Flashed { image_type, bytes },
                     SimEvent::RejectedByBootloader { reason, .. } => {
                         SimEvent::RejectedByBootloader { image_type, reason }
                     }
                     other => other,
+                };
+                // A daemon that prints PASS or FAIL and parks takes
+                // nothing more, whatever the outcome of the check was.
+                if self.profile.after_write() == AfterWrite::Parks {
+                    self.parked = true;
                 }
+                event
             }
             RxEvent::Rejected(_) => SimEvent::Rx(ev),
+        }
+    }
+
+    /// The receiver's check of a completed `ras` file, before any write.
+    /// `None` when the file passes.
+    fn check_header(&self, data: &[u8]) -> Option<String> {
+        match self.profile.image_format() {
+            // The plain generation: both `HDR0` CRCs ("RAS header checksum
+            // ... Image checking PASS!"), then the model id.
+            ImageFormat::Zytrx => match ZytrxHeader::parse(data) {
+                Ok(h) if self.strict_model_id => self
+                    .profile
+                    .model_id_in_file()
+                    .filter(|exp| *exp != h.modelid)
+                    .map(|exp| {
+                        format!(
+                            "image model id {:#010x} does not match this device's {:#010x}",
+                            h.modelid, exp
+                        )
+                    }),
+                Ok(_) => None,
+                Err(e) => Some(format!("Image checking FAILED: {}", e)),
+            },
+            // The `HDR2` generation: the five gates the stock daemon
+            // applies (magic, header CRC, image CRC to the end of the
+            // file, length, model digits).
+            ImageFormat::Hdr2 => zyhdr2::check(data, self.profile.model_id(), None)
+                .daemon_refusal()
+                .map(|f| format!("Multiboot refuses the file: {f}")),
         }
     }
 
@@ -368,26 +488,9 @@ impl ReceiverSim {
     fn commit(&mut self, image_type: ImageType, data: Vec<u8>) -> SimEvent {
         let mut rejection: Option<String> = None;
 
-        // 1. Image checking (HDR0 parse with both CRCs — mirrors
-        //    "RAS header checksum ... Image checking PASS!").
+        // 1. Image checking, as the profile's receiver makes it.
         if image_type == ImageType::Ras {
-            match ZytrxHeader::parse(&data) {
-                Ok(h) => {
-                    // 2. Model-id check.
-                    if self.strict_model_id {
-                        if let Some(exp) = self.profile.model_id() {
-                            if h.modelid != exp {
-                                rejection = Some(format!(
-                                    "image model id {:#010x} does not match \
-                                     this device's {:#010x}",
-                                    h.modelid, exp
-                                ));
-                            }
-                        }
-                    }
-                }
-                Err(e) => rejection = Some(format!("Image checking FAILED: {}", e)),
-            }
+            rejection = self.check_header(&data);
         }
 
         // 3. Signature gate (receiver accepts the transfer, then refuses
@@ -490,6 +593,11 @@ pub struct SimDriverConfig {
     pub max_datagrams: u64,
     /// RNG seed for deterministic runs.
     pub seed: u64,
+    /// End the stream after this many loops, as `send --loops N` would.
+    /// `None` streams until the datagram cap. It applies to a receiver
+    /// that arms after power-on: the report then says whether those loops
+    /// reach its window. Every other receiver runs to the cap.
+    pub fixed_loops: Option<u32>,
 }
 
 impl Default for SimDriverConfig {
@@ -499,6 +607,7 @@ impl Default for SimDriverConfig {
             late_join_after: 0,
             max_datagrams: 200_000,
             seed: 1,
+            fixed_loops: None,
         }
     }
 }
@@ -516,6 +625,41 @@ pub struct SimFileOutcome {
     pub rejection: Option<String>,
 }
 
+/// The receiver of the simulated profile, and how it related to the stream.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReceiverReport {
+    /// `bootloader` or `userspace`.
+    pub class: String,
+    /// Seconds after power-on before the receiver listens, when measured.
+    pub arms_after_s: Option<u64>,
+    /// Seconds it then waits for a first packet, when measured.
+    pub waits_s: Option<u64>,
+    /// `reboot` or `parks`.
+    pub after_write: String,
+    /// For a receiver with a measured arm time: its window against the
+    /// stream.
+    pub window: Option<WindowReport>,
+}
+
+/// The window of a receiver that arms after power-on, against the
+/// sender's stream. The unit is taken to be powered on when the sender
+/// starts.
+#[derive(Debug, Clone, Serialize)]
+pub struct WindowReport {
+    /// When the window opened, in seconds after the sender started.
+    pub opens_at_s: u64,
+    /// When it closed if no packet had arrived by then.
+    pub closes_at_s: Option<u64>,
+    /// How long the stream ran; `None` when it ran to the datagram cap.
+    pub stream_s: Option<f64>,
+    /// When the receiver took its first datagram.
+    pub engaged_at_s: Option<f64>,
+    /// Whether the receiver took a first packet.
+    pub covered: bool,
+    /// What this means for a real send.
+    pub note: String,
+}
+
 /// The full end-to-end simulation report.
 #[derive(Debug, Clone, Serialize)]
 pub struct SimReport {
@@ -531,6 +675,25 @@ pub struct SimReport {
     pub stats: SimStats,
     /// Per-file outcomes.
     pub files: Vec<SimFileOutcome>,
+    /// The receiver of the profile, and its window when it arms late.
+    pub receiver: ReceiverReport,
+}
+
+/// The sender's virtual clock: when each datagram leaves, from the plan's
+/// pacing. The unit is taken to be powered on when the sender starts.
+#[derive(Clone, Copy)]
+struct StreamClock {
+    datagrams_per_loop: u64,
+    delay_ms: u64,
+}
+
+impl StreamClock {
+    /// When datagram `n` (0-based) leaves the sender.
+    fn at_ms(&self, n: u64) -> u64 {
+        let loops = n / self.datagrams_per_loop;
+        let in_loop = n % self.datagrams_per_loop;
+        loops * (self.datagrams_per_loop * self.delay_ms + LOOP_GAP_MS) + in_loop * self.delay_ms
+    }
 }
 
 /// Sink connecting the sender loop to the simulator through a lossy
@@ -542,21 +705,31 @@ struct LossySimSink<'a> {
     cfg: SimDriverConfig,
     fed: u64,
     cancel: &'a AtomicBool,
+    /// Set for a receiver that arms after power-on: places each datagram
+    /// on the sender's clock.
+    clock: Option<StreamClock>,
+    /// The datagram at which a bounded stream ends.
+    stream_end: Option<u64>,
 }
 
 impl PacketSink for LossySimSink<'_> {
     fn send_datagram(&mut self, buf: &[u8]) -> std::io::Result<()> {
-        if self.fed >= self.cfg.max_datagrams {
+        if self.fed >= self.cfg.max_datagrams || self.stream_end.is_some_and(|e| self.fed >= e) {
             self.cancel.store(true, Ordering::Relaxed);
             return Ok(());
         }
         let dropped = self.rng.next_f64() < self.cfg.drop_rate;
-        let not_listening = self.fed < self.cfg.late_join_after;
+        // A late join counts in datagrams for a bootloader-level receiver;
+        // a daemon that arms late takes its timing from the profile.
+        let not_listening = self.clock.is_none()
+            && self.cfg.late_join_after != 0
+            && self.fed < self.cfg.late_join_after;
+        let at = self.clock.as_ref().map(|c| c.at_ms(self.fed));
         self.fed += 1;
         if !dropped && !not_listening {
-            self.sim.feed_datagram(buf);
+            self.sim.feed_datagram_at(buf, at);
         }
-        if self.sim.all_completed_flashed() {
+        if self.sim.all_completed_flashed() || self.sim.is_parked() {
             self.cancel.store(true, Ordering::Relaxed);
         }
         Ok(())
@@ -633,6 +806,32 @@ pub fn simulate_transfer_with(
             profile.model
         )));
     }
+    // A daemon that arms after power-on is placed on the sender's clock.
+    // Without a measured arm time there is no saying where its window is.
+    let (clock, stream_end) = if profile.receiver_class() == ReceiverClass::Userspace {
+        if profile
+            .receiver
+            .as_ref()
+            .and_then(|r| r.arms_after_s)
+            .is_none()
+        {
+            return Err(crate::zycast::PlanError::Bad(format!(
+                "profile '{}': the arm time of its receiver was not measured; \
+                 the simulator cannot place the receiver's window",
+                profile.model
+            )));
+        }
+        let dpl = plan.datagrams_per_loop().max(1);
+        (
+            Some(StreamClock {
+                datagrams_per_loop: dpl,
+                delay_ms: plan.packet_delay_ms.max(1),
+            }),
+            driver.fixed_loops.map(|n| dpl * n.max(1) as u64),
+        )
+    } else {
+        (None, None)
+    };
     let mut sim = ReceiverSim::new(profile, Vec::new());
     let cancel = AtomicBool::new(false);
     {
@@ -642,13 +841,56 @@ pub fn simulate_transfer_with(
             cfg: driver,
             fed: 0,
             cancel: &cancel,
+            clock,
+            stream_end,
         };
         let mut pacer = crate::zycast::NoPacer;
         // The plan's loop policy is Infinite (set above); the driver cancels
-        // via the datagram cap or on completion.
+        // via the datagram cap, a bounded stream or completion.
         execute(&plan, &mut sink, &cancel, &mut pacer)
             .map_err(|e| crate::zycast::PlanError::Bad(e.to_string()))?;
     }
+    let window = clock.as_ref().map(|c| {
+        let (open, close) = sim.window_ms();
+        let open = open.unwrap_or(0);
+        let stream_ms = stream_end.map(|end| c.at_ms(end));
+        let engaged = sim.engaged_at_ms();
+        let (covered, note) = match engaged {
+            Some(_) => (
+                true,
+                "the stream puts datagrams inside the receiver's window".to_string(),
+            ),
+            None if stream_ms.is_some_and(|s| s <= open) => {
+                let min_loops = plan.window_cover().map(|w| w.min_loops).unwrap_or(1);
+                (
+                    false,
+                    format!(
+                        "the stream ends after {} but the receiver arms at {} s: a send \
+                         with these loops is never seen. Use `--loops {min_loops}` or \
+                         more, or `--forever`",
+                        crate::zycast::seconds_text(std::time::Duration::from_millis(
+                            stream_ms.unwrap_or(0)
+                        )),
+                        open / 1000
+                    ),
+                )
+            }
+            None => (
+                false,
+                "the stream ran past the window but no datagram reached the \
+                 receiver in it"
+                    .to_string(),
+            ),
+        };
+        WindowReport {
+            opens_at_s: open / 1000,
+            closes_at_s: close.map(|c| c / 1000),
+            stream_s: stream_ms.map(|s| s as f64 / 1000.0),
+            engaged_at_s: engaged.map(|t| t as f64 / 1000.0),
+            covered,
+            note,
+        }
+    });
     Ok(SimReport {
         model: profile.model.clone(),
         grade: profile.evidence.grade.to_string(),
@@ -676,19 +918,69 @@ pub fn simulate_transfer_with(
                 rejection: f.rejection.clone(),
             })
             .collect(),
+        receiver: ReceiverReport {
+            class: profile.receiver_class().name().to_string(),
+            arms_after_s: profile.receiver.as_ref().and_then(|r| r.arms_after_s),
+            waits_s: profile.receiver.as_ref().and_then(|r| r.waits_s),
+            after_write: profile.after_write().name().to_string(),
+            window,
+        },
     })
 }
 
-/// Generate a structurally valid zytrx image for a profile (used by tests
-/// and the CLI self-test).
+/// The smallest `HDR2` header that verifies by itself, carrying the
+/// profile's identity: a build template for synthetic images.
+fn hdr2_template(profile: &Profile) -> [u8; zyhdr2::HEADER_LEN] {
+    const CHIPID_LEN: usize = zyhdr2::OFF_BOARDID - zyhdr2::OFF_CHIPID;
+    const BOARDID_LEN: usize = zyhdr2::OFF_MODELID - zyhdr2::OFF_BOARDID;
+    let mut h = [0u8; zyhdr2::HEADER_LEN];
+    h[..4].copy_from_slice(&zyhdr2::MAGIC);
+    let len = (zyhdr2::HEADER_LEN as u32).to_le_bytes();
+    h[zyhdr2::OFF_LEN_H..zyhdr2::OFF_LEN_H + 4].copy_from_slice(&len);
+    let chip = profile.zytrx.chip_id.as_deref().unwrap_or("");
+    let n = chip.len().min(CHIPID_LEN);
+    h[zyhdr2::OFF_CHIPID..zyhdr2::OFF_CHIPID + n].copy_from_slice(&chip.as_bytes()[..n]);
+    let n = profile.zytrx.board_id.len().min(BOARDID_LEN);
+    h[zyhdr2::OFF_BOARDID..zyhdr2::OFF_BOARDID + n]
+        .copy_from_slice(&profile.zytrx.board_id.as_bytes()[..n]);
+    let crc = zyhdr2::header_crc(&h).to_le_bytes();
+    h[zyhdr2::OFF_CRC32_H..zyhdr2::OFF_CRC32_H + 4].copy_from_slice(&crc);
+    h
+}
+
+/// Generate a structurally valid image in the profile's generation (used
+/// by tests and the CLI self-test): a zytrx image, or an `HDR2` image
+/// whose payload starts with an LZMA-alone header as every stock one does.
 pub fn make_test_image(profile: &Profile, size: usize, version: &str) -> Vec<u8> {
+    if profile.image_format() == ImageFormat::Hdr2 {
+        let mut payload = vec![0u8; 13 + size];
+        // The stock header bytes: properties 0x5d, dictionary 8 MiB.
+        payload[0] = 0x5d;
+        payload[1..5].copy_from_slice(&0x0080_0000u32.to_le_bytes());
+        payload[5..13].copy_from_slice(&(size as u64).to_le_bytes());
+        let body: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        payload[13..].copy_from_slice(&body);
+        let mut hdr = [0u8; zyhdr2::HEADER_LEN];
+        Hdr2Header::build_from_template(
+            &hdr2_template(profile),
+            &payload,
+            profile.model_id().unwrap_or(0),
+            version,
+            &mut hdr,
+        )
+        .expect("a self-verifying template builds");
+        let mut out = Vec::with_capacity(zyhdr2::HEADER_LEN + payload.len());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(&payload);
+        return out;
+    }
     let payload: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
     let mut hdr = [0u8; zytrx::HEADER_LEN];
     ZytrxHeader::build(
         &payload,
         &profile.zytrx.board_id,
         &profile.zytrx.chip_id.clone().unwrap_or_default(),
-        profile.model_id().unwrap_or(0),
+        profile.model_id_in_file().unwrap_or(0),
         version,
         &mut hdr,
     );
@@ -899,5 +1191,216 @@ mod tests {
             SimDriverConfig::default(),
         );
         assert!(result.is_err(), "image-type gate must refuse romd");
+    }
+
+    /// `MINIMAL` with the receiver of a stock-userspace daemon: it arms
+    /// 55 s after power-on, waits 3 s for a first packet, and parks after
+    /// an accepted transfer.
+    fn userspace_profile() -> Profile {
+        let mut p = profile();
+        p.receiver = Some(crate::profile::Receiver {
+            class: ReceiverClass::Userspace,
+            arms_after_s: Some(55),
+            waits_s: Some(3),
+            after_write: AfterWrite::Parks,
+        });
+        p
+    }
+
+    /// The first datagram of `img` as the sender would emit it.
+    fn first_datagram(img: &[u8], ty: ImageType) -> Vec<u8> {
+        let spec = FileSpec {
+            image_type: ty,
+            images: ty.bit(),
+            file_len: img.len() as u32,
+            country: *b"FF",
+            flags: 1,
+        };
+        let mut pkt = Packetizer::new(img, spec);
+        let mut buf = [0u8; MAX_DATAGRAM];
+        let n = pkt.next_into(&mut buf).expect("an image has a datagram");
+        buf[..n].to_vec()
+    }
+
+    #[test]
+    fn before_its_window_a_late_arming_daemon_hears_nothing() {
+        let p = userspace_profile();
+        let first = first_datagram(&make_test_image(&p, 4096, "1.00(TEST.0)C0"), ImageType::Ras);
+        let mut sim = ReceiverSim::new(&p, Vec::new());
+        assert!(matches!(
+            sim.feed_datagram_at(&first, Some(10_000)),
+            SimEvent::NotListening(_)
+        ));
+        assert_eq!(sim.stats().datagrams_seen, 0);
+        // Inside the window [55 s, 58 s): taken, and from then on the
+        // receiver stays in its receive loop, whatever the clock says.
+        assert!(!matches!(
+            sim.feed_datagram_at(&first, Some(56_000)),
+            SimEvent::NotListening(_)
+        ));
+        assert_eq!(sim.engaged_at_ms(), Some(56_000));
+        assert!(!matches!(
+            sim.feed_datagram_at(&first, Some(59_000)),
+            SimEvent::NotListening(_)
+        ));
+        // A receiver that saw nothing before its window closed is deaf.
+        let mut late = ReceiverSim::new(&p, Vec::new());
+        assert!(matches!(
+            late.feed_datagram_at(&first, Some(58_000)),
+            SimEvent::NotListening(_)
+        ));
+        // A bootloader-level receiver has no window at all.
+        let plain = first_datagram(
+            &make_test_image(&profile(), 4096, "1.00(TEST.0)C0"),
+            ImageType::Ras,
+        );
+        let mut boot = ReceiverSim::new(&profile(), Vec::new());
+        assert!(!matches!(
+            boot.feed_datagram_at(&plain, Some(0)),
+            SimEvent::NotListening(_)
+        ));
+    }
+
+    #[test]
+    fn after_an_accepted_transfer_a_parking_daemon_is_deaf() {
+        let p = userspace_profile();
+        let img = make_test_image(&p, 4096, "1.00(TEST.0)C0");
+        let mut sim = ReceiverSim::new(&p, Vec::new());
+        feed_direct(&mut sim, &img, ImageType::Ras);
+        assert!(sim.all_completed_flashed());
+        assert!(sim.is_parked());
+        let seen = sim.stats().datagrams_seen;
+        // One accepted transfer per power cycle: a second pass of the
+        // same stream changes nothing.
+        feed_direct(&mut sim, &img, ImageType::Ras);
+        assert_eq!(sim.stats().datagrams_seen, seen);
+        assert_eq!(sim.completed.len(), 1);
+        // The bootloader-level receiver keeps listening.
+        let plain = make_test_image(&profile(), 4096, "1.00(TEST.0)C0");
+        let mut boot = ReceiverSim::new(&profile(), Vec::new());
+        feed_direct(&mut boot, &plain, ImageType::Ras);
+        assert!(!boot.is_parked());
+    }
+
+    #[test]
+    fn a_stream_that_ends_before_the_window_is_reported_as_never_seen() {
+        let p = userspace_profile();
+        let img = make_test_image(&p, 4096, "1.00(TEST.0)C0");
+        // 15 loops of 5 datagrams at 10 ms end after about 3.5 s; the
+        // receiver arms at 55 s.
+        let report = simulate_transfer(
+            &p,
+            vec![file_input(ImageType::Ras, img)],
+            SimDriverConfig {
+                fixed_loops: Some(15),
+                ..SimDriverConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(!report.success);
+        assert!(report.files.is_empty());
+        assert_eq!(report.receiver.class, "userspace");
+        assert_eq!(report.receiver.after_write, "parks");
+        let w = report
+            .receiver
+            .window
+            .expect("a measured arm time gives a window report");
+        assert!(!w.covered);
+        assert!(w.engaged_at_s.is_none());
+        assert!((3.0..4.0).contains(&w.stream_s.unwrap()), "{}", w.note);
+        assert!(w.note.contains("--loops 233"), "{}", w.note);
+    }
+
+    #[test]
+    fn a_stream_that_reaches_the_window_flashes_and_parks() {
+        let p = userspace_profile();
+        let img = make_test_image(&p, 4096, "1.00(TEST.0)C0");
+        // Unbounded: the window at 55 s is loop 220 of a 250 ms loop, well
+        // inside the datagram cap.
+        let report = simulate_transfer(
+            &p,
+            vec![file_input(ImageType::Ras, img)],
+            SimDriverConfig::default(),
+        )
+        .unwrap();
+        assert!(report.success, "{:?}", report.files);
+        let w = report.receiver.window.unwrap();
+        assert!(w.covered);
+        let at = w.engaged_at_s.unwrap();
+        assert!((55.0..58.0).contains(&at), "engaged at {at}");
+        assert!(w.stream_s.is_none(), "an unbounded stream has no end");
+        assert_eq!(report.files.len(), 1);
+        assert!(report.files[0].flashed);
+        // The same stream, bounded to enough loops, completes as well.
+        let report = simulate_transfer(
+            &p,
+            vec![file_input(ImageType::Ras, make_test_image(&p, 4096, "x"))],
+            SimDriverConfig {
+                fixed_loops: Some(233),
+                ..SimDriverConfig::default()
+            },
+        )
+        .unwrap();
+        assert!(report.success, "{:?}", report.receiver);
+    }
+
+    #[test]
+    fn a_receiver_with_an_unmeasured_arm_time_has_no_simulation() {
+        let mut p = userspace_profile();
+        p.receiver.as_mut().unwrap().arms_after_s = None;
+        let err = simulate_transfer(
+            &p,
+            vec![file_input(ImageType::Ras, make_test_image(&p, 4096, "x"))],
+            SimDriverConfig::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("arm time"), "{err}");
+    }
+
+    #[test]
+    fn an_hdr2_profile_takes_hdr2_only() {
+        let mut p = userspace_profile();
+        p.image_format = Some(ImageFormat::Hdr2);
+        let good = make_test_image(&p, 4096, "9.99(SIM.1)conwrt");
+        assert!(matches!(
+            crate::image::classify(&good).unwrap(),
+            crate::image::ImageKind::Hdr2 { .. }
+        ));
+        let mut sim = ReceiverSim::new(&p, Vec::new());
+        feed_direct(&mut sim, &good, ImageType::Ras);
+        assert!(sim.all_completed_flashed(), "{:?}", sim.completed);
+        // A valid HDR0 image with the right model id is still refused: the
+        // daemon checks the magic before anything else.
+        let plain = make_test_image(&profile(), 4096, "1.00(TEST.0)C0");
+        let mut sim = ReceiverSim::new(&p, Vec::new());
+        feed_direct(&mut sim, &plain, ImageType::Ras);
+        assert_eq!(sim.completed.len(), 1);
+        let why = sim.completed[0].rejection.as_deref().unwrap();
+        assert!(why.contains("magic"), "{why}");
+    }
+
+    #[test]
+    fn the_nr7102_daemon_writes_kernel_only() {
+        let p = crate::registry::get("nr7102").expect("the NR7102 profile");
+        assert_eq!(p.receiver_class(), ReceiverClass::Userspace);
+        assert_eq!(p.after_write(), AfterWrite::Parks);
+        assert_eq!(p.image_format(), ImageFormat::Hdr2);
+        assert_eq!(p.ras_targets(), ["Kernel"]);
+        let img = make_test_image(p, 8192, "9.99(SIM.1)conwrt");
+        let mut sim = ReceiverSim::new(p, Vec::new());
+        feed_direct(&mut sim, &img, ImageType::Ras);
+        assert!(sim.all_completed_flashed(), "{:?}", sim.completed);
+        let kernel = p.partition("Kernel").unwrap();
+        let kernel2 = p.partition("Kernel2").unwrap();
+        assert_eq!(sim.nand().read_range(kernel.offset, 4096), &img[..4096]);
+        // The other slot keeps its erased state: a single-slot write.
+        assert!(
+            sim.nand()
+                .read_range(kernel2.offset, 4096)
+                .iter()
+                .all(|b| *b == 0xFF)
+        );
+        assert!(sim.is_parked());
     }
 }

@@ -5,8 +5,8 @@
   "profile_version": 1,
   "zytrx": {
     "board_id": "LTE7480-M804",
-    "chip_id": null,
-    "model_id": null
+    "chip_id": "MT7621A",
+    "model_id": "0x07040801"
   },
   "hardware": {
     "soc": null,
@@ -34,8 +34,9 @@
     "grade": "documented",
     "sources": [
       "https://eko.one.pl/forum/viewtopic.php?id=25161",
-      "https://github.com/openwrt/firmware-utils/blob/master/src/zycast.c"
+      "https://github.com/openwrt/firmware-utils/blob/master/src/zycast.c",
+      "https://download.zyxel.com/LTE7480-M804/firmware/LTE7480-M804_V1.00(ABRA.9)C0.zip"
     ],
-    "notes": "Subject of the Polish community's external OpenWrt port (eko.one.pl thread 25161, 'Zyxel LTE7480-M804 - zewnetrzny router LTE'). The thread documents a two-stage installation ('Instalacja odbywa sie dwuetapowo - w pierwszym kroku wgrywany obraz z initramfs w nazwie - czy to przez gui czy to wykorzystujac narzedzie...'), i.e. first flashing an initramfs-named image either via the web GUI or via the zycast tool, then sysupgrade. Hardware: outdoor Cat-16 (or Cat-12 depending on variant) router, panel antennas, small main board with soldered modem module; sold in Telenor markets. The full thread is behind an anti-bot wall that defeated automated retrieval — details above are from the indexed snippets; verify the write offsets against a serial console before sending. No zytrx entry, no partition data: simulator unavailable, no size cap."
+    "notes": "Subject of the Polish community's external OpenWrt port (eko.one.pl thread 25161, 'Zyxel LTE7480-M804 - zewnetrzny router LTE'). The thread documents a two-stage installation ('Instalacja odbywa sie dwuetapowo - w pierwszym kroku wgrywany obraz z initramfs w nazwie - czy to przez gui czy to wykorzystujac narzedzie...'), i.e. first flashing an initramfs-named image either via the web GUI or via the zycast tool, then sysupgrade. Hardware: outdoor Cat-16 (or Cat-12 depending on variant) router, panel antennas, small main board with soldered modem module; sold in Telenor markets. The full thread is behind an anti-bot wall that defeated automated retrieval — details above are from the indexed snippets; verify the write offsets against a serial console before sending. No zytrx entry, no partition data: simulator unavailable, no size cap. Vendor package read 2026-12-21 (OBSERVED; V1.00(ABRA.9)C0, 100ABRA9C0.bin, md5 91e5052a8e490740e8d97bc63e7a6845, equal to the MD5 in the release note of the same zip): the plain generation with both CRCs verified; chipid MT7621A, boardid LTE7480-M804; fw_encrypt 0; the payload is a uImage 'OpenWrt Linux-3.10.14' of 14,821,152 bytes with no block after it. Its kernel config says RALINK_MT7621, 256 MB of RAM and NAND with UBI; its root file system carries no userspace multicast receiver. The model id in the package is 07 04 08 01 (0x07040801), not the rule's 07 04 08 00: the first package that disagrees with the rule. model_id takes the package's bytes, 0x07040801 (decided 2026-12-21, when the owner left the call to the evidence): a built image carries the vendor's bytes, and the send gate compares against them instead of accepting any model with --allow-unknown-model. Which reading the receiver uses is still unknown."
   }
 }

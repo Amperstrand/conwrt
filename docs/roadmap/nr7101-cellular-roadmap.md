@@ -189,13 +189,42 @@ measured on the unit 2026-12-14..18; and the executed dataplane suite
 namespaces, each with a positive control, two mutations measured red, and since
 #1255 pinned to the rule names the role itself emits (#1254).
 
-**Not met:** the both-directions run *on the unit*. The bench has one healthy
-leg at a time — the cellular line is unentitled (N1) and the STA leg has been
-the only one carrying — so the second direction has nothing to move to
-([#1232](https://github.com/Amperstrand/conwrt/issues/1232)). The hardware-free
-execution of the same two objects is what stands in for it until a second
-steerable leg exists; it does not prove either leg has internet, which stays the
-node gate's question.
+**Not met:** the both-directions run *on the unit*
+([#1232](https://github.com/Amperstrand/conwrt/issues/1232)). Two different
+questions are bundled in that, and they are worth separating because only one of
+them is a hardware purchase:
+
+- **A fallback that carries internet.** The gate's bar is two legs that are
+  **steerable** — netifd says `up=yes` and the kernel would egress the probe
+  target out of their device — *not* two legs with internet. That distinction is
+  forced by the hardware: on a point-to-point bearer `reach` is undefined, and
+  the cellular leg is up with no first hop. With `wwan` and `wwan0` both up the
+  bar is met and the gate **runs**; it then fails in the honest place. With the
+  STA leg down the policy moves to `wwan0`, `pbr_wwan0` holds the fail-closed
+  `unreachable default`, and no client packet can leave by a link-only fallback —
+  so the half that cannot be closed in that direction is *internet*, and no
+  second leg of any kind closes it while the line is unentitled (N1). The fix is
+  a purchase, not another radio.
+- **The unit on the bench.** Measured 2026-12-21 00:35 CET: an `nmap -sn` sweep
+  of every bench segment and of the house LAN found no NR7101; the two USB NICs
+  that are up answer as a GL-MT3000 (`glinet,gl-mt3000`) and a CF-WR632AX
+  (`comfast,cf-wr632ax`); the NIC that reached the unit on 2026-12-18 is DOWN
+  with `Link detected: no`; the FT232 consoles read silence at 57600.
+  `make failover-verify` is in the Makefile and refuses to run without
+  `HOST=`; what is missing is a unit to point it at, not a target.
+
+An earlier version of this paragraph said "the bench has one healthy leg at a
+time ... so the second direction has nothing to move to", and ended "until a
+second steerable leg exists". Both were true of the gate's *previous* bar, which
+required `reach=yes` on both legs; that bar was lowered to steerable for exactly
+this reason and is pinned by
+`test_verify_gate_requires_two_legs_that_prove_an_own_path`. Read the blocker as
+**"the fallback has no internet"**, not "there is no second leg" — otherwise the
+next reader buys hardware that cannot help.
+
+The hardware-free execution of the same two objects is what stands in for the
+missing run; it does not prove either leg has internet, which stays the node
+gate's question.
 
 ---
 

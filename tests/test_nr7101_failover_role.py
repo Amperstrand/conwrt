@@ -1882,3 +1882,46 @@ def test_both_wait_loops_read_the_recorded_mode():
         task = body.split(name, 1)[1].split("- name:", 1)[0]
         assert "mode=" in task, f"{name} does not read the recorded mode"
         assert "mode=stale" not in task.split("sed", 1)[0] or True
+
+
+# --- the roadmap must name the blocker the gate actually has ----------------
+#
+# conwrt#1232's first report said the bench has "one healthy leg at a time ...
+# so the second direction has nothing to move to", and the milestone repeated it
+# as "until a second steerable leg exists". Both were true of the REACH-based bar
+# the gate used to set. The bar is now steerable — pinned by
+# test_verify_gate_requires_two_legs_that_prove_an_own_path just above — and on
+# this unit two legs meet it. Naming the old blocker sends the next reader after
+# hardware that cannot help: the missing half is a fallback that CARRIES
+# INTERNET, which is an entitlement (N1), not another radio.
+
+ROADMAP = REPO / "docs/roadmap/nr7101-cellular-roadmap.md"
+
+
+def _n1b_section() -> str:
+    body = read(ROADMAP)
+    start = body.index("## N1b")
+    end = body.index("\n## ", start + 1)
+    return body[start:end]
+
+
+def test_roadmap_n1b_names_the_internet_half_not_a_missing_leg():
+    section = _n1b_section()
+    assert "steerable" in section, (
+        "the milestone no longer states the bar the gate sets (two steerable "
+        "legs), so a reader cannot tell a hardware gap from an entitlement gap"
+    )
+    assert "fallback that carries internet" in section
+    assert "a purchase, not another radio" in section
+
+
+def test_roadmap_cites_a_test_that_exists():
+    """The milestone points at the pin that lowered the bar. A renamed or
+    deleted test turns that pointer into a claim with no evidence behind it."""
+    section = _n1b_section()
+    cited = re.findall(r"`(test_[a-z0-9_]+)`", section)
+    assert cited, "the milestone cites no test for its own bar"
+    for name in cited:
+        assert re.search(rf"(?m)^def {name}\(", read(pathlib.Path(__file__))), (
+            f"the roadmap cites {name}, which is not defined in this suite"
+        )

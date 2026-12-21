@@ -190,4 +190,27 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn the_econet_zloader_needs_both_of_its_strings() {
+        // "ZyXEL zloader" is also the prefix of the zloader-2.x banner, so
+        // the banner alone names no family of this record.
+        let db = fingerprints();
+        let mut stage = vec![0u8; 1024];
+        stage[100..113].copy_from_slice(b"ZyXEL zloader");
+        assert!(db.identify(&stage).is_none(), "{:?}", db.identify(&stage));
+        let banner = b"ZyXEL zloader v2.02";
+        let mut nbg = vec![0u8; 64];
+        nbg[10..10 + banner.len()].copy_from_slice(banner);
+        assert_eq!(db.identify(&nbg).unwrap().0.id, "zloader-2.x");
+
+        let client = b"Multiboot client version: 2.0";
+        stage[500..500 + client.len()].copy_from_slice(client);
+        let (family, hit) = db
+            .identify(&stage)
+            .expect("both strings identify the family");
+        assert_eq!(family.id, "zloader-2.0-multiboot");
+        assert_eq!(hit, "ZyXEL zloader");
+        assert!(family.multicast_receiver && !family.signature_gate);
+    }
 }

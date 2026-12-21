@@ -19,8 +19,13 @@
 //! count is accepted for lab use, but a count below three cannot deliver
 //! a complete sequence to a receiver that joined mid-stream — the plan
 //! records a warning in that case.
+//!
+//! A receiver that is a daemon in the vendor firmware arms late and
+//! listens once (see [`crate::profile::Receiver`]). For such a profile the
+//! plan refuses a stream that ends before the window opens and names the
+//! loop count that would cover it ([`SendPlan::window_cover`]).
 
-use crate::profile::Profile;
+use crate::profile::{Profile, ReceiverClass};
 use crate::safety::{Gate, Gates, Overrides, evaluate};
 use crate::transport::PacketSink;
 use conwrt_protocols::zycast_wire::{
@@ -218,6 +223,61 @@ pub fn build_plan(
         dest,
         gates: all.gates,
     })
+    .and_then(|plan| {
+        // A receiver that arms after power-on must find the stream still
+        // running: a bounded stream that ends earlier is refused here,
+        // before anyone waits a minute for a window that never sees a packet.
+        if let LoopPolicy::Fixed(n) = plan.loops {
+            if let Some(w) = plan.window_cover() {
+                if n < w.min_loops {
+                    return Err(PlanError::Bad(format!(
+                        "the stream ends after {}, but this receiver arms {} s after \
+                         power-on{}: its window would never be reached. Use `--loops {}` \
+                         or more, or `--forever`",
+                        seconds_text(w.stream.unwrap_or_default()),
+                        w.arms_after_s,
+                        w.waits_s
+                            .map(|s| format!(" and then waits {s} s for a first packet"))
+                            .unwrap_or_default(),
+                        w.min_loops
+                    )));
+                }
+            }
+        }
+        Ok(plan)
+    })
+}
+
+/// `55.2s`, `3m6.0s`: a duration for plan and gate text.
+pub fn seconds_text(d: Duration) -> String {
+    let tenths = d.as_millis() / 100;
+    if tenths >= 600 {
+        format!(
+            "{}m{}.{:01}s",
+            tenths / 600,
+            (tenths / 10) % 60,
+            tenths % 10
+        )
+    } else {
+        format!("{}.{:01}s", tenths / 10, tenths % 10)
+    }
+}
+
+/// How the sender's stream relates to the window of a receiver that arms
+/// after power-on (see [`Profile::receiver`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowCover {
+    /// Seconds after power-on at which the receiver arms.
+    pub arms_after_s: u64,
+    /// How long the receiver then waits for a first packet (`None` when
+    /// that was not measured).
+    pub waits_s: Option<u64>,
+    /// How long the stream runs under the plan; `None` for `--forever`.
+    pub stream: Option<Duration>,
+    /// The stream length that is sure to put datagrams inside the window.
+    pub needed: Duration,
+    /// The fewest loops whose stream is that long.
+    pub min_loops: u32,
 }
 
 impl SendPlan {
@@ -237,6 +297,43 @@ impl SendPlan {
     /// Rough lower bound of one loop's duration at the configured delay.
     pub fn loop_duration(&self) -> Duration {
         Duration::from_millis(self.datagrams_per_loop() * self.packet_delay_ms.max(1))
+    }
+
+    /// How long `loops` loops keep the stream running, loop gaps included.
+    pub fn stream_duration(&self, loops: u32) -> Duration {
+        let loops = loops.max(1) as u64;
+        let loop_ms = self.loop_duration().as_millis() as u64;
+        Duration::from_millis(loop_ms * loops + LOOP_GAP_MS * (loops - 1))
+    }
+
+    /// For a receiver that arms after power-on, with a measured arm time:
+    /// the window against this plan's stream. `None` for every other
+    /// profile.
+    pub fn window_cover(&self) -> Option<WindowCover> {
+        let rx = self.profile.receiver.as_ref()?;
+        if rx.class != ReceiverClass::Userspace {
+            return None;
+        }
+        let arms_after_s = rx.arms_after_s?;
+        let waits_s = rx.waits_s;
+        // The window spans [arm, arm + waits). A stream that ends at or
+        // after arm + waits has sent datagrams throughout it.
+        let needed = Duration::from_secs(arms_after_s + waits_s.unwrap_or(0));
+        let cycle = self.loop_duration() + Duration::from_millis(LOOP_GAP_MS);
+        let min_loops = (needed + Duration::from_millis(LOOP_GAP_MS))
+            .as_millis()
+            .div_ceil(cycle.as_millis().max(1));
+        let min_loops = u32::try_from(min_loops).unwrap_or(u32::MAX).max(1);
+        Some(WindowCover {
+            arms_after_s,
+            waits_s,
+            stream: match self.loops {
+                LoopPolicy::Infinite => None,
+                LoopPolicy::Fixed(n) => Some(self.stream_duration(n)),
+            },
+            needed,
+            min_loops,
+        })
     }
 
     /// The transfer-wide `images` bitmap (all file types OR-ed).
@@ -546,5 +643,75 @@ mod tests {
             ..SendOptions::default()
         };
         assert!(build_plan(&p, files, opts, &Overrides::default()).is_err());
+    }
+
+    #[test]
+    fn a_late_arming_receiver_gets_a_stream_that_reaches_its_window() {
+        use crate::profile::{AfterWrite, Receiver, ReceiverClass};
+        let mut p = Profile::from_json(crate::profile::tests::MINIMAL).unwrap();
+        p.receiver = Some(Receiver {
+            class: ReceiverClass::Userspace,
+            arms_after_s: Some(55),
+            waits_s: Some(3),
+            after_write: AfterWrite::Parks,
+        });
+        let files = || {
+            vec![FileInput {
+                image_type: ImageType::Ras,
+                image: LoadedImage {
+                    path: "<gen>".into(),
+                    data: build_zx(3000),
+                    kind: classify(&build_zx(3000)).unwrap(),
+                },
+            }]
+        };
+        // 4 datagrams a loop at 10 ms: 15 loops keep the stream up for
+        // 740 ms. The receiver arms at 55 s: the plan is refused and
+        // names what would work.
+        let err = build_plan(&p, files(), SendOptions::default(), &Overrides::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("arms 55 s after power-on and then waits 3 s")
+                && err.contains("--loops 243"),
+            "{err}"
+        );
+
+        // The smallest loop count that covers the window is accepted …
+        let opts = SendOptions {
+            loops: LoopPolicy::Fixed(243),
+            ..SendOptions::default()
+        };
+        let plan = build_plan(&p, files(), opts, &Overrides::default()).unwrap();
+        let w = plan
+            .window_cover()
+            .expect("a userspace receiver with an arm time");
+        assert_eq!(w.min_loops, 243);
+        assert_eq!(w.needed, Duration::from_secs(58));
+        assert!(w.stream.unwrap() >= w.needed);
+        // … one loop fewer is not.
+        let opts = SendOptions {
+            loops: LoopPolicy::Fixed(242),
+            ..SendOptions::default()
+        };
+        assert!(build_plan(&p, files(), opts, &Overrides::default()).is_err());
+
+        // `--forever` has no end to check.
+        let opts = SendOptions {
+            loops: LoopPolicy::Infinite,
+            ..SendOptions::default()
+        };
+        let plan = build_plan(&p, files(), opts, &Overrides::default()).unwrap();
+        assert!(plan.window_cover().unwrap().stream.is_none());
+
+        // An unmeasured arm time leaves the plan to the operator.
+        p.receiver.as_mut().unwrap().arms_after_s = None;
+        let plan = build_plan(&p, files(), SendOptions::default(), &Overrides::default()).unwrap();
+        assert!(plan.window_cover().is_none());
+
+        // The bootloader-level receiver is not subject to this.
+        let p = Profile::from_json(crate::profile::tests::MINIMAL).unwrap();
+        let plan = build_plan(&p, files(), SendOptions::default(), &Overrides::default()).unwrap();
+        assert!(plan.window_cover().is_none());
     }
 }

@@ -97,7 +97,8 @@ pub enum ZycastCommand {
         /// Device profile name
         #[arg(long)]
         profile: String,
-        /// Synthetic image size in bytes (generates a valid zytrx image)
+        /// Synthetic image size in bytes (generates a valid image in the
+        /// profile's generation)
         #[arg(long, default_value_t = 16384)]
         image_size: usize,
         /// Simulated packet loss probability
@@ -113,9 +114,16 @@ pub enum ZycastCommand {
         #[arg(long)]
         report: Option<PathBuf>,
         /// Override flags (see `send`). A simulation sends no packets, so
-        /// `--allow-unverified` is the way to rehearse a `derived` model.
+        /// `--allow-unverified` is the way to rehearse a `derived` model, and
+        /// a profile's send hold does not apply.
         #[command(flatten)]
         overrides: OverrideArgs,
+        /// End the simulated stream after N loops, as `send --loops N` would.
+        /// Default: the stream runs to the datagram cap. For a receiver that
+        /// arms after power-on the report says whether those loops reach its
+        /// window, and the command exits non-zero when they do not.
+        #[arg(long)]
+        loops: Option<u32>,
     },
     /// Passively listen on the flashing port for diagnostics (sends nothing)
     Observe {
@@ -149,6 +157,10 @@ pub struct OverrideArgs {
     /// Erase the "rom-d" partition after the transfer (destructive)
     #[arg(long, default_value_t = false)]
     pub erase_romd: bool,
+    /// Release the profile's send hold. Only for whoever holds the
+    /// authorization the hold names
+    #[arg(long, default_value_t = false)]
+    pub release_hold: bool,
 }
 
 impl OverrideArgs {
@@ -160,6 +172,7 @@ impl OverrideArgs {
             allow_unverified: self.allow_unverified,
             erase_rom: self.erase_rom,
             erase_romd: self.erase_romd,
+            release_hold: self.release_hold,
         }
     }
 }
@@ -252,6 +265,58 @@ fn print_plan_summary(plan: &conwrt_zycast::zycast::SendPlan) {
         plan.datagrams_per_loop(),
         humantime_ms(plan.loop_duration().as_millis() as u64)
     );
+    print_receiver_rules(plan);
+}
+
+/// For a receiver that is a daemon in the vendor firmware: its timing, the
+/// start rule that follows from it, and whether the plan's stream reaches
+/// its window.
+fn print_receiver_rules(plan: &conwrt_zycast::zycast::SendPlan) {
+    use conwrt_zycast::profile::{AfterWrite, ReceiverClass};
+    let Some(rx) = plan.profile.receiver.as_ref() else {
+        return;
+    };
+    if rx.class != ReceiverClass::Userspace {
+        return;
+    }
+    let waits = rx
+        .waits_s
+        .map(|w| format!(", then waits {w} s for a first packet"))
+        .unwrap_or_default();
+    let arms = rx
+        .arms_after_s
+        .map(|a| format!("arms {a} s after power-on{waits}"))
+        .unwrap_or_else(|| "arms late in boot (the time was not measured)".to_string());
+    let after = if plan.profile.after_write() == AfterWrite::Parks {
+        "accepts nothing more until a power cycle"
+    } else {
+        "listens again after a reboot"
+    };
+    println!("  receiver      : a daemon in the stock firmware, an install path and not a");
+    println!("                  rescue path; it {arms}, once per boot, and");
+    println!("                  {after} after an accepted transfer");
+    println!("  start rule    : start this sender FIRST, then power the unit on: the stream");
+    println!("                  must still be running when the window opens");
+    if let Some(w) = plan.window_cover() {
+        let loops = match plan.loops {
+            LoopPolicy::Infinite => None,
+            LoopPolicy::Fixed(n) => Some(n),
+        };
+        match (loops, w.stream) {
+            (Some(n), Some(s)) => println!(
+                "  window cover  : {n} loops keep the stream up for {}; the window \
+                 needs {} (at least {} loop(s))",
+                conwrt_zycast::zycast::seconds_text(s),
+                conwrt_zycast::zycast::seconds_text(w.needed),
+                w.min_loops
+            ),
+            _ => println!(
+                "  window cover  : an endless stream covers the window at {}; {} loop(s) would",
+                conwrt_zycast::zycast::seconds_text(w.needed),
+                w.min_loops
+            ),
+        }
+    }
 }
 
 fn humantime_ms(ms: u64) -> String {
@@ -319,6 +384,15 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
                             .join(", ")
                     );
                     println!("    write map : {:?}", p.zycast.write_map);
+                    println!(
+                        "    receiver  : {} ({} after a write), image format {}",
+                        p.receiver_class(),
+                        p.after_write(),
+                        p.image_format()
+                    );
+                    if let Some(hold) = &p.zycast.send_hold {
+                        println!("    send hold : {hold}");
+                    }
                 }
             }
             Ok(())
@@ -423,11 +497,20 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
-                println!("acknowledgement or rollback. Keep backups of both firmware");
-                println!("partitions, and keep the vendor image for this model as the");
-                println!("rollback artifact. Reboot or power the device on while this");
-                println!("sender streams; do not power-cycle it again until the");
-                println!("stream has ended and the write window (10 more minutes) is over.");
+                if plan.profile.receiver_class() == conwrt_zycast::profile::ReceiverClass::Userspace
+                {
+                    println!("acknowledgement or rollback. The receiver is a daemon in the stock");
+                    println!("firmware and listens once per boot: power-cycle the unit NOW, while");
+                    println!("this sender streams. After an accepted transfer it takes nothing");
+                    println!("more until the next power cycle. Keep a backup of both firmware");
+                    println!("partitions and the vendor image as the rollback artifact.");
+                } else {
+                    println!("acknowledgement or rollback. Keep backups of both firmware");
+                    println!("partitions, and keep the vendor image for this model as the");
+                    println!("rollback artifact. Reboot or power the device on while this");
+                    println!("sender streams; do not power-cycle it again until the");
+                    println!("stream has ended and the write window (10 more minutes) is over.");
+                }
                 if !confirm("Ready to flash? This cannot be undone.") {
                     return Err("aborted by user".into());
                 }
@@ -496,6 +579,7 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
             seed,
             report,
             overrides,
+            loops,
         } => {
             let p = load_profile(&profile)?;
             let img = sim::make_test_image(&p, image_size, "9.99(SIM.1)conwrt-recovery");
@@ -503,13 +587,19 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
                 drop_rate,
                 late_join_after,
                 seed,
+                fixed_loops: loops,
                 ..SimDriverConfig::default()
+            };
+            // No packet leaves the host: a hold on sending does not apply.
+            let ov = Overrides {
+                release_hold: true,
+                ..overrides.to_overrides()
             };
             let r = sim::simulate_transfer_with(
                 &p,
                 vec![sim::file_input(ImageType::Ras, img)],
                 cfg,
-                &overrides.to_overrides(),
+                &ov,
             )
             .map_err(|e| e.to_string())?;
             let json = serde_json::to_string_pretty(&r).map_err(|e| e.to_string())?;
@@ -520,6 +610,11 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
             println!("{}", json);
             if r.success {
                 Ok(())
+            } else if let Some(w) = r.receiver.window.as_ref().filter(|w| !w.covered) {
+                Err(format!(
+                    "simulation did not complete: {} (see report)",
+                    w.note
+                ))
             } else {
                 Err("simulation did not complete (see report)".into())
             }
