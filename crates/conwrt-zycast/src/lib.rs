@@ -8,6 +8,7 @@
 //! Multi-platform recovery framework:
 //! - [`profile`] / [`registry`] — embedded graded device profiles (`profiles/*.json`)
 //! - [`image`] — `HDR0` (zytrx), uImage, and ZyNOS bootbase classification + CRC checks
+//! - [`zip_fota`] — the NR7302 ZIP-FOTA container (central-directory parser, `HDR1` boot image)
 //! - [`safety`] — pre-send safety gates and host-side flash mutex
 //! - [`zycast`] / [`transport`] — profile-driven [`zycast::SendPlan`] and [`transport::PacketSink`]
 //! - [`sim`] — profile-driven multi-model receiver simulator with virtual NAND
@@ -23,6 +24,7 @@ pub mod sender;
 pub mod sim;
 pub mod simulator;
 pub mod transport;
+pub mod zip_fota;
 pub mod zycast;
 
 pub use conwrt_protocols::zycast_receiver::ras_model_id;

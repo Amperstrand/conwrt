@@ -7,7 +7,8 @@ The table is written by hand and kept in step with the profiles by
 must match it exactly, so editing a profile without editing its row fails the test.
 The other cells are evidence prose. What is known and unknown for each model, and the
 next step for it, is in `device-status.md`; why the vendor images differ is in
-`issues/006-image-format-generations.md`.
+`issues/006-image-format-generations.md`, and the NR7302's container in
+`issues/007-nr7302-zip-fota-hdr1.md`.
 
 Grades: **proven** > **field-tested** > **documented** > **derived** > **unverified** >
 **blocked** (`EvidenceGrade` in `crates/conwrt-zycast/src/profile.rs`). The first three
@@ -16,6 +17,13 @@ refuses. A signature gate has no override.
 
 - **signature gate**: `yes` means conwrt refuses unsigned images for the model with no
   override. Whether that is observed or inferred is in the notes.
+- **image format**: a profile takes the plain `HDR0` generation unless it says
+  otherwise; a row whose model takes another one says so in its notes (NR7102: `HDR2`;
+  NR7302: the ZIP-FOTA container). `conwrt zycast validate` refuses an image of any
+  other generation for that model. `--allow-raw` turns the refusal of a bare image of
+  another generation into a warning, as for any raw file; the ZIP-FOTA archive under
+  an `HDR0` or `HDR2` profile, and anything but the archive under the NR7302's, is
+  refused with no override.
 - **simulator**: `✔` means the profile carries flash geometry, so
   `conwrt zycast simulate` can run once the gates allow the profile at all.
 - **receiver class**: on the NR7101 the receiver is in the bootloader and listens
@@ -40,11 +48,13 @@ refuses. A signature gate has no override.
 | NR7101 | proven | zloader-1.30-multiboot | ✔ | Kernel@0x140000 + Kernel2@0x2140000 (serial-verified, dual write) | 0x1ec0000 | no | upstream (ramips/mt7621) | ✔ | baseline; Z-LOADER V1.30; bad block 0x440000 skipped on hardware; writes BOTH partitions; a bootloader-level receiver on every boot; vendor packages V1.00(ABUV.11)C0 and V1.00(ABUV.8)C0 read 2026-12-21 (plain generation, digit order) |
 | NR7102 | derived | zloader-2.0-multiboot | ✔ (receiver proven on hardware; the conwrt path is held) | Kernel@0x140000 only (stock daemon, single write; layout read off the model's `/proc/mtd`) | 0x1e00000 | no | no | ✔ | NOT an NR7101: EcoNet EN7565, vendor container "HDR2" (656-byte little-endian header, plain LZMA). The receiver is a userspace daemon in the stock firmware (`usr/sbin/zyMultiboot`) that arms 55 s after power-on, listens once for 3 s and parks after a write: an install path, not a rescue path, and the bootloader boots `Kernel` again on every reset. `conwrt hdr2 check` and `hdr2 build` cover the format; the plan refuses a stream that ends before the window; a send is held until a named row in the owner's decision log exists (`--release-hold`); flags must be 0x00 |
 | NR7103 | blocked | unknown | ✖ (receiver decoded; nothing ever accepted) | unknown | unknown | no | no | ✖ | MT6890, Airoha boot ROM — not the NR7101 chain. Vendor package encrypted (`fw_encrypt` 1). The stock userspace daemon `sbin/zyMultiboot` checks the magic, the model id and both CRCs, has NO signature check, and refuses encrypted images, including the vendor's own package. Owner-gated |
-| NR7302 | field-tested | unknown-multiboot | ✔ (field procedure) | unknown | unknown | no | no | ✖ | xpla guide: `zycast -t 20 -f`, 1–2 h, isolated switch; the guide says most findings also apply to NR7301/NR7303; no serial capture, no geometry; the model id has never been read off an image |
+| NR7302 | field-tested | sdx65-fota-zip | ✔ (field procedure) | unknown | unknown | no | no | ✖ | xpla guide: `zycast -t 20 -f`, 1–2 h, isolated switch; the repository's root README says most of its findings could also be applied to NR7301/NR7303; no serial capture, no geometry; the model id has never been read off an image. Image format read off the field tooling on 2026-12-21 (REPORTED, not measured on an image): a ZIP-FOTA container, a ZIP archive of FOTA partitions around a `sdxlemur-boot.img` with an HDR1 header; the tooling deflates, so an image it builds gets a structural check only and needs `--allow-unknown-model` (`issues/007-nr7302-zip-fota-hdr1.md`). The family is identified by that image format, not by bootloader strings, and a second account in the repository says its unit never entered the window |
 | WSM20 | unverified | zloader-2.x | ? | unknown (DTS layout only) | 0x2800000 | no | upstream (ramips/mt7621) | ✔ | Multy M1; no zycast evidence at all; DTS ≠ bootloader map; the family record lists no multicast receiver |
 
-NR7301 and NR7303 are named by the NR7302 guide as behaving like it; they have no
-profile and no measured model id.
+The NR7302 repository's root README says most of its findings could also be applied to the
+NR7301 and NR7303; they have no profile and no measured model id. The field tooling keeps the OEM boot image's
+header and rewrites only its two CRCs, so it carries no model identity of its own
+that could be read for either of them.
 
 ## Bootloader families (`crates/conwrt-zycast/profiles/fingerprints.json`)
 
@@ -58,6 +68,7 @@ records by the same test.
 | zloader-2.0-multiboot | ✔ | no (its boot check has an RSA step that runs only when a hardware strap bit is set; nothing of it was seen on a console) | "ZyXEL zloader" and "Multiboot client version: 2.0" — both must occur, and they sit inside the LZMA-alone stages of the `ECNT` partition, so `analyze bootloader` matches them after decompressing | NR7102 Bootloader partition, statically decoded (`re-findings.md`, section 7); no serial capture; **serial-gated (`ATMB`)** |
 | zloader-2.x | ✖ (none found so far) | no (nothing to verify) | "ZyXEL zloader v2.02" | NBG6716 patchwork; investigate before use |
 | atf-bl2-fip | ✖ | no (no receiver) | "BL2", "FIP", "u-boot-env" — all three must occur; they are three bytes each and match compressed data by chance | EX5700-Telenor DTS |
+| sdx65-fota-zip | ✔ (one field success; a second account in the repository never entered the window) | no (a user-built modified image flashed in the field; REPORTED) | "fotaconfig.xml", "sdxlemur-boot.img" — both must occur, as member names of the image the tooling builds ("HDR1" itself occurs only when the boot image is stored, and the tooling deflates it); they are markers of the accepted image, not bootloader strings, so this row identifies a family by its image format | NR7302 field tooling (`rebuild_firmware.sh`) and the xpla field report; no bootloader dump, no serial capture (`issues/007-nr7302-zip-fota-hdr1.md`) |
 
 The listen-arming of a receiver (auto at every boot vs serial-menu-gated) is
 carried in the evidence column — it is the serial-free gate, not a family
@@ -84,6 +95,7 @@ NR7102's row names the bootloader that boots the result, not the receiver that w
 - https://forum.openwrt.org/t/method-to-flash-any-nr7101/168033 (NR7101 flash method + serial logs)
 - https://forum.openwrt.org/t/openwrt-support-for-zyxel-lte5398-m904/140157 (LTE5398 hardware + install)
 - https://github.com/davidohne/Zyxel_NR7302 (NR7302 zycasting guide by Chris/xpla@lteforum.at)
+- https://github.com/davidohne/Zyxel_NR7302/blob/main/firmware/rebuild_firmware.sh (NR7302 image format: the ZIP-FOTA container and its HDR1 boot image)
 - https://eko.one.pl/forum/viewtopic.php?id=25161 (LTE7480-M804 external OpenWrt port)
 - https://forum.openwrt.org/t/adding-openwrt-support-for-zyxel-ex5601-t0/155914/113 (DX5401-B1 signature rejection)
 - https://gist.github.com/theodric/c8f280ead3b5ae1b4b1d6c4cf2d9420e (NR7103 ISP-lock reports)

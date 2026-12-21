@@ -102,7 +102,10 @@ the new image.
 3. Build/obtain a `HDR0` image for the exact model
    (`conwrt zytrx build --profile <model>`), verify
    (`conwrt zycast validate --profile <model> <image>`), rehearse
-   (`conwrt zycast simulate --profile <model>`).
+   (`conwrt zycast simulate --profile <model>`). The NR7102 takes an `HDR2`
+   image instead (`conwrt hdr2 build`); the NR7302 takes a ZIP-FOTA archive
+   that conwrt reads and checks but does not build
+   (`docs/zycast/issues/007-nr7302-zip-fota-hdr1.md`).
 4. Isolated L2 network (switch, no other hosts), host static IP (the
    NR7302 guide uses 192.168.1.4/24).
 5. Start the sender, *then* power the device:

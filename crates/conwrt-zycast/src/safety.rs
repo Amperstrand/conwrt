@@ -16,7 +16,7 @@
 //! | signature         | the device's bootloader verifies signatures (unsigned = dead end) |
 //! | image-type        | the requested image type is not accepted by this profile   |
 //! | bootbase          | a bootloader image is requested (needs `allow_bootbase` on profile AND CLI) |
-//! | image-header      | the image is not a fully valid image of the generation the receiver takes (unless raw allowed) |
+//! | image-header      | the image is not a fully valid image of the generation the receiver takes (unless raw allowed); for the NR7302's ZIP-FOTA generation the archive only, a compressed boot image warning |
 //! | model-id          | the image's model id does not match the profile (or is unknown) |
 //! | size              | the image does not fit the bootloader's write targets        |
 //! | erase-flags       | destructive post-transfer flags were requested              |
@@ -35,6 +35,7 @@
 
 use crate::image::{ImageKind, LoadedImage};
 use crate::profile::{AfterWrite, ImageFormat, ModelIdOrder, Profile, ReceiverClass};
+use crate::zip_fota::{BootGeneration, BootImageStatus, ZipFota};
 use conwrt_protocols::zycast_wire::ImageType;
 use std::fmt;
 use std::fs::File;
@@ -44,7 +45,9 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 /// Per-send options carrying the explicit user overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Overrides {
-    /// `--allow-raw`: accept images without a parseable `HDR0` header.
+    /// `--allow-raw`: accept an image that is not a fully valid image of
+    /// the profile's generation (as a warning). Under a `zip_fota`
+    /// profile it does not apply: there only the archive can be sent.
     pub allow_raw: bool,
     /// `--allow-unknown-model`: the profile has no model id but the image
     /// was checked by other means.
@@ -161,6 +164,73 @@ fn generation_mismatch(ov: &Overrides, image: &str, profile: &Profile) -> GateSt
             "{what}. Build it with {} instead",
             profile.image_format().builder()
         ))
+    }
+}
+
+/// The image-header outcome for a bare image offered to a ZIP-FOTA model.
+/// Fatal with no override: unlike the `HDR0`/`HDR2` pair, nothing has been
+/// observed of what the NR7302 receiver does with a file that is not its
+/// archive, so there is no "the receiver refuses it" to lean on.
+fn not_the_fota_container(image: &str, profile: &Profile) -> GateStatus {
+    GateStatus::Fail(format!(
+        "{image}, but {} takes {}: the archive, not a bare image. Build it with {}.",
+        profile.model,
+        profile.image_format().description(),
+        profile.image_format().builder()
+    ))
+}
+
+/// The image-header outcome for a ZIP-FOTA container offered to a model of
+/// another generation. Fatal with no override, like the bare image under a
+/// ZIP-FOTA model: an archive carries no header those receivers check.
+fn fota_container_under_other(wants: ImageFormat, bytes: usize, profile: &Profile) -> GateStatus {
+    GateStatus::Fail(format!(
+        "the image is an NR7302 ZIP-FOTA container ({bytes} bytes), but {} takes {}: \
+         an archive carries no header that receiver checks",
+        profile.model,
+        wants.description()
+    ))
+}
+
+/// The image-header outcome for a ZIP-FOTA container under a ZIP-FOTA
+/// profile, by how deeply its boot image could be verified.
+fn zip_fota_status(f: &ZipFota) -> GateStatus {
+    match &f.boot_image {
+        BootImageStatus::Verified(boot) => match boot.generation {
+            BootGeneration::Hdr1 => {
+                let manifest = match f.manifest_ok {
+                    Some(true) => "every <image> name in the manifest is a member",
+                    // PINNED, not endorsed. A manifest that names members
+                    // the archive does not hold is reported here and
+                    // nothing refuses the image for it: what the bootloader
+                    // does with such a name is not known, and the handoff
+                    // passed the image. Tracked in #1307;
+                    // the pin of this outcome is in the tests below.
+                    Some(false) => "MANIFEST NAMES MEMBERS THE ARCHIVE DOES NOT HOLD",
+                    None => "manifest not deep-checked (compressed, or its member CRC failed)",
+                };
+                GateStatus::Pass(format!(
+                    "NR7302 ZIP-FOTA container: {} members, boot image HDR1 header \
+                     verified (both CRCs), {manifest}",
+                    f.members.len()
+                ))
+            }
+            other => GateStatus::Fail(format!(
+                "ZIP-FOTA container: the boot image is {other}, but the NR7302 recipe \
+                 pins HDR1 — not an image the field tooling builds"
+            )),
+        },
+        BootImageStatus::Corrupt => GateStatus::Fail(
+            "ZIP-FOTA container: the stored sdxlemur-boot.img failed its ZIP CRC or \
+             its header verification"
+                .into(),
+        ),
+        BootImageStatus::Compressed => GateStatus::Warn(
+            "ZIP-FOTA container: sdxlemur-boot.img is compressed, so its HDR1 header \
+             could not be verified (structural check only — decompress it manually \
+             if you want certainty)"
+                .into(),
+        ),
     }
 }
 
@@ -317,6 +387,27 @@ pub fn evaluate(
             ImageKind::Hdr2 { .. } if wants == ImageFormat::Zytrx => {
                 generation_mismatch(ov, "a valid HDR2 image", profile)
             }
+            // The NR7302 takes its archive and nothing else: a bare image
+            // of any generation is refused with no override.
+            ImageKind::Zytrx { .. } if wants == ImageFormat::ZipFota => {
+                not_the_fota_container("a valid plain-generation (HDR0) image", profile)
+            }
+            ImageKind::Hdr2 { .. } if wants == ImageFormat::ZipFota => {
+                not_the_fota_container("a valid HDR2 image", profile)
+            }
+            ImageKind::Hdr1 { .. } if wants == ImageFormat::ZipFota => not_the_fota_container(
+                "a valid HDR1 image (the boot image without its archive)",
+                profile,
+            ),
+            ImageKind::ZipFota(_) if wants != ImageFormat::ZipFota => {
+                fota_container_under_other(wants, img.data.len(), profile)
+            }
+            // A bare HDR1 image under an HDR0/HDR2 profile: the other
+            // generation, on the same terms as HDR0 and HDR2 are to each
+            // other. The model-id gate below still compares the image's
+            // model id, which it could not do for an unknown format.
+            ImageKind::Hdr1 { .. } => generation_mismatch(ov, "a valid HDR1 image", profile),
+            ImageKind::ZipFota(f) => zip_fota_status(f),
             ImageKind::Zytrx { .. } => GateStatus::Pass(format!(
                 "valid HDR0 image ({} bytes, both CRCs verified)",
                 img.data.len()
@@ -326,14 +417,28 @@ pub fn evaluate(
                  this receiver takes",
                 img.data.len()
             )),
-            ImageKind::UImage { .. } if ov.allow_raw => GateStatus::Warn(
-                "raw uImage accepted via --allow-raw (no zytrx header: the \
-                 receiver cannot verify it, and neither can we)"
-                    .into(),
-            ),
             ImageKind::ZyNosBootbase { .. } => GateStatus::Fail(
                 "ZyNOS bootbase blob: this is a BOOTLOADER image, not firmware; \
                  zycast must not carry it"
+                    .into(),
+            ),
+            // Under a ZIP-FOTA profile the overrides do not reach a file
+            // that is not the archive: nothing is known of what that
+            // receiver does with one. This arm stands above both
+            // --allow-raw arms on purpose — a bare uImage is such a file.
+            _ if wants == ImageFormat::ZipFota => GateStatus::Fail(format!(
+                "{} offered to {}, which takes {}: only the archive can be sent under \
+                 this profile, and --allow-raw does not apply",
+                match &img.kind {
+                    ImageKind::UImage { .. } => "a bare uImage",
+                    _ => "a file of unknown format",
+                },
+                profile.model,
+                wants.description()
+            )),
+            ImageKind::UImage { .. } if ov.allow_raw => GateStatus::Warn(
+                "raw uImage accepted via --allow-raw (no zytrx header: the \
+                 receiver cannot verify it, and neither can we)"
                     .into(),
             ),
             other if ov.allow_raw => GateStatus::Warn(format!(
@@ -823,6 +928,285 @@ mod tests {
             gate(&g4, "image-header").status,
             GateStatus::Pass(_)
         ));
+    }
+
+    // ---- the NR7302's ZIP-FOTA generation --------------------------------
+
+    fn zip_fota_profile() -> Profile {
+        let mut p = profile();
+        p.image_format = Some(ImageFormat::ZipFota);
+        p
+    }
+
+    fn loaded(path: &str, data: Vec<u8>) -> LoadedImage {
+        LoadedImage {
+            path: path.into(),
+            kind: crate::image::classify(&data).unwrap(),
+            data,
+        }
+    }
+
+    /// A ZIP-FOTA container with stored members, built to the field
+    /// recipe; its boot image carries `model_id`.
+    fn zip_fota_image(model_id: u32, size: usize) -> LoadedImage {
+        loaded(
+            "<zip-fota>",
+            crate::zip_fota::synthetic(crate::zip_fota::BootIdentity::nr7302(model_id, "v"), size),
+        )
+    }
+
+    /// A bare HDR1 image carrying `model_id`.
+    fn hdr1_image(model_id: u32, size: usize) -> LoadedImage {
+        loaded(
+            "<hdr1>",
+            crate::zip_fota::synthetic_boot_image(
+                crate::zip_fota::BootIdentity::nr7302(model_id, "v"),
+                size,
+            ),
+        )
+    }
+
+    fn every_override() -> Overrides {
+        Overrides {
+            allow_raw: true,
+            allow_unknown_model: true,
+            ..Overrides::default()
+        }
+    }
+
+    #[test]
+    fn zip_fota_container_passes_under_a_zip_fota_profile() {
+        let p = zip_fota_profile();
+        let img = zip_fota_image(0x0102_0304, 4096);
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
+        assert!(g.ok(), "{}", g);
+        let h = gate(&g, "image-header").to_string();
+        assert!(
+            h.contains("6 members")
+                && h.contains("HDR1 header verified (both CRCs)")
+                && h.contains("every <image> name in the manifest is a member"),
+            "{h}"
+        );
+        // the model id is the nested boot image's
+        assert!(matches!(gate(&g, "model-id").status, GateStatus::Pass(_)));
+    }
+
+    #[test]
+    fn zip_fota_profile_refuses_every_bare_image_with_no_override() {
+        // The NR7302 takes its archive and nothing else. Right model id or
+        // not, --allow-raw does not carry a bare image under this profile.
+        let p = zip_fota_profile();
+        let bare = [
+            ("HDR0", zytrx_image(0x0102_0304, "TEST-1", 4096)),
+            ("HDR2", hdr2_image(0x0102_0304, 4096)),
+            ("HDR1", hdr1_image(0x0102_0304, 4096)),
+        ];
+        for (name, img) in bare {
+            let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
+            let first = g.first_failure().unwrap();
+            assert_eq!(first.name, "image-header", "{name}");
+            assert!(
+                first.to_string().contains("rebuild_firmware.sh"),
+                "{name}: {first}"
+            );
+            let g2 = evaluate(&p, ImageType::Ras, Some(&img), &every_override());
+            assert!(
+                !g2.ok(),
+                "{name}: the overrides must not carry a bare image: {g2}"
+            );
+            assert_eq!(g2.first_failure().unwrap().name, "image-header", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_the_archive_is_refused_under_a_zip_fota_profile() {
+        // Raw bytes, a bare uImage, a ZIP that is not an NR7302 image.
+        let p = zip_fota_profile();
+        let raw = LoadedImage {
+            path: "<raw>".into(),
+            data: vec![0xA5; 2048],
+            kind: ImageKind::Raw,
+        };
+        let plain_zip = loaded("<zip>", crate::zip_fota::plain_zip());
+        assert!(matches!(plain_zip.kind, ImageKind::Raw));
+        for img in [raw, plain_zip] {
+            let g = evaluate(&p, ImageType::Ras, Some(&img), &every_override());
+            assert!(!g.ok(), "{}", g);
+            assert_eq!(g.first_failure().unwrap().name, "image-header");
+        }
+    }
+
+    #[test]
+    fn a_bare_uimage_stays_refused_under_a_zip_fota_profile_with_the_overrides() {
+        // --allow-raw carries a bare uImage under every other profile. Under
+        // a ZIP-FOTA profile it must not: the archive-only refusal stands
+        // above the override, so the model-id gate (which lets an image
+        // without an id through --allow-unknown-model) is never reached.
+        let p = zip_fota_profile();
+        let mut bytes = vec![0x27, 0x05, 0x19, 0x56];
+        bytes.extend_from_slice(&[0u8; 60]);
+        let img = loaded("<uimage>", bytes);
+        assert!(matches!(img.kind, ImageKind::UImage { .. }));
+        for ov in [Overrides::default(), every_override()] {
+            let g = evaluate(&p, ImageType::Ras, Some(&img), &ov);
+            assert!(!g.ok(), "{ov:?}: {g}");
+            let first = g.first_failure().unwrap();
+            assert_eq!(first.name, "image-header", "{ov:?}");
+            let text = first.to_string();
+            assert!(
+                text.contains("a bare uImage") && text.contains("--allow-raw does not apply"),
+                "{ov:?}: {text}"
+            );
+        }
+        // the override still carries the same file under an HDR0 profile
+        let g = evaluate(&profile(), ImageType::Ras, Some(&img), &every_override());
+        assert!(
+            matches!(gate(&g, "image-header").status, GateStatus::Warn(_)),
+            "{g}"
+        );
+    }
+
+    #[test]
+    fn zip_fota_container_is_refused_by_profiles_of_the_other_generations() {
+        let img = zip_fota_image(0x0102_0304, 4096);
+        let others = [("HDR0", profile()), ("HDR2", userspace(ImageFormat::Hdr2))];
+        for (name, p) in others {
+            let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
+            let first = g.first_failure().unwrap();
+            assert_eq!(first.name, "image-header", "{name}");
+            assert!(first.to_string().contains("ZIP-FOTA container"), "{first}");
+            // unlike an HDR0/HDR2 swap, --allow-raw does not downgrade it
+            let g2 = evaluate(&p, ImageType::Ras, Some(&img), &every_override());
+            assert!(!g2.ok(), "{name}: {g2}");
+            assert_eq!(g2.first_failure().unwrap().name, "image-header", "{name}");
+        }
+    }
+
+    #[test]
+    fn a_boot_image_of_the_wrong_generation_is_fatal_by_name() {
+        let p = zip_fota_profile();
+        // an HDR0 image, CRCs valid, as the archive's boot member
+        let data = crate::zip_fota::container_with(
+            &zytrx_image(0x0102_0304, "TEST-1", 64).data,
+            b"<fota/>",
+        );
+        let img = loaded("<zip-fota>", data);
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
+        let first = g.first_failure().unwrap();
+        assert_eq!(first.name, "image-header");
+        assert!(first.to_string().contains("boot image is HDR0"), "{first}");
+        // … a stored boot image whose header no longer verifies (the ZIP
+        // CRC of the member matches: it was computed over damaged bytes) …
+        let id = crate::zip_fota::BootIdentity::nr7302(0x0102_0304, "v");
+        let mut damaged = crate::zip_fota::synthetic_boot_image(id, 64);
+        damaged[381] ^= 0xFF;
+        let img = loaded(
+            "<zip-fota>",
+            crate::zip_fota::container_with(&damaged, b"<fota/>"),
+        );
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &every_override());
+        let first = g.first_failure().unwrap();
+        assert_eq!(first.name, "image-header");
+        assert!(first.to_string().contains("failed its ZIP CRC"), "{first}");
+        // … and one whose bytes were altered behind the archive's CRC.
+        let boot = crate::zip_fota::synthetic_boot_image(id, 64);
+        let mut data = crate::zip_fota::container_with(&boot, b"<fota/>");
+        let at = data
+            .windows(boot.len())
+            .position(|w| w == boot.as_slice())
+            .expect("boot image embedded verbatim");
+        data[at + 381] ^= 0xFF;
+        let img = loaded("<zip-fota>", data);
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &every_override());
+        let first = g.first_failure().unwrap();
+        assert_eq!(first.name, "image-header");
+        assert!(first.to_string().contains("failed its ZIP CRC"), "{first}");
+    }
+
+    #[test]
+    fn a_deflated_container_is_a_structural_check_only() {
+        // The field tooling deflates, so this is the path a real image
+        // takes: the header gate can only warn, and no model id is read.
+        // Under the real profile (no model id of its own) the send needs
+        // --allow-unknown-model, as for any image whose id is unknown.
+        let p = crate::registry::get("nr7302").expect("the NR7302 profile");
+        assert_eq!(p.image_format(), ImageFormat::ZipFota);
+        assert!(p.model_id().is_none());
+        let img = loaded(
+            "<zip-fota>",
+            crate::zip_fota::synthetic_deflated(
+                crate::zip_fota::BootIdentity::nr7302(0x0703_0002, "1.00(ACHA.4)b5"),
+                4096,
+            ),
+        );
+        let g = evaluate(p, ImageType::Ras, Some(&img), &Overrides::default());
+        assert!(!g.ok(), "{}", g);
+        assert_eq!(g.first_failure().unwrap().name, "model-id");
+        let ov = Overrides {
+            allow_unknown_model: true,
+            ..Overrides::default()
+        };
+        let g2 = evaluate(p, ImageType::Ras, Some(&img), &ov);
+        assert!(g2.ok(), "{}", g2);
+        let h = gate(&g2, "image-header").to_string();
+        assert!(
+            h.contains("compressed") && h.contains("structural check only"),
+            "{h}"
+        );
+    }
+
+    // PINNED, not endorsed. The handoff passed a container whose manifest
+    // names members the archive does not hold, and no test covered it.
+    // What the bootloader does with such a name is not known, so the port
+    // keeps the outcome and names it instead of deciding it: tracked in
+    // #1307. When that issue is resolved, this test
+    // is the one to flip.
+    #[test]
+    fn a_manifest_naming_missing_members_still_passes_the_header_gate() {
+        let p = zip_fota_profile();
+        let data = crate::zip_fota::container_with(
+            &crate::zip_fota::synthetic_boot_image(
+                crate::zip_fota::BootIdentity::nr7302(0x0102_0304, "v"),
+                64,
+            ),
+            b"<fota><partition><image>missing.ubi</image></partition></fota>",
+        );
+        let img = loaded("<zip-fota>", data);
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
+        assert!(g.ok(), "{}", g);
+        let h = gate(&g, "image-header").to_string();
+        assert!(
+            h.contains("MANIFEST NAMES MEMBERS THE ARCHIVE DOES NOT HOLD"),
+            "{h}"
+        );
+    }
+
+    #[test]
+    fn a_bare_hdr1_image_is_a_generation_mismatch_not_an_unknown_format() {
+        // Under an HDR0 profile a bare HDR1 image meets the rule HDR2
+        // meets: fatal, a warning under --allow-raw. Its model id is
+        // compared either way, so another model's HDR1 image stays fatal
+        // whatever the overrides — as `Raw`, the handoff's class for it,
+        // both overrides together would have carried it.
+        let p = profile();
+        let img = hdr1_image(0x0102_0304, 4096);
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
+        let first = g.first_failure().unwrap();
+        assert_eq!(first.name, "image-header");
+        assert!(first.to_string().contains("conwrt zytrx build"), "{first}");
+        let g2 = evaluate(&p, ImageType::Ras, Some(&img), &every_override());
+        assert!(g2.ok(), "{}", g2);
+        assert!(matches!(
+            gate(&g2, "image-header").status,
+            GateStatus::Warn(_)
+        ));
+
+        let other = hdr1_image(0x0703_0002, 4096);
+        let g3 = evaluate(&p, ImageType::Ras, Some(&other), &Overrides::default());
+        assert_eq!(g3.first_failure().unwrap().name, "image-header");
+        let g4 = evaluate(&p, ImageType::Ras, Some(&other), &every_override());
+        assert!(!g4.ok(), "{}", g4);
+        assert_eq!(g4.first_failure().unwrap().name, "model-id");
     }
 
     #[test]

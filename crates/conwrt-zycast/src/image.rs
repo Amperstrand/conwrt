@@ -10,11 +10,24 @@
 //! The EcoNet models (NR7102) use the `HDR2` generation: same fields,
 //! little endian, 656-byte header. Its receivers check the same two CRCs
 //! over the same ranges, so it is validated here the same way.
+//!
+//! The NR7302 (Qualcomm SDX65) takes a ZIP-FOTA container — a ZIP archive
+//! of FOTA partitions — whose boot image carries an `HDR1` header: the
+//! 380-byte `HDR0` layout with little-endian integers. Both are read here
+//! ([`crate::zip_fota`]). What the NR7302 receiver checks is not known, so
+//! both CRCs are verified on the host against the field tooling's recipe.
+//!
+//! A buffer that starts like a known container and does not validate is an
+//! error, never [`ImageKind::Raw`]: a damaged image must not be sent as an
+//! unknown one.
 
+use conwrt_protocols::zyhdr1::{self, Hdr1Error, Hdr1Header};
 use conwrt_protocols::zyhdr2::{self, Hdr2Error, Hdr2Header};
 use conwrt_protocols::zytrx::{self, ZytrxError, ZytrxHeader};
 use std::fmt;
 use std::path::Path;
+
+use crate::zip_fota::{self, ZipFota, ZipFotaError};
 
 /// What kind of image was detected in a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +64,26 @@ pub enum ImageKind {
         /// stock image does.
         payload_is_lzma: bool,
     },
+    /// A bare `HDR1` image — the header of the boot image inside the
+    /// NR7302's ZIP-FOTA container, met without the archive; the header
+    /// parsed and both CRCs matched. The format of its payload is not
+    /// known, so nothing is claimed about it.
+    Hdr1 {
+        /// Board ID string from the header (e.g. `"NR7302"`).
+        board_id: String,
+        /// Chip ID string (e.g. `"SDX65"`).
+        chip_id: String,
+        /// Vendor model id (4 BCD digits).
+        model_id: u32,
+        /// Vendor version string (e.g. `"1.00(ACHA.4)b5"`).
+        version: String,
+        /// Payload length: everything after the 380-byte header.
+        payload_len: u64,
+    },
+    /// An NR7302 ZIP-FOTA container: a ZIP archive with the boot image and
+    /// the manifest members present. How deeply the boot image was verified
+    /// is inside ([`crate::zip_fota::BootImageStatus`]).
+    ZipFota(Box<ZipFota>),
     /// A bare uImage (no zytrx wrapper) — needs an explicit raw override
     /// to be sent.
     UImage {
@@ -90,6 +123,11 @@ pub enum ImageError {
     /// The image starts like an `HDR2` image but does not validate; details
     /// inside (a partition dump with padding after `len_t` lands here).
     Hdr2(Hdr2Error),
+    /// The image starts like an `HDR1` image but does not validate.
+    Hdr1(Hdr1Error),
+    /// The image starts like a ZIP archive but its directory does not
+    /// parse (truncated, or a broken end-of-central-directory record).
+    ZipFota(ZipFotaError),
     /// The image is empty.
     Empty,
 }
@@ -100,6 +138,8 @@ impl fmt::Display for ImageError {
             Self::Io(e) => write!(f, "I/O error: {}", e),
             Self::Zytrx(e) => write!(f, "zytrx image invalid: {}", e),
             Self::Hdr2(e) => write!(f, "hdr2 image invalid: {}", e),
+            Self::Hdr1(e) => write!(f, "hdr1 image invalid: {}", e),
+            Self::ZipFota(e) => write!(f, "ZIP-FOTA container unreadable: {}", e),
             Self::Empty => write!(f, "image is empty"),
         }
     }
@@ -129,7 +169,7 @@ fn try_bootbase(data: &[u8]) -> Option<(String, String)> {
     ))
 }
 
-/// Load a file, classify it and (for zytrx and `HDR2`) verify every CRC.
+/// Load a file, classify it and verify every CRC the container carries.
 pub fn load(path: &Path) -> Result<LoadedImage, ImageError> {
     let data = std::fs::read(path).map_err(ImageError::Io)?;
     if data.is_empty() {
@@ -143,7 +183,8 @@ pub fn load(path: &Path) -> Result<LoadedImage, ImageError> {
     })
 }
 
-/// Classify a buffer: zytrx or `HDR2` (fully verified), uImage, bootbase, raw.
+/// Classify a buffer: `HDR0` (zytrx), `HDR2`, `HDR1` or a ZIP-FOTA
+/// container (fully verified), uImage, bootbase, raw.
 pub fn classify(data: &[u8]) -> Result<ImageKind, ImageError> {
     if zytrx::is_zytrx(data) {
         let h = ZytrxHeader::parse(data).map_err(ImageError::Zytrx)?;
@@ -169,6 +210,30 @@ pub fn classify(data: &[u8]) -> Result<ImageKind, ImageError> {
             payload_is_lzma: zyhdr2::lzma_header(payload).is_some(),
         });
     }
+    if zyhdr1::is_hdr1(data) {
+        let h = Hdr1Header::parse(data).map_err(ImageError::Hdr1)?;
+        let payload = &data[zyhdr1::HEADER_LEN..];
+        return Ok(ImageKind::Hdr1 {
+            board_id: h.boardid.unwrap_or_default().to_string(),
+            chip_id: h.chipid.unwrap_or_default().to_string(),
+            model_id: h.modelid,
+            version: h.sw_version_int.unwrap_or_default().to_string(),
+            payload_len: payload.len() as u64,
+        });
+    }
+    if zip_fota::is_zip(data) {
+        return match zip_fota::parse(data) {
+            Ok(f) => Ok(ImageKind::ZipFota(Box::new(f))),
+            // A directory that does not parse, or a stored member that
+            // fails its CRC-32, is a damaged file, not an unknown one.
+            Err(e @ (ZipFotaError::BadZip(_) | ZipFotaError::CorruptMember(_))) => {
+                Err(ImageError::ZipFota(e))
+            }
+            // A ZIP that is not an NR7302 image (a vendor package, a
+            // source archive): nothing is known about it.
+            Err(ZipFotaError::NotZip | ZipFotaError::MissingMembers) => Ok(ImageKind::Raw),
+        };
+    }
     if zytrx::is_uimage(data) {
         // Pull the image name out of the 32-byte name field at offset 32.
         let name = data
@@ -188,27 +253,40 @@ pub fn classify(data: &[u8]) -> Result<ImageKind, ImageError> {
 }
 
 impl LoadedImage {
-    /// The model id, if the image is a zytrx or `HDR2` image.
+    /// The model id, if a verified header of the image carries one. For a
+    /// ZIP-FOTA container it is the nested boot image's, and `None` when
+    /// that image was not deep-verified.
     pub fn model_id(&self) -> Option<u32> {
         match &self.kind {
-            ImageKind::Zytrx { model_id, .. } | ImageKind::Hdr2 { model_id, .. } => Some(*model_id),
+            ImageKind::Zytrx { model_id, .. }
+            | ImageKind::Hdr2 { model_id, .. }
+            | ImageKind::Hdr1 { model_id, .. } => Some(*model_id),
+            ImageKind::ZipFota(f) => f.boot_image.verified().map(|b| b.model_id),
             _ => None,
         }
     }
 
-    /// The board id, if present.
+    /// The board id, if present (the nested boot image's for a ZIP-FOTA
+    /// container).
     pub fn board_id(&self) -> Option<&str> {
         match &self.kind {
-            ImageKind::Zytrx { board_id, .. } | ImageKind::Hdr2 { board_id, .. } => Some(board_id),
+            ImageKind::Zytrx { board_id, .. }
+            | ImageKind::Hdr2 { board_id, .. }
+            | ImageKind::Hdr1 { board_id, .. } => Some(board_id),
+            ImageKind::ZipFota(f) => f.boot_image.verified().map(|b| b.board_id.as_str()),
             ImageKind::ZyNosBootbase { model, .. } => Some(model),
             _ => None,
         }
     }
 
-    /// The vendor version string, if present.
+    /// The vendor version string, if present (the nested boot image's for
+    /// a ZIP-FOTA container).
     pub fn version(&self) -> Option<&str> {
         match &self.kind {
-            ImageKind::Zytrx { version, .. } | ImageKind::Hdr2 { version, .. } => Some(version),
+            ImageKind::Zytrx { version, .. }
+            | ImageKind::Hdr2 { version, .. }
+            | ImageKind::Hdr1 { version, .. } => Some(version),
+            ImageKind::ZipFota(f) => f.boot_image.verified().map(|b| b.version.as_str()),
             _ => None,
         }
     }
@@ -217,6 +295,7 @@ impl LoadedImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::zip_fota::BootIdentity;
     use conwrt_protocols::zytrx::ZytrxHeader;
 
     #[test]
@@ -351,6 +430,109 @@ mod tests {
         assert!(matches!(
             classify(&image),
             Err(ImageError::Hdr2(Hdr2Error::LengthInconsistent { .. }))
+        ));
+    }
+
+    fn loaded(data: Vec<u8>) -> LoadedImage {
+        let kind = classify(&data).expect("classifies");
+        LoadedImage {
+            path: "<test>".into(),
+            data,
+            kind,
+        }
+    }
+
+    #[test]
+    fn hdr1_image_classifies_with_metadata() {
+        let img = loaded(zip_fota::synthetic_boot_image(
+            BootIdentity::nr7302(0x0703_0002, "1.00(ACHA.4)b5"),
+            300,
+        ));
+        match &img.kind {
+            ImageKind::Hdr1 {
+                board_id,
+                chip_id,
+                model_id,
+                version,
+                payload_len,
+            } => {
+                assert_eq!(board_id, "NR7302");
+                assert_eq!(chip_id, "SDX65");
+                assert_eq!(*model_id, 0x0703_0002);
+                assert_eq!(version, "1.00(ACHA.4)b5");
+                assert_eq!(*payload_len, 300);
+            }
+            other => panic!("wrong kind: {:?}", other),
+        }
+        assert_eq!(img.model_id(), Some(0x0703_0002));
+        assert_eq!(img.board_id(), Some("NR7302"));
+        assert_eq!(img.version(), Some("1.00(ACHA.4)b5"));
+    }
+
+    #[test]
+    fn a_damaged_hdr1_image_is_an_error_not_raw() {
+        let mut image = zip_fota::synthetic_boot_image(BootIdentity::nr7302(0x0703_0002, "v"), 300);
+        image[400] ^= 0x01;
+        assert!(matches!(
+            classify(&image),
+            Err(ImageError::Hdr1(Hdr1Error::PayloadCrcMismatch { .. }))
+        ));
+        let mut image = zip_fota::synthetic_boot_image(BootIdentity::nr7302(0x0703_0002, "v"), 300);
+        image[300] ^= 0x01;
+        assert!(matches!(
+            classify(&image),
+            Err(ImageError::Hdr1(Hdr1Error::HeaderCrcMismatch { .. }))
+        ));
+    }
+
+    #[test]
+    fn zip_fota_container_classifies_from_its_boot_image() {
+        let img = loaded(zip_fota::synthetic(
+            BootIdentity::nr7302(0x0703_0002, "1.00(ACHA.4)b5"),
+            300,
+        ));
+        assert!(matches!(img.kind, ImageKind::ZipFota(_)));
+        assert_eq!(img.model_id(), Some(0x0703_0002));
+        assert_eq!(img.board_id(), Some("NR7302"));
+        assert_eq!(img.version(), Some("1.00(ACHA.4)b5"));
+    }
+
+    #[test]
+    fn a_zip_without_the_fota_members_is_raw() {
+        // Any other ZIP (a vendor package, a source archive) is not an
+        // NR7302 image; nothing is known about it.
+        let data = zip_fota::plain_zip();
+        assert!(zip_fota::is_zip(&data));
+        assert!(matches!(classify(&data), Ok(ImageKind::Raw)));
+        assert_eq!(zip_fota::parse(&data), Err(ZipFotaError::MissingMembers));
+    }
+
+    #[test]
+    fn a_damaged_zip_archive_is_an_error_not_raw() {
+        let mut data = zip_fota::synthetic(BootIdentity::nr7302(0x0703_0002, "v"), 300);
+        // cut the archive inside its central directory
+        data.truncate(data.len() - 200);
+        assert!(matches!(
+            classify(&data),
+            Err(ImageError::ZipFota(ZipFotaError::BadZip(_)))
+        ));
+    }
+
+    #[test]
+    fn a_damaged_stored_partition_is_an_error_not_a_verified_container() {
+        // Flip a payload byte of one stored partition image: the boot image
+        // and the manifest still verify, and the file is still refused —
+        // a container is only as sound as what the receiver writes.
+        let mut data = zip_fota::synthetic(BootIdentity::nr7302(0x0703_0002, "v"), 300);
+        let filler = b"synthetic oemapp".as_slice();
+        let at = data
+            .windows(filler.len())
+            .position(|w| w == filler)
+            .expect("member data embedded verbatim");
+        data[at] ^= 0xFF;
+        assert!(matches!(
+            classify(&data),
+            Err(ImageError::ZipFota(ZipFotaError::CorruptMember(name))) if name == "oemapp.ubi"
         ));
     }
 }

@@ -37,7 +37,9 @@ Two kinds of receiver exist and they are not interchangeable:
 
 The profile's `receiver` block carries what was measured of such a daemon: when it
 arms after power-on, how long it waits for a first packet, and what it does after an
-accepted transfer. A profile without the block has a bootloader-level receiver.
+accepted transfer. A profile without the block passes the receiver gate with its default
+line, "bootloader-level receiver: it listens on every boot". That is the gate's default, not
+evidence about the model (#1308).
 
 ## 1. Status at a glance
 
@@ -49,7 +51,7 @@ accepted transfer. A profile without the block has a bootloader-level receiver.
 | LTE5388-M804 | proven | MT7621A, plain `0RDH` package | tested (zycast flash accepted 2026-12-13, then a permanent OpenWrt install) | inferred (same board as LTE5398-M904) | yes at the flash level; no serial capture of the receiver | `send` by default; simulator on | optional: dump the bootloader from the running unit to confirm the family | `prompts/zycast-01-offline-evidence.md` (dump variant) |
 | LTE5398-M904 | documented | MT7621AT, plain `0RDH` package (read 2026-12-21) | documented by the OpenWrt port author; never exercised by this project | inferred (family) | expected to be; not shown | `send` by default; simulator on | the cheapest model to turn into "tested": serial header known (J5, 57600 8N1) | `prompts/zycast-02-first-transfer.md` |
 | LTE7480-M804 | documented | MT7621A, plain `0RDH` package (read 2026-12-21) | documented by a community port; thread not archived | unknown | probably not the same bootloader chain; unknown | `send` by default (model id from the vendor package); simulator off | a human archives the install thread; then dump the bootloader for the write map | `prompts/zycast-01-offline-evidence.md` |
-| NR7302 | field-tested | SoC not recorded; no serial, no geometry | field (third-party guide, reference tool, 1–2 h) | unknown | unknown: nothing captured, and the guide's 1–2 hours is far slower than the NR7101's minutes | `send` by default at 20 ms pacing (no model id: `--allow-unknown-model`); simulator off | from a unit that already runs a custom image: dump the bootloader and `/proc/mtd` | `prompts/zycast-01-offline-evidence.md` (dump variant) |
+| NR7302 | field-tested | Qualcomm SDX65 on a soldered Quectel RG520F-EB module; a ZIP-FOTA container with an HDR1 boot image (read off the field tooling's script 2026-12-21; no image measured) | field (third-party guide, reference tool, 1–2 h; a second account in the same repository says its unit never opened the window) | unknown (the tooling names six archive members; which partitions they land on is not published) | no: other container; the boot chain is unknown (no bootloader read, nothing published names the loader) | `send` by default at 20 ms pacing (no model id: `--allow-unknown-model`); only the archive passes the gates, and the tooling's deflated archive gets a structural check only; `analyze image` prints the member table; the simulator refuses (the receiver is not modelled) | a serial capture of a boot and one transfer (does the window open, what does the receiver print); then, from a unit on the guide's image, the bootloader dump and `/proc/mtd` | `prompts/zycast-01-offline-evidence.md` (dump variant) |
 | LTE3301-PLUS | derived | MT7621A, plain `0RDH` package (read 2026-12-21) | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | the upstream commit names the vendor web GUI, not zycast; a first transfer is optional and needs a unit with a serial console | `prompts/zycast-02-first-transfer.md` |
 | LTE7490-M904 | derived | MT7621A, plain `0RDH` package (read 2026-12-21) | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | same as LTE3301-PLUS | `prompts/zycast-02-first-transfer.md` |
 | NR7102 | derived | EcoNet EN7565, `HDR2` package | tested on hardware, but through the stock-userspace daemon (bench record, seven transfers of 2026-12-13/14) | Kernel@0x140000 only (stock daemon; the partition layout is the model's `/proc/mtd`) | no: other container, other receiver class | `hdr2 check` and `hdr2 build`; the profile carries the receiver's window (arms at 55 s, waits 3 s, parks), the layout and a 30 MiB cap, so the simulator places the window and the plan refuses a stream too short to reach it; simulator on; `send` is held until `--release-hold` | a first send on a unit needs a named row in the owner's decision log | `docs/NR7102-NR7103-PORTING-STATUS.md` |
@@ -61,7 +63,8 @@ accepted transfer. A profile without the block has a bootloader-level receiver.
 | EX5700 | blocked | MT7986A (Filogic 830), BL2/FIP chain | not a zycast device (no receiver on this chain) | unknown | no | refuses (blocked) | use the upstream install path | — |
 <!-- status-table-end -->
 
-Two more models are named by the NR7302 guide as behaving like it, the **NR7301**
+Two more models are named by that repository's root README, which says most of its findings
+could also be applied to them: the **NR7301**
 and the **NR7303**. Neither has a profile. The model-id rule predicts `0x07030001`
 and `0x07030003`; neither has been read off an image, so they stay predictions.
 
@@ -142,13 +145,21 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
 
 - Known: a third-party guide flashes it with the OpenWrt reference `zycast` tool at
   20 ms pacing for 1–2 hours on an isolated switch; the LED pattern that means
-  success.
-- Unknown: the chip, the model id (the rule predicts `0x07030002`; never read off an
-  image), the write map, the bootloader. conwrt therefore has no simulator for it
-  and no size cap.
-- Next step: from a unit that already runs a custom image (the guide's), dump the
-  bootloader partition and `/proc/mtd`; run `conwrt analyze bootloader` on the dump.
-  That one read-only step gives the family and, with the partition list, the geometry.
+  success. The image is a ZIP archive of six FOTA members with an HDR1 boot image
+  (`docs/zycast/issues/007-nr7302-zip-fota-hdr1.md`), REPORTED from that
+  repository's build script: no NR7302 image has been read by this project.
+- Unknown: the chip id and the model id (the rule and the build script's own
+  expectation both point at `0x07030002`; never read off an image), the write map,
+  the bootloader, what the receiver checks, and where it lives. A second
+  first-person account in the same repository says its unit never opened the zycast window.
+  conwrt therefore has no simulator
+  for it and no size cap.
+- Next step: a serial capture of a boot and of one transfer, on a unit that has
+  been confirmed to take the guide's image. That one read-only step says whether
+  the window opens on this unit, what the receiver prints, and whether it names
+  the checks it applies. Then, from a unit on the guide's image, dump the
+  bootloader partition and `/proc/mtd` and run `conwrt analyze bootloader` on the
+  dump: with the partition list that gives the geometry.
 
 ### LTE3301-PLUS and LTE7490-M904 — derived
 
@@ -378,6 +389,15 @@ conwrt analyze image recovery.bin
 conwrt hdr2 check --profile NR7102 100ABYD2C0.bin
 conwrt hdr2 build --template 100ABYD2C0.bin --sw-version "9.99(ABYD.2)conwrt" payload.bin
 
+# the NR7302 generation: read and check a ZIP-FOTA archive. conwrt builds none;
+# the field tooling does (docs/zycast/issues/007-nr7302-zip-fota-hdr1.md)
+conwrt analyze image 100ACHA4b5_F0_custom_for_router.bin
+conwrt zycast validate --profile nr7302 --allow-unknown-model 100ACHA4b5_F0_custom_for_router.bin
+
+# the archive parser against an independent Python build of the same recipe
+# (no hardware, no vendor image; not a validator for a file from elsewhere)
+python3 scripts/nr7302_container.py
+
 # the gates, without traffic
 conwrt zycast validate --profile lte5398-m904 recovery.bin
 conwrt zycast send --profile lte5398-m904 --dry-run recovery.bin
@@ -407,10 +427,27 @@ address, the product code). A template that does not verify by itself, that
 belongs to an encrypted image, or that carries another board's id than the
 profile is refused.
 
-Each builder refuses a profile of the other generation and names the one to use:
-`zytrx build` sends the NR7102 to `hdr2 build`, and `hdr2 build` sends every other
-model back. The same holds for a send: an image of the other generation fails the
+Each builder refuses a profile of another generation and names the one to use:
+`zytrx build` sends the NR7102 to `hdr2 build`, `hdr2 build` sends the
+plain-generation models back, and both refuse the NR7302 by naming the field
+tooling that builds its archive. The same holds for a send between the plain and
+the `HDR2` generations: an image of the other generation fails the
 `image-header` gate, unless `--allow-raw` carries the operator's own judgement.
+
+**A ZIP-FOTA archive (the NR7302).** Under the NR7302's profile only the archive
+passes the `image-header` gate, and no override changes that: a bare `HDR1` boot
+image and an image of another generation are refused by name, because the
+reference tooling sends the archive and nothing is recorded of what the receiver
+does with anything else. The tooling packs the archive's members deflated. A
+deflated `sdxlemur-boot.img` cannot be read without decompressing it, so the gate
+is then a warning and a structural check (the central directory, every member's
+local header and data span, the six names, the manifest), not a verification of
+the header's CRCs; an archive with stored
+members is verified down to both `HDR1` CRCs and passes. The manifest's MD5
+values are not checked by the CLI, and a manifest that names a member the
+archive does not hold does not fail the gate: the line says so in capitals and
+stays `[PASS]` (#1307). The simulator refuses the
+model: it has no model of the receiver.
 
 A profile may carry a **send hold** (`zycast.send_hold`): `send` and `validate`
 refuse until `--release-hold`, which turns the hold into a warning. No other
@@ -466,6 +503,10 @@ Species-level only: nothing in them identifies a unit.
 | #1272 | the Multiboot 1.6 signature check (DX5401-B1, EX5601-T0) | a bootloader dump |
 | #1273 | the offline evidence round: two real dumps fingerprinted (the NR7101's, and the NR7102's statically on 2026-12-21 as `zloader-2.0-multiboot`), ten packages never parsed | a unit for `dd` and `/proc/mtd`, read-only; the packages need nothing but the download |
 | #1274 | first transfers: LTE5398-M904, then LTE3301-PLUS and LTE7490-M904 | a bench unit with a serial console |
+| #1307 | the NR7302's ZIP-FOTA manifest that names a member the archive does not hold still passes the `image-header` gate (pinned) | a serial capture of one transfer, or the update agent's code out of an OEM archive; until then a warning, not a pass |
+| #1308 | the `receiver` gate passes every profile without a `receiver` block as "it listens on every boot", the NR7302 included | a policy decision: a third state chosen from evidence the profile already carries |
+| #1309 | `simulate` fails at the model-id gate on its own synthetic image for every profile without a model id | code: a self-consistent synthetic image, or the gate lifted for it, and a `cli.rs` journey |
+| #1310 | the NR7102's receiver warning reads "once per bootand accepts nothing more" | one line and an assertion |
 
 ## Sources
 

@@ -139,7 +139,8 @@ pub enum ZycastCommand {
 /// Explicit safety-override flags shared by `send` and `validate`.
 #[derive(Args)]
 pub struct OverrideArgs {
-    /// Accept images without a parseable zytrx (HDR0) header
+    /// Accept an image without a valid header of the profile's generation (a warning, not a pass).
+    /// Does not apply to a ZIP-FOTA profile (NR7302): there only the archive can be sent
     #[arg(long, default_value_t = false)]
     pub allow_raw: bool,
     /// Profile has no model id; accept the image's id after manual check

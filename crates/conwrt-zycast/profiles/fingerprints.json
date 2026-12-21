@@ -76,6 +76,23 @@
         "https://github.com/openwrt/openwrt/blob/master/target/linux/mediatek/dts/mt7986a-zyxel-ex5700-telenor.dts"
       ],
       "notes": "Layout signature rather than a string banner: a flash dump whose partition table starts with BL2/u-boot-env/Factory/FIP (no 'zloader' partition) is the counter-example to 'Zyxel = zycast-capable'. Example: EX5700-Telenor (MT7986A). match_all is set because 'BL2' and 'FIP' are three bytes each and occur by chance in any compressed image (the NR7102 vendor firmware used to be reported as this family); a dump is identified only when all three layout strings occur."
+    },
+    {
+      "id": "sdx65-fota-zip",
+      "description": "The Qualcomm SDX65 (olympic) generation: the zycast receiver accepts ZIP-FOTA containers, a ZIP archive of FOTA partitions (oemapp.ubi, sdxlemur-sysfs.ubi, NON-HLOS.ubi, multifota.bin) plus the fotaconfig.xml manifest and a sdxlemur-boot.img whose 380-byte header is of the HDR1 generation. Signature gate: REPORTED only. A firmware rebuilt around a modified oemapp.ubi flashed in the field, which shows no check that rejects a modified rootfs; a check on the boot image or the other partitions is not excluded.",
+      "fingerprints": [
+         { "string": "fotaconfig.xml", "where_": "manifest member of the zycast image; the tooling reads <partition> elements that hold an <image> and a <newmd5>; an image-side marker (what the receiver does with the list is not published)" },
+        { "string": "sdxlemur-boot.img", "where_": "boot-image member name inside the accepted ZIP; an image-side marker" }
+      ],
+      "match_all": true,
+      "multicast_receiver": true,
+      "signature_gate": false,
+      "sources": [
+        "https://github.com/davidohne/Zyxel_NR7302/blob/main/zycasting/README.md",
+        "https://github.com/davidohne/Zyxel_NR7302/blob/main/firmware/rebuild_firmware.sh",
+        "https://github.com/davidohne/Zyxel_NR7302/blob/main/edl/README.md"
+      ],
+      "notes": "Identified from field tooling plus one field success (xpla@lteforum.at: a custom image via zycast, 20 ms pacing, 1-2 h, LED timeline) and one field failure to trigger (a second, unnamed first-person account in the same repository: its unit never entered the multicast window despite sweeping the whole boot-time range, so receiver presence may be unit/firmware-dependent). No bootloader dump has been captured, so there are no console-banner fingerprints: every string here is a marker of the accepted image, and the family is identified by that format (docs/zycast/issues/007-nr7302-zip-fota-hdr1.md). match_all is set because both names are short and occur wherever the image lives, so a dump counts only when both occur. The magic 'HDR1' (on-disk bytes 48 44 52 31) is not among them: the tooling deflates the boot image, so that literal occurs in an archive only when the member is stored. Platform: Qualcomm SDX65 (MSM_ID 0x001610e1) via the Quectel RG520F-EB module, 32-bit ARM, NAND; EDL (9008) is reachable via a USB_BOOT short at J4. The HDR1 header keeps the zytrx family layout: 380 bytes; its two CRC-32 fields are stored little-endian (the only integers the tooling touches); the model id at offset 284 is nibble-packed by the tooling (07 03 00 02 gives 0x7302); the CRC-32s are in the convention the field tooling writes (the raw register) at offsets 12 and 372."
     }
   ]
 }
