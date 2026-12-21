@@ -667,8 +667,25 @@ pub(crate) fn container_with(boot: &[u8], manifest: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) fn synthetic_deflated(id: BootIdentity<'_>, boot_payload_len: usize) -> Vec<u8> {
     let mut data = synthetic(id, boot_payload_len);
+    mark_boot_deflated(data.as_mut_slice());
+    data
+}
+
+/// Test support: [`container_with`], with the boot member marked deflated
+/// in both its headers — a mixed archive, as a hand-built one can be.
+#[cfg(test)]
+pub(crate) fn container_with_deflated_boot(boot: &[u8], manifest: &[u8]) -> Vec<u8> {
+    let mut data = container_with(boot, manifest);
+    mark_boot_deflated(data.as_mut_slice());
+    data
+}
+
+/// Mark the boot member deflated in both its headers (its bytes are
+/// unchanged: the point is only that the parser must not read them).
+#[cfg(test)]
+fn mark_boot_deflated(data: &mut [u8]) {
     let eocd = data.len() - 22;
-    let cd = le32(&data, eocd + 16) as usize;
+    let cd = le32(data, eocd + 16) as usize;
     let name = BOOT_IMAGE_MEMBER.as_bytes();
     let lho = data[..cd]
         .windows(name.len())
@@ -683,7 +700,6 @@ pub(crate) fn synthetic_deflated(id: BootIdentity<'_>, boot_payload_len: usize) 
         - 46;
     data[lho + 8..lho + 10].copy_from_slice(&8u16.to_le_bytes());
     data[entry + 10..entry + 12].copy_from_slice(&8u16.to_le_bytes());
-    data
 }
 
 impl StoredZip {

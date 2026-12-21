@@ -453,7 +453,8 @@ image holds no plain bytes to hash), and a stored manifest that names a member t
 archive does not hold fails the gate, with the names: the tooling writes the manifest
 from the same partition list it zips, so such a container is never one it built, and
 nothing is known of what the receiver does with a name that has no data (#1307,
-closed 2026-12-21). A deflated manifest is not deep-checked and passes as such. The
+closed 2026-12-21), whatever the state of the boot image. A deflated manifest is not
+deep-checked and passes as such. The
 simulator refuses the
 model: it has no model of the receiver.
 

@@ -195,26 +195,28 @@ fn fota_container_under_other(wants: ImageFormat, bytes: usize, profile: &Profil
 /// The image-header outcome for a ZIP-FOTA container under a ZIP-FOTA
 /// profile, by how deeply its boot image could be verified.
 fn zip_fota_status(f: &ZipFota) -> GateStatus {
+    // #1307: a stored manifest that names members the archive does not
+    // hold fails the image, whatever the state of the boot image. The
+    // manifest is read on its own: an archive with a compressed boot image
+    // and a manifest naming missing members is no less inconsistent. The
+    // tooling writes the manifest from the same partition list it zips, so
+    // such a container is never one it built, and what the receiver does
+    // with a name that has no data is not known.
+    if let Some(false) = f.manifest_ok {
+        return GateStatus::Fail(format!(
+            "NR7302 ZIP-FOTA container: the manifest names members the archive does not \
+             hold ({}) — instructions the receiver cannot follow; the field tooling never \
+             writes one",
+            f.manifest_missing.join(", ")
+        ));
+    }
     match &f.boot_image {
         BootImageStatus::Verified(boot) => match boot.generation {
             BootGeneration::Hdr1 => {
-                // #1307: a stored manifest that names members the archive
-                // does not hold fails the image. The tooling writes the
-                // manifest from the same partition list it zips, so such a
-                // container is never one it built, and what the receiver
-                // does with a name that has no data is not known.
-                if let Some(false) = f.manifest_ok {
-                    return GateStatus::Fail(format!(
-                        "NR7302 ZIP-FOTA container: the manifest names members the \
-                         archive does not hold ({}) — instructions the receiver cannot \
-                         follow; the field tooling never writes one",
-                        f.manifest_missing.join(", ")
-                    ));
-                }
                 let manifest = match f.manifest_ok {
                     Some(true) => "every <image> name in the manifest is a member",
                     None => "manifest not deep-checked (compressed, or its member CRC failed)",
-                    Some(false) => unreachable!("handled above"),
+                    Some(false) => unreachable!("checked before the boot image"),
                 };
                 GateStatus::Pass(format!(
                     "NR7302 ZIP-FOTA container: {} members, boot image HDR1 header \
@@ -1197,7 +1199,9 @@ mod tests {
     // fails the image-header gate, with the names, and no override
     // carries it. The tooling writes the manifest from the same partition
     // list it zips, so it never writes such a manifest; the handoff
-    // passed one, and no test covered it.
+    // passed one, and no test covered it. The refusal comes before the
+    // boot image's state: a compressed boot image alone is a warning, and
+    // must not carry an inconsistent manifest past the gate with it.
     #[test]
     fn a_manifest_naming_missing_members_fails_the_header_gate() {
         let p = zip_fota_profile();
@@ -1220,6 +1224,24 @@ mod tests {
                 "{ov:?}: {h}"
             );
         }
+
+        let mixed = crate::zip_fota::container_with_deflated_boot(
+            &crate::zip_fota::synthetic_boot_image(
+                crate::zip_fota::BootIdentity::nr7302(0x0102_0304, "v"),
+                64,
+            ),
+            b"<fota><partition><image>missing.ubi</image></partition></fota>",
+        );
+        let img = loaded("<zip-fota>", mixed);
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
+        assert!(!g.ok(), "{g}");
+        let first = g.first_failure().unwrap();
+        assert_eq!(first.name, "image-header", "{g}");
+        let h = first.to_string();
+        assert!(
+            h.contains("manifest names members the archive does not hold (missing.ubi)"),
+            "{h}"
+        );
     }
 
     #[test]

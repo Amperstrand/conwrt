@@ -199,7 +199,9 @@ protocol under no name.
   - the archive under any other profile's generation fails, with or without overrides;
   - a bare HDR1 image under an HDR0 or HDR2 profile is a generation mismatch;
   - a stored manifest that names members the archive does not hold fails the image-header gate,
-    with the names, and no override carries it. The tooling writes the manifest from the same
+    with the names, and no override carries it, whatever the state of the boot image (a
+    compressed boot image on its own is a warning; it does not carry an inconsistent manifest
+    past the gate). The tooling writes the manifest from the same
     partition list it zips, so such a container is never one it built; what the receiver does
     with a name that has no data is not known. (#1307, closed 2026-12-21.)
 - `sim.rs`: the simulator refuses the generation (nothing is known of the receiver to model),
