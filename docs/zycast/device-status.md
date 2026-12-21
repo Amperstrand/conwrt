@@ -165,18 +165,25 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
   search of the dump finds neither string. The family names the bootloader
   that boots the result, not the receiver that writes it: the receiver is the
   stock daemon above.
-- Known (2026-12-21, static): which image boots. The autoboot action is the
-  bootloader's `linux` console command. It boots `Kernel` whenever that image
-  passes the check above and moves to `Kernel2` only when it does not. Nothing
-  else selects the image: the handler reads no reset-cause register and no boot
-  counter, and the `boot flag` messages are dead code in this build. So a
+- Known (2026-12-21, static, corrected the same day): which image boots. The
+  boot path is the bootloader's own function, not its `linux` console command
+  as first written (that command is a second way to boot by hand). It boots
+  `Kernel` whenever that image passes the check above and moves to `Kernel2`
+  only when it does not. The check reads no reset-cause register and no boot
+  counter. A byte of the bootloader partition at flash offset 0xFFB6 (0x00 on
+  the stock partition) would switch the boot to an unchecked path. So a
   `Kernel` image that passes the check and hangs is booted again on every reset,
   with no stock system left to receive a rollback.
   `docs/zycast/nr7102-nr7103-brick-review.md`.
-- Unknown: whether the bootloader's client ever runs without the serial console
-  (none has been located), and what starts its `TC Rescue Page`, so there is
-  still no known rescue path if a written image is valid but hangs. Nothing
-  from the bootloader has been captured.
+- Known (2026-12-21, static): what the bootloader does around the boot, and no
+  rescue path without a serial console. Its multicast client's wait runs at
+  every boot for five countdown steps with the interface at 192.168.1.1, but
+  no path delivers a datagram to its packet handler, so by static reading it
+  receives nothing there or under `ATMB`. When both images fail the check the
+  bootloader halts in a loop whose one exit is the serial port. Its
+  `TC Rescue Page` is served only after the console command `httpd`. Nothing
+  from the bootloader has been captured on a unit. `docs/zycast/re-findings.md`,
+  section 7.3.
 - conwrt today: `conwrt hdr2 check` verifies an `HDR2` image against exactly
   what the daemon and the bootloader's boot path check (magic, header CRC, image
   CRC over `[656, len_t)`, file length, model digits, partition size, LZMA

@@ -24,7 +24,7 @@ review also names what conwrt does and does not enforce in code.
 | --- | --- | --- | --- | --- |
 | NR7102 | stock daemon (multicast, RAS) | `Kernel` only, the whole file | nothing automatic: the bootloader tries `Kernel` again on every reset while its header, length and CRC check passes. `Kernel2` is tried only when that check fails | no (stop-list) |
 | NR7102 | stock daemon (multicast, RAS2) | `Kernel2` only | nothing changes at boot: `Kernel` is still what boots. Risk is confined to getting the partition right | no (stop-list; conwrt does not offer it for this model) |
-| NR7102 | bootloader console `ATUR`, `ATMB` | `Kernel` or `Kernel2` | as the first row. Needs a serial console; its pads are not located | not reachable |
+| NR7102 | bootloader console `ATUR`, `ATMB` | `Kernel` or `Kernel2` | as the first row. Needs a serial console; its pads are not located. `ATMB` finds no listener by static reading (`re-findings.md` section 7.3) | not reachable |
 | NR7102 | root shell in the stock system (`mtd write`) | any partition, one command at a time | bootloader, Config or Factory: unrecoverable. Kernel or Kernel2: as above | only in a reviewed procedure |
 | NR7103 | stock daemon (multicast) | whatever the payload names: kernel, rootfs, bootloader (`lk*`), TEE, preloader, modem images | the A/B slot switch after three failed starts (decoded, never observed). A preloader or bootloader write: nothing | no (stop-list; profile `blocked`) |
 | NR7103 | root shell (`dd` to a partition) | any partition | inactive slot: nothing changes until a slot switch. Boot areas: nothing | only in a reviewed procedure |
@@ -35,26 +35,46 @@ review also names what conwrt does and does not enforce in code.
 **What was decoded** (static reading of the banked Bootloader partition; grades as
 in `re-findings.md` section 7):
 
-- The autoboot action is the bootloader's `linux` console command: the command
-  table at file offset 0x3F494 pairs it with the handler 0x83FB1B94. [P]
-- That handler first checks the image at flash base + the `Kernel` partition
-  offset (0x83FB1BF0). The offset is written in exactly two places in the whole
-  stage: the `Kernel` partition lookup (store at 0x83FCF418) and, for one SoC
-  class, the constant 3 inside the check function (0x83FB7CFC). Neither depends
-  on boot history. [P]
-- When that check fails the handler moves to `Kernel2`: the address is rebuilt
-  from the two partition lookups 0x83FCF104 (`Kernel2`, string 0x83FF4288) and
+- **Corrected 2026-12-21.** An earlier version named the bootloader's `linux`
+  console command (handler 0x83FB1B94, command table at file offset 0x3F494)
+  as the autoboot action. The boot path is its own function, 0x83FB99F8, reached
+  from `main` through 0x83FDDD20. It makes the same two checks in the same
+  order, so the table of outcomes below stands. The serial command is a second,
+  console-only way to boot an image by hand. [P]
+- The boot function first checks the image at flash base + the `Kernel`
+  partition offset (0x83FB9A6C). The offset is written in exactly two places in
+  the whole stage: the `Kernel` partition lookup (store at 0x83FCF418) and, for
+  one SoC class, the constant 3 inside the check function (0x83FB7CFC). Neither
+  depends on boot history. [P]
+- When that check fails it moves to `Kernel2`: the address is rebuilt from the
+  two partition lookups 0x83FCF104 (`Kernel2`, string 0x83FF4288) and
   0x83FCF0B4 (`Kernel`, 0x83FF4270) as base + off(Kernel) + off(Kernel2) −
-  off(Kernel). It then calls the check with argument 1, which verifies the image
-  at `Kernel2`; success prints `from slave`, the main path `from main`. [P]
-- The handler reads three hardware registers and nothing else: the chip id
+  off(Kernel). It then calls the check with argument 1, which verifies the
+  image at `Kernel2`; success prints `from slave`, the main path `from main`.
+  A first fallback to a valid `Kernel2` also makes the bootloader write one
+  byte into flash, a boot-flag digit, when that digit reads 0. The stock value
+  of the digit was not read. [P]
+- The check reads three hardware registers and nothing else: the chip id
   (0xBFB00064), a strap-class bit (0xBFA10114) and 0xBFB40004. No reset-cause
-  register, no watchdog status and no boot counter is read. [P]
-- The `boot flag` / `MSTC … commit` messages (0x83FF3549, 0x83FF35AD,
-  0x83FF35E5, 0x83FF3646, 0x83FF8A41, 0x83FF8A5D) have no code references in
-  this build. There is no commit protocol. [P]
-- When both checks fail the handler returns −1 to the command loop
-  (`no choose any image ,error!`). What the loop does then was not traced. [X]
+  register, no watchdog status and no boot counter is read. One more input
+  reaches the boot function: a byte of the bootloader partition at flash offset
+  0xFFB6. When its low bit is set the function boots the image a flash digit
+  names, without the check. It is 0x00 on the banked stock partition and
+  nothing in the stage writes it. [P]
+- **Corrected 2026-12-21.** An earlier version called the `boot flag` and
+  `MSTC … commit` messages dead code, from a search that used string addresses
+  one or two bytes past their start. They are live: the digit is read after a
+  failed check and written on a fallback to `Kernel2`; three `MSTC …` functions
+  have no callers; and the flag write after an upgrade is a stub
+  (`writebootflagtoflash does not support.`). There is still no commit protocol
+  that a running system could take part in. [P]
+- When both checks fail on the boot path the function prints
+  `Dual image check failed, turn on red led!` and returns −1. The caller in
+  `main`'s path then prints `!!! Fail to booting kernel !!!` and enters
+  0x83FE0800: the message `Reset your board! system halt...` and a loop that
+  only a fixed four-byte sequence on the serial port leaves, into the console
+  loop (`ZHAL> `). Nothing of the network is started there. The message
+  `no choose any image ,error!` belongs to code no caller reaches. [P]
 
 **What the check proves, and what it does not.** It proves that the header
 parses, the declared length fits, and the compressed payload matches its CRC
@@ -68,6 +88,13 @@ whether those bytes boot. So a write to `Kernel` has three outcomes:
 | the image fails the check | the bootloader boots `Kernel2`, the stock copy that was never touched | yes, by itself |
 | the image passes and boots to a system with a door | the new system runs | yes |
 | the image passes and hangs | every reset boots it again; a power cycle included. No stock system runs, so no stock daemon and no multicast rollback | no: serial console (pads not located) or nothing |
+
+Two additions of 2026-12-21. In the first row, the first fallback to a valid
+`Kernel2` makes the bootloader write one byte into flash, a boot-flag digit,
+when that digit reads 0 [P]. In the third row the "no" is exact: when both
+images fail the check, the bootloader halts in a loop whose one exit is the
+serial port, and its `TC Rescue Page` is served only after a console command
+(`re-findings.md` section 7.3).
 
 The third row is the whole risk of the NR7102. The stock daemon arms about 55 s
 after boot, listens for 3 s, writes `Kernel` and then parks: it is an install
@@ -209,18 +236,32 @@ that has been rehearsed offline and named in an owner's row.
 
 - Whether the RSA step is ever enforced: it depends on a strap bit never read on
   the unit.
-- What the bootloader does after `no choose any image ,error!`: a `TC Rescue
-  Page` exists in the stage (served by 0x83FCDD80), but what starts it was not
-  traced. It is not counted as a recovery path.
-- The helper 0x83FE2DCC that runs on every file the bootloader's own client
-  downloads, and whether that client ever runs without the serial command.
 - The NR7103 A/B switch, decoded and never observed.
 - A serial console for either unit: no pads located.
+- The stock value of the boot-flag digit, and whether a watchdog resets the
+  unit out of the bootloader's halt loop. Neither changes a rule above.
+- The helper 0x83FE2DCC, called on every file the bootloader's own client
+  downloads before the validation. It deals with flash page buffers and was
+  not traced to its end. It matters only if that client can receive, and by
+  static reading it cannot (`re-findings.md` section 7.3): its wait runs at
+  every boot for five countdown steps, with the interface at 192.168.1.1, but
+  no path delivers a datagram to its packet handler. A resident part of the
+  platform outside the partition cannot be excluded by reading it, so the rule
+  stays: no stream for another model on a segment where this unit is.
+
+**Answered 2026-12-21, by static reading** (`re-findings.md` section 7.3): what
+starts the `TC Rescue Page`, and what the bootloader does when both images fail.
+The page is served only after the console command `httpd`, and after a failed
+boot the bootloader halts in a loop whose one exit is the serial port. Neither
+is a recovery path for a unit whose serial pads are not located. An earlier
+version of this section named 0x83FCDD80 as the function that serves the page;
+that function is an option parser.
 
 ## Sources
 
-- `docs/zycast/re-findings.md` section 7 (NR7102 bootloader) and section 7.1
-  (boot selection, extended 2026-12-21).
+- `docs/zycast/re-findings.md` section 7 (NR7102 bootloader), section 7.1
+  (boot selection, extended 2026-12-21) and section 7.3 (the boot path, the
+  wait before it and the halt after it, added 2026-12-21).
 - `docs/zycast/issues/006-image-format-generations.md` (receiver classes and
   windows), `docs/NR7103-PLATFORM-RESEARCH.md` (NR7103 ladder and receiver),
   `docs/NR7102-NR7103-PORTING-STATUS.md` (campaign state and stop-list).
