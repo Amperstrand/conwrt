@@ -65,10 +65,11 @@ DISTRIB_DESCRIPTION='OpenWrt 19.07.7 r11306-c4a6851c72'
 
 - `para` reads as all zeros in the banked dump. `misc` is not empty
   (corrected 2026-12-21): past its first 2048 bytes it holds an A/B boot
-  control block — `00 41 42 30` as a magic, then for each slot one byte each
-  of priority, tries, success and an upgrade-type flag, slot A first. The
-  stock upgrade scripts read and write that block (section 4); how the
-  bootloader weighs its fields is not decoded.
+  control block — `00 41 42 30` as a magic, four bytes the stock scripts
+  neither read nor write (zero on the banked unit), then for each slot one
+  byte each of priority, tries, success and an upgrade-type flag, slot A
+  first. The stock upgrade scripts read and write that block (section 4);
+  how the bootloader weighs its fields is not decoded.
 
 ## 3. Boot flow
 
@@ -151,8 +152,11 @@ experimental boot).
     >   signature check. The `lk` partition holds two 32-bit ARM images, `lk`
     >   and `aee_lk`, each followed by the vendor's certificate chain, then the
     >   device tree. The A/B messages ("[LK_AB] …", "bootslot=a") and the
-    >   verifier's ("load rootfs_sig", "ROOTFS_SIG_VFY Success", from
-    >   `sboot/rootfs_sig_vfy.c`) are in `aee_lk`. Neither is decoded: whether
+    >   rootfs-signature verifier's ("ROOTFS_SIG_VFY Success", from
+    >   `sboot/rootfs_sig_vfy.c`) are in **both** images; only `lk` also has
+    >   "load rootfs_sig" and the boot-mode message (corrected 2026-12-21:
+    >   an earlier version put all of them in `aee_lk` alone). Neither scheme
+    >   is decoded: which of the two images reads the block at boot, whether
     >   three failed boots really send the unit back to the old slot, and
     >   whether the rootfs check runs on a retail unit, are not known.
     >
@@ -233,9 +237,9 @@ binaries lives in the private research repo, not here.)
 ## 9. LK boot-mode mechanism (from the banked lk_a)
 
 The LK reads the **`misc` partition** for the boot mode ("Boot mode:%s is
-selected!", "[LK_AB] open misc fail" — the A/B slot logic also consults it;
-those A/B messages sit in the partition's second image, `aee_lk`, see the
-third pass in section 4).
+selected!" — in the `lk` image only) and the A/B slot logic also consults
+it ("[LK_AB] open misc fail" — in both `lk` and `aee_lk`; see the third
+pass in section 4).
 Modes: `normal`, `recovery`, `factory`, `fastboot`. Entering fastboot from
 the running system (root) = write the Android-style bootloader boot
 message to `misc` + reboot. Caveat: fastboot is a USB protocol — the
