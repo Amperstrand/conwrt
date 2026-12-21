@@ -49,7 +49,7 @@ accepted transfer. A profile without the block has a bootloader-level receiver.
 | LTE5398-M904 | documented | MT7621AT, plain `0RDH` package (read 2026-12-21) | documented by the OpenWrt port author; never exercised by this project | inferred (family) | expected to be; not shown | `send` by default; simulator on | the cheapest model to turn into "tested": serial header known (J5, 57600 8N1) | `prompts/zycast-02-first-transfer.md` |
 | LTE7480-M804 | documented | MT7621A, plain `0RDH` package (read 2026-12-21) | documented by a community port; thread not archived | unknown | probably not the same bootloader chain; unknown | `send` by default (model id from the vendor package); simulator off | a human archives the install thread; then dump the bootloader for the write map | `prompts/zycast-01-offline-evidence.md` |
 | NR7302 | field-tested | SoC not recorded; no serial, no geometry | field (third-party guide, reference tool, 1–2 h) | unknown | unknown: nothing captured, and the guide's 1–2 hours is far slower than the NR7101's minutes | `send` by default at 20 ms pacing (no model id: `--allow-unknown-model`); simulator off | from a unit that already runs a custom image: dump the bootloader and `/proc/mtd` | `prompts/zycast-01-offline-evidence.md` (dump variant) |
-| LTE3301-PLUS | derived | MT7621A, plain `0RDH` package (read 2026-12-21) | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | confirm the upstream install instructions name zycast, then a first transfer with serial attached | `prompts/zycast-02-first-transfer.md` |
+| LTE3301-PLUS | derived | MT7621A, plain `0RDH` package (read 2026-12-21) | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | the upstream commit names the vendor web GUI, not zycast; a first transfer is optional and needs a unit with a serial console | `prompts/zycast-02-first-transfer.md` |
 | LTE7490-M904 | derived | MT7621A, plain `0RDH` package (read 2026-12-21) | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | same as LTE3301-PLUS | `prompts/zycast-02-first-transfer.md` |
 | NR7102 | derived | EcoNet EN7565, `HDR2` package | tested on hardware, but through the stock-userspace daemon (bench record, seven transfers of 2026-12-13/14) | Kernel@0x140000 only (stock daemon; the partition layout is the model's `/proc/mtd`) | no: other container, other receiver class | `hdr2 check` and `hdr2 build`; the profile carries the receiver's window (arms at 55 s, waits 3 s, parks), the layout and a 30 MiB cap, so the simulator places the window and the plan refuses a stream too short to reach it; simulator on; `send` is held until `--release-hold` | a first send on a unit needs a named row in the owner's decision log | `docs/NR7102-NR7103-PORTING-STATUS.md` |
 | NR7103 | blocked | MediaTek MT6890, encrypted `0RDH` package | decoded (receiver binary read); tested-negative once (the vendor's encrypted package did not flash) | unknown (the daemon hands the file to `/sbin/sysupgrade`) | no | refuses (blocked); the profile carries the receiver class: a 10 s window, an arm time no capture confirms, one transfer per power cycle | the arm time, then the plain-image design question (#1271); hardware is owner-gated | `docs/NR7102-NR7103-PORTING-STATUS.md` |
@@ -165,9 +165,13 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
   order; a uImage kernel 3.10.14 payload of 20,103,472 bytes; no userspace
   multicast receiver in its root file system (DERIVED: the bootloader's).
 - Unknown: any zycast transfer on these models.
-- Next step: read the upstream commit or wiki page for each. If it names the zycast
-  procedure as the install method, the grade rises to documented. Then a first
-  transfer with serial attached.
+- Known (2026-12-21): the upstream commits that added the two models document
+  the installation through the vendor's web GUI, the initramfs-recovery image
+  first, and do not name zycast. So the grade stays `derived`, and zycast is
+  the rescue path for them, not the install path. Both commits place the serial
+  console at 57600 8N1 on the populated header J5.
+- Next step: a first transfer is optional until a unit is at hand; with the
+  console attached, following `prompts/zycast-02-first-transfer.md`.
 
 ### NR7102 — tested on hardware, but not the way the NR7101 is
 
