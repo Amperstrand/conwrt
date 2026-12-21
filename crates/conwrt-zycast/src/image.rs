@@ -184,7 +184,8 @@ pub fn load(path: &Path) -> Result<LoadedImage, ImageError> {
 }
 
 /// Classify a buffer: `HDR0` (zytrx), `HDR2`, `HDR1` or a ZIP-FOTA
-/// container (fully verified), uImage, bootbase, raw.
+/// container (verified as far as its members' compression allows), uImage,
+/// bootbase, raw.
 pub fn classify(data: &[u8]) -> Result<ImageKind, ImageError> {
     if zytrx::is_zytrx(data) {
         let h = ZytrxHeader::parse(data).map_err(ImageError::Zytrx)?;
@@ -224,13 +225,18 @@ pub fn classify(data: &[u8]) -> Result<ImageKind, ImageError> {
     if zip_fota::is_zip(data) {
         return match zip_fota::parse(data) {
             Ok(f) => Ok(ImageKind::ZipFota(Box::new(f))),
-            // A directory that does not parse, or a stored member that
-            // fails its CRC-32, is a damaged file, not an unknown one.
-            Err(e @ (ZipFotaError::BadZip(_) | ZipFotaError::CorruptMember(_))) => {
-                Err(ImageError::ZipFota(e))
-            }
-            // A ZIP that is not an NR7302 image (a vendor package, a
-            // source archive): nothing is known about it.
+            // A directory that does not parse, a member that is not one
+            // the tooling packs, or a stored member that fails its CRC-32,
+            // is a damaged or a foreign file, not an unknown one.
+            Err(
+                e @ (ZipFotaError::BadZip(_)
+                | ZipFotaError::CorruptMember(_)
+                | ZipFotaError::MissingMember(_)
+                | ZipFotaError::ForeignMember(_)),
+            ) => Err(ImageError::ZipFota(e)),
+            // A ZIP without the boot image or the manifest is not an
+            // NR7302 image (a vendor package, a source archive): nothing is
+            // known about it.
             Err(ZipFotaError::NotZip | ZipFotaError::MissingMembers) => Ok(ImageKind::Raw),
         };
     }

@@ -8,9 +8,10 @@
 //!
 //! * `oemapp.ubi`, `sdxlemur-sysfs.ubi`, `NON-HLOS.ubi`, `multifota.bin` —
 //!   the partition images,
-//! * `fotaconfig.xml` — the manifest
-//!   (`<partition><image>…</image><newmd5>…</newmd5></partition>`); the
-//!   tooling rewrites each `<newmd5>` over the member it names. What the
+//! * `fotaconfig.xml` — the manifest; the tooling reads `<partition>`
+//!   elements that hold an `<image>` name and a `<newmd5>`, and rewrites
+//!   each `<newmd5>` over the member it names. The root element, the
+//!   number of entries and their order are not shown by it. What the
 //!   receiver does with the list is not published,
 //! * `sdxlemur-boot.img` — the boot image, itself carrying an **HDR1**
 //!   header ([`conwrt_protocols::zyhdr1`]); the tooling keeps the OEM
@@ -19,15 +20,20 @@
 //! This module reads the ZIP central directory without a decompressor.
 //! Members stored without compression are validated deeply — their ZIP
 //! CRC-32 and, for the boot image, the full `HDR1` header with both
-//! CRC-32s. A stored partition image whose CRC-32 fails refuses the whole
-//! container. Deflated members are validated structurally — the archive's
-//! layout, which is checked for every member alike: each name held once,
-//! each local header where its directory entry says and its own, each
-//! data span complete, none running into another member or the central
-//! directory — with the
-//! deep checks explicitly skipped. The tooling deflates,
-//! so a real image takes the structural path: for it, no member's bytes
-//! are verified here.
+//! CRC-32s. A stored member, the manifest included, whose CRC-32 fails
+//! refuses the whole container. Deflated members are validated
+//! structurally — the archive's layout, which is checked for every
+//! member alike: one disk, each name held once, each local header where
+//! its directory entry says, its own, and agreeing with it on CRC-32 and
+//! sizes, each data span complete and not empty, none running into
+//! another member or the central directory — with the deep checks
+//! explicitly skipped. The tooling deflates, so an image it builds takes
+//! the structural path: for it, no member's bytes are verified here.
+//!
+//! A buffer only counts as this container when it holds exactly the
+//! tooling's six members, each stored or deflated: an archive that lacks
+//! one of them, carries another, or uses another compression method is
+//! not an image the tooling builds, and is refused as such.
 //!
 //! The MD5 values of the manifest are not checked on this side (they need
 //! the uncompressed bytes of every member). The independent Python
@@ -39,21 +45,25 @@
 //! against synthetic images built to exactly that recipe. The record is
 //! `docs/zycast/issues/007-nr7302-zip-fota-hdr1.md`.
 //!
-//! Two limits are known and pinned by the tests of this module and of
-//! [`crate::safety`], and one former limit is closed:
+//! One limit is known and pinned by the tests of this module and of
+//! [`crate::safety`], and two former limits are closed:
 //!
 //! 1. The end-of-central-directory scan takes the last signature in the
 //!    search window, as Python's `zipfile` does. An archive comment that
 //!    contains the signature is therefore misread, and such an archive is
 //!    refused as a broken ZIP rather than parsed.
-//! 2. A stored manifest whose ZIP CRC does not verify is reported like a
-//!    deflated one: not deep-checked.
+//! 2. (closed) A stored manifest whose ZIP CRC does not verify is refused
+//!    like any other stored member. It used to be reported like a deflated
+//!    one: not deep-checked, which let a damaged manifest pass as an
+//!    unread one.
 //! 3. (closed, #1307) A manifest that names members missing from the
 //!    archive is reported with their names, and the `image-header` gate
 //!    fails the image: the tooling writes the manifest from the same
 //!    partition list it zips, so a name without a member is never an
 //!    image it built, and what the receiver does with one is not known.
+//!    A manifest that names no image at all fails it for the same reason.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use conwrt_protocols::zyhdr1::{self, Hdr1Header};
@@ -64,9 +74,10 @@ use conwrt_protocols::zytrx::{self, ZytrxHeader};
 pub const BOOT_IMAGE_MEMBER: &str = "sdxlemur-boot.img";
 /// The partition manifest member.
 pub const MANIFEST_MEMBER: &str = "fotaconfig.xml";
-/// The full member set of the tooling's image (informational; only
-/// [`BOOT_IMAGE_MEMBER`] and [`MANIFEST_MEMBER`] are required for a
-/// buffer to classify as ZIP-FOTA — a real image may carry more).
+/// The members of the tooling's image, in the order its `FILES_TO_INCLUDE`
+/// lists them. A buffer classifies as ZIP-FOTA only with exactly these:
+/// the tooling cannot build an archive with one missing, and one that
+/// carries anything else was not built by it.
 pub const EXPECTED_MEMBERS: [&str; 6] = [
     "oemapp.ubi",
     "sdxlemur-sysfs.ubi",
@@ -159,6 +170,12 @@ impl BootImageStatus {
     }
 }
 
+/// How many missing manifest names [`ZipFota::manifest_missing`] carries:
+/// enough to name the problem, not a list a crafted file chooses the
+/// length of. Each name is carried by its first 80 characters, for the
+/// same reason.
+pub const MAX_REPORTED_MISSING_NAMES: usize = 8;
+
 /// A parsed NR7302 ZIP-FOTA container.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ZipFota {
@@ -168,12 +185,17 @@ pub struct ZipFota {
     pub boot_image: BootImageStatus,
     /// Whether every `<image>` name in the manifest is a member of the
     /// archive. `None` when the manifest was not deep-checked: it is
-    /// compressed, or it is stored and its ZIP CRC did not verify.
+    /// compressed. (A stored manifest whose ZIP CRC does not verify
+    /// refuses the container instead.)
     pub manifest_ok: Option<bool>,
     /// The `<image>` names in the manifest that are not members of the
-    /// archive, in manifest order, each once. Empty when every name is a
-    /// member and when the manifest was not deep-checked.
+    /// archive, in manifest order, each once, at most
+    /// [`MAX_REPORTED_MISSING_NAMES`]. Empty when every name is a member
+    /// and when the manifest was not deep-checked.
     pub manifest_missing: Vec<String>,
+    /// The stored manifest holds no `<image>` at all. `manifest_ok` is
+    /// then `Some(true)`, for want of a name to miss.
+    pub manifest_names_no_image: bool,
 }
 
 impl ZipFota {
@@ -185,6 +207,17 @@ impl ZipFota {
             .filter(|b| b.generation != BootGeneration::Hdr1)
             .map(|b| b.generation)
     }
+
+    /// The missing manifest names as one list for a message. It ends in
+    /// `…` when the list is full, so that the reader knows there may be
+    /// more.
+    pub fn missing_manifest_names(&self) -> String {
+        let mut text = self.manifest_missing.join(", ");
+        if self.manifest_missing.len() >= MAX_REPORTED_MISSING_NAMES {
+            text.push_str(", …");
+        }
+        text
+    }
 }
 
 /// Why a ZIP buffer is not a ZIP-FOTA container.
@@ -195,8 +228,16 @@ pub enum ZipFotaError {
     /// Structurally broken ZIP (bad end-of-central-directory or central
     /// directory entries).
     BadZip(&'static str),
-    /// A ZIP, but missing the members that make it an NR7302 image.
+    /// A ZIP, but missing a member that makes it an NR7302 image: the
+    /// boot image or the manifest. Without those the archive is not
+    /// recognizably this container.
     MissingMembers,
+    /// Recognizably this container (boot image and manifest present), but
+    /// lacking a partition image the tooling packs.
+    MissingMember(&'static str),
+    /// Recognizably this container, holding a member the tooling does not
+    /// pack.
+    ForeignMember(String),
     /// A stored member whose bytes do not match the CRC-32 its directory
     /// entry names: the container is damaged, and the receiver would write
     /// what it holds.
@@ -211,6 +252,14 @@ impl fmt::Display for ZipFotaError {
             Self::MissingMembers => write!(
                 f,
                 "a ZIP archive without the {BOOT_IMAGE_MEMBER} and {MANIFEST_MEMBER} members"
+            ),
+            Self::MissingMember(name) => write!(
+                f,
+                "ZIP-FOTA container without the {name} member the field tooling packs"
+            ),
+            Self::ForeignMember(name) => write!(
+                f,
+                "ZIP-FOTA container holding {name}, which the field tooling does not pack"
             ),
             Self::CorruptMember(name) => {
                 write!(
@@ -274,26 +323,53 @@ fn central_directory_offset(data: &[u8]) -> Option<usize> {
 /// A member's data span `[start, end)`: `start` after its local file
 /// header's name and extra fields (the local header is authoritative for
 /// the span: tooling-produced archives are not streamed), `end` its
-/// compressed size later. `None` when the header at `lho` is not this
-/// member's — no local signature there, or method or name differ — or the
-/// span does not end inside the archive.
-fn member_span(data: &[u8], m: &ZipMember, lho: usize) -> Option<std::ops::Range<usize>> {
-    let lh = data.get(lho..lho.checked_add(30)?)?;
+/// compressed size later. `Err(LAYOUT_UNSOUND)` when the header at `lho`
+/// is not this member's — no local signature there, or method or name
+/// differ — or the span does not end inside the archive;
+/// `Err(HEADER_DISAGREES)` when its CRC-32 or sizes differ from its
+/// directory entry's.
+fn member_span(
+    data: &[u8],
+    m: &ZipMember,
+    lho: usize,
+) -> Result<std::ops::Range<usize>, &'static str> {
+    let lh = data
+        .get(lho..lho.checked_add(30).ok_or(LAYOUT_UNSOUND)?)
+        .ok_or(LAYOUT_UNSOUND)?;
     if lh[..4] != LOCAL_MAGIC || le16(lh, 8) != m.method {
-        return None;
+        return Err(LAYOUT_UNSOUND);
     }
     let name_len = le16(lh, 26) as usize;
     let extra_len = le16(lh, 28) as usize;
     let start = lho
-        .checked_add(30)?
-        .checked_add(name_len)?
-        .checked_add(extra_len)?;
-    let name_at = lho.checked_add(30)?;
-    if data.get(name_at..name_at.checked_add(name_len)?)? != m.name.as_bytes() {
-        return None;
+        .checked_add(30)
+        .and_then(|x| x.checked_add(name_len))
+        .and_then(|x| x.checked_add(extra_len))
+        .ok_or(LAYOUT_UNSOUND)?;
+    let name_at = lho.checked_add(30).ok_or(LAYOUT_UNSOUND)?;
+    let name = data
+        .get(name_at..name_at.checked_add(name_len).ok_or(LAYOUT_UNSOUND)?)
+        .ok_or(LAYOUT_UNSOUND)?;
+    if name != m.name.as_bytes() {
+        return Err(LAYOUT_UNSOUND);
     }
-    let end = start.checked_add(usize::try_from(m.compressed_size).ok()?)?;
-    (end <= data.len()).then_some(start..end)
+    // The local header carries the same CRC-32 and sizes as the directory
+    // entry in every archive the tooling writes. A reader that took them
+    // from here would verify other bytes than one that took them from
+    // the directory, so a disagreement is not read either way.
+    if lh[14..18] != m.crc32.to_le_bytes()
+        || u64::from(le32(lh, 18)) != m.compressed_size
+        || u64::from(le32(lh, 22)) != m.size
+    {
+        return Err(HEADER_DISAGREES);
+    }
+    let end = start
+        .checked_add(usize::try_from(m.compressed_size).map_err(|_| LAYOUT_UNSOUND)?)
+        .ok_or(LAYOUT_UNSOUND)?;
+    if end > data.len() {
+        return Err(LAYOUT_UNSOUND);
+    }
+    Ok(start..end)
 }
 
 type Directory = Vec<(ZipMember, usize)>;
@@ -308,6 +384,24 @@ const LAYOUT_OVERLAP: &str = "member data runs into another member or the centra
 /// Two members carry one name: which copy the receiver writes is not
 /// known, and the boot image and the manifest are found by name.
 const DUPLICATE_NAME: &str = "two members carry the same name";
+/// A member is neither stored nor deflated. The tooling writes deflated;
+/// no other method is an archive it builds, and nothing here could read
+/// one.
+const METHOD_UNSUPPORTED: &str = "a member is neither stored nor deflated";
+/// A stored member's two sizes disagree. A reader that takes the
+/// uncompressed size would verify other bytes than one that takes the
+/// compressed size; a stored member has one length.
+const STORED_SIZES_DISAGREE: &str = "a stored member's sizes disagree";
+/// A member's local header carries a CRC-32 or sizes other than its
+/// directory entry's.
+const HEADER_DISAGREES: &str =
+    "a member's local header disagrees with its directory entry on CRC-32 or size";
+/// The end record names another disk, or two different entry counts.
+const MULTI_DISK: &str = "the archive spans disks, or its entry counts disagree";
+/// A member with no bytes. Every member of the tooling's image is a
+/// partition image or the manifest; none of them is empty.
+const EMPTY_MEMBER: &str = "a member is empty";
+const BAD_ENTRY: &str = "bad central-directory entry";
 
 /// Parse the central directory of a ZIP: members plus each member's
 /// local-header offset.
@@ -319,14 +413,20 @@ fn parse_directory(data: &[u8]) -> Result<Directory, ZipFotaError> {
     let mut p = cd_offset;
     for _ in 0..entries {
         let e = data
-            .get(p..p + 46)
+            .get(p..p.checked_add(46).ok_or(ZipFotaError::BadZip(BAD_ENTRY))?)
             .filter(|e| e[..4] == CD_MAGIC)
-            .ok_or(ZipFotaError::BadZip("bad central-directory entry"))?;
+            .ok_or(ZipFotaError::BadZip(BAD_ENTRY))?;
         let name_len = le16(e, 28) as usize;
         let extra_len = le16(e, 30) as usize;
         let comment_len = le16(e, 32) as usize;
+        let at_name = p.checked_add(46).ok_or(ZipFotaError::BadZip(BAD_ENTRY))?;
         let raw_name = data
-            .get(p + 46..p + 46 + name_len)
+            .get(
+                at_name
+                    ..at_name
+                        .checked_add(name_len)
+                        .ok_or(ZipFotaError::BadZip(BAD_ENTRY))?,
+            )
             .ok_or(ZipFotaError::BadZip("truncated member name"))?;
         let name = String::from_utf8_lossy(raw_name).into_owned();
         out.push((
@@ -339,7 +439,19 @@ fn parse_directory(data: &[u8]) -> Result<Directory, ZipFotaError> {
             },
             le32(e, 42) as usize,
         ));
-        p += 46 + name_len + extra_len + comment_len;
+        p = at_name
+            .checked_add(name_len)
+            .and_then(|x| x.checked_add(extra_len))
+            .and_then(|x| x.checked_add(comment_len))
+            .ok_or(ZipFotaError::BadZip(BAD_ENTRY))?;
+    }
+    // One disk and one count. The tooling's `zipfile` writes zeros here and
+    // refuses to read anything else; so does this.
+    if le16(data, eocd + 4) != 0
+        || le16(data, eocd + 6) != 0
+        || le16(data, eocd + 8) as usize != entries
+    {
+        return Err(ZipFotaError::BadZip(MULTI_DISK));
     }
     Ok(out)
 }
@@ -351,15 +463,8 @@ fn stored_bytes_verified<'a>(data: &'a [u8], m: &ZipMember, lho: usize) -> Optio
     if m.method != 0 {
         return None;
     }
-    let bytes = data.get(member_span(data, m, lho)?)?;
+    let bytes = data.get(member_span(data, m, lho).ok()?)?;
     (m.crc32 == zip_crc32(bytes)).then_some(bytes)
-}
-
-/// The member named `name`, stored and ZIP-CRC-verified. The archive
-/// holds each name once (`check_layout`), so the name is the entry.
-fn member_bytes_verified<'a>(data: &'a [u8], dir: &Directory, name: &str) -> Option<&'a [u8]> {
-    let (m, lho) = dir.iter().find(|(m, _)| m.name == name)?;
-    stored_bytes_verified(data, m, *lho)
 }
 
 /// The archive's layout must be sound for every member, deflated ones
@@ -377,7 +482,10 @@ fn check_layout(data: &[u8], dir: &Directory) -> Result<(), ZipFotaError> {
     }
     let mut spans: Vec<(usize, usize)> = Vec::with_capacity(dir.len());
     for (m, lho) in dir {
-        let span = member_span(data, m, *lho).ok_or(ZipFotaError::BadZip(LAYOUT_UNSOUND))?;
+        if m.method == 0 && m.size != m.compressed_size {
+            return Err(ZipFotaError::BadZip(STORED_SIZES_DISAGREE));
+        }
+        let span = member_span(data, m, *lho).map_err(ZipFotaError::BadZip)?;
         spans.push((*lho, span.end));
     }
     spans.sort_unstable();
@@ -388,6 +496,30 @@ fn check_layout(data: &[u8], dir: &Directory) -> Result<(), ZipFotaError> {
             .is_some_and(|((_, end), cd)| *end > cd);
     if overlaps {
         return Err(ZipFotaError::BadZip(LAYOUT_OVERLAP));
+    }
+    Ok(())
+}
+
+/// The archive holds exactly the tooling's members, each stored or
+/// deflated. It runs once the boot image and the manifest are there: an
+/// archive without those is not this container, and one with them plus
+/// anything else off is a damaged or a foreign container.
+fn check_members(dir: &Directory) -> Result<(), ZipFotaError> {
+    if dir.iter().any(|(m, _)| !matches!(m.method, 0 | 8)) {
+        return Err(ZipFotaError::BadZip(METHOD_UNSUPPORTED));
+    }
+    if dir.iter().any(|(m, _)| m.size == 0) {
+        return Err(ZipFotaError::BadZip(EMPTY_MEMBER));
+    }
+    for name in EXPECTED_MEMBERS {
+        if !dir.iter().any(|(m, _)| m.name == name) {
+            return Err(ZipFotaError::MissingMember(name));
+        }
+    }
+    for (m, _) in dir {
+        if !EXPECTED_MEMBERS.contains(&m.name.as_str()) {
+            return Err(ZipFotaError::ForeignMember(m.name.clone()));
+        }
     }
     Ok(())
 }
@@ -436,12 +568,13 @@ fn boot_status(bytes: &[u8]) -> BootImageStatus {
     BootImageStatus::Corrupt
 }
 
-/// Parse an NR7302 ZIP-FOTA container. `Ok` requires the boot image and
-/// the manifest members, a sound layout for every member and the bytes
-/// of every other stored member matching their CRC-32; the rest is
-/// reported, not enforced here (a stored manifest that names members
-/// the archive does not hold is reported with their names, and the
-/// `image-header` gate fails the image for it).
+/// Parse an NR7302 ZIP-FOTA container. `Ok` requires exactly the
+/// tooling's six members, each stored or deflated, a sound layout for
+/// every member, and the bytes of every stored member but the boot image
+/// matching their CRC-32; the rest is reported, not enforced here (a
+/// stored manifest that names members the archive does not hold, or no
+/// image at all, is reported, and the `image-header` gate fails the
+/// image for it).
 pub fn parse(data: &[u8]) -> Result<ZipFota, ZipFotaError> {
     if !is_zip(data) {
         return Err(ZipFotaError::NotZip);
@@ -453,14 +586,16 @@ pub fn parse(data: &[u8]) -> Result<ZipFota, ZipFotaError> {
         .iter()
         .find(|(m, _)| m.name == BOOT_IMAGE_MEMBER)
         .ok_or(ZipFotaError::MissingMembers)?;
-    if !dir.iter().any(|(m, _)| m.name == MANIFEST_MEMBER) {
-        return Err(ZipFotaError::MissingMembers);
-    }
+    let manifest = dir
+        .iter()
+        .find(|(m, _)| m.name == MANIFEST_MEMBER)
+        .ok_or(ZipFotaError::MissingMembers)?;
+    check_members(&dir)?;
 
     // Boot image: stored members are deep-verified — the ZIP member
     // CRC and the header CRCs must both hold.
     let boot_image = if boot.0.method == 0 {
-        match member_bytes_verified(data, &dir, BOOT_IMAGE_MEMBER) {
+        match stored_bytes_verified(data, &boot.0, boot.1) {
             Some(bytes) => boot_status(bytes),
             None => BootImageStatus::Corrupt,
         }
@@ -468,14 +603,21 @@ pub fn parse(data: &[u8]) -> Result<ZipFota, ZipFotaError> {
         BootImageStatus::Compressed
     };
 
-    // Manifest: when stored and its ZIP CRC verifies, every
-    // `<image>…</image>` name must be a member (the tooling's own
-    // validator reports a listed image that is not in the archive).
+    // Manifest: a stored one whose ZIP CRC fails is refused like any
+    // other stored member — its text could not be trusted. A stored one
+    // that verifies is read: every `<image>…</image>` name must be a
+    // member (the tooling's own validator reports a listed image that is
+    // not in the archive). A compressed one is not read.
     let mut manifest_ok = None;
-    let mut manifest_missing = Vec::new();
-    if let Some(bytes) = member_bytes_verified(data, &dir, MANIFEST_MEMBER) {
-        manifest_missing = manifest_missing_names(bytes, &dir);
-        manifest_ok = Some(manifest_missing.is_empty());
+    let (mut manifest_missing, mut manifest_names_no_image) = (Vec::new(), false);
+    if manifest.0.method == 0 {
+        match stored_bytes_verified(data, &manifest.0, manifest.1) {
+            Some(bytes) => {
+                (manifest_missing, manifest_names_no_image) = manifest_missing_names(bytes, &dir);
+                manifest_ok = Some(manifest_missing.is_empty());
+            }
+            None => return Err(ZipFotaError::CorruptMember(MANIFEST_MEMBER.into())),
+        }
     }
 
     // Every other stored member is a partition image, and the receiver
@@ -498,29 +640,48 @@ pub fn parse(data: &[u8]) -> Result<ZipFota, ZipFotaError> {
         boot_image,
         manifest_ok,
         manifest_missing,
+        manifest_names_no_image,
     })
 }
 
-/// Heuristic manifest check (no XML dependency): every `<image>X` value
-/// must name a member. The manifest's MD5 values need the uncompressed
-/// bytes of every member, so they stay in the Python cross-check.
-fn manifest_missing_names(bytes: &[u8], dir: &Directory) -> Vec<String> {
+/// Read a stored manifest (no XML dependency): every `<image>…</image>`
+/// name must be a member. Linear in the manifest's length: the member
+/// names go into a set, so a manifest holding thousands of names costs
+/// no more than its own size, and at most [`MAX_REPORTED_MISSING_NAMES`]
+/// are carried out, each once and in manifest order, by its first 80
+/// characters. An element that never closes counts as one name, the rest
+/// of the file: nothing after it can be read. The second value says
+/// whether the manifest holds no `<image>` at all. The manifest's MD5
+/// values need the uncompressed bytes of every member, so they stay in
+/// the Python cross-check.
+fn manifest_missing_names(bytes: &[u8], dir: &Directory) -> (Vec<String>, bool) {
+    let members: HashSet<&str> = dir.iter().map(|(m, _)| m.name.as_str()).collect();
+    let mut entries = 0usize;
     let mut missing: Vec<String> = Vec::new();
     let mut p = 0;
-    while let Some(start) = find_sub(bytes, b"<image>", p) {
-        let s = start + b"<image>".len();
-        let Some(e) = find_sub(bytes, b"</image>", s) else {
-            // an element that never closes: nothing after it can be read
-            missing.push(String::from_utf8_lossy(&bytes[s..]).into_owned());
+    while missing.len() < MAX_REPORTED_MISSING_NAMES {
+        let Some(start) = find_sub(bytes, b"<image>", p) else {
             break;
         };
-        let name = String::from_utf8_lossy(&bytes[s..e]).into_owned();
-        if !dir.iter().any(|(m, _)| m.name == name) && !missing.contains(&name) {
-            missing.push(name);
+        entries += 1;
+        let s = start + b"<image>".len();
+        // an `<image>` with no closing tag: the rest of the file is its
+        // name, and is not a member
+        let e = find_sub(bytes, b"</image>", s).unwrap_or(bytes.len());
+        // names are short; a long span is a crafted or broken manifest
+        // and is reported by its beginning only
+        let end = e.min(s + 240);
+        let name = String::from_utf8_lossy(&bytes[s..end]).into_owned();
+        let reported = name.chars().take(80).collect::<String>();
+        if !members.contains(name.as_str()) && !missing.contains(&reported) {
+            missing.push(reported);
+        }
+        if e == bytes.len() {
+            break;
         }
         p = e;
     }
-    missing
+    (missing, entries == 0)
 }
 
 fn find_sub(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -650,25 +811,38 @@ pub(crate) fn plain_zip() -> Vec<u8> {
     zip.finish()
 }
 
-/// Test support: a container with the given boot image and manifest.
+/// Test support: a container with the given boot image and manifest,
+/// the four partition images as filler.
 #[cfg(test)]
 pub(crate) fn container_with(boot: &[u8], manifest: &[u8]) -> Vec<u8> {
     let mut zip = StoredZip::default();
     zip.add("oemapp.ubi", b"synthetic oemapp");
+    zip.add("sdxlemur-sysfs.ubi", b"synthetic sysfs");
     zip.add(BOOT_IMAGE_MEMBER, boot);
+    zip.add("NON-HLOS.ubi", b"synthetic nonhlos");
     zip.add("multifota.bin", b"synthetic fota");
     zip.add(MANIFEST_MEMBER, manifest);
     zip.finish()
 }
 
-/// Test support: the container `synthetic` builds, with the boot member
+/// Test support: the container `synthetic` builds, with one member
 /// marked deflated in both its headers (its bytes are unchanged: the
 /// point is only that the parser must not read them).
 #[cfg(test)]
-pub(crate) fn synthetic_deflated(id: BootIdentity<'_>, boot_payload_len: usize) -> Vec<u8> {
+pub(crate) fn synthetic_member_deflated(
+    id: BootIdentity<'_>,
+    boot_payload_len: usize,
+    member: &str,
+) -> Vec<u8> {
     let mut data = synthetic(id, boot_payload_len);
-    mark_boot_deflated(data.as_mut_slice());
+    mark_member_deflated(data.as_mut_slice(), member);
     data
+}
+
+/// Test support: `synthetic`, the boot member marked deflated.
+#[cfg(test)]
+pub(crate) fn synthetic_deflated(id: BootIdentity<'_>, boot_payload_len: usize) -> Vec<u8> {
+    synthetic_member_deflated(id, boot_payload_len, BOOT_IMAGE_MEMBER)
 }
 
 /// Test support: [`container_with`], with the boot member marked deflated
@@ -676,17 +850,17 @@ pub(crate) fn synthetic_deflated(id: BootIdentity<'_>, boot_payload_len: usize) 
 #[cfg(test)]
 pub(crate) fn container_with_deflated_boot(boot: &[u8], manifest: &[u8]) -> Vec<u8> {
     let mut data = container_with(boot, manifest);
-    mark_boot_deflated(data.as_mut_slice());
+    mark_member_deflated(data.as_mut_slice(), BOOT_IMAGE_MEMBER);
     data
 }
 
-/// Mark the boot member deflated in both its headers (its bytes are
-/// unchanged: the point is only that the parser must not read them).
+/// Mark a member deflated in both its headers (its bytes are unchanged:
+/// the point is only that the parser must not read them).
 #[cfg(test)]
-fn mark_boot_deflated(data: &mut [u8]) {
+fn mark_member_deflated(data: &mut [u8], member: &str) {
     let eocd = data.len() - 22;
     let cd = le32(data, eocd + 16) as usize;
-    let name = BOOT_IMAGE_MEMBER.as_bytes();
+    let name = member.as_bytes();
     let lho = data[..cd]
         .windows(name.len())
         .position(|w| w == name)
@@ -698,8 +872,8 @@ fn mark_boot_deflated(data: &mut [u8]) {
             .position(|w| w == name)
             .expect("name in the central directory")
         - 46;
-    data[lho + 8..lho + 10].copy_from_slice(&8u16.to_le_bytes());
-    data[entry + 10..entry + 12].copy_from_slice(&8u16.to_le_bytes());
+    data[lho + 8..lho + 10].copy_from_slice(&METHOD_DEFLATED.to_le_bytes());
+    data[entry + 10..entry + 12].copy_from_slice(&METHOD_DEFLATED.to_le_bytes());
 }
 
 impl StoredZip {
@@ -832,6 +1006,8 @@ mod tests {
         assert_eq!(boot.board_id, "NR7302");
         assert_eq!(boot.version, "9.99(ZIP.1)conwrt-recovery");
         assert_eq!(f.manifest_ok, Some(true));
+        assert!(f.manifest_missing.is_empty());
+        assert!(!f.manifest_names_no_image);
         assert_eq!(f.boot_generation_mismatch(), None);
         // every member of the tooling's image is present
         for name in EXPECTED_MEMBERS {
@@ -870,6 +1046,7 @@ mod tests {
         );
         let f = parse(&data).expect("container");
         assert_eq!(f.manifest_ok, Some(false));
+        assert_eq!(f.manifest_missing, ["missing.ubi"]);
     }
 
     #[test]
@@ -904,6 +1081,7 @@ mod tests {
         assert_eq!(f.boot_generation_mismatch(), None);
         // the manifest is stored, so it is still deep-checked
         assert_eq!(f.manifest_ok, Some(true));
+        assert!(f.manifest_missing.is_empty());
         // the member table reports the method it saw
         let boot = f
             .members
@@ -974,25 +1152,20 @@ mod tests {
         .expect("container");
         assert_eq!(f.manifest_ok, Some(true));
         assert!(f.manifest_missing.is_empty());
+        assert!(!f.manifest_names_no_image);
     }
 
-    // PINNED, not endorsed — module limit 2. A stored manifest whose ZIP
-    // CRC fails is reported exactly like a deflated one (`None`), so the
-    // gate's "not deep-checked" wording covers both and the corruption
-    // itself is not announced.
+    // A stored manifest whose ZIP CRC fails is refused like any other
+    // stored member. Until it was, such a file read as "not
+    // deep-checked" and passed on a PASS line.
     #[test]
-    fn a_stored_manifest_with_a_bad_crc_reads_as_not_deep_checked() {
+    fn a_stored_manifest_with_a_bad_crc_is_refused() {
         let marker = b"<image>oemapp.ubi</image>";
         let mut data = synthetic(nr7302("v"), 16);
         corrupt_member_bytes(&mut data, marker);
-        let f = parse(&data).expect("container");
-        assert_eq!(f.manifest_ok, None);
         assert_eq!(
-            f.boot_image
-                .verified()
-                .expect("boot image unaffected")
-                .generation,
-            BootGeneration::Hdr1
+            parse(&data),
+            Err(ZipFotaError::CorruptMember(MANIFEST_MEMBER.into()))
         );
     }
 
@@ -1044,6 +1217,14 @@ mod tests {
             BootImageStatus::Compressed
         ));
         let boot = |data: &[u8]| directory_entry(data, BOOT_IMAGE_MEMBER);
+        // Write a size into both headers, as a sound archive has it: the
+        // cases below are about the span, not about the two headers
+        // disagreeing (that is the test after this one).
+        fn sizes_together(data: &mut [u8], entry: usize, at: usize, word: u32) {
+            data[entry + at..entry + at + 4].copy_from_slice(&word.to_le_bytes());
+            let lho = le32(data, entry + 42) as usize;
+            data[lho + at - 2..lho + at + 2].copy_from_slice(&word.to_le_bytes());
+        }
 
         // 1. the offset points outside the archive
         let mut data = sound.clone();
@@ -1071,7 +1252,7 @@ mod tests {
         // 3. the compressed size runs past the end of the archive
         let mut data = sound.clone();
         let e = boot(&data);
-        data[e + 20..e + 24].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        sizes_together(&mut data, e, 20, 0xFFFF_FFF0);
         assert_eq!(
             parse(&data),
             Err(ZipFotaError::BadZip(LAYOUT_UNSOUND)),
@@ -1082,22 +1263,97 @@ mod tests {
         let mut data = sound.clone();
         let e = boot(&data);
         let size = le32(&data, e + 20);
-        data[e + 20..e + 24].copy_from_slice(&(size + 64).to_le_bytes());
+        sizes_together(&mut data, e, 20, size + 64);
         assert_eq!(
             parse(&data),
             Err(ZipFotaError::BadZip(LAYOUT_OVERLAP)),
             "into the next member"
         );
 
-        // 5. the last member's span runs into the central directory
+        // 5. the last member's span runs into the central directory (the
+        //    manifest is stored, so both of its sizes move together)
         let mut data = sound.clone();
         let e = directory_entry(&data, MANIFEST_MEMBER);
         let size = le32(&data, e + 20);
-        data[e + 20..e + 24].copy_from_slice(&(size + 16).to_le_bytes());
+        sizes_together(&mut data, e, 20, size + 16);
+        sizes_together(&mut data, e, 24, size + 16);
         assert_eq!(
             parse(&data),
             Err(ZipFotaError::BadZip(LAYOUT_OVERLAP)),
             "into the directory"
+        );
+    }
+
+    // The local header carries the same CRC-32 and sizes as the directory
+    // entry in every archive the tooling writes. Where they disagree, a
+    // reader is being told two things about one member: refused, whichever
+    // copy is right.
+    #[test]
+    fn a_local_header_that_disagrees_with_its_directory_entry_is_refused() {
+        let sound = synthetic(nr7302("v"), 16);
+        let e = directory_entry(&sound, "oemapp.ubi");
+        let lho = le32(&sound, e + 42) as usize;
+        for (at, width) in [(14usize, 4usize), (18, 4), (22, 4)] {
+            let mut data = sound.clone();
+            let mut field = data[lho + at..lho + at + width].to_vec();
+            field[0] ^= 0x01;
+            data[lho + at..lho + at + width].copy_from_slice(&field);
+            assert_eq!(
+                parse(&data),
+                Err(ZipFotaError::BadZip(HEADER_DISAGREES)),
+                "local header byte {at}"
+            );
+        }
+        assert!(parse(&sound).is_ok(), "the control parses");
+    }
+
+    // `zipfile` refuses an archive that spans disks; so does this, and an
+    // end record whose two entry counts disagree.
+    #[test]
+    fn a_multi_disk_end_record_is_refused() {
+        let sound = synthetic(nr7302("v"), 16);
+        let eocd = sound.len() - 22;
+        for (at, word) in [(4usize, 1u16), (6, 1), (8, 5)] {
+            let mut data = sound.clone();
+            data[eocd + at..eocd + at + 2].copy_from_slice(&word.to_le_bytes());
+            assert_eq!(
+                parse(&data),
+                Err(ZipFotaError::BadZip(MULTI_DISK)),
+                "end record byte {at}"
+            );
+        }
+    }
+
+    // Every member is a partition image or the manifest: an empty one is
+    // a build that lost a file, not an image to send.
+    #[test]
+    fn an_empty_member_is_refused_by_name() {
+        for empty in ["oemapp.ubi", MANIFEST_MEMBER] {
+            let mut zip = StoredZip::default();
+            for member in EXPECTED_MEMBERS {
+                zip.add(member, if member == empty { b"" } else { b"filler" });
+            }
+            assert_eq!(
+                parse(&zip.finish()),
+                Err(ZipFotaError::BadZip(EMPTY_MEMBER)),
+                "{empty}"
+            );
+        }
+    }
+
+    // A stored member has one length. A directory entry whose uncompressed
+    // size differs from its compressed size would be read as `size` bytes
+    // by Python's `zipfile` and verified over `compressed_size` bytes
+    // here: refused rather than read two ways.
+    #[test]
+    fn a_stored_member_whose_sizes_disagree_is_refused() {
+        let mut data = synthetic(nr7302("v"), 16);
+        let e = directory_entry(&data, "oemapp.ubi");
+        let size = le32(&data, e + 24);
+        data[e + 24..e + 28].copy_from_slice(&(size + 1).to_le_bytes());
+        assert_eq!(
+            parse(&data),
+            Err(ZipFotaError::BadZip(STORED_SIZES_DISAGREE))
         );
     }
 
@@ -1153,6 +1409,172 @@ mod tests {
     fn the_writer_emits_no_comment() {
         let data = synthetic(nr7302("v"), 16);
         assert_eq!(le16(&data, data.len() - 2), 0);
-        assert_eq!(parse(&data).expect("container").manifest_ok, Some(true));
+        let f = parse(&data).expect("container");
+        assert_eq!(f.manifest_ok, Some(true));
+        assert!(f.manifest_missing.is_empty());
+    }
+
+    // The tooling packs six members and nothing else, each deflated. A
+    // member under another compression method is not an archive it
+    // builds — and not one anything here could read.
+    #[test]
+    fn a_member_under_another_compression_method_is_refused() {
+        let mut data = synthetic(nr7302("v"), 16);
+        let e = directory_entry(&data, BOOT_IMAGE_MEMBER);
+        let lho = le32(&data, e + 42) as usize;
+        data[lho + 8..lho + 10].copy_from_slice(&12u16.to_le_bytes());
+        data[e + 10..e + 12].copy_from_slice(&12u16.to_le_bytes());
+        assert_eq!(parse(&data), Err(ZipFotaError::BadZip(METHOD_UNSUPPORTED)));
+
+        // an archive that is not this container keeps its classification:
+        // the method rule is applied only to a recognizable container
+        let mut zip = StoredZip::default();
+        zip.add("readme.txt", b"not a firmware image");
+        let mut data = zip.finish();
+        let e = directory_entry(&data, "readme.txt");
+        let lho = le32(&data, e + 42) as usize;
+        data[lho + 8..lho + 10].copy_from_slice(&12u16.to_le_bytes());
+        data[e + 10..e + 12].copy_from_slice(&12u16.to_le_bytes());
+        assert_eq!(parse(&data), Err(ZipFotaError::MissingMembers));
+    }
+
+    // Boot image and manifest present, but not all six: the tooling
+    // cannot build such an archive, so it is a damaged container, not
+    // "not an NR7302 image".
+    #[test]
+    fn a_container_lacking_a_partition_member_is_refused_by_name() {
+        let without = |name: &str| {
+            let mut zip = StoredZip::default();
+            for member in EXPECTED_MEMBERS {
+                if member != name {
+                    zip.add(member, b"filler");
+                }
+            }
+            zip.finish()
+        };
+        for name in [
+            "oemapp.ubi",
+            "sdxlemur-sysfs.ubi",
+            "NON-HLOS.ubi",
+            "multifota.bin",
+        ] {
+            assert_eq!(
+                parse(&without(name)),
+                Err(ZipFotaError::MissingMember(name)),
+                "{name}"
+            );
+        }
+        assert!(
+            parse(&synthetic(nr7302("v"), 16)).is_ok(),
+            "the control parses"
+        );
+    }
+
+    #[test]
+    fn a_member_the_tooling_does_not_pack_is_refused_by_name() {
+        let with_extra = |extra: &str| {
+            let mut zip = StoredZip::default();
+            for member in EXPECTED_MEMBERS {
+                zip.add(member, b"filler");
+            }
+            zip.add(extra, b"filler");
+            zip.finish()
+        };
+        for extra in [
+            "evil.sh",
+            "../../../etc/passwd",
+            "sdxlemur-boot.img.bak",
+            "oemapp.ubi/",
+        ] {
+            assert_eq!(
+                parse(&with_extra(extra)),
+                Err(ZipFotaError::ForeignMember(extra.into())),
+                "{extra}"
+            );
+        }
+    }
+
+    // A stored manifest that names no image at all is reported as such:
+    // an empty or a text file passed as "every <image> name is a member"
+    // before, with no image named.
+    #[test]
+    fn a_manifest_that_names_no_image_is_reported_as_such() {
+        let cases: [&[u8]; 2] = [b"<fota/>", b"not xml at all"];
+        for manifest in cases {
+            let data = container_with(&synthetic_boot_image(nr7302("v"), 16), manifest);
+            let f = parse(&data).expect("the container still parses");
+            assert!(f.manifest_names_no_image, "{manifest:?}");
+            assert_eq!(f.manifest_ok, Some(true), "{manifest:?}");
+            assert!(f.manifest_missing.is_empty(), "{manifest:?}");
+        }
+    }
+
+    #[test]
+    fn a_compressed_manifest_is_not_read() {
+        let data = synthetic_member_deflated(nr7302("v"), 16, MANIFEST_MEMBER);
+        let f = parse(&data).expect("container");
+        assert_eq!(f.manifest_ok, None);
+        assert!(f.manifest_missing.is_empty());
+        assert!(!f.manifest_names_no_image);
+        assert!(matches!(f.boot_image, BootImageStatus::Verified(_)));
+    }
+
+    // The member names are looked up in a set: a manifest holding
+    // thousands of names costs its own length, not names times members,
+    // and a name is carried out once.
+    #[test]
+    fn a_manifest_with_thousands_of_names_reports_each_missing_name_once() {
+        let mut manifest = Vec::new();
+        for _ in 0..20_000 {
+            manifest.extend_from_slice(b"<partition><image>oemapp.ubi</image></partition>");
+            manifest.extend_from_slice(b"<partition><image>missing.ubi</image></partition>");
+        }
+        let data = container_with(&synthetic_boot_image(nr7302("v"), 16), &manifest);
+        let f = parse(&data).expect("container");
+        assert_eq!(f.manifest_ok, Some(false));
+        assert_eq!(f.manifest_missing, ["missing.ubi"]);
+    }
+
+    #[test]
+    fn a_manifest_name_is_reported_by_its_beginning_only() {
+        let cases = [
+            (
+                format!("<image>{}</image>", "x".repeat(400)),
+                "x".repeat(80),
+            ),
+            (format!("<image>{}", "y".repeat(400)), "y".repeat(80)),
+        ];
+        for (manifest, expected) in cases {
+            let data = container_with(&synthetic_boot_image(nr7302("v"), 16), manifest.as_bytes());
+            let f = parse(&data).expect("container");
+            assert_eq!(f.manifest_missing, [expected.as_str()], "{manifest:?}");
+        }
+    }
+
+    // The list carried out is bounded: a manifest gets to choose eight
+    // names for the gate's text, not the length of it.
+    #[test]
+    fn a_manifest_reporting_many_missing_names_carries_eight() {
+        let mut manifest = Vec::new();
+        for i in 0..40 {
+            manifest.extend_from_slice(format!("<image>absent-{i:02}.ubi</image>").as_bytes());
+        }
+        let data = container_with(&synthetic_boot_image(nr7302("v"), 16), &manifest);
+        let f = parse(&data).expect("container");
+        assert_eq!(f.manifest_ok, Some(false));
+        assert_eq!(f.manifest_missing.len(), MAX_REPORTED_MISSING_NAMES);
+        assert_eq!(
+            f.manifest_missing,
+            (0..8)
+                .map(|i| format!("absent-{i:02}.ubi"))
+                .collect::<Vec<_>>()
+        );
+
+        // the same for an element that never closes: the rest of the file
+        // is its name, and is carried by its beginning only
+        let manifest = format!("<image>{}", "z".repeat(100_000));
+        let data = container_with(&synthetic_boot_image(nr7302("v"), 16), manifest.as_bytes());
+        let f = parse(&data).expect("container");
+        assert_eq!(f.manifest_missing, ["z".repeat(80)]);
     }
 }
