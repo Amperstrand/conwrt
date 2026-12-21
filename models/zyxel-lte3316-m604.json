@@ -11,9 +11,10 @@
     "target": "ramips/mt7620",
     "device": "zyxel,lte3316-m604",
     "profile": "zyxel_lte3316-m604",
-    "version": "0.0.0",
-    "_comment": "Requires the community MT7620 NFC NAND driver (openwrt-devel [PATCH 1/3] 2026-12-08, ramips: mt7620: add MediaTek MT7620 NAND controller driver) \u2014 not in mainline at port time; carried as a patch until upstreamed",
-    "default_ip": "192.168.1.1"
+    "version": "25",
+    "_comment": "The working image is a CUSTOM build from OpenWrt main + the community MT7620 NFC NAND driver patch (not yet mainline; see the recipe). The release pin records the line the ASU fallback resolves \u2014 a vanilla 25.12.6 image will NOT boot usefully on this species (no NAND support in mainline mt7620); flash only the custom-built artifacts from recipes/zyxel/lte3316-m604/recovery-kit/.",
+    "default_ip": "192.168.1.1",
+    "release": "25.12.6"
   },
   "hardware": {
     "soc": "MediaTek MT7620A (MIPS 24KEc @ 580MHz, mips32r2 LE)",
