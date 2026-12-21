@@ -614,8 +614,8 @@ fn legacy_flat_zycast_validate_remains_compatible() {
 
 #[test]
 fn analyze_bootloader_handles_a_profile_without_a_partition_table() {
-    // Several profiles carry no partitions (NR7102, NR7103, NR5101,
-    // LTE7480-M804, NR7302); --profile used to index partitions[0].
+    // Several profiles carry no partitions (NR7103, NR5101, LTE7480-M804,
+    // NR7302); --profile used to index partitions[0].
     let dir = tmpdir("analyze");
     let dump = dir.join("dump.bin");
     let bytes: Vec<u8> = (0..65_536u32).map(|i| i as u8).collect();
@@ -626,7 +626,7 @@ fn analyze_bootloader_handles_a_profile_without_a_partition_table() {
             "bootloader",
             dump.to_str().unwrap(),
             "--profile",
-            "nr7102",
+            "nr7103",
             "--full-flash",
         ])
         .output()
@@ -634,4 +634,229 @@ fn analyze_bootloader_handles_a_profile_without_a_partition_table() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{text}");
     assert!(text.contains("has no partition table"), "{text}");
+}
+
+/// A synthetic HDR2 image for the NR7102, as the simulator builds one.
+fn hdr2_image(dir: &std::path::Path) -> std::path::PathBuf {
+    let p = conwrt_zycast::registry::get("nr7102").expect("NR7102 profile");
+    let path = dir.join("Kernel.hdr2");
+    std::fs::write(
+        &path,
+        conwrt_zycast::sim::make_test_image(p, 8192, "9.99(CLI.1)conwrt"),
+    )
+    .unwrap();
+    path
+}
+
+/// A plain-generation (`HDR0`) image with a given model id.
+fn hdr0_image(modelid: u32, version: &str) -> Vec<u8> {
+    let payload = vec![0x44u8; 1024];
+    let mut hdr = [0u8; conwrt_protocols::zytrx::HEADER_LEN];
+    conwrt_protocols::zytrx::ZytrxHeader::build(
+        &payload, "NR7102", "en7565", modelid, version, &mut hdr,
+    );
+    let mut image = hdr.to_vec();
+    image.extend_from_slice(&payload);
+    image
+}
+
+#[test]
+fn a_held_profile_refuses_to_send_until_released() {
+    // The NR7102's stock receiver is on the campaign stop-list: the profile
+    // carries a hold, and only --release-hold lifts it.
+    let dir = tmpdir("held");
+    let image = hdr2_image(&dir);
+    let base = [
+        "zycast",
+        "send",
+        "--profile",
+        "nr7102",
+        "--allow-unverified",
+        "--dry-run",
+        "--interface",
+        "127.0.0.1",
+    ];
+
+    let out = conwrt()
+        .args(base)
+        .arg(image.to_str().unwrap())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("hold") && text.contains("--release-hold"),
+        "{text}"
+    );
+
+    // Released: a small image at the default 15 loops ends long before the
+    // daemon arms, so the plan itself is refused and names what would work.
+    let out = conwrt()
+        .args(base)
+        .args(["--release-hold"])
+        .arg(image.to_str().unwrap())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("arms 55 s after power-on and then waits 3 s") && text.contains("--loops"),
+        "{text}"
+    );
+
+    // With enough loops the dry run prints the receiver's rule.
+    let out = conwrt()
+        .args(base)
+        .args(["--release-hold", "--loops", "400"])
+        .arg(image.to_str().unwrap())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("receiver      : a daemon in the stock firmware, an install path"),
+        "{text}"
+    );
+    assert!(
+        text.contains("arms 55 s after power-on, then waits 3 s for a first packet"),
+        "{text}"
+    );
+    assert!(
+        text.contains("start rule    : start this sender FIRST, then power the unit on"),
+        "{text}"
+    );
+    assert!(
+        text.contains("window cover  : 400 loops keep the stream up for"),
+        "{text}"
+    );
+
+    // A plain-generation image with this model's id is refused all the
+    // same: the daemon reads the magic before anything else.
+    let plain = dir.join("plain.bin");
+    std::fs::write(&plain, hdr0_image(0x0701_0002, "1.00(ABYD.2)C0")).unwrap();
+    let out = conwrt()
+        .args(base)
+        .args(["--release-hold", "--loops", "400"])
+        .arg(plain.to_str().unwrap())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{text}");
+    assert!(text.contains("conwrt hdr2 build"), "{text}");
+}
+
+#[test]
+fn a_userspace_receiver_is_simulated_on_its_own_clock() {
+    // The daemon arms 55 s after power-on: 15 short loops never reach it,
+    // the report says so and the command exits non-zero.
+    let short = conwrt()
+        .args([
+            "zycast",
+            "simulate",
+            "--profile",
+            "nr7102",
+            "--allow-unverified",
+            "--loops",
+            "15",
+            "--image-size",
+            "1024",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !short.status.success(),
+        "a stream that misses the window is not a rehearsal"
+    );
+    let text = String::from_utf8_lossy(&short.stdout);
+    assert!(text.contains("\"success\": false"), "{}", text);
+    assert!(text.contains("\"covered\": false"), "{}", text);
+    assert!(text.contains("\"class\": \"userspace\""), "{}", text);
+    let err = String::from_utf8_lossy(&short.stderr);
+    assert!(err.contains("the stream ends after"), "{}", err);
+
+    let full = conwrt()
+        .args([
+            "zycast",
+            "simulate",
+            "--profile",
+            "nr7102",
+            "--allow-unverified",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let text = String::from_utf8_lossy(&full.stdout);
+    assert!(text.contains("\"success\": true"), "{}", text);
+    assert!(text.contains("\"covered\": true"), "{}", text);
+    assert!(text.contains("\"class\": \"userspace\""), "{}", text);
+}
+
+#[test]
+fn builders_refuse_a_profile_of_the_other_generation() {
+    let dir = tmpdir("generations");
+    let payload = dir.join("payload.bin");
+    std::fs::write(&payload, vec![0x55u8; 1024]).unwrap();
+
+    // The NR7102 takes HDR2: the plain builder says which one to use.
+    let out = conwrt()
+        .args([
+            "zytrx",
+            "build",
+            "--profile",
+            "nr7102",
+            "--sw-version",
+            "x",
+            payload.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("conwrt hdr2 build"), "{text}");
+
+    // An NR7101 profile is refused by the HDR2 builder, before any
+    // template is read.
+    let out = conwrt()
+        .args([
+            "hdr2",
+            "build",
+            "--profile",
+            "nr7101",
+            "--template",
+            payload.to_str().unwrap(),
+            payload.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("conwrt zytrx build"), "{text}");
 }

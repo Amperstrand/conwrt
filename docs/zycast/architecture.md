@@ -36,19 +36,32 @@ crates/conwrt-protocols    no_std: zycast packets + checksum
 6. **Image types** — profiles list only evidenced types; `bootbase` is
    structurally impossible (profile validation refuses it).
 7. **No receiver assumptions** — every receiver behaviour (allowed types,
-   write map, erase geometry, signature gate, dual-partition write) is
-   injected per profile.
+   write map, erase geometry, signature gate, dual-partition write,
+   receiver class, image generation, send hold) is injected per profile.
 8. **No ACKs** — receiver silence is documented; `observe` +
    `tcpdump igmp` are the wire-side evidence tools; the simulator is the
    pre-flight verification.
 9. **Simulator is profile-driven** — the NR7101 is one profile; the same
    sim runs every model in the matrix test.
+10. **Two receiver classes** — a profile without a `receiver` block has a
+   bootloader-level receiver that listens on every boot. A `receiver` block
+   (`class: userspace`) describes a daemon in the vendor firmware: it arms
+   `arms_after_s` after power-on, waits `waits_s` for a first packet and,
+   with `after_write: parks`, takes one transfer per power cycle. The plan
+   refuses a bounded stream that ends before such a window; the simulator
+   places every datagram on the sender's clock and feeds only what falls
+   inside it.
 
 ## Evidence-first profiles
 
 `evidence.grade` (proven → blocked) drives the profile gate. The write
 map always comes from bootloader evidence (serial captures), never from
 the DTS partition layout; DTS data is labelled as such in the notes.
+
+A profile may carry `zycast.send_hold`: text that names who may lift it.
+`send` and `validate` refuse until `--release-hold`; the flag is not a second
+`--allow-unverified` — it turns the hold into a warning — and nothing in conwrt
+can check who passes it. `simulate` ignores a hold: no packet leaves the host.
 
 ## Test architecture
 

@@ -25,6 +25,15 @@
 //!   partition name, meaning "the whole partition"), the partition exists
 //!   in `partitions`, and `max_image_bytes` fits into every target.
 //! * `model_id`, when present, is 8 hex digits (4 BCD digits).
+//! * `receiver` names where the zycast receiver lives (the bootloader, or a
+//!   daemon in the running vendor firmware), how long after power-on it
+//!   arms, how long it then waits for a first packet, and what it does
+//!   after an accepted transfer. A profile without the block has the
+//!   bootloader-level receiver that listens on every boot.
+//! * `image_format` names the vendor container generation the receiver
+//!   takes; without it the plain `zytrx` (`HDR0`) generation.
+//! * `send_hold` is a hold on `send` with its reason: nothing is sent to
+//!   that model until `--release-hold` is passed.
 
 use conwrt_protocols::zycast_wire::{CHUNK_SIZE, ImageType};
 use serde::{Deserialize, Serialize};
@@ -32,6 +41,124 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
+
+/// Where the zycast receiver of a model lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiverClass {
+    /// In the bootloader: it listens on every boot, so it works with dead
+    /// firmware and is a rescue path (the NR7101).
+    Bootloader,
+    /// A daemon in the running vendor firmware, started late in boot. It
+    /// needs a bootable stock system, so it is an install path and not a
+    /// rescue path (the NR7102, the NR7103).
+    Userspace,
+}
+
+impl ReceiverClass {
+    /// The name used in profiles and reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Bootloader => "bootloader",
+            Self::Userspace => "userspace",
+        }
+    }
+}
+
+impl fmt::Display for ReceiverClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// What the receiver does after a complete, accepted transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AfterWrite {
+    /// Reboots into the new image and listens again on the next boot, so
+    /// an unbounded sender is a reflash loop.
+    Reboot,
+    /// Accepts nothing more until the unit is power-cycled: one accepted
+    /// transfer per power cycle.
+    Parks,
+}
+
+impl AfterWrite {
+    /// The name used in profiles and reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Reboot => "reboot",
+            Self::Parks => "parks",
+        }
+    }
+}
+
+impl fmt::Display for AfterWrite {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The vendor container generation a receiver takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFormat {
+    /// The 380-byte big-endian header (`HDR0`, `0RDH`): `zytrx`.
+    Zytrx,
+    /// The 656-byte little-endian header (`HDR2`), the EcoNet generation.
+    Hdr2,
+}
+
+impl ImageFormat {
+    /// The CLI builder for this generation.
+    pub fn builder(self) -> &'static str {
+        match self {
+            Self::Zytrx => "conwrt zytrx build",
+            Self::Hdr2 => "conwrt hdr2 build",
+        }
+    }
+
+    /// The generation in words.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Zytrx => "the plain generation (380-byte big-endian header)",
+            Self::Hdr2 => "the HDR2 generation (656-byte little-endian header)",
+        }
+    }
+
+    /// The name used in profiles and reports.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Zytrx => "zytrx",
+            Self::Hdr2 => "hdr2",
+        }
+    }
+}
+
+impl fmt::Display for ImageFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The receiver of a model: where it lives and how it behaves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Receiver {
+    /// Bootloader-level, or a daemon in the vendor firmware.
+    pub class: ReceiverClass,
+    /// Seconds after power-on before the receiver listens. `None` when it
+    /// was not measured.
+    #[serde(default)]
+    pub arms_after_s: Option<u64>,
+    /// Seconds the receiver waits for a first packet once it has armed,
+    /// before it gives up until the next boot. `None` when it was not
+    /// measured.
+    #[serde(default)]
+    pub waits_s: Option<u64>,
+    /// What it does after a complete, accepted transfer.
+    pub after_write: AfterWrite,
+}
 
 /// How much evidence backs a profile. Profiles are only as trustworthy as
 /// the hardware observations behind them.
@@ -193,6 +320,12 @@ pub struct ZycastConfig {
     pub default_flags: Vec<String>,
     /// Default country code (two uppercase ASCII characters).
     pub country_code: String,
+    /// A hold on `send`, with its reason: the receiver of this model is not
+    /// to be used until the authorization the text names exists (for
+    /// example a row in an owner's decision log). `send` and `validate`
+    /// refuse until `--release-hold`; `None` means no hold.
+    #[serde(default)]
+    pub send_hold: Option<String>,
 }
 
 /// Evidence provenance of a profile.
@@ -230,6 +363,14 @@ pub struct Profile {
     pub partitions: Vec<Partition>,
     /// Evidence provenance.
     pub evidence: Evidence,
+    /// The vendor container generation the receiver takes; absent means
+    /// the plain `zytrx` (`HDR0`) generation.
+    #[serde(default)]
+    pub image_format: Option<ImageFormat>,
+    /// The zycast receiver of this model; absent means a bootloader-level
+    /// receiver that listens on every boot and reboots after a write.
+    #[serde(default)]
+    pub receiver: Option<Receiver>,
 }
 
 /// Validation failures for a [`Profile`].
@@ -423,6 +564,43 @@ impl Profile {
             .supported_types
             .iter()
             .any(|s| image_type_from_name(s) == Some(ty))
+    }
+
+    /// The container generation this model's receiver takes.
+    pub fn image_format(&self) -> ImageFormat {
+        self.image_format.unwrap_or(ImageFormat::Zytrx)
+    }
+
+    /// Where the receiver lives: `bootloader` when the profile says nothing.
+    pub fn receiver_class(&self) -> ReceiverClass {
+        self.receiver
+            .as_ref()
+            .map(|r| r.class)
+            .unwrap_or(ReceiverClass::Bootloader)
+    }
+
+    /// What the receiver does after an accepted transfer: `reboot` when
+    /// the profile says nothing.
+    pub fn after_write(&self) -> AfterWrite {
+        self.receiver
+            .as_ref()
+            .map(|r| r.after_write)
+            .unwrap_or(AfterWrite::Reboot)
+    }
+
+    /// The partitions a `ras` image is written to, by name, when the
+    /// profile's write map names any.
+    pub fn ras_targets(&self) -> Vec<&str> {
+        self.zycast
+            .write_map
+            .get("ras")
+            .map(|targets| {
+                targets
+                    .iter()
+                    .map(|t| t.split('@').next().unwrap_or(t).trim())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -647,5 +825,79 @@ pub(crate) mod tests {
         assert!(!EvidenceGrade::Derived.sends_by_default());
         assert!(!EvidenceGrade::Unverified.sends_by_default());
         assert!(!EvidenceGrade::Blocked.sends_by_default());
+    }
+
+    #[test]
+    fn a_profile_without_a_receiver_block_is_the_bootloader_kind() {
+        let p = Profile::from_json(MINIMAL).unwrap();
+        assert_eq!(p.receiver_class(), ReceiverClass::Bootloader);
+        assert_eq!(p.after_write(), AfterWrite::Reboot);
+        assert_eq!(p.image_format(), ImageFormat::Zytrx);
+        assert!(p.zycast.send_hold.is_none());
+    }
+
+    /// `MINIMAL` with the block of a stock-userspace receiver, the plain
+    /// generation swapped for `HDR2`, and a hold.
+    fn userspace_profile() -> Profile {
+        let text = MINIMAL.replace(
+            "\"evidence\": {",
+            "\"image_format\": \"hdr2\",
+            \"receiver\": { \"class\": \"userspace\", \"arms_after_s\": 55, \"waits_s\": 3, \
+                          \"after_write\": \"parks\" },
+            \"evidence\": {",
+        );
+        Profile::from_json(&text).unwrap()
+    }
+
+    #[test]
+    fn the_receiver_contract_parses() {
+        let p = userspace_profile();
+        let rx = p.receiver.as_ref().expect("receiver block");
+        assert_eq!(rx.class, ReceiverClass::Userspace);
+        assert_eq!(rx.arms_after_s, Some(55));
+        assert_eq!(rx.waits_s, Some(3));
+        assert_eq!(rx.after_write, AfterWrite::Parks);
+        assert_eq!(p.receiver_class(), ReceiverClass::Userspace);
+        assert_eq!(p.after_write(), AfterWrite::Parks);
+        assert_eq!(p.image_format(), ImageFormat::Hdr2);
+        assert_eq!(p.ras_targets(), ["Kernel", "Kernel2"]);
+    }
+
+    #[test]
+    fn an_unmeasured_arm_time_stays_unknown() {
+        let text = MINIMAL.replace(
+            "\"evidence\": {",
+            "\"receiver\": { \"class\": \"userspace\", \"waits_s\": 10, \"after_write\": \"parks\" },
+            \"evidence\": {",
+        );
+        let p = Profile::from_json(&text).unwrap();
+        assert_eq!(p.receiver.as_ref().unwrap().arms_after_s, None);
+        assert_eq!(p.receiver.as_ref().unwrap().waits_s, Some(10));
+    }
+
+    #[test]
+    fn a_send_hold_and_its_release_are_profile_data() {
+        let text = MINIMAL.replace(
+            "\"country_code\": \"FF\"",
+            "\"country_code\": \"FF\", \"send_hold\": \"a row in the decision log\"",
+        );
+        let p = Profile::from_json(&text).unwrap();
+        assert_eq!(
+            p.zycast.send_hold.as_deref(),
+            Some("a row in the decision log")
+        );
+    }
+
+    #[test]
+    fn an_unknown_receiver_field_is_refused() {
+        let text = MINIMAL.replace(
+            "\"evidence\": {",
+            "\"receiver\": { \"class\": \"userspace\", \"after_write\": \"parks\", \"window\": 3 },
+            \"evidence\": {",
+        );
+        assert!(matches!(
+            Profile::from_json(&text),
+            Err(ProfileError::Serde(_))
+        ));
     }
 }

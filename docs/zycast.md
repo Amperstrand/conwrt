@@ -445,3 +445,24 @@ was from another ZyXEL family and would have refused real NR7101 images),
 and `--expect-model <hex>` refuses BEFORE multicast any image whose RAS
 model-ID field would be refused at flash-commit ("Wrong Model ID!!" —
 the wrong-unit class). For NR7101: `--expect-model 7101`.
+
+## A receiver that is a daemon, not the bootloader (NR7102, NR7103)
+
+Everything above describes a bootloader-level receiver: it listens on every boot,
+and an unbounded sender is a reflash loop. The NR7102 and the NR7103 run the
+other kind: a daemon in the stock firmware, started late in boot, that listens
+**once per boot** and then takes **one** transfer per power cycle. The profile's
+`receiver` block carries what was measured of it.
+
+- Start the sender **first**, then power the unit on. On the NR7102 the daemon
+  arms when `/proc/uptime` passes 55 s and waits 3 s for a first packet.
+- A bounded stream must still be running then. `conwrt zycast send` refuses a
+  stream that ends before the window and names the loop count that covers it;
+  the dry run prints the start rule and whether the loops reach the window.
+- The receiver's check at completion is the one of its generation: both CRCs and
+  the model id for the plain generation, the daemon's five gates for `HDR2`.
+- It is an install path and not a rescue path: it needs a bootable stock system.
+  `docs/zycast/nr7102-nr7103-brick-review.md` says what is left when a written
+  image does not boot.
+- The NR7102 profile carries a send hold that names the campaign stop-list:
+  `send` and `validate` refuse until `--release-hold`.

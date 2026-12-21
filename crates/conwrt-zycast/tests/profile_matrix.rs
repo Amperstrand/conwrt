@@ -36,7 +36,8 @@ fn every_sendable_profile_with_write_map_completes_end_to_end() {
         let img = sim::make_test_image(p, 8192, "9.99(MATRIX.1)conwrt-recovery");
         // Profiles below the default grade bar are exercised through the
         // same explicit override a human would pass (--allow-unverified);
-        // the without-override refusal is covered by the tests below.
+        // the without-override refusal is covered by the tests below. No
+        // packet leaves the host, so a profile's send hold does not apply.
         let ov = conwrt_zycast::safety::Overrides {
             allow_unverified: !p.evidence.grade.sends_by_default(),
             allow_unknown_model: p.model_id().is_none(),
@@ -44,6 +45,7 @@ fn every_sendable_profile_with_write_map_completes_end_to_end() {
             allow_bootbase: false,
             erase_rom: false,
             erase_romd: false,
+            release_hold: true,
         };
         let report = sim::simulate_transfer_with(
             p,
@@ -59,17 +61,124 @@ fn every_sendable_profile_with_write_map_completes_end_to_end() {
         );
         assert_eq!(report.files.len(), 1, "{}: unexpected file count", p.model);
         assert!(report.stats.erase_ops > 0, "{}: no erase ops", p.model);
-        println!("matrix ok: {} (grade {})", p.model, p.evidence.grade);
+        println!(
+            "matrix ok: {} (grade {}, receiver {})",
+            p.model, p.evidence.grade, report.receiver.class
+        );
         ran += 1;
     }
     // The matrix must not silently shrink to nothing: the four MT7621
     // family members (NR7101, LTE5398-M904, LTE3301-PLUS, LTE7490-M904)
-    // are known to qualify today.
+    // and the NR7102 are known to qualify today.
     assert!(
-        ran >= 4,
-        "expected at least 4 simulatable profiles, ran {}",
+        ran >= 5,
+        "expected at least 5 simulatable profiles, ran {}",
         ran
     );
+}
+
+#[test]
+fn a_profile_with_a_send_hold_refuses_until_released() {
+    let held: Vec<_> = registry::all()
+        .into_iter()
+        .filter(|p| p.zycast.send_hold.is_some())
+        .collect();
+    assert!(
+        held.iter().any(|p| p.model == "NR7102"),
+        "the NR7102 hold must be in the registry"
+    );
+    for p in held {
+        let img = sim::make_test_image(p, 4096, "9.99(TEST.0)");
+        // --allow-unverified does not lift a hold.
+        let held_ov = conwrt_zycast::safety::Overrides {
+            allow_unverified: true,
+            ..conwrt_zycast::safety::Overrides::default()
+        };
+        let res = sim::simulate_transfer_with(
+            p,
+            vec![sim::file_input(ImageType::Ras, img.clone())],
+            SimDriverConfig::default(),
+            &held_ov,
+        );
+        match res {
+            Err(PlanError::Gates(g)) => assert_eq!(
+                g.first_failure().map(|f| f.name),
+                Some("hold"),
+                "{}: refused for the wrong reason",
+                p.model
+            ),
+            other => panic!("{} with a send hold produced {:?}", p.model, other),
+        }
+        let released = conwrt_zycast::safety::Overrides {
+            allow_unverified: true,
+            release_hold: true,
+            ..conwrt_zycast::safety::Overrides::default()
+        };
+        let report = sim::simulate_transfer_with(
+            p,
+            vec![sim::file_input(ImageType::Ras, img)],
+            SimDriverConfig::default(),
+            &released,
+        )
+        .unwrap_or_else(|e| panic!("{}: released plan failed: {}", p.model, e));
+        assert!(report.success, "{}: {:?}", p.model, report.files);
+    }
+}
+
+#[test]
+fn a_receiver_that_arms_late_is_not_reached_by_a_short_stream() {
+    let mut checked = 0;
+    for p in registry::all() {
+        if p.receiver_class() != conwrt_zycast::profile::ReceiverClass::Userspace
+            || sim::effective_flash_geometry(p).is_none()
+        {
+            continue;
+        }
+        let img = sim::make_test_image(p, 8192, "9.99(TEST.0)");
+        let ov = conwrt_zycast::safety::Overrides {
+            allow_unverified: true,
+            release_hold: true,
+            ..conwrt_zycast::safety::Overrides::default()
+        };
+        // The default 15 loops of the CLI end long before the daemon arms.
+        let report = sim::simulate_transfer_with(
+            p,
+            vec![sim::file_input(ImageType::Ras, img.clone())],
+            SimDriverConfig {
+                fixed_loops: Some(15),
+                ..SimDriverConfig::default()
+            },
+            &ov,
+        )
+        .unwrap();
+        assert!(
+            !report.success,
+            "{}: flashed before its receiver armed",
+            p.model
+        );
+        let w = report
+            .receiver
+            .window
+            .expect("a userspace profile with geometry has a measured arm time");
+        assert!(!w.covered, "{}", p.model);
+        assert!(w.note.contains("--loops"), "{}: {}", p.model, w.note);
+        // Unbounded, the stream is there when the window opens.
+        let report = sim::simulate_transfer_with(
+            p,
+            vec![sim::file_input(ImageType::Ras, img)],
+            SimDriverConfig::default(),
+            &ov,
+        )
+        .unwrap();
+        assert!(report.success, "{}: {:?}", p.model, report.receiver);
+        let w = report.receiver.window.unwrap();
+        assert!(w.covered);
+        assert!(
+            w.engaged_at_s.unwrap() >= p.receiver.as_ref().unwrap().arms_after_s.unwrap() as f64
+        );
+        checked += 1;
+    }
+    assert!(checked >= 1, "the NR7102 must be covered");
 }
 
 #[test]

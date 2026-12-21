@@ -577,6 +577,31 @@ impl GateReport {
     pub fn all_pass(&self) -> bool {
         self.gates().iter().all(|(_, g)| g.is_ok())
     }
+
+    /// The first gate the stock userspace daemon checks that failed: it
+    /// tests the magic, the header CRC, the image CRC to the end of the
+    /// file, the model digits, and nothing else. `None` when the daemon
+    /// would accept the file.
+    pub fn daemon_refusal(&self) -> Option<&Failure> {
+        [
+            &self.magic,
+            &self.header_crc,
+            &self.image_crc,
+            &self.length,
+            &self.model,
+        ]
+        .into_iter()
+        .find_map(|g| g.as_ref().err())
+    }
+
+    /// The first gate the bootloader's boot path checks that failed: it
+    /// tests the magic and the image CRC over `[0x290, len_t)`. `None`
+    /// when the boot path would accept the file.
+    pub fn boot_refusal(&self) -> Option<&Failure> {
+        [&self.magic, &self.image_crc]
+            .into_iter()
+            .find_map(|g| g.as_ref().err())
+    }
 }
 
 /// Check an image against exactly what the two NR7102 receivers check.

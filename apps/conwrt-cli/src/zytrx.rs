@@ -43,6 +43,14 @@ pub fn run(cmd: ZytrxCommand) -> Result<(), String> {
         } => {
             let p =
                 registry::get(&profile).ok_or_else(|| format!("unknown profile '{}'", profile))?;
+            if p.image_format() != conwrt_zycast::profile::ImageFormat::Zytrx {
+                return Err(format!(
+                    "{} takes {}; build it with {}",
+                    p.model,
+                    p.image_format().description(),
+                    p.image_format().builder()
+                ));
+            }
             let payload = std::fs::read(&input)
                 .map_err(|e| format!("cannot read {}: {}", input.display(), e))?;
             let mut hdr = [0u8; conwrt_protocols::zytrx::HEADER_LEN];

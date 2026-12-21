@@ -1,6 +1,7 @@
 # 006 — Vendor image generations: what "signed" does and does not mean for zycast
 
-Status: OPEN (research integrated 2026-12-20; W1 done 2026-12-21). The work items in section 6 are
+Status: OPEN (research integrated 2026-12-20; W1 and W3 done 2026-12-21). The work items in
+section 6 are
 tracked as GitHub issues #1267 to #1274. Predecessors: issue 001 (NR7101
 bootloader write map), issue 002 (bootloader dump request), issue 003 (NR5101), issue
 004 (EX5700). Per-model consequences: `docs/zycast/device-status.md`.
@@ -221,9 +222,16 @@ These did not survive:
 - **W2 — model-id byte order per profile** (#1268). `zytrx build` always writes
   digit order. A profile field is needed for builders that store it the other way
   (NR5101), before any NR5101 image is built.
-- **W3 — a contract for stock-userspace receivers** (#1269). Arming late in boot, a short
-  listen window, a single-slot write, a park after the write. The simulator and the
-  gates model the bootloader class only.
+- **W3 — a contract for stock-userspace receivers** (#1269). **Done
+  2026-12-21, no hardware.** The profile carries `receiver` (class, arm time,
+  wait, what follows a write), `image_format` and an optional `send_hold`. For
+  a receiver with a measured arm time the plan refuses a stream that ends before
+  the window, the simulator places the window on the sender's clock and reports
+  whether the stream reached it, and the receiver's check at completion is the
+  one of its generation. The NR7102 profile carries its window (55 s, 3 s, one
+  write to `Kernel`, then a park), its partition layout and a send hold that
+  names the campaign stop-list. The NR7103 carries its class and its 10 s
+  window; with no measured arm time the simulator refuses it rather than guess.
   Measured off the stock firmware (table in section 3): one window per boot, 3 s
   on the NR7102 after 55 s of uptime, 10 s on the NR7103 from runlevel 3.
 - **W4 — the Multiboot 1.6 signature format** (DX5401-B1, EX5601-T0) (#1272).
