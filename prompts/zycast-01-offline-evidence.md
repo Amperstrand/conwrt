@@ -168,9 +168,13 @@ CARGO_TARGET_DIR=<a scratch dir> cargo test -p conwrt-zycast
 `matrix_sync` fails until the model's row in `docs/zycast/compatibility-matrix.md`
 and its row and card in `docs/zycast/device-status.md` say what the profile
 says. Update both; put the facts in the card, with `OBSERVED` and `DERIVED`
-tags. If the package is one of the four already recorded in
-`tests/test_zyimage_generations.py`, run that file with
-`CONWRT_ZY_IMAGES=<dir>` pointing at the packages.
+tags. `tests/test_zyimage_generations.py` records every package parsed so
+far, and `REAL_IMAGE_SOURCES` there says where each came from. If the package
+is one of them, run that file with `CONWRT_ZY_IMAGES=<dir>` pointing at the
+packages. If it is a new one, add its row to `REAL_IMAGES` and its source to
+`REAL_IMAGE_SOURCES`, and check the row against the package with the test's
+own assertions; say in the pull request that the test itself stayed skipped if
+you could not supply every recorded package.
 
 ---
 
