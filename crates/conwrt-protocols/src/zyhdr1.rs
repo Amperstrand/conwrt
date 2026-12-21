@@ -10,8 +10,9 @@
 //! `docs/zycast/issues/007-nr7302-zip-fota-hdr1.md`.
 //!
 //! The header is a hybrid of the two generations this crate already reads:
-//! the **380-byte** header of `HDR0` ([`crate::zytrx`]) with the
-//! **little-endian** integers of `HDR2` ([`crate::zyhdr2`]).
+//! the **380-byte** header of `HDR0` ([`crate::zytrx`]); its two CRC-32
+//! fields are stored **little-endian**, as in `HDR2` ([`crate::zyhdr2`]).
+//! They are the only integers the field tooling touches.
 //!
 //! ## Layout (380 bytes)
 //!
@@ -21,13 +22,14 @@
 //! | 12     | 4    | crc32_p        | LE, raw CRC register of `[380, end of file)`    | pinned          |
 //! | 260    | 8    | chipid         |                                                 | family offset   |
 //! | 268    | 16   | boardid        |                                                 | family offset   |
-//! | 284    | 4    | modelid        | BE, one BCD digit per byte (`07 03 00 02`)      | pinned          |
+//! | 284    | 4    | modelid        | four bytes the tooling nibble-packs (`07 03 00 02` is `0x7302`) | offset and packing pinned |
 //! | 296    | 32   | swVersionInt   |                                                 | family offset   |
 //! | 328    | 36   | swVersionExt   |                                                 | family offset   |
 //! | 364    | 4    | kernelChksum   | LE                                              | family offset   |
 //! | 372    | 4    | crc32_h        | LE, raw CRC register of the header, this field zeroed | pinned     |
 //!
-//! "Pinned" means the field tooling writes or asserts the field. "Family
+//! "Pinned" means the field tooling writes the field, or compares it and
+//! only warns (the model id). "Family
 //! offset" means the field is read where the `HDR0` layout puts it, which
 //! the tooling neither writes nor reads: the value is reported, never
 //! checked. The remaining fields (`verInt`, `verExt`, `code`) are read the

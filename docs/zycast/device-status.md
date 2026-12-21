@@ -37,7 +37,9 @@ Two kinds of receiver exist and they are not interchangeable:
 
 The profile's `receiver` block carries what was measured of such a daemon: when it
 arms after power-on, how long it waits for a first packet, and what it does after an
-accepted transfer. A profile without the block has a bootloader-level receiver.
+accepted transfer. A profile without the block passes the receiver gate with its default
+line, "bootloader-level receiver: it listens on every boot". That is the gate's default, not
+evidence about the model (#1308).
 
 ## 1. Status at a glance
 
@@ -48,7 +50,7 @@ accepted transfer. A profile without the block has a bootloader-level receiver.
 | LTE5388-M804 | proven | MT7621A, plain `0RDH` package | tested (zycast flash accepted 2026-12-13, then a permanent OpenWrt install) | inferred (same board as LTE5398-M904) | yes at the flash level; no serial capture of the receiver | `send` by default; simulator on | optional: dump the bootloader from the running unit to confirm the family | `prompts/zycast-01-offline-evidence.md` (dump variant) |
 | LTE5398-M904 | documented | MT7621AT, plain `0RDH` package (read 2026-12-21) | documented by the OpenWrt port author; never exercised by this project | inferred (family) | expected to be; not shown | `send` by default; simulator on | the cheapest model to turn into "tested": serial header known (J5, 57600 8N1) | `prompts/zycast-02-first-transfer.md` |
 | LTE7480-M804 | documented | MT7621A, plain `0RDH` package (read 2026-12-21) | documented by a community port; thread not archived | unknown | probably not the same bootloader chain; unknown | `send` by default (model id from the vendor package); simulator off | a human archives the install thread; then dump the bootloader for the write map | `prompts/zycast-01-offline-evidence.md` |
-| NR7302 | field-tested | Qualcomm SDX65 on a soldered Quectel RG520F-EB module; a ZIP-FOTA container with an HDR1 boot image (read off the field tooling's script 2026-12-21; no image measured) | field (third-party guide, reference tool, 1–2 h; a second operator's unit never opened the window) | unknown (the tooling names six archive members; which partitions they land on is not published) | no: other container, other boot chain (Qualcomm's, not zloader) | `send` by default at 20 ms pacing (no model id: `--allow-unknown-model`); only the archive passes the gates, and the tooling's deflated archive gets a structural check only; `analyze image` prints the member table; the simulator refuses (the receiver is not modelled) | a serial capture of a boot and one transfer (does the window open, what does the receiver print); then, from a unit on the guide's image, the bootloader dump and `/proc/mtd` | `prompts/zycast-01-offline-evidence.md` (dump variant) |
+| NR7302 | field-tested | Qualcomm SDX65 on a soldered Quectel RG520F-EB module; a ZIP-FOTA container with an HDR1 boot image (read off the field tooling's script 2026-12-21; no image measured) | field (third-party guide, reference tool, 1–2 h; a second account in the same repository says its unit never opened the window) | unknown (the tooling names six archive members; which partitions they land on is not published) | no: other container; the boot chain is unknown (no bootloader read, nothing published names the loader) | `send` by default at 20 ms pacing (no model id: `--allow-unknown-model`); only the archive passes the gates, and the tooling's deflated archive gets a structural check only; `analyze image` prints the member table; the simulator refuses (the receiver is not modelled) | a serial capture of a boot and one transfer (does the window open, what does the receiver print); then, from a unit on the guide's image, the bootloader dump and `/proc/mtd` | `prompts/zycast-01-offline-evidence.md` (dump variant) |
 | LTE3301-PLUS | derived | MT7621A, plain `0RDH` package (read 2026-12-21) | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | the upstream commit names the vendor web GUI, not zycast; a first transfer is optional and needs a unit with a serial console | `prompts/zycast-02-first-transfer.md` |
 | LTE7490-M904 | derived | MT7621A, plain `0RDH` package (read 2026-12-21) | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | same as LTE3301-PLUS | `prompts/zycast-02-first-transfer.md` |
 | NR7102 | derived | EcoNet EN7565, `HDR2` package | tested on hardware, but through the stock-userspace daemon (bench record, seven transfers of 2026-12-13/14) | Kernel@0x140000 only (stock daemon; the partition layout is the model's `/proc/mtd`) | no: other container, other receiver class | `hdr2 check` and `hdr2 build`; the profile carries the receiver's window (arms at 55 s, waits 3 s, parks), the layout and a 30 MiB cap, so the simulator places the window and the plan refuses a stream too short to reach it; simulator on; `send` is held until `--release-hold` | a first send on a unit needs a named row in the owner's decision log | `docs/NR7102-NR7103-PORTING-STATUS.md` |
@@ -60,7 +62,8 @@ accepted transfer. A profile without the block has a bootloader-level receiver.
 | EX5700 | blocked | MT7986A (Filogic 830), BL2/FIP chain | not a zycast device (no receiver on this chain) | unknown | no | refuses (blocked) | use the upstream install path | — |
 <!-- status-table-end -->
 
-Two more models are named by the NR7302 guide as behaving like it, the **NR7301**
+Two more models are named by that repository's root README, which says most of its findings
+could also be applied to them: the **NR7301**
 and the **NR7303**. Neither has a profile. The model-id rule predicts `0x07030001`
 and `0x07030003`; neither has been read off an image, so they stay predictions.
 
@@ -147,7 +150,8 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
 - Unknown: the chip id and the model id (the rule and the build script's own
   expectation both point at `0x07030002`; never read off an image), the write map,
   the bootloader, what the receiver checks, and where it lives. A second
-  operator's unit never opened the zycast window. conwrt therefore has no simulator
+  first-person account in the same repository says its unit never opened the zycast window.
+  conwrt therefore has no simulator
   for it and no size cap.
 - Next step: a serial capture of a boot and of one transfer, on a unit that has
   been confirmed to take the guide's image. That one read-only step says whether

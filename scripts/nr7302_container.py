@@ -3,8 +3,9 @@
 
 Two independent implementations of the same recipe must agree:
 
-* Python side: this file. It follows the member list, the manifest layout and
-  the two CRC writes of davidohne/Zyxel_NR7302 ``firmware/rebuild_firmware.sh``:
+* Python side: this file. It follows the member list, the manifest layout (as
+  far as the tooling shows it) and the two CRC writes of
+  davidohne/Zyxel_NR7302 ``firmware/rebuild_firmware.sh``:
   an HDR1 ``sdxlemur-boot.img`` (CRC-32s in the raw-register convention at 0x0C
   and 0x174), a ``fotaconfig.xml`` manifest with true MD5 values, six members
   packed as a ZIP.
@@ -36,6 +37,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from pathlib import Path
@@ -71,7 +73,8 @@ def build_hdr1_boot(modelid: int = MODEL_ID) -> bytes:
     payload = b"SDX65 synthetic boot payload " * 6
     img = bytearray(H + len(payload))
     img[0:4] = HDR1_MAGIC
-    # modelid: big-endian BCD bytes (07 03 00 02 for the NR7302)
+    # model id: the four bytes at 0x11C that the tooling nibble-packs
+    # (07 03 00 02 give its EXPECTED_MODEL_ID, 0x7302)
     img[OFF_MODEL_ID : OFF_MODEL_ID + 4] = modelid.to_bytes(4, "big")
     # identity strings: stand-ins at the zytrx family offsets
     img[OFF_CHIP_ID : OFF_CHIP_ID + 6] = b"SDX65\x00"
@@ -86,15 +89,16 @@ def build_hdr1_boot(modelid: int = MODEL_ID) -> bytes:
 
 def manifest(members: dict[str, bytes]) -> bytes:
     """``fotaconfig.xml``: one ``<partition>`` per partition image, each with
-    the MD5 of the member it names."""
-    parts = ['<?xml version="1.0" encoding="utf-8"?><fota>']
+    the MD5 of the member it names, serialized the way the tooling serializes
+    it (``ET.tostring(root, encoding="utf-8", xml_declaration=True)``). The
+    ``<fota>`` root and the one-entry-per-member layout are this script's
+    choice: the tooling rewrites an OEM manifest and shows neither."""
+    root = ET.Element("fota")
     for name, data in members.items():
-        parts.append(
-            f"<partition><image>{name}</image>"
-            f"<newmd5>{hashlib.md5(data).hexdigest()}</newmd5></partition>"
-        )
-    parts.append("</fota>")
-    return "".join(parts).encode()
+        part = ET.SubElement(root, "partition")
+        ET.SubElement(part, "image").text = name
+        ET.SubElement(part, "newmd5").text = hashlib.md5(data).hexdigest()
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
 def build_zip(path: Path, stored: bool) -> dict[str, bytes]:

@@ -9,11 +9,13 @@ is evidence and not two vacuous checks).
 """
 from __future__ import annotations
 
+import hashlib
 import shutil
 import struct
 import subprocess
 import sys
 import zipfile
+import zlib
 from pathlib import Path
 
 import pytest
@@ -71,6 +73,14 @@ def test_recipe_puts_each_field_where_the_tooling_expects_it() -> None:
     zeroed = bytearray(boot[: container.H])
     zeroed[0x174:0x178] = b"\x00" * 4
     assert struct.unpack_from("<I", boot, 0x174)[0] == container.raw_register(bytes(zeroed))
+    # the CRC convention is pinned on its own, against a published vector: a
+    # convention wrong on both sides of the differential would else agree
+    assert zlib.crc32(b"123456789") == 0xCBF43926
+    assert container.raw_register(b"123456789") == 0x340BC6D9
+    # the manifest is serialized with the tooling's own call
+    xml = container.manifest({"oemapp.ubi": b"x"})
+    assert xml.startswith(b"<?xml version='1.0' encoding='utf-8'?>\n<fota><partition><image>oemapp.ubi</image>")
+    assert f"<newmd5>{hashlib.md5(b'x').hexdigest()}</newmd5>".encode() in xml
 
 
 def repack_stored(path: Path, members: dict[str, bytes]) -> None:

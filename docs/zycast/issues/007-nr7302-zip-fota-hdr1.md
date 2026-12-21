@@ -16,14 +16,16 @@ is recorded in section 7.
    archive** of FOTA partitions: a manifest, five partition images, and a boot image that
    itself carries an **HDR1** header. A fourth container generation, after the plain and HDR2
    ones of issue 006.
-2. **HDR1 is a hybrid of the known generations**: the 380-byte header of HDR0, the
-   little-endian integers of HDR2, the model id big-endian BCD at the family offset 284, and
-   the family CRC scheme (raw-register CRC-32s at offsets 12 and 372).
-3. **The model id is probably `0x07030002`**: the tooling asserts a
-   nibble-packed expectation that matches the bytes the rule of issue 006 predicts. A
-   hypothesis until an image is read; the profile keeps `model_id: null`.
+2. **HDR1 is a hybrid of the known generations**: the 380-byte header of HDR0; its two
+   CRC-32 fields stored little-endian, as in HDR2 (the only integers the tooling touches);
+   the model id at the family offset 284, read as four BCD digits; and the family CRC scheme
+   (raw-register CRC-32s at offsets 12 and 372).
+3. **The model id is probably `0x07030002`**: the tooling compares the four bytes at
+   offset 284, nibble-packed, against an expectation of `0x7302` (a mismatch is a warning),
+   and that expectation matches the bytes the rule of issue 006 predicts. A hypothesis until
+   an image is read; the profile keeps `model_id: null`.
 4. **The zycast window is unit- or firmware-dependent**: one field success and one field
-   failure to trigger it, from two people following the same procedure.
+   failure to trigger it, in two first-person accounts of the same repository.
 5. **What the receiver checks is unknown.** No bootloader dump, no serial capture and no stock
    rootfs of this model exists.
 
@@ -39,19 +41,21 @@ of `rebuild_firmware.sh`. The tooling packs six members with `ZIP_DEFLATED`:
 | `sdxlemur-boot.img` | keeps the OEM file's first 380 bytes and rewrites the two CRC-32s | the boot image, with an HDR1 header (section 3) |
 | `NON-HLOS.ubi` | copies it unchanged | a Qualcomm modem partition by name; not inspected |
 | `multifota.bin` | copies it unchanged | not inspected |
-| `fotaconfig.xml` | rewrites the `<newmd5>` of each `<image>` it lists | the manifest (below) |
+| `fotaconfig.xml` | rewrites the `<newmd5>` of each `<image>` it lists that is a member of the archive | the manifest (below) |
 
-`fotaconfig.xml` is a `<fota>` document of
-`<partition><image>NAME</image><newmd5>MD5</newmd5></partition>` entries, one per partition
-image (five; the manifest cannot carry its own MD5). The tooling's own validator reports an
-`<image>` that is not in the archive as an error. **What the receiver does with the manifest is
-not published**: whether it reads it, checks the MD5 values, or writes the partitions in the
-order listed is not stated anywhere in the repository.
+The tooling reads `fotaconfig.xml` as a list of
+`<partition>` elements, each holding an `<image>` name and a `<newmd5>`. The root element, the
+number of entries and their order are not shown by the tooling: the `<fota>` document with one
+`<partition>` per member that this repository's script builds is its own choice, not a fact
+about the vendor's file. The tooling's own validator reports an `<image>` that is not in the
+archive as an error. **What the receiver does with the manifest is not published**: whether it
+reads it, checks the MD5 values, or writes the partitions in the order listed is not stated
+anywhere in the repository.
 
 The platform is Qualcomm **SDX65 ("olympic")** on a soldered Quectel RG520F-EB module, 32-bit
 ARM, NAND. EDL (9008) is reached with a hardware short (`USB_BOOT` to `VDD_EXT` before
-power-on); the EDL guide is read-only and is the alternative when the zycast window does not
-open.
+power-on); the EDL guide is read-only: a way to recover the passwords and Wi-Fi keys when the
+zycast window does not open on a unit. It flashes nothing.
 
 ## 3. The HDR1 header
 
@@ -59,7 +63,7 @@ open.
 | --- | --- | --- | --- | --- |
 | magic | 0 | 4 | `48 44 52 31` ("HDR1" readable: LE storage, like HDR2) | pinned by the tooling |
 | crc32_p | 12 | 4 | LE, raw-register CRC-32 of everything after the header | pinned by the tooling |
-| modelid | 284 | 4 | big-endian, one BCD digit per byte (`07 03 00 02`) | pinned by the tooling |
+| modelid | 284 | 4 | four bytes the tooling nibble-packs: `07 03 00 02` gives `0x7302` | offset and packing pinned by the tooling; the value derived from the rule of issue 006 |
 | crc32_h | 372 | 4 | LE, raw-register CRC-32 of the 380 header bytes with the field zeroed | pinned by the tooling |
 | header length | — | 380 | same as HDR0 | pinned by the tooling |
 | chipid, boardid, swVersion | 260, 268, 296 | 8, 16, … | the family offsets | **derived, not read**: no NR7302 image exists |
@@ -71,7 +75,8 @@ everything from offset `0x17C` on). So what a real image carries in its identity
 not known, and the strings in this repository's synthetic images (`NR7302`, `SDX65`) are
 stand-ins for the tests.
 
-`conwrt_protocols::zyhdr1::Hdr1Header::parse` enforces the pinned fields only.
+`conwrt_protocols::zyhdr1::Hdr1Header::parse` enforces the magic, the 380-byte length and
+both CRC-32s, and reads the model id without comparing it (section 5).
 
 ## 4. The CRC convention in the field tooling, and what it does and does not show
 
@@ -98,26 +103,30 @@ form, the two header CRC-32s are raw-register.
 
 ## 5. The model id
 
-The tooling asserts `EXPECTED_MODEL_ID = 0x7302` and packs the four bytes at offset 284
-nibble-wise: `07 03 00 02` gives `0x7302`. Read big-endian, the same bytes are `0x07030002`,
-which is what the rule of issue 006 predicts for the name NR7302. (The packing does not check
+The tooling compares against `EXPECTED_MODEL_ID = 0x7302` (a mismatch is a warning, not a
+stop) and packs the four bytes at offset 284 nibble-wise: `07 03 00 02` gives `0x7302`. Read
+big-endian, the same bytes are `0x07030002`, which is what the rule of issue 006 predicts
+for the name NR7302. (The packing does not check
 that each byte is a BCD digit, so a byte above 15 would overlap its neighbour.) Two lines of
 evidence, one hypothesis: the profile keeps `model_id: null` until an image is read.
 
 ## 6. The zycast window, and where the receiver lives
 
-Chris's unit entered the window and took a modified image (one to two hours, the LED sequence
-in the guide). The repository author's unit never did: "the zycast multicast timing window never
-triggered (I swept the whole boot-time range and always missed it)". Why is not known
-(firmware version, hardware revision, timing). The guide's own conditions: the sender runs
-*before* the unit is powered on, at 20 ms between packets, on a switch that carries nothing
-else, with the host at a static address.
+The guide's author's unit entered the window and took a modified image (one to two hours, the
+LED sequence in the guide). A second first-person account in the same repository, the EDL
+guide, says its unit never did: "the zycast multicast timing window never triggered (I swept
+the whole boot-time range and always missed it)". Its writer is not named, so whether these
+are two people is inference. Why the window opens on one unit and never on another is not
+known (firmware version, hardware revision, timing). The guide's procedure: the sender runs
+*before* the unit is powered on, at 20 ms between packets (`-t 20`), on a switch that carries
+nothing else (recommended), with the host at a static address.
 
-Where the receiver lives is **unknown**. The platform's boot chain is Qualcomm's, not Zyxel's
-zloader, and no bootloader, serial capture or stock rootfs of this model has been examined. The
-profile has no `receiver` block, so the receiver gate prints its default line ("bootloader-level
-receiver: it listens on every boot") for this model. That line is not evidence, and for a model
-whose window one operator never saw it is misleading: tracked in #1308.
+Where the receiver lives is **unknown**. No bootloader, serial capture or stock rootfs of this
+model has been examined, and nothing in the repository names the loader: whether a Zyxel zloader
+is present at all is not known. The profile has no `receiver` block, so the receiver gate
+prints its default line ("bootloader-level receiver: it listens on every boot") for this
+model. That line is not evidence, and for a model whose window one account never saw it is
+misleading: tracked in #1308.
 
 ## 7. Corrections to the 2026-12-21 sandbox report
 
@@ -216,7 +225,7 @@ Three things are **pinned, not endorsed**:
    digital signature? A serial capture of one transfer answers most of it.
 3. Where does the receiver live, and why does the window open on one unit and never on another?
 4. Do the NR7301 and NR7303 take the same container? The repository's root README says most of
-   its findings apply to them; nothing else is known.
+   its findings "could also be applied" to them; nothing else is known.
 5. Is `multifota.bin` a fixed platform blob or per-image? It matters only for building an image
    from scratch.
 
