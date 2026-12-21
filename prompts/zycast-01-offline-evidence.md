@@ -80,11 +80,13 @@ byte. Compare with the package: if they agree, the package is an anchor. If
 they disagree, **the package wins** — record the exception in issue 006 and
 leave the rule alone until a second example confirms a pattern.
 
-Watch the byte order. The rule value is written big-endian in every package
-seen except one (the NR5101), whose builder wrote it little-endian. If your
-package stores it little-endian, `conwrt zytrx build` will produce an image
-the receiver may refuse as the wrong model; that is issue 006, work item W2,
-and a reason not to build an image for the model yet.
+Watch the byte order. The rule value is written in digit order (big-endian)
+in every package seen except one (the NR5101), whose builder wrote the four
+bytes reversed. If your package stores them reversed, set
+`zytrx.model_id_order` to `"reversed"` in the profile (issue 006, work item
+W2, landed 2026-12-21): `zytrx build` then writes the bytes in that order and
+the model-id gate compares them so. Which reading the receiver uses stays
+unknown until a capture.
 
 ### 3. Inside a plain-generation package
 
@@ -175,7 +177,7 @@ tags. If the package is one of the four already recorded in
 | --- | --- | --- |
 | package parsed; both CRCs verify; identity recorded | `zytrx` filled; grade unchanged | rung 2 if a unit exists |
 | package is encrypted (`fw_encrypt` 1) | identity from the header only; note the stock daemon refusal if its strings were read | capture the boot log at power-on (rung 3) before any transfer |
-| package stores the model id little-endian | identity recorded with the byte order in the notes | do not build an image until issue 006 W2 lands |
+| package stores the model-id bytes reversed | identity recorded, `zytrx.model_id_order` set to `reversed`, byte order in the notes | build only after a capture says which reading the receiver uses |
 | dump identified by a banner string | `bootloader_family` = that family | prompt 02 if the grade allows, else rung 3 |
 | dump unidentified | `bootloader_family` = `unknown`; keep the dump | find the banner on a serial console |
 | upstream names zycast as the install method | grade `documented` | prompt 02 with serial attached |

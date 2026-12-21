@@ -52,8 +52,9 @@
     "sources": [
       "https://github.com/openwrt/firmware-utils/blob/master/src/zytrx.c",
       "https://github.com/openwrt/openwrt/blob/master/target/linux/ramips/dts/mt7621_zyxel_lte7490-m904.dts",
-      "https://www.zyxel.com/global/en/products/mobile-broadband/lte7490-m904/specifications"
+      "https://www.zyxel.com/global/en/products/mobile-broadband/lte7490-m904/specifications",
+      "https://download.zyxel.com/LTE7490-M904/firmware/LTE7490-M904_V1.00(ABQY.7)C0.zip"
     ],
-    "notes": "Upstream OpenWrt support (ramips/mt7621); listed in the vendor zytrx tool with model id 0x07040900 on the same MT7621A platform as the NR7101. Partition layout identical to the NR7101/LTE5398 family (per the OpenWrt DTS). No captured zycast flash for this model; the write map mirrors the family layout and is unverified against the bootloader's hardcoded targets. Sending requires --allow-unverified."
+    "notes": "Upstream OpenWrt support (ramips/mt7621); listed in the vendor zytrx tool with model id 0x07040900 on the same MT7621A platform as the NR7101. Partition layout identical to the NR7101/LTE5398 family (per the OpenWrt DTS). No captured zycast flash for this model; the write map mirrors the family layout and is unverified against the bootloader's hardcoded targets. Sending requires --allow-unverified. Vendor package read 2026-12-21 (OBSERVED; V1.00(ABQY.7)C0, 100ABQY7C0.bin, md5 95667764de328a80c5f05aa7014bacec, equal to the MD5 in the release note of the same zip): the plain generation with both CRCs verified; chipid MT7621A, boardid LTE7490-M904, model id bytes 07 04 09 00 in digit order, the rule's value; fw_encrypt 0; the payload is a uImage 'OpenWrt Linux-3.10.14' of 14,856,016 bytes with no block after it. Its kernel config says RALINK_MT7621, 256 MB of RAM and NAND with UBI. Its root file system carries no userspace multicast receiver, so the receiver is the bootloader's (DERIVED). Nothing here raises the grade: no source names zycast as the install method."
   }
 }
