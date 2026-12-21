@@ -12,7 +12,7 @@
 //!   with a clear error instead of guessing.
 
 use conwrt_protocols::zycast_wire::ImageType;
-use conwrt_zycast::profile::EvidenceGrade;
+use conwrt_zycast::profile::{EvidenceGrade, ModelIdOrder};
 use conwrt_zycast::registry;
 use conwrt_zycast::sim::{self, SimDriverConfig};
 use conwrt_zycast::zycast::PlanError;
@@ -282,4 +282,19 @@ fn nr7101_baseline_remains_supported_with_full_evidence() {
     assert!(p.supports(ImageType::Ras));
     assert_eq!(p.zycast.write_map.get("ras").map(|v| v.len()), Some(2));
     assert_eq!(p.model_id(), Some(0x0701_0001));
+}
+
+#[test]
+fn only_the_nr5101_stores_its_model_id_reversed() {
+    let p = registry::get("nr5101").expect("NR5101 profile must exist");
+    assert_eq!(p.zytrx.model_id_order, ModelIdOrder::Reversed);
+    // The four digit bytes of the NR5101's vendor header, read big-endian.
+    assert_eq!(p.model_id_in_file(), Some(0x0100_0105));
+    // Every other profile keeps the default: digit order, as before.
+    for p in registry::all() {
+        if p.model != "NR5101" {
+            assert_eq!(p.zytrx.model_id_order, ModelIdOrder::Digits, "{}", p.model);
+            assert_eq!(p.model_id_in_file(), p.model_id(), "{}", p.model);
+        }
+    }
 }

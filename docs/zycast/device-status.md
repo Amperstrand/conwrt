@@ -262,15 +262,14 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
 - Unknown: everything about the receiver. Is it in the bootloader (like the NR7101)
   or a userspace daemon (like the NR7103)? Does it refuse encrypted images too?
   Would it accept a plain one? Nothing has been captured.
-- What follows: a conwrt-built image carries the model id big-endian
-  (`05 01 00 01`). A receiver comparing the field as a little-endian integer would
-  refuse it as the wrong model — harmless, nothing written. A receiver using the
-  NR7101's digit gate would accept it. Either way the first step is a capture, not a
-  send.
+- What follows: a conwrt-built image carries the model id in the order of the
+  vendor package since 2026-12-21 (profile field `model_id_order`, `reversed` for
+  the NR5101). Before that it carried it big-endian (`05 01 00 01`). Which reading
+  the receiver uses is unknown, so the first step is still a capture, not a send.
 - Next step: serial console at power-on (baud unknown: try 57600 and 115200) and look
   for the receiver's banner; with stock root, `ls /sbin/zyMultiboot /usr/sbin/zyMultiboot`
   and `cat /proc/mtd`, then dump the bootloader. The per-profile byte order for
-  `zytrx build` is issue 006, W2.
+  `zytrx build` is in place since 2026-12-21 (issue 006, W2).
 
 ### WSM20 — hypothesized
 
@@ -359,9 +358,11 @@ conwrt zycast send --profile NR7102 --allow-unverified --release-hold --dry-run 
 conwrt zycast observe --seconds 60
 ```
 
-`zytrx build` writes the 380-byte big-endian header of the plain generation; for
-the NR5101 it writes the model id in the byte order the vendor did not use (issue
-006, W2). `hdr2 build` derives the NR7102's 656-byte little-endian header from a
+`zytrx build` writes the 380-byte big-endian header of the plain generation; since
+2026-12-21 it writes the model id in the byte order of the profile
+(`zytrx.model_id_order`: `reversed` for the NR5101, digit order for every other
+model), and the model-id gate compares the file's bytes in that order. `hdr2 build`
+derives the NR7102's 656-byte little-endian header from a
 stock header: only the lengths, both CRCs, the model id and the version are set,
 because the stock header carries fields conwrt does not model (the kernel load
 address, the product code). A template that does not verify by itself, that
@@ -418,7 +419,7 @@ Species-level only: nothing in them identifies a unit.
 | issue | question | what it takes |
 | --- | --- | --- |
 | #1267 | the NR7102's `HDR2` image: conwrt cannot build or validate it | done 2026-12-21 without hardware (`conwrt hdr2 check`, `hdr2 build`); a first send on a unit needs the owner's go |
-| #1268 | `zytrx build` writes the model id in digit order whatever the model, and a dummy `kernelChksum` | no hardware |
+| #1268 | `zytrx build` writes the model id in digit order whatever the model, and a dummy `kernelChksum` | done 2026-12-21 without hardware: profile field `model_id_order` (`reversed` for the NR5101), honoured by `zytrx build` and the model-id gate; the tools say `kernelChksum` is a dummy |
 | #1269 | a contract for userspace receivers (NR7102, NR7103) in the simulator and the send gates | done 2026-12-21 without hardware: the profile contract (`receiver`, `image_format`, `send_hold`), the window model in the simulator, a plan that refuses a stream too short to reach the window, and the NR7102's partition layout and send hold |
 | #1270 | the NR5101's receiver: nothing is known; capture the boot log and read the stock daemon | a serial console, listening only |
 | #1271 | would the NR7103's daemon accept a plain image? Design first; the owner decides before any transfer | no hardware until then |
