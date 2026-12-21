@@ -334,7 +334,7 @@ fn acks(dir: PathBuf) -> ExitCode {
             Some(ack) => {
                 let pass = ack.checks.iter().filter(|c| c.pass).count();
                 println!(
-                    "{device}: epoch {} — {}/{} checks pass{}",
+                    "{device}: epoch {} — {}/{} checks pass{}, deadman {}",
                     ack.epoch,
                     pass,
                     ack.checks.len(),
@@ -342,6 +342,11 @@ fn acks(dir: PathBuf) -> ExitCode {
                         ""
                     } else {
                         " (apply script FAILED)"
+                    },
+                    if ack.deadman_cancelled {
+                        "cancelled"
+                    } else {
+                        "not cancelled"
                     }
                 );
                 for check in &ack.checks {

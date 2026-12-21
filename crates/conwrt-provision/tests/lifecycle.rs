@@ -524,11 +524,51 @@ fn the_deadman_protocol_end_to_end_fails_closed() {
         run_cycle(&agent, &state_path, &mut transport).unwrap(),
         Outcome::RollbackPending { epoch: 3 }
     );
-    // nothing ran: the marker still holds epoch 2's value
+
+    // 4. a rollback IN FLIGHT is also busy: the revert removes `armed`
+    // as its FIRST step and writes `fired` — busy until `done` lands
+    fs::remove_file("/tmp/conwrt-deadman/current/armed").unwrap();
+    fs::write("/tmp/conwrt-deadman/current/fired", b"").unwrap();
+    seal_to_store(&fixture.store, &payload(3, "plain-3", uci));
+    assert_eq!(
+        run_cycle(&agent, &state_path, &mut transport).unwrap(),
+        Outcome::RollbackPending { epoch: 3 }
+    );
+
+    // done: the rollback finished — the device is free again
+    fs::write("/tmp/conwrt-deadman/current/done", b"").unwrap();
+    assert_eq!(
+        run_cycle(&agent, &state_path, &mut transport).unwrap(),
+        Outcome::Applied {
+            epoch: 3,
+            checks_passed: 1
+        }
+    );
     assert!(
         fs::read_to_string(&uci_state)
             .unwrap()
-            .contains("wireless.ap.ssid=deadman-2")
+            .contains("wireless.ap.ssid=plain-3")
+    );
+
+    // 5. old payloads (no done marker): a `fired` older than the grace
+    // bound counts as finished — the agent must not wedge forever
+    let _ = std::fs::remove_dir_all("/tmp/conwrt-deadman");
+    std::fs::create_dir_all("/tmp/conwrt-deadman/current").unwrap();
+    let fired = "/tmp/conwrt-deadman/current/fired";
+    fs::write(fired, b"").unwrap();
+    std::process::Command::new("touch")
+        .arg("-d")
+        .arg("3 minutes ago")
+        .arg(fired)
+        .status()
+        .expect("backdate the marker");
+    seal_to_store(&fixture.store, &payload(4, "stale-fired-4", uci));
+    assert_eq!(
+        run_cycle(&agent, &state_path, &mut transport).unwrap(),
+        Outcome::Applied {
+            epoch: 4,
+            checks_passed: 1
+        }
     );
 
     let _ = std::fs::remove_dir_all("/tmp/conwrt-deadman");

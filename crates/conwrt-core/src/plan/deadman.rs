@@ -228,6 +228,11 @@ for __dm_s in "$DM_DIR/snapshots"/*.uci "$DM_DIR/snapshots"/*.absent; do
     [ -x "/etc/init.d/$__dm_svc" ] && /etc/init.d/$__dm_svc restart >/dev/null 2>&1
 done
 logger -t conwrt-deadman "revert applied (pre-apply uci restored)"
+# DONE marker: the revert is complete. Readers (the provision agent's
+# busy-guard) treat `fired` WITHOUT `done` as a rollback still in
+# flight — `armed` is removed as the FIRST step of the rollback, so
+# `armed` alone cannot distinguish "live window" from "reverting".
+touch "$DM_DIR/done"
 CONWRT_DM_EOF
 chmod +x "$DM_DIR/revert.sh"
 ln -sfn "$DM_DIR" "$DM_ROOT/current"

@@ -24,8 +24,13 @@ use crate::keys::{KeyError, clean_mac, hex, parse_key32};
 
 /// Connect timeout for one HTTP round trip.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Read/write timeout for one HTTP round trip.
+/// Read/write timeout for one individual socket operation.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// TOTAL wall-clock budget for one HTTP round trip. Per-read timeouts
+/// alone cannot bound a slow-dripping server (a byte per window keeps
+/// every individual read inside its timeout while the round trip never
+/// ends) — the loop below checks elapsed time against this budget.
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Why a fetch or ack could not happen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,10 +210,10 @@ pub fn save_state(path: &Path, state: &AgentState) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let temp = path.with_extension("json.tmp");
-    // an interrupted earlier write may have left the temp file behind;
-    // it was never authoritative (the rename is the commitment), so
-    // remove it before recreating
+    // a pid-unique temp: two agents sharing a state file can never
+    // fight over one temp, and any interrupted save's leftovers are
+    // inert garbage (the rename is the commitment)
+    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let _ = fs::remove_file(&temp);
     let bytes = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
     write_private(&temp, &bytes).map_err(|e| format!("{}: {e}", temp.display()))?;
@@ -300,14 +305,43 @@ pub fn apply_payload(_agent: &Agent, payload: &Payload) -> (bool, Vec<AckCheck>)
     (script_ok, checks)
 }
 
-/// Is a deadman window STILL ARMED on this device? While one is, a new
-/// apply must not run: re-arming would cancel the pending rollback and
-/// snapshot the already-modified state (the revert would restore the
-/// failure, not the original). Wait for the window to fire or be
-/// cancelled first.
-pub fn deadman_is_armed() -> bool {
-    Path::new("/tmp/conwrt-deadman/current/armed").exists()
+/// Is the device BUSY with a deadman lifecycle — a live window (the
+/// `armed` atom exists) or a rollback still in flight? While either
+/// holds, a new apply must not run: re-arming would cancel a pending
+/// rollback and snapshot the already-modified state (the revert would
+/// restore the failure, not the original), and applying DURING a
+/// rollback races the restore.
+///
+/// The revert script removes `armed` as its very first step and writes
+/// `fired` right after; `done` lands when the restore is complete. So:
+/// busy = `armed` exists, OR (`fired` exists AND `done` does not).
+/// Payloads sealed before the `done` marker existed cannot write it —
+/// for those, a `fired` older than [`REVERT_GRACE_SECS`] counts as
+/// finished (a revert's work is seconds; a wedged one is an operator
+/// matter, and blocking the agent forever is the worse failure).
+pub fn deadman_busy() -> bool {
+    let current = Path::new("/tmp/conwrt-deadman/current");
+    if current.join("armed").exists() {
+        return true;
+    }
+    if current.join("done").exists() {
+        return false;
+    }
+    match current.join("fired").metadata().and_then(|m| m.modified()) {
+        Ok(fired_at) => {
+            let age = std::time::SystemTime::now()
+                .duration_since(fired_at)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            age < REVERT_GRACE_SECS
+        }
+        Err(_) => false,
+    }
 }
+
+/// How long a `fired` marker without `done` still counts as busy (the
+/// old-payload compatibility bound; a revert's own work is seconds).
+pub const REVERT_GRACE_SECS: u64 = 120;
 
 /// Cancel an armed deadman: the atomic handshake. `true` only when the
 /// device CONFIRMED the cancel (`deadman-cancelled` echoed — the mv
@@ -364,13 +398,14 @@ pub fn run_cycle(
         Err(e) => return Ok(Outcome::Refused(e)),
     };
 
-    // 3. a still-armed deadman from an earlier apply means a pending
-    // rollback: applying ANYTHING now races the revert — a non-deadman
+    // 3. a live deadman window or an in-flight rollback owns the
+    // device: applying ANYTHING now races the revert — a non-deadman
     // payload that touches a snapshotted config could pass its checks
     // and be persisted, only for the outstanding rollback to overwrite
     // it (the device would sit divergent from its recorded state).
-    // Wait for the window to fire or be cancelled first.
-    if deadman_is_armed() {
+    // Wait for the window to fire or be cancelled, or the revert to
+    // finish, first.
+    if deadman_busy() {
         return Ok(Outcome::RollbackPending {
             epoch: payload.epoch,
         });
@@ -562,10 +597,23 @@ impl HttpTransport {
                 None => Ok(()),
             })
             .map_err(|e| TransportError::Io(e.to_string()))?;
+        let started = std::time::Instant::now();
         let mut raw = Vec::new();
-        stream
-            .read_to_end(&mut raw)
-            .map_err(|e| TransportError::Io(e.to_string()))?;
+        let mut chunk = [0u8; 4096];
+        loop {
+            if started.elapsed() > TOTAL_TIMEOUT {
+                return Err(TransportError::Io(format!(
+                    "the response exceeded the {TOTAL_TIMEOUT:?} budget (a slow-dripping server)"
+                )));
+            }
+            let read = stream
+                .read(&mut chunk)
+                .map_err(|e| TransportError::Io(e.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..read]);
+        }
         HttpResponse::parse(&raw)
     }
 }
