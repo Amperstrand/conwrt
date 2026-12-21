@@ -37,7 +37,16 @@ What is the same in all four:
   LTE7480-M804's V1.00(ABRA.9)C0 carries `07 04 08 01` where the rule gives
   `07 04 08 00`. The package is the fact for that model; the rule stays until a
   second example shows a pattern, and `zyimage_generations.py model-id
-  LTE7480-M804` says `RULE BROKEN`.
+  LTE7480-M804` says `RULE BROKEN`. The profile takes the package's value as
+  its `model_id` (decided 2026-12-21): a built image carries the vendor's
+  bytes, and the send gate compares against them.
+- The rule describes the four bytes of the `HDR0` and `HDR2` headers only. A
+  public copy of the vendor's build tree for the EX5601-T0 (V5.70(ACDZ.0)C0)
+  packs a different record into its upgrade image: 256 bytes of `zyfwinfo`
+  with the product name, two firmware versions, a checksum each for the kernel
+  and the root file system, and a four-character model id, `4A01` there. No
+  rule built from a model's digits applies to that. No package of that kind
+  has been read.
 - The field offsets are the same in both header generations; only the magic, the
   integer byte order and the header length differ. The 276 bytes beyond +0x17c of
   an `HDR2` header are zero. The table below the differences lists them.
@@ -174,7 +183,7 @@ These did not survive:
 | "signature gating is firmware-generation, not SoC" (NR5101 blocked as structurally impossible) | the NR5101 receiver has never been captured. An encrypted and signed package proves a gate on the web path only. Grade stays `unverified` |
 | "model id = last four digits of the model name" | the four digits of the model *number*. LTE5388-M804 is `0x05030808`, not "8804" |
 | "370-byte signature block, base64 → 256 B = RSA-2048" | the size is right; the decoded bytes are opaque, not a DER object. The NR7103's block decodes too (512 bytes) once its 25-byte prefix is split with the header's +0x88 field. Nothing here verifies a signature |
-| "the LTE7480-M804's model id 0x07040800 is known" | a prediction from the rule: no package has been read and the profile has no model id. Read on 2026-12-21: the package carries `07 04 08 01`, so the prediction was wrong for this model |
+| "the LTE7480-M804's model id 0x07040800 is known" | a prediction from the rule: no package has been read and the profile has no model id. Read on 2026-12-21: the package carries `07 04 08 01`, so the prediction was wrong for this model; the profile took the package's value the same day |
 | NR7102 "same bootloader family as the NR7101" (the old profile) | EcoNet EN7565, `HDR2` container, userspace receiver |
 | NR7103 "no model id known, vendor firmware not published" (the old profile) | `0x07010003`, read off the public package |
 | LTE5388-M804 "acceptance unconfirmed" (the old matrix row) | accepted 2026-12-13; permanent install done |
