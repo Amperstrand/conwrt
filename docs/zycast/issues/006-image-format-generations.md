@@ -4,7 +4,10 @@ Status: OPEN (research integrated 2026-12-20; W1 and W3 done 2026-12-21). The wo
 section 6 are
 tracked as GitHub issues #1267 to #1274. Predecessors: issue 001 (NR7101
 bootloader write map), issue 002 (bootloader dump request), issue 003 (NR5101), issue
-004 (EX5700). Per-model consequences: `docs/zycast/device-status.md`.
+004 (EX5700). Per-model consequences: `docs/zycast/device-status.md`. The
+generations of this issue are header generations of one ZyXEL format; the
+NR7302's ZIP-FOTA archive around an `HDR1` boot image is another kind of image
+and has its own record, `007-nr7302-zip-fota-hdr1.md` (2026-12-21).
 
 ## 1. The finding
 
@@ -202,6 +205,11 @@ These did not survive:
   package no longer reports a false mismatch. It unpacks the plain generation only.
 - `crates/conwrt-zycast/tests/matrix_sync.rs` — the compatibility matrix and the
   status table cannot drift from the profiles again.
+- None of these read the NR7302's image: a ZIP archive of FOTA partitions around
+  a 380-byte `HDR1` boot image, known from the field tooling's build script and
+  from no vendor file. That kind is recorded in
+  `007-nr7302-zip-fota-hdr1.md` (2026-12-21), with the tools that read it
+  (`conwrt analyze image`, `scripts/nr7302_container.py`).
 
 ## 6. Work items (open)
 

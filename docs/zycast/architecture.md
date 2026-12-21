@@ -10,12 +10,15 @@ crates/conwrt-zycast       profile registry (embedded models/*.json)
                            safety gates + flash mutex
                            sender (SendPlan → PacketSink)   ← generic
                            receiver simulator + virtual NAND ← profile-driven
+                           ZIP-FOTA archive reader (NR7302): members, manifest,
+                           the HDR1 boot image nested in them
                            observe helper
-        │
+         │
 crates/conwrt-protocols    no_std: zycast packets + checksum
                            receiver state machine (rollback model)
                            zytrx (HDR0) header + vendor CRC-32
                            zyhdr2 (HDR2) header, receiver gates, template builder
+                           zyhdr1 (HDR1) header (the boot image of a ZIP-FOTA archive)
 ```
 
 ## Key design decisions (the audit items, addressed)
@@ -48,9 +51,21 @@ crates/conwrt-protocols    no_std: zycast packets + checksum
    (`class: userspace`) describes a daemon in the vendor firmware: it arms
    `arms_after_s` after power-on, waits `waits_s` for a first packet and,
    with `after_write: parks`, takes one transfer per power cycle. The plan
-   refuses a bounded stream that ends before such a window; the simulator
-   places every datagram on the sender's clock and feeds only what falls
-   inside it.
+    refuses a bounded stream that ends before such a window; the simulator
+    places every datagram on the sender's clock and feeds only what falls
+    inside it.
+11. **Three image generations, one gate** — a profile's `image_format` names the
+    generation its receiver takes: the plain `HDR0` package, the NR7102's `HDR2`
+    header, or the NR7302's ZIP-FOTA archive (a ZIP of FOTA partitions around an
+    `HDR1` boot image). The `image-header` gate judges an image against that
+    generation, so an image that is valid for another model fails it by name.
+    The ZIP-FOTA generation is the strict case: only the archive passes, a bare
+    `HDR1` boot image is refused with no override, and what is verified inside
+    depends on how the archive was packed — stored members down to the boot
+    image's `HDR1` CRCs, deflated members as a structural check and a warning
+    (the model-id gate then sees no model id in the image). conwrt reads that
+    archive and builds none; the field tooling does
+    (`docs/zycast/issues/007-nr7302-zip-fota-hdr1.md`).
 
 ## Evidence-first profiles
 
@@ -82,4 +97,7 @@ the field, and `zytrx info` and `analyze image` say so.
   their streams with an `LD_PRELOAD` shim (no network, no privileges) and
   asserts byte-identical output from the Rust sender/builder; the
   recorded C stream must flash the simulator;
-* `cli.rs` — full user journeys through the real binary.
+* `cli.rs` — full user journeys through the real binary;
+* `scripts/nr7302_container.py` + `tests/test_nr7302_container.py` — the
+  ZIP-FOTA reader against an independent Python build of the field tooling's
+  recipe (two packings; every value both sides can see must agree).

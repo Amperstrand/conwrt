@@ -384,6 +384,15 @@ conwrt analyze image recovery.bin
 conwrt hdr2 check --profile NR7102 100ABYD2C0.bin
 conwrt hdr2 build --template 100ABYD2C0.bin --sw-version "9.99(ABYD.2)conwrt" payload.bin
 
+# the NR7302 generation: read and check a ZIP-FOTA archive. conwrt builds none;
+# the field tooling does (docs/zycast/issues/007-nr7302-zip-fota-hdr1.md)
+conwrt analyze image 100ACHA4b5_F0_custom_for_router.bin
+conwrt zycast validate --profile nr7302 --allow-unknown-model 100ACHA4b5_F0_custom_for_router.bin
+
+# the archive parser against an independent Python build of the same recipe
+# (no hardware, no vendor image; not a validator for a file from elsewhere)
+python3 scripts/nr7302_container.py
+
 # the gates, without traffic
 conwrt zycast validate --profile lte5398-m904 recovery.bin
 conwrt zycast send --profile lte5398-m904 --dry-run recovery.bin
@@ -413,10 +422,26 @@ address, the product code). A template that does not verify by itself, that
 belongs to an encrypted image, or that carries another board's id than the
 profile is refused.
 
-Each builder refuses a profile of the other generation and names the one to use:
-`zytrx build` sends the NR7102 to `hdr2 build`, and `hdr2 build` sends every other
-model back. The same holds for a send: an image of the other generation fails the
+Each builder refuses a profile of another generation and names the one to use:
+`zytrx build` sends the NR7102 to `hdr2 build`, `hdr2 build` sends the
+plain-generation models back, and both refuse the NR7302 by naming the field
+tooling that builds its archive. The same holds for a send between the plain and
+the `HDR2` generations: an image of the other generation fails the
 `image-header` gate, unless `--allow-raw` carries the operator's own judgement.
+
+**A ZIP-FOTA archive (the NR7302).** Under the NR7302's profile only the archive
+passes the `image-header` gate, and no override changes that: a bare `HDR1` boot
+image and an image of another generation are refused by name, because the
+reference tooling sends the archive and nothing is recorded of what the receiver
+does with anything else. The tooling packs the archive's members deflated. A
+deflated `sdxlemur-boot.img` cannot be read without decompressing it, so the gate
+is then a warning and a structural check (the central directory, the six names,
+the manifest), not a verification of the header's CRCs; an archive with stored
+members is verified down to both `HDR1` CRCs and passes. The manifest's MD5
+values are not checked by the CLI, and a manifest that names a member the
+archive does not hold does not fail the gate: the line says so in capitals and
+stays `[PASS]` (ISSUE-NR7302-PLACEHOLDER-MANIFEST). The simulator refuses the
+model: it has no model of the receiver.
 
 A profile may carry a **send hold** (`zycast.send_hold`): `send` and `validate`
 refuse until `--release-hold`, which turns the hold into a warning. No other
