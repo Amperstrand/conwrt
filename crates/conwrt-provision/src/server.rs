@@ -11,10 +11,11 @@
 //! POST /device/<mac12>/ack        → 204, the ack appended to the ledger
 //! ```
 
-use std::fs;
-use std::io::{Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use crate::agent::Ack;
@@ -35,10 +36,12 @@ impl Store {
         })
     }
 
-    /// Write one device's envelope (the sealed JSON).
+    /// Write one device's envelope (the sealed JSON). A device polling
+    /// during a rebuild reads either the previous envelope or the new one,
+    /// never a truncated file.
     pub fn put_envelope(&self, mac12: &str, bytes: &[u8]) -> std::io::Result<()> {
-        fs::write(
-            self.root.join("envelopes").join(format!("{mac12}.json")),
+        write_atomically(
+            &self.root.join("envelopes").join(format!("{mac12}.json")),
             bytes,
         )
     }
@@ -51,7 +54,10 @@ impl Store {
     /// Record the latest ack for a device.
     pub fn put_ack(&self, mac12: &str, ack: &Ack) -> std::io::Result<()> {
         let bytes = serde_json::to_vec_pretty(ack).expect("ack serializes");
-        fs::write(self.root.join("acks").join(format!("{mac12}.json")), bytes)
+        write_atomically(
+            &self.root.join("acks").join(format!("{mac12}.json")),
+            &bytes,
+        )
     }
 
     /// Read a device's latest ack.
@@ -59,6 +65,55 @@ impl Store {
         let bytes = fs::read(self.root.join("acks").join(format!("{mac12}.json"))).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
+}
+
+/// Write `bytes` to `path` whole: a reader sees the previous file or the
+/// new one, never a partial one. `fs::write` truncates the target first,
+/// so a write that fails part-way (a full disk, a process killed between
+/// builds) leaves no valid file — for an envelope that is a store with no
+/// desired state for that device. The bytes go to a temporary file in the
+/// same directory, which is renamed over `path` only once it is complete;
+/// a failed write removes the temporary file and leaves `path` as it was.
+fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomically_with(path, |file| file.write_all(bytes))
+}
+
+/// Counts the temporary files this process has made. The server serves
+/// each connection on its own thread, so the pid alone does not make a
+/// temporary name unique: two overlapping posts for one device shared one
+/// staging file.
+static TEMPORARY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// [`write_atomically`] with the writing done by `fill`.
+fn write_atomically_with(
+    path: &Path,
+    fill: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    // A temporary file of its own for this write, created and never
+    // truncated: `create_new` refuses a name that exists (one left behind
+    // by an earlier process with this number), and the next number is
+    // taken instead.
+    let (tmp, file) = loop {
+        let n = TEMPORARY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = (|| {
+        let mut file = file;
+        fill(&mut file)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// A bound provisioning server: `bind` first (the caller can report the
@@ -244,5 +299,123 @@ mod tests {
         assert!(text.contains("Content-Length: 2\r\n"));
         let empty = reply(204, "text/plain", b"");
         assert!(String::from_utf8_lossy(&empty).starts_with("HTTP/1.1 204 No Content\r\n"));
+    }
+
+    // A write that fails part-way leaves the previous file, whole, and
+    // no temporary file behind; a write that completes replaces it whole.
+    #[test]
+    fn a_failed_write_leaves_the_previous_file_and_no_temporary() {
+        let dir =
+            std::env::temp_dir().join(format!("conwrt-provision-store-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("aabbccddeeff.json");
+        write_atomically(&path, b"the previous envelope").unwrap();
+
+        let failed = write_atomically_with(&path, |file| {
+            file.write_all(b"the new envel")?;
+            Err(io::Error::other("the disk filled up"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"the previous envelope");
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from("aabbccddeeff.json")]);
+
+        write_atomically(&path, b"the new envelope").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"the new envelope");
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from("aabbccddeeff.json")]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Two connections are served on two threads, so two ack posts for one
+    // device can overlap. Both used to write through the same temporary
+    // file (its name carried the pid only): the second truncated the
+    // first's staging file, one renamed the shared inode into the ledger
+    // while the other was still writing it, and the other's rename then
+    // failed. Each write now has a temporary file of its own: every
+    // overlapping write succeeds, a reader alongside sees one whole file
+    // or another, and no temporary file is left.
+    #[test]
+    fn overlapping_writes_of_one_file_each_land_whole() {
+        let dir = std::env::temp_dir().join(format!(
+            "conwrt-provision-store-{}-overlap",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ack.json");
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let path = path.clone();
+            let stop = stop.clone();
+            thread::spawn(move || {
+                let mut seen = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(s) = fs::read_to_string(&path) {
+                        let whole = s.starts_with("{\"writer\":") && s.ends_with('}');
+                        assert!(whole, "a partial file was published: {s:?}");
+                        seen += 1;
+                    }
+                }
+                seen
+            })
+        };
+        let writers: Vec<_> = (0..8)
+            .map(|w| {
+                let path = path.clone();
+                thread::spawn(move || {
+                    (0..200).all(|i| {
+                        write_atomically(&path, format!("{{\"writer\":{w},\"i\":{i}}}").as_bytes())
+                            .is_ok()
+                    })
+                })
+            })
+            .collect();
+        let all_ok: Vec<bool> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let seen = reader.join().unwrap();
+        assert!(seen > 0, "the reader never saw the file");
+        assert!(
+            all_ok.iter().all(|ok| *ok),
+            "an overlapping write failed: {all_ok:?}"
+        );
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from("ack.json")]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_store_replaces_an_envelope_whole() {
+        let dir =
+            std::env::temp_dir().join(format!("conwrt-provision-replace-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Store::new(&dir).unwrap();
+        store
+            .put_envelope("aabbccddeeff", b"{\"epoch\":1}")
+            .unwrap();
+        store
+            .put_envelope("aabbccddeeff", b"{\"epoch\":2}")
+            .unwrap();
+        assert_eq!(
+            store.get_envelope("aabbccddeeff").unwrap(),
+            b"{\"epoch\":2}"
+        );
+        let left: Vec<_> = fs::read_dir(dir.join("envelopes"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from("aabbccddeeff.json")]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

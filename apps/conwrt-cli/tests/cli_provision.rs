@@ -425,6 +425,69 @@ fn acks_and_keygen_read_and_write_the_expected_files() {
     );
 }
 
+/// The ledger reads a pending revert as one. An ack whose checks all
+/// passed but whose recovery was never cancelled is not a completed epoch,
+/// and the row must say so before anyone counts green rows.
+#[test]
+fn the_ledger_names_a_pending_revert_and_never_prints_it_as_complete() {
+    let dir = scratch("ledger");
+    let store = Store::new(&dir).expect("store");
+    let ack = |mac12: &str, applied: bool, pass: bool, deadman_cancelled: bool| {
+        conwrt_provision::agent::Ack {
+            device: mac12.into(),
+            epoch: 1,
+            checks: vec![conwrt_provision::agent::AckCheck {
+                description: "a check".into(),
+                pass,
+            }],
+            applied,
+            deadman_cancelled,
+            sent_unix: 42,
+        }
+    };
+    store
+        .put_ack("aabbccddeeff", &ack("aabbccddeeff", true, true, false))
+        .unwrap();
+    store
+        .put_ack("112233445566", &ack("112233445566", true, true, true))
+        .unwrap();
+    store
+        .put_ack("112233445577", &ack("112233445577", true, false, true))
+        .unwrap();
+    store
+        .put_ack("112233445588", &ack("112233445588", false, true, false))
+        .unwrap();
+
+    let output = conwrt()
+        .args(["provision", "acks"])
+        .arg("--dir")
+        .arg(&dir)
+        .output()
+        .expect("run conwrt provision acks");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let row = |mac12: &str| {
+        stdout
+            .lines()
+            .find(|line| line.starts_with(mac12))
+            .unwrap_or_else(|| panic!("no row for {mac12}:\n{stdout}"))
+            .to_string()
+    };
+    let pending = row("aabbccddeeff");
+    assert!(
+        pending.contains("1/1 checks pass") && pending.contains("RECOVERY PENDING"),
+        "{pending}"
+    );
+    assert!(stdout.contains("PENDING REVERT"), "{stdout}");
+    assert!(row("112233445566").contains("complete"));
+    assert!(row("112233445577").contains("checks FAILED"));
+    let failed = row("112233445588");
+    assert!(
+        failed.contains("apply script FAILED") && !failed.contains("RECOVERY PENDING"),
+        "{failed}"
+    );
+}
+
 /// A sanity pin on the store API the tests rely on.
 #[test]
 fn the_store_layout_is_envelopes_and_acks() {
