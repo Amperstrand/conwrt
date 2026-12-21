@@ -513,7 +513,7 @@ Species-level only: nothing in them identifies a unit.
 | #1274 | first transfers: LTE5398-M904, then LTE3301-PLUS and LTE7490-M904 | a bench unit with a serial console |
 | #1307 | the NR7302's ZIP-FOTA manifest that names a member the archive does not hold still passes the `image-header` gate (pinned) | done 2026-12-21 without hardware: the gate fails on it, with the names. What the receiver does with such a name stays unknown |
 | #1308 | the `receiver` gate passes every profile without a `receiver` block as "it listens on every boot", the NR7302 included | the smaller change done 2026-12-21: the default line says only what the profile carries. The third state is still open: it needs the profile to say whether a receiver was captured or inferred |
-| #1309 | `simulate` fails at the model-id gate on its own synthetic image for every profile without a model id | code: a self-consistent synthetic image, or the gate lifted for it, and a `cli.rs` journey |
+| #1309 | `simulate` fails at the model-id gate on its own synthetic image for every profile without a model id | done 2026-12-21: the model-id gate is evaluated as allowed for the simulator's own image where the profile has no id, the report says so, and a CLI journey pins it. Still open inside it: the WSM20's simulation writes nothing (`no write target for image type 'ras' in profile`), so either its profile lacks the target or this table's "simulator on" is wrong |
 | #1310 | the NR7102's receiver warning reads "once per bootand accepts nothing more" | done 2026-12-21: one line and an assertion |
 
 ## Sources

@@ -237,8 +237,13 @@ fn profiles_without_geometry_refuse_the_simulator_clearly() {
         );
         match res {
             Err(PlanError::Bad(msg)) => {
+                // The NR7302 gets past the gates to its own refusal: the
+                // model-id gate no longer stops a profile without a model
+                // id first (#1309).
                 assert!(
-                    msg.contains("simulator is unavailable") || msg.contains("geometry"),
+                    msg.contains("simulator is unavailable")
+                        || msg.contains("geometry")
+                        || msg.contains("does not model that generation"),
                     "{}: unclear refusal: {}",
                     p.model,
                     msg

@@ -202,10 +202,11 @@ protocol under no name.
     with the names, and no override carries it. The tooling writes the manifest from the same
     partition list it zips, so such a container is never one it built; what the receiver does
     with a name that has no data is not known. (#1307, closed 2026-12-21.)
-- `sim.rs`: the simulator refuses the generation (nothing is known of the receiver to model).
-  Its first refusal names the model id, not that: the gates run first, and the synthetic image
-  carries `0x00000000` for a profile without a model id (#1309). `--allow-unknown-model` shows
-  the model's own refusal.
+- `sim.rs`: the simulator refuses the generation (nothing is known of the receiver to model),
+  and that is its first refusal. The gates run first, but where the profile has no model id
+  the model-id gate is evaluated as allowed for the simulator's own image — the synthetic
+  image carries `0x00000000`, and no packet leaves the host — and the report says so
+  (#1309). A real send still needs `--allow-unknown-model`.
 - `conwrt analyze image`: prints the member table, the boot image's header and the manifest
   check.
 - `crates/conwrt-zycast/profiles/zyxel-nr7302.json` (`image_format`, `sdx65-fota-zip`, the
