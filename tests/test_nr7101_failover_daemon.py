@@ -876,7 +876,7 @@ def test_sigterm_stops_the_daemon_within_one_interval(tmp_path):
         raise AssertionError(
             "the daemon was still running {}s after SIGTERM: the trap removed "
             "the lock but the loop never exited".format(h["interval"] + 5)
-        )
+        ) from None
     assert proc.returncode is not None
     assert not h["lock"].exists(), (
         "a stopped daemon left its lock behind; the next start is refused by a "
