@@ -4,7 +4,9 @@ Status: **SERIAL-GATED (2026-12-21, the definitive decode)** — the automatic
 boot path (file 0x2000C) never runs the network on this MitraStar bootbase
 generation; every network door (multiboot, ARP, TFTP, AT commands) is
 serial-menu-gated. The full post-mortem with the serial-free pre-flight:
-`docs/lessons/2026-12-21-lte3316-serial-free.md`.
+`docs/lessons/2026-12-21-lte3316-serial-free.md`; the design
+answer (which safety mechanism catches which failure mode):
+`docs/BOOTLOADER-SAFETY-DESIGN.md`.
 
 Validated facts marked [V], expectations marked [E].
 

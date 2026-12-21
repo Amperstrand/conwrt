@@ -185,3 +185,11 @@ Before any boot-changing write on a new device, in order:
 - **The systematic escalation** — multicast → broadcast → port sweep →
   button modes → boot-main decode: every remote avenue exhausted *in a
   diagnosable order* before declaring serial the only door.
+
+
+## The forward-looking half
+
+The lessons above are what the campaign paid for. The design answer —
+which bootloader safety mechanisms catch which failure mode, and what
+conwrt does at each layer (vendor bootloader grading, chosen-bootloader
+requirements, baked-in userspace halves): `docs/BOOTLOADER-SAFETY-DESIGN.md`.
