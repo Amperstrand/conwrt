@@ -636,6 +636,78 @@ fn analyze_bootloader_handles_a_profile_without_a_partition_table() {
     assert!(text.contains("has no partition table"), "{text}");
 }
 
+/// Compress `bytes` as an LZMA-alone stream of unknown length, as liblzma
+/// writes one.
+fn lzma_alone(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let options = xz2::stream::LzmaOptions::new_preset(6).unwrap();
+    let stream = xz2::stream::Stream::new_lzma_encoder(&options).unwrap();
+    let mut encoder = xz2::write::XzEncoder::new_stream(Vec::new(), stream);
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+#[test]
+fn a_bootloader_that_hides_its_banner_in_an_lzma_stage_is_identified() {
+    // The NR7102's Bootloader partition is an ECNT container whose stages
+    // are LZMA-alone streams: a plain string search finds no family in it.
+    let dir = tmpdir("analyze-lzma");
+    let mut stage = vec![0u8; 20_000];
+    stage[300..313].copy_from_slice(b"ZyXEL zloader");
+    let client = b"Multiboot client version: 2.0";
+    stage[900..900 + client.len()].copy_from_slice(client);
+    let mut dump = vec![0u8; 0x400];
+    dump[..4].copy_from_slice(b"ECNT");
+    dump.extend(lzma_alone(&stage));
+    let path = dir.join("bootloader.bin");
+    std::fs::write(&path, &dump).unwrap();
+
+    let out = conwrt()
+        .args([
+            "analyze",
+            "bootloader",
+            path.to_str().unwrap(),
+            "--profile",
+            "nr7102",
+            "--full-flash",
+        ])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("container : ECNT"), "{text}");
+    assert!(
+        text.contains("lzma      : 1 stream(s): 0x400 (20000 bytes)"),
+        "{text}"
+    );
+    assert!(text.contains("family    : zloader-2.0-multiboot"), "{text}");
+    assert!(text.contains("inside the LZMA stream at 0x400"), "{text}");
+    assert!(text.contains("\"NR7102\""), "{text}");
+    assert!(
+        text.contains("bootloader   0x00000000..0x00080000  head: ECNT"),
+        "{text}"
+    );
+
+    // The banner alone is not the family: both strings must occur.
+    let mut banner_only = vec![0u8; 0x400];
+    banner_only[..4].copy_from_slice(b"ECNT");
+    banner_only.extend(lzma_alone(&stage[..800]));
+    let path = dir.join("banner-only.bin");
+    std::fs::write(&path, &banner_only).unwrap();
+    let out = conwrt()
+        .args(["analyze", "bootloader", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("unidentified"), "{text}");
+    assert!(
+        text.contains("the LZMA streams above were searched too"),
+        "{text}"
+    );
+    assert!(!text.contains("profiles  :"), "{text}");
+}
+
 /// A synthetic HDR2 image for the NR7102, as the simulator builds one.
 fn hdr2_image(dir: &std::path::Path) -> std::path::PathBuf {
     let p = conwrt_zycast::registry::get("nr7102").expect("NR7102 profile");
