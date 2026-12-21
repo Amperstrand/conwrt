@@ -50,13 +50,21 @@ profile and no measured model id.
 The first token of the receiver and signature-gate cells is pinned to the family
 records by the same test.
 
-| family | receiver | signature gate | identified by | evidence |
-| --- | --- | --- | --- | --- |
-| zloader-1.30-multiboot | ✔ | no | "Z-LOADER V1.30", "Multiboot Listening", "Image checking PASS" | NR7101 serial capture (forum thread 168033) |
-| multiboot-1.6-signed | ✔ | yes | "Multiboot client version: 1.6", "Found the DIGITAL SIGN HEADER", "Verifying Digital Signature" | DX5401-B1 serial capture (EX5601 thread, post 113) |
-| zloader-2.x | ✖ (none found so far) | no (nothing to verify) | "ZyXEL zloader v2.02" | NBG6716 patchwork; investigate before use |
-| atf-bl2-fip | ✖ | no (no receiver) | "BL2", "FIP", "u-boot-env" — all three must occur; they are three bytes each and match compressed data by chance | EX5700-Telenor DTS |
-| zloader-2.0-multiboot | ✔ (the serial command `ATMB` starts it) | no (its boot check has an RSA step that runs only when a hardware strap bit is set; nothing of it was seen on a console) | "ZyXEL zloader" and "Multiboot client version: 2.0" — both must occur, and they sit inside the LZMA-alone stages of the `ECNT` partition, so `analyze bootloader` matches them after decompressing | NR7102 Bootloader partition, statically decoded (`re-findings.md`, section 7); no serial capture |
+| family | receiver | listen arming | signature gate | identified by | evidence |
+| --- | --- | --- | --- | --- | --- |
+| zloader-1.30-multiboot | ✔ | **auto (every boot, ~7 s)** | no | "Z-LOADER V1.30", "Multiboot Listening", "Image checking PASS" | NR7101 serial capture (forum thread 168033) |
+| multiboot-1.6-signed | ✔ | **auto** | yes | "Multiboot client version: 1.6", "Found the DIGITAL SIGN HEADER", "Verifying Digital Signature" | DX5401-B1 serial capture (EX5601 thread, post 113) |
+| mitrastar-bootbase-2019 | ✔ | **serial-menu-gated** | no | "Z-LOADER V%d.%02d" + "wait multiboot..." + a boot main whose automatic path has zero network calls | LTE3316-M604 boot-main decode (2026-12-21; lessons L2/L5) |
+| zloader-2.0-multiboot | ✔ (the serial command `ATMB` starts it) | **serial-gated (ATMB)** | no (its boot check has an RSA step that runs only when a hardware strap bit is set; nothing of it was seen on a console) | "ZyXEL zloader" and "Multiboot client version: 2.0" — both must occur, and they sit inside the LZMA-alone stages of the `ECNT` partition, so `analyze bootloader` matches them after decompressing | NR7102 Bootloader partition, statically decoded (`re-findings.md`, section 7); no serial capture |
+| zloader-2.x | ✖ (none found so far) | n/a | no (nothing to verify) | "ZyXEL zloader v2.02" | NBG6716 patchwork; investigate before use |
+| atf-bl2-fip | ✖ | n/a | no (no receiver) | "BL2", "FIP", "u-boot-env" — all three must occur; they are three bytes each and match compressed data by chance | EX5700-Telenor DTS |
+
+**The listen-arming column is the serial-free gate** (2026-12-21, the LTE3316
+campaign): a receiver that exists in the binary but is only reachable from the
+serial menu is *not* a serial-free recovery path. The NR7101-class precedent
+(auto-listen) does not transfer across generations — verify the boot main's
+call list on the actual unit; the ARP-probe test on a healthy device is the
+10-minute version (`docs/lessons/2026-12-21-lte3316-serial-free.md`).
 
 Not in the database, used by profiles as free text: `unknown-multiboot` (a multicast
 receiver is known to exist, the bootloader strings were never captured) and `unknown`.

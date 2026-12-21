@@ -1,7 +1,12 @@
 # Zyxel LTE3316-M604 — stock → OpenWrt flash runbook
 
-Status: **2026-12-20 — first flash attempt left the box serial-gated** (see
-LESSONS below). Validated facts marked [V], expectations marked [E].
+Status: **SERIAL-GATED (2026-12-21, the definitive decode)** — the automatic
+boot path (file 0x2000C) never runs the network on this MitraStar bootbase
+generation; every network door (multiboot, ARP, TFTP, AT commands) is
+serial-menu-gated. The full post-mortem with the serial-free pre-flight:
+`docs/lessons/2026-12-21-lte3316-serial-free.md`.
+
+Validated facts marked [V], expectations marked [E].
 
 ## LESSONS (paid for 2026-12-20 — the slot-2 brick)
 
