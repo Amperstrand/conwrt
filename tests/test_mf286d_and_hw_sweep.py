@@ -1,8 +1,9 @@
 """mf286d_flash_campaign + hardware_sweep tests (#763 P3).
 
 mf286d: the ZTE goform primitives (the AD-gated factory-mode chain),
-the Goform client against a loopback rehearsal mock, and wait_http's
-polling contract — the campaign's own MockDevice is exercised as
+the Goform client against a loopback rehearsal mock, wait_http's and
+wait_tcp's polling contracts, and the post-flash modem gate's retry
+contract — the campaign's own MockDevice is exercised as
 designed (rehearsal on 127.0.0.1).
 
 hardware_sweep: the outside-in classifier's ladder (v6 → banner →
@@ -13,6 +14,7 @@ labgrid power calls stubbed, Place faked.
 from __future__ import annotations
 
 import http.client
+import socket
 import sys
 import threading
 import time
@@ -117,6 +119,80 @@ class TestWaitHttp:
         t0 = time.monotonic()
         assert mf.wait_http("127.0.0.1:9", timeout=2, want_codes=(200,)) is False
         assert time.monotonic() - t0 >= 1.5
+
+
+class TestModemGate:
+    """Phase 6.5: the fence returns on the bootloader's fin packet, before
+    the flashed unit is up. The hook is retried while the modem is silent
+    and judged once when it answers."""
+
+    GOOD = "BD_TELIAMF286DV1.0.0B12"
+
+    @staticmethod
+    def _scripted(answers):
+        # run() hands out (rc, stdout) in order, the last one repeating; the
+        # fake clock only moves when the gate sleeps
+        state = {"t": 0.0, "calls": 0}
+
+        def run(argv, **_kw):
+            rc, out = answers[min(state["calls"], len(answers) - 1)]
+            state["calls"] += 1
+            return SimpleNamespace(returncode=rc, stdout=out)
+
+        def clock():
+            return state["t"]
+
+        def sleep(seconds):
+            state["t"] += seconds
+
+        return run, clock, sleep
+
+    def _gate(self, answers, timeout=600):
+        run, clock, sleep = self._scripted(answers)
+        return mf.modem_gate("hook", self.GOOD, run=run, clock=clock, sleep=sleep, timeout=timeout, interval=10)
+
+    def test_retries_while_the_unit_boots_then_passes(self):
+        ok, found, tries = self._gate([(255, "ssh: connect to host: Connection refused"), (255, ""), (0, f"ATI\r{self.GOOD}")])
+        assert ok is True and found == self.GOOD and tries == 3
+
+    def test_wrong_version_fails_at_once(self):
+        # B14 is the known QMI breaker: judged on the first answer, never retried
+        ok, found, tries = self._gate([(0, "ATI\rBD_TELIAMF286DV1.0.0B14"), (0, f"ATI\r{self.GOOD}")])
+        assert ok is False and found.endswith("B14") and tries == 1
+
+    def test_version_read_by_a_failing_hook_is_a_fail(self):
+        # the hook printed a version and then exited non-zero: fail-closed, no retry
+        ok, _found, tries = self._gate([(1, f"ATI\r{self.GOOD}"), (0, f"ATI\r{self.GOOD}")])
+        assert ok is False and tries == 1
+
+    def test_silent_modem_fails_closed_at_the_timeout(self):
+        # attempts at t=0,10,20,30: the fourth finds the window closed
+        ok, found, tries = self._gate([(255, "")], timeout=30)
+        assert ok is False and found == "" and tries == 4
+
+
+class TestWaitTcp:
+    @staticmethod
+    def _loopback_port(listen):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        if listen:
+            srv.listen(1)
+        else:
+            srv.close()
+        return srv, port
+
+    def test_open_port_is_ready(self):
+        srv, port = self._loopback_port(listen=True)
+        try:
+            assert mf.wait_tcp("127.0.0.1", port, timeout=5) is True
+        finally:
+            srv.close()
+
+    def test_closed_port_times_out(self):
+        srv, port = self._loopback_port(listen=False)
+        assert mf.wait_tcp("127.0.0.1", port, timeout=0) is False
 
 
 # --- hardware_sweep ---------------------------------------------------------

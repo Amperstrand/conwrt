@@ -11,6 +11,8 @@ Orchestrates the PROVEN flash route end-to-end, phase-gated:
   5 flash    — reboot; bootloader pulls root_uImage from the fence; fin = oracle
   6 setup    — OpenWrt first boot: key, password (device's passwd tool), hostname,
                dhcp-off, baseline backup; verify BOTH auth paths
+  6.5 modem  — HOOK (optional): retried until the flashed unit is up and its modem
+               answers; a wrong version is a FAIL, never retried
 
 --rehearse runs the whole campaign against in-process mocks (no hardware).
 
@@ -146,6 +148,41 @@ def check_modem_version(output, expect):
     found = m.group(1) if m else ""
     return (expect in (output or "")) and bool(found), found
 
+def wait_tcp(ip, port=22, timeout=300, interval=5):
+    """True once something accepts a TCP connection on ip:port, False on timeout.
+    The freshly flashed unit's ssh is the readiness signal for the modem gate."""
+    t0 = time.monotonic()
+    while True:
+        try:
+            with socket.create_connection((ip, port), timeout=4):
+                return True
+        except OSError:
+            pass
+        if time.monotonic() - t0 >= timeout:
+            return False
+        time.sleep(interval)
+
+def modem_gate(hook, expect, run=subprocess.run, clock=time.monotonic, sleep=time.sleep,
+               timeout=600, interval=10):
+    """Post-flash modem gate. The fence returns on the bootloader's completion
+    packet; the router then reboots and its modem enumerates over USB, so a
+    one-shot hook would ask a unit that is not up yet. The hook is retried
+    while the modem has not answered (no version string in the output); once a
+    version appears the gate is judged ONCE: a wrong version, or a version read
+    by a hook that exited non-zero, is a FAIL and is never retried.
+    Returns (ok, found, attempts)."""
+    t0 = clock()
+    attempts = 0
+    while True:
+        attempts += 1
+        rc = run([hook], capture_output=True, text=True)
+        ok, found = check_modem_version((rc.stdout or "").strip(), expect)
+        if found:
+            return (ok and rc.returncode == 0), found, attempts
+        if clock() - t0 >= timeout:
+            return False, "", attempts
+        sleep(interval)
+
 def run_campaign(args):
     logdir = args.logdir; os.makedirs(logdir, exist_ok=True)
     def phase(n, name, ok, detail=""):
@@ -216,12 +253,15 @@ def run_campaign(args):
         phase(5, "flash", fence.returncode == 0, f"fence exit={fence.returncode}")
         LOG("[phase 6] POST-FLASH: run setup (seed key, set password, hostname, dhcp-off) at the device's default address")
         if args.modem_check_hook:
-            rc = subprocess.run([args.modem_check_hook], capture_output=True, text=True)
-            out = rc.stdout.strip()
-            ok, found = check_modem_version(out, args.expect_modem)
-            ok = ok and rc.returncode == 0
+            # the unit is still booting when the fence returns: wait for its
+            # ssh, then let the hook retry until the modem answers (modem_gate)
+            ready = wait_tcp(openwrt_ip, 22, timeout=args.post_flash_timeout)
+            ok, found, tries = (modem_gate(args.modem_check_hook, args.expect_modem,
+                                           timeout=args.post_flash_timeout)
+                                if ready else (False, "", 0))
             phase(6.5, "modem-version", ok,
-                  f"modem={found or '?'} expect~{args.expect_modem} — B14 is the known QMI "
+                  f"unit on ssh={ready} tries={tries} modem={found or '?'} "
+                  f"expect~{args.expect_modem} — B14 is the known QMI "
                   f"breaker (recipes/zte/mf286d/notes.md); downgrade before use or re-run "
                   f"with --expect-modem deliberately")
         else:
@@ -246,6 +286,9 @@ def main():
                          "fail-closed gate against the B14 QMI breaker")
     ap.add_argument("--expect-modem", default="BD_TELIAMF286DV1.0.0B12",
                     help="expected modem firmware substring (default: the known-good B12)")
+    ap.add_argument("--post-flash-timeout", type=int, default=600,
+                    help="seconds to wait after the flash for the unit's ssh and then for the "
+                         "modem to answer the check hook (default 600)")
     ap.add_argument("--i-understand-this-flashes", action="store_true")
     args = ap.parse_args()
     if not args.rehearse and not args.i_understand_this_flashes:
