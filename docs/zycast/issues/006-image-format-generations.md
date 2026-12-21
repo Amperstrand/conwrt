@@ -28,9 +28,11 @@ What is the same in all four:
   with its own field zeroed; the image CRC at +0x0c covers `[len_h, len_t)`, which
   **includes** the block after the payload when there is one.
 - The model id follows one rule: the four digits of the model number, one decimal
-  digit per byte (NR7101 → `0x07010001`, LTE5388-M804 → `0x05030808`). Eight
+  digit per byte (NR7101 → `0x07010001`, LTE5388-M804 → `0x05030808`). Ten
   anchors agree: four from the upstream zytrx table (NR7101, LTE3301-PLUS,
-  LTE5398-M904, LTE7490-M904) and four from the vendor packages above.
+  LTE5398-M904, LTE7490-M904), four from the vendor packages above, and the
+  LTE5398-M904's and the LTE7490-M904's own packages, read on 2026-12-21, both
+  in digit order.
 - The field offsets are the same in both header generations; only the magic, the
   integer byte order and the header length differ. The 276 bytes beyond +0x17c of
   an `HDR2` header are zero. The table below the differences lists them.

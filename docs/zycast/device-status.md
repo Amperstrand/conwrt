@@ -46,14 +46,14 @@ accepted transfer. A profile without the block has a bootloader-level receiver.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | NR7101 | proven | MT7621AT, plain `0RDH` package | tested (flash proven on hardware; receiver serial-verified) | serial-verified: Kernel + Kernel2 | it is the baseline | `send` by default; simulator on | nothing for zycast | — |
 | LTE5388-M804 | proven | MT7621A, plain `0RDH` package | tested (zycast flash accepted 2026-12-13, then a permanent OpenWrt install) | inferred (same board as LTE5398-M904) | yes at the flash level; no serial capture of the receiver | `send` by default; simulator on | optional: dump the bootloader from the running unit to confirm the family | `prompts/zycast-01-offline-evidence.md` (dump variant) |
-| LTE5398-M904 | documented | MT7621AT, plain generation (upstream images) | documented by the OpenWrt port author; never exercised by this project | inferred (family) | expected to be; not shown | `send` by default; simulator on | the cheapest model to turn into "tested": serial header known (J5, 57600 8N1) | `prompts/zycast-02-first-transfer.md` |
+| LTE5398-M904 | documented | MT7621AT, plain `0RDH` package (read 2026-12-21) | documented by the OpenWrt port author; never exercised by this project | inferred (family) | expected to be; not shown | `send` by default; simulator on | the cheapest model to turn into "tested": serial header known (J5, 57600 8N1) | `prompts/zycast-02-first-transfer.md` |
 | LTE7480-M804 | documented | outdoor sibling of the LTE5388-M804 | documented by a community port; thread not archived | unknown | probably not the same bootloader chain; unknown | `send` by default (no model id: `--allow-unknown-model`); simulator off | a human archives the install thread; then dump the bootloader for the write map | `prompts/zycast-01-offline-evidence.md` |
 | NR7302 | field-tested | SoC not recorded; no serial, no geometry | field (third-party guide, reference tool, 1–2 h) | unknown | unknown: nothing captured, and the guide's 1–2 hours is far slower than the NR7101's minutes | `send` by default at 20 ms pacing (no model id: `--allow-unknown-model`); simulator off | from a unit that already runs a custom image: dump the bootloader and `/proc/mtd` | `prompts/zycast-01-offline-evidence.md` (dump variant) |
 | LTE3301-PLUS | derived | MT7621A, upstream images | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | confirm the upstream install instructions name zycast, then a first transfer with serial attached | `prompts/zycast-02-first-transfer.md` |
-| LTE7490-M904 | derived | MT7621A, upstream images | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | same as LTE3301-PLUS | `prompts/zycast-02-first-transfer.md` |
+| LTE7490-M904 | derived | MT7621A, plain `0RDH` package (read 2026-12-21) | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | same as LTE3301-PLUS | `prompts/zycast-02-first-transfer.md` |
 | NR7102 | derived | EcoNet EN7565, `HDR2` package | tested on hardware, but through the stock-userspace daemon (bench record, seven transfers of 2026-12-13/14) | Kernel@0x140000 only (stock daemon; the partition layout is the model's `/proc/mtd`) | no: other container, other receiver class | `hdr2 check` and `hdr2 build`; the profile carries the receiver's window (arms at 55 s, waits 3 s, parks), the layout and a 30 MiB cap, so the simulator places the window and the plan refuses a stream too short to reach it; simulator on; `send` is held until `--release-hold` | a first send on a unit needs a named row in the owner's decision log | `docs/NR7102-NR7103-PORTING-STATUS.md` |
 | NR7103 | blocked | MediaTek MT6890, encrypted `0RDH` package | decoded (receiver binary read); tested-negative once (the vendor's encrypted package did not flash) | unknown (the daemon hands the file to `/sbin/sysupgrade`) | no | refuses (blocked); the profile carries the receiver class: a 10 s window, an arm time no capture confirms, one transfer per power cycle | the arm time, then the plain-image design question (#1271); hardware is owner-gated | `docs/NR7102-NR7103-PORTING-STATUS.md` |
-| NR5101 | unverified | MT7621A, encrypted package (`fw_encrypt` 1) | hypothesized (nothing captured) | unknown | unknown: same SoC, newer package generation | `send` with `--allow-unverified`; simulator off; a conwrt-built image carries the model id in the other byte order from the vendor's | capture the boot log at power-on (bootloader-level or userspace receiver?); then dump the bootloader | `prompts/serial-02-bootloader-explore.md` |
+| NR5101 | unverified | MT7621A, encrypted package (`fw_encrypt` 1) | hypothesized (nothing captured) | unknown | unknown: same SoC, newer package generation | `send` with `--allow-unverified`; simulator off; since 2026-12-21 a conwrt-built image carries the model id in the vendor's byte order | capture the boot log at power-on (bootloader-level or userspace receiver?); then dump the bootloader | `prompts/serial-02-bootloader-explore.md` |
 | WSM20 | unverified | MT7621A (Multy M1), zloader 2.x | hypothesized (no zycast evidence at all) | inferred (DTS only) | no evidence either way | `send` with `--allow-unverified` and `--allow-unknown-model`; simulator on | parse the vendor package, then dump the bootloader | `prompts/zycast-01-offline-evidence.md` |
 | EX5601-T0 | unverified | MT7986A (Filogic 830), zloader chain; Multiboot 1.6 suspected | hypothesized gate: its sibling DX5401-B1 was refused | unknown | no | refuses (signature gate; no override) | decode the Multiboot 1.6 signature check from a bootloader dump; use the upstream install path meanwhile | `prompts/re-04-bootloader-reflash-lab.md` |
 | DX5401-B1 | blocked | Multiboot 1.6 | tested-negative (third party, serial-captured: "Verifying Digital Signature") | unknown | no | refuses (blocked) | nothing for zycast unless the signed format is decoded | `prompts/re-04-bootloader-reflash-lab.md` |
@@ -100,6 +100,12 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
 - Known: upstream OpenWrt support; the port author's statement that it is flashed
   "the same way the NR7101 can"; the serial header (J5, 57600 8N1) and the
   bootloader's TFTP address; the full partition layout from the DTS.
+- Known (2026-12-21, OBSERVED): the vendor package V1.00(ABQV.6)C0 parses: the
+  plain generation, both CRCs verified, MD5 equal to the one in the release note
+  of the same zip. `chipid` MT7621A, `boardid` LTE5398-M904, model id
+  `0x05030908` in digit order; a uImage kernel 3.10.14 payload of 23,181,740
+  bytes and no block after it. The root file system carries no userspace
+  multicast receiver (DERIVED: the receiver is the bootloader's).
 - Unknown: no conwrt transfer has been run; no serial capture of a receive.
 - Next step: a first transfer with the console attached, following
   `prompts/zycast-02-first-transfer.md`. It is the lowest-risk candidate because the
@@ -131,6 +137,13 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
 
 - Known: upstream OpenWrt support; both are in the upstream zytrx table with model
   ids `0x03030001` and `0x07040900`; DTS geometry.
+- Known (2026-12-21, OBSERVED): the LTE7490-M904's vendor package
+  V1.00(ABQY.7)C0 parses: the plain generation, both CRCs verified, MD5 equal to
+  the one in the release note of the same zip. `chipid` MT7621A, `boardid`
+  LTE7490-M904, model id `0x07040900` in digit order; a uImage kernel 3.10.14
+  payload of 14,856,016 bytes and no block after it. Its root file system
+  carries no userspace multicast receiver (DERIVED: the bootloader's). No
+  package has been read for the LTE3301-PLUS.
 - Unknown: any zycast transfer on these models.
 - Next step: read the upstream commit or wiki page for each. If it names the zycast
   procedure as the install method, the grade rises to documented. Then a first
