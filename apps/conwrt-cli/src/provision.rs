@@ -333,26 +333,34 @@ fn acks(dir: PathBuf) -> ExitCode {
         match store.get_ack(&device) {
             Some(ack) => {
                 let pass = ack.checks.iter().filter(|c| c.pass).count();
+                // `deadman_cancelled` is false only when the payload armed
+                // recovery and the cancel was never confirmed — a payload
+                // without one reports true. The checks can all pass and
+                // the device still reverts when the window ends.
+                let status = match (ack.applied, pass == ack.checks.len(), ack.deadman_cancelled) {
+                    (false, _, _) => "apply script FAILED",
+                    (_, false, _) => "checks FAILED",
+                    (_, _, false) => {
+                        "RECOVERY PENDING: the deadman was armed and its cancel was not confirmed"
+                    }
+                    (true, true, true) => "complete",
+                };
                 println!(
-                    "{device}: epoch {} — {}/{} checks pass{}, deadman {}",
+                    "{device}: epoch {} — {}/{} checks pass, {status}",
                     ack.epoch,
                     pass,
-                    ack.checks.len(),
-                    if ack.applied {
-                        ""
-                    } else {
-                        " (apply script FAILED)"
-                    },
-                    if ack.deadman_cancelled {
-                        "cancelled"
-                    } else {
-                        "not cancelled"
-                    }
+                    ack.checks.len()
                 );
                 for check in &ack.checks {
                     if !check.pass {
                         println!("  FAILED: {}", check.description);
                     }
+                }
+                if !ack.deadman_cancelled {
+                    println!(
+                        "  PENDING REVERT: recovery stays armed; the device restores its \
+                         previous configuration when the window ends"
+                    );
                 }
             }
             None => println!("{device}: unreadable ack"),
