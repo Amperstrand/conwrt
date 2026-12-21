@@ -442,7 +442,10 @@ the `HDR2` generations: an image of the other generation fails the
 passes the `image-header` gate, and no override changes that: a bare `HDR1` boot
 image and an image of another generation are refused by name, because the
 reference tooling sends the archive and nothing is recorded of what the receiver
-does with anything else. The tooling packs the archive's members deflated. A
+does with anything else. Only an archive of exactly the tooling's six members, each stored
+or deflated, is read as this container, and only with no byte outside its members, its
+central directory and its end record; any other is refused as an image the tooling does
+not build. The tooling packs the archive's members deflated. A
 deflated `sdxlemur-boot.img` cannot be read without decompressing it, so the gate
 is then a warning and a structural check (the central directory, every member's
 local header and data span, the six names, the manifest), not a verification of
@@ -450,11 +453,11 @@ the header's CRCs; an archive with stored
 members is verified down to both `HDR1` CRCs and passes. The manifest's MD5
 values are not checked by the CLI (the tooling deflates every member, so a real
 image holds no plain bytes to hash), and a stored manifest that names a member the
-archive does not hold fails the gate, with the names: the tooling writes the manifest
-from the same partition list it zips, so such a container is never one it built, and
-nothing is known of what the receiver does with a name that has no data (#1307,
-closed 2026-12-21), whatever the state of the boot image. A deflated manifest is not
-deep-checked and passes as such. The
+archive does not hold — with the names — or no image at all fails the gate, whatever
+the state of the boot image: the tooling writes the manifest from the same partition list
+it zips, so such a container is never one it built, and nothing is known of what the
+receiver does with a name that has no data (#1307, closed 2026-12-21). A deflated manifest
+is not deep-checked and passes as such. The
 simulator refuses the
 model: it has no model of the receiver.
 

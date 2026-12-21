@@ -1279,11 +1279,11 @@ mod tests {
     }
 
     // The rule of #1307 covers a stored manifest that names no image at
-    // all: the tooling reads the manifest as XML for its partition
-    // entries, and nothing shows a vendor file without one. It passed as
-    // "every <image> name in the manifest is a member", which held for
-    // want of a name. Like #1307's, the refusal comes whatever the state
-    // of the boot image.
+    // all: the tooling keeps the vendor's fotaconfig.xml, reads it as XML
+    // for its partition entries, and nothing shows a vendor file without
+    // one. It passed as "every <image> name in the manifest is a member",
+    // which held for want of a name. Like #1307's, the refusal comes
+    // whatever the state of the boot image.
     #[test]
     fn a_manifest_naming_no_image_at_all_fails_the_header_gate() {
         let p = zip_fota_profile();

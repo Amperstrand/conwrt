@@ -43,12 +43,19 @@ of `rebuild_firmware.sh`. The tooling packs six members with `ZIP_DEFLATED`:
 | `multifota.bin` | copies it unchanged | not inspected |
 | `fotaconfig.xml` | rewrites the `<newmd5>` of each `<image>` it lists that is a member of the archive | the manifest (below) |
 
-The tooling reads `fotaconfig.xml` as a list of
-`<partition>` elements, each holding an `<image>` name and a `<newmd5>`. The root element, the
-number of entries and their order are not shown by the tooling: the `<fota>` document with one
-`<partition>` per member that this repository's script builds is its own choice, not a fact
-about the vendor's file. The tooling's own validator reports an `<image>` that is not in the
-archive as an error. **What the receiver does with the manifest is not published**: whether it
+`fotaconfig.xml` is the vendor's file. The tooling parses it, keeps it as it is, and rewrites
+only the `<newmd5>` of each `<partition>` element whose `<image>` names a member. The root
+element, the number of entries and their order are the vendor file's, which the tooling does
+not show: the `<fota>` document with one `<partition>` per member that this repository's
+script builds is its own choice, not a fact about the vendor's file. The tooling's validator
+reports an `<image>` that is not in the archive as an error, but returns success regardless,
+and the build completes. **An image the tooling built can therefore carry a manifest that
+names a member the archive does not hold**, if the vendor's file lists a partition outside the
+six; no image has been read, so that case is neither confirmed nor ruled out. The archive
+itself is `zipfile.ZipFile(out, 'w', ZIP_DEFLATED)` and `zf.writestr(name, data)` for the six
+names, in the order `FILES_TO_INCLUDE` lists them: every member deflated, no extra field, no
+comment, each record written right after the last. **What the receiver does with the manifest
+is not published**: whether it
 reads it, checks the MD5 values, or writes the partitions in the order listed is not stated
 anywhere in the repository.
 
@@ -175,16 +182,22 @@ protocol under no name.
 
 - `crates/conwrt-protocols/src/zyhdr1.rs`: `Hdr1Header`, `parse`, `patch_crcs`, the header CRC.
 - `crates/conwrt-zycast/src/zip_fota.rs`: a central-directory parser with no decompressor.
-  STORED members are deep-verified (ZIP CRC-32 and the nested HDR1 header, both CRC-32s);
+  A buffer is this container only with exactly the tooling's six members, each STORED or
+  DEFLATED: an archive that lacks one, carries another, holds an empty member or compresses
+  a member any other way is refused, as an archive the tooling does not build. STORED
+  members are deep-verified (ZIP CRC-32 and the nested HDR1 header, both CRC-32s);
   DEFLATED members get the archive's layout check only, and the limitation is carried in the
   result (`BootImageStatus::{Verified, Corrupt, Compressed}`). That layout is checked for
-  every member alike: each name held once (a member appended twice is refused), each
-  local header where its directory entry says and its own, each data span complete,
-  none running into another member or the central directory. A damaged
-  archive is an error
-  (`ImageError::ZipFota`), never "raw", and so is a stored partition image whose ZIP
-  CRC-32 fails: a container is refused as a whole, not passed with a verified boot image
-  in front of the damage.
+  every member alike, and it is the shape the tooling's `zipfile` writes, nothing wider: one
+  disk, each name held once (a member appended twice is refused), no extra field, comment
+  or set flag on an entry, each local header where its directory entry says, its own and
+  agreeing with it on CRC-32 and sizes, each data span complete and not empty, and every
+  byte of the file inside a member, the central directory or the end record, in that order,
+  with no archive comment. An archive written after other bytes — a second archive in front
+  of the real one — is refused too. A damaged archive is an error (`ImageError::ZipFota`),
+  never "raw", and so is a stored member whose ZIP CRC-32 fails, the manifest included: a
+  container is refused as a whole, not passed with a verified boot image in front of the
+  damage.
 - `image.rs`: `ImageKind::Hdr1` and `ImageKind::ZipFota`. A bare HDR1 file is classified as
   what it is, so it no longer passes as "raw" behind `--allow-raw`.
 - `profile.rs`: `ImageFormat::ZipFota` (profile spelling `"zip_fota"`). `conwrt zytrx build`
@@ -203,7 +216,10 @@ protocol under no name.
     compressed boot image on its own is a warning; it does not carry an inconsistent manifest
     past the gate). The tooling writes the manifest from the same
     partition list it zips, so such a container is never one it built; what the receiver does
-    with a name that has no data is not known. (#1307, closed 2026-12-21.)
+    with a name that has no data is not known. (#1307, closed 2026-12-21.) A stored manifest
+    that names no image at all fails it on the same rule, in the same place — the manifest
+    is judged before the boot image's state — and the names in the failure are bounded:
+    eight, each by its first 80 characters.
 - `sim.rs`: the simulator refuses the generation (nothing is known of the receiver to model),
   and that is its first refusal. The gates run first, but where the profile has no model id
   the model-id gate is evaluated as allowed for the simulator's own image — the synthetic
@@ -222,11 +238,22 @@ Two things are **pinned, not endorsed**:
 1. The profile's `model_id` is empty, so a container passes only with `--allow-unknown-model`.
 2. A deflated container, which is what the tooling writes, is never deep-verified.
 
-A third pin is closed (2026-12-21): a manifest that names a member the archive does not hold
-fails the image-header gate, with the names. What the receiver does with such a manifest is
-still not known; the refusal does not wait on it. The manifest's MD5 values stay with the
-script: the tooling deflates every member, so a real image has no plain bytes for the CLI to
-hash.
+Three former limits are closed (2026-12-21), the first with #1307:
+
+1. A manifest that names a member the archive does not hold fails the image-header gate, with
+   the names. What the receiver does with such a manifest is still not known; the refusal
+   does not wait on it. The manifest is the vendor's file (section 2), and the tooling's
+   build completes even when its own validator reports a name without a member, so an image
+   built from a vendor file that lists more than the six fails this gate too. That is a
+   known false-refusal case; it is raised with #1307 rather than decided here.
+2. A stored manifest whose ZIP CRC-32 did not verify read as not deep-checked, and so
+   passed; it is refused like any other stored member.
+3. An archive comment carrying the end record's signature was misread by the scan, which
+   takes the last signature in its window as Python's `zipfile` does. An archive with a
+   comment is refused outright now: the tooling writes none.
+
+The manifest's MD5 values stay with the script: the tooling deflates every member, so a real
+image has no plain bytes for the CLI to hash.
 
 ## 10. Open questions
 
@@ -245,7 +272,9 @@ hash.
 ## Sources
 
 - `https://github.com/davidohne/Zyxel_NR7302` (root README), `firmware/rebuild_firmware.sh`,
-  `firmware/README.md`, `zycasting/README.md`, `edl/README.md` (all read 2026-12-21).
+  `firmware/README.md`, `zycasting/README.md`, `edl/README.md` (all read 2026-12-21, at
+  `ea075891fd07`; the tooling's `build_zip`, `update_fotaconfig` and
+  `validate_zip_firmware` were read in full there, and the script last changed 2025-04-17).
 - `https://github.com/openwrt/firmware-utils/blob/master/src/zycast.c` (the sender the guide
   compiles).
 - `https://download.zyxel.com/NR7101/firmware/NR7101_V1.00(ABUV.7)C0.zip` (section 8).
