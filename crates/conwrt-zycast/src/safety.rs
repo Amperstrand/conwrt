@@ -1408,4 +1408,45 @@ mod tests {
         // After release it can be taken again.
         assert!(FlashMutex::acquire(45678).is_ok());
     }
+
+    // PINNED, not endorsed (#1313). The NR7302's profile carries no model
+    // id of its own, so the model-id gate has nothing to compare the boot
+    // image's id with, and `--allow-unknown-model` carries a container
+    // whose boot image names ANOTHER model as readily as one with no id.
+    // The override's text says "unknown"; here the id is known, and it is
+    // not this model's. What the override should mean is a decision — the
+    // WSM20's grade asks for it, and a CLI test pins that it carries the
+    // NR7101's image there — so the outcome is pinned, not changed. When
+    // #1313 is resolved, this is the test to flip.
+    #[test]
+    fn an_override_carries_a_container_whose_boot_image_names_another_model() {
+        let p = crate::registry::get("nr7302").expect("the NR7302 profile");
+        assert!(p.model_id().is_none());
+        let other = crate::zip_fota::BootIdentity {
+            model_id: 0x0701_0001,
+            board_id: "NR7101",
+            chip_id: "MT7621A",
+            version: "1.00(ABUV.10)C0",
+        };
+        let img = loaded(
+            "<zip-fota>",
+            crate::zip_fota::container_with(
+                &crate::zip_fota::synthetic_boot_image(other, 64),
+                b"<fota><partition><image>oemapp.ubi</image></partition></fota>",
+            ),
+        );
+        let g = evaluate(p, ImageType::Ras, Some(&img), &Overrides::default());
+        assert_eq!(g.first_failure().unwrap().name, "model-id");
+        let ov = Overrides {
+            allow_unknown_model: true,
+            ..Overrides::default()
+        };
+        let g2 = evaluate(p, ImageType::Ras, Some(&img), &ov);
+        assert!(g2.ok(), "{}", g2);
+        let m = gate(&g2, "model-id").to_string();
+        assert!(
+            m.contains("0x07010001") && m.contains("--allow-unknown-model"),
+            "{m}"
+        );
+    }
 }
