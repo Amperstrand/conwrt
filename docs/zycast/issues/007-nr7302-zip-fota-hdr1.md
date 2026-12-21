@@ -166,8 +166,9 @@ protocol under no name.
   STORED members are deep-verified (ZIP CRC-32 and the nested HDR1 header, both CRC-32s);
   DEFLATED members get the archive's layout check only, and the limitation is carried in the
   result (`BootImageStatus::{Verified, Corrupt, Compressed}`). That layout is checked for
-  every member alike: each local header where its directory entry says and its own, each
-  data span complete, none running into another member or the central directory. A damaged
+  every member alike: each name held once (a member appended twice is refused), each
+  local header where its directory entry says and its own, each data span complete,
+  none running into another member or the central directory. A damaged
   archive is an error
   (`ImageError::ZipFota`), never "raw", and so is a stored partition image whose ZIP
   CRC-32 fails: a container is refused as a whole, not passed with a verified boot image

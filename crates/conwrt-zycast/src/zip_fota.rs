@@ -21,9 +21,10 @@
 //! CRC-32 and, for the boot image, the full `HDR1` header with both
 //! CRC-32s. A stored partition image whose CRC-32 fails refuses the whole
 //! container. Deflated members are validated structurally — the archive's
-//! layout, which is checked for every member alike: each local header
-//! where its directory entry says and its own, each data span complete,
-//! none running into another member or the central directory — with the
+//! layout, which is checked for every member alike: each name held once,
+//! each local header where its directory entry says and its own, each
+//! data span complete, none running into another member or the central
+//! directory — with the
 //! deep checks explicitly skipped. The tooling deflates,
 //! so a real image takes the structural path: for it, no member's bytes
 //! are verified here.
@@ -297,6 +298,9 @@ const LAYOUT_UNSOUND: &str =
 /// A member's data span runs into another member or the central
 /// directory (the layout check).
 const LAYOUT_OVERLAP: &str = "member data runs into another member or the central directory";
+/// Two members carry one name: which copy the receiver writes is not
+/// known, and the boot image and the manifest are found by name.
+const DUPLICATE_NAME: &str = "two members carry the same name";
 
 /// Parse the central directory of a ZIP: members plus each member's
 /// local-header offset.
@@ -333,24 +337,37 @@ fn parse_directory(data: &[u8]) -> Result<Directory, ZipFotaError> {
     Ok(out)
 }
 
-/// A member's stored data, ZIP-CRC-verified (stored members only;
-/// returns `None` for deflated members and CRC mismatches).
-fn member_bytes_verified<'a>(data: &'a [u8], dir: &Directory, name: &str) -> Option<&'a [u8]> {
-    let (m, lho) = dir.iter().find(|(m, _)| m.name == name)?;
+/// A member's stored data, ZIP-CRC-verified against its own directory
+/// entry (stored members only: `None` for deflated members, an unsound
+/// span and CRC mismatches).
+fn stored_bytes_verified<'a>(data: &'a [u8], m: &ZipMember, lho: usize) -> Option<&'a [u8]> {
     if m.method != 0 {
         return None;
     }
-    let bytes = data.get(member_span(data, m, *lho)?)?;
+    let bytes = data.get(member_span(data, m, lho)?)?;
     (m.crc32 == zip_crc32(bytes)).then_some(bytes)
 }
 
+/// The member named `name`, stored and ZIP-CRC-verified. The archive
+/// holds each name once (`check_layout`), so the name is the entry.
+fn member_bytes_verified<'a>(data: &'a [u8], dir: &Directory, name: &str) -> Option<&'a [u8]> {
+    let (m, lho) = dir.iter().find(|(m, _)| m.name == name)?;
+    stored_bytes_verified(data, m, *lho)
+}
+
 /// The archive's layout must be sound for every member, deflated ones
-/// included: each local header where its directory entry says and its
-/// own, each data span complete, and no span running into the next
-/// member or the central directory. A damaged offset or size, or a copy
-/// that lost bytes, is a broken container — not one that merely cannot
-/// be deep-checked.
+/// included: each name held once, each local header where its directory
+/// entry says and its own, each data span complete, and no span running
+/// into the next member or the central directory. A damaged offset or
+/// size, a copy that lost bytes, or an archive with a member appended
+/// twice is a broken container — not one that merely cannot be
+/// deep-checked.
 fn check_layout(data: &[u8], dir: &Directory) -> Result<(), ZipFotaError> {
+    let mut names: Vec<&str> = dir.iter().map(|(m, _)| m.name.as_str()).collect();
+    names.sort_unstable();
+    if names.windows(2).any(|w| w[0] == w[1]) {
+        return Err(ZipFotaError::BadZip(DUPLICATE_NAME));
+    }
     let mut spans: Vec<(usize, usize)> = Vec::with_capacity(dir.len());
     for (m, lho) in dir {
         let span = member_span(data, m, *lho).ok_or(ZipFotaError::BadZip(LAYOUT_UNSOUND))?;
@@ -451,15 +468,15 @@ pub fn parse(data: &[u8]) -> Result<ZipFota, ZipFotaError> {
     }
 
     // Every other stored member is a partition image, and the receiver
-    // writes what it holds. Its bytes must match the CRC-32 its directory
-    // entry names, or the container is refused: a verified boot image in
-    // front of a damaged partition is a damaged image. Deflated members
-    // stay structural-only, like a deflated boot image.
-    for (m, _) in &dir {
+    // writes what it holds. Its bytes must match the CRC-32 its own
+    // directory entry names, or the container is refused: a verified boot
+    // image in front of a damaged partition is a damaged image. Deflated
+    // members stay structural-only, like a deflated boot image.
+    for (m, lho) in &dir {
         if m.method == 0
             && m.name != BOOT_IMAGE_MEMBER
             && m.name != MANIFEST_MEMBER
-            && member_bytes_verified(data, &dir, &m.name).is_none()
+            && stored_bytes_verified(data, m, *lho).is_none()
         {
             return Err(ZipFotaError::CorruptMember(m.name.clone()));
         }
@@ -1031,6 +1048,30 @@ mod tests {
             parse(&data),
             Err(ZipFotaError::BadZip(LAYOUT_OVERLAP)),
             "into the directory"
+        );
+    }
+
+    // An archive with one member appended twice is refused before any
+    // member is looked at: which copy the receiver writes is not known,
+    // and a lookup by name would verify the first and send the second.
+    #[test]
+    fn a_member_that_appears_twice_is_refused_whatever_its_bytes() {
+        fn with_second_oemapp(second: &[u8]) -> Vec<u8> {
+            let mut zip = StoredZip::default();
+            zip.add("oemapp.ubi", b"synthetic oemapp");
+            zip.add("oemapp.ubi", second);
+            zip.add(BOOT_IMAGE_MEMBER, &synthetic_boot_image(nr7302("v"), 16));
+            zip.add(MANIFEST_MEMBER, b"<fota/>");
+            zip.finish()
+        }
+        let intact = with_second_oemapp(b"a replacement oemapp");
+        assert_eq!(parse(&intact), Err(ZipFotaError::BadZip(DUPLICATE_NAME)));
+        let mut damaged = with_second_oemapp(b"a replacement oemapp");
+        corrupt_member_bytes(&mut damaged, b"a replacement oemapp");
+        assert_eq!(
+            parse(&damaged),
+            Err(ZipFotaError::BadZip(DUPLICATE_NAME)),
+            "refused as the duplicate it is, before the damage is even read"
         );
     }
 
