@@ -62,28 +62,42 @@ moves. Therefore:
 
 - **6 GHz allows only SAE or OWE.** `psk2`/WPA2 is not permitted on 6 GHz
   (PMF is mandatory there) — the backhaul key is an SAE passphrase.
-- **HE160 needs an explicit primary; `channel auto` is what refuses
-  it.** With `channel = "auto"`, ACS + HE160 makes hostapd take the
-  iface to DISABLED instead of coming up (seen 2026-12-20 and blamed on
-  DBDC — wrong cause). With an explicit 160-capable primary (1, 33, 65, …
-  in 6 GHz) the iface comes up at 160 MHz while the 2.4 GHz radio keeps
-  serving on the same MT7916 DBDC chip: four staged hops and one full
-  `wifi reload` (all three radios restarting together — the order a boot
-  takes), 2026-12-21. Measured: 514/669 Mbit/s (AP→STA / STA→AP) at HE80
-  beside the repeater; AP→STA 514/306/207 at HE80/HE40/HE20; across a
-  house, one 6 GHz link at about −77 dBm gave 225/225 at HE80 and 225/331
-  at HE160 primary 1 (0 retransmissions, lower latency under load) — and
-  only after the full reload did the STA transmit at 160 MHz as well
-  (uplink 225 → 300). **Not proven: HE160 through a boot.** Run the
+- **HE160 needs an explicit primary; `channel auto` is what refused it
+  here.** With `channel = "auto"`, ACS + HE160 left the hostapd
+  interface DISABLED instead of coming up — seen twice on 2026-12-20/21
+  (OpenWrt 25.12.6, mt76) and blamed on DBDC the first time (wrong
+  cause). The hostapd log of that moment was not captured, so the
+  mechanism is an open observation about this build, not a general ACS
+  limit. With an explicit 160-capable primary (1, 33 and 65 were tested
+  — the first primary of each 160 MHz block) the iface comes up at
+  160 MHz while the 2.4 GHz radio keeps serving on the same MT7916 DBDC
+  chip: four staged hops and one full `wifi reload` (all three radios
+  restarting together — the closest emulation of a boot short of a
+  reboot), 2026-12-21. Measured with the two units in one room:
+  514/669 Mbit/s (AP→STA / STA→AP) at HE80; AP→STA 514/306/207 at
+  HE80/HE40/HE20. Across a house, one 6 GHz link at about −77 dBm,
+  paired 60 s points on primary 1: HE80 ≈225/225 Mbit/s (STA→AP / AP→STA)
+  with a loaded maximum of 72 ms; HE160 225/331 with 34 ms; 0
+  retransmissions in both. After the full reload the STA transmitted at
+  160 MHz as well: 297–302 Mbit/s up in the next two points (the first
+  point after it read 266 with an uplink burst of 199 segments). Over a
+  6 h daytime soak the uplink median was 223 against 223 for HE80 at
+  night, the downlink median 320 against 224, the loaded maximum equal
+  by median (32.5 against 32 ms), and 9 of 24 points carried an uplink
+  retransmission burst (428–504 segments in four) against 0 of 21 — time
+  of day not excluded. **Not proven: HE160 through a boot.** Run the
   reboot test before relying on it for a link you are managed over.
 - The width ladder scales cleanly; width changes need only the AP side
-  (see AP-authoritative above) — each `wifi reload` costs one
-  ACS/re-association window (~15–30 s of link loss). On mt76 (EX5700,
-  25.12.6) `wifi reload <radio>` ignores its argument and reloads every
-  radio; `wifi up <radio>` is the form that really is scoped (one radio,
-  a 3–13 s re-association for the link on it), and a station-side channel
-  switch (CSA) is unsupported, so every change is a restart. A fixed
-  primary skips the ACS window altogether.
+  (see AP-authoritative above) — each change costs one re-association
+  window: 3–13 s with a fixed primary and `wifi up <radio>` (median 4 s
+  over 57 hops); with ACS (`auto`) the earlier estimate was ~15–30 s of
+  link loss, an estimate and not a measurement. On OpenWrt 25.12 (seen
+  on the EX5700) `wifi reload <radio>` ignores its argument and reloads
+  every radio; `wifi up <radio>` is the form that really is scoped (one
+  radio). An in-service channel switch on the AP (hostapd's
+  `switch_chan`, which the stations follow) was refused in the one try
+  made — cause not investigated — so treat every change as a restart. A
+  fixed primary skips the ACS window altogether.
 - The 5 GHz rebroadcast on a DFS channel (e.g. 100) adds ~60 s of
   radar-scan silence after every boot — same as any DFS AP.
 - The repeater needs no extra packages; the `iperf3` used for the
