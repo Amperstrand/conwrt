@@ -506,7 +506,7 @@ Species-level only: nothing in them identifies a unit.
 | #1307 | the NR7302's ZIP-FOTA manifest that names a member the archive does not hold still passes the `image-header` gate (pinned) | a serial capture of one transfer, or the update agent's code out of an OEM archive; until then a warning, not a pass |
 | #1308 | the `receiver` gate passes every profile without a `receiver` block as "it listens on every boot", the NR7302 included | a policy decision: a third state chosen from evidence the profile already carries |
 | #1309 | `simulate` fails at the model-id gate on its own synthetic image for every profile without a model id | code: a self-consistent synthetic image, or the gate lifted for it, and a `cli.rs` journey |
-| #1310 | the NR7102's receiver warning reads "once per bootand accepts nothing more" | one line and an assertion |
+| #1310 | the NR7102's receiver warning reads "once per bootand accepts nothing more" | done 2026-12-21: one line and an assertion |
 
 ## Sources
 

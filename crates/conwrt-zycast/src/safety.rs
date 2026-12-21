@@ -311,7 +311,7 @@ pub fn evaluate(
                 (None, None) => "its arm time was not measured".to_string(),
             };
             let after = if profile.after_write() == AfterWrite::Parks {
-                "and accepts nothing more until a power cycle"
+                " and accepts nothing more until a power cycle"
             } else {
                 ""
             };
@@ -855,7 +855,21 @@ mod tests {
                     "{m}"
                 );
                 assert!(m.contains("not a rescue path"), "{m}");
+                // #1310: the joined sentence reads as one.
+                assert!(
+                    m.contains("once per boot and accepts nothing more until a power cycle"),
+                    "{m}"
+                );
+                assert!(!m.contains("bootand"), "{m}");
             }
+            other => panic!("expected a warning, got {other:?}"),
+        }
+        // A receiver that reboots after a write adds nothing to the sentence.
+        let mut reboots = userspace(ImageFormat::Zytrx);
+        reboots.receiver.as_mut().unwrap().after_write = crate::profile::AfterWrite::Reboot;
+        let g1 = evaluate(&reboots, ImageType::Ras, Some(&img), &Overrides::default());
+        match &gate(&g1, "receiver").status {
+            GateStatus::Warn(m) => assert!(m.contains("once per boot. An image"), "{m}"),
             other => panic!("expected a warning, got {other:?}"),
         }
         // The bootloader-level default passes silently.
