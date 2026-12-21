@@ -134,10 +134,10 @@ leg_reachable() {
 # of the path. The egress question is asked separately, of the kernel, in
 # leg_egress_is_own below.
 #
-# That lookup is a ROUTE answer, not an observation: `ip route get <t> oif
-# <dev>` says the kernel WOULD send such a packet out of <dev>. It is a
-# constrained hypothetical — it can name a device that is DOWN, has no IPv4, or
-# cannot carry the packet at all. So `egress=own` NARROWS the meaning of
+# That lookup is a ROUTE answer, not an observation: the leg's own pbr table
+# answers where a marked packet WOULD go. It is a hypothetical — it can name a
+# device that is DOWN, has no IPv4, or cannot carry the packet at all. So
+# `egress=own` NARROWS the meaning of
 # healthy=yes (a probe that provably left elsewhere is rejected) without
 # PROVING the passing probe travelled this device. A packet observation —
 # `ip -s link` byte/packet delta on the device across the probe, conntrack, or
@@ -152,18 +152,49 @@ leg_healthy() {
 	# Fail closed on an unprovable path: if the kernel would not send a packet
 	# to the target OUT OF this device, a passing ping through it is evidence
 	# about some other leg, so this leg is not healthy on the strength of it.
-	leg_egress_is_own "$_dev" || return 1
+	leg_egress_is_own "$1" "$_dev" || return 1
 	ping -c "$COUNT" -W 2 -I "$_dev" "$TARGET" >/dev/null 2>&1
 }
 
-# Would the kernel actually send a packet for the probe target out of THIS
-# device? `ping -I <dev>` pins the source, not the egress; the egress comes from
-# the route lookup. Asking the kernel the question directly is what makes
-# `healthy=yes` mean "this leg carried it" instead of "a probe passed".
+# Does this leg ACTUALLY own the egress for the probe target?
+#
+# NOT `ip route get <target> oif <dev>`. That form CONSTRAINS the lookup to the
+# device it is asked about, so it succeeds whenever the device has any route at
+# all — measured 2026-12-21 on a NIC whose only route was 192.168.98.0/24 and
+# which had zero default routes: `ip route get 1.1.1.1 oif <nic>` printed
+# `1.1.1.1 dev <nic>`, and this function called that "own". It was a tautology,
+# and every `egress=own` gate built on it (the status line, the two-path gate,
+# verify.yml's "the restored leg owns the egress") was not evidence.
+#
+# The question is answered from the leg's OWN table instead: `pbr_<leg>` is the
+# table a marked pbr packet looks up, built by pbr from netifd's route for that
+# interface. Ownership means that table carries a `default` out of THIS device.
+# A device with no default anywhere, or a table whose default names another
+# device, fails — which is the failure the constrained lookup could not express.
+#
+# No table at all is a different state (pbr has not built it yet, e.g. on the
+# first tick after a boot). Then the unforced lookup — `ip route get <target>`
+# with no `oif` — is the only honest answer available, and it is a real lookup:
+# it can name a device that is not this one.
 leg_egress_is_own() {
-	_dev="$1"
+	_leg="$1"
+	_dev="$2"
 	[ -n "$_dev" ] || return 1
-	ip route get "$TARGET" oif "$_dev" 2>/dev/null | grep -q "dev $_dev "
+	_tbl="$(ip route show table "pbr_$_leg" 2>/dev/null)"
+	if [ -n "$_tbl" ]; then
+		# `$1 == "default"` also excludes the fail-closed backstop
+		# (`unreachable default metric …`), which is not a route OUT of
+		# anything. The `dev` match is by field, not by a trailing space: a
+		# route with no proto/metric prints `… dev <name>` as its last field.
+		printf '%s\n' "$_tbl" | awk -v d="$_dev" '
+			$1 == "default" {
+				for (i = 2; i < NF; i++)
+					if ($i == "dev" && $(i + 1) == d) ok = 1
+			}
+			END { exit ok ? 0 : 1 }' || return 1
+		return 0
+	fi
+	ip route get "$TARGET" 2>/dev/null | grep -q "dev $_dev "
 }
 
 # LINK — the last rung, and a GATED one. netifd says the interface is up, the
@@ -183,7 +214,7 @@ leg_linked() {
 	leg_up "$1" || return 1
 	_dev="$(l3_device "$1")"
 	[ -n "$_dev" ] || return 1
-	leg_egress_is_own "$_dev"
+	leg_egress_is_own "$1" "$_dev"
 }
 
 # Picks a leg AND the level it was picked at: "<leg> net" | "<leg> reach" |
@@ -384,7 +415,7 @@ status() {
 		leg_reachable "$_leg" && _r=yes
 		leg_healthy "$_leg" && _h=yes
 		leg_linked "$_leg" && _l=yes
-		if [ -n "$_dev" ] && leg_egress_is_own "$_dev"; then _e=own; fi
+		if [ -n "$_dev" ] && leg_egress_is_own "$_leg" "$_dev"; then _e=own; fi
 		# A p2p leg installs a scope-link default with no nexthop. Its reach is
 		# UNDEFINED — not failed — and a gate that reads `reach=no` as "this leg
 		# is useless" can never pass on this unit even when the leg carries
@@ -429,6 +460,46 @@ status() {
 	return 0
 }
 
+# STOP AND LOCK — a service that cannot be stopped is a service procd must
+# SIGKILL, and the lock is the only thing that keeps ONE selector on a unit.
+#
+# Measured on this host 2026-12-21: with a single EXIT/INT/TERM trap whose
+# action was an unguarded `rm -f` of the lock, after `kill -TERM` the process
+# was STILL ALIVE at t=60 s while the lock file had been removed at t~15 s. The
+# trap ran (the shell runs it between commands, so not until the foreground
+# `sleep` returned) but it only deleted the lock: nothing told the loop to
+# stop. Two consequences, both real:
+#
+#   * a second instance is admitted while the first one is still ticking, so
+#     two selectors race to rewrite the same policy;
+#   * the dying instance's unguarded `rm -f` deletes the NEW instance's lock,
+#     because it removes the PATH and not the lock it wrote.
+#
+# So the trap SETS A FLAG the loop tests, and the lock is removed only by the
+# pid that wrote it.
+LOCKED_PID=""
+NRF_STOP=""
+NRF_SLEEP_PID=""
+
+lock_owned_by_me() {
+	[ -n "$LOCKED_PID" ] || return 1
+	[ "$(cat "$LOCK" 2>/dev/null)" = "$LOCKED_PID" ]
+}
+
+release_lock() {
+	lock_owned_by_me || return 0
+	rm -f "$LOCK"
+	LOCKED_PID=""
+}
+
+stop_now() {
+	NRF_STOP=1
+	# The loop may be blocked on `wait` for its interval; end that wait now so
+	# the stop is immediate rather than one interval late.
+	[ -n "${NRF_SLEEP_PID:-}" ] && kill "$NRF_SLEEP_PID" 2>/dev/null
+	return 0
+}
+
 acquire_lock() {
 	if [ -f "$LOCK" ]; then
 		_pid="$(cat "$LOCK" 2>/dev/null)"
@@ -438,7 +509,9 @@ acquire_lock() {
 		fi
 	fi
 	printf '%s\n' "$$" > "$LOCK"
-	trap 'rm -f "$LOCK"' EXIT INT TERM
+	LOCKED_PID="$$"
+	trap 'stop_now' INT TERM
+	trap 'release_lock' EXIT
 }
 
 case "${1:---loop}" in
@@ -446,11 +519,20 @@ case "${1:---loop}" in
 	--once)   acquire_lock; tick ;;
 	--loop)
 		acquire_lock
-		while :; do
+		while [ -z "$NRF_STOP" ]; do
 			tick || true
 			load_config
-			sleep "$INTERVAL"
+			[ -z "$NRF_STOP" ] || break
+			# `sleep` in the BACKGROUND and `wait`ed on, not run in the
+			# foreground: a shell runs a trap as soon as it is not blocked on a
+			# foreground child, so a trapped TERM ends this wait at once. A
+			# foreground sleep would hold the stop for up to a full interval.
+			sleep "$INTERVAL" &
+			NRF_SLEEP_PID="$!"
+			wait "$NRF_SLEEP_PID" 2>/dev/null
+			NRF_SLEEP_PID=""
 		done
+		exit 0
 		;;
 	*)
 		say "usage: $0 [--status|--once|--loop]"

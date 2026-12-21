@@ -42,11 +42,21 @@ behaviour is assumed. On this unit the point-to-point cellular default sits in
 the main routing table, so a probe aimed at the STA leg can leave via the
 cellular line and report `healthy=yes` for a path the STA never carried.
 
-The daemon therefore asks the kernel directly: `ip route get <target> oif
-<dev>`, and refuses to call a leg healthy when the answer names another device.
-Read that as a **route lookup, not a packet observation** — it proves the kernel
-*would* choose this device for a packet to the target, which is exactly what
-makes it able to reject a borrowed-egress probe, but it does not prove the
+The daemon therefore reads the leg's OWN routing table — `ip route show table
+pbr_<leg>`, the table a marked pbr packet actually looks up — and refuses to
+call a leg healthy unless it carries a `default` out of that leg's device.
+
+NOT `ip route get <target> oif <dev>`: that form CONSTRAINS the lookup to the
+device it is asked about, so it answers yes for a device with no default route
+anywhere. Measured 2026-12-21 on a NIC whose only route was 192.168.98.0/24
+and which had zero defaults: `ip route get 1.1.1.1 oif <nic>` printed `1.1.1.1
+dev <nic>`. Ownership decided that way is a tautology and every gate built on
+it — `egress=own`, the two-path count, and the restore assertion in
+`tasks/verify.yml` — could not go red.
+
+Read the result as a **route fact, not a packet observation** — it proves the
+kernel *would* choose this device for a packet to the target, which is exactly
+what makes it able to reject a borrowed-egress probe, but it does not prove the
 passing probe left through it. A counter delta (`ip -s link`), conntrack, or
 `traceroute -i` would be packet evidence; none is implemented, and `own_path`
 should be read with that gap in mind.

@@ -17,6 +17,7 @@ import pathlib
 import stat
 import subprocess
 import textwrap
+import time
 
 REPO = pathlib.Path(__file__).parents[1]
 DAEMON = REPO / "ansible/roles/nr7101_failover/files/nr7101-failover"
@@ -106,9 +107,17 @@ exit 0
 """
 
 STUB_IP = r"""#!/bin/sh
-# `ip route get <target> oif <dev>` -> the route the kernel would use.
-# $STUB/egress.<dev> names the device the kernel actually picks; absent means
-# "the device you asked about", which is the ordinary single-uplink case.
+# Two lookups are modelled, and the difference between them is the defect:
+#
+#   ip route get <target> oif <dev>   CONSTRAINS the lookup to <dev>, so it
+#       succeeds whenever that device has ANY route — measured 2026-12-21 on a
+#       NIC whose only route was 192.168.98.0/24 and which had zero defaults:
+#       it answered `dev <nic>`. This branch therefore answers "yes" for the
+#       device it was asked about, exactly like the kernel, so a daemon that
+#       decided ownership this way looks healthy on a leg with no default path.
+#
+#   ip route show table pbr_<leg>     the leg's OWN table, which is what a
+#       marked pbr packet actually looks up. One route per line.
 #
 # Table state is a file per table ($STUB/table.<name>) so a test can express
 # the measured leak shape: rule present, table EMPTY, main default metered.
@@ -117,19 +126,23 @@ cmd="${2:-}"
 shift 2 || true
 case "$cmd" in
   get)
-    target="${1:-}"; oif=""
+    oif=""
     while [ $# -gt 0 ]; do
       case "$1" in
         oif) oif="$2"; shift 2 ;;
         *) shift ;;
       esac
     done
-    [ -n "$oif" ] || exit 1
-    dev="$oif"
-    [ -f "$STUB/egress.$oif" ] && dev="$(cat "$STUB/egress.$oif")"
-    [ -n "$dev" ] || exit 1
-    printf '%s via 10.0.0.1 dev %s src 10.0.0.2 uid 0\n' "$target" "$dev"
-    exit 0 ;;
+    if [ -n "$oif" ]; then
+      # The constrained form: the answer is the device you named. An override
+      # file can name another device, which is the "probe left elsewhere" shape.
+      dev="$oif"
+      [ -f "$STUB/egress.$oif" ] && dev="$(cat "$STUB/egress.$oif")"
+      printf '1.1.1.1 via 10.0.0.1 dev %s src 10.0.0.2 uid 0\n' "$dev"
+      exit 0
+    fi
+    [ -f "$STUB/main.route" ] && { cat "$STUB/main.route"; exit 0; }
+    exit 1 ;;
   show)
     # $1 = table, $2 = <name>
     [ "${1:-}" = "table" ] || exit 1
@@ -244,6 +257,8 @@ def _leg(
     probe_ok: bool,
     reach_ok: bool | None = None,
     gateway: str = "10.0.0.1",
+    own_route: bool = True,
+    route_dev: str | None = None,
 ) -> None:
     """Declare one leg's observed state.
 
@@ -251,6 +266,14 @@ def _leg(
     ``reach_ok`` is the REACH level (the leg's own gateway answers). They are
     separate on purpose: the spent cellular bundle is reach=yes, healthy=no,
     and any selector that collapses the two blackholes the unit.
+
+    ``own_route``/``route_dev`` describe the leg's OWN routing table
+    (``pbr_<leg>``), which is what a marked pbr packet actually looks up. The
+    default is the ordinary case — an up leg whose table carries a default out
+    of its own device. ``own_route=False`` expresses the measured defect shape:
+    a device with NO default route anywhere, whose only route is its local
+    /24. ``route_dev`` expresses a leg whose table's default leaves by ANOTHER
+    device.
     """
     stub = h["stub"]
     (stub / f"up.{name}").write_text("1" if up else "0")
@@ -259,6 +282,24 @@ def _leg(
     (stub / f"ping.{dev}.1.1.1.1").write_text("0" if probe_ok else "1")
     reach = probe_ok if reach_ok is None else reach_ok
     (stub / f"ping.{dev}.{gateway}").write_text("0" if reach else "1")
+    if not own_route:
+        # Measured 2026-12-21 on a NIC whose only route was 192.168.98.0/24 and
+        # which had zero default routes: no default exists to send the probe
+        # out of, so this leg cannot own the egress.
+        (stub / f"table.pbr_{name}").write_text(
+            f"192.168.98.0/24 dev {dev} proto kernel scope link src 192.168.98.201\n"
+        )
+    elif route_dev and route_dev != dev:
+        (stub / f"table.pbr_{name}").write_text(
+            f"default via 10.0.0.1 dev {route_dev}\n"
+        )
+    elif gateway in ("", P2P_NEXTHOP):
+        # A p2p bearer installs a scope-link default with no `via`.
+        (stub / f"table.pbr_{name}").write_text(
+            f"default dev {dev} proto static scope link metric 30\n"
+        )
+    else:
+        (stub / f"table.pbr_{name}").write_text(f"default via {gateway} dev {dev}\n")
 
 
 def _run(h: dict, *args: str) -> subprocess.CompletedProcess:
@@ -614,8 +655,20 @@ def test_a_down_leg_is_never_selected_at_link_level(tmp_path):
 # comment for the packet-level gap (counter delta / conntrack) left open.
 
 def _egress(h: dict, dev: str, actual: str) -> None:
-    """Declare what the kernel really uses for a probe aimed at `dev`."""
-    (h["stub"] / f"egress.{dev}").write_text(actual)
+    """Declare what the kernel really uses for a probe aimed at `dev`.
+
+    Ownership is decided from the leg's OWN table, so this rewrites the
+    `default` in `pbr_<leg>` to name `actual`. That is the same fact the old
+    `egress.<dev>` file expressed through the constrained lookup: the leg's
+    device is `dev`, but its default route leaves by `actual`.
+    """
+    stub = h["stub"]
+    (stub / f"egress.{dev}").write_text(actual)
+    for path in stub.glob("dev.*"):
+        if path.read_text().strip() != dev:
+            continue
+        leg = path.name.split(".", 1)[1]
+        (stub / f"table.pbr_{leg}").write_text(f"default via 10.0.0.1 dev {actual}\n")
 
 
 def test_healthy_requires_the_probe_to_leave_by_the_leg_under_test(tmp_path):
@@ -674,6 +727,203 @@ def test_a_non_p2p_leg_is_not_marked_p2p(tmp_path):
 
     line = [l for l in res.stdout.splitlines() if l.startswith("leg=wwan ")][0]
     assert "p2p=no" in line, line
+
+
+# --- egress ownership must not be a tautology -------------------------------
+#
+# `ip route get <target> oif <dev>` CONSTRAINS the lookup to <dev>: it succeeds
+# whenever that device has ANY route at all. Measured on this host 2026-12-21 on
+# a NIC whose only route was 192.168.98.0/24 and which had zero default routes:
+#
+#   $ ip route get 1.1.1.1 oif enx6c6e0750c33b
+#   1.1.1.1 dev enx6c6e0750c33b src 192.168.98.201 uid 1000
+#
+# So `egress=own` — and verify.yml's "the restored leg owns the egress" — were
+# true for a device with no default path, which is not evidence of anything.
+# Ownership must be decided from the leg's OWN table, the one a marked pbr
+# packet actually looks up (`ip route show table pbr_<leg>`).
+
+
+def test_a_leg_with_no_default_route_does_not_own_the_egress(tmp_path):
+    """The measured shape: up, a /24, zero defaults. Not healthy, not own."""
+    h = _harness(tmp_path)
+    h["set"]("nr7101_failover.main.leg", "wwan")
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True, own_route=False)
+
+    res = _run(h, "--status")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    line = [l for l in res.stdout.splitlines() if l.startswith("leg=wwan ")][0]
+    assert "egress=own" not in line, (
+        "a device with no default route was reported as owning the egress: "
+        "`ip route get <t> oif <dev>` constrains the lookup, so it always "
+        "agrees. Got: " + line
+    )
+    assert "egress=other" in line, line
+    assert "healthy=no" in line, (
+        "a leg with no default path cannot be healthy on the strength of a "
+        "probe that had no route to leave by. Got: " + line
+    )
+
+
+def test_a_leg_whose_own_table_leaves_by_another_device_does_not_own_the_egress(tmp_path):
+    """The leg's table exists but its default names someone else's device."""
+    h = _harness(tmp_path)
+    h["set"]("nr7101_failover.main.leg", "wwan")
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True,
+         route_dev="wwand0")
+
+    res = _run(h, "--status")
+
+    line = [l for l in res.stdout.splitlines() if l.startswith("leg=wwan ")][0]
+    assert "egress=other" in line, (
+        "the leg's own table routes the probe out of wwand0: " + line
+    )
+    assert "healthy=no" in line, line
+
+
+def test_a_leg_with_a_real_default_in_its_own_table_owns_the_egress(tmp_path):
+    """The negative control: the ownership check must still say yes.
+
+    Without this, a check that always answered "not own" would pass the two
+    tests above and break every healthy selection.
+    """
+    h = _harness(tmp_path)
+    h["set"]("nr7101_failover.main.leg", "wwan")
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True, gateway="10.2.0.1")
+
+    res = _run(h, "--status")
+
+    line = [l for l in res.stdout.splitlines() if l.startswith("leg=wwan ")][0]
+    assert "egress=own" in line, line
+    assert "healthy=yes" in line, line
+
+
+def test_egress_ownership_is_not_decided_by_a_constrained_route_lookup(tmp_path):
+    """Textual pin against the regression, because the stub must model both.
+
+    `ip route get <t> oif <dev>` may not be the evidence for ownership: it is
+    the question "what would you do if I forced you out of <dev>", not "what
+    would you do".
+    """
+    script = DAEMON.read_text()
+    egress = script.split("leg_egress_is_own()", 1)[1].split("\n}", 1)[0]
+    assert "oif" not in egress, (
+        "leg_egress_is_own still forces the lookup out of the device it is "
+        "asking about, which makes it a tautology: " + egress
+    )
+    assert "route show table" in egress or "route get" in egress, egress
+
+
+# --- SIGTERM must stop the daemon (measured 2026-12-21) ---------------------
+#
+# The daemon trapped TERM with `trap 'rm -f "$LOCK"' EXIT INT TERM`: the shell
+# runs a trap only between commands, and the loop body's `sleep "$INTERVAL"`
+# was not interrupted, so after `kill -TERM` the process was still alive at
+# t=60 s while the lock file had been removed at t~15 s. That is worse than not
+# trapping at all: a second instance is admitted (no lock) while the first one
+# is still ticking, and the dying instance's `rm -f` can delete the NEW
+# instance's lock file.
+#
+# These tests start the SHIPPED daemon with NRF_* overrides pointing at a temp
+# dir and a real (short) sleep, because the trap's interaction with `sleep` is
+# the defect.
+
+def _loop_harness(tmp_path: pathlib.Path, interval: int = 1) -> dict:
+    """A stub world for the LOOP, with a real `sleep`.
+
+    The tick harness stubs `sleep` out to keep its runs fast; here the sleep is
+    the thing under test (a trap only runs between commands, so an interrupted
+    sleep is what a prompt stop depends on).
+    """
+    h = _harness(tmp_path)
+    stub = h["stub"]
+    (stub / "sleep").unlink()          # fall through to the real sleep
+    h["uci"]("set", f"nr7101_failover.main.interval={interval}")
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True)
+    h["lock"] = tmp_path / "lock"
+    h["interval"] = interval
+    return h
+
+
+def _start_loop(h: dict) -> subprocess.Popen:
+    proc = subprocess.Popen(
+        ["sh", str(DAEMON), "--loop"], env=h["env"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if h["lock"].exists():
+            return proc
+        if proc.poll() is not None:
+            raise AssertionError("the loop exited before taking its lock: "
+                                 + (proc.stdout.read() if proc.stdout else ""))
+        time.sleep(0.05)
+    proc.kill()
+    raise AssertionError("the loop never took its lock")
+
+
+def test_sigterm_stops_the_daemon_within_one_interval(tmp_path):
+    """A service that cannot be stopped is a service procd must SIGKILL."""
+    h = _loop_harness(tmp_path)
+    proc = _start_loop(h)
+
+    proc.terminate()                       # SIGTERM, as procd sends
+    try:
+        proc.wait(timeout=h["interval"] + 5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise AssertionError(
+            "the daemon was still running {}s after SIGTERM: the trap removed "
+            "the lock but the loop never exited".format(h["interval"] + 5)
+        ) from None
+    assert proc.returncode is not None
+    assert not h["lock"].exists(), (
+        "a stopped daemon left its lock behind; the next start is refused by a "
+        "pid that is gone"
+    )
+
+
+def test_a_dying_instance_does_not_delete_a_new_instances_lock(tmp_path):
+    """The measured window: lock gone at t~15 s while the process lived to 60 s.
+
+    With the old trap, a second instance takes the freed lock, and the dying
+    first instance then `rm -f`s it on the way out — leaving two live daemons
+    and no lock at all.
+    """
+    h = _loop_harness(tmp_path)
+    proc = _start_loop(h)
+
+    other = subprocess.Popen(["sleep", "30"])   # stands in for the new instance
+    try:
+        h["lock"].write_text(f"{other.pid}\n")
+        proc.terminate()
+        proc.wait(timeout=h["interval"] + 5)
+
+        assert h["lock"].exists(), (
+            "the dying instance deleted a lock it no longer owned"
+        )
+        assert h["lock"].read_text().strip() == str(other.pid)
+    finally:
+        other.kill()
+
+
+def test_the_stop_flag_is_a_loop_condition_not_a_bare_rm(tmp_path):
+    """Textual pin: the trap sets a flag the loop tests, and rm is guarded.
+
+    Without this the next refactor can restore `trap 'rm -f "$LOCK"'` and the
+    behavioural tests above would still pass on a fast host.
+    """
+    script = DAEMON.read_text()
+    assert 'trap \'rm -f "$LOCK"\' EXIT INT TERM' not in script, (
+        "the trap still only removes the lock; the loop keeps running"
+    )
+    assert "NRF_STOP" in script or "stop=1" in script, (
+        "there is no stop flag for the trap to set"
+    )
+    assert "lock_owned_by_me" in script or "kill -0" in script, (
+        "the lock removal must be guarded by ownership"
+    )
 
 
 # --- B1/B2 scope: what the daemon can and cannot re-admit on its own -------

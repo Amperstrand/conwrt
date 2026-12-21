@@ -346,8 +346,16 @@
     # pbr, then reloaded it. Measured 2026-12-15 on a converged unit:
     #   want=[...|nr7101_lan|wwan|@br-lan|...]
     #   have=[...|policy|wwan|@br-lan|...]
-    want="1|1|none|00ff0000|$active|policy|$active|@$land|$eligible"
-    have="$(uci -q get pbr.config.enabled || true)|$(uci -q get pbr.config.strict_enforcement || true)|$(uci -q get pbr.config.resolver_set || true)|$(uci -q get pbr.config.fw_mask || true)|$(uci -q get pbr.config.uplink_interface || true)|$(uci -q get "pbr.$policy" || true)|$(uci -q get "pbr.$policy.interface" || true)|$(uci -q get "pbr.$policy.src_addr" || true)|$(uci -q get pbr.config.supported_interface || true)"
+    want="1|1|none|00ff0000|$land|1|0|2|$active|policy|$active|@$land|$eligible"
+    # EVERY option this task OWNS is compared. The 9-field version below left
+    # fw_mask..lan_device mostly out, so a unit whose pbr.config already matched
+    # on the compared fields but had drifted in `ipv6_enabled` (measured) or
+    # `nft_rule_counter`/`lan_device`/`verbosity` printed `unchanged` — and the
+    # pbr reload is keyed on failover_pbr.changed, so the drift survived the
+    # converge AND the ruleset was never rebuilt from the corrected file.
+    # tests/test_nr7101_failover_role.py::test_every_owned_pbr_option_is_in_the_comparison
+    # pins the two sets equal, so this cannot silently diverge again.
+    have="$(uci -q get pbr.config.enabled || true)|$(uci -q get pbr.config.strict_enforcement || true)|$(uci -q get pbr.config.resolver_set || true)|$(uci -q get pbr.config.fw_mask || true)|$(uci -q get pbr.config.lan_device || true)|$(uci -q get pbr.config.nft_rule_counter || true)|$(uci -q get pbr.config.ipv6_enabled || true)|$(uci -q get pbr.config.verbosity || true)|$(uci -q get pbr.config.uplink_interface || true)|$(uci -q get "pbr.$policy" || true)|$(uci -q get "pbr.$policy.interface" || true)|$(uci -q get "pbr.$policy.src_addr" || true)|$(uci -q get pbr.config.supported_interface || true)"
     # A foreign section is a CHANGE even when every scalar already matches: the
     # live rules it produced (`goto pbr_mark_0x030000`, `ip rule 29998`) are only
     # removed by the pbr reload behind a changed result.
@@ -655,8 +663,20 @@
     # run is not a success.
     /etc/init.d/nr7101-failover enable >/dev/null 2>&1 || { echo "enable-failed"; exit 1; }
     changed='{{ 1 if (failover_files.changed or failover_conf.changed) else 0 }}'
+    # NOT `pgrep -f /usr/bin/nr7101-failover --loop`. A raw body runs as
+    # /bin/sh -c BODY, so the body own command line carries that string and
+    # the match finds ITSELF: running=1 on every host, including one with no
+    # daemon at all. Measured 2026-12-21 on a host with no such process: this
+    # task never restarted a dead daemon. Match the executable NAME (pgrep -x,
+    # which compares comm, not a command line) and read /proc/PID/cmdline only
+    # to tell the loop from a one-shot --once run.
     running=0
-    pgrep -f '/usr/bin/nr7101-failover --loop' >/dev/null 2>&1 && running=1
+    for pid in $(pgrep -x nr7101-failover 2>/dev/null); do
+      if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q -- '--loop'; then
+        running=1
+        break
+      fi
+    done
     if [ "$changed" = 0 ] && [ "$running" = 1 ]; then echo unchanged; exit 0; fi
     /etc/init.d/nr7101-failover restart >/dev/null 2>&1
     echo restarted
@@ -693,7 +713,18 @@
     echo '---nft---'
     nft list ruleset 2>/dev/null | grep -i 'pbr' | head -20 || true
     echo '---daemon---'
-    pgrep -f nr7101-failover >/dev/null 2>&1 && echo running || echo not-running
+    # `pgrep -f nr7101-failover` is unusable here, twice over: this body runs as
+    # `/bin/sh -c '<body>'`, whose OWN command line contains the pattern, so the
+    # match found the task shell on a host with no daemon at all (measured
+    # 2026-12-21); and the verdict was read back with `'running' in stdout`,
+    # which is satisfied by the string `not-running`. Match the executable NAME
+    # (pgrep -x compares comm) and count the matches, so only a real process
+    # can produce the word.
+    daemon=not-running
+    if [ "$(pgrep -x nr7101-failover 2>/dev/null | wc -l)" -gt 0 ]; then
+      daemon=running
+    fi
+    echo "daemon=$daemon"
   register: failover_state
   changed_when: false
 
@@ -714,9 +745,12 @@
       {{ failover_state.stdout }}
 
 - name: Assert the failover daemon is running
+  # Anchored, whole-word comparison against the explicit verdict line. The old
+  # `'running' in failover_state.stdout` was satisfied by `not-running`, so a
+  # dead daemon reported green and the restart above was never reached.
   ansible.builtin.assert:
     that:
-      - "'running' in failover_state.stdout"
+      - failover_state.stdout is search('(?m)^daemon=running\r?$')
     fail_msg: "nr7101-failover is not running. Check logread -e nr7101-failover."
 
 - name: Assert the failover daemon will come back after a reboot
