@@ -12,10 +12,10 @@ conwrt autodetects what a router is (any state: stock, carrier-locked, half-bric
 ```
 Any old router → detect → backup → flash/recover → configure profile → verify
                     │         │           │              │              │
-              MAC OUI,   full flash  bootloader    profile YAML:    QMI/AT/DM
-              USB IDs,   + NV + EFS  trigger,      network, SSH,    health
-              firmware   (safety-    TFTP fence,   packages,        checks
-              probes     gated)      sysupgrade    modem, eSIM
+              MAC OUI,   every mtd   bootloader    profile YAML:    QMI/AT/DM
+              USB IDs,   + modem NV  trigger,      network, SSH,    health
+              firmware   (router     TFTP fence,   packages,        checks
+              probes     only)       sysupgrade    modem, eSIM
 ```
 
 ## The three stages
@@ -24,7 +24,7 @@ Any old router → detect → backup → flash/recover → configure profile →
 Encounter an unknown router → identify it → fingerprint its attack surface → determine flash methods and boot signatures. This is how new router models get onboarded into conwrt.
 
 ### 2. Automated flashing + recovery (`scripts/` + `models/`)
-Once a species is defined, flashing is fully automated: detect recovery mode, upload firmware, verify, inventory. Full backup first (router + modem flash, NV items, EFS tree — all sha256-verified). Recovery from bricked/locked units via bootloader triggers, TFTP fences, and sysupgrade.
+Once a species is defined, flashing is fully automated: detect recovery mode, upload firmware, verify, inventory. Backup first: every router partition, sha256-verified. The modem's flash is not part of it; its NV items can be read over the DM channel (recipes/zte/mf286d/modem/POLICY-HUNT.md, section 1). Recovery from bricked/locked units via bootloader triggers, TFTP fences, and sysupgrade.
 
 ### 3. Profile configuration
 After flash, apply a profile:
@@ -55,7 +55,7 @@ conwrt scans for routers in recovery mode (and running OpenWrt), identifies the 
 
 | Device | Flash | Recovery | Modem | Notes |
 |---|---|---|---|---|
-| ZTE MF286D | ✅ | ✅ full backup + bootloader trigger | ✅ QMI + AT + DM | eSIM LPA interface mapped ([#682](https://github.com/Amperstrand/conwrt/issues/682)) |
+| ZTE MF286D | ✅ | ✅ router backup + bootloader trigger | ✅ QMI + AT + DM | eSIM LPA interface mapped ([#682](https://github.com/Amperstrand/conwrt/issues/682)) |
 | Zyxel NR7101 | ✅ | ✅ | ✅ | eSIM via lpac |
 | D-Link COVR X1860 | ✅ | ✅ | n/a | |
 | Zyxel GS1900-8HP | ✅ | ✅ | n/a | |
@@ -87,7 +87,7 @@ Dark or just-flashed unit (the detection-and-recovery first moves, in order — 
 
 - **No Windows tools** — replaces vendor-specific Windows-only flashing utilities (ZTE, others) with pure Linux
 - **Safety-first** — partition safety maps, canary protocols, flight checklists, fail-closed gates
-- **Full backup before any write** — router + modem + NV + EFS, sha256-verified
+- **Router backup before any write** — every router partition, sha256-verified. The modem's flash has no verified backup yet (recipes/zte/mf286d/modem/POLICY-HUNT.md)
 - **Recovery from any state** — bootloader triggers, TFTP fences, DM-protocol resets
 - **Modem management** — QMI/AT/DM/ADB abstraction for cellular routers
 - **eSIM provisioning** — lpac integration for eSIM profile management; on ZTE MF286D we proved the modem's internal LPA is externally reachable ([#682](https://github.com/Amperstrand/conwrt/issues/682))
