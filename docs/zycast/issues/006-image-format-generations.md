@@ -28,11 +28,12 @@ What is the same in all four:
   with its own field zeroed; the image CRC at +0x0c covers `[len_h, len_t)`, which
   **includes** the block after the payload when there is one.
 - The model id follows one rule: the four digits of the model number, one decimal
-  digit per byte (NR7101 → `0x07010001`, LTE5388-M804 → `0x05030808`). Ten
+  digit per byte (NR7101 → `0x07010001`, LTE5388-M804 → `0x05030808`). Twelve
   anchors agree: four from the upstream zytrx table (NR7101, LTE3301-PLUS,
-  LTE5398-M904, LTE7490-M904), four from the vendor packages above, and three
-  more read on 2026-12-21 (the LTE5398-M904's, the LTE7490-M904's and the
-  LTE3301-PLUS's own packages), all in digit order. One package disagrees: the
+  LTE5398-M904, LTE7490-M904), four from the vendor packages above, and four
+  more read on 2026-12-21 (the LTE5398-M904's, the LTE7490-M904's, the
+  LTE3301-PLUS's and the NR7101's own packages, the last in two versions), all
+  in digit order. One package disagrees: the
   LTE7480-M804's V1.00(ABRA.9)C0 carries `07 04 08 01` where the rule gives
   `07 04 08 00`. The package is the fact for that model; the rule stays until a
   second example shows a pattern, and `zyimage_generations.py model-id

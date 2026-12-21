@@ -78,6 +78,13 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
   The other string, "Z-LOADER V1.30", is what the console prints from the format
   `Z-LOADER V%d.%02d | %s %s`; it never occurs in a dump. No other family's strings
   have been checked against a dump.
+- Known (2026-12-21, OBSERVED): two vendor packages, V1.00(ABUV.11)C0 and
+  V1.00(ABUV.8)C0, parse: the plain generation, both CRCs verified, each MD5
+  equal to the one in the release note of its zip. `chipid` MT7621A,
+  `boardid` NR7101, model id `0x07010001` in digit order; `fw_encrypt` 0; a
+  uImage kernel 3.10.14 payload with no block after it. Their kernel configs
+  say `RALINK_MT7621`, 256 MB of RAM and NAND with UBI; their root file
+  systems carry no userspace multicast receiver.
 - Unknown: nothing that blocks a flash.
 - conwrt: full support (profile, simulator, sender).
 
