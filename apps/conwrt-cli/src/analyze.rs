@@ -97,6 +97,51 @@ fn analyze_image(path: &std::path::Path) -> Result<(), String> {
                 }
             }
         }
+        imglib::ImageKind::Hdr2 {
+            board_id,
+            chip_id,
+            model_id,
+            version,
+            payload_len,
+            payload_is_lzma,
+        } => {
+            println!("format    : zytrx (HDR2), all CRCs verified");
+            println!("board id  : {}", board_id);
+            println!("chip id   : {}", chip_id);
+            println!("model id  : {:#010x}", model_id);
+            println!("version   : {}", version);
+            println!(
+                "payload   : {} bytes, LZMA: {}",
+                payload_len,
+                if *payload_is_lzma { "yes" } else { "no" }
+            );
+            // Match against the registry.
+            let matches: Vec<&Profile> = registry::all()
+                .into_iter()
+                .filter(|p| {
+                    p.model_id() == Some(*model_id)
+                        || p.zytrx.board_id.eq_ignore_ascii_case(board_id)
+                })
+                .collect();
+            if matches.is_empty() {
+                println!("registry  : no profile matches this model id");
+            } else {
+                for m in matches {
+                    println!(
+                        "registry  : matches profile '{}' (grade {})",
+                        m.model, m.evidence.grade
+                    );
+                    for t in &m.zycast.write_map {
+                        println!(
+                            "                            zycast would write '{}' to {:?}",
+                            t.0, t.1
+                        );
+                    }
+                }
+            }
+            println!("note      : 'conwrt hdr2 check <file>' evaluates this image");
+            println!("            against what the stock daemon and the bootloader check.");
+        }
         imglib::ImageKind::UImage { name } => {
             println!("format    : bare uImage (no zytrx header)");
             println!("image name: {}", name);

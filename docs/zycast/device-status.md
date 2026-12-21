@@ -1,6 +1,6 @@
 # Zyxel zycast device status: what is tested, what is hypothesized, and the next step
 
-Status date: 2026-12-20. Scope: every model in the profile registry
+Status date: 2026-12-21. Scope: every model in the profile registry
 (`crates/conwrt-zycast/profiles/`), which is what `conwrt zycast profiles` lists.
 Companion records: `compatibility-matrix.md` (one line per model, kept in step with
 the profiles by a test), `issues/006-image-format-generations.md` (why the vendor
@@ -47,7 +47,7 @@ Two kinds of receiver exist and they are not interchangeable:
 | NR7302 | field-tested | SoC not recorded; no serial, no geometry | field (third-party guide, reference tool, 1–2 h) | unknown | unknown: nothing captured, and the guide's 1–2 hours is far slower than the NR7101's minutes | `send` by default at 20 ms pacing (no model id: `--allow-unknown-model`); simulator off | from a unit that already runs a custom image: dump the bootloader and `/proc/mtd` | `prompts/zycast-01-offline-evidence.md` (dump variant) |
 | LTE3301-PLUS | derived | MT7621A, upstream images | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | confirm the upstream install instructions name zycast, then a first transfer with serial attached | `prompts/zycast-02-first-transfer.md` |
 | LTE7490-M904 | derived | MT7621A, upstream images | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | same as LTE3301-PLUS | `prompts/zycast-02-first-transfer.md` |
-| NR7102 | derived | EcoNet EN7565, `HDR2` package | tested on hardware, but through the stock-userspace daemon (bench record, seven transfers of 2026-12-13/14) | unknown to conwrt (the daemon writes Kernel only) | no: other container, other receiver class | nothing sends without `--allow-unverified` and `--allow-raw`; simulator off; conwrt cannot build or check an `HDR2` image | framework work first (issue 006, W1 and W3); hardware is owner-gated | `docs/NR7102-NR7103-PORTING-STATUS.md` |
+| NR7102 | derived | EcoNet EN7565, `HDR2` package | tested on hardware, but through the stock-userspace daemon (bench record, seven transfers of 2026-12-13/14) | unknown to conwrt (the daemon writes Kernel only) | no: other container, other receiver class | `conwrt hdr2 check` verifies an `HDR2` image against the receivers' gates and `hdr2 build` derives one from a stock header; nothing sends without `--allow-unverified`; simulator off | framework work (issue 006, W3); hardware is owner-gated | `docs/NR7102-NR7103-PORTING-STATUS.md` |
 | NR7103 | blocked | MediaTek MT6890, encrypted `0RDH` package | decoded (receiver binary read); tested-negative once (the vendor's encrypted package did not flash) | unknown | no | refuses (blocked) | framework work only; hardware is owner-gated | `docs/NR7102-NR7103-PORTING-STATUS.md` |
 | NR5101 | unverified | MT7621A, encrypted package (`fw_encrypt` 1) | hypothesized (nothing captured) | unknown | unknown: same SoC, newer package generation | `send` with `--allow-unverified`; simulator off; a conwrt-built image carries the model id in the other byte order from the vendor's | capture the boot log at power-on (bootloader-level or userspace receiver?); then dump the bootloader | `prompts/serial-02-bootloader-explore.md` |
 | WSM20 | unverified | MT7621A (Multy M1), zloader 2.x | hypothesized (no zycast evidence at all) | inferred (DTS only) | no evidence either way | `send` with `--allow-unverified` and `--allow-unknown-model`; simulator on | parse the vendor package, then dump the bootloader | `prompts/zycast-01-offline-evidence.md` |
@@ -153,15 +153,28 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
   set). Its multicast client is not an `HDR2` route: the function that validates
   and writes its downloads wants the older big-endian header, so by static reading
   it rejects the vendor's own package. `docs/zycast/re-findings.md`, section 7.
+- Known (2026-12-21, static): which image boots. The autoboot action is the
+  bootloader's `linux` console command. It boots `Kernel` whenever that image
+  passes the check above and moves to `Kernel2` only when it does not. Nothing
+  else selects the image: the handler reads no reset-cause register and no boot
+  counter, and the `boot flag` messages are dead code in this build. So a
+  `Kernel` image that passes the check and hangs is booted again on every reset,
+  with no stock system left to receive a rollback.
+  `docs/zycast/nr7102-nr7103-brick-review.md`.
 - Unknown: whether the bootloader's client ever runs without the serial console
-  (none has been located), so there is still no known rescue path if a written
-  image is valid but hangs. Nothing from the bootloader has been captured.
-- conwrt today: the profile carries the identity, but `zytrx build`, `analyze image`
-  and the gates only know the 380-byte generation. Nothing can be validated or sent
-  except as a raw image behind two overrides.
-- Next step: framework work — `HDR2` support (issue 006, W1) and a profile contract
-  for userspace receivers (W3). Any send on a real unit is owner-gated: the stock
-  receiver is on the campaign stop-list.
+  (none has been located), and what starts its `TC Rescue Page`, so there is
+  still no known rescue path if a written image is valid but hangs. Nothing
+  from the bootloader has been captured.
+- conwrt today: `conwrt hdr2 check` verifies an `HDR2` image against exactly
+  what the daemon and the bootloader's boot path check (magic, header CRC, image
+  CRC over `[656, len_t)`, file length, model digits, partition size, LZMA
+  header), and `conwrt hdr2 build` derives an image from a stock header that
+  verifies by itself. `analyze image` and the send gates recognise the format
+  and its model id, so `--allow-raw` is no longer needed. A consistent header is
+  not a bootable kernel: nothing sends without `--allow-unverified`.
+- Next step: framework work — a profile contract for userspace receivers (issue
+  006, W3). Any send on a real unit is owner-gated: the stock receiver is on the
+  campaign stop-list.
 
 ### NR7103 — decoded, blocked
 
@@ -284,6 +297,10 @@ conwrt analyze bootloader bootloader.bin
 conwrt zytrx build --profile lte5398-m904 --sw-version "9.99(TEST.0)" payload.bin --output recovery.bin
 conwrt analyze image recovery.bin
 
+# the NR7102 generation: check an HDR2 image, or build one from a stock header
+conwrt hdr2 check --profile NR7102 --partition-size 31457280 100ABYD2C0.bin
+conwrt hdr2 build --template 100ABYD2C0.bin --sw-version "9.99(ABYD.2)conwrt" payload.bin
+
 # the gates, without traffic
 conwrt zycast validate --profile lte5398-m904 recovery.bin
 conwrt zycast send --profile lte5398-m904 --dry-run recovery.bin
@@ -295,9 +312,14 @@ conwrt zycast simulate --profile lte5398-m904 --image-size 8000000
 conwrt zycast observe --seconds 60
 ```
 
-`zytrx build` writes the 380-byte big-endian header. For the NR7102 (`HDR2`) it
-builds an image of the wrong generation, and for the NR5101 it writes the model id in
-the byte order the vendor did not use. Both are open work items in issue 006.
+`zytrx build` writes the 380-byte big-endian header of the plain generation; for
+the NR5101 it writes the model id in the byte order the vendor did not use (issue
+006, W2). `hdr2 build` derives the NR7102's 656-byte little-endian header from a
+stock header: only the lengths, both CRCs, the model id and the version are set,
+because the stock header carries fields conwrt does not model (the kernel load
+address, the product code). A template that does not verify by itself, that
+belongs to an encrypted image, or that carries another board's id than the
+profile is refused.
 
 ## 5. Corrections made on 2026-12-20
 
@@ -327,7 +349,7 @@ Species-level only: nothing in them identifies a unit.
 
 | issue | question | what it takes |
 | --- | --- | --- |
-| #1267 | the NR7102's `HDR2` image: conwrt cannot build or validate it | no hardware for the builder; a unit only for a send that needs the owner's go |
+| #1267 | the NR7102's `HDR2` image: conwrt cannot build or validate it | done 2026-12-21 without hardware (`conwrt hdr2 check`, `hdr2 build`); a first send on a unit needs the owner's go |
 | #1268 | `zytrx build` writes the model id in digit order whatever the model, and a dummy `kernelChksum` | no hardware |
 | #1269 | a contract for userspace receivers (NR7102, NR7103) in the simulator and the send gates | no hardware |
 | #1270 | the NR5101's receiver: nothing is known; capture the boot log and read the stock daemon | a serial console, listening only |
