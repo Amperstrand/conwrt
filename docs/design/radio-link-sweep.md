@@ -3,8 +3,9 @@
 Status: proposal (draft, 2026-12-21). Nothing described here is implemented yet.
 Scope: a new `conwrt link-sweep` command family plus one new capability trait.
 Evidence: a hand-run sweep of a 6 GHz WDS backhaul on 2026-12-20/21 — 89 measured
-points, 57 channel/width hops, a 5 h soak, one applied change (private bench repo,
-`data/bench/gangap-ext-20261220/`). The species-level facts it produced are in
+points, 57 channel/width hops, a 5 h night soak, one applied change and its 6 h
+daytime soak (24 points, both nodes sampled at 1 Hz) — in the private bench repo,
+`data/bench/gangap-ext-20261220/`. The species-level facts it produced are in
 `docs/REPEATER-BACKHAUL.md`, `models/zyxel-ex5700-telenor.json` and #1287; the
 tooling lessons are in the private bench repo's issue tracker.
 
@@ -41,6 +42,12 @@ reliability, latency, throughput, balanced).
 | 9 | A measurement that bypasses the link (another route, another radio) looks perfect. | A positive control per point: the peer's counters must move by at least the bytes sent. |
 | 10 | A change on one radio can take a sibling on the same chip down. It did not — but that was the fear behind lesson 1. | After every hop the tuner's other radios are checked (status, station count) and a loss rolls the hop back. |
 | 11 | 57 hops took 6.5 h with 60 s points; saying anything about reliability took a 5 h soak. | The time budget is an input (quick and full plans; soak only for the top candidates). |
+| 12 | The applied change measured 266–317 Mbit/s up in its first, quiet hour. Over a 6 h soak by day its uplink median equalled the old setting's night soak (223 against 223) and only the downlink median moved (320 against 224). | Soaks are compared by median and spread over stated hours, never by the first points. Soaks of incumbent and candidate cover the same hours, or the comparison is reported as "across times of day". |
+| 13 | 9 of 24 soak points carried an uplink burst (428–504 retransmitted segments in four) where the old setting's soak had 0 of 21. A visible suspect — the tuner's 2.4 GHz radio, which shares a dual-band chip with the 6 GHz one — was tested with 1 Hz samplers on both nodes: at none of the covered burst points was that radio above the clean points' traffic. The bursts sat in the points with the generally higher loss. Time of day stayed unexcluded. | A burst is an event with its own count next to the totals. Both nodes can be sampled at 1 Hz during a soak to answer "was it the other radio?". The report names only causes the counters showed and lists what remains unexcluded. |
+| 14 | Channel time from `iw survey dump`, read once a second, did not accumulate: the "active" deltas went negative. Only a delta between two reads seconds apart meant something. | Every counter declares the read interval it is valid at. A sampler reading faster than that reports the counter as unusable, not as a number. |
+| 15 | During the soak the surroundings of the link changed: the tuner's 5 GHz AP carried 0.5 Mbit/s on average in one hour and 7 in another, its stations went from 2 in the morning to 5 in the afternoon (other test clients), and the downlink sat lower from early afternoon on. Cause not determined. | Station counts and traffic on both nodes' client radios are captured with every point, so a change around the link is visible next to the numbers and a coinciding dip is reported as coincidence, not as a property of the channel. |
+| 16 | The unattended bank script truncated the session log it was meant to append to: a "start fresh" redirect meant for the dry-run file ran on the real path. The dry run had passed, because it redirected that path elsewhere. Found by reading the log back; repaired from git. | A write is not done until it is read back (length, headings). A dry run writes the same kind of file as the real run — a copy — never a differently-shaped path. |
+| 17 | Stopping a transient `systemd-run --on-active` timer removed its never-started service unit as well; the by-hand `systemctl start` then had nothing to start. | The bank and guard jobs are plain scripts that can be run by hand. A transient unit is a scheduling detail, and the record says which one ran. |
 
 ## Scope
 
@@ -135,13 +142,24 @@ One 60 s point cannot tell a stable channel from a lucky minute. For the top
 
 - a point every 15 min (shorter tests: 6 s each way);
 - passive between points: association changes (a flap is an event), never-acked
-  share at idle every 5 min, temperatures, station counts on the tuner's other
+  share at idle every 5 min, temperatures, station counts on both nodes' client
   radios;
+- 1 Hz samplers on both nodes (interface bytes, per-peer frames never
+  acknowledged), so that a loss burst can be read against traffic on the other
+  radios (lesson 13); a counter that does not accumulate at that rate is recorded
+  as unusable (lesson 14);
 - the summary carries events per hour next to the throughput and latency
-  statistics, and the lowest point with its cause when known.
+  statistics, the points with a retransmission burst, and the lowest point with
+  its cause when known.
 
 Soaks run unattended (section "Safety envelope", rule 7). Default 60 min for
-`run --soak`; hours are an explicit `--soak-minutes`.
+`run --soak`; hours are an explicit `--soak-minutes`. The incumbent and the
+candidate are soaked over the same hours of the day, interleaved when the budget
+allows. Soaks taken at different times are still shown, side by side, labelled
+"across times of day" — the applied change of the hand-run run gained a clear
+downlink and an equal uplink median that way, with more uplink bursts than the
+night soak of the old setting, and no way to tell whether the setting or the
+hour made the difference (lesson 12).
 
 ### 5. `analyze` — gates first, then the goal
 
@@ -153,11 +171,12 @@ Per candidate, over its points and its soak:
 | `assoc_fail` | hops where the far node did not associate in time | absolute |
 | `unacked` | frames never acknowledged, worst direction, % of frames sent | hardware-dependent: compared with the incumbent |
 | `retrans` | TCP retransmissions per GB sent, worst direction | absolute |
+| `bursts` | soak points with more than 20 retransmitted segments in one direction (a starting value, per 10 s test) | absolute, reported next to `retrans` |
 | `udp_loss` | worst direction, % | absolute |
 | `rtt_idle` | median of the idle averages, ms | absolute |
 | `rtt_load_p95` | loaded p95, worst direction, ms | absolute |
 | `rtt_load_max` | loaded maximum, worst direction, ms | reported, lightly weighted (one spike is one sample) |
-| `tput` | harmonic mean of TCP down and up, Mbit/s — an asymmetric link is penalised | absolute |
+| `tput` | harmonic mean of TCP down and up, each the median over the candidate's points, Mbit/s — an asymmetric link is penalised, and a quiet first hour does not stand for the soak (lesson 12) | absolute |
 
 **Gates make a candidate eligible.** Starting values, all adjustable:
 `flaps = 0`, `assoc_fail = 0`, `udp_loss ≤ 1 %`, `unacked ≤ 1.5 × incumbent`,
@@ -299,8 +318,15 @@ load_rtt_up_min, load_rtt_up_avg, load_rtt_up_p50, load_rtt_up_p95, load_rtt_up_
 tcp_down_mb, tcp_down_sent_mb, tcp_down_retrans, tcp_up_mb, tcp_up_sent_mb, tcp_up_retrans,
 udp_down_mb, udp_down_jitter_ms, udp_down_lost_pct, udp_up_mb, udp_up_jitter_ms, udp_up_lost_pct,
 unacked_tuner_to_far_pct, unacked_far_to_tuner_pct,
+tuner_other_stations, far_other_stations,
 contaminated, link_verified, sibling_radios_ok, tuner_thermal, far_thermal, rc, notes
 ```
+
+`tuner_other_stations` and `far_other_stations` are the station counts of the two
+nodes' client radios outside the link, in a fixed order (`2g=1 5g=2`), captured
+with the point (lesson 15). A soak adds `soak.csv` — one row per point with the
+sampler-derived rates of the other radios over the test windows — and the raw
+sampler logs beside it.
 
 `recommendation.json`: the goal, the gates used, the eligible candidates with
 their metrics and confidence, the incumbent, the chosen candidate or "keep",
