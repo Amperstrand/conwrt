@@ -1,7 +1,7 @@
 {
   "id": "zyxel-lte3316-m604",
   "vendor": "Zyxel",
-  "description": "LTE3316-M604 indoor LTE Cat-6 CPE (MT7620A + Quectel EP06, VoLTE-capable)",
+  "description": "LTE3316-M604 indoor LTE Cat-6 CPE (MT7620A + Quectel EP06, VoLTE-capable). STATUS: serial-gated after a first-flash kernel hang (2026-12-21). The no-serial recovery path is REAL but unreachable on this bootloader generation: the full RE (see recipes/zyxel/lte3316-m604/re/) decoded the zycast receiver, the RAS/zytrx image format (byte-exact reproduction), the write path, and the boot main \u2014 the automatic boot never runs the network on this MitraStar bootbase, so every network door is serial-menu-gated. The protocol work is validated and the corrected zycast sender + receiver simulation are in the recipe; serial recovery is prepared (recovery-kit/). A no-serial path for this species would need a bootloader with auto-listen (the NR7101 class) \u2014 pull requests for a no-serial approach (e.g. a serial-free unlock, an auto-listen bootloader swap, or a corrected-protocol flow on an auto-listen unit) are welcome.",
   "lan_subnet": "192.168.1.0/24",
   "stock_default_ip": "192.168.1.1",
   "mac_oui": [
