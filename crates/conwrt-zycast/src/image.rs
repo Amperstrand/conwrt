@@ -224,9 +224,11 @@ pub fn classify(data: &[u8]) -> Result<ImageKind, ImageError> {
     if zip_fota::is_zip(data) {
         return match zip_fota::parse(data) {
             Ok(f) => Ok(ImageKind::ZipFota(Box::new(f))),
-            // A directory that does not parse is a damaged file, not an
-            // unknown one.
-            Err(e @ ZipFotaError::BadZip(_)) => Err(ImageError::ZipFota(e)),
+            // A directory that does not parse, or a stored member that
+            // fails its CRC-32, is a damaged file, not an unknown one.
+            Err(e @ (ZipFotaError::BadZip(_) | ZipFotaError::CorruptMember(_))) => {
+                Err(ImageError::ZipFota(e))
+            }
             // A ZIP that is not an NR7302 image (a vendor package, a
             // source archive): nothing is known about it.
             Err(ZipFotaError::NotZip | ZipFotaError::MissingMembers) => Ok(ImageKind::Raw),
@@ -513,6 +515,24 @@ mod tests {
         assert!(matches!(
             classify(&data),
             Err(ImageError::ZipFota(ZipFotaError::BadZip(_)))
+        ));
+    }
+
+    #[test]
+    fn a_damaged_stored_partition_is_an_error_not_a_verified_container() {
+        // Flip a payload byte of one stored partition image: the boot image
+        // and the manifest still verify, and the file is still refused —
+        // a container is only as sound as what the receiver writes.
+        let mut data = zip_fota::synthetic(BootIdentity::nr7302(0x0703_0002, "v"), 300);
+        let filler = b"synthetic oemapp".as_slice();
+        let at = data
+            .windows(filler.len())
+            .position(|w| w == filler)
+            .expect("member data embedded verbatim");
+        data[at] ^= 0xFF;
+        assert!(matches!(
+            classify(&data),
+            Err(ImageError::ZipFota(ZipFotaError::CorruptMember(name))) if name == "oemapp.ubi"
         ));
     }
 }

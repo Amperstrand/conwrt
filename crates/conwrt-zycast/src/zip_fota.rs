@@ -19,10 +19,11 @@
 //! This module reads the ZIP central directory without a decompressor.
 //! Members stored without compression are validated deeply — their ZIP
 //! CRC-32 and, for the boot image, the full `HDR1` header with both
-//! CRC-32s. Deflated members are validated structurally (name, sizes,
+//! CRC-32s. A stored partition image whose CRC-32 fails refuses the whole
+//! container. Deflated members are validated structurally (name, sizes,
 //! method) with the deep checks explicitly skipped. The tooling deflates,
-//! so a real image takes the structural path: for it, nothing inside the
-//! boot image is verified here.
+//! so a real image takes the structural path: for it, no member's bytes
+//! are verified here.
 //!
 //! The MD5 values of the manifest are not checked on this side (they need
 //! the uncompressed bytes of every member). The independent Python
@@ -185,6 +186,10 @@ pub enum ZipFotaError {
     BadZip(&'static str),
     /// A ZIP, but missing the members that make it an NR7302 image.
     MissingMembers,
+    /// A stored member whose bytes do not match the CRC-32 its directory
+    /// entry names: the container is damaged, and the receiver would write
+    /// what it holds.
+    CorruptMember(String),
 }
 
 impl fmt::Display for ZipFotaError {
@@ -196,6 +201,12 @@ impl fmt::Display for ZipFotaError {
                 f,
                 "a ZIP archive without the {BOOT_IMAGE_MEMBER} and {MANIFEST_MEMBER} members"
             ),
+            Self::CorruptMember(name) => {
+                write!(
+                    f,
+                    "damaged ZIP-FOTA container: stored member {name} fails its ZIP CRC-32"
+                )
+            }
         }
     }
 }
@@ -349,7 +360,8 @@ fn boot_status(bytes: &[u8]) -> BootImageStatus {
 }
 
 /// Parse an NR7302 ZIP-FOTA container. `Ok` requires the boot image and
-/// the manifest members; everything else is best-effort.
+/// the manifest members, and that every other stored member carries the
+/// bytes its CRC-32 names; the rest is reported, not enforced.
 pub fn parse(data: &[u8]) -> Result<ZipFota, ZipFotaError> {
     if !is_zip(data) {
         return Err(ZipFotaError::NotZip);
@@ -381,6 +393,21 @@ pub fn parse(data: &[u8]) -> Result<ZipFota, ZipFotaError> {
     let mut manifest_ok = None;
     if let Some(bytes) = member_bytes_verified(data, &dir, MANIFEST_MEMBER) {
         manifest_ok = Some(manifest_names_ok(bytes, &dir));
+    }
+
+    // Every other stored member is a partition image, and the receiver
+    // writes what it holds. Its bytes must match the CRC-32 its directory
+    // entry names, or the container is refused: a verified boot image in
+    // front of a damaged partition is a damaged image. Deflated members
+    // stay structural-only, like a deflated boot image.
+    for (m, _) in &dir {
+        if m.method == 0
+            && m.name != BOOT_IMAGE_MEMBER
+            && m.name != MANIFEST_MEMBER
+            && member_bytes_verified(data, &dir, &m.name).is_none()
+        {
+            return Err(ZipFotaError::CorruptMember(m.name.clone()));
+        }
     }
 
     Ok(ZipFota {
@@ -845,6 +872,30 @@ mod tests {
                 .generation,
             BootGeneration::Hdr1
         );
+    }
+
+    // A stored partition image whose bytes no longer match their ZIP CRC
+    // is a damaged container, and the receiver writes what it holds: the
+    // container is refused as a whole, not reported with a verified boot
+    // image in front of the damage.
+    #[test]
+    fn a_stored_partition_member_with_a_bad_crc_is_refused() {
+        for (member, filler) in [
+            ("oemapp.ubi", &b"synthetic oemapp"[..]),
+            ("sdxlemur-sysfs.ubi", b"synthetic sysfs".as_slice()),
+            ("NON-HLOS.ubi", b"synthetic nonhlos".as_slice()),
+            ("multifota.bin", b"synthetic fota".as_slice()),
+        ] {
+            let mut data = synthetic(nr7302("v"), 16);
+            corrupt_member_bytes(&mut data, filler);
+            assert_eq!(
+                parse(&data),
+                Err(ZipFotaError::CorruptMember(member.into())),
+                "{member}"
+            );
+        }
+        // undamaged: the same container parses
+        assert!(parse(&synthetic(nr7302("v"), 16)).is_ok());
     }
 
     // PINNED, not endorsed — module limit 1. The end-of-central-directory

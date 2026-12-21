@@ -166,7 +166,9 @@ protocol under no name.
   STORED members are deep-verified (ZIP CRC-32 and the nested HDR1 header, both CRC-32s);
   DEFLATED members get a structural check, and the limitation is carried in the result
   (`BootImageStatus::{Verified, Corrupt, Compressed}`). A damaged archive is an error
-  (`ImageError::ZipFota`), never "raw".
+  (`ImageError::ZipFota`), never "raw", and so is a stored partition image whose ZIP
+  CRC-32 fails: a container is refused as a whole, not passed with a verified boot image
+  in front of the damage.
 - `image.rs`: `ImageKind::Hdr1` and `ImageKind::ZipFota`. A bare HDR1 file is classified as
   what it is, so it no longer passes as "raw" behind `--allow-raw`.
 - `profile.rs`: `ImageFormat::ZipFota` (profile spelling `"zip_fota"`). `conwrt zytrx build`
