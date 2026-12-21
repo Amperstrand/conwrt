@@ -190,14 +190,17 @@ protocol under no name.
   result (`BootImageStatus::{Verified, Corrupt, Compressed}`). That layout is checked for
   every member alike, and it is the shape the tooling's `zipfile` writes, nothing wider: one
   disk, each name held once (a member appended twice is refused), no extra field, comment
-  or set flag on an entry, each local header where its directory entry says, its own and
-  agreeing with it on CRC-32 and sizes, each data span complete and not empty, and every
-  byte of the file inside a member, the central directory or the end record, in that order,
-  with no archive comment. An archive written after other bytes — a second archive in front
-  of the real one — is refused too. A damaged archive is an error (`ImageError::ZipFota`),
-  never "raw", and so is a stored member whose ZIP CRC-32 fails, the manifest included: a
-  container is refused as a whole, not passed with a verified boot image in front of the
-  damage.
+  or set flag on an entry, no entry whose attributes say its member is not a plain file, each
+  local header where its directory entry says, its own and agreeing with it on CRC-32 and
+  sizes, each data span complete and not empty (a deflated member with no compressed bytes
+  is empty), and every byte of the file inside a member, the central directory or the end
+  record, in that order, with no archive comment and nothing that reads as a ZIP64 locator
+  before the end record. An archive written after other bytes — a second archive in front
+  of the real one — is refused too. The `<image>` names are taken from a stored manifest by
+  a byte scan for the element, not an XML parse. A damaged archive is an error
+  (`ImageError::ZipFota`), never "raw", and so is a stored member whose ZIP CRC-32 fails,
+  the manifest included: a container is refused as a whole, not passed with a verified boot
+  image in front of the damage.
 - `image.rs`: `ImageKind::Hdr1` and `ImageKind::ZipFota`. A bare HDR1 file is classified as
   what it is, so it no longer passes as "raw" behind `--allow-raw`.
 - `profile.rs`: `ImageFormat::ZipFota` (profile spelling `"zip_fota"`). `conwrt zytrx build`
@@ -214,12 +217,13 @@ protocol under no name.
   - a stored manifest that names members the archive does not hold fails the image-header gate,
     with the names, and no override carries it, whatever the state of the boot image (a
     compressed boot image on its own is a warning; it does not carry an inconsistent manifest
-    past the gate). The tooling writes the manifest from the same
-    partition list it zips, so such a container is never one it built; what the receiver does
-    with a name that has no data is not known. (#1307, closed 2026-12-21.) A stored manifest
-    that names no image at all fails it on the same rule, in the same place — the manifest
-    is judged before the boot image's state — and the names in the failure are bounded:
-    eight, each by its first 80 characters.
+    past the gate). The tooling's own validator reports such a manifest as an error, and
+    what the receiver does with a name that has no data is not known. (#1307, closed
+    2026-12-21.) A stored manifest that names no image at all fails it on the same rule, in
+    the same place — the manifest is judged before the boot image's state — and the names in
+    the failure are bounded: eight, each by its first 80 characters. The gate's text says
+    whether the manifest was read: a compressed one is named as not read, in the warning
+    beside a compressed boot image as in the pass beside a stored one.
 - `sim.rs`: the simulator refuses the generation (nothing is known of the receiver to model),
   and that is its first refusal. The gates run first, but where the profile has no model id
   the model-id gate is evaluated as allowed for the simulator's own image — the synthetic
@@ -236,7 +240,8 @@ protocol under no name.
 Two things are **pinned, not endorsed**:
 
 1. The profile's `model_id` is empty, so a container passes only with `--allow-unknown-model`.
-2. A deflated container, which is what the tooling writes, is never deep-verified.
+2. A deflated container, which is what the tooling writes, is never deep-verified: neither
+   its boot image's header nor its manifest is read, and the warning says so.
 
 Three former limits are closed (2026-12-21), the first with #1307:
 
@@ -245,7 +250,8 @@ Three former limits are closed (2026-12-21), the first with #1307:
    does not wait on it. The manifest is the vendor's file (section 2), and the tooling's
    build completes even when its own validator reports a name without a member, so an image
    built from a vendor file that lists more than the six fails this gate too. That is a
-   known false-refusal case; it is raised with #1307 rather than decided here.
+   known false-refusal case, recorded on #1307 and left to the owner: no vendor file has
+   been read.
 2. A stored manifest whose ZIP CRC-32 did not verify read as not deep-checked, and so
    passed; it is refused like any other stored member.
 3. An archive comment carrying the end record's signature was misread by the scan, which

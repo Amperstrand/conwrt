@@ -199,9 +199,9 @@ fn zip_fota_status(f: &ZipFota) -> GateStatus {
     // hold fails the image, whatever the state of the boot image. The
     // manifest is read on its own: an archive with a compressed boot image
     // and a manifest naming missing members is no less inconsistent. The
-    // tooling writes the manifest from the same partition list it zips, so
-    // such a container is never one it built, and what the receiver does
-    // with a name that has no data is not known.
+    // tooling's own validator reports a listed image that is not in the
+    // archive as an error (its build completes regardless), and what the
+    // receiver does with a name that has no data is not known.
     //
     // A stored manifest that names no image at all fails it for the same
     // reason: the tooling reads the manifest as XML for its partition
@@ -209,16 +209,14 @@ fn zip_fota_status(f: &ZipFota) -> GateStatus {
     if f.manifest_names_no_image {
         return GateStatus::Fail(
             "NR7302 ZIP-FOTA container: the manifest names no image at all — \
-             instructions the receiver cannot follow; the field tooling never \
-             writes one"
+             instructions the receiver cannot follow"
                 .into(),
         );
     }
     if let Some(false) = f.manifest_ok {
         return GateStatus::Fail(format!(
             "NR7302 ZIP-FOTA container: the manifest names members the archive does not \
-             hold ({}) — instructions the receiver cannot follow; the field tooling never \
-             writes one",
+             hold ({}) — instructions the receiver cannot follow",
             f.missing_manifest_names()
         ));
     }
@@ -246,12 +244,21 @@ fn zip_fota_status(f: &ZipFota) -> GateStatus {
              its header verification"
                 .into(),
         ),
-        BootImageStatus::Compressed => GateStatus::Warn(
-            "ZIP-FOTA container: sdxlemur-boot.img is compressed, so its HDR1 header \
-             could not be verified (structural check only — decompress it manually \
-             if you want certainty)"
-                .into(),
-        ),
+        BootImageStatus::Compressed => {
+            // The tooling deflates every member, so a compressed boot image
+            // comes with a compressed manifest: the warning says which, so
+            // the operator knows what was read and what was not.
+            let manifest = match f.manifest_ok {
+                Some(true) => "; every <image> name in the manifest is a member",
+                None => "; the manifest is compressed too, so its names were not read",
+                Some(false) => unreachable!("checked before the boot image"),
+            };
+            GateStatus::Warn(format!(
+                "ZIP-FOTA container: sdxlemur-boot.img is compressed, so its HDR1 header \
+                 could not be verified (structural check only{manifest} — decompress it \
+                 manually if you want certainty)"
+            ))
+        }
     }
 }
 
@@ -1229,13 +1236,75 @@ mod tests {
         );
     }
 
+    // The gate's text says what was read. The boot image stored and the
+    // manifest deflated: the pass says the manifest was not read. The boot
+    // image deflated — the tooling's shape has every member deflated — the
+    // warning says the manifest was not read either; with a stored
+    // manifest beside it, that the names were checked.
+    #[test]
+    fn the_header_gate_says_whether_the_manifest_was_read() {
+        let p = zip_fota_profile();
+        let ov = Overrides {
+            allow_unknown_model: true,
+            ..Overrides::default()
+        };
+        // the test profile's model id, which the stored boot image names
+        let id = crate::zip_fota::BootIdentity::nr7302(0x0102_0304, "v");
+
+        let mixed = loaded(
+            "<zip-fota>",
+            crate::zip_fota::synthetic_member_deflated(id, 16, crate::zip_fota::MANIFEST_MEMBER),
+        );
+        let g = evaluate(&p, ImageType::Ras, Some(&mixed), &ov);
+        assert!(g.ok(), "{g}");
+        let h = gate(&g, "image-header").to_string();
+        assert!(
+            h.contains("HDR1 header verified")
+                && h.contains("manifest not deep-checked (compressed)"),
+            "{h}"
+        );
+
+        // the NR7302's own profile, which has no model id of its own: a
+        // compressed boot image needs --allow-unknown-model, as anywhere
+        let p = crate::registry::get("nr7302").expect("the NR7302 profile");
+        let all_deflated = loaded(
+            "<zip-fota>",
+            crate::zip_fota::synthetic_all_deflated(id, 64),
+        );
+        let g = evaluate(p, ImageType::Ras, Some(&all_deflated), &ov);
+        let h = gate(&g, "image-header").to_string();
+        assert!(
+            h.contains(
+                "structural check only; the manifest is compressed too, so its names were not read"
+            ),
+            "{h}"
+        );
+
+        let mixed = loaded(
+            "<zip-fota>",
+            crate::zip_fota::container_with_deflated_boot(
+                &crate::zip_fota::synthetic_boot_image(id, 16),
+                &sound_manifest(),
+            ),
+        );
+        let g = evaluate(p, ImageType::Ras, Some(&mixed), &ov);
+        assert!(g.ok(), "{g}");
+        let h = gate(&g, "image-header").to_string();
+        assert!(
+            h.contains("structural check only; every <image> name in the manifest is a member"),
+            "{h}"
+        );
+    }
+
     // #1307: a manifest that names members the archive does not hold
     // fails the image-header gate, with the names, and no override
-    // carries it. The tooling writes the manifest from the same partition
-    // list it zips, so it never writes such a manifest; the handoff
-    // passed one, and no test covered it. The refusal comes before the
-    // boot image's state: a compressed boot image alone is a warning, and
-    // must not carry an inconsistent manifest past the gate with it.
+    // carries it. The tooling keeps the vendor's manifest and its
+    // validator reports such a one as an error, so it is no image to
+    // send on; what the receiver does with a name that has no data is not
+    // known. The handoff passed one, and no test covered it. The refusal
+    // comes before the boot image's state: a compressed boot image alone
+    // is a warning, and must not carry an inconsistent manifest past the
+    // gate with it.
     #[test]
     fn a_manifest_naming_missing_members_fails_the_header_gate() {
         let p = zip_fota_profile();

@@ -454,10 +454,10 @@ members is verified down to both `HDR1` CRCs and passes. The manifest's MD5
 values are not checked by the CLI (the tooling deflates every member, so a real
 image holds no plain bytes to hash), and a stored manifest that names a member the
 archive does not hold — with the names — or no image at all fails the gate, whatever
-the state of the boot image: the tooling writes the manifest from the same partition list
-it zips, so such a container is never one it built, and nothing is known of what the
-receiver does with a name that has no data (#1307, closed 2026-12-21). A deflated manifest
-is not deep-checked and passes as such. The
+the state of the boot image: the tooling's own validator reports such a manifest as an
+error, and nothing is known of what the receiver does with a name that has no data (#1307,
+closed 2026-12-21). A deflated manifest is not deep-checked and passes as such, and the
+gate's text says so. The
 simulator refuses the
 model: it has no model of the receiver.
 

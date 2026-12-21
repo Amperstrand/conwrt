@@ -12,7 +12,9 @@
 //!   keeps it and rewrites the `<newmd5>` of each `<partition>` element
 //!   whose `<image>` names a member. The root element, the number of
 //!   entries and their order are the vendor file's, which the tooling
-//!   does not show. What the receiver does with the list is not published,
+//!   does not show. What the receiver does with the list is not published.
+//!   A stored manifest is scanned for `<image>` names byte by byte, not
+//!   parsed as XML; a deflated one is not read,
 //! * `sdxlemur-boot.img` — the boot image, itself carrying an **HDR1**
 //!   header ([`conwrt_protocols::zyhdr1`]); the tooling keeps the OEM
 //!   header and rewrites only its two CRC-32s.
@@ -24,10 +26,13 @@
 //! refuses the whole container. Deflated members are validated
 //! structurally — the archive's layout, which is checked for every
 //! member alike: one disk, each name held once, no extra field, comment
-//! or set flag on an entry, each local header where its directory entry
-//! says, its own, and agreeing with it on CRC-32 and sizes, each data
-//! span complete and not empty, and every byte of the file inside a
-//! member, the central directory or the end record, in that order — with
+//! or set flag on an entry, no entry whose attributes say it is not a
+//! plain file, each local header where its directory entry says, its
+//! own, and agreeing with it on CRC-32 and sizes, each data span
+//! complete and not empty (a deflated member with no compressed bytes
+//! is empty), every byte of the file inside a member, the central
+//! directory or the end record, in that order, and nothing that reads
+//! as a ZIP64 locator before the end record — with
 //! the deep checks explicitly skipped. The tooling deflates, so an image
 //! it builds takes the structural path: for it, no member's bytes are
 //! verified here.
@@ -62,9 +67,10 @@
 //! 3. (closed, #1307) A manifest that names members missing from the
 //!    archive is reported with their names, and the `image-header` gate
 //!    fails the image: the tooling's own validator reports a listed image
-//!    that is not in the archive as an error, and what the receiver does
-//!    with a name that has no data is not known. A manifest that names no
-//!    image at all fails it for the same reason.
+//!    that is not in the archive as an error (though its build completes),
+//!    and what the receiver does with a name that has no data is not
+//!    known. A manifest that names no image at all fails it for the same
+//!    reason. Both are judged before the boot image's state.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -409,8 +415,21 @@ const HEADER_DISAGREES: &str =
 /// The end record names another disk, or two different entry counts.
 const MULTI_DISK: &str = "the archive spans disks, or its entry counts disagree";
 /// A member with no bytes. Every member of the tooling's image is a
-/// partition image or the manifest; none of them is empty.
+/// partition image or the manifest; none of them is empty. A deflated
+/// member with no compressed bytes is empty as every reader sees it,
+/// whatever size its entry declares.
 const EMPTY_MEMBER: &str = "a member is empty";
+/// The twenty bytes before the end record read as a ZIP64 end-record
+/// locator. Python's `zipfile` then looks for a ZIP64 end record there,
+/// and refuses the archive when it finds none; the tooling writes no
+/// ZIP64 structure.
+const ZIP64_LOCATOR: &str =
+    "the end record is preceded by what reads as a ZIP64 locator, which this archive does not use";
+/// An entry's attributes say its member is not a plain file: a symbolic
+/// link, a directory, a device, or a DOS directory or volume label. The
+/// tooling's `writestr` writes a plain file's, and a receiver that
+/// extracts to a filesystem could honour another.
+const ENTRY_NOT_A_FILE: &str = "a member's attributes say it is not a plain file";
 /// Bytes that belong to no member, to the directory and to the end
 /// record: before the first member, between two, before the directory,
 /// between the directory and the end record, or after it. The tooling's
@@ -449,6 +468,9 @@ fn parse_directory(data: &[u8]) -> Result<Directory, ZipFotaError> {
     if eocd + 22 != data.len() {
         return Err(ZipFotaError::BadZip(UNACCOUNTED_BYTES));
     }
+    if eocd >= 20 && data[eocd - 20..eocd - 16] == [0x50, 0x4b, 0x06, 0x07] {
+        return Err(ZipFotaError::BadZip(ZIP64_LOCATOR));
+    }
     let entries = le16(data, eocd + 10) as usize;
     let cd_size = le32(data, eocd + 12) as usize;
     let cd_offset = le32(data, eocd + 16) as usize;
@@ -459,8 +481,21 @@ fn parse_directory(data: &[u8]) -> Result<Directory, ZipFotaError> {
             .get(p..p.checked_add(46).ok_or(ZipFotaError::BadZip(BAD_ENTRY))?)
             .filter(|e| e[..4] == CD_MAGIC)
             .ok_or(ZipFotaError::BadZip(BAD_ENTRY))?;
+        // Another disk. The tooling writes a single-disk archive, and
+        // nothing here reads another.
         if le16(e, 34) != 0 {
             return Err(ZipFotaError::BadZip(MULTI_DISK));
+        }
+        // External attributes. The file type is the top four bits of the
+        // high half: 0 for a plain file as `writestr` writes it, 0o100000
+        // for one written from the filesystem. The low half carries DOS
+        // attributes, where "directory" (0x10) and "volume label" (0x08)
+        // say the same of a member. Permissions and the other DOS bits are
+        // not read.
+        let attrs = le32(e, 38);
+        let file_type = (attrs >> 16) & 0xF000;
+        if (file_type != 0 && file_type != 0x8000) || attrs & 0x18 != 0 {
+            return Err(ZipFotaError::BadZip(ENTRY_NOT_A_FILE));
         }
         if le16(e, 8) != 0 {
             return Err(ZipFotaError::BadZip(FLAGS_SET));
@@ -497,8 +532,8 @@ fn parse_directory(data: &[u8]) -> Result<Directory, ZipFotaError> {
             .and_then(|x| x.checked_add(comment_len))
             .ok_or(ZipFotaError::BadZip(BAD_ENTRY))?;
     }
-    // One disk and one count. The tooling's `zipfile` writes zeros here and
-    // refuses to read anything else; so does this.
+    // One disk and one count: the tooling's `zipfile` writes zeros here
+    // and the same count twice, and nothing here reads another.
     if le16(data, eocd + 4) != 0
         || le16(data, eocd + 6) != 0
         || le16(data, eocd + 8) as usize != entries
@@ -578,7 +613,10 @@ fn check_members(dir: &Directory) -> Result<(), ZipFotaError> {
     if dir.iter().any(|(m, _)| !matches!(m.method, 0 | 8)) {
         return Err(ZipFotaError::BadZip(METHOD_UNSUPPORTED));
     }
-    if dir.iter().any(|(m, _)| m.size == 0) {
+    if dir
+        .iter()
+        .any(|(m, _)| m.size == 0 || m.compressed_size == 0)
+    {
         return Err(ZipFotaError::BadZip(EMPTY_MEMBER));
     }
     for name in EXPECTED_MEMBERS {
@@ -913,6 +951,18 @@ pub(crate) fn synthetic_member_deflated(
 #[cfg(test)]
 pub(crate) fn synthetic_deflated(id: BootIdentity<'_>, boot_payload_len: usize) -> Vec<u8> {
     synthetic_member_deflated(id, boot_payload_len, BOOT_IMAGE_MEMBER)
+}
+
+/// Test support: `synthetic`, every member marked deflated — the
+/// tooling's shape (its bytes are unchanged: the point is only that the
+/// parser must not read them).
+#[cfg(test)]
+pub(crate) fn synthetic_all_deflated(id: BootIdentity<'_>, boot_payload_len: usize) -> Vec<u8> {
+    let mut data = synthetic(id, boot_payload_len);
+    for member in EXPECTED_MEMBERS {
+        mark_member_deflated(data.as_mut_slice(), member);
+    }
+    data
 }
 
 /// Test support: [`container_with`], with the boot member marked deflated
@@ -1377,8 +1427,59 @@ mod tests {
         assert!(parse(&sound).is_ok(), "the control parses");
     }
 
-    // `zipfile` refuses an archive that spans disks; so does this, and an
-    // end record whose two entry counts disagree.
+    // The local header is this member's own: it carries the local
+    // signature, the directory's method, and the directory's name. A
+    // same-length name swap leaves every offset and size right, and only
+    // the name says the header is another's — Python's `zipfile` refuses
+    // the pair. A local header that says deflated where the directory
+    // says stored would have a streaming reader inflate plain bytes.
+    #[test]
+    fn a_local_header_that_is_not_its_members_own_is_refused() {
+        let sound = synthetic(nr7302("v"), 16);
+        let entry = directory_entry(&sound, "oemapp.ubi");
+        let lho = le32(&sound, entry + 42) as usize;
+        assert_eq!(&sound[lho..lho + 4], LOCAL_MAGIC, "the control's signature");
+        assert_eq!(
+            &sound[lho + 30..lho + 40],
+            b"oemapp.ubi",
+            "the control's name"
+        );
+
+        let mut data = sound.clone();
+        data[lho + 39] = b'x';
+        assert_eq!(
+            parse(&data),
+            Err(ZipFotaError::BadZip(LAYOUT_UNSOUND)),
+            "another name"
+        );
+
+        // a member that is not the first: a damaged first header would
+        // stop the file classifying as a ZIP at all
+        let entry = directory_entry(&sound, "multifota.bin");
+        let lho = le32(&sound, entry + 42) as usize;
+        let mut data = sound.clone();
+        data[lho] ^= 0xFF;
+        assert_eq!(
+            parse(&data),
+            Err(ZipFotaError::BadZip(LAYOUT_UNSOUND)),
+            "no local signature"
+        );
+
+        let mut data = sound.clone();
+        data[lho + 8..lho + 10].copy_from_slice(&METHOD_DEFLATED.to_le_bytes());
+        assert_eq!(
+            parse(&data),
+            Err(ZipFotaError::BadZip(LAYOUT_UNSOUND)),
+            "another method"
+        );
+        assert!(parse(&sound).is_ok(), "the control parses");
+    }
+
+    // One disk and one count: the tooling writes zeros and the same count
+    // twice. Python's `zipfile` reads none of these fields on a 32-bit end
+    // record, so another reader could be told a different count or disk
+    // than this parser holds the archive to: refused rather than read two
+    // ways.
     #[test]
     fn a_multi_disk_end_record_is_refused() {
         let sound = synthetic(nr7302("v"), 16);
@@ -1602,8 +1703,8 @@ mod tests {
         }
     }
 
-    // An entry that starts on another disk. The tooling's `zipfile`
-    // refuses to read such an archive, and writes none.
+    // An entry that starts on another disk. The tooling writes a
+    // single-disk archive, and nothing here reads another.
     #[test]
     fn an_entry_on_another_disk_is_refused() {
         let mut data = synthetic(nr7302("v"), 16);
@@ -1637,13 +1738,156 @@ mod tests {
         );
     }
 
-    /// The positive control of the tests above: the recipe's archive has
-    /// no comment, no extra field and no flag, and every byte of it
-    /// accounted for.
+    // The twenty bytes before the end record are the tail of the last
+    // directory entry. Made to read as a ZIP64 end-record locator — which
+    // the tooling never writes — they send Python's `zipfile` looking for
+    // a ZIP64 end record, and it refuses the archive. Refused here too:
+    // no reader is to see structure this parser has not accounted for.
     #[test]
-    fn the_recipe_writes_no_comment_extra_field_or_flag() {
+    fn a_zip64_locator_before_the_end_record_is_refused() {
+        let mut data = synthetic(nr7302("v"), 16);
+        let eocd = data.len() - 22;
+        let locator = [0x50, 0x4b, 0x06, 0x07];
+        // the control: what the writer puts there is not one
+        assert_ne!(data[eocd - 20..eocd - 16], locator);
+        data[eocd - 20..eocd - 16].copy_from_slice(&locator);
+        assert_eq!(parse(&data), Err(ZipFotaError::BadZip(ZIP64_LOCATOR)));
+    }
+
+    // A member's entry carries external attributes, whose top four bits
+    // name a file type. The tooling's `writestr` sets none, and a member
+    // written from the filesystem carries "regular file". Anything else —
+    // a symbolic link, a directory, a device — is not an image the tooling
+    // builds, and a receiver that extracted to a filesystem could honour
+    // it. Permissions are not read.
+    #[test]
+    fn a_member_whose_attributes_say_it_is_not_a_plain_file_is_refused() {
+        let sound = synthetic(nr7302("v"), 16);
+        let entry = directory_entry(&sound, "oemapp.ubi");
+        assert_eq!(le32(&sound, entry + 38), 0, "the writer sets none");
+        for file_type in [
+            0o120_000u32, // symbolic link
+            0o040_000,    // directory
+            0o010_000,    // fifo
+            0o020_000,    // character device
+            0o060_000,    // block device
+            0o140_000,    // socket
+        ] {
+            let mut data = sound.clone();
+            let attrs = (file_type | 0o777) << 16;
+            data[entry + 38..entry + 42].copy_from_slice(&attrs.to_le_bytes());
+            assert_eq!(
+                parse(&data),
+                Err(ZipFotaError::BadZip(ENTRY_NOT_A_FILE)),
+                "file type {file_type:o}"
+            );
+        }
+        // the DOS "directory" and "volume label" bits say it as well
+        for attrs in [0x10u32, 0x08, 0x20 << 16 | 0x10] {
+            let mut data = sound.clone();
+            data[entry + 38..entry + 42].copy_from_slice(&attrs.to_le_bytes());
+            assert_eq!(
+                parse(&data),
+                Err(ZipFotaError::BadZip(ENTRY_NOT_A_FILE)),
+                "attributes {attrs:o}"
+            );
+        }
+        for attrs in [
+            0o600u32 << 16,
+            0o100_644 << 16,
+            0o100_755 << 16,
+            0x20 << 16 | 0x21, // the DOS archive, read-only and system bits
+        ] {
+            let mut data = sound.clone();
+            data[entry + 38..entry + 42].copy_from_slice(&attrs.to_le_bytes());
+            assert!(parse(&data).is_ok(), "attributes {attrs:o}");
+        }
+    }
+
+    // A deflated member with no compressed bytes has nothing to inflate,
+    // whatever size its entry declares: every reader gets an empty member,
+    // and an empty partition is the hazard the empty-member rule is for.
+    // Python's `zipfile` writes two bytes for an empty deflated member,
+    // never none.
+    #[test]
+    fn a_deflated_member_with_no_compressed_bytes_is_refused_as_empty() {
+        for member in ["multifota.bin", MANIFEST_MEMBER, BOOT_IMAGE_MEMBER] {
+            let mut zip = StoredZip::default();
+            for name in EXPECTED_MEMBERS {
+                zip.add(name, if name == member { b"" } else { b"filler" });
+            }
+            let mut data = zip.finish();
+            let entry = directory_entry(&data, member);
+            let lho = le32(&data, entry + 42) as usize;
+            for (header, method_at, size_at) in [(entry, 10usize, 24usize), (lho, 8, 22)] {
+                data[header + method_at..header + method_at + 2]
+                    .copy_from_slice(&METHOD_DEFLATED.to_le_bytes());
+                data[header + size_at..header + size_at + 4].copy_from_slice(&80u32.to_le_bytes());
+            }
+            // the compressed size stays 0, as the empty member was written
+            assert_eq!(le32(&data, entry + 20), 0);
+            assert_eq!(
+                parse(&data),
+                Err(ZipFotaError::BadZip(EMPTY_MEMBER)),
+                "{member}"
+            );
+        }
+    }
+
+    // The scan takes the last end-record signature in the file. One inside
+    // a member's data — stored, so it is sent as it is — is not the last,
+    // and is not taken for the record: the six members parse, and the
+    // record found is the file's last 22 bytes.
+    #[test]
+    fn an_end_record_signature_inside_a_members_data_is_not_taken_for_the_record() {
+        let mut look_alike = EOCD_MAGIC.to_vec();
+        look_alike.extend_from_slice(&[0u8; 18]);
+        let mut zip = StoredZip::default();
+        for name in EXPECTED_MEMBERS {
+            zip.add(
+                name,
+                if name == "multifota.bin" {
+                    &look_alike
+                } else {
+                    b"filler"
+                },
+            );
+        }
+        let data = zip.finish();
+        let inside = data
+            .windows(22)
+            .position(|w| w == look_alike.as_slice())
+            .expect("the look-alike is in the file");
+        assert!(inside < data.len() - 22, "and not where the record is");
+        let f = parse(&data).expect("the real end record is found");
+        assert_eq!(f.members.len(), 6);
+        assert!(f.manifest_names_no_image, "the manifest is read");
+    }
+
+    /// The positive control of the shape tests, on this module's own
+    /// writer: its container has no comment, no extra field, no flag, no
+    /// member that is not a plain file, no ZIP64 locator before the end
+    /// record, and every byte accounted for. The control against the
+    /// recipe itself is `tests/test_nr7302_container.py`, which runs an
+    /// archive Python's `zipfile` wrote through the CLI.
+    #[test]
+    fn the_synthetic_container_carries_nothing_the_rules_refuse() {
         let data = synthetic(nr7302("v"), 16);
-        assert_eq!(le16(&data, data.len() - 2), 0);
+        let eocd = data.len() - 22;
+        assert_eq!(le16(&data, eocd + 20), 0, "no archive comment");
+        assert_ne!(data[eocd - 20..eocd - 16], [0x50, 0x4b, 0x06, 0x07]);
+        let cd = le32(&data, eocd + 16) as usize;
+        let mut p = cd;
+        for _ in 0..6 {
+            assert_eq!(data[p..p + 4], CD_MAGIC);
+            assert_eq!(le16(&data, p + 8), 0, "no flag");
+            assert_eq!(le16(&data, p + 30), 0, "no extra field");
+            assert_eq!(le16(&data, p + 32), 0, "no comment");
+            assert_eq!(le16(&data, p + 34), 0, "one disk");
+            assert_eq!(le32(&data, p + 38), 0, "no file type");
+            p += 46 + le16(&data, p + 28) as usize;
+        }
+        assert_eq!(p, eocd, "the directory ends at the end record");
         let f = parse(&data).expect("container");
         assert_eq!(f.manifest_ok, Some(true));
         assert!(f.manifest_missing.is_empty());
