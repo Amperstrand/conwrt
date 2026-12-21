@@ -109,3 +109,31 @@ went into a void: the network never runs without serial.
 **Conclusion: serial is the only recovery door. Everything is prepared for
 it (the console driver, the tftpd on 192.168.1.3 with the validated image,
 the AT-command map with the no-password atnr TFTP flash, the full bank).**
+
+## The final deep-read (2026-12-21, the complete boot flow — supersedes the
+## partial "boot main at 0x2000C" reading)
+
+The 0x2000C function is the SECONDARY shell entry (the "ZLB> " prompt,
+its own 1-second countdown). The REAL boot main is the giant function
+spanning the init (~0x1f80) through the kernel launch (~0x4ce4). Decoded
+end-to-end from the final disassembly dump:
+
+1. init: RAM sizing (magic-constant division), GPIOMODE config, banner
+2. **getenv("bootdelay")** — the env IS used here (5 s on this unit;
+   the "hardcoded 1" earlier was the other function)
+3. the countdown: the SERIAL getchar polled every 10 ms (100 ticks/second
+   x bootdelay seconds) — nothing else is polled
+4. a key -> the menu shell: '1'..'9' + 'x' dispatch (the atnr TFTP
+   upgrade, the multiboot, the debug commands — ALL serial-input-gated;
+   the RAS magic/CRC checks and the slot-selection write path are inside
+   the '2' upgrade branch, fully visible in the dump)
+5. **no key -> the boot-kernel call: the slot validation (0RDH/1RDH/2RDH
+   + header CRC + uImage magic) -> load -> jump. ZERO network calls.**
+
+The reset-hold MRD restore (3 blinks, decoded earlier) restores
+manufacturer data — not the slot sequences (where the brick lives) and
+not the boot path's network behavior. It cannot recover this state.
+
+CONCLUSION (final, from the complete call graph): without a byte on the
+serial wire, the bootloader makes exactly zero network calls between
+power-on and the kernel jump. Serial is the only door.
