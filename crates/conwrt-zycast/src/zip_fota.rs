@@ -8,11 +8,11 @@
 //!
 //! * `oemapp.ubi`, `sdxlemur-sysfs.ubi`, `NON-HLOS.ubi`, `multifota.bin` —
 //!   the partition images,
-//! * `fotaconfig.xml` — the manifest; the tooling reads `<partition>`
-//!   elements that hold an `<image>` name and a `<newmd5>`, and rewrites
-//!   each `<newmd5>` over the member it names. The root element, the
-//!   number of entries and their order are not shown by it. What the
-//!   receiver does with the list is not published,
+//! * `fotaconfig.xml` — the manifest. It is the vendor's file: the tooling
+//!   keeps it and rewrites the `<newmd5>` of each `<partition>` element
+//!   whose `<image>` names a member. The root element, the number of
+//!   entries and their order are the vendor file's, which the tooling
+//!   does not show. What the receiver does with the list is not published,
 //! * `sdxlemur-boot.img` — the boot image, itself carrying an **HDR1**
 //!   header ([`conwrt_protocols::zyhdr1`]); the tooling keeps the OEM
 //!   header and rewrites only its two CRC-32s.
@@ -23,12 +23,14 @@
 //! CRC-32s. A stored member, the manifest included, whose CRC-32 fails
 //! refuses the whole container. Deflated members are validated
 //! structurally — the archive's layout, which is checked for every
-//! member alike: one disk, each name held once, each local header where
-//! its directory entry says, its own, and agreeing with it on CRC-32 and
-//! sizes, each data span complete and not empty, none running into
-//! another member or the central directory — with the deep checks
-//! explicitly skipped. The tooling deflates, so an image it builds takes
-//! the structural path: for it, no member's bytes are verified here.
+//! member alike: one disk, each name held once, no extra field, comment
+//! or set flag on an entry, each local header where its directory entry
+//! says, its own, and agreeing with it on CRC-32 and sizes, each data
+//! span complete and not empty, and every byte of the file inside a
+//! member, the central directory or the end record, in that order — with
+//! the deep checks explicitly skipped. The tooling deflates, so an image
+//! it builds takes the structural path: for it, no member's bytes are
+//! verified here.
 //!
 //! A buffer only counts as this container when it holds exactly the
 //! tooling's six members, each stored or deflated: an archive that lacks
@@ -45,23 +47,24 @@
 //! against synthetic images built to exactly that recipe. The record is
 //! `docs/zycast/issues/007-nr7302-zip-fota-hdr1.md`.
 //!
-//! One limit is known and pinned by the tests of this module and of
-//! [`crate::safety`], and two former limits are closed:
+//! Three limits were pinned by the tests of this module and of
+//! [`crate::safety`]; all three are closed:
 //!
-//! 1. The end-of-central-directory scan takes the last signature in the
-//!    search window, as Python's `zipfile` does. An archive comment that
-//!    contains the signature is therefore misread, and such an archive is
-//!    refused as a broken ZIP rather than parsed.
+//! 1. (closed) The end-of-central-directory scan takes the last signature
+//!    in the search window, as Python's `zipfile` does, so an archive
+//!    comment holding the signature was misread. An archive with a
+//!    comment is now refused outright — the tooling writes none — so no
+//!    second signature can follow the real record.
 //! 2. (closed) A stored manifest whose ZIP CRC does not verify is refused
 //!    like any other stored member. It used to be reported like a deflated
 //!    one: not deep-checked, which let a damaged manifest pass as an
 //!    unread one.
 //! 3. (closed, #1307) A manifest that names members missing from the
 //!    archive is reported with their names, and the `image-header` gate
-//!    fails the image: the tooling writes the manifest from the same
-//!    partition list it zips, so a name without a member is never an
-//!    image it built, and what the receiver does with one is not known.
-//!    A manifest that names no image at all fails it for the same reason.
+//!    fails the image: the tooling's own validator reports a listed image
+//!    that is not in the archive as an error, and what the receiver does
+//!    with a name that has no data is not known. A manifest that names no
+//!    image at all fails it for the same reason.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -326,8 +329,9 @@ fn central_directory_offset(data: &[u8]) -> Option<usize> {
 /// compressed size later. `Err(LAYOUT_UNSOUND)` when the header at `lho`
 /// is not this member's — no local signature there, or method or name
 /// differ — or the span does not end inside the archive;
-/// `Err(HEADER_DISAGREES)` when its CRC-32 or sizes differ from its
-/// directory entry's.
+/// `Err(FLAGS_SET)` or `Err(ENTRY_HAS_EXTRA)` when it carries a set flag
+/// or an extra field; `Err(HEADER_DISAGREES)` when its CRC-32 or sizes
+/// differ from its directory entry's.
 fn member_span(
     data: &[u8],
     m: &ZipMember,
@@ -339,8 +343,14 @@ fn member_span(
     if lh[..4] != LOCAL_MAGIC || le16(lh, 8) != m.method {
         return Err(LAYOUT_UNSOUND);
     }
+    if le16(lh, 6) != 0 {
+        return Err(FLAGS_SET);
+    }
     let name_len = le16(lh, 26) as usize;
     let extra_len = le16(lh, 28) as usize;
+    if extra_len != 0 {
+        return Err(ENTRY_HAS_EXTRA);
+    }
     let start = lho
         .checked_add(30)
         .and_then(|x| x.checked_add(name_len))
@@ -401,13 +411,46 @@ const MULTI_DISK: &str = "the archive spans disks, or its entry counts disagree"
 /// A member with no bytes. Every member of the tooling's image is a
 /// partition image or the manifest; none of them is empty.
 const EMPTY_MEMBER: &str = "a member is empty";
+/// Bytes that belong to no member, to the directory and to the end
+/// record: before the first member, between two, before the directory,
+/// between the directory and the end record, or after it. The tooling's
+/// `zipfile` writes each record right after the last. Anything else is
+/// a second archive in the same file or bytes hidden in a gap, and two
+/// readers could take different members from it.
+const UNACCOUNTED_BYTES: &str =
+    "the archive holds bytes outside its members, its central directory and its end record";
+/// The archive carries a comment. The tooling writes none, and a comment
+/// is where a second end record hides.
+const ARCHIVE_COMMENT: &str = "the archive carries a comment";
+/// A member's entry carries an extra field or a comment. The tooling
+/// writes neither, and other readers take a second name, or another
+/// size, from an extra field.
+const ENTRY_HAS_EXTRA: &str = "a member's entry carries an extra field or a comment";
+/// A member's general-purpose flags are set. The tooling writes none for
+/// these names: a set flag says the member is encrypted, or that its
+/// sizes follow the data and the header's are zero.
+const FLAGS_SET: &str = "a member's general-purpose flags are not all zero";
+/// The end record's size for the central directory is not the length of
+/// its entries. A reader that takes that many bytes for the directory
+/// reads past it, or stops short of it.
+const DIRECTORY_SIZE_DISAGREES: &str = "the end record's directory size disagrees with its entries";
 const BAD_ENTRY: &str = "bad central-directory entry";
 
 /// Parse the central directory of a ZIP: members plus each member's
-/// local-header offset.
+/// local-header offset. The end record is the last thing in the file
+/// and names a comment of length zero, the directory ends where the end
+/// record begins, and no entry carries an extra field, a comment, a set
+/// flag or another disk: all as the tooling writes it.
 fn parse_directory(data: &[u8]) -> Result<Directory, ZipFotaError> {
     let eocd = eocd_at(data).ok_or(ZipFotaError::BadZip("no end-of-central-directory"))?;
+    if le16(data, eocd + 20) != 0 {
+        return Err(ZipFotaError::BadZip(ARCHIVE_COMMENT));
+    }
+    if eocd + 22 != data.len() {
+        return Err(ZipFotaError::BadZip(UNACCOUNTED_BYTES));
+    }
     let entries = le16(data, eocd + 10) as usize;
+    let cd_size = le32(data, eocd + 12) as usize;
     let cd_offset = le32(data, eocd + 16) as usize;
     let mut out = Vec::with_capacity(entries.min(1024));
     let mut p = cd_offset;
@@ -416,9 +459,18 @@ fn parse_directory(data: &[u8]) -> Result<Directory, ZipFotaError> {
             .get(p..p.checked_add(46).ok_or(ZipFotaError::BadZip(BAD_ENTRY))?)
             .filter(|e| e[..4] == CD_MAGIC)
             .ok_or(ZipFotaError::BadZip(BAD_ENTRY))?;
+        if le16(e, 34) != 0 {
+            return Err(ZipFotaError::BadZip(MULTI_DISK));
+        }
+        if le16(e, 8) != 0 {
+            return Err(ZipFotaError::BadZip(FLAGS_SET));
+        }
         let name_len = le16(e, 28) as usize;
         let extra_len = le16(e, 30) as usize;
         let comment_len = le16(e, 32) as usize;
+        if extra_len != 0 || comment_len != 0 {
+            return Err(ZipFotaError::BadZip(ENTRY_HAS_EXTRA));
+        }
         let at_name = p.checked_add(46).ok_or(ZipFotaError::BadZip(BAD_ENTRY))?;
         let raw_name = data
             .get(
@@ -453,6 +505,14 @@ fn parse_directory(data: &[u8]) -> Result<Directory, ZipFotaError> {
     {
         return Err(ZipFotaError::BadZip(MULTI_DISK));
     }
+    // The directory ends where the end record begins: no ZIP64 record and
+    // nothing else in between. Its size is the length of its entries.
+    if p != eocd {
+        return Err(ZipFotaError::BadZip(UNACCOUNTED_BYTES));
+    }
+    if cd_size != p - cd_offset {
+        return Err(ZipFotaError::BadZip(DIRECTORY_SIZE_DISAGREES));
+    }
     Ok(out)
 }
 
@@ -469,11 +529,12 @@ fn stored_bytes_verified<'a>(data: &'a [u8], m: &ZipMember, lho: usize) -> Optio
 
 /// The archive's layout must be sound for every member, deflated ones
 /// included: each name held once, each local header where its directory
-/// entry says and its own, each data span complete, and no span running
-/// into the next member or the central directory. A damaged offset or
-/// size, a copy that lost bytes, or an archive with a member appended
-/// twice is a broken container — not one that merely cannot be
-/// deep-checked.
+/// entry says and its own, each data span complete, no span running into
+/// the next member or the central directory, and every byte of the file
+/// inside a member, the directory or the end record. A damaged offset or
+/// size, a copy that lost bytes, an archive with a member appended twice,
+/// or one written after other bytes is a broken container — not one that
+/// merely cannot be deep-checked.
 fn check_layout(data: &[u8], dir: &Directory) -> Result<(), ZipFotaError> {
     let mut names: Vec<&str> = dir.iter().map(|(m, _)| m.name.as_str()).collect();
     names.sort_unstable();
@@ -489,13 +550,22 @@ fn check_layout(data: &[u8], dir: &Directory) -> Result<(), ZipFotaError> {
         spans.push((*lho, span.end));
     }
     spans.sort_unstable();
+    let cd = central_directory_offset(data);
     let overlaps = spans.windows(2).any(|w| w[0].1 > w[1].0)
-        || spans
-            .last()
-            .zip(central_directory_offset(data))
-            .is_some_and(|((_, end), cd)| *end > cd);
+        || spans.last().zip(cd).is_some_and(|((_, end), cd)| *end > cd);
     if overlaps {
         return Err(ZipFotaError::BadZip(LAYOUT_OVERLAP));
+    }
+    // Every byte before the directory belongs to a member, the first one
+    // to the first byte, each one where the last ends and the last where
+    // the directory begins. An archive written after other bytes (a junk
+    // archive in front of the real one), or holding bytes between two
+    // members, is not one the tooling builds.
+    let contiguous = spans.first().is_some_and(|s| s.0 == 0)
+        && spans.windows(2).all(|w| w[0].1 == w[1].0)
+        && spans.last().zip(cd).is_some_and(|(last, cd)| last.1 == cd);
+    if !contiguous {
+        return Err(ZipFotaError::BadZip(UNACCOUNTED_BYTES));
     }
     Ok(())
 }
@@ -1381,32 +1451,197 @@ mod tests {
         );
     }
 
-    // PINNED, not endorsed — module limit 1. The end-of-central-directory
-    // scan takes the last signature in its window, as Python's `zipfile`
-    // does (it documents the assumption that the comment holds none). An
-    // archive whose comment carries the signature is refused as a broken
-    // ZIP: fail-closed for an accidental comment, and a crafted comment
-    // is not modelled.
+    /// The archive with `bytes` appended as its comment, its length in
+    /// the end record.
+    fn with_archive_comment(mut data: Vec<u8>, bytes: &[u8]) -> Vec<u8> {
+        let eocd = data.len() - 22;
+        data.extend_from_slice(bytes);
+        let len = bytes.len() as u16;
+        data[eocd + 20..eocd + 22].copy_from_slice(&len.to_le_bytes());
+        data
+    }
+
+    // An archive with a comment is refused, whatever the comment holds:
+    // the tooling writes none. Until it was, a comment carrying the
+    // end-of-central-directory signature was misread by the scan (it
+    // takes the last signature in the window, as Python's `zipfile`
+    // does), and a comment holding anything else passed.
     #[test]
-    fn an_archive_comment_holding_the_eocd_signature_is_refused() {
+    fn an_archive_with_a_comment_is_refused_whatever_it_holds() {
+        let plain = synthetic(nr7302("v"), 16);
+        let mut signature = EOCD_MAGIC.to_vec();
+        signature.extend_from_slice(&[b'x'; 40]);
+        signature[10..12].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        for comment in [&b"a vendor build note"[..], signature.as_slice()] {
+            let with = with_archive_comment(plain.clone(), comment);
+            assert_eq!(
+                parse(&with),
+                Err(ZipFotaError::BadZip(ARCHIVE_COMMENT)),
+                "{comment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_after_the_end_record_are_refused() {
+        let mut data = synthetic(nr7302("v"), 16);
+        data.push(0);
+        assert_eq!(parse(&data), Err(ZipFotaError::BadZip(UNACCOUNTED_BYTES)));
+    }
+
+    /// `data` with `gap` inserted at `at`, and every offset the archive
+    /// records moved past it: the same records, `gap.len()` bytes later.
+    fn with_gap(data: &[u8], at: usize, gap: &[u8]) -> Vec<u8> {
+        let mut out = data[..at].to_vec();
+        out.extend_from_slice(gap);
+        out.extend_from_slice(&data[at..]);
+        let by = gap.len() as u32;
+        let eocd = out.len() - 22;
+        let cd = le32(&out, eocd + 16) as usize;
+        let cd = if cd >= at {
+            out[eocd + 16..eocd + 20].copy_from_slice(&(cd as u32 + by).to_le_bytes());
+            cd + gap.len()
+        } else {
+            cd
+        };
+        let mut p = cd;
+        while p + 46 <= eocd && out[p..p + 4] == CD_MAGIC {
+            let lho = le32(&out, p + 42);
+            if lho as usize >= at {
+                out[p + 42..p + 46].copy_from_slice(&(lho + by).to_le_bytes());
+            }
+            p += 46 + le16(&out, p + 28) as usize;
+        }
+        out
+    }
+
+    // Every byte of the file belongs to a member, the directory or the
+    // end record, in that order. Until this held, an archive written after
+    // other bytes — a junk archive in front of the real one — was read by
+    // its directory and passed, while a reader taking the file from its
+    // first local header read the junk; and bytes between two members
+    // were sent with no entry naming them.
+    #[test]
+    fn bytes_outside_the_members_the_directory_and_the_end_record_are_refused() {
+        let data = synthetic(nr7302("v"), 16);
+        let eocd = data.len() - 22;
+        let cd = le32(&data, eocd + 16) as usize;
+        let boot = directory_entry(&data, BOOT_IMAGE_MEMBER);
+        let boot_lho = le32(&data, boot + 42) as usize;
+        // a prefix has to start like an archive to reach the layout check
+        let gap = b"PK\x03\x04hidden bytes";
+        for at in [0, boot_lho, cd, eocd] {
+            let with = with_gap(&data, at, gap);
+            assert_eq!(
+                parse(&with),
+                Err(ZipFotaError::BadZip(UNACCOUNTED_BYTES)),
+                "bytes inserted at {at}"
+            );
+            // the control: the same relocation with nothing inserted
+            assert!(
+                parse(&with_gap(&data, at, b"")).is_ok(),
+                "relocation at {at}"
+            );
+        }
+    }
+
+    // No entry carries an extra field or a comment, in the directory or
+    // in the local header. The tooling writes none, and a reader that
+    // honours an extra field takes a second name, or another size, from
+    // it.
+    #[test]
+    fn an_entry_with_an_extra_field_or_a_comment_is_refused() {
+        let data = synthetic(nr7302("v"), 16);
+        let entry = directory_entry(&data, "oemapp.ubi");
+        let name_len = le16(&data, entry + 28) as usize;
+        // a ZIP64 extra field with nothing in it
+        let extra = [0x01u8, 0x00, 0x04, 0x00, 0, 0, 0, 0];
+
+        let mut with = with_gap(&data, entry + 46 + name_len, &extra);
+        let e = directory_entry(&with, "oemapp.ubi");
+        with[e + 30..e + 32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+        assert_eq!(parse(&with), Err(ZipFotaError::BadZip(ENTRY_HAS_EXTRA)));
+
+        let mut with = with_gap(&data, entry + 46 + name_len, b"note");
+        let e = directory_entry(&with, "oemapp.ubi");
+        with[e + 32..e + 34].copy_from_slice(&4u16.to_le_bytes());
+        assert_eq!(parse(&with), Err(ZipFotaError::BadZip(ENTRY_HAS_EXTRA)));
+
+        // the local header, its member's data after the extra field
+        let lho = le32(&data, entry + 42) as usize;
+        let local_name = le16(&data, lho + 26) as usize;
+        let mut with = with_gap(&data, lho + 30 + local_name, &extra);
+        with[lho + 28..lho + 30].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+        assert_eq!(parse(&with), Err(ZipFotaError::BadZip(ENTRY_HAS_EXTRA)));
+    }
+
+    // No entry has a general-purpose flag set, in either header. The
+    // tooling writes none for these names: a set flag says the member is
+    // encrypted, or that its sizes follow its data and the header's are
+    // zero.
+    #[test]
+    fn a_set_general_purpose_flag_is_refused() {
+        let data = synthetic(nr7302("v"), 16);
+        let entry = directory_entry(&data, "oemapp.ubi");
+        let lho = le32(&data, entry + 42) as usize;
+        for flag in [1u16, 8, 0x0800] {
+            let mut with = data.clone();
+            with[entry + 8..entry + 10].copy_from_slice(&flag.to_le_bytes());
+            assert_eq!(
+                parse(&with),
+                Err(ZipFotaError::BadZip(FLAGS_SET)),
+                "directory flag {flag:#06x}"
+            );
+            let mut with = data.clone();
+            with[lho + 6..lho + 8].copy_from_slice(&flag.to_le_bytes());
+            assert_eq!(
+                parse(&with),
+                Err(ZipFotaError::BadZip(FLAGS_SET)),
+                "local flag {flag:#06x}"
+            );
+        }
+    }
+
+    // An entry that starts on another disk. The tooling's `zipfile`
+    // refuses to read such an archive, and writes none.
+    #[test]
+    fn an_entry_on_another_disk_is_refused() {
+        let mut data = synthetic(nr7302("v"), 16);
+        let entry = directory_entry(&data, "multifota.bin");
+        data[entry + 34..entry + 36].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(parse(&data), Err(ZipFotaError::BadZip(MULTI_DISK)));
+    }
+
+    // The end record says how long the directory is. Python's `zipfile`
+    // reads that many bytes for it, so a wrong length is a broken archive
+    // there, and is one here.
+    #[test]
+    fn an_end_record_whose_directory_size_disagrees_is_refused() {
         let mut data = synthetic(nr7302("v"), 16);
         let eocd = data.len() - 22;
-        let mut comment = EOCD_MAGIC.to_vec();
-        comment.extend_from_slice(&[b'x'; 40]);
-        comment[10..12].copy_from_slice(&0xFFFFu16.to_le_bytes());
-        let comment_len = comment.len() as u16;
-        data.extend_from_slice(&comment);
-        data[eocd + 20..eocd + 22].copy_from_slice(&comment_len.to_le_bytes());
+        for byte in [12, 15] {
+            let mut with = data.clone();
+            with[eocd + byte] ^= 0x01;
+            assert_eq!(
+                parse(&with),
+                Err(ZipFotaError::BadZip(DIRECTORY_SIZE_DISAGREES)),
+                "byte {byte} of the size"
+            );
+        }
+        let size = le32(&data, eocd + 12);
+        data[eocd + 12..eocd + 16].copy_from_slice(&(size + 1).to_le_bytes());
         assert_eq!(
             parse(&data),
-            Err(ZipFotaError::BadZip("bad central-directory entry"))
+            Err(ZipFotaError::BadZip(DIRECTORY_SIZE_DISAGREES)),
+            "one byte longer"
         );
     }
 
-    /// The positive control of the test above: the writer emits no
-    /// comment, so an archive of this recipe alone never trips the scan.
+    /// The positive control of the tests above: the recipe's archive has
+    /// no comment, no extra field and no flag, and every byte of it
+    /// accounted for.
     #[test]
-    fn the_writer_emits_no_comment() {
+    fn the_recipe_writes_no_comment_extra_field_or_flag() {
         let data = synthetic(nr7302("v"), 16);
         assert_eq!(le16(&data, data.len() - 2), 0);
         let f = parse(&data).expect("container");
