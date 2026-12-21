@@ -335,12 +335,28 @@
       dev="$(ubus call network.interface.$sel status 2>/dev/null | jsonfilter -e '@.l3_device')"
       /usr/bin/nr7101-failover --status | grep -q '^mode=net$' || {
         echo "restored but mode is not net"; /usr/bin/nr7101-failover --status; exit 1; }
-      # The probe must leave by the restored leg, not merely succeed. Reading the
-      # route the kernel would use is the difference between "internet works" and
-      # "internet works through this door"; the latter is what failover claims.
-      ip route get {{ nr7101_failover_probe_target }} oif "$dev" 2>/dev/null \
-        | grep -q "dev $dev " || {
-        echo "restored leg does not own the egress for the probe target"; exit 1; }
+      # The probe must leave by the restored leg, not merely succeed. The
+      # evidence is the SAME one the daemon uses — the leg's own pbr table —
+      # because `ip route get <t> oif <dev>` CONSTRAINS the lookup to <dev> and
+      # therefore answers yes for a device with no default path at all
+      # (measured 2026-12-21 on a NIC whose only route was 192.168.98.0/24 and
+      # which had zero defaults). A gate built on that form cannot go red.
+      tbl="$(ip route show table "pbr_$sel" 2>/dev/null)"
+      if [ -n "$tbl" ]; then
+        printf '%s\n' "$tbl" | awk -v d="$dev" '
+          $1 == "default" {
+            for (i = 2; i < NF; i++)
+              if ($i == "dev" && $(i + 1) == d) ok = 1
+          }
+          END { exit ok ? 0 : 1 }' || {
+          echo "restored leg does not own the egress for the probe target (pbr_$sel has no default out of $dev)"; exit 1; }
+      else
+        # No pbr table yet: the unforced lookup is the only honest answer, and
+        # it is a real one — it can name a device that is not this one.
+        ip route get {{ nr7101_failover_probe_target }} 2>/dev/null \
+          | grep -q "dev $dev " || {
+          echo "restored leg does not own the egress for the probe target"; exit 1; }
+      fi
       ping -c 3 -W 2 -I "$dev" {{ nr7101_failover_probe_target }} >/dev/null 2>&1 || {
         echo "no-internet-through-$dev after restore"; exit 1; }
       echo "internet-restored-via=$dev (egress=own)"

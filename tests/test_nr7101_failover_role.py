@@ -505,7 +505,13 @@ def test_verification_reads_the_live_ruleset_not_the_play_result():
     body = read(TASKS)
     assert "nft list ruleset" in body
     assert "pbr_prerouting" in body or "pbr_mark" in body
-    assert "pgrep -f nr7101-failover" in body
+    # The exact-name form, not `pgrep -f nr7101-failover`: the raw body runs as
+    # `/bin/sh -c '<body>'` and matched its own command line, so the gate said
+    # running with no daemon present (measured 2026-12-21).
+    assert "pgrep -x nr7101-failover" in body
+    assert "pgrep -f nr7101-failover" not in "\n".join(
+        l for l in body.splitlines() if not l.strip().startswith("#")
+    )
 
 
 def test_verify_gate_requires_two_legs_that_prove_an_own_path():
@@ -770,10 +776,32 @@ def test_verify_gate_accepts_a_link_level_move_but_rejects_an_unknown_level():
 
 
 def test_restore_gate_proves_the_egress_belongs_to_the_restored_leg():
+    """Ownership evidence, from the same lookup the daemon uses.
+
+    The old gate used `ip route get <t> oif "$dev"`, which CONSTRAINS the
+    lookup to `$dev` and therefore agrees with itself for a device with no
+    default path at all (measured 2026-12-21: a NIC whose only route was
+    192.168.98.0/24 and which had zero defaults answered `dev <nic>`). That
+    assertion could not go red, so it is replaced by the stronger one: the
+    restored leg's OWN pbr table must carry a default out of its device.
+    """
     body = read(VERIFY)
     tail = body.split("Assert the restored leg carries internet again", 1)[1]
-    assert 'ip route get' in tail
-    assert 'oif "$dev"' in tail
+    assert 'ip route show table "pbr_$sel"' in tail, (
+        "the restore gate must read the leg's own table, the one a marked pbr "
+        "packet looks up"
+    )
+    assert '$1 == "default"' in tail, (
+        "only a real default counts; the fail-closed backstop "
+        "(`unreachable default …`) is not a path out of the device"
+    )
+    assert "if ($i == \"dev\" && $(i + 1) == d)" in tail, (
+        "the default must name the restored leg's device"
+    )
+    assert 'oif "$dev"' not in tail, (
+        "`ip route get <t> oif <dev>` constrains the lookup to the very device "
+        "it is testing, so it is true for a leg with no default route"
+    )
 
 
 # --- the empty-table leak (measured 2026-12-11) ---------------------------
@@ -936,6 +964,102 @@ def test_role_asserts_the_daemon_will_come_back_after_a_reboot():
     )
 
 
+# --- the "daemon is running" gate that cannot go red ------------------------
+#
+# Measured on a host with no nr7101-failover process at all: the converge's
+# state read printed `running`. Two independent reasons, both structural:
+#
+#   1. an Ansible `raw` body runs as `/bin/sh -c '<body>'`, so the body's own
+#      command line CONTAINS the text `nr7101-failover` and a `pgrep -f`
+#      substring match finds its own parent shell;
+#   2. `'running' in failover_state.stdout` is satisfied by the verdict string
+#      `not-running` itself.
+#
+# So a dead daemon reported green, the restart task behind the gate was never
+# reached, and the unit sat with converged pbr config and no selector.
+
+
+def _state_read_task() -> str:
+    """The node-side state read body, straight out of the role."""
+    import yaml
+
+    for task in yaml.safe_load(TASKS.read_text()):
+        if "Read the node-side state" in (task.get("name") or ""):
+            return task["ansible.builtin.raw"]
+    raise AssertionError("the node-side state read is missing from main.yml")
+
+
+def _code_lines(text: str) -> str:
+    """The body with shell comment lines removed.
+
+    The absence assertions below are about EXECUTED code. The role's comments
+    name the old form on purpose (they record why it cannot be used), so a raw
+    substring search over the whole file would fail on its own explanation.
+    """
+    return "\n".join(
+        line for line in text.splitlines() if not line.strip().startswith("#")
+    )
+
+
+def test_the_running_gate_matches_the_executable_name_exactly():
+    """`pgrep -f` matches this task's own shell; a substring verdict is a lie.
+
+    Textual half: the exact-name form must be the one used, the unforced
+    substring form gone from the role, and the assertion anchored so
+    `not-running` cannot satisfy it.
+    """
+    body = read(TASKS)
+    code = _code_lines(body)
+    task = _state_read_task()
+    assert "pgrep -x nr7101-failover" in task, (
+        "the running gate still matches a command line, not the executable: "
+        "the raw body is its own match. Got:\n" + task
+    )
+    assert "pgrep -f nr7101-failover" not in _code_lines(task), (
+        "`pgrep -f nr7101-failover` matches the /bin/sh -c '<body>' wrapper of "
+        "the task that runs it, so the gate says running with nothing running"
+    )
+    assert "pgrep -f '/usr/bin/nr7101-failover --loop'" not in code, (
+        "the restart decision has the same self-match: it can only ever see "
+        "itself and therefore never restarts a dead daemon"
+    )
+    assert "'running' in failover_state.stdout" not in code, (
+        "`'running' in stdout` is true for the verdict `not-running`"
+    )
+    assert "search('(?m)^daemon=running\\r?$')" in body, (
+        "the verdict must be compared whole, anchored, so `not-running` and a "
+        "stray CR cannot satisfy it"
+    )
+
+
+def test_the_running_gate_reports_not_running_on_a_host_with_no_daemon(tmp_path):
+    """Behavioural half: run the REAL body under /bin/sh -c on this host.
+
+    No nr7101-failover process exists here (the test asserts that first, so it
+    cannot pass by accident on a host that happens to run one), and the verdict
+    must not be `running`.
+    """
+    assert subprocess.run(["pgrep", "-x", "nr7101-failover"],
+                          capture_output=True).returncode != 0, (
+        "this host is running an nr7101-failover process; the behavioural test "
+        "cannot distinguish the defect"
+    )
+    res = subprocess.run(["sh", "-c", _state_read_task()], cwd=tmp_path,
+                         capture_output=True, text=True, timeout=120)
+
+    verdict = [l for l in res.stdout.splitlines() if l.startswith("daemon=")]
+    assert verdict, (
+        "the state read must print an explicit daemon=<verdict> line; got:\n"
+        + res.stdout
+    )
+    assert verdict[-1] != "daemon=running", (
+        "the running gate said `running` on a host with no daemon: the task's "
+        "own `/bin/sh -c` command line matched its own pgrep. Got:\n"
+        + res.stdout
+    )
+    assert verdict[-1] == "daemon=not-running", res.stdout
+
+
 # --- restoring the radio is not restoring the uplink ------------------------
 #
 # `network.wireless up` recreates the vif; the logical interface that owns the
@@ -1085,20 +1209,30 @@ esac
 """
 
 # The measured shape: our policy, a foreign policy on the metered leg, a foreign
-# include, and pbr.config as the role leaves it.
-FOREIGN_PBR = """\
+# include, and pbr.config as the role leaves it. The config is a CONVERGED
+# unit's — every option the role writes is present and at its target value — so
+# a test that seeds it and expects `written` is asserting about a real change
+# and not about a fixture that was never converged.
+CONVERGED_PBR_CONFIG = """\
 pbr.config=pbr
 pbr.config.enabled=1
 pbr.config.strict_enforcement=1
 pbr.config.resolver_set=none
 pbr.config.fw_mask=00ff0000
+pbr.config.nft_rule_counter=1
+pbr.config.ipv6_enabled=0
+pbr.config.verbosity=2
 pbr.config.uplink_interface=wwan
+pbr.config.lan_device=br-lan
 pbr.config.supported_interface=wwan
 pbr.nr7101_lan=policy
 pbr.nr7101_lan.name=NR7101 LAN failover
 pbr.nr7101_lan.interface=wwan
 pbr.nr7101_lan.src_addr=@br-lan
 pbr.nr7101_lan.enabled=1
+"""
+
+FOREIGN_PBR = CONVERGED_PBR_CONFIG + """\
 pbr.pbrprobe=policy
 pbr.pbrprobe.name=pbrprobe
 pbr.pbrprobe.interface=wwan0
@@ -1254,10 +1388,7 @@ def test_a_foreign_section_makes_a_converged_unit_change(tmp_path):
 
 
 def test_a_clean_unit_reports_unchanged_and_commits_nothing(tmp_path):
-    clean = "\n".join(
-        line for line in FOREIGN_PBR.splitlines()
-        if not line.startswith(("pbr.pbrprobe", "pbr.inc1"))
-    ) + "\n"
+    clean = CONVERGED_PBR_CONFIG
     h = _pbr_world(tmp_path, config=clean, state="active=wwan\nmode=net\n")
 
     res = _run_policy_task(h)
@@ -1267,6 +1398,109 @@ def test_a_clean_unit_reports_unchanged_and_commits_nothing(tmp_path):
     assert not (h["stub"] / "uci.commits").exists()
     assert not (h["stub"] / "uci.deleted").exists()
     assert h["state"].read_text() == "active=wwan\nmode=net\n"
+
+
+# --- conwrt#1234: converge reported `unchanged` over owned options that drifted
+#
+# The `want`/`have` string compared 9 fields while the task body unconditionally
+# wrote MORE than that: fw_mask, nft_rule_counter, ipv6_enabled=0, verbosity and
+# lan_device. Measured on a unit whose pbr.config already matched on the 9
+# compared fields but carried ipv6_enabled=1: the task printed `unchanged`, and
+# because the pbr reload is keyed on `failover_pbr.changed`, nothing rebuilt the
+# ruleset either. The drift survived every converge AND the evidence gate that
+# was supposed to catch it.
+#
+# The rule is now total: every option this role OWNS is in the comparison, so
+# the task's own early exit can never disagree with its own write.
+
+
+def _owned_pbr_config_options() -> set[str]:
+    """Every pbr.config key the task body actually writes.
+
+    Both writers count: `uci set pbr.config.<k>=...` and
+    `uci add_list pbr.config.<k>=...` (supported_interface is a list).
+    """
+    body = _render_policy_task()["ansible.builtin.raw"]
+    return set(re.findall(
+        r"uci (?:set|add_list) pbr\.config\.([a-z0-9_]+)=", body))
+
+
+def _compared_pbr_config_options() -> set[str]:
+    """Every pbr.config key the task's `want`/`have` comparison reads."""
+    body = _render_policy_task()["ansible.builtin.raw"]
+    have = [l for l in body.splitlines() if l.strip().startswith("have=")][0]
+    return set(re.findall(r"uci -q get pbr\.config\.([a-z0-9_]+)", have))
+
+
+def test_every_owned_pbr_option_is_in_the_comparison():
+    """The early exit and the write must cover the SAME set.
+
+    A field in one set and not the other is either a drift converge cannot see
+    (write-only) or a comparison that can never be satisfied (read-only).
+    """
+    owned = _owned_pbr_config_options()
+    compared = _compared_pbr_config_options()
+    assert owned, "the task no longer writes any pbr.config option"
+    assert owned - compared == set(), (
+        "these pbr.config options are WRITTEN but never COMPARED, so a unit "
+        f"that differs only in them reports `unchanged` and never reloads pbr: "
+        f"{sorted(owned - compared)}"
+    )
+    assert compared - owned == set(), (
+        "these pbr.config options are compared but never written, so `want` "
+        f"can never equal `have`: {sorted(compared - owned)}"
+    )
+
+
+@pytest.mark.parametrize(
+    "key, drifted, target",
+    [
+        # The four options the body wrote while the comparison never read them.
+        # fw_mask is deliberately NOT here: it was already one of the 9 compared
+        # fields, so a drift there never shipped the defect this pins.
+        ("ipv6_enabled", "1", "0"),
+        ("nft_rule_counter", "0", "1"),
+        ("verbosity", "0", "2"),
+        ("lan_device", "br-guest", "br-lan"),
+    ],
+)
+def test_drift_in_an_owned_option_is_written_not_reported_unchanged(
+        tmp_path, key, drifted, target):
+    """The measured defect, one owned option at a time.
+
+    Every other field matches; only `key` differs from what the role owns. The
+    task must WRITE (and therefore report changed), so the pbr reload behind it
+    runs and the live ruleset is rebuilt from the corrected config.
+    """
+    config = re.sub(
+        rf"(?m)^pbr\.config\.{key}=.*$", f"pbr.config.{key}={drifted}",
+        CONVERGED_PBR_CONFIG,
+    )
+    assert f"pbr.config.{key}={drifted}" in config, (
+        f"the fixture does not carry pbr.config.{key}; the test would prove "
+        "nothing"
+    )
+    h = _pbr_world(tmp_path, config=config, state="active=wwan\nmode=net\n")
+
+    res = _run_policy_task(h)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "unchanged" not in res.stdout, (
+        f"pbr.config.{key}={drifted} drifted from {target!r} and the task "
+        "reported unchanged: the pbr reload is keyed on this result, so the "
+        "drift survives the converge. stdout=" + res.stdout
+    )
+    assert "written" in res.stdout, res.stdout
+    assert _pbr_get(h, f"pbr.config.{key}") == target, (
+        f"pbr.config.{key} was not corrected to {target!r}"
+    )
+    import jinja2
+    expr = _render_policy_task()["changed_when"]
+    changed = jinja2.Template("{{ " + expr + " }}").render(
+        failover_pbr={"stdout": res.stdout, "rc": res.returncode})
+    assert changed.strip().lower() == "true", (
+        f"changed_when={expr!r} said {changed!r}; the pbr reload would be skipped"
+    )
 
 
 # --- conwrt#1211, role half: the record must not outlive the policy ----------
