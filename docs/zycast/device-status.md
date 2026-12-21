@@ -157,6 +157,14 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
   set). Its multicast client is not an `HDR2` route: the function that validates
   and writes its downloads wants the older big-endian header, so by static reading
   it rejects the vendor's own package. `docs/zycast/re-findings.md`, section 7.
+- Known (2026-12-21, fingerprint): the bootloader family is
+  `zloader-2.0-multiboot`, a record that matches only when both `ZyXEL zloader`
+  and `Multiboot client version: 2.0` occur. The partition is an `ECNT`
+  container whose two stages are LZMA-alone streams, so
+  `conwrt analyze bootloader` decompresses them and matches there; a plain
+  search of the dump finds neither string. The family names the bootloader
+  that boots the result, not the receiver that writes it: the receiver is the
+  stock daemon above.
 - Known (2026-12-21, static): which image boots. The autoboot action is the
   bootloader's `linux` console command. It boots `Kernel` whenever that image
   passes the check above and moves to `Kernel2` only when it does not. Nothing
@@ -408,7 +416,7 @@ Species-level only: nothing in them identifies a unit.
 | #1270 | the NR5101's receiver: nothing is known; capture the boot log and read the stock daemon | a serial console, listening only |
 | #1271 | would the NR7103's daemon accept a plain image? Design first; the owner decides before any transfer | no hardware until then |
 | #1272 | the Multiboot 1.6 signature check (DX5401-B1, EX5601-T0) | a bootloader dump |
-| #1273 | the offline evidence round: one real dump fingerprinted, ten packages never parsed | a unit for `dd` and `/proc/mtd`, read-only |
+| #1273 | the offline evidence round: two real dumps fingerprinted (the NR7101's, and the NR7102's statically on 2026-12-21 as `zloader-2.0-multiboot`), ten packages never parsed | a unit for `dd` and `/proc/mtd`, read-only; the packages need nothing but the download |
 | #1274 | first transfers: LTE5398-M904, then LTE3301-PLUS and LTE7490-M904 | a bench unit with a serial console |
 
 ## Sources
