@@ -20,8 +20,11 @@
 //! Members stored without compression are validated deeply — their ZIP
 //! CRC-32 and, for the boot image, the full `HDR1` header with both
 //! CRC-32s. A stored partition image whose CRC-32 fails refuses the whole
-//! container. Deflated members are validated structurally (name, sizes,
-//! method) with the deep checks explicitly skipped. The tooling deflates,
+//! container. Deflated members are validated structurally — the archive's
+//! layout, which is checked for every member alike: each local header
+//! where its directory entry says and its own, each data span complete,
+//! none running into another member or the central directory — with the
+//! deep checks explicitly skipped. The tooling deflates,
 //! so a real image takes the structural path: for it, no member's bytes
 //! are verified here.
 //!
@@ -238,40 +241,67 @@ pub fn is_zip(data: &[u8]) -> bool {
     data.len() >= 4 && data[..4] == LOCAL_MAGIC
 }
 
-/// Locate a member's data: read the local file header at `lho` and skip
-/// its name and extra fields. Tooling-produced archives are not streamed,
-/// so the local header is authoritative for the data span.
-fn member_data(data: &[u8], lho: usize) -> Option<&[u8]> {
-    let lh = data.get(lho..lho + 30)?;
-    if lh[..4] != LOCAL_MAGIC {
+/// Locate the end-of-central-directory record: the last signature in the
+/// search window (fixed part is 22 bytes; the trailing comment is at most
+/// 65 535, and never longer than the file).
+fn eocd_at(data: &[u8]) -> Option<usize> {
+    let tail_start = data.len().saturating_sub(22 + 65_535);
+    let mut i = data.len().saturating_sub(22);
+    loop {
+        if data[i..].starts_with(&EOCD_MAGIC) {
+            return Some(i);
+        }
+        if i == tail_start || i == 0 {
+            return None;
+        }
+        i -= 1;
+    }
+}
+
+/// Offset of the first central-directory entry, as the end record names it.
+fn central_directory_offset(data: &[u8]) -> Option<usize> {
+    Some(le32(data, eocd_at(data)? + 16) as usize)
+}
+
+/// A member's data span `[start, end)`: `start` after its local file
+/// header's name and extra fields (the local header is authoritative for
+/// the span: tooling-produced archives are not streamed), `end` its
+/// compressed size later. `None` when the header at `lho` is not this
+/// member's — no local signature there, or method or name differ — or the
+/// span does not end inside the archive.
+fn member_span(data: &[u8], m: &ZipMember, lho: usize) -> Option<std::ops::Range<usize>> {
+    let lh = data.get(lho..lho.checked_add(30)?)?;
+    if lh[..4] != LOCAL_MAGIC || le16(lh, 8) != m.method {
         return None;
     }
     let name_len = le16(lh, 26) as usize;
     let extra_len = le16(lh, 28) as usize;
-    data.get(lho + 30 + name_len + extra_len..)
+    let start = lho
+        .checked_add(30)?
+        .checked_add(name_len)?
+        .checked_add(extra_len)?;
+    let name_at = lho.checked_add(30)?;
+    if data.get(name_at..name_at.checked_add(name_len)?)? != m.name.as_bytes() {
+        return None;
+    }
+    let end = start.checked_add(usize::try_from(m.compressed_size).ok()?)?;
+    (end <= data.len()).then_some(start..end)
 }
 
 type Directory = Vec<(ZipMember, usize)>;
 
+/// A member's local header or data span is not where its directory entry
+/// says (the layout check).
+const LAYOUT_UNSOUND: &str =
+    "a member's local header or data span is not where its directory entry says";
+/// A member's data span runs into another member or the central
+/// directory (the layout check).
+const LAYOUT_OVERLAP: &str = "member data runs into another member or the central directory";
+
 /// Parse the central directory of a ZIP: members plus each member's
 /// local-header offset.
 fn parse_directory(data: &[u8]) -> Result<Directory, ZipFotaError> {
-    // EOCD: scan backwards (fixed part is 22 bytes; the trailing
-    // comment is at most 65 535, and never longer than the file).
-    let tail_start = data.len().saturating_sub(22 + 65_535);
-    let mut eocd = None;
-    let mut i = data.len().saturating_sub(22);
-    loop {
-        if data[i..].starts_with(&EOCD_MAGIC) {
-            eocd = Some(i);
-            break;
-        }
-        if i == tail_start || i == 0 {
-            break;
-        }
-        i -= 1;
-    }
-    let eocd = eocd.ok_or(ZipFotaError::BadZip("no end-of-central-directory"))?;
+    let eocd = eocd_at(data).ok_or(ZipFotaError::BadZip("no end-of-central-directory"))?;
     let entries = le16(data, eocd + 10) as usize;
     let cd_offset = le32(data, eocd + 16) as usize;
     let mut out = Vec::with_capacity(entries.min(1024));
@@ -310,9 +340,32 @@ fn member_bytes_verified<'a>(data: &'a [u8], dir: &Directory, name: &str) -> Opt
     if m.method != 0 {
         return None;
     }
-    let rest = member_data(data, *lho)?;
-    let bytes = &rest[..m.compressed_size.min(rest.len() as u64) as usize];
+    let bytes = data.get(member_span(data, m, *lho)?)?;
     (m.crc32 == zip_crc32(bytes)).then_some(bytes)
+}
+
+/// The archive's layout must be sound for every member, deflated ones
+/// included: each local header where its directory entry says and its
+/// own, each data span complete, and no span running into the next
+/// member or the central directory. A damaged offset or size, or a copy
+/// that lost bytes, is a broken container — not one that merely cannot
+/// be deep-checked.
+fn check_layout(data: &[u8], dir: &Directory) -> Result<(), ZipFotaError> {
+    let mut spans: Vec<(usize, usize)> = Vec::with_capacity(dir.len());
+    for (m, lho) in dir {
+        let span = member_span(data, m, *lho).ok_or(ZipFotaError::BadZip(LAYOUT_UNSOUND))?;
+        spans.push((*lho, span.end));
+    }
+    spans.sort_unstable();
+    let overlaps = spans.windows(2).any(|w| w[0].1 > w[1].0)
+        || spans
+            .last()
+            .zip(central_directory_offset(data))
+            .is_some_and(|((_, end), cd)| *end > cd);
+    if overlaps {
+        return Err(ZipFotaError::BadZip(LAYOUT_OVERLAP));
+    }
+    Ok(())
 }
 
 /// Validate a stored boot image: the header of whichever generation it
@@ -360,13 +413,15 @@ fn boot_status(bytes: &[u8]) -> BootImageStatus {
 }
 
 /// Parse an NR7302 ZIP-FOTA container. `Ok` requires the boot image and
-/// the manifest members, and that every other stored member carries the
-/// bytes its CRC-32 names; the rest is reported, not enforced.
+/// the manifest members, a sound layout for every member and the bytes
+/// of every other stored member matching their CRC-32; the rest is
+/// reported, not enforced.
 pub fn parse(data: &[u8]) -> Result<ZipFota, ZipFotaError> {
     if !is_zip(data) {
         return Err(ZipFotaError::NotZip);
     }
     let dir = parse_directory(data)?;
+    check_layout(data, &dir)?;
 
     let boot = dir
         .iter()
@@ -896,6 +951,87 @@ mod tests {
         }
         // undamaged: the same container parses
         assert!(parse(&synthetic(nr7302("v"), 16)).is_ok());
+    }
+
+    /// Offset of a member's central-directory entry in a writer-produced
+    /// archive (no archive comment, so the end record is the last 22 bytes).
+    fn directory_entry(data: &[u8], name: &str) -> usize {
+        let cd = le32(data, data.len() - 22 + 16) as usize;
+        cd + data[cd..]
+            .windows(name.len())
+            .position(|w| w == name.as_bytes())
+            .expect("name in the central directory")
+            - 46
+    }
+
+    // A deflated member is never deep-checked, but the archive's layout is
+    // checked for every member alike: a local header that is not where its
+    // directory entry says or is not its own, or a data span that is not
+    // complete, makes the container a broken file — never one that is
+    // merely "compressed" and passes on a warning.
+    #[test]
+    fn an_unsound_layout_is_a_broken_archive_even_for_deflated_members() {
+        let sound = synthetic_deflated(nr7302("v"), 64);
+        assert!(matches!(
+            parse(&sound).expect("sound layout").boot_image,
+            BootImageStatus::Compressed
+        ));
+        let boot = |data: &[u8]| directory_entry(data, BOOT_IMAGE_MEMBER);
+
+        // 1. the offset points outside the archive
+        let mut data = sound.clone();
+        let e = boot(&data);
+        let beyond = (data.len() + 4096) as u32;
+        data[e + 42..e + 46].copy_from_slice(&beyond.to_le_bytes());
+        assert_eq!(
+            parse(&data),
+            Err(ZipFotaError::BadZip(LAYOUT_UNSOUND)),
+            "outside the archive"
+        );
+
+        // 2. the offset points at another member's local header: a valid
+        //    signature, but not this member's header
+        let mut data = sound.clone();
+        let other = le32(&data, directory_entry(&data, "oemapp.ubi") + 42);
+        let e = boot(&data);
+        data[e + 42..e + 46].copy_from_slice(&other.to_le_bytes());
+        assert_eq!(
+            parse(&data),
+            Err(ZipFotaError::BadZip(LAYOUT_UNSOUND)),
+            "another member's header"
+        );
+
+        // 3. the compressed size runs past the end of the archive
+        let mut data = sound.clone();
+        let e = boot(&data);
+        data[e + 20..e + 24].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
+        assert_eq!(
+            parse(&data),
+            Err(ZipFotaError::BadZip(LAYOUT_UNSOUND)),
+            "past the end"
+        );
+
+        // 4. the compressed size runs into the next member's header
+        let mut data = sound.clone();
+        let e = boot(&data);
+        let size = le32(&data, e + 20);
+        data[e + 20..e + 24].copy_from_slice(&(size + 64).to_le_bytes());
+        assert_eq!(
+            parse(&data),
+            Err(ZipFotaError::BadZip(LAYOUT_OVERLAP)),
+            "into the next member"
+        );
+
+        // 5. the last member's span runs into the central directory
+        let mut data = sound.clone();
+        let e = directory_entry(&data, MANIFEST_MEMBER);
+        let size = le32(&data, e + 20);
+        data[e + 20..e + 24].copy_from_slice(&(size + 16).to_le_bytes());
+        assert_eq!(
+            parse(&data),
+            Err(ZipFotaError::BadZip(LAYOUT_OVERLAP)),
+            "into the directory"
+        );
     }
 
     // PINNED, not endorsed — module limit 1. The end-of-central-directory

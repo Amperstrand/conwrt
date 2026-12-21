@@ -62,7 +62,8 @@ crates/conwrt-protocols    no_std: zycast packets + checksum
     The ZIP-FOTA generation is the strict case: only the archive passes, a bare
     `HDR1` boot image is refused with no override, and what is verified inside
     depends on how the archive was packed — every stored member's CRC-32 and the
-    boot image down to its `HDR1` CRCs, deflated members as a structural check and a warning
+    boot image down to its `HDR1` CRCs, deflated members only the archive's layout (each
+    local header and data span where the directory says) and a warning
     (the model-id gate then sees no model id in the image). conwrt reads that
     archive and builds none; the field tooling does
     (`docs/zycast/issues/007-nr7302-zip-fota-hdr1.md`).

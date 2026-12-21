@@ -435,8 +435,9 @@ image and an image of another generation are refused by name, because the
 reference tooling sends the archive and nothing is recorded of what the receiver
 does with anything else. The tooling packs the archive's members deflated. A
 deflated `sdxlemur-boot.img` cannot be read without decompressing it, so the gate
-is then a warning and a structural check (the central directory, the six names,
-the manifest), not a verification of the header's CRCs; an archive with stored
+is then a warning and a structural check (the central directory, every member's
+local header and data span, the six names, the manifest), not a verification of
+the header's CRCs; an archive with stored
 members is verified down to both `HDR1` CRCs and passes. The manifest's MD5
 values are not checked by the CLI, and a manifest that names a member the
 archive does not hold does not fail the gate: the line says so in capitals and

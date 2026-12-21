@@ -164,8 +164,11 @@ protocol under no name.
 - `crates/conwrt-protocols/src/zyhdr1.rs`: `Hdr1Header`, `parse`, `patch_crcs`, the header CRC.
 - `crates/conwrt-zycast/src/zip_fota.rs`: a central-directory parser with no decompressor.
   STORED members are deep-verified (ZIP CRC-32 and the nested HDR1 header, both CRC-32s);
-  DEFLATED members get a structural check, and the limitation is carried in the result
-  (`BootImageStatus::{Verified, Corrupt, Compressed}`). A damaged archive is an error
+  DEFLATED members get the archive's layout check only, and the limitation is carried in the
+  result (`BootImageStatus::{Verified, Corrupt, Compressed}`). That layout is checked for
+  every member alike: each local header where its directory entry says and its own, each
+  data span complete, none running into another member or the central directory. A damaged
+  archive is an error
   (`ImageError::ZipFota`), never "raw", and so is a stored partition image whose ZIP
   CRC-32 fails: a container is refused as a whole, not passed with a verified boot image
   in front of the damage.
