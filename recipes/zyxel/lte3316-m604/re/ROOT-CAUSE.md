@@ -67,3 +67,24 @@ silent rejection; checksum mutants are caught.
   receiver stamps on write
 - The post-completion processing detail (the GOT indirection past the
   countdown's state-1 call was not fully resolved)
+
+## The write path (decoded 2026-12-21 during the live retry, file 0x23f00-0x24080)
+
+The receiver's write logic — the last open item:
+
+1. Read BOTH slot RAS headers (0x300000 + 0x3600000)
+2. Compare their imageSequence fields (header +0x124)
+3. Write target = the slot with the LOWER sequence (the inactive one)
+4. The received image's sequence is PATCHED to max+1 at +0x124, and the
+   header CRC at +0x174 is RECOMPUTED by the receiver after the patch
+   (self-consistent: the payload's own seq/crc32_h values are advisory)
+5. printf("Write partition %d imageSequence %d") → the flash write
+
+Also decoded during the retry: the IP layer (frame handler at file
+0x3f78) EXPLICITLY whitelists destination 225.0.0.0 (the 0xE1000000
+compare) — the multicast is accepted by design; requires a valid IP
+header checksum and no fragmentation.
+
+The full chain: multicast accepted → UDP 5631 → receiver (byte-19 type,
+single-fold checksum) → chunk assembly → write to the inactive slot
+with max+1 sequence → boot picks the highest sequence.
