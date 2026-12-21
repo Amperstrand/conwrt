@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -44,6 +46,16 @@ PARAM_VALUES = {
     "lan_ip": "100.64.0.42",
     "root_password": "test-root-pw",
     "hostname": "test-hostname",
+    # radius-nas: the ap-onboarding.txt fields (never a real deployment's
+    # secret) and the AP's Nostr identity. The key values are the bech32
+    # alphabet in order — a stand-in for the wizard's client-side
+    # substitution, not a key.
+    "auth_server": "radius.example.com",
+    "auth_secret": "TESTONLYwizard0123456789abcdef",
+    "acct_server": "radius.example.com",
+    "acct_secret": "TESTONLYwizard0123456789abcdef",
+    "npub": "npub1" + "qpzry9x8gf2tvdw0",
+    "nsec": "nsec1" + "qpzry9x8gf2tvdw0",
 }
 
 # The recipe felix must hardware-verify (#32) — maximal relevance.
@@ -128,9 +140,49 @@ class TestBundleFreshness:
     def test_bundle_has_models_flows_renders(self):
         bundle = _load_bundle()
         assert len(bundle["models"]) >= 20
-        assert {f["name"] for f in bundle["flows"]} == {"net4sats", "tollgate"}
+        assert {f["name"] for f in bundle["flows"]} == {"net4sats", "radius-nas", "tollgate"}
         assert len(bundle["rendered"]) == len(bundle["models"])
         assert bundle["versions"], "no versions rendered"
+
+
+@pytest.mark.layer1
+class TestBundleCarriesNoKeyMaterial:
+    """docs/wizard-bundle.json is published site data, and it renders every flow
+    with default parameters. A flow that minted the AP's Nostr keypair at render
+    time (#930) put a fresh private key into a public repository and made the
+    bundle differ on every render, so the freshness check above could never
+    pass. The identity is an operator-supplied parameter instead."""
+
+    # nsec1 / npub1 followed by a key-sized run of bech32 data characters
+    KEY_LITERAL_RE = re.compile(r"\b(?:nsec|npub)1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{20,}")
+
+    def test_detector_flags_a_key_and_ignores_a_placeholder(self):
+        """must-flag: the detector is not an empty control."""
+        assert self.KEY_LITERAL_RE.search("printf '%s\\n' '" + "nsec1" + "q" * 58 + "'")
+        assert self.KEY_LITERAL_RE.search("nas_identifier='" + "npub1" + "q" * 58 + "'")
+        assert not self.KEY_LITERAL_RE.search("printf '%s\\n' '{{nsec}}'")
+        assert not self.KEY_LITERAL_RE.search("nas_identifier='{{npub}}'")
+
+    def test_committed_bundle_has_no_nostr_key_literal(self):
+        raw = BUNDLE.read_text()
+        assert "nsec1" not in raw and "npub1" not in raw, (
+            "docs/wizard-bundle.json carries a Nostr key literal"
+        )
+
+    def test_radius_nas_renders_take_the_identity_as_a_placeholder(self):
+        """Every radius-nas render must ask for the key (`{{npub}}` / `{{nsec}}`,
+        substituted client-side by the wizard), never bake one in."""
+        bundle = _load_bundle()
+        seen = 0
+        for model, flows in bundle["rendered"].items():
+            for version, rend in flows["radius-nas"].items():
+                seen += 1
+                for kind in ("shell", "markdown"):
+                    assert "{{npub}}" in rend[kind] and "{{nsec}}" in rend[kind], (
+                        f"{model}/radius-nas@{version} {kind}: the identity is not "
+                        "offered as a placeholder"
+                    )
+        assert seen == len(bundle["models"]) * len(bundle["versions"])
 
 
 @pytest.mark.layer1
@@ -234,16 +286,29 @@ class TestPinnedArtifacts:
 
 
 def _vm_ssh(vm, command, timeout=30):
-    r = subprocess.run(
-        ["ssh",
-         "-o", "StrictHostKeyChecking=no",
-         "-o", "UserKnownHostsFile=/dev/null",
-         "-o", "ConnectTimeout=5",
-         "-i", vm["key"],
-         "-p", str(vm["port"]),
-         f"root@{vm['host']}", command],
-        capture_output=True, text=True, timeout=timeout,
+    # A dial that lands in a dropbear or network restart is refused for a
+    # moment — the recipes restart both, and in a session that had already
+    # run `configure` a few times, one dial in ~25 met it. That is no answer
+    # about the unit, so it is asked again; what a command answered comes
+    # back as it came.
+    refused_in_transit = (
+        "Connection reset", "Connection refused", "Connection closed",
+        "Connection timed out", "kex_exchange_identification", "Operation timed out",
     )
+    for _ in range(6):
+        r = subprocess.run(
+            ["ssh",
+             "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null",
+             "-o", "ConnectTimeout=5",
+             "-i", vm["key"],
+             "-p", str(vm["port"]),
+             f"root@{vm['host']}", command],
+            capture_output=True, text=True, timeout=timeout,
+        )
+        if not (r.returncode == 255 and any(mark in r.stderr for mark in refused_in_transit)):
+            return r
+        time.sleep(2)
     return r
 
 
@@ -406,18 +471,39 @@ class TestLanIpGuard:
 
 
 class TestAddonsOnVm:
-    def _addon_block(self, name, params=None):
+    def _addon_shell(self, name, params=None):
         bundle = _load_bundle()
         addon = next(a for a in bundle["addons"] if a["name"] == name)
         shell = addon["shell"]
         for key, value in {**PARAM_VALUES, **(params or {})}.items():
             shell = shell.replace("{{" + key + "}}", value)
-        blocks = _device_blocks(shell)
+        return shell
+
+    def _addon_block(self, name, params=None):
+        blocks = _device_blocks(self._addon_shell(name, params))
         assert blocks, f"addon {name} rendered no device-side block"
         return blocks[0]
 
     def _run_block(self, vm, block):
         return _vm_ssh(vm, f"sh -s <<'WIZEOF'\n{block}\nWIZEOF", timeout=30)
+
+    def _run_host_block(self, vm, shell, env):
+        """Run a host-side block with its `ssh` pointed at the session VM.
+
+        `ssh` is a shell function here: it logs what it was asked to dial, then
+        drops the recipe's destination argument and uses the VM's port and key.
+        """
+        prelude = (
+            "ssh() {\n"
+            "  printf '%s\\n' \"$*\" >> \"$CONWRT_TEST_SSH_CALLS\"\n"
+            "  shift\n"
+            "  command ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "
+            f"-o ConnectTimeout=5 -i {shlex.quote(vm['key'])} -p {vm['port']} "
+            f"root@{vm['host']} \"$@\"\n"
+            "}\n"
+        )
+        return subprocess.run(["bash", "-c", prelude + shell], env=env,
+                              capture_output=True, text=True, timeout=60)
 
     def test_hostname_addon_sets_hostname(self, openwrt_vm):
         r = self._run_block(openwrt_vm, self._addon_block("hostname"))
@@ -441,12 +527,27 @@ class TestAddonsOnVm:
         shadow = _vm_ssh(openwrt_vm, "grep '^root:' /etc/shadow | cut -d: -f2").stdout.strip()
         assert shadow.startswith("$"), f"root password hash not set: {shadow!r}"
 
-    def test_random_password_addon_sets_root_hash(self, openwrt_vm):
-        r = self._run_block(openwrt_vm, self._addon_block("random-password"))
+    def test_random_password_addon_sets_root_hash(self, openwrt_vm, tmp_path):
+        """Since 2026-12-06 the password is generated AND RECORDED on the host
+        and pushed over stdin — there is no device-side heredoc any more. So
+        the block runs on the host, with its ssh pointed at the VM."""
+        env = {**os.environ, "IP": "192.168.1.1",
+               "CONWRT_CREDENTIALS_FILE": str(tmp_path / "creds.jsonl"),
+               "CONWRT_TEST_SSH_CALLS": str(tmp_path / "calls.txt")}
+        creds, calls = (Path(env[k]) for k in ("CONWRT_CREDENTIALS_FILE", "CONWRT_TEST_SSH_CALLS"))
+        r = self._run_host_block(openwrt_vm, self._addon_shell("random-password"), env)
         assert r.returncode == 0, (
             f"random-password addon failed on real BusyBox: {r.stderr} — "
-            "recipe uses a tool the device does not have"
+            "recipe uses a tool the device or the host does not have"
         )
-        assert "root password:" in r.stdout
+        printed = re.search(r"^root password: (\S+) \(recorded in ", r.stdout, re.MULTILINE)
+        assert printed, r.stdout
+        password = printed.group(1)
+        assert re.fullmatch(r"[A-Za-z0-9]{16}", password), password
         shadow = _vm_ssh(openwrt_vm, "grep '^root:' /etc/shadow | cut -d: -f2").stdout.strip()
         assert shadow.startswith("$"), f"root password hash not set: {shadow!r}"
+        # recorded first: the same value, in an owner-only file
+        assert json.loads(creds.read_text().splitlines()[0])["root_password"] == password
+        assert creds.stat().st_mode & 0o777 == 0o600
+        # it travelled over stdin: no ssh command line carries it
+        assert calls.read_text().splitlines() == ["root@192.168.1.1 passwd root"]

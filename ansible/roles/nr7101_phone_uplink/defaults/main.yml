@@ -1,0 +1,100 @@
+---
+# Defaults for the NR7101 phone-uplink role.
+#
+# WHAT THIS IS FOR
+# A phone's Wi-Fi hotspot is the practical way to give an NR7101 an uplink when
+# the cellular plan is exhausted and the usual STA access point is unavailable.
+# Bluetooth is not an option on this hardware: there is no Bluetooth stack, no
+# bnep module and no external USB socket (see docs/nr7101/PHONE-TETHER-UPLINK.md).
+#
+# THE RADIO CONSTRAINT THAT DECIDES THE TOPOLOGY
+# `iw phy phy0 info` reports `#channels <= 1`. The radio can present several
+# client interfaces, but they must all be on one channel. A phone hotspot and the
+# usual STA AP therefore cannot be relied on to coexist, so this role REPLACES the
+# Wi-Fi uplink rather than adding a second simultaneous leg. Do not model it as
+# failover between two live Wi-Fi legs.
+#
+# METERED, BY DESIGN
+# `phone_wan_metered` exists so a later failover converge cannot mistake this for a
+# free uplink. conwrt's generic metered guard classifies every non-SIM uplink as
+# "free" and lifts its restrictions when the free link disappears — for a phone on
+# a metered plan that is exactly backwards. Do not hand this interface to that
+# guard.
+
+# The UCI network section this role owns. Deliberately NOT `wan`/`wwan`: a fresh
+# name means the phone cannot inherit forwarding that already exists for LAN.
+nr7101_phone_iface_name: phonewan
+
+# The firewall zone this role creates. Kept separate from `wan` for the same
+# reason, and created rejecting so association alone forwards nothing.
+nr7101_phone_zone: phonewan
+
+# The STA vif the role creates on the 2.4 GHz radio.
+nr7101_phone_sta_section: phonesta
+nr7101_phone_sta_radio: radio0
+nr7101_phone_sta_device: phy0-phone0
+
+# Supplied out of band, never committed:
+#   -e nr7101_phone_ssid=... -e nr7101_phone_psk="$(vault read ...)"
+nr7101_phone_ssid: ""
+nr7101_phone_psk: ""
+nr7101_phone_encryption: "psk2"
+
+# Metric is deliberately worse than the usual STA leg (20) so router-originated
+# traffic prefers anything else that is up. It does not bound that traffic.
+nr7101_phone_metric: 30
+
+# Forwarding is OFF until an operator asks for it. These two are the difference
+# between "associated" and "spending data".
+nr7101_phone_allow_forwarding: false
+nr7101_phone_allow_masquerade: false
+
+# LAN addressing invariants this role asserts BEFORE changing anything and
+# re-asserts afterwards. Values are what the unit measured on 2026-12-11:
+# DHCPv4 is served from a single-address pool, IPv6 advertisement is fully off.
+# If a future converge changes these, this role should fail loudly rather than
+# helpfully "fix" them — the pool and the RA policy are the operator's.
+nr7101_phone_lan_dhcpv4: "server"
+nr7101_phone_lan_start: "251"
+nr7101_phone_lan_limit: "1"
+nr7101_phone_lan_ra: "disabled"
+nr7101_phone_lan_dhcpv6: "disabled"
+nr7101_phone_lan_ndp: "disabled"
+
+# Retire the radio's AP interfaces when claiming it as a client. The MT7603 is
+# one PHY on one channel: an enabled AP and a working STA cannot coexist, and an
+# AP restored on reload is what silently tore the uplink down before.
+#
+# Opt-in on purpose — switching off someone's access point uninvited is a worse
+# fault than a missing uplink. Set false to keep the APs and accept that the
+# phone leg will not hold.
+nr7101_phone_retire_aps: true
+
+# World-file repair. A single world entry that no configured feed provides makes
+# `apk` refuse EVERY install, and the error blames the package you were adding.
+# Off by default; the pins to drop are always named explicitly.
+nr7101_phone_drop_world_pins: false
+nr7101_phone_world_pins: []
+
+# Where the controller keeps the unit's host key.
+nr7101_phone_known_hosts: "~/.ssh/known_hosts"
+
+# ---- SIM lending over Bluetooth (phone -> laptop -> this router) -------------
+#
+# This lends the phone's SIM to the modem. It is NOT the phone's internet; for
+# that use the hotspot path above. See tasks/rsim.yml for why the Bluetooth end
+# is the laptop and not the router.
+
+nr7101_rsim_modem: wwmodem_auto
+nr7101_rsim_reader_name: phone_sim
+# The phone's Bluetooth address, from `bluetoothctl devices` on the laptop.
+nr7101_rsim_phone_address: ""
+# The laptop: <user>@<host>, reachable by SSH from the router with the key
+# `wwandctl rsim ssh-key` prints.
+nr7101_rsim_host: ""
+
+# Switching UIM Remote on writes a modem EFS item and RESETS THE MODEM, dropping
+# the cellular leg for about a minute. Measured on this unit: UIM Remote reads
+# `off` in the firmware, so nothing remote works until this is done once.
+# Never implicit — the cellular leg going away is the operator's call.
+nr7101_rsim_enable_uim_remote: false

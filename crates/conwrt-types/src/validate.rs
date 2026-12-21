@@ -140,11 +140,21 @@ pub fn validate_model(model: &DeviceModel, filename_stem: Option<&str>) -> Vec<S
         if sc.console_device.is_empty() {
             problems.push("serial_console.console_device: must not be empty".to_string());
         }
+        if sc.verified_from.trim().is_empty() {
+            problems.push("serial_console.verified_from: must not be empty".to_string());
+        }
     }
 
     // warnings: dual-typed (#118) — typed as array of strings by the parse
     // itself; nothing further to check beyond non-empty entries.
     if let Some(warnings) = &model.warnings {
+        // #338 gap 2: schema minItems:1 rejects "warnings": []; the loop
+        // below iterates zero times and would silently pass it.
+        if warnings.is_empty() {
+            problems.push(
+                "warnings: at least one entry required (schema minItems: 1 — an empty array means the key should be absent)".to_string(),
+            );
+        }
         for w in warnings {
             if w.trim().is_empty() {
                 problems.push("warnings: entries must not be empty".to_string());
@@ -219,6 +229,7 @@ mod tests {
                     upload_endpoint: None,
                     flash_time_seconds: None,
                     silence_timeout: None,
+                    one_request_recovery: None,
                     extras: Default::default(),
                 },
             )])),
@@ -227,6 +238,21 @@ mod tests {
             warnings: None,
             extras: crate::ordered_map::OrderedMap::new(),
         }
+    }
+
+    #[test]
+    fn empty_warnings_vec_rejected_like_the_schema() {
+        // #338 gap 2: schema minItems:1 rejects []; the Rust loop alone
+        // would pass it (zero iterations).
+        let mut m = base_model();
+        m.warnings = Some(vec![]);
+        let problems = validate_model(&m, Some("vendor-model-1"));
+        assert!(
+            problems.iter().any(|p| p.contains("warnings")),
+            "empty warnings vec must be rejected: {problems:?}"
+        );
+        m.warnings = Some(vec!["real warning".into()]);
+        assert!(validate_model(&m, Some("vendor-model-1")).is_empty());
     }
 
     #[test]
@@ -252,8 +278,9 @@ mod tests {
             console_device: "ttyS0".into(),
             parity: Some("n81".into()),
             bootloader: None,
-            verified_from: None,
+            verified_from: "live unit /proc/consoles".into(),
             note: None,
+            extras: Default::default(),
         });
         assert!(validate_model(&m, Some("vendor-model-1")).is_empty());
 
@@ -281,6 +308,25 @@ mod tests {
             validate_model(&m, Some("vendor-model-1"))
                 .iter()
                 .any(|p| p.contains("console_device"))
+        );
+
+        m.serial_console.as_mut().expect("set").console_device = "ttyS0".into();
+        m.serial_console
+            .as_mut()
+            .expect("set")
+            .verified_from
+            .clear();
+        assert!(
+            validate_model(&m, Some("vendor-model-1"))
+                .iter()
+                .any(|p| p.contains("serial_console.verified_from"))
+        );
+
+        m.serial_console.as_mut().expect("set").verified_from = "   ".into();
+        assert!(
+            validate_model(&m, Some("vendor-model-1"))
+                .iter()
+                .any(|p| p.contains("serial_console.verified_from"))
         );
     }
 
@@ -372,6 +418,7 @@ mod tests {
                 upload_endpoint: None,
                 flash_time_seconds: None,
                 silence_timeout: None,
+                one_request_recovery: None,
                 extras: Default::default(),
             },
         );

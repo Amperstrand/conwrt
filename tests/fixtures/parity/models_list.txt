@@ -2,6 +2,7 @@ Model ID                                  Vendor        Target                  
 --------------------------------------------------------------------------------------------------------------------------------------------
 asus-lyra-map-ac2200                      ASUS          ipq40xx/generic         [stock-ssh-mtd, sysupgrade, wifi-sta-flash]  Lyra MAP-AC2200 tri-band WiFi mesh node (IPQ4019 + QCA9886)
 comfast-cf-wr632ax                        COMFAST       mediatek/filogic        [recovery-http, sysupgrade, tftp]  CF-WR632AX WiFi 6 travel router (MT7981B Filogic 830, 2.5G WAN)
+dlink-covr-c1200-a1                       D-Link        ath79/generic           [recovery-http, sysupgrade]  D-Link COVR-C1200
 dlink-covr-x1860-a1                       D-Link        ramips/mt7621           [dlink-hnap, recovery-http, sysupgrade]  COVR-X1860 A1 mesh WiFi
 extreme-networks-ws-ap3915i               Extreme Networks  ipq40xx/generic         [extreme-rdwr-tftp-initramfs, sysupgrade, tftp]  WS-AP3915i / AP391x Qualcomm IPQ4029 access point — no-serial TFTP flash via rdwr_boot_cfg
 glinet-gl-ar150                           GL.iNet       ath79/generic           [sysupgrade]  AR150 Mini Router (all variants)
@@ -19,12 +20,13 @@ ubnt-edgerouter-6p                        Ubiquiti      octeon/generic          
 ubnt-edgerouter-x                         Ubiquiti      ramips/mt7621           [sysupgrade]  EdgeRouter X (ER-X) — MediaTek MT7621A, 5x GbE, no WiFi
 virtual-x86-64                            QEMU          x86/64                  [sysupgrade]  Virtual x86_64 OpenWrt instance (QEMU/KVM) for CI testing
 zte-mf286d                                ZTE           ipq40xx/generic         [sysupgrade, tftp-blank-download, zte-suf-root-uimage]  MF286D LTE cat.12 router (IPQ4019 + MDM9650 modem, Nordic/Telia carrier family)
-zyxel-ex5700-telenor                      Zyxel         mediatek/filogic        [sysupgrade]  EX5700 (Telenor) — MediaTek MT7986B, WiFi 6 tri-band
+zyxel-ex5700-telenor                      Zyxel         mediatek/filogic        [sysupgrade]  EX5700 (Telenor) — MediaTek MT7986, WiFi 6E tri-band (2.4 + 5 + 6 GHz)
 zyxel-gs1900-24e                          Zyxel         realtek/rtl838x         [mtd-write, oem-http, serial-tftp-openwrt, sysupgrade]  GS1900-24E 24-port managed gigabit switch, Realtek RTL8382M
 zyxel-gs1900-8hp-a1                       Zyxel         realtek/rtl838x         [mtd-write, oem-http, serial-tftp-openwrt, sysupgrade]  GS1900-8HP A1 (formerly v2) 8-port PoE+ managed gigabit switch, Realtek RTL8380M, 70W PoE budget
 zyxel-gs1900-8hp-b1                       Zyxel         realtek/rtl838x         [mtd-write, oem-http, serial-tftp-openwrt, sysupgrade]  GS1900-8HP B1 (formerly v1) 8-port PoE+ managed gigabit switch, Realtek RTL8380M, 70W PoE budget
 zyxel-gs1920-24                           Zyxel         realtek/rtl839x         [oem-ftp, serial-tftp-openwrt, sysupgrade]  GS1920-24 24-port managed gigabit switch (non-PoE), Realtek RTL8392M
+zyxel-lte5388-m804                        Zyxel         ramips/mt7621           [zycast]  Zyxel LTE5388-M804 4G LTE-A indoor IAD. Same board as the LTE5398-M904 (one kernel config): the upstream OpenWrt image for the M904 runs on this model with the zytrx header rebuilt for model id 0x05030808.
 zyxel-nr7101                              Zyxel         ramips/mt7621           [sysupgrade, zycast]  NR7101 — 5G/NR outdoor router, MediaTek MT7621
 zyxel-wx5600-t0                           Zyxel         mediatek/filogic        [serial-tftp-openwrt, serial-tftp-stock-restore, sysupgrade]  WX5600-T0 (AX6000) — Altibox/Lyse ISP build, MediaTek MT7986B
 
-26 model(s) valid in models
+28 model(s) valid in models

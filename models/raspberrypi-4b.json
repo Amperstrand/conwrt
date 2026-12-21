@@ -8,6 +8,7 @@
     "device": "raspberrypi,4-model-b",
     "profile": "rpi-4",
     "version": "24.10",
+    "release": "24.10.2",
     "default_ip": "192.168.1.1"
   },
   "capabilities": [

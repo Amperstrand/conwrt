@@ -1,10 +1,28 @@
+from __future__ import annotations
+
 import argparse
 
 from model_loader import list_models
 from conwrt import sim_modes
 from conwrt._version import __version__
 from flash.context import DEFAULT_IP, SILENCE_TIMEOUT_DEFAULT
+from conwrt.image_source import DEFAULT_RELEASE, DEPRECATION_DOC
 from bench_doctor import add_doctor_arguments
+
+
+class _StoreTrueIfGiven(argparse.Action):
+    """``store_true`` that also records the flag was given (``<dest>_explicit``):
+    ``--source-image`` is on by default, so its value alone cannot say the
+    operator asked for it — and ``--version`` is refused only when they did."""
+
+    def __init__(self, option_strings: list[str], dest: str, default: bool = True,
+                 required: bool = False, help: str | None = None) -> None:
+        super().__init__(option_strings, dest, nargs=0, default=default,
+                         required=required, help=help)
+
+    def __call__(self, parser, namespace, values, option_string=None) -> None:
+        setattr(namespace, self.dest, True)
+        setattr(namespace, self.dest + "_explicit", True)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -105,18 +123,29 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="Switch port to isolate into VLAN before flashing (e.g. lan5). "
                              "Requires running on OpenWrt with port_isolation in model JSON.")
     source_group = flash_parser.add_mutually_exclusive_group()
-    source_group.add_argument("--source-image", dest="source_image", action="store_true", default=True,
+    source_group.add_argument("--source-image", dest="source_image", action=_StoreTrueIfGiven, default=True,
                         help="Download the vanilla OpenWrt sysupgrade image for the model when "
                              "neither --image nor --request-image is given (default)")
     source_group.add_argument("--no-source-image", dest="source_image", action="store_false",
                         help="Do not download a vanilla OpenWrt image automatically")
+    # Set by --source-image itself (see _StoreTrueIfGiven); False otherwise.
+    flash_parser.set_defaults(source_image_explicit=False)
     flash_parser.add_argument("--release", default=None,
-                        help="OpenWrt release for --source-image (e.g. 24.10.2). Defaults to "
-                             "openwrt.release in the model, then the repo default.")
+                        help="OpenWrt release for --source-image (e.g. 25.12.6). Defaults to "
+                             "openwrt.release in the model, then the repo default "
+                             f"({DEFAULT_RELEASE}). 24.10.x is deprecated: it still downloads, "
+                             f"with a warning ({DEPRECATION_DOC}).")
+    flash_parser.add_argument("--version", default=None, metavar="X.Y.Z",
+                        help="With --request-image: ask ASU for this full OpenWrt release "
+                             "(e.g. 25.12.6) instead of the model's openwrt.version. Only "
+                             "the request's version field changes; announced before any "
+                             "request. Refused for a branch track or SNAPSHOT, without "
+                             "--request-image, or with --source-image (that path takes --release)")
     flash_parser.add_argument("--image-suffix", default=None,
                         help="Vanilla image flavour for --source-image (e.g. squashfs-sysupgrade.bin, "
                              "squashfs-factory.bin, initramfs-kernel.bin). Defaults to the model's "
-                             "openwrt.image_suffix, then squashfs-sysupgrade.bin.")
+                             "openwrt.image_suffix on a recovery flash, and to squashfs-sysupgrade.bin "
+                             "on a unit that runs OpenWrt (it is flashed over sysupgrade).")
     flash_parser.add_argument("--suspend-wifi", action="store_true",
                         help="Temporarily disable host WiFi radios during U-Boot recovery to avoid "
                              "subnet collisions with the recovery address (restored afterwards)")
@@ -308,27 +337,37 @@ def _build_parser() -> argparse.ArgumentParser:
     watch_parser.add_argument("--yes", action="store_true",
         help="Flash without confirmation prompt")
 
-    flow_parser = subparsers.add_parser("flow",
-        help="Deploy or generate a composite flow (e.g. net4sats)")
-    flow_sub = flow_parser.add_subparsers(dest="flow_command")
-    flow_sub.add_parser("list", help="List available flows")
-    for _verb, _help in (("script", "Print a runnable shell script"),
-                         ("instructions", "Print Markdown instructions"),
-                         ("run", "Execute the flow against an already-flashed router at --ip")):
-        _p = flow_sub.add_parser(_verb, help=_help)
-        _p.add_argument("--flow", required=True, help="Flow name (e.g. net4sats)")
-        _p.add_argument("--model-id", required=True, help="Model ID (e.g. dlink-covr-x1860-a1)")
-        _p.add_argument("--version", default=None, help="OpenWrt version override (default: model's)")
-        _p.add_argument("--ip", default=DEFAULT_IP, help="Router IP (for 'run')")
-        _p.add_argument("--set", dest="overrides", action="append", default=[],
-                        metavar="KEY=VALUE",
-                        help="Flow param, repeatable (e.g. --set upstream_ssid=home)")
-        _p.add_argument("--set-password", dest="set_password", action="store_true",
-                        help="Prepend a step that sets a random root password (composes with any flow)")
-        _p.add_argument("--addon", dest="addon", action="append", default=[],
-                        metavar="NAME",
-                        help="Stack an add-on, repeatable: random-password, set-password, hostname, wan-ssh")
-    flow_parser.set_defaults(flow_command="list")
+    # Host-only module, stripped from the router ipk (scripts/build_ipk.sh):
+    # flows are generated and run from the host against a unit, and scripts/flows/
+    # is not shipped. Register the subcommand only where conwrt.cmd_flow is present.
+    import importlib.util
+    if importlib.util.find_spec("conwrt.cmd_flow") is not None:
+        flow_parser = subparsers.add_parser("flow",
+            help="Deploy or generate a composite flow (e.g. net4sats)")
+        flow_sub = flow_parser.add_subparsers(dest="flow_command")
+        flow_sub.add_parser("list", help="List available flows")
+        for _verb, _help in (("script", "Print a runnable shell script"),
+                             ("instructions", "Print Markdown instructions"),
+                             ("run", "Execute the flow against an already-flashed router at --ip")):
+            _p = flow_sub.add_parser(_verb, help=_help)
+            _p.add_argument("--flow", required=True, help="Flow name (e.g. net4sats)")
+            _p.add_argument("--model-id", required=True, help="Model ID (e.g. dlink-covr-x1860-a1)")
+            _p.add_argument("--version", default=None, help="OpenWrt version override (default: model's)")
+            _p.add_argument("--ip", default=DEFAULT_IP, help="Router IP (for 'run')")
+            _p.add_argument("--set", dest="overrides", action="append", default=[],
+                            metavar="KEY=VALUE",
+                            help="Flow param, repeatable (e.g. --set upstream_ssid=home)")
+            _p.add_argument("--set-password", dest="set_password", action="store_true",
+                            help="Kept for compatibility: the root password step is the default "
+                                 "since 2026-12-06 (a flow never leaves a blank root password behind). "
+                                 "To force a NEW random password use --addon random-password")
+            _p.add_argument("--no-password", dest="no_password", action="store_true",
+                            help="Leave out the default root password step: the router keeps "
+                                 "whatever root password it has (possibly blank)")
+            _p.add_argument("--addon", dest="addon", action="append", default=[],
+                            metavar="NAME",
+                            help="Stack an add-on, repeatable: random-password, set-password, hostname, wan-ssh")
+        flow_parser.set_defaults(flow_command="list")
 
     mig_parser = subparsers.add_parser("lan-migrate",
         help="Re-IP a running router's LAN to the model's lan_subnet (idempotent, self-verifying, auto-rollback)")
@@ -393,5 +432,96 @@ def _build_parser() -> argparse.ArgumentParser:
     discover_parser.add_argument("--inventory", default="", help="inventory.jsonl for v4 archaeology")
     discover_parser.add_argument("--json", default="", help="write ladder+results as JSON")
     discover_parser.set_defaults(func=discover_mod.cmd_discover)
+
+    from conwrt import seat as seat_mod
+    seat_mod.add_parser(subparsers)
+
+    from conwrt import initramfs_bake as bake_mod
+    bake_parser = subparsers.add_parser(
+        "initramfs-bake", help="emit the profile-baked overlay for a zycast stage-1 boot (#784)")
+    bake_parser.add_argument("--model-id", required=True, help="registry model id")
+    bake_parser.add_argument("--out", default="initramfs-overlay")
+    bake_parser.add_argument("--ssh-key", default=None)
+    bake_parser.add_argument("--hostname", default="")
+    bake_parser.add_argument("--lan-ip", default="")
+    bake_parser.add_argument("--self-install", default="", metavar="URL",
+                             help="bake the #910 self-installer: stage-1 fetches URL "
+                                  "and runs sysupgrade -n on it autonomously")
+    bake_parser.add_argument("--self-install-sha256", default="", metavar="SHA",
+                             help="the pinned sha256 of the self-install image (the "
+                                  "safety contract — required with --self-install)")
+    bake_parser.set_defaults(func=bake_mod.cmd_initramfs_bake)
+
+    from conwrt import initramfs_splice as splice_mod
+    splice_parser = subparsers.add_parser(
+        "initramfs-splice",
+        help="bake an overlay INTO a stock initramfs image without a toolchain (#910 2a)")
+    splice_parser.add_argument("--stock", required=True,
+                               help="the known-good stock initramfs-recovery image")
+    splice_parser.add_argument("--overlay", required=True,
+                               help="initramfs-bake output directory (its files/ tree), or a files/ tree itself")
+    splice_parser.add_argument("--out", required=True, help="output image path (written only on success)")
+    splice_parser.add_argument("--sdk-host-tools", default=None,
+                               help="the OpenWrt SDK's staging_dir/host/bin (needs the LZMA SDK `lzma`); "
+                                    "default: $CONWRT_SDK_HOST_TOOLS")
+    splice_parser.add_argument("--expect-stock-sha256", default="",
+                               help="refuse unless --stock has this sha256 (the proven-artifact pin)")
+    splice_parser.set_defaults(func=splice_mod.cmd_initramfs_splice)
+
+    from conwrt import esim_preflight as esim_pf_mod
+    esim_pf_parser = subparsers.add_parser(
+        "esim-preflight",
+        help="the stage-gated checklist driver: flash -> configure -> eSIM (#835)")
+    esim_pf_parser.add_argument("--stage", required=True,
+                              choices=["flash", "configure", "esim"])
+    esim_pf_parser.add_argument("--image", default=None)
+    esim_pf_parser.add_argument("--expect-model", default="7101")
+    esim_pf_parser.add_argument("--specimen-mac", default=None)
+    esim_pf_parser.add_argument("--staging-iface", default="enp2s0.999")
+    esim_pf_parser.add_argument("--poe-verified", action="store_true")
+    esim_pf_parser.add_argument("--unit", default=None)
+    esim_pf_parser.add_argument("--preset", default=None)
+    esim_pf_parser.add_argument("--card-diff-path", default=None)
+    esim_pf_parser.add_argument("--modem-stable", action="store_true")
+    esim_pf_parser.add_argument("--activation-code", default=None)
+    esim_pf_parser.add_argument("--json", action="store_true")
+    esim_pf_parser.set_defaults(func=esim_pf_mod.cmd_esim_preflight)
+
+    from conwrt import cmd_esim_bundle as esim_bundle_mod
+    esim_bundle_parser = subparsers.add_parser(
+        "esim-bundle",
+        help="verify + side-load the eSIM toolchain onto a no-internet router (#856)")
+    esim_bundle_parser.add_argument("--artifact", required=True,
+                                    help="path to the lpac-openwrt bundle tarball")
+    esim_bundle_parser.add_argument("--verify-only", action="store_true",
+                                    help="verify the artifact, print the manifest, exit")
+    esim_bundle_parser.add_argument("--push", default=None, metavar="IP",
+                                    help="side-load onto the router at IP (scp -O + tar)")
+    esim_bundle_parser.set_defaults(func=esim_bundle_mod.cmd_esim_bundle)
+
+    from conwrt import cmd_overlay as overlay_mod
+    overlay_parser = subparsers.add_parser(
+        "overlay",
+        help="build the post-flash identity overlay tarball for sysupgrade -f (#828)")
+    overlay_parser.add_argument("--out", default=None, metavar="PATH",
+                                help="write the tarball to PATH (default: mkstemp, printed)")
+    overlay_parser.add_argument("--lan-ip", default=None, metavar="IP",
+                                help="pin the first-boot LAN IPv4 (flag > config)")
+    overlay_parser.add_argument("--authorized-keys", default=None, metavar="KEY_OR_PATH",
+                                help="public key text or path to a .pub file")
+    overlay_parser.add_argument("--keep-dhcp", action="store_true",
+                                help="do NOT suppress LAN DHCP/RA (isolated-bay tests only)")
+    overlay_parser.add_argument("--print-command", action="store_true",
+                                help="also print the scp+sysupgrade lines to paste")
+    overlay_parser.set_defaults(func=overlay_mod.cmd_overlay)
+
+    # Host-only module, stripped from the router ipk (scripts/build_ipk.sh):
+    # the parser must still build where it is absent.
+    try:
+        from conwrt import asu_preview as asu_preview_mod
+    except ImportError:
+        asu_preview_mod = None
+    if asu_preview_mod is not None:
+        asu_preview_mod.add_parser(subparsers)
 
     return parser

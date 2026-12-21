@@ -43,7 +43,8 @@ def _placeholder_params(flow) -> dict[str, str]:
 def build_bundle() -> dict[str, Any]:
     sys.path.insert(0, str(ROOT / "scripts"))
     from flows import registry as flow_registry
-    from flows.render import render_flow_markdown, render_flow_shell
+    from flows.render import (render_flow_markdown, render_flow_shell,
+                              with_default_password_step)
     from model_loader import list_models
 
     full_models = list_models()
@@ -66,6 +67,8 @@ def build_bundle() -> dict[str, Any]:
 
     rendered: dict[str, dict[str, dict[str, dict[str, str]]]] = {}
     for flow in flow_registry().values():
+        # the same flow `conwrt flow` runs, default password step included
+        flow = with_default_password_step(flow)
         placeholders = _placeholder_params(flow)
         for model in full_models:
             mid = model["id"]
@@ -83,7 +86,8 @@ def build_bundle() -> dict[str, Any]:
 
 def _addons_bundle(sample_model: dict[str, Any]) -> list[dict[str, Any]]:
     from flows import Flow, addons
-    from flows.render import render_flow_markdown, render_flow_shell
+    from flows.render import (flow_sets_password, render_flow_markdown,
+                              render_flow_shell)
 
     out: list[dict[str, Any]] = []
     for name, ao in addons.registry().items():
@@ -94,13 +98,21 @@ def _addons_bundle(sample_model: dict[str, Any]) -> list[dict[str, Any]]:
         flow = Flow(name="_addon_" + name, description="", steps=[step])
         shell_full = render_flow_shell(flow, sample_model, {})
         md_full = render_flow_markdown(flow, sample_model, {})
+        # The sample model only shapes the rendering. Where an add-on writes
+        # the model into its output (a credentials record), the wizard fills
+        # in the model the user actually selected.
+        shell_out = shell_full[shell_full.find("# ---"):].replace(
+            sample_model["id"], "{{model_id}}")
+        md_out = md_full[md_full.find("## "):].replace(sample_model["id"], "{{model_id}}")
         out.append({
             "name": name,
             "title": ao.title,
             "description": ao.description,
             "params": _serialize_params(ao.params),
-            "shell": shell_full[shell_full.find("# ---"):],
-            "markdown": md_full[md_full.find("## "):],
+            # a password add-on takes the place of the flow's default step
+            "sets_password": flow_sets_password(flow),
+            "shell": shell_out,
+            "markdown": md_out,
         })
     return out
 

@@ -48,3 +48,94 @@ def test_defaults_fill_when_model_has_no_probe_config():
     assert '.replace("__EXPECT__", str(r.get("probe_expect_status", 200)))' in SCRIPT
     assert '"probe_page_signature"' in SCRIPT
 
+
+def test_adopt_ssh_uses_bench_opts_without_accept_new(monkeypatch, tmp_path):
+    import dut_recover
+
+    assert "StrictHostKeyChecking=accept-new" not in SCRIPT
+
+    (tmp_path / "lab.yaml").write_text(
+        "devices:\n  dut1:\n    model: dlink-covr-x1860-a1\n"
+    )
+    monkeypatch.setenv("CONWRT_LAB", str(tmp_path))
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, timeout=60, check=True, quiet=False):
+        calls.append(cmd)
+        return ""
+
+    def fake_ssh(rig, cmd, timeout=60, check=True):
+        if "alias-ok" in cmd:
+            return "alias-ok"
+        if "dut-flash.log" in cmd:
+            return "UPLOAD DONE"
+        if "http_code" in cmd:
+            return "200"
+        return ""
+
+    monkeypatch.setattr(dut_recover, "run", fake_run)
+    monkeypatch.setattr(dut_recover, "ssh", fake_ssh)
+    monkeypatch.setattr(dut_recover.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "dut_recover.py",
+            "--from-lab", "dut1",
+            "--rig", "root@rig.example",
+            "--image", "fake.bin",
+        ],
+    )
+
+    dut_recover.main()
+
+    adopt_cmds = [c for c in calls if c[:2] == ["ssh", "-J"]]
+    assert len(adopt_cmds) == 1
+    argv = adopt_cmds[0]
+    assert "StrictHostKeyChecking=no" in argv
+    assert "UserKnownHostsFile=/dev/null" in argv
+    assert "BatchMode=yes" in argv
+    assert not any("accept-new" in a for a in argv)
+
+
+def test_main_without_from_lab_does_not_fail_with_unbound_os(monkeypatch, capsys):
+    import dut_recover
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, timeout=60, check=True, quiet=False):
+        calls.append(cmd)
+        return ""
+
+    def fake_ssh(rig, cmd, timeout=60, check=True):
+        if "alias-ok" in cmd:
+            return "alias-ok"
+        if "dut-flash.log" in cmd:
+            return "UPLOAD DONE"
+        if "http_code" in cmd:
+            return "200"
+        return ""
+
+    monkeypatch.setattr(dut_recover, "run", fake_run)
+    monkeypatch.setattr(dut_recover, "ssh", fake_ssh)
+    monkeypatch.setattr(dut_recover.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "dut_recover.py",
+            "--model-id", "dlink-covr-x1860-a1",
+            "--rig", "root@rig.example",
+            "--image", "fake.bin",
+        ],
+    )
+
+    dut_recover.main()
+
+    out = capsys.readouterr().out
+    assert "[1/6] model dlink-covr-x1860-a1:" in out
+    assert "INVENTORY-LINE:" in out
+    assert any(c[0] == "scp" and "fake.bin" in c for c in calls)
+    assert any(c[0] == "ssh-keygen" and "-R" in c for c in calls)
+    assert any(c[:2] == ["ssh", "-J"] for c in calls)

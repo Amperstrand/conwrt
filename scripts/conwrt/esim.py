@@ -5,7 +5,7 @@ The supported SIM-mode workflow is ``conwrt sim`` plus
 MBIM one-shot flow and for AT-only status reads; it will be removed.
 
 Why deprecated: it switches the modem to MBIM, which is no longer the proven
-APDU transport on the NR7101 (``LPAC_APDU=at`` is), and it used to reset the
+APDU transport on the NR7101 (``LPAC_APDU=at_csim`` is), and it used to reset the
 modem with ``AT+CFUN=1,1``. A modem-only reset is not a host power cycle and
 can strand the wwand bring-up; the supported flows now ask for an explicit
 router power cycle instead.
@@ -34,6 +34,8 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+
+from conwrt.sshbench import ssh_opts
 
 DEFAULT_IP = "192.168.1.10"
 DEFAULT_APN = "internet"
@@ -125,7 +127,7 @@ def parse_profile_list(raw: str) -> list[dict[str, Any]]:
         return []
 
 def _ssh(ip: str, cmd: str, key: str | None = None) -> str:
-    ssh_cmd = ["ssh", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new"]
+    ssh_cmd = ["ssh", *ssh_opts(timeout=10)]
     if key:
         ssh_cmd += ["-i", key]
     ssh_cmd += [f"root@{ip}", cmd]
@@ -135,7 +137,7 @@ def _ssh(ip: str, cmd: str, key: str | None = None) -> str:
 def _ssh_ok(ip: str, key: str | None = None) -> bool:
     try:
         r = subprocess.run(
-            ["ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes"] +
+            ["ssh", *ssh_opts(timeout=5, batch=True)] +
             (["-i", key] if key else []) +
             [f"root@{ip}", "true"],
             capture_output=True, timeout=10

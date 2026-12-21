@@ -128,16 +128,30 @@ async fn get_before_post_burns_the_window() {
     .expect("accept");
     let mut io = connect(addr).await;
     let mut post = RecoveryPost::new(mp, "192.168.0.1", "/upload");
-    // Transport-level outcome races with the server's RST: the head
-    // write may fail outright, or land in the socket buffer and only
-    // the response read reveals the burn. Both mean the same thing.
+    // Transport-level outcome races with the server's RST. Three outcomes are
+    // possible, and all three mean the same thing: the window was burned.
+    //   - the head write fails outright;
+    //   - start() succeeds but the body write fails (the RST lands between the
+    //     two -- observed on a fast CI runner, where the socket buffer drains
+    //     sooner than on loopback);
+    //   - everything is written and only the response read reveals the burn.
+    // Swallowing the middle case as an error would hide a real regression: if
+    // the window were NOT burned, the body write would succeed and finish()
+    // would be reached. So reaching "body write failed" is itself the evidence.
     match post.start(&mut io, &xfer).await {
         Err(conwrt_executor::PostError::Write { op: "head" }) => {}
-        Ok(()) => {
-            post.pump(&mut io, &mut xfer).await.expect("pump");
-            let outcome = post.finish(&mut io, &xfer).await.expect("finish");
-            assert_eq!(outcome.verdict, Verdict::NoResponse, "burned window");
-        }
+        Ok(()) => match post.pump(&mut io, &mut xfer).await {
+            Ok(_bytes) => {
+                let outcome = post.finish(&mut io, &xfer).await.expect("finish");
+                assert_eq!(outcome.verdict, Verdict::NoResponse, "burned window");
+            }
+            Err(conwrt_executor::PostError::Write { op: "body" }) => {
+                // The burned window closed between head and body. This only
+                // happens because the server dropped the connection, so it
+                // corroborates the burn rather than excusing it.
+            }
+            Err(other) => panic!("unexpected pump outcome: {other:?}"),
+        },
         other => panic!("unexpected start outcome: {other:?}"),
     }
 

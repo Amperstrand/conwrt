@@ -117,17 +117,18 @@ class TestCfgSetPassword:
         assert result is False
 
     @patch("conwrt.postflash.run_ssh")
-    def test_base64_encoding_in_command(self, mock_run):
-        """Verify the password is base64-encoded in the SSH command."""
+    def test_the_password_travels_on_stdin_never_in_the_command_line(self, mock_run):
+        """The unit's process list and any command log would show it there."""
+        import base64
+
         from conwrt.postflash import _cfg_set_password
         mock_run.return_value = _mock_result(0)
         _cfg_set_password("1.2.3.4", "secret", ssh_key="key")
-        call_args = mock_run.call_args
-        cmd = call_args[0][1] if len(call_args[0]) > 1 else call_args[1].get("cmd", "")
-        # The command should contain base64-encoded "secret"
-        import base64
-        expected_b64 = base64.b64encode(b"secret").decode()
-        assert expected_b64 in cmd
+        cmd = mock_run.call_args[0][1]
+        assert cmd == "passwd root"
+        assert mock_run.call_args.kwargs["input"] == "secret\nsecret\n"
+        assert "secret" not in cmd
+        assert base64.b64encode(b"secret").decode() not in cmd
 
     @patch("conwrt.postflash.run_ssh")
     def test_special_chars_password(self, mock_run):
@@ -135,6 +136,7 @@ class TestCfgSetPassword:
         mock_run.return_value = _mock_result(0)
         result = _cfg_set_password("1.2.3.4", "p@$$w0rd!", ssh_key="key")
         assert result is True
+        assert mock_run.call_args.kwargs["input"] == "p@$$w0rd!\np@$$w0rd!\n"
 
 
 # ---------------------------------------------------------------------------
@@ -426,14 +428,16 @@ class TestResolveConfigureOptions:
         pw, *_ = _resolve_configure_options(args, cfg)
         assert pw == "cli-password"
 
-    @patch("conwrt.postflash._generate_random_password", return_value="rand-pw-123")
-    def test_random_password_from_cfg(self, mock_gen):
+    def test_random_mode_hands_no_password(self):
+        """`mode = "random"` draws a fresh password on every run. Handed on,
+        it replaced whatever the unit had each time and left every earlier
+        record of its password wrong. Nothing is handed on now: the audit
+        sets one on a blank unit, and records it first."""
         from conwrt.postflash import _resolve_configure_options
         cfg = _make_cfg(password_mode="random")
         args = _make_args()
         pw, *_ = _resolve_configure_options(args, cfg)
-        assert pw == "rand-pw-123"
-        mock_gen.assert_called_once()
+        assert pw == ""
 
     def test_password_literal_from_cfg(self):
         from conwrt.postflash import _resolve_configure_options
@@ -480,6 +484,52 @@ class TestResolveConfigureOptions:
         args = _make_args()
         pw, *_ = _resolve_configure_options(args, cfg)
         assert pw == ""
+
+    def test_mode_none_is_not_a_password(self):
+        """``[password] mode = "none"`` used to resolve to the literal password "none"."""
+        from conwrt.postflash import _resolve_configure_options
+        cfg = _make_cfg(password_mode="none")
+        args = _make_args()
+        pw, *_ = _resolve_configure_options(args, cfg)
+        assert pw == ""
+
+    def test_a_pub_key_option_is_dialed_with_its_private_half(self, tmp_path):
+        """``-i`` cannot use a public key. Until 2026-12-11 the .pub itself was
+        the transport identity, which only ever reached a unit through the
+        blank-password login."""
+        from conwrt.postflash import _resolve_configure_options
+        private = tmp_path / "id_ed25519"
+        private.write_text("private")
+        pub = tmp_path / "id_ed25519.pub"
+        pub.write_text("ssh-ed25519 AAAA user@host\n")
+        cfg = _make_cfg(ssh_private_key_path="/configured/id_ed25519")
+
+        _pw, transport, pub_path, _text, _wan = _resolve_configure_options(
+            _make_args(ssh_key=str(pub)), cfg)
+
+        assert transport == str(private)
+        assert pub_path == str(pub)
+
+    def test_a_pub_key_option_without_its_private_half_dials_with_the_configured_key(
+            self, tmp_path):
+        from conwrt.postflash import _resolve_configure_options
+        cfg = _make_cfg(ssh_private_key_path="/configured/id_ed25519")
+
+        _pw, transport, pub_path, _text, _wan = _resolve_configure_options(
+            _make_args(ssh_key=str(tmp_path / "lonely.pub")), cfg)
+
+        assert transport == "/configured/id_ed25519"
+        assert pub_path == str(tmp_path / "lonely.pub")
+
+    def test_a_private_key_option_is_the_transport_key(self):
+        from conwrt.postflash import _resolve_configure_options
+        cfg = _make_cfg(ssh_private_key_path="/configured/id_ed25519")
+
+        _pw, transport, pub_path, _text, _wan = _resolve_configure_options(
+            _make_args(ssh_key="/keys/id_ed25519"), cfg)
+
+        assert transport == "/keys/id_ed25519"
+        assert pub_path == ""
 
 
 # ---------------------------------------------------------------------------
@@ -876,3 +926,40 @@ class TestRecordConfigureInventory:
             _record_configure_inventory("1.2.3.4", serial="S123", password="pw")
             entry = mock_inv.call_args[0][0]
             assert entry["device_serial"] == "S123"
+
+    @patch("conwrt.postflash.save_fingerprint", return_value=Path("/tmp/fp.json"))
+    @patch("conwrt.postflash.fingerprint_router")
+    def test_the_entry_says_whether_the_unit_has_a_password(self, mock_fp, mock_save):
+        """`password_set` is what the audit found, not whether this run handed
+        a password: a key-only run on a unit that has one must say so."""
+        from conwrt.postflash import _record_configure_inventory
+        mock_fp.return_value = {
+            "identity": {}, "firmware": {}, "network": {"macs": {}}, "security": {},
+        }
+        with patch("conwrt.postflash._append_to_inventory") as mock_inv, \
+             patch("conwrt.postflash.log") as mock_log:
+            _record_configure_inventory("1.2.3.4", password="", password_set=True)
+            assert mock_inv.call_args[0][0]["password_set"] is True
+            _record_configure_inventory("1.2.3.4", password="")
+            assert mock_inv.call_args[0][0]["password_set"] is False
+            said = " ".join(str(c.args[0]) for c in mock_log.call_args_list)
+            assert said.count("root password on the unit") == 1
+            assert "password recorded" not in said, \
+                "no password is recorded here, only that there is one"
+
+    @patch("conwrt.postflash.save_fingerprint", return_value=Path("/tmp/fp.json"))
+    @patch("conwrt.postflash.fingerprint_router")
+    def test_fingerprints_with_the_key_configure_dialed_with(self, mock_fp, mock_save):
+        """The root-password audit has run by then: a unit that came up blank
+        has a password now and answers nothing keyless, so without the key its
+        inventory entry was never written."""
+        from conwrt.postflash import _record_configure_inventory
+        mock_fp.return_value = {
+            "identity": {}, "firmware": {}, "network": {"macs": {}}, "security": {},
+        }
+        with patch("conwrt.postflash._append_to_inventory"), \
+             patch("conwrt.postflash.log"):
+            _record_configure_inventory("1.2.3.4", ssh_key_path="/keys/id")
+            _record_configure_inventory("1.2.3.4")
+        assert [(c[0], c[1]) for c in mock_fp.call_args_list] == [
+            (("1.2.3.4",), {"key": "/keys/id"}), (("1.2.3.4",), {"key": None})]

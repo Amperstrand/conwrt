@@ -7,10 +7,11 @@ import re
 import subprocess
 import tempfile
 import time
+from collections.abc import Sequence
 from typing import Optional
 
 from flash.context import log, sha256_file, ts
-from flash.context import State
+from flash.context import State, _note_boot_id_before_flash
 from flash.detect import check_ssh
 from ssh_utils import scp_cmd, ssh_cmd
 
@@ -64,7 +65,8 @@ def _read_xssid_cookie(cookie_file: str) -> str:
 # ─── Shared OEM post-upload: poll SSH, SCP, install, verify ────
 
 
-def oem_reboot_wait_and_install(ctx, openwrt_ip: str, install_fn) -> Optional[State]:
+def oem_reboot_wait_and_install(ctx, openwrt_ip: str, install_fn,
+                                install_processes: Sequence[str] = ()) -> Optional[State]:
     """Shared reboot→poll SSH→SCP sysupgrade image→install→transition.
 
     Called by OEM_REBOOTING handler for both oem-http and oem-ftp methods.
@@ -74,6 +76,11 @@ def oem_reboot_wait_and_install(ctx, openwrt_ip: str, install_fn) -> Optional[St
         openwrt_ip: IP to poll for SSH after reboot
         install_fn: callable(ctx, openwrt_ip) that does the SCP + install.
                     Returns True on success, False on failure.
+
+    The install reboots a system that is answering on SSH right now, so the
+    boot it is started from is recorded first: OPENWRT_BOOTING then waits
+    for a boot other than that one (#1080). *install_processes* names what
+    install_fn leaves running on the unit while it writes (#1083).
 
     Returns:
         State.OPENWRT_BOOTING on success, State.FAILED on failure,
@@ -95,6 +102,7 @@ def oem_reboot_wait_and_install(ctx, openwrt_ip: str, install_fn) -> Optional[St
                 log("No sysupgrade image found — initramfs only, skipping permanent install")
                 return State.COMPLETE
 
+            _note_boot_id_before_flash(ctx, openwrt_ip, install_processes)
             success = install_fn(ctx, openwrt_ip)
             if success:
                 return State.OPENWRT_BOOTING
@@ -460,6 +468,19 @@ def oem_ftp_upload(stock_ip: str, username: str, password: str,
 # ─── Install functions ─────────────────────────────────────────
 
 
+def _run_install_command(command: list, timeout: int, label: str) -> None:
+    """Run the install command over SSH; a timeout leaves it running.
+
+    sysupgrade and mtd write hold the session until the unit reboots, so the
+    command can outlive its timeout. The flash goes on without us: the
+    caller moves on to the wait for the new boot instead of crashing (#1080).
+    """
+    try:
+        subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        log(f"{label} did not return within {timeout}s — still running on the unit.")
+
+
 def install_sysupgrade(ctx, openwrt_ip: str) -> bool:
     """SCP sysupgrade image to device and run sysupgrade -n. (GS1900-8HP style)"""
     sysupgrade_path = ctx.image_path
@@ -472,6 +493,8 @@ def install_sysupgrade(ctx, openwrt_ip: str) -> bool:
     log(f"Uploading sysupgrade image ({size_mb:.1f} MB) via SCP...")
 
     scp_result = subprocess.run(
+        # scp_cmd names the unit in the destination: a bare path would copy
+        # the image on the host instead (conwrt#1086).
         scp_cmd(openwrt_ip, sysupgrade_path, f"/tmp/{remote_name}", key=ctx.ssh_key_path),
         capture_output=True, text=True, timeout=120, check=False,
     )
@@ -484,12 +507,17 @@ def install_sysupgrade(ctx, openwrt_ip: str) -> bool:
     from platform_utils import detect_platform
     if detect_platform() == "openwrt":
         try:
-            from profile.overlay import build_overlay_tarball
-            overlay_path = build_overlay_tarball(disable_dhcp=True)
+            # Identity overlay (#828): config-driven; precedence lives in
+            # profile.overlay.resolve_overlay_identity — the one decision place.
+            from profile.overlay import build_overlay_tarball, resolve_overlay_identity
+            ident_ip, ident_keys = resolve_overlay_identity()
+            overlay_path = build_overlay_tarball(disable_dhcp=True,
+                                                 lan_ip=ident_ip,
+                                                 authorized_keys=ident_keys)
             overlay_name = os.path.basename(overlay_path)
             overlay_remote = f"/tmp/{overlay_name}"
             overlay_scp = subprocess.run(
-                scp_cmd(openwrt_ip, overlay_path, f"root@{openwrt_ip}:{overlay_remote}",
+                scp_cmd(openwrt_ip, overlay_path, overlay_remote,
                         key=ctx.ssh_key_path),
                 capture_output=True, text=True, timeout=30, check=False,
             )
@@ -507,10 +535,7 @@ def install_sysupgrade(ctx, openwrt_ip: str) -> bool:
                 pass
 
     log(f"Running {cmd}...")
-    subprocess.run(
-        ssh_cmd(openwrt_ip, cmd, key=ctx.ssh_key_path),
-        capture_output=True, text=True, timeout=30, check=False,
-    )
+    _run_install_command(ssh_cmd(openwrt_ip, cmd, key=ctx.ssh_key_path), 30, "sysupgrade")
     return True
 
 
@@ -558,10 +583,7 @@ def install_mtd_write(ctx, openwrt_ip: str) -> bool:
 
     install_cmd = " && ".join(commands)
     log(f"Running: {install_cmd}")
-    subprocess.run(
-        ssh_cmd(openwrt_ip, install_cmd, key=ctx.ssh_key_path),
-        capture_output=True, text=True, timeout=120, check=False,
-    )
+    _run_install_command(ssh_cmd(openwrt_ip, install_cmd, key=ctx.ssh_key_path), 120, "mtd write")
     return True
 
 
@@ -571,10 +593,12 @@ def install_mtd_write(ctx, openwrt_ip: str) -> bool:
 OEM_METHOD_CONFIG = {
     "oem-http": {
         "install_fn": install_sysupgrade,
+        "install_processes": ("sysupgrade",),
         "has_prepare": False,  # no FTP-enable step
     },
     "oem-ftp": {
         "install_fn": install_mtd_write,
+        "install_processes": ("mtd",),
         "has_prepare": True,   # must enable FTP service first
     },
 }
@@ -584,6 +608,12 @@ def get_oem_install_fn(method_name: str):
     """Get the install function for an OEM flash method."""
     config = OEM_METHOD_CONFIG.get(method_name, {})
     return config.get("install_fn", install_sysupgrade)
+
+
+def get_oem_install_processes(method_name: str) -> tuple:
+    """The processes the OEM flash method's install leaves on the unit."""
+    config = OEM_METHOD_CONFIG.get(method_name, {})
+    return config.get("install_processes", ("sysupgrade",))
 
 
 def oem_has_prepare_step(method_name: str) -> bool:

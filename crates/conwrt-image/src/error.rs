@@ -41,7 +41,7 @@ pub enum ImageError {
     /// A vanilla-image release string was not a full `X.Y.Z` version
     /// (mirrors the `ValueError` from `image_source.resolve_release`).
     #[error(
-        "invalid OpenWrt release '{0}': expected a full version like 24.10.2 (the model's openwrt.version is the ASU major, not a download release)"
+        "invalid OpenWrt release '{0}': expected a full version like 25.12.6 (the model's openwrt.version is the ASU major, not a download release)"
     )]
     InvalidRelease(String),
     /// The model's `openwrt.target` lacked the `<target>/<subtarget>`

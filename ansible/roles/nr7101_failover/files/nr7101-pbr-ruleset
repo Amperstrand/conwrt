@@ -1,0 +1,187 @@
+#!/bin/sh
+# nr7101-pbr-ruleset — prove the LIVE pbr chain, and retract stale rules.
+#
+# WHY A UCI ASSERTION IS NOT EVIDENCE
+#
+# Measured on 192.168.1.1 on 2026-12-15, AFTER the role's uci prune ran and the
+# converge reported success:
+#
+#   uci show pbr            only `config pbr 'config'`, `config policy 'nr7101_lan'`
+#   nft list chain inet fw4 pbr_prerouting
+#       iifname "br-lan" ... goto pbr_mark_0x020000 comment "NR7101 LAN failover"
+#       iifname "br-lan" ... goto pbr_mark_0x030000 comment "pbrprobe"
+#
+# LAN traffic was still being steered at the metered leg by a rule the
+# configuration no longer contained. Two mechanisms keep it alive:
+#
+#   1. /usr/share/nftables.d/ruleset-post/30-pbr.nft holds the pbr rules
+#      INLINED — not an include of /var/run/pbr.nft. fw4 re-applies that
+#      snapshot on every firewall reload, so editing uci changes nothing until
+#      pbr regenerates the snapshot.
+#   2. With no uplink up pbr refuses to rebuild ("WARNING: Uplink/WAN interface
+#      is still down, going back to boot mode"), so /var/run/pbr.nft does not
+#      exist and neither `pbr reload` nor `firewall reload` alone retracts the
+#      stale rule.
+#
+# USAGE
+#   nr7101-pbr-ruleset --check [--owned NAME]
+#       READ-ONLY. Reads the live chain and extracts every `comment "<name>"`.
+#       Exits 0 only when the owned name is the only one present. An unreadable
+#       chain is a failure carrying the nft exit status — never a pass.
+#   nr7101-pbr-ruleset --flush-stale [--owned NAME]
+#       Opt-in retraction. Backs the snapshot up, removes ONLY the lines whose
+#       comment is a foreign name (every other line byte-identical), reloads
+#       fw4, waits, and re-reads the chain. Fails if a foreign comment survives,
+#       and refuses (`stale-rules:no-snapshot`) when there is no snapshot to
+#       edit — a blind delete leaves the pbr chains absent entirely (measured),
+#       which is not a fix.
+#
+# EXIT CODES
+#   0  the live chain carries only the owned policy / the retraction landed
+#   1  foreign comments are live, or the chain/snapshot could not be read
+#   2  usage error
+#
+# NOTE: this edits a GENERATED file. It is a retraction of a rule pbr itself no
+# longer wants, not a way to author policy; the next pbr rebuild overwrites it.
+
+set -u
+
+NFT_BIN="${NRF_NFT_BIN:-nft}"
+FIREWALL_BIN="${NRF_FIREWALL_BIN:-/etc/init.d/firewall}"
+SNAPSHOT="${NRF_SNAPSHOT:-/usr/share/nftables.d/ruleset-post/30-pbr.nft}"
+BACKUP_DIR="${NRF_BACKUP_DIR:-/etc/nr7101-failover}"
+SETTLE="${NRF_SETTLE:-5}"
+CHAIN="${NRF_CHAIN:-pbr_prerouting}"
+# The comment fw4 writes for the policy this role owns: the policy's `name`
+# option (tasks/main.yml writes it literally). The role passes it explicitly so
+# the gate cannot drift from the name it wrote.
+OWNED="${NRF_OWNED:-NR7101 LAN failover}"
+
+MODE=""
+say() { printf '%s\n' "$*"; }
+die() { say "FAIL:$*"; exit 1; }
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--check)       MODE=check; shift ;;
+		--flush-stale) MODE=flush; shift ;;
+		--owned)       [ $# -ge 2 ] || die "usage"; OWNED="$2"; shift 2 ;;
+		*)             say "usage: $0 --check|--flush-stale [--owned <comment>]"
+		               exit 2 ;;
+	esac
+done
+
+[ -n "$MODE" ] || { say "usage: $0 --check|--flush-stale [--owned <comment>]"; exit 2; }
+
+# The live chain, text form. `nft` exits non-zero when the table/chain is not
+# there, and that is a fact about the ruleset, not a reason to shrug: the caller
+# gets the status and fails closed.
+read_chain() {
+	_rc=0
+	_out="$("$NFT_BIN" list chain inet fw4 "$CHAIN" 2>/dev/null)" || _rc=$?
+	printf '%s' "$_out"
+	return "$_rc"
+}
+
+# Every `comment "<name>"` value in the chain, one per line.
+#
+# The comment is the only stable identity fw4 gives a pbr rule: the mark is
+# derived from the interface, the match is derived from the policy, and the
+# handle changes on every reload. A comment string containing a quote is cut at
+# the quote by this expression — that is visible as a name that matches nothing
+# and therefore FAILS the gate, which is the safe direction.
+comment_names() {
+	sed -n 's/.*comment "\([^"]*\)".*/\1/p'
+}
+
+# Comments that are not the owned policy's name, deduplicated, space separated.
+foreign_names() {
+	comment_names | awk -v own="$OWNED" '$0 != own && !seen[$0]++ { printf "%s ", $0 }' \
+		| sed 's/ *$//'
+}
+
+chain_fail() {
+	_rc="$1"
+	say "stale-rules:unreadable(chain=inet fw4 $CHAIN nft-rc=$_rc)"
+	say "FAIL:cannot read the live pbr chain (nft exit $_rc); refusing to report a ruleset this gate could not see"
+	exit 1
+}
+
+case "$MODE" in
+check)
+	chain="$(read_chain)" || chain_fail "$?"
+	foreign="$(printf '%s\n' "$chain" | foreign_names)"
+	names="$(printf '%s\n' "$chain" | comment_names | sort -u | tr '\n' ' ' | sed 's/ *$//')"
+	if [ -n "$foreign" ]; then
+		say "stale-rules:live(foreign=$foreign owned=$OWNED)"
+		for _n in $foreign; do say "FAIL:foreign-policy-live:$_n"; done
+		say "FAIL:the live chain inet fw4 $CHAIN carries policy comments this role does not own."
+		say "  While pbr is in boot mode (no uplink up: 'Uplink/WAN interface is still down,"
+		say "  going back to boot mode') it does not rebuild, so the generated snapshot"
+		say "  $SNAPSHOT"
+		say "  is authoritative and fw4 re-applies it on every reload. A uci edit alone"
+		say "  retracts nothing. Re-run with -e nr7101_failover_flush_stale_ruleset=true"
+		say "  to back the snapshot up and remove the foreign lines, or fix the uplink and"
+		say "  let pbr regenerate it (conwrt#1214)."
+		exit 1
+	fi
+	if [ -z "$names" ]; then
+		say "stale-rules:no-owned-rule($OWNED)"
+		say "FAIL:the live chain inet fw4 $CHAIN carries no policy comment at all, so the policy is not applied"
+		exit 1
+	fi
+	say "stale-rules:clean(owned=$OWNED)"
+	;;
+
+flush)
+	chain="$(read_chain)" || chain_fail "$?"
+	foreign="$(printf '%s\n' "$chain" | foreign_names)"
+	if [ -z "$foreign" ]; then
+		say "stale-rules:none(owned=$OWNED)"
+		exit 0
+	fi
+	if [ ! -f "$SNAPSHOT" ]; then
+		say "stale-rules:no-snapshot($SNAPSHOT)"
+		say "FAIL:foreign comments are live ($foreign) but there is no generated snapshot to edit."
+		say "  pbr never generated one (boot mode). Deleting the snapshot blind leaves the"
+		say "  pbr chains ABSENT, which is not a retraction (measured, conwrt#1214)."
+		exit 1
+	fi
+	mkdir -p "$BACKUP_DIR" || die "cannot create $BACKUP_DIR"
+	bak="$BACKUP_DIR/nft-snapshot-$(date +%s).bak"
+	cp "$SNAPSHOT" "$bak" || die "cannot back up $SNAPSHOT to $bak"
+	# Remove ONLY the lines whose comment is a foreign name. Every other line is
+	# emitted byte-identical — awk, not a greedy sed: a rule line carries braces,
+	# quotes and a pipe-delimited mark, and a pattern-based rewrite of it is how a
+	# neighbouring rule gets mangled.
+	tmp="$SNAPSHOT.nrtmp.$$"
+	awk -v foreign=" $foreign " '
+		{
+			line = $0
+			drop = 0
+			while (match(line, /comment "[^"]*"/)) {
+				name = substr(line, RSTART + 9, RLENGTH - 10)
+				if (index(foreign, " " name " ") > 0) { drop = 1; break }
+				line = substr(line, RSTART + RLENGTH)
+			}
+			if (!drop) print
+		}' "$SNAPSHOT" > "$tmp" || { rm -f "$tmp"; die "cannot rewrite $SNAPSHOT"; }
+	# Leave the file mode alone: fw4 reads it, and a mode change is a new defect.
+	chmod --reference="$SNAPSHOT" "$tmp" 2>/dev/null || true
+	mv "$tmp" "$SNAPSHOT" || { rm -f "$tmp"; die "cannot replace $SNAPSHOT"; }
+	"$FIREWALL_BIN" reload >/dev/null 2>&1 || die "reload-failed: $FIREWALL_BIN reload"
+	[ "$SETTLE" = 0 ] || sleep "$SETTLE"
+	after="$(read_chain)" || chain_fail "$?"
+	left="$(printf '%s\n' "$after" | foreign_names)"
+	if [ -n "$left" ]; then
+		say "stale-rules:survived($left)"
+		say "snapshot-backup:$bak"
+		say "FAIL:the foreign comments are still live after the snapshot edit and a firewall reload"
+		exit 1
+	fi
+	say "stale-rules:retracted($(printf '%s' "$foreign" | tr ' ' ','))"
+	say "snapshot-backup:$bak"
+	;;
+esac
+
+exit 0

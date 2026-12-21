@@ -25,7 +25,6 @@ from inventory import append_to_inventory as _append_to_inventory
 from conwrt.monitors import check_ssh
 from conwrt.flash_utils import _wait_for_sysupgrade_reboot
 from conwrt.device_inventory import auto_detect_interface
-from conwrt.infrastructure import _generate_random_password
 
 _router_fingerprint = importlib.import_module("router-fingerprint")
 fingerprint_router = _router_fingerprint.fingerprint_router
@@ -610,17 +609,21 @@ def _cfg_install_ssh_key(ip: str, key_path: str, auth_key: str = "", ssh_key: st
 
 
 def _cfg_set_password(ip: str, password: str, ssh_key: str = "") -> bool:
-    """Set root password. Always runs (idempotent — setting same password is fine)."""
+    """Set root password. Always runs (idempotent — setting same password is fine).
+
+    The password travels on stdin, never in the command line, where the
+    unit's process list and any command log would show it.
+    """
     if not password:
         log("  Password: no password provided — skipping")
         return False
 
     log("  Password: setting...")
-    pw_b64 = base64.b64encode(password.encode()).decode()
     r = run_ssh(
         ip,
-        f"printf '%s\\n%s\\n' \"$(echo '{pw_b64}' | base64 -d)\" \"$(echo '{pw_b64}' | base64 -d)\" | passwd root",
+        "passwd root",
         key=ssh_key,
+        input=f"{password}\n{password}\n",
     )
     if r.returncode != 0:
         log(f"  ⚠ Password: failed (rc={r.returncode})")
@@ -636,14 +639,23 @@ def _record_configure_inventory(
     model_id: str = "",
     ssh_key_path: str = "",
     wan_ssh: bool = False,
+    password_set: Optional[bool] = None,
 ) -> None:
     """Fingerprint router and append configuration results to inventory.jsonl.
 
-    Called from cmd_configure after successful configuration. Records the
-    generated password, serial (if provided), MAC addresses, and device
-    identity so we have a permanent record of what was configured.
+    Called from cmd_configure after successful configuration. Records whether
+    a root password is on the unit (never the password itself), serial (if
+    provided), MAC addresses, and device identity so we have a permanent
+    record of what was configured.
+
+    ``password_set`` says whether the unit has one; without it, that is read
+    off ``password``, the password this run was given.
+
+    The unit is fingerprinted with the key configure dialed with. The
+    root-password audit has run by then, so a unit that came up blank has a
+    password now and answers nothing keyless.
     """
-    fp = fingerprint_router(ip)
+    fp = fingerprint_router(ip, key=ssh_key_path or None)
     if not fp:
         log("  ⚠ inventory: could not fingerprint router — skipping inventory write")
         return
@@ -681,7 +693,7 @@ def _record_configure_inventory(
         "ssh_key_fingerprint": sec.get("ssh_fingerprint", ""),
         "ssh_key_count": sec.get("ssh_key_count", 0),
         "wan_ssh_rules": sec.get("wan_ssh_rules", 0),
-        "password_set": bool(password),
+        "password_set": bool(password) if password_set is None else password_set,
         "wan_ssh_enabled": wan_ssh,
         "flashed_by": os.environ.get("USER", ""),
         "fingerprint_file": str(fp_path) if fp_path else "",
@@ -692,8 +704,8 @@ def _record_configure_inventory(
     try:
         _append_to_inventory(entry, str(inventory_path))
         log(f"  ✓ inventory: entry appended to {inventory_path}")
-        if password:
-            log(f"  ✓ inventory: password recorded for serial={serial or '(unknown)'}")
+        if entry["password_set"]:
+            log(f"  ✓ inventory: root password on the unit (serial={serial or '(unknown)'})")
     except (OSError, TypeError) as e:
         log(f"  ⚠ inventory: failed to write — {e}")
 
@@ -704,7 +716,9 @@ def _resolve_configure_options(
     """Resolve effective configure options (CLI overrides config.toml).
 
     Returns (password, ssh_private_key_path, ssh_pub_path, ssh_key_text, wan_ssh).
-    Password is empty when --no-password or when not configured.
+    The password is one the operator chose: `--password`, or a literal
+    `[password] mode`. It is empty for `--no-password`, `key-only`, `random`,
+    and a word that means "no password" — those are left to the audit.
     """
     from config import ConwrtConfig
     if not isinstance(cfg, ConwrtConfig):
@@ -713,19 +727,26 @@ def _resolve_configure_options(
     ssh_key_path = args.ssh_key or cfg.ssh_private_key_path or ""
     ssh_pub_path = cfg.ssh_public_key_path
     ssh_key_text = cfg.ssh_public_key_text
-    if args.ssh_key:
+    if args.ssh_key and args.ssh_key.endswith(".pub"):
         from pathlib import Path as _P
-        p = _P(args.ssh_key).expanduser()
-        if p.is_file() and p.suffix == ".pub":
-            ssh_pub_path = str(p)
+        from config import _resolve_private_from_public
+        ssh_pub_path = str(_P(args.ssh_key).expanduser())
+        # `-i` cannot use a public key. Dial with the private half next to it,
+        # else with the configured one. (Until 2026-12-11 the .pub itself was
+        # the transport identity: that only ever reached a unit through the
+        # blank-password login, never through the key being installed.)
+        private = _P(_resolve_private_from_public(ssh_pub_path))
+        ssh_key_path = str(private) if private.is_file() else (cfg.ssh_private_key_path or "")
 
     if args.no_password:
         password = ""
     elif args.password:
         password = args.password
-    elif cfg.password_is_random:
-        password = _generate_random_password()
     else:
+        # Only a password the operator chose. `mode = "random"` hands none:
+        # the audit sets one on a blank unit (recorded first) and leaves a
+        # password that exists alone. Until 2026-12-11 a fresh random one was
+        # drawn here on every run and set on the unit by the plan.
         password = cfg.password_literal or ""
 
     wan_ssh = cfg.wan_ssh

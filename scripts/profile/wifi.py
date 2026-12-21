@@ -294,7 +294,7 @@ def build_mgmt_wifi_script(txpower: Optional[int] = None) -> str:
         uci commit firewall
         uci commit dhcp
         /etc/init.d/network reload >/dev/null 2>&1 || true
-        wifi reload >/dev/null 2>&1 || wifi >/dev/null 2>&1 || true
+        wifi reload >/dev/null 2>&1 || true
         /etc/init.d/firewall restart >/dev/null 2>&1 || true
         /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
         """

@@ -16,6 +16,8 @@ dev = [
   "ruff>=0.6",
   "pyyaml>=6.0",
   "pyright>=1.1",
+  "pycryptodome>=3.20",  # zte_cfg_decrypt tests (3DES round-trips); RE tool dep
+  "jinja2>=3.1",  # nr7101 failover zone-guard tests render the role task's Jinja
 ]
 
 [tool.setuptools]
@@ -30,7 +32,7 @@ markers = [
   "flash: full flash lifecycle: recovery-http, sysupgrade (~10min)",
   "destructive: mutates device state (sysupgrade, firstboot)",
   "hardware: requires physical router connected via ethernet",
-  "integration: QEMU-backed tests under tests/integration (deselect with -m \"not integration\")",
+  "integration: tests that need a VM or throwaway network namespaces (deselect with -m \"not integration\")",
   "layer1: static, VM-free checks under tests/integration that stay in the fast unit tier",
   "live: hits real VPN provider APIs over the network (tests/live; credential-gated subset needs env secrets)",
 ]

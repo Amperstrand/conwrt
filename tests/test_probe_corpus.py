@@ -14,6 +14,10 @@ collapse into the four fallback addresses — the sweep universe is
 exactly [192.168.0.1, 192.168.1.1, 192.168.1.20, 192.168.8.1]. The
 corpus sanity assert keeps an accidentally-empty model read (which
 would produce the identical fallback-only list) from false-passing.
+
+2026-12-18: ``dlink-covr-c1200-a1`` is the first model whose recovery
+address (192.168.0.50, the tinytcp recovery loader) sits outside the
+fallbacks — a deliberate golden update, reviewed with the model.
 """
 from __future__ import annotations
 

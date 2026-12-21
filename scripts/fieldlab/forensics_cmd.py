@@ -21,6 +21,9 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from ssh_utils import scp_cmd
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 FORENSICS_DIR = REPO_ROOT / "backups" / "forensics"
@@ -53,11 +56,12 @@ def _scp_pass(ip: str, password: str, remote: str, local: str, bind: str = "",
     sshpass = shutil.which("sshpass")
     if not sshpass:
         return subprocess.CompletedProcess(args=[], returncode=127, stdout="", stderr="no sshpass")
-    cmd = [sshpass, "-p", password, "scp", "-O", "-o", "StrictHostKeyChecking=no",
-           "-o", "UserKnownHostsFile=/dev/null"]
+    options = ["-O", "-o", "StrictHostKeyChecking=no",
+               "-o", "UserKnownHostsFile=/dev/null"]
     if bind:
-        cmd += ["-o", f"BindAddress={bind}"]
-    cmd += [f"root@{ip}:{remote}", local]
+        options += ["-o", f"BindAddress={bind}"]
+    cmd = scp_cmd(ip, local, remote, from_remote=True,
+                  prefix=[sshpass, "-p", password], options=options)
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
 
 

@@ -26,8 +26,10 @@ conwrt-agent-proto = { path = "../../crates/conwrt-agent-proto" }
 conwrt-image = { path = "../../crates/conwrt-image" }
 conwrt-serial = { path = "../../crates/conwrt-serial" }
 conwrt-maas = { path = "../../crates/conwrt-maas" }
+conwrt-protocols = { path = "../../crates/conwrt-protocols" }
 conwrt-zycast = { path = "../../crates/conwrt-zycast" }
 conwrt-probe-core = { path = "../../crates/conwrt-probe-core" }
+conwrt-profiles = { path = "../../crates/conwrt-profiles", features = ["toml"] }
 clap = { workspace = true }
 pollster = { workspace = true }
 tokio = { workspace = true }

@@ -29,11 +29,16 @@ dhcp.@host[1].name='ap-two'
 
 DUP_MAC_UCI = HEALTHY_UCI.replace("aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:01")
 
+# What the ERX answers for each probe of a healthy `check`. The crash count
+# is BusyBox `grep -c` with nothing matched: it prints `0` and exits 1. (With
+# the `|| echo 0` the command carried until #1036 the router sent `0\n0\n`,
+# and the check raised on it: the fake here had answered the shape the author
+# expected, not the bytes the router sends.)
 HEALTHY_CHECK = {
-    "pgrep dnsmasq": "1234",
-    "nslookup": "Server: 127.0.0.1\nAddress: 142.250.0.1",
-    "dhcp.leases": "3",
-    "logread": "0",
+    "pgrep dnsmasq": ("1234\n", 0),
+    "nslookup": ("Server: 127.0.0.1\nAddress: 142.250.0.1", 0),
+    "dhcp.leases": ("3", 0),
+    "logread": ("0\n", 1),
 }
 
 
@@ -141,15 +146,62 @@ class TestCheckFailsClosed:
         assert "cannot reach" in out
 
     def test_healthy_check_still_passes(self, monkeypatch, capsys) -> None:
-        fake_ssh(monkeypatch, {
-            "pgrep dnsmasq": (0, HEALTHY_CHECK["pgrep dnsmasq"], ""),
-            "nslookup": (0, HEALTHY_CHECK["nslookup"], ""),
-            "dhcp.leases": (0, HEALTHY_CHECK["dhcp.leases"], ""),
-            "logread": (0, HEALTHY_CHECK["logread"], ""),
-        })
+        # Each answer carries the exit status the router gives it: the crash
+        # count is a `grep -c` that matched nothing (rc 1), and that is healthy.
+        fake_ssh(monkeypatch, {needle: (rc, text, "") for needle, (text, rc) in HEALTHY_CHECK.items()})
         rc = guard.cmd_check()
         assert rc == 0
         assert "HEALTHY" in capsys.readouterr().out
+
+    def test_the_crash_count_command_has_no_fallback_behind_grep_c(self, monkeypatch, capsys) -> None:
+        """`grep -c` prints the count itself; a `|| echo 0` behind it prints a
+        second one, and that is what made every healthy router raise (#1036)."""
+        sent: list[str] = []
+        real = guard.ssh
+
+        def recording(cmd: str, **kw):
+            sent.append(cmd)
+            return real(cmd, **kw)
+
+        monkeypatch.setattr(guard, "ssh", recording)
+        fake_ssh(monkeypatch, {needle: (rc, text, "") for needle, (text, rc) in HEALTHY_CHECK.items()})
+        assert guard.cmd_check() == 0
+        crash_cmd = next(c for c in sent if "grep -c" in c)
+        assert "|| echo" not in crash_cmd
+        assert "logread" in crash_cmd
+
+    def test_crash_entries_are_unhealthy(self, monkeypatch, capsys) -> None:
+        fake_ssh(monkeypatch, {
+            **{needle: (rc, text, "") for needle, (text, rc) in HEALTHY_CHECK.items()},
+            "logread": (0, "2\n", ""),
+        })
+        rc = guard.cmd_check()
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "dnsmasq has 2 crash log entries" in out
+
+    def test_a_count_that_cannot_be_read_is_unhealthy_not_a_traceback(self, monkeypatch, capsys) -> None:
+        # The bytes the old fallback produced: two zeros, no single count.
+        fake_ssh(monkeypatch, {
+            **{needle: (rc, text, "") for needle, (text, rc) in HEALTHY_CHECK.items()},
+            "logread": (0, "0\n0\n", ""),
+        })
+        rc = guard.cmd_check()
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "dnsmasq crash count unreadable: '0\\n0'" in out
+        assert "HEALTHY: dnsmasq fully operational" not in out
+
+    def test_an_unreadable_lease_count_is_unhealthy_not_a_traceback(self, monkeypatch, capsys) -> None:
+        fake_ssh(monkeypatch, {
+            **{needle: (rc, text, "") for needle, (text, rc) in HEALTHY_CHECK.items()},
+            "dhcp.leases": (0, "wc: parse error", ""),
+        })
+        rc = guard.cmd_check()
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "DHCP lease count unreadable" in out
+        assert "HEALTHY: dnsmasq fully operational" not in out
 
     def test_dnsmasq_down_is_unhealthy_not_crash(self, monkeypatch, capsys) -> None:
         # pgrep rc=1 with no output is a remote *result*, not a channel
@@ -158,7 +210,7 @@ class TestCheckFailsClosed:
             "pgrep dnsmasq": (1, "", ""),
             "nslookup": (0, "Server: 127.0.0.1\nAddress: 142.250.0.1", ""),
             "dhcp.leases": (0, "3", ""),
-            "logread": (0, "0", ""),
+            "logread": (1, "0\n", ""),
         })
         rc = guard.cmd_check()
         out = capsys.readouterr().out

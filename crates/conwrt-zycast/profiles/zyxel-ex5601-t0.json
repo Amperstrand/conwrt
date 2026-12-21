@@ -1,0 +1,51 @@
+{
+  "model": "EX5601-T0",
+  "vendor": "Zyxel",
+  "aliases": ["Zyxel EX5601-T0 WiFi 6 extender", "BT Whole Home WiFi EX5601"],
+  "profile_version": 1,
+  "zytrx": {
+    "board_id": "EX5601-T0",
+    "chip_id": "MT7986A",
+    "model_id": null
+  },
+  "hardware": {
+    "soc": "MT7986A (Filogic 830)",
+    "architecture": "aarch64",
+    "ram_mb": 512,
+    "flash": null
+  },
+  "zycast": {
+    "destination": "225.0.0.0",
+    "port": 5631,
+    "source_port": 5634,
+    "chunk_size": 1024,
+    "packet_delay_ms": 20,
+    "supported_types": ["ras"],
+    "writes_both_partitions": false,
+    "write_map": {},
+    "max_image_bytes": 67108864,
+    "bootloader_family": "multiboot-1.6-signed",
+    "signature_gate": true,
+    "default_flags": ["set-debug"],
+    "country_code": "FF"
+  },
+  "partitions": [
+    { "name": "BL2", "offset": 0, "size": 1048576, "read_only": true },
+    { "name": "u-boot-env", "offset": 1048576, "size": 524288, "read_only": false },
+    { "name": "Factory", "offset": 1572864, "size": 2097152, "read_only": true },
+    { "name": "FIP", "offset": 3604480, "size": 1761280, "read_only": true },
+    { "name": "zloader", "offset": 5406720, "size": 262144, "read_only": true },
+    { "name": "ubi", "offset": 5767168, "size": 67108864, "read_only": false },
+    { "name": "ubi2", "offset": 73007104, "size": 67108864, "read_only": true }
+  ],
+  "evidence": {
+    "grade": "unverified",
+    "sources": [
+      "https://forum.openwrt.org/t/adding-openwrt-support-for-zyxel-ex5601-t0/155914/113",
+      "https://github.com/openwrt/openwrt/blob/master/target/linux/mediatek/dts/mt7986a-zyxel-ex5601-t0-stock.dts",
+      "https://lists.infradead.org/pipermail/lede-commits/2023-May/018475.html",
+      "https://github.com/pameruoso/zyxel-ex5601t0/tree/V5.70(ACDZ.0)C0"
+    ],
+    "notes": "The stock boot chain (BL2/FIP/zloader with a dedicated 'zloader' partition at 0x540000) contains the Multiboot multicast receiver, BUT the closest observed test (a DX5401-B1, same 'Multiboot client version: 1.6' family, see its profile) showed the receiver accepting the zycast transfer and then REFUSING the flash at 'Verifying Digital Signature'. Whether EX5601-T0 firmware images carry the same signature gate is untested; the OpenWrt port works around the bootloader entirely (Zloader dual-boot UBI/UBI2, U-Boot modifications; ubootmod DTS removes the stock partitions). This profile is signature-gated and unverified: conwrt refuses to send to it. Use the documented OpenWrt port path instead. Read 2026-12-21 from a public copy of the vendor's build tree for V5.70(ACDZ.0)C0: its configuration names the product EX5601-T0 and sets the model id to 4A01, a four-character string in a 256-byte zyfwinfo record that the upgrade image packs next to the kernel and the root file system, with a checksum for each. That is a different scheme from the four BCD digits of the zytrx header, so it is not a zytrx.model_id and that field stays empty. The tree's sysupgrade recipe appends OpenWrt metadata signed with the vendor's usign key; whether the refusal at 'Verifying Digital Signature' checks that block is not known. Its factory image carries the UBI volumes kernel, rootfs, zyfwinfo, zydefault and rootfs_data, and the running system's own upgrade takes a tar. The tree's production config lays the flash out as bootloader 0x0-0x580000, ubi 0x580000-0x4580000, ubi2 0x4580000-0x8580000 and romfile 0x8580000-0x8780000; no unit was read to confirm it."
+  }
+}

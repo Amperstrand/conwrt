@@ -16,6 +16,8 @@ Design rules (see data/lab.yaml header + AGENTS.md):
 from __future__ import annotations
 import argparse, os, ipaddress, json, re, subprocess, sys, tempfile
 from pathlib import Path
+from conwrt.sshbench import ssh_opts
+from ssh_utils import scp_cmd
 
 import yaml  # PyYAML (repo already depends on it via labgrid tooling)
 
@@ -119,7 +121,7 @@ def cmd_deploy_exporter(cfg: dict) -> int:
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as f:
         f.write(cmd_emit_exporter(cfg))
         tmp = f.name
-    put = sh(["scp", "-q", tmp, f"{host}:{remote_path}.new"])
+    put = sh(scp_cmd(host, tmp, f"{remote_path}.new", options=["-q"], user=None))
     print(put.stdout.strip() or put.stderr.strip())
     activated = sh(["ssh", host, f"cp {remote_path} {remote_path}.bak && mv {remote_path}.new {remote_path} && "
                             "(systemctl --user restart conwrt-exporter 2>/dev/null || "
@@ -138,7 +140,7 @@ def cmd_reconcile(cfg: dict) -> int:
     drift = []
     switch = cfg["devices"]["gs1900-bench"]["mgmt"]
     # 1. bench switch uptime (self-reboot detection)
-    up = sh(["ssh", "-o", "BatchMode=yes", f"root@{switch}", "uptime"])
+    up = sh(["ssh", *ssh_opts(batch=True), f"root@{switch}", "uptime"])
     m = re.search(r"up (\d+) min", up.stdout)
     if m and int(m.group(1)) < 30:
         drift.append(f"gs1900-bench: uptime {m.group(1)}min — REBOOTED, failsafes likely DISARMED "
@@ -157,7 +159,7 @@ def cmd_reconcile(cfg: dict) -> int:
         if mg == via:
             print(f"SKIP      {name}: {mg} (is the probe host)")
             continue
-        r = sh(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", f"root@{via}",
+        r = sh(["ssh", *ssh_opts(timeout=6, batch=True), f"root@{via}",
                 f"ip neigh show {mg} 2>/dev/null | head -1"], timeout=15)
         neigh = r.stdout
         status = "REACHABLE" if ("lladdr" in neigh and "FAILED" not in neigh) else "STALE" if "STALE" in neigh else "NOT-SEEN"

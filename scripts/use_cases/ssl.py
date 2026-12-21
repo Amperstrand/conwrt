@@ -81,7 +81,13 @@ def download_qip_cert(lan_ip: str, dest_dir: str) -> tuple[str, str, str]:
         content = f.read()
 
     cert_match = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", content, re.DOTALL)
-    key_match = re.search(r"-----BEGIN .*PRIVATE KEY-----.*?-----END .*PRIVATE KEY-----", content, re.DOTALL)
+    # #809: the prefix was '.*' with DOTALL, greedily matching from the
+    # CERTIFICATE header (dashes span blocks) — the key file began with a
+    # cert block. The [A-Z0-9 ]* class cannot contain dashes, so the match
+    # can only anchor at a genuine PRIVATE KEY header.
+    key_match = re.search(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        content, re.DOTALL)
 
     if cert_match:
         with open(cert_path, "w") as f:
@@ -121,7 +127,7 @@ def deploy_ssl_post_flash(
     Returns:
         True on success.
     """
-    from ssh_utils import ssh_cmd
+    from ssh_utils import ssh_cmd, scp_cmd
 
     def _log(msg: str) -> None:
         if log:
@@ -160,20 +166,20 @@ def deploy_ssl_post_flash(
     _log(f"Transferring certs to router at {ip}...")
     remote_dir = "/etc/tollgate/ssl"
     for local_path, remote_name in [(cert_path, os.path.basename(cert_path)), (key_path, os.path.basename(key_path))]:
-        scp_args: list[str] = ["scp", "-O"]
+        scp_args: list[str] = ["-O"]
         if ssh_key:
             scp_args += ["-i", ssh_key]
         scp_args += [
             "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null",
-            local_path,
-            f"root@{ip}:{remote_dir}/{remote_name}",
         ]
         # Ensure remote dir exists
         mkdir_cmd = ssh_cmd(ip, f"mkdir -p {remote_dir}", key=ssh_key or None)
         subprocess.run(mkdir_cmd, capture_output=True, text=True, timeout=10)
 
-        scp_result = subprocess.run(scp_args, capture_output=True, text=True, timeout=30)
+        scp_result = subprocess.run(
+            scp_cmd(ip, local_path, f"{remote_dir}/{remote_name}", options=scp_args),
+            capture_output=True, text=True, timeout=30)
         if scp_result.returncode != 0:
             _log(f"SCP failed for {remote_name}: {scp_result.stderr.strip()}")
             return False

@@ -181,7 +181,8 @@ All arithmetic on BE-read u32s (bswap thunk FUN_8402eff0):
    CRC = standard reflected CRC-32 (poly 0xEDB88320, init 0xFFFFFFFF, final XOR)
    — u-boot `crc32`, identical to `zytrx.c` `crc32buf`.
 5. Pass → "Image checking PASS! Start upgrading…", s4=1.
-   (`kernelChksum` @+0x128 `[fam]` is not validated.)
+    (`kernelChksum` @+0x16c `[fam]` is not validated — here, nor by any other
+    receiver read since: `issues/006-image-format-generations.md`, W5.)
 
 ### 7.3 Dual-slot write condition (the upstream "NOTE")
 With s4=1 (valid HDR0 chain) and op=1:

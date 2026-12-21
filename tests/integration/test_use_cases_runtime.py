@@ -59,7 +59,7 @@ def _configure_and_verify(config_toml_content, openwrt_vm, checks):
 def test_doh_configures_resolver(openwrt_vm):
     _configure_and_verify("""\
         [password]
-        mode = "none"
+        mode = "key-only"
         [network]
         lan_ip_mode = "keep"
         [use_cases]
@@ -74,7 +74,7 @@ def test_doh_configures_resolver(openwrt_vm):
 def test_ssh_hardening_disables_passwords(openwrt_vm):
     _configure_and_verify("""\
         [password]
-        mode = "none"
+        mode = "key-only"
         [network]
         lan_ip_mode = "keep"
         [use_cases]
@@ -87,7 +87,7 @@ def test_ssh_hardening_disables_passwords(openwrt_vm):
 def test_wireguard_client_configures_peer(openwrt_vm):
     _configure_and_verify("""\
         [password]
-        mode = "none"
+        mode = "key-only"
         [network]
         lan_ip_mode = "keep"
         [use_cases]
@@ -107,7 +107,7 @@ def test_wireguard_client_configures_peer(openwrt_vm):
 def test_wireguard_server_auto_generates_key(openwrt_vm):
     _configure_and_verify("""\
         [password]
-        mode = "none"
+        mode = "key-only"
         [network]
         lan_ip_mode = "keep"
         [use_cases]
@@ -125,7 +125,7 @@ def test_wireguard_server_auto_generates_key(openwrt_vm):
 def test_vpn_node_generates_listing_script(openwrt_vm):
     _configure_and_verify("""\
         [password]
-        mode = "none"
+        mode = "key-only"
         [network]
         lan_ip_mode = "keep"
         [use_cases]
@@ -144,7 +144,7 @@ def test_vpn_node_generates_listing_script(openwrt_vm):
 def test_nodns_configures_dnsmasq(openwrt_vm):
     _configure_and_verify("""\
         [password]
-        mode = "none"
+        mode = "key-only"
         [network]
         lan_ip_mode = "keep"
         [use_cases]
@@ -157,7 +157,7 @@ def test_nodns_configures_dnsmasq(openwrt_vm):
 def test_combined_sqm_doh_hardening(openwrt_vm):
     _configure_and_verify("""\
         [password]
-        mode = "none"
+        mode = "key-only"
         [network]
         lan_ip_mode = "keep"
         [use_cases]

@@ -1,6 +1,8 @@
 """Tests for SSH/SCP command builders."""
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -10,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 from ssh_utils import (
     DROPBEAR_AUTH_KEYS_PATH,
     DROPBEAR_SSH_OPTIONS,
+    _read_boot_id,
+    _read_boot_state,
     check_ssh,
     run_ssh,
     scp_cmd,
@@ -112,10 +116,18 @@ class TestScpCmd(TestCase):
         cmd = scp_cmd("192.168.1.1", "/tmp/fw.bin", "/tmp/fw.bin", dropbear_target=False)
         self.assertNotIn("HostKeyAlgorithms=+ssh-rsa,ssh-ed25519", cmd)
 
-    def test_src_and_dst_at_end(self):
+    def test_the_unit_is_the_last_operand(self):
         cmd = scp_cmd("10.0.0.1", "/local/fw.bin", "/remote/fw.bin")
         self.assertEqual(cmd[-2], "/local/fw.bin")
-        self.assertEqual(cmd[-1], "/remote/fw.bin")
+        self.assertEqual(cmd[-1], "root@10.0.0.1:/remote/fw.bin")
+
+    def test_a_download_puts_the_unit_first(self):
+        cmd = scp_cmd("10.0.0.1", "/local/fw.bin", "/remote/fw.bin", from_remote=True)
+        self.assertEqual(cmd[-2:], ["root@10.0.0.1:/remote/fw.bin", "/local/fw.bin"])
+
+    def test_several_uploads_end_in_one_operand(self):
+        cmd = scp_cmd("10.0.0.1", ["/a", "/b"], "/remote/")
+        self.assertEqual(cmd[-3:], ["/a", "/b", "root@10.0.0.1:/remote/"])
 
 
 class TestDropbearConstants(TestCase):
@@ -252,6 +264,135 @@ class TestCheckSsh(TestCase):
         check_ssh("192.168.1.1", connect_timeout=7)
         _, kwargs = mock_run_ssh.call_args
         self.assertEqual(kwargs["timeout"], 12)
+
+
+class TestReadBootId(TestCase):
+    @patch("ssh_utils.run_ssh")
+    def test_reads_the_kernel_boot_id(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="boot-a\n", stderr="")
+        self.assertEqual(_read_boot_id("192.168.1.1"), "boot-a")
+        self.assertEqual(mock_run.call_args[0][1], "cat /proc/sys/kernel/random/boot_id")
+
+    @patch("ssh_utils.run_ssh")
+    def test_probes_the_unit_like_the_reachability_check(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="boot-a\n", stderr="")
+        _read_boot_id("192.168.1.1")
+        self.assertEqual(mock_run.call_args.kwargs, {"connect_timeout": 3, "timeout": 8})
+
+    @patch("ssh_utils.subprocess.run")
+    def test_reaches_the_unit_through_the_same_door_as_check_ssh(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout="SSH_OK\n", stderr="")
+        check_ssh("192.168.1.1")
+        reach = mock_run.call_args[0][0]
+        mock_run.return_value = MagicMock(returncode=0, stdout="boot-a\n", stderr="")
+        _read_boot_id("192.168.1.1")
+        probe = mock_run.call_args[0][0]
+        self.assertEqual(probe[:-1], reach[:-1])
+        self.assertNotIn("-i", probe)
+
+    @patch("ssh_utils.run_ssh")
+    def test_empty_when_the_command_fails(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=255, stdout="", stderr="Permission denied")
+        self.assertEqual(_read_boot_id("192.168.1.1"), "")
+
+    @patch("ssh_utils.run_ssh")
+    def test_empty_when_nothing_is_printed(self, mock_run):
+        mock_run.return_value = MagicMock(returncode=0, stdout=" \n", stderr="")
+        self.assertEqual(_read_boot_id("192.168.1.1"), "")
+
+    @patch("ssh_utils.run_ssh",
+           side_effect=[subprocess.TimeoutExpired("ssh", 8), OSError("ssh: not found")])
+    def test_empty_when_ssh_cannot_run(self, mock_run):
+        self.assertEqual(_read_boot_id("192.168.1.1"), "")
+        self.assertEqual(_read_boot_id("192.168.1.1"), "")
+
+
+class TestReadBootState(TestCase):
+    """The boot id and the install process come over ONE SSH invocation (#1083)."""
+
+    def _read(self, processes, stdout, rc=0):
+        with patch("ssh_utils.run_ssh") as mock_run:
+            mock_run.return_value = MagicMock(returncode=rc, stdout=stdout, stderr="")
+            answer = _read_boot_state("192.168.1.1", processes)
+        return answer, mock_run.call_args[0][1]
+
+    def test_no_process_named_reads_the_boot_id_alone(self):
+        answer, command = self._read((), "boot-a\n")
+        self.assertEqual(answer, ("boot-a", None))
+        self.assertEqual(command, "cat /proc/sys/kernel/random/boot_id")
+
+    def test_the_processes_are_named_in_the_same_invocation(self):
+        answer, command = self._read(("sysupgrade", "mtd"), "boot-a\nINSTALL=0\n")
+        self.assertEqual(answer, ("boot-a", True))
+        self.assertTrue(command.startswith("cat /proc/sys/kernel/random/boot_id; "))
+        self.assertIn("[s]ysupgrade", command)
+        self.assertIn("[m]td", command)
+
+    def test_no_install_process_running(self):
+        answer, _command = self._read(("sysupgrade",), "boot-a\nINSTALL=1\n")
+        self.assertEqual(answer, ("boot-a", False))
+
+    def test_an_unreadable_process_list_is_no_evidence(self):
+        for tail in ("INSTALL=unknown", "INSTALL=2", ""):
+            with self.subTest(tail=tail):
+                answer, _command = self._read(("sysupgrade",), "boot-a\n" + tail + "\n")
+                self.assertEqual(answer, ("boot-a", None))
+
+    def test_an_unreadable_boot_id(self):
+        answer, _command = self._read(("sysupgrade",), "INSTALL=0\n")
+        self.assertEqual(answer[0], "")
+        answer, _command = self._read(("sysupgrade",), "boot-a\nINSTALL=0\n", rc=255)
+        self.assertEqual(answer, ("", None))
+
+    def _unit_answer(self, processes, process_lines):
+        """The real probe command under a local shell against a scripted
+        process list, the way a unit answers it. The list ends with the
+        command line of the shell running the probe, which names the process
+        it looks for."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp)
+            (fake / "boot_id").write_text("boot-a\n")
+            (fake / "listing").write_text("".join(line + "\n" for line in process_lines))
+            (fake / "cat").write_text(
+                "#!/bin/sh\n"
+                f'[ "$1" = /proc/sys/kernel/random/boot_id ] && exec /bin/cat "{tmp}/boot_id"\n'
+                'exec /bin/cat "$@"\n')
+            (fake / "ps").write_text(
+                "#!/bin/sh\n"
+                f'cat "{tmp}/listing"; tr "\\0" " " < /proc/$PPID/cmdline 2>/dev/null; echo\n')
+            for name in ("cat", "ps"):
+                (fake / name).chmod(0o755)
+            env = {**os.environ, "PATH": tmp + os.pathsep + os.environ.get("PATH", "")}
+
+            def run(ip, command, **kwargs):
+                return subprocess.run(["sh", "-c", command], capture_output=True, text=True,
+                                      timeout=20, check=False, env=env)
+
+            with patch("ssh_utils.run_ssh", side_effect=run):
+                return _read_boot_state("192.168.1.1", processes)
+
+    def test_the_command_runs_and_finds_the_install_process(self):
+        answer = self._unit_answer(("sysupgrade",), [" 417 root     908 S    /bin/sh /sbin/sysupgrade -n /tmp/test.bin"])
+        self.assertEqual(answer, ("boot-a", True))
+
+    def test_the_command_runs_and_sees_the_install_process_gone(self):
+        answer = self._unit_answer(("sysupgrade",), [" 417 root     908 S    /bin/sh /sbin/mtd -r write /tmp/test.bin firmware"])
+        self.assertEqual(answer, ("boot-a", False))
+
+    def test_the_command_does_not_match_itself(self):
+        """The probe's own command line names the process it looks for."""
+        answer = self._unit_answer(("sysupgrade",), [])
+        self.assertEqual(answer, ("boot-a", False))
+
+    def test_unsafe_process_names_are_dropped(self):
+        answer, command = self._read(("bad'name", "-rf", ""), "boot-a\n")
+        self.assertEqual(answer, ("boot-a", None))
+        self.assertEqual(command, "cat /proc/sys/kernel/random/boot_id")
+
+    def test_an_install_name_with_a_dash_still_matches(self):
+        answer, command = self._read(("mtd-write",), "boot-a\nINSTALL=0\n")
+        self.assertEqual(answer, ("boot-a", True))
+        self.assertIn("[m]td-write", command)
 
 
 class TestPortSupport:

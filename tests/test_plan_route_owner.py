@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Tests for tools/nadanada/plan-nr7101-route-owner.py.
+
+The input is the real drift read off the bench unit on 2026-12-10:
+
+    cellgw    dev=wwand0  proto=dhcp   defaultroute=1   <- stale hand-made
+    cellular  dev=usb0    proto=dhcp   defaultroute=1   <- usb0 does not exist
+    wwan0     dev=wwand0  proto=wwand  defaultroute=0   <- the real manager
+
+Each test pins a decision that has a wrong-but-plausible alternative.
+"""
+import importlib.util
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location(
+    "planroc", ROOT / "tools" / "nadanada" / "plan-nr7101-route-owner.py"
+)
+planroc = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(planroc)
+
+
+def uci(**sections):
+    return sections
+
+
+DRIFTED = uci(
+    lan={".type": "interface", "device": "br-lan", "proto": "static"},
+    wwan={".type": "interface", "device": "phy0-sta0", "proto": "dhcp",
+          "metric": "20"},
+    cellgw={".type": "interface", "proto": "dhcp", "device": "wwand0",
+            "defaultroute": "1"},
+    cellular={".type": "interface", "proto": "dhcp", "device": "usb0",
+              "defaultroute": "1", "_device_exists": False},
+    wwan0={".type": "interface", "proto": "wwand", "device": "wwand0",
+           "defaultroute": "0", "modem": "wwmodem_auto"},
+)
+ZONE = ["wan", "wan6", "cellular", "wwan", "wwan0"]
+
+
+def test_competing_manager_on_same_device_is_deleted():
+    r = planroc.plan(DRIFTED, ZONE)
+    assert "cellgw" in r["delete"]
+
+
+def test_dead_device_interface_is_deleted():
+    # usb0 no longer exists; a dhcp interface on it is dead config.
+    r = planroc.plan(DRIFTED, ZONE)
+    assert "cellular" in r["delete"]
+
+
+def test_canonical_interface_is_never_deleted():
+    r = planroc.plan(DRIFTED, ZONE)
+    assert "wwan0" not in r["delete"]
+
+
+def test_wifi_uplink_is_left_alone():
+    # #1078's STA leg is independent; it must not be swept up by this fix.
+    r = planroc.plan(DRIFTED, ZONE)
+    assert "wwan" not in r["delete"]
+
+
+def test_defaultroute_is_set_on_the_canonical_interface():
+    r = planroc.plan(DRIFTED, ZONE)
+    assert ("wwan0", "defaultroute", "1") in r["set"]
+
+
+def test_zone_drops_only_deleted_names():
+    # Read live from the unit: the zone is 'wan wan6 cellular wwan wwan0'.
+    # `cellgw` installs a default route but is NOT in the zone at all — which
+    # is its own smell, but it means only `cellular` needs removing here.
+    r = planroc.plan(DRIFTED, ZONE)
+    assert r["zone_remove"] == ["cellular"]
+
+
+def test_a_clean_unit_needs_no_change():
+    clean = uci(
+        wwan={".type": "interface", "device": "phy0-sta0", "proto": "dhcp"},
+        wwan0={".type": "interface", "proto": "wwand", "device": "wwand0",
+               "defaultroute": "1"},
+    )
+    r = planroc.plan(clean, ["wan", "wan0", "wwan0"])
+    assert r["clean"] is True
+    assert r["delete"] == []
+    assert r["set"] == []
+
+
+def test_deletes_are_emitted_before_the_default_route_set():
+    # Order matters: the competing DHCP client must be gone before the
+    # canonical interface installs a default, or both write one and the winner
+    # is whichever netifd processes last.
+    r = planroc.plan(DRIFTED, ZONE)
+    r["_zone_all"] = ZONE
+    cmds = planroc.render_commands(r)
+    first_del = next(i for i, c in enumerate(cmds) if c.startswith("uci delete"))
+    first_set = next(i for i, c in enumerate(cmds)
+                     if c.startswith("uci set network.wwan0.defaultroute"))
+    assert first_del < first_set
+
+
+def test_zone_removal_emits_one_del_list_per_name():
+    # The first version joined them into "uci del_list ...='a' ; uci del_list
+    # ...='b'" as a SINGLE command line, which uci cannot parse.
+    r = planroc.plan(DRIFTED, ZONE)
+    r["zone_remove"] = ["cellular", "cellgw"]
+    r["_zone_all"] = ZONE
+    cmds = planroc.render_commands(r)
+    dels = [c for c in cmds if c.startswith("uci del_list")]
+    assert len(dels) == 2
+    assert all(c.count("uci") == 1 for c in dels)
+
+
+def test_no_add_list_rebuild():
+    # Re-adding every kept name is churn and can reorder the list.
+    r = planroc.plan(DRIFTED, ZONE)
+    r["_zone_all"] = ZONE
+    cmds = planroc.render_commands(r)
+    assert not any(c.startswith("uci add_list") for c in cmds)
+
+
+def test_commands_are_committed():
+    r = planroc.plan(DRIFTED, ZONE)
+    r["_zone_all"] = ZONE
+    cmds = planroc.render_commands(r)
+    assert "uci commit network" in cmds
+    assert "uci commit firewall" in cmds
+
+
+def test_wrong_proto_is_not_silently_rewritten():
+    # If wwan0.proto is not 'wwand', that is a different failure. The planner
+    # must not quietly change it — someone should look.
+    weird = uci(
+        wwan0={".type": "interface", "proto": "dhcp", "device": "wwand0",
+               "defaultroute": "1"},
+    )
+    r = planroc.plan(weird, ["wwan0"])
+    assert not any(s[1] == "proto" for s in r["set"])
+
+
+if __name__ == "__main__":
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v"]))

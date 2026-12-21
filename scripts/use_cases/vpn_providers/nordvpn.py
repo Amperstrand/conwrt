@@ -581,7 +581,7 @@ else
     uci commit dhcp
     uci commit firewall
     /etc/init.d/network reload >/dev/null 2>&1 || true
-    wifi >/dev/null 2>&1 || true
+    wifi reload >/dev/null 2>&1 || true
 
     # dnsmasq only registers dhcp-ranges for interfaces that are up at
     # (re)start. Run re-arm in the background: uci-defaults block the boot

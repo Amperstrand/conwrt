@@ -5,13 +5,17 @@ No hardware-mutating code paths (no SSH, network, serial, etc.).
 """
 from __future__ import annotations
 
+import itertools
 import queue
+import re
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
@@ -63,6 +67,19 @@ def _make_ctx(state=State.DETECTING, **overrides):
     )
     defaults.update(overrides)
     return RecoveryContext(**defaults)
+
+
+def _quiet_postflash_chain():
+    """Patch the whole post-flash chain at once; yields the mocks by name.
+
+    Same effect as the per-test decorator stacks: no step dials anything."""
+    return patch.multiple(
+        "conwrt.flash_dispatcher",
+        _restore_port_isolation=DEFAULT, _record_inventory=DEFAULT,
+        _deploy_tollgate_post_flash=DEFAULT, _register_wireguard_post_flash=DEFAULT,
+        _apply_sticker_credentials_post_flash=DEFAULT, _apply_profile_post_flash=DEFAULT,
+        _load_config=DEFAULT, _print_timeline=DEFAULT,
+    )
 
 
 # ===================================================================
@@ -726,6 +743,9 @@ class TestHandleSysupgradeUploading(TestCase):
     def setUp(self):
         from conwrt.flash_dispatcher import _handle_sysupgrade_uploading
         self.handler = _handle_sysupgrade_uploading
+        reader = patch("flash.context._read_boot_id", return_value="boot-a")
+        self.read_boot_id = reader.start()
+        self.addCleanup(reader.stop)
 
     @patch("conwrt.flash_dispatcher.sha256_file", return_value="abc123")
     @patch("conwrt.flash_dispatcher._flash_via_sysupgrade", return_value=True)
@@ -789,6 +809,43 @@ class TestHandleSysupgradeUploading(TestCase):
         call_args = mock_flash.call_args
         self.assertEqual(call_args[0][0], DEFAULT_IP)
 
+    @patch("conwrt.flash_dispatcher.sha256_file", return_value="abc123")
+    @patch("conwrt.flash_dispatcher._flash_via_sysupgrade", return_value=True)
+    def test_reads_the_boot_id_before_the_flash_starts(self, mock_flash, mock_sha):
+        order = MagicMock()
+        order.attach_mock(self.read_boot_id, "read_boot_id")
+        order.attach_mock(mock_flash, "flash")
+        ctx = _make_ctx(state=State.SYSUPGRADE_UPLOADING)
+        eq = queue.Queue()
+        self.handler(ctx, eq)
+        self.assertEqual([c[0] for c in order.mock_calls], ["read_boot_id", "flash"])
+        self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
+        self.assertTrue(ctx.flash_from_running_boot)
+        self.assertEqual(self.read_boot_id.call_args[0][0], mock_flash.call_args[0][0])
+
+    @patch("conwrt.flash_dispatcher.sha256_file", return_value="abc123")
+    @patch("conwrt.flash_dispatcher._flash_via_sysupgrade", return_value=True)
+    def test_flashes_even_when_the_boot_id_cannot_be_read(self, mock_flash, mock_sha):
+        self.read_boot_id.return_value = ""
+        ctx = _make_ctx(state=State.SYSUPGRADE_UPLOADING)
+        eq = queue.Queue()
+        self.handler(ctx, eq)
+        self.assertEqual(ctx.state, State.SYSUPGRADE_REBOOTING)
+        self.assertEqual(ctx.pre_flash_boot_id, "")
+
+    @patch("conwrt.flash_dispatcher.load_model", return_value={
+        "flash_methods": {"mtd-write": {"command": "mtd -r write /tmp/fw.bin firmware"}}
+    })
+    @patch("conwrt.flash_dispatcher.sha256_file", return_value="deadbeef")
+    @patch("conwrt.flash_dispatcher._flash_via_mtd_write", return_value=True)
+    def test_mtd_write_reads_the_boot_id_first(self, mock_mtd, mock_sha, mock_model):
+        profile = _make_profile(flash_method="mtd-write", name="test-model", openwrt_ip="10.0.0.9")
+        ctx = _make_ctx(state=State.SYSUPGRADE_UPLOADING, profile=profile)
+        eq = queue.Queue()
+        self.handler(ctx, eq)
+        self.read_boot_id.assert_called_once_with("10.0.0.9")
+        self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
+
 
 # ===================================================================
 # _handle_sysupgrade_rebooting
@@ -836,7 +893,7 @@ class TestHandleSysupgradeBooting(TestCase):
         self.handler = _handle_sysupgrade_booting
 
     @patch("conwrt.flash_dispatcher.verify_router")
-    @patch("conwrt.flash_dispatcher._wait_for_sysupgrade_reboot", return_value=True)
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
     def test_reboot_success_marks_complete(self, mock_wait, mock_verify):
         profile = _make_profile(openwrt_ip="192.168.1.1")
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING, profile=profile)
@@ -844,7 +901,7 @@ class TestHandleSysupgradeBooting(TestCase):
         self.handler(ctx, eq)
         self.assertEqual(ctx.state, State.COMPLETE)
 
-    @patch("conwrt.flash_dispatcher._wait_for_sysupgrade_reboot", return_value=False)
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=False)
     def test_reboot_failure_sets_failed(self, mock_wait):
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING)
         eq = queue.Queue()
@@ -852,36 +909,36 @@ class TestHandleSysupgradeBooting(TestCase):
         self.assertEqual(ctx.state, State.FAILED)
 
     @patch("conwrt.flash_dispatcher.verify_router")
-    @patch("conwrt.flash_dispatcher._wait_for_sysupgrade_reboot", return_value=True)
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
     def test_uses_correct_openwrt_ip(self, mock_wait, mock_verify):
         profile = _make_profile(openwrt_ip="10.0.0.5")
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING, profile=profile)
         eq = queue.Queue()
         self.handler(ctx, eq)
-        mock_wait.assert_called_once_with("10.0.0.5")
+        mock_wait.assert_called_once_with("10.0.0.5", old_boot_id="", install_processes=())
 
     @patch("conwrt.flash_dispatcher.verify_router")
-    @patch("conwrt.flash_dispatcher._wait_for_sysupgrade_reboot", return_value=True)
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
     def test_uses_default_ip_when_openwrt_ip_empty(self, mock_wait, mock_verify):
         profile = _make_profile(openwrt_ip="")
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING, profile=profile)
         eq = queue.Queue()
         self.handler(ctx, eq)
-        mock_wait.assert_called_once_with(DEFAULT_IP)
+        mock_wait.assert_called_once_with(DEFAULT_IP, old_boot_id="", install_processes=())
 
     @patch("conwrt.flash_dispatcher.verify_router")
-    @patch("conwrt.flash_dispatcher._wait_for_sysupgrade_reboot", return_value=True)
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
     def test_prefers_post_flash_ip_over_override(self, mock_wait, mock_verify):
         """sysupgrade -n + --ip: poll the model default, not the pre-flash override."""
         profile = _make_profile(openwrt_ip="10.0.0.5", post_flash_ip="192.168.1.1")
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING, profile=profile)
         eq = queue.Queue()
         self.handler(ctx, eq)
-        mock_wait.assert_called_once_with("192.168.1.1")
+        mock_wait.assert_called_once_with("192.168.1.1", old_boot_id="", install_processes=())
         self.assertEqual(ctx.state, State.COMPLETE)
 
     @patch("conwrt.flash_dispatcher.verify_router")
-    @patch("conwrt.flash_dispatcher._wait_for_sysupgrade_reboot", return_value=True)
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
     def test_success_verifies_at_post_flash_ip(self, mock_wait, mock_verify):
         """mark_success → verify_router targets the post-flash address."""
         profile = _make_profile(openwrt_ip="10.0.0.5", post_flash_ip="192.168.1.1")
@@ -891,13 +948,303 @@ class TestHandleSysupgradeBooting(TestCase):
         mock_verify.assert_called_once()
         self.assertEqual(mock_verify.call_args[0][0], "192.168.1.1")
 
-    @patch("conwrt.flash_dispatcher._wait_for_sysupgrade_reboot", return_value=False)
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=False)
     def test_failure_calls_say_fn(self, mock_wait):
         ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING)
         eq = queue.Queue()
         self.handler(ctx, eq)
         say_msg = ctx._say_fn.call_args[0][0]
         self.assertIn("did not come back", say_msg)
+
+    @patch("conwrt.flash_dispatcher.verify_router")
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
+    def test_passes_the_boot_id_from_before_the_flash(self, mock_wait, mock_verify):
+        ctx = _make_ctx(state=State.SYSUPGRADE_BOOTING, pre_flash_boot_id="boot-a")
+        eq = queue.Queue()
+        self.handler(ctx, eq)
+        mock_wait.assert_called_once_with("192.168.1.1", old_boot_id="boot-a", install_processes=())
+        self.assertEqual(ctx.state, State.COMPLETE)
+
+
+class _FakeUnit:
+    """Answers each probe with the next scripted answer, "" once the script is spent.
+
+    An answer is the boot id, or a ``(boot_id, processes)`` pair with the
+    command lines the unit runs then: its install process is running when one
+    of the names the wait looks for is a whole word on a line, the way the
+    unit's own ``ps w | grep -w`` sees it. ``None`` instead of a list: the
+    process list cannot be read.
+    """
+
+    def __init__(self, script):
+        self.answers = list(script)
+        self.reads = 0
+
+    def _next(self):
+        self.reads += 1
+        return self.answers.pop(0) if self.answers else ""
+
+    def read(self, device_ip):
+        answer = self._next()
+        return answer[0] if isinstance(answer, tuple) else answer
+
+    def probe(self, device_ip, install_processes=()):
+        answer = self._next()
+        if not isinstance(answer, tuple):
+            return answer, None
+        boot_id, processes = answer
+        running = None
+        if processes is not None:
+            words = {word for line in processes for word in re.split(r"[\W_]+", line)}
+            running = bool(words.intersection(install_processes))
+        return boot_id, running
+
+
+class TestSysupgradeRebootGate(TestCase):
+    """Uploading, rebooting and booting in sequence against a scripted unit."""
+
+    MTD_COMMAND = "mtd write /tmp/firmware.bin firmware"
+
+    def _run(self, unit, flash_method="sysupgrade", mtd_command=MTD_COMMAND):
+        from conwrt.flash_dispatcher import (
+            _handle_sysupgrade_booting, _handle_sysupgrade_rebooting, _handle_sysupgrade_uploading,
+        )
+        clock = itertools.count(0, 10)
+        profile = _make_profile(flash_method=flash_method)
+        eq = queue.Queue()
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("conwrt.flash_dispatcher._flash_via_sysupgrade", return_value=True),
+            patch("conwrt.flash_dispatcher._flash_via_mtd_write", return_value=True),
+            patch("conwrt.flash_dispatcher.load_model",
+                  return_value={"flash_methods": {"mtd-write": {"command": mtd_command}}}),
+            patch("flash.context._read_boot_id", side_effect=unit.read),
+            patch("conwrt.flash_utils._read_boot_state", side_effect=unit.probe),
+            patch("conwrt.flash_utils.ts", side_effect=lambda: next(clock)),
+            patch("conwrt.flash_utils.time.sleep"),
+            patch("conwrt.flash_utils.log") as logged,
+            patch("conwrt.flash_dispatcher.verify_router") as verify,
+        ):
+            image = Path(tmpdir) / "test.bin"
+            image.write_bytes(b"\x00" * 1024)
+            ctx = _make_ctx(state=State.SYSUPGRADE_UPLOADING, profile=profile, image_path=str(image))
+            _handle_sysupgrade_uploading(ctx, eq)
+            _handle_sysupgrade_rebooting(ctx, eq)
+            _handle_sysupgrade_booting(ctx, eq)
+        messages = " ".join(str(c.args[0]) for c in logged.call_args_list)
+        return ctx, verify, messages
+
+    def test_a_unit_that_stays_up_through_the_flash_window_is_not_complete(self):
+        unit = _FakeUnit(["boot-a"] * 100)
+        ctx, verify, _messages = self._run(unit)
+        self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
+        self.assertEqual(ctx.state, State.FAILED)
+        verify.assert_not_called()
+
+    def test_a_unit_that_reboots_is_complete(self):
+        unit = _FakeUnit(["boot-a", "boot-a", "boot-a", "", "", "boot-b"])
+        ctx, verify, _messages = self._run(unit)
+        self.assertEqual(ctx.state, State.COMPLETE)
+        verify.assert_called_once()
+        self.assertEqual(unit.reads, 6)
+
+    def _failed_while(self, processes):
+        """The unit keeps answering on its old boot with *processes* running."""
+        unit = _FakeUnit([("boot-a", processes)] * 100)
+        ctx, verify, messages = self._run(unit)
+        self.assertEqual(ctx.state, State.FAILED)
+        verify.assert_not_called()
+        self.assertGreater(unit.reads, 10)
+        self.assertNotIn("No install process is running", messages)
+        return unit
+
+    def _failed_once_done(self, processes, **run):
+        """The unit runs *processes* for three polls, then nothing, and never
+        reboots: the wait ends two polls after the process is gone."""
+        unit = _FakeUnit([("boot-a", processes)] * 4 + [("boot-a", [])] * 10)
+        ctx, verify, messages = self._run(unit, **run)
+        self.assertEqual(ctx.state, State.FAILED)
+        verify.assert_not_called()
+        self.assertEqual(unit.reads, 6)
+        self.assertIn("No install process is running and the boot id is still the one from before the flash",
+                      messages)
+
+    def test_an_install_that_exits_without_a_reboot_ends_the_wait_early(self):
+        """A rejected image: sysupgrade is gone at once and the unit stays up."""
+        unit = _FakeUnit([("boot-a", [])] * 10)
+        ctx, verify, messages = self._run(unit)
+        self.assertEqual(ctx.install_processes, ("sysupgrade",))
+        self.assertEqual(ctx.state, State.FAILED)
+        verify.assert_not_called()
+        self.assertEqual(unit.reads, 3)
+        self.assertIn("the flash did not take effect", messages)
+
+    def test_a_unit_still_running_sysupgrade_is_not_failed_early(self):
+        self._failed_while(["/bin/sh /sbin/sysupgrade -n /tmp/test.bin"])
+
+    def test_a_unit_whose_process_list_cannot_be_read_is_not_failed_early(self):
+        self._failed_while(None)
+
+    def test_an_install_process_that_shows_again_keeps_the_wait_going(self):
+        unit = _FakeUnit([("boot-a", [] if n % 2 else ["sysupgrade -n /tmp/test.bin"]) for n in range(100)])
+        ctx, verify, messages = self._run(unit)
+        self.assertEqual(ctx.state, State.FAILED)
+        self.assertGreater(unit.reads, 10)
+        self.assertNotIn("No install process is running", messages)
+
+    def test_an_mtd_write_without_a_reboot_ends_the_wait_once_the_write_is_done(self):
+        self._failed_once_done(["mtd write /tmp/test.bin firmware"], flash_method="mtd-write")
+
+    def test_a_unit_still_running_its_mtd_write_is_not_failed_early(self):
+        unit = _FakeUnit([("boot-a", ["mtd write /tmp/test.bin firmware"])] * 100)
+        ctx, verify, messages = self._run(unit, flash_method="mtd-write")
+        self.assertEqual(ctx.install_processes, ("mtd",))
+        self.assertEqual(ctx.state, State.FAILED)
+        self.assertGreater(unit.reads, 10)
+        self.assertNotIn("No install process is running", messages)
+
+    def test_a_custom_mtd_command_is_looked_for_by_its_own_tool(self):
+        command = "dd if=/tmp/test.bin of=/dev/mtd3"
+        self._failed_once_done(["dd if=/tmp/test.bin of=/dev/mtd3"], flash_method="mtd-write", mtd_command=command)
+
+
+class TestFlashFromRunningBootRebootGate(TestCase):
+    """Every flow that starts a flash from a running system ends in the
+    OPENWRT_BOOTING boot-id gate (#1080), which ends early once the flow's
+    install process is gone and the unit still runs the old boot (#1083)."""
+
+    # What each flow leaves on the unit while it writes
+    WRITING = {
+        "oem-http": ["sysupgrade -n /tmp/sysupgrade.bin"],
+        "oem-ftp": ["mtd write /tmp/sysupgrade.bin firmware"],
+        "edgeos": ["dd of=/dev/mmcblk0p2 bs=4096"],
+        "extreme": ["sysupgrade -n /tmp/sysupgrade.bin"],
+    }
+
+    def _flows(self):
+        """The real first steps of the flows, their network calls stubbed."""
+        from flash.oem_handlers import get_oem_install_processes, oem_reboot_wait_and_install
+        from conwrt.handlers_edgeos import _handle_edgeos_stage2_flashing
+        from conwrt.extreme import _handle_extreme_sysupgrade_flashing
+
+        def oem_install(method):
+            def install(ctx, eq):
+                with (
+                    patch("flash.oem_handlers.check_ssh", return_value=True),
+                    patch("flash.oem_handlers.time.sleep"),
+                ):
+                    ctx.state = oem_reboot_wait_and_install(
+                        ctx, ctx.profile.openwrt_ip, MagicMock(return_value=True),
+                        get_oem_install_processes(method))
+            return install
+
+        def edgeos_flash(ctx, eq):
+            with (
+                patch("conwrt.handlers_edgeos.ts", return_value=4000.0),
+                patch("conwrt.handlers_edgeos.ssh_cmd", return_value=["ssh", "flash"]),
+                patch("conwrt.handlers_edgeos.subprocess.run",
+                      return_value=MagicMock(stdout="Flash complete", stderr="", returncode=0)),
+            ):
+                _handle_edgeos_stage2_flashing(ctx, eq)
+
+        def extreme_flash(ctx, eq):
+            with (
+                patch("platform_utils.detect_platform", return_value="linux"),
+                patch("conwrt.extreme._extreme_openwrt_ssh",
+                      return_value=MagicMock(returncode=0, stdout="Commencing upgrade", stderr="")),
+            ):
+                _handle_extreme_sysupgrade_flashing(ctx, eq)
+
+        return {"oem-http": oem_install("oem-http"), "oem-ftp": oem_install("oem-ftp"),
+                "edgeos": edgeos_flash, "extreme": extreme_flash}
+
+    def _flash_then_wait(self, start_flash, unit):
+        """Run the real start of the flash and then the OPENWRT_BOOTING wait against *unit*.
+
+        The still-running unit answers SSH at once, the way the old wait liked it.
+        """
+        from conwrt.flash_dispatcher import _handle_openwrt_booting
+        clock = itertools.count(0, 10)
+        profile = _make_profile(flash_time_seconds=120, boot_partition="/dev/mmcblk0p1",
+                                kernel_path="/vmlinux", md5_path="/vmlinux.md5")
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch("flash.context._read_boot_id", side_effect=unit.read),
+            patch("conwrt.flash_utils._read_boot_state", side_effect=unit.probe),
+            patch("conwrt.flash_utils.ts", side_effect=lambda: next(clock)),
+            patch("conwrt.flash_utils.time.sleep"),
+            patch("conwrt.flash_utils.log") as logged,
+            patch("conwrt.flash_dispatcher.SSHMonitor") as monitor,
+            patch("conwrt.flash_dispatcher._wait_for_event_or_timeout", return_value=Event.SSH_UP) as old_wait,
+            patch("conwrt.flash_dispatcher.verify_router") as verify,
+        ):
+            image = Path(tmpdir) / "sysupgrade.bin"
+            image.write_bytes(b"\x00" * 1024)
+            ctx = _make_ctx(profile=profile, image_path=str(image))
+            eq = queue.Queue()
+            start_flash(ctx, eq)
+            self.assertEqual(ctx.state, State.OPENWRT_BOOTING)
+            _handle_openwrt_booting(ctx, eq)
+        messages = " ".join(str(c.args[0]) for c in logged.call_args_list)
+        return ctx, verify, monitor, old_wait, messages
+
+    def _not_complete(self, name, unit, reads):
+        ctx, verify, monitor, old_wait, messages = self._flash_then_wait(self._flows()[name], unit)
+        self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
+        self.assertEqual(ctx.state, State.FAILED)
+        verify.assert_not_called()
+        monitor.assert_not_called()
+        old_wait.assert_not_called()
+        self.assertEqual(unit.reads, reads)
+        return ctx, messages
+
+    def test_a_unit_that_never_reboots_is_not_complete(self):
+        for name in self._flows():
+            with self.subTest(flow=name):
+                self._not_complete(name, _FakeUnit(["boot-a"] * 100), 90)
+
+    def test_a_unit_that_reboots_is_complete(self):
+        for name in self._flows():
+            with self.subTest(flow=name):
+                _ctx, verify, monitor, old_wait, _messages = self._flash_then_wait(
+                    self._flows()[name], _FakeUnit(["boot-a", "", "boot-b"]))
+                self.assertEqual(_ctx.state, State.COMPLETE)
+                verify.assert_called_once()
+                monitor.assert_not_called()
+                old_wait.assert_not_called()
+
+    def test_an_install_that_exits_without_a_reboot_ends_the_wait_early(self):
+        for name, processes in self.WRITING.items():
+            with self.subTest(flow=name):
+                unit = _FakeUnit([("boot-a", processes)] * 2 + [("boot-a", [])] * 10)
+                ctx, messages = self._not_complete(name, unit, 4)
+                self.assertIn("No install process is running and the boot id is still the one from before the flash",
+                              messages)
+
+    def test_a_unit_still_writing_is_not_failed_early(self):
+        for name, processes in self.WRITING.items():
+            with self.subTest(flow=name):
+                unit = _FakeUnit([("boot-a", processes)] * 100)
+                _ctx, messages = self._not_complete(name, unit, 90)
+                self.assertNotIn("No install process is running", messages)
+
+    def test_the_edgeos_sync_after_the_write_is_not_the_end_of_the_flash(self):
+        unit = _FakeUnit([("boot-a", self.WRITING["edgeos"])] * 3 + [("boot-a", ["sync"])] * 100)
+        _ctx, messages = self._not_complete("edgeos", unit, 90)
+
+    def test_a_unit_whose_process_list_cannot_be_read_is_not_failed_early(self):
+        for name in self._flows():
+            with self.subTest(flow=name):
+                unit = _FakeUnit([("boot-a", None)] * 100)
+                _ctx, messages = self._not_complete(name, unit, 90)
+                self.assertNotIn("No install process is running", messages)
+
+    def test_an_install_process_that_shows_again_keeps_the_wait_going(self):
+        for name, processes in self.WRITING.items():
+            with self.subTest(flow=name):
+                unit = _FakeUnit([("boot-a", [] if n % 2 else processes) for n in range(100)])
+                _ctx, messages = self._not_complete(name, unit, 90)
+                self.assertNotIn("No install process is running", messages)
 
 
 # ===================================================================
@@ -1090,6 +1437,104 @@ class TestHandleOpenwrtBooting(TestCase):
         mock_ssh_inst.run.assert_called_once()
         mock_ssh_inst.stop.assert_called_once()
 
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot")
+    @patch("conwrt.flash_dispatcher.verify_router")
+    @patch("conwrt.flash_dispatcher.SSHMonitor")
+    @patch("conwrt.flash_dispatcher._wait_for_event_or_timeout", return_value=Event.SSH_UP)
+    def test_after_a_bootloader_flash_the_first_answer_counts(self, mock_wait, mock_ssh_mon, mock_verify,
+                                                              mock_new_boot):
+        ctx = _make_ctx(state=State.OPENWRT_BOOTING)
+        self.handler(ctx, queue.Queue())
+        self.assertEqual(ctx.state, State.COMPLETE)
+        mock_new_boot.assert_not_called()
+
+
+class TestOpenwrtBootingRebootGate(TestCase):
+    """OPENWRT_BOOTING after a flash that was started from a running system (#1080)."""
+
+    def setUp(self):
+        from conwrt.flash_dispatcher import _handle_openwrt_booting
+        self.handler = _handle_openwrt_booting
+
+    def _boot(self, unit, **ctx_fields):
+        clock = itertools.count(0, 10)
+        ctx = _make_ctx(state=State.OPENWRT_BOOTING, **ctx_fields)
+        with (
+            patch("conwrt.flash_utils._read_boot_state", side_effect=unit.probe),
+            patch("conwrt.flash_utils.ts", side_effect=lambda: next(clock)),
+            patch("conwrt.flash_utils.time.sleep"),
+            patch("conwrt.flash_dispatcher.SSHMonitor") as monitor,
+            patch("conwrt.flash_dispatcher._wait_for_event_or_timeout", return_value=Event.SSH_UP) as old_wait,
+            patch("conwrt.flash_dispatcher.verify_router") as verify,
+        ):
+            self.handler(ctx, queue.Queue())
+        return ctx, verify, monitor, old_wait
+
+    def test_a_unit_still_on_the_boot_it_was_flashed_from_is_not_complete(self):
+        unit = _FakeUnit(["boot-a"] * 100)
+        ctx, verify, monitor, old_wait = self._boot(unit, pre_flash_boot_id="boot-a", flash_from_running_boot=True)
+        self.assertEqual(ctx.state, State.FAILED)
+        verify.assert_not_called()
+        monitor.assert_not_called()
+        old_wait.assert_not_called()
+
+    def test_a_unit_that_reboots_is_complete(self):
+        unit = _FakeUnit(["boot-a", "", "boot-b"])
+        ctx, verify, monitor, old_wait = self._boot(unit, pre_flash_boot_id="boot-a", flash_from_running_boot=True)
+        self.assertEqual(ctx.state, State.COMPLETE)
+        verify.assert_called_once()
+        monitor.assert_not_called()
+
+    def test_an_unreadable_boot_id_does_not_let_the_old_boot_count(self):
+        unit = _FakeUnit(["boot-a"] * 100)
+        ctx, verify, monitor, old_wait = self._boot(unit, pre_flash_boot_id="", flash_from_running_boot=True)
+        self.assertEqual(ctx.state, State.FAILED)
+        verify.assert_not_called()
+        monitor.assert_not_called()
+
+    def test_an_unreadable_boot_id_accepts_a_drop_and_return(self):
+        unit = _FakeUnit(["boot-a", "boot-a", "", "boot-a"])
+        ctx, verify, monitor, old_wait = self._boot(unit, pre_flash_boot_id="", flash_from_running_boot=True)
+        self.assertEqual(ctx.state, State.COMPLETE)
+        verify.assert_called_once()
+
+    def test_a_recorded_boot_id_gates_without_the_flag(self):
+        unit = _FakeUnit(["boot-a"] * 100)
+        ctx, verify, monitor, old_wait = self._boot(unit, pre_flash_boot_id="boot-a", flash_from_running_boot=False)
+        self.assertEqual(ctx.state, State.FAILED)
+        monitor.assert_not_called()
+
+    @patch("conwrt.flash_dispatcher.verify_router")
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
+    @patch("conwrt.flash_dispatcher._wait_for_event_or_timeout", return_value=Event.SSH_UP)
+    def test_the_wait_is_told_the_address_and_the_boot_id(self, mock_old_wait, mock_wait, mock_verify):
+        profile = _make_profile(openwrt_ip="10.0.0.5")
+        ctx = _make_ctx(state=State.OPENWRT_BOOTING, profile=profile,
+                        pre_flash_boot_id="boot-a", flash_from_running_boot=True)
+        self.handler(ctx, queue.Queue())
+        mock_wait.assert_called_once_with("10.0.0.5", old_boot_id="boot-a", install_processes=())
+        mock_old_wait.assert_not_called()
+        self.assertEqual(ctx.state, State.COMPLETE)
+
+    @patch("conwrt.flash_dispatcher.verify_router")
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=True)
+    @patch("conwrt.flash_dispatcher._wait_for_event_or_timeout", return_value=Event.SSH_UP)
+    def test_the_wait_is_told_what_the_flash_left_running(self, mock_old_wait, mock_wait, mock_verify):
+        ctx = _make_ctx(state=State.OPENWRT_BOOTING, flash_from_running_boot=True,
+                        pre_flash_boot_id="boot-a", install_processes=("dd", "sync"))
+        self.handler(ctx, queue.Queue())
+        mock_wait.assert_called_once_with("192.168.1.1", old_boot_id="boot-a", install_processes=("dd", "sync"))
+        self.assertEqual(ctx.state, State.COMPLETE)
+
+    @patch("conwrt.flash_dispatcher._wait_for_new_boot", return_value=False)
+    @patch("conwrt.flash_dispatcher._wait_for_event_or_timeout", return_value=Event.SSH_UP)
+    def test_failure_says_the_unit_did_not_come_back(self, mock_old_wait, mock_wait):
+        ctx = _make_ctx(state=State.OPENWRT_BOOTING, flash_from_running_boot=True)
+        self.handler(ctx, queue.Queue())
+        mock_old_wait.assert_not_called()
+        self.assertEqual(ctx.state, State.FAILED)
+        self.assertIn("did not come back", ctx._say_fn.call_args[0][0])
+
 
 # ===================================================================
 # _run_state_machine
@@ -1101,6 +1546,12 @@ class TestRunStateMachine(TestCase):
     def setUp(self):
         from conwrt.flash_dispatcher import _run_state_machine
         self.runner = _run_state_machine
+        # The post-flash chain ends with the root-password rung. Like its
+        # siblings (patched per test below) it must never dial from a unit
+        # test; patching it here once covers every chain test in this class.
+        harden = patch("conwrt.flash_dispatcher._harden_root_password_post_flash")
+        self.mock_harden = harden.start()
+        self.addCleanup(harden.stop)
 
     @patch("conwrt.flash_dispatcher._restore_port_isolation")
     @patch("conwrt.flash_dispatcher._record_inventory")
@@ -1409,6 +1860,246 @@ class TestRunStateMachine(TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(ctx.profile.openwrt_ip, "192.168.1.1")
 
+    # --- the root-password rung: how the chain ends since 2026-12-06 ---
+
+    def test_postflash_chain_hardens_the_root_password(self):
+        """A stock image comes up BLANK, and `flash` alone used to leave it so.
+        The rung aims at the address the device answers at now, with whatever
+        key the flash used (None when it used none)."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "10.0.0.9"
+            ctx = _make_ctx(state=State.COMPLETE)
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "10.0.0.9", ssh_key="", model_id="test-model", provided=None, expect_mac="",
+            baked=False)
+
+    def test_baked_password_is_passed_through_so_it_is_recorded(self):
+        """A random password the image build was asked to bake existed only as
+        a console banner. Passed as `provided`, the audit confirms and records
+        it — or sets exactly that password if the build did not."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.ssh_key_path = "/tmp/k"
+            ctx.password_set = True            # the ASU request carried it
+            ctx.generated_password = "baked-pw"
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "192.168.1.1", ssh_key="/tmp/k", model_id="test-model", provided="baked-pw", expect_mac="",
+            baked=True)
+
+    def test_configured_literal_password_is_passed_through(self):
+        """A `[password]` literal baked into an ASU image: baked, so a password
+        the unit already has is probably that one."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal="lit-pw", password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.password_set = True
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "192.168.1.1", ssh_key="", model_id="test-model", provided="lit-pw", expect_mac="",
+            baked=True)
+
+    def test_key_only_is_the_explicit_opt_out(self):
+        """--no-password / [password] mode = "key-only" is the operator's own
+        decision; it is honoured (and the log says what that leaves behind)."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.auth_type = "key-only"
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_not_called()
+
+    def test_an_explicit_password_on_the_command_line_beats_a_key_only_config(self):
+        """`--request-image --password X` decided the auth type on the command
+        line; a `[password] mode = "key-only"` config does not undo it."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=True)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.auth_type = "key-and-password"
+            ctx.password_set = True
+            ctx.generated_password = "chosen"
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "192.168.1.1", ssh_key="", model_id="test-model", provided="chosen", expect_mac="",
+            baked=True)
+
+    def test_the_rung_is_told_which_unit_it_may_touch(self):
+        """#1148: the rung sets a password only on THE unit. cmd_flash puts the
+        specimen's address on the context (--expect-mac, else the router MAC);
+        the chain hands it down, and the audit refuses any other unit."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.expect_mac = "b4:2d:56:25:79:b1"
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "192.168.1.1", ssh_key="", model_id="test-model", provided=None,
+            expect_mac="b4:2d:56:25:79:b1", baked=False)
+
+    def test_a_literal_password_on_the_command_line_reaches_the_rung(self):
+        """#1148: `flash --request-image --password X` with a literal Y in the
+        config baked X — and the rung was handed Y. If the unit came up with
+        X, the recovery record said Y; if it came up blank, the rung set Y.
+        The command line wins where it speaks."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal="lit-pw", password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.auth_type = "key-and-password"
+            ctx.password_set = True
+            ctx.explicit_password = "chosen"
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "192.168.1.1", ssh_key="", model_id="test-model", provided="chosen", expect_mac="",
+            baked=True)
+
+    def test_a_literal_password_reaches_the_rung_on_a_prebuilt_image_flash(self):
+        """`--source-image --password X` passed validation and was silently
+        unused. A prebuilt image cannot bake X: the rung sets it on a unit
+        that came up blank — and must not record X for one that came up with
+        a password of its own (`baked=False`)."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal="lit-pw", password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.explicit_password = "chosen"      # what a sourced-image flash carries
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "192.168.1.1", ssh_key="", model_id="test-model", provided="chosen", expect_mac="",
+            baked=False)
+
+    def test_a_configured_literal_on_a_prebuilt_image_is_set_but_never_assumed(self):
+        """The config's literal reaches the rung on every path (a stock image
+        comes up blank); only an image that was ASKED to bake it makes a
+        password the unit already has probably that one."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal="lit-pw", password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            self.runner(_make_ctx(state=State.COMPLETE), queue.Queue(), None, None)
+        self.mock_harden.assert_called_once_with(
+            "192.168.1.1", ssh_key="", model_id="test-model", provided="lit-pw", expect_mac="",
+            baked=False)
+
+    def test_a_literal_password_beats_a_key_only_config_on_a_prebuilt_flash(self):
+        """`--source-image --password X` with `[password] mode = "key-only"`:
+        the command line spoke; the rung is not skipped."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=True)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.explicit_password = "chosen"
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_called_once()
+
+    def test_the_rung_runs_after_the_inventory(self):
+        """The inventory fingerprint dials without the flash key: on a stock
+        unit it gets in through the blank-password door. The rung closes that
+        door, so it must run last (2026-12-09: run first, it cost the record)."""
+        order: list[str] = []
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=False)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            mocks["_record_inventory"].side_effect = lambda ctx: order.append("inventory")
+            self.mock_harden.side_effect = (
+                lambda *a, **k: order.append("rung") or True)
+            self.runner(_make_ctx(state=State.COMPLETE), queue.Queue(), None, None)
+        self.assertEqual(order, ["inventory", "rung"])
+
+    def test_config_key_only_opts_out_on_a_prebuilt_image_flash(self):
+        """`flash --image` carries no auth_type; the config's mode must still
+        be honoured there, or the rung would close a door the operator asked
+        to keep open."""
+        with _quiet_postflash_chain() as mocks:
+            mocks["_load_config"].return_value = SimpleNamespace(
+                password_literal=None, password_is_key_only=True)
+            mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
+            ctx = _make_ctx(state=State.COMPLETE)
+            ctx.auth_type = ""          # what a prebuilt --image flash carries
+            self.runner(ctx, queue.Queue(), None, None)
+        self.mock_harden.assert_not_called()
+
+
+class TestHardenRung(TestCase):
+    """The rung itself (TestRunStateMachine patches it for every chain test)."""
+
+    def test_reports_and_is_never_fatal(self):
+        """The flash has succeeded by the time this runs: a declined or failed
+        hardening is reported (False), never raised. No key = None, not ""."""
+        from conwrt import flash_dispatcher as fd
+        for ok in (True, False):
+            with patch.object(fd, "ensure_root_password") as audit, patch.object(fd, "log") as log:
+                audit.return_value = SimpleNamespace(ok=ok, reached=True, reason="failed to set",
+                                                    left_blank=False)
+                self.assertIs(fd._harden_root_password_post_flash("1.2.3.4", "", "m", provided="p"), ok)
+                audit.assert_called_once_with("1.2.3.4", None, "p", model_id="m", source="flash",
+                                              log_fn=fd.log, runner=fd.run_ssh, expect_mac="",
+                                              delivered=False)
+                self.assertNotIn("conwrt adopt", " ".join(str(c.args[0]) for c in log.call_args_list))
+
+    def test_hands_the_expected_address_to_the_audit(self):
+        from conwrt import flash_dispatcher as fd
+        with patch.object(fd, "ensure_root_password") as audit, patch.object(fd, "log"):
+            audit.return_value = SimpleNamespace(
+                ok=False, reached=True, left_blank=False, not_the_specimen=True,
+                reason="... specimen mismatch ...")
+            self.assertFalse(fd._harden_root_password_post_flash(
+                "1.2.3.4", "", "m", expect_mac="b4:2d:56:25:79:b1"))
+            audit.assert_called_once_with("1.2.3.4", None, None, model_id="m", source="flash",
+                                          log_fn=fd.log, runner=fd.run_ssh,
+                                          expect_mac="b4:2d:56:25:79:b1", delivered=False)
+
+    def test_points_at_adopt_when_the_unit_stayed_blank(self):
+        """A stock image comes up with no key: the rung cannot get in, and
+        the log says which command closes that unit instead."""
+        from conwrt import flash_dispatcher as fd
+        for audit_result in (
+            SimpleNamespace(ok=False, reached=False, left_blank=False, reason="... did not answer ..."),
+            SimpleNamespace(ok=False, reached=True, left_blank=True, reason="blank root password "
+                           "left in place: no SSH key this host can use is on 192.168.1.1 ..."),
+        ):
+            with patch.object(fd, "ensure_root_password") as audit, patch.object(fd, "log") as log:
+                audit.return_value = audit_result
+                self.assertFalse(fd._harden_root_password_post_flash("1.2.3.4", "", "m"))
+                self.assertIn("conwrt adopt", " ".join(str(c.args[0]) for c in log.call_args_list))
+
+    def test_tells_the_audit_whether_the_image_carried_the_password(self):
+        """`baked` is what makes the audit record a password the unit already
+        has as probably the given one; a prebuilt image bakes nothing."""
+        from conwrt import flash_dispatcher as fd
+        with patch.object(fd, "ensure_root_password") as audit, patch.object(fd, "log"):
+            audit.return_value = SimpleNamespace(ok=True, reached=True, reason="", left_blank=False)
+            fd._harden_root_password_post_flash("1.2.3.4", "", "m", provided="p", baked=True)
+            audit.assert_called_once_with("1.2.3.4", None, "p", model_id="m", source="flash",
+                                          log_fn=fd.log, runner=fd.run_ssh, expect_mac="",
+                                          delivered=True)
+
+    def test_a_failed_dial_is_reported_never_raised(self):
+        """The flash has succeeded by the time this runs: a dial that timed
+        out or could not start is reported, never raised."""
+        from conwrt import flash_dispatcher as fd
+        for boom in (subprocess.TimeoutExpired(["ssh"], 30), OSError("ssh: No such file")):
+            with patch.object(fd, "ensure_root_password", side_effect=boom):
+                self.assertFalse(fd._harden_root_password_post_flash("1.2.3.4", "", "m"))
+
 
 # ===================================================================
 # _wait_for_event_or_timeout (alias)
@@ -1430,6 +2121,7 @@ class TestWaitForEventOrTimeout(TestCase):
 class TestMultiStepTransitions(TestCase):
     """Tests for multi-step state machine transitions."""
 
+    @patch("conwrt.flash_dispatcher._harden_root_password_post_flash")
     @patch("conwrt.flash_dispatcher._restore_port_isolation")
     @patch("conwrt.flash_dispatcher._record_inventory")
     @patch("conwrt.flash_dispatcher._deploy_tollgate_post_flash")
@@ -1445,7 +2137,8 @@ class TestMultiStepTransitions(TestCase):
     def test_full_detecting_to_complete_chain(self, mock_detect, mock_upload,
                                                mock_reboot, mock_boot, mock_timeline,
                                                mock_config, mock_apply, mock_sticker,
-                                               mock_wg, mock_tollgate, mock_inv, mock_restore):
+                                               mock_wg, mock_tollgate, mock_inv, mock_restore,
+                                               mock_harden):
         """DETECTING → UPLOADING → REBOOTING → BOOTING → COMPLETE."""
         mock_config.return_value = MagicMock()
         mock_apply.return_value = "192.168.1.1"

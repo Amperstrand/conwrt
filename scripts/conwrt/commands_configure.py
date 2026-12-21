@@ -11,14 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from conwrt.device_inventory import auto_detect_interface
-from conwrt.device_credentials import (
-    blank_password_probe,
-    generate as generate_password,
-    is_blank,
-    mac_probe,
-    record as record_password,
-    set_password_cmd,
-)
+from conwrt.device_credentials import ensure_root_password
 from conwrt.postflash import (
     _apply_profile_post_flash,
     _cfg_install_ssh_key,
@@ -36,6 +29,15 @@ from conwrt.postflash import _client_ip_for_subnet
 _CONWRT_DIR = str(Path(__file__).resolve().parent.parent)
 if _CONWRT_DIR not in sys.path:
     sys.path.insert(0, _CONWRT_DIR)
+
+# The plan's password step is for the image bake. On this path it set a fresh
+# random password on every run (`mode = "random"` draws one each time), so a
+# routine `configure` silently replaced a password that was recorded — at
+# flash time, or in the bench's secret store — and printed it in the dry run,
+# base64 and all. The audit below is the only setter here: it records first
+# and leaves alone what exists, unless the run was given a password.
+_PASSWORD_NOTE = ("  root password: set only if the unit has none, and recorded before "
+                  "it is set; one that exists is left alone")
 
 
 def _sta_config_from_args(args: argparse.Namespace, cfg) -> "WifiSTAConfig | None":
@@ -59,43 +61,21 @@ def _ensure_root_password(
     provided: str | None,
     model_id: str,
     log_fn=log,
+    replace: bool = False,
 ) -> bool:
-    """No managed device left with a blank root password after configure.
+    """Configure-flow wrapper over conwrt.device_credentials.ensure_root_password.
 
-    A blank root password is the bench recovery primitive, but with
-    system-auth services (uhttpd/LuCI) listening it is a remote-root hole
-    on any shared or mesh interface. Setting a password only ADDS an auth
-    method — installed SSH keys keep working, so this cannot lock us out
-    (we refuse to touch devices with no key installed and no key in use,
-    i.e. the bench pre-adoption state whose only door IS the blank
-    password). Every issued password lands in the gitignored credential
-    file keyed by MAC. Returns False when hardening could not complete.
+    The policy and its reasoning live in that module (one audit for every
+    conwrt path that ends with a configured device). This name is kept
+    because the configure and dispatch tests patch it. Records are keyed by
+    the unit's most stable MAC (#1029), or left without a MAC key when the
+    only address may be random. Returns False when hardening could not
+    complete.
     """
-    probe = run_ssh(ip, blank_password_probe(), key=ssh_key)
-    if not is_blank(probe.stdout):
-        if provided:
-            record_password(provided, mac=run_ssh(ip, mac_probe(), key=ssh_key).stdout.strip(),
-                            model=model_id, ip=ip, source="configure-explicit")
-            log_fn("  root password already set (provided password recorded for recovery)")
-        return True
-    keys_installed = run_ssh(
-        ip, "wc -l < /etc/dropbear/authorized_keys 2>/dev/null || echo 0", key=ssh_key,
-    ).stdout.strip()
-    if ssh_key is None and (not keys_installed.isdigit() or int(keys_installed) == 0):
-        log_fn("  ⚠ blank root password left in place: no SSH key installed and none in use — "
-               "this looks like the bench pre-adoption state (blank password is its only door). "
-               "Install a key first, then re-run configure to harden.")
-        return False
-    password = provided or generate_password()
-    run_ssh(ip, set_password_cmd(password), key=ssh_key)
-    after = run_ssh(ip, blank_password_probe(), key=ssh_key)
-    if is_blank(after.stdout):
-        log_fn("  ⚠ failed to set root password (still blank) — check device state")
-        return False
-    mac = run_ssh(ip, mac_probe(), key=ssh_key).stdout.strip()
-    path = record_password(password, mac=mac, model=model_id, ip=ip, source="configure")
-    log_fn(f"  root password was BLANK — random password set and recorded to {path} (mac={mac})")
-    return True
+    result = ensure_root_password(ip, ssh_key, provided, model_id=model_id,
+                                  source="configure", log_fn=log_fn, runner=run_ssh,
+                                  replace=replace)
+    return result.ok
 
 
 def cmd_configure(args: argparse.Namespace) -> int:
@@ -114,6 +94,12 @@ def cmd_configure(args: argparse.Namespace) -> int:
     password, ssh_key_path, ssh_pub_path, ssh_key_text, wan_ssh = _resolve_configure_options(
         args, cfg,
     )
+    if wan_ssh and not (ssh_pub_path or ssh_key_text):
+        # The rule `flash --wan-ssh` already has: it turns password login off,
+        # and with no key in this plan nobody could log in afterwards.
+        log("  ✗ --wan-ssh requires an SSH key: it turns password login off, and with "
+            "no key nobody could log in. Set [ssh].key in config.toml or use --ssh-key.")
+        return 2
     model_id = args.model_id
     interface = args.interface or auto_detect_interface() or ""
     effective_hostname = args.hostname or cfg.hostname
@@ -135,7 +121,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
         ip = _apply_profile_post_flash(
             ip, ssh_key=ssh_key_path, cfg=cfg, model_id=model_id or "",
             interface=interface, old_client_ip=old_client_ip,
-            password=password or None,
+            password=None,
             wan_ssh=wan_ssh,
             ssh_key_path=ssh_pub_path or None,
             dry_run=True,
@@ -149,6 +135,8 @@ def cmd_configure(args: argparse.Namespace) -> int:
         )
         if ssh_pub_path or ssh_key_text:
             print("  # SSH key: idempotent install via authorized_keys check")
+        log(_PASSWORD_NOTE + (" — and replaced with the password given to this run"
+                              if password else ""))
         return 0
 
     if ssh_pub_path or ssh_key_text:
@@ -157,7 +145,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
     ip = _apply_profile_post_flash(
         ip, ssh_key=ssh_key_path, cfg=cfg, model_id=model_id or "",
         interface=interface, old_client_ip=old_client_ip,
-        password=password or None,
+        password=None,
         wan_ssh=wan_ssh,
         ssh_key_path=ssh_pub_path or None,
         dry_run=False,
@@ -178,12 +166,14 @@ def cmd_configure(args: argparse.Namespace) -> int:
         try:
             if not _ensure_root_password(
                 ip, ssh_key=ssh_key_path, provided=password or None,
-                model_id=model_id or "", log_fn=log,
+                model_id=model_id or "", log_fn=log, replace=bool(password),
             ):
                 log("  ⚠ password hardening incomplete — configure reported as failed")
                 return 1
-        except Exception as exc:  # noqa: BLE001 — the audit must never break configure
-            log(f"  ⚠ password audit skipped (device unreachable: {exc})")
+        except Exception as exc:
+            log(f"  ⚠ password audit did not run to the end ({type(exc).__name__}: {exc}) — "
+                "nothing was changed; configure reported as failed")
+            return 1
 
     if args.verify and not args.dry_run:
         _verify_persistence(
@@ -196,6 +186,7 @@ def cmd_configure(args: argparse.Namespace) -> int:
         _record_configure_inventory(
             ip,
             password=password,
+            password_set=True,
             serial=args.serial or "",
             model_id=model_id or "",
             ssh_key_path=ssh_key_path,

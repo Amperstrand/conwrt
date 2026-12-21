@@ -10,6 +10,8 @@ import shutil
 import subprocess
 from typing import Optional
 
+from ssh_utils import scp_cmd
+
 
 def _generate_zyxel_password(serial: str) -> Optional[str]:
     pwgen = shutil.which("zyxel_pwgen")
@@ -56,16 +58,14 @@ def _scp_with_password(ip: str, user: str, password: str,
             args=[], returncode=127,
             stdout="", stderr="sshpass not found.",
         )
-    cmd = [
-        sshpass, "-p", password,
-        "scp", "-O",
-        "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null",
-        "-o", "ConnectTimeout=10",
-        *(extra_ssh_options or []),
-        f"{user}@{ip}:{remote_src}",
-        local_dst,
-    ]
+    cmd = scp_cmd(
+        ip, local_dst, remote_src,
+        from_remote=True, user=user,
+        prefix=[sshpass, "-p", password],
+        options=["-O", "-o", "StrictHostKeyChecking=no",
+                 "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=10",
+                 *(extra_ssh_options or [])],
+    )
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
 
 

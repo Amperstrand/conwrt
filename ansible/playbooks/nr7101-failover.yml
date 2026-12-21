@@ -1,0 +1,34 @@
+# Uplink failover on an NR7101 — pbr policy + health-checking selector.
+#
+# Usage:
+#   ansible-playbook -i inventory/nr7101.yml playbooks/nr7101-failover.yml \
+#     -e ansible_host=192.0.2.10
+#
+# The PSK is never a playbook value:
+#   -e nr7101_failover_sta_psk="$(vault read -field=psk ...)"   # no_log task
+#
+# Both-directions fault-injection gate (needs two healthy legs):
+#   ... -e nr7101_failover_verify=true
+
+- name: Configure uplink failover on an NR7101
+  hosts: nr7101
+  gather_facts: false
+  vars:
+    # `raw` otherwise allocates a pty (-tt), and the unit's pty translates every
+    # LF to CRLF: measured stdout was `a\r\nb\r\n` for `printf "a\nb\n"`.
+    # Two measured consequences, both caught on the unit 2026-12-15:
+    #   * `(?m)^own_path=2$` does not match `own_path=2\r\n`, so the
+    #     both-directions gate failed on a unit that WAS eligible — a gate that
+    #     cannot go green;
+    #   * a registered value interpolated back into a remote command keeps its
+    #     CR (`ifdown "wwan\r"`).
+    # No pty, no CRLF. The role's raw commands never need a terminal.
+    ansible_ssh_use_tty: false
+  # Declared STATICALLY on purpose: `include_role` resolves at runtime, so
+  # `ansible-playbook --syntax-check` never parses the role's tasks and says OK
+  # for a role whose task arguments cannot be split at all. That happened — an
+  # apostrophe in a shell comment inside a `raw` block reads as an unbalanced
+  # quote, and the first converge died on it while `make failover-check` was
+  # green. A static entry makes the syntax gate look at what it claims to check.
+  roles:
+    - ../roles/nr7101_failover

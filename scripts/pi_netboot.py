@@ -38,8 +38,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from oui import oui_lookup  # noqa: E402
-from ssh_utils import run_ssh  # noqa: E402
+from oui import oui_lookup
+from ssh_utils import run_ssh, scp_cmd
 
 MARKER_START = "# --- Pi netboot rescue (managed by conwrt pi_netboot) ---"
 MARKER_END = "# --- end Pi netboot rescue ---"
@@ -253,8 +253,8 @@ def list_remote_dir(router: str, remote_dir: str) -> list[str]:
 
 def scp_files_to(router: str, files: list[Path], remote_dir: str) -> None:
     import subprocess
-    cmd = ["scp", "-O", "-o", "BatchMode=yes"] + [str(f) for f in files] + [
-        f"root@{router}:{remote_dir}/"]
+    cmd = scp_cmd(router, [str(f) for f in files], f"{remote_dir}/",
+                  options=["-O", "-o", "BatchMode=yes"])
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     if proc.returncode != 0:
         raise RuntimeError(f"scp failed: {proc.stderr}")
@@ -296,8 +296,8 @@ def upload_tree(router: str, tree_dir: Path, remote_root: str) -> None:
 def subprocess_scp_tree(tree_dir: Path, router: str, remote_root: str):
     import subprocess
     entries = sorted(str(p) for p in tree_dir.iterdir())
-    cmd = ["scp", "-O", "-o", "BatchMode=yes", "-r"] + entries + [
-        f"root@{router}:{remote_root}/"]
+    cmd = scp_cmd(router, entries, f"{remote_root}/",
+                  options=["-O", "-o", "BatchMode=yes", "-r"])
     return subprocess.run(cmd, capture_output=True, text=True, timeout=300)
 
 

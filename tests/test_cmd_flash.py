@@ -9,9 +9,11 @@ initramfs requirements, mode resolution, and cleanup invocation.
 """
 from __future__ import annotations
 
+import io
 import os
 import sys
 import tempfile
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
@@ -79,6 +81,7 @@ def _make_args(**overrides):
         yes=False,
         source_image=True,
         release=None,
+        version=None,
         image_suffix=None,
         suspend_wifi=False,
     )
@@ -160,6 +163,9 @@ class CmdFlashTestCase(TestCase):
                 return_value="rand-pw"),
             "_fetch_image": patch(
                 "conwrt.flash_dispatcher._fetch_image"),
+            "_declared_image_suffix": patch(
+                "conwrt.flash_dispatcher._declared_image_suffix",
+                return_value="squashfs-sysupgrade.bin"),
             "suspend_wifi": patch(
                 "conwrt.flash_dispatcher.suspend_wifi"),
             "restore_wifi": patch(
@@ -206,6 +212,8 @@ class CmdFlashTestCase(TestCase):
             captured.auth_type = c.auth_type
             captured.password_set = c.password_set
             captured.wan_ssh_enabled = c.wan_ssh_enabled
+            captured.expect_mac = c.expect_mac
+            captured.explicit_password = c.explicit_password
             return 0
 
         self.mocks["_run_state_machine"].side_effect = capture
@@ -295,6 +303,25 @@ class TestCmdFlashModelAutoDetect(CmdFlashTestCase):
         self.assertEqual(probed[:2], ["192.168.1.1", "192.168.0.1"])
 
 
+class TestCmdFlashSourcedImageAuth(CmdFlashTestCase):
+    """`--source-image` (a vanilla image, nothing baked) is a flash path with
+    no ASU request, so none of the request-image auth branches run. The
+    operator's --no-password still has to reach the post-flash root-password
+    rung. (With --image the flag is rejected by validation; there the opt-out
+    is [password] mode = "key-only", see test_flash_dispatcher.)"""
+
+    def test_the_rung_is_on_by_default(self):
+        ctx = self.captured_ctx()
+        self.assertEqual(self.run_cmd_flash(_make_args(image=None)), 0)
+        self.assertEqual(ctx.auth_type, "")
+
+    def test_no_password_flag_is_key_only(self):
+        ctx = self.captured_ctx()
+        self.assertEqual(self.run_cmd_flash(_make_args(image=None, no_password=True)), 0)
+        self.assertEqual(ctx.auth_type, "key-only")
+        self.mocks["_request_custom_image"].assert_not_called()
+
+
 class TestCmdFlashRequestImage(CmdFlashTestCase):
     def _request_args(self, **overrides):
         overrides.setdefault("request_image", True)
@@ -305,6 +332,21 @@ class TestCmdFlashRequestImage(CmdFlashTestCase):
     def test_key_only_auth(self):
         cfg = _make_cfg(password_is_key_only=True)
         self.mocks["_load_config"].return_value = cfg
+        self.mocks["_request_custom_image"].return_value = (
+            self.image_path, {"request_hash": "h"})
+        ctx = self.captured_ctx()
+        rc = self.run_cmd_flash(self._request_args())
+        self.assertEqual(rc, 0)
+        self.assertIsNone(self.mocks["_request_custom_image"].call_args.kwargs["password"])
+        self.assertEqual(ctx.auth_type, "key-only")
+        self.assertFalse(ctx.password_set)
+
+    def test_config_mode_none_is_key_only_not_a_baked_password(self):
+        """``[password] mode = "none"`` is not a password to bake: until
+        2026-12-11 an image requested with that config carried the root
+        password "none"."""
+        from config import ConwrtConfig
+        self.mocks["_load_config"].return_value = ConwrtConfig(password_mode="none")
         self.mocks["_request_custom_image"].return_value = (
             self.image_path, {"request_hash": "h"})
         ctx = self.captured_ctx()
@@ -388,6 +430,168 @@ class TestCmdFlashRequestImage(CmdFlashTestCase):
         self.assertEqual(
             self.mocks["_request_custom_image"].call_args.kwargs["flash_method"],
             "sysupgrade")
+
+
+class TestCmdFlashVersionOverride(CmdFlashTestCase):
+    """`conwrt flash --request-image --version X.Y.Z`: the override reaches the
+    ASU request, and is on stdout before the first probe or request."""
+
+    VERSION = "24.10.8"       # a full release
+
+    def _override_args(self, **overrides):
+        overrides.setdefault("request_image", True)
+        overrides.setdefault("image", None)
+        overrides.setdefault("ssh_key", "/tmp/key.pub")
+        overrides.setdefault("version", self.VERSION)
+        return _make_args(**overrides)
+
+    def test_override_reaches_the_request(self):
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        rc = self.run_cmd_flash(self._override_args())
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            self.mocks["_request_custom_image"].call_args.kwargs["version"], self.VERSION)
+
+    def test_without_the_flag_the_request_gets_no_version(self):
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        rc = self.run_cmd_flash(self._override_args(version=None))
+        self.assertEqual(rc, 0)
+        self.assertIsNone(
+            self.mocks["_request_custom_image"].call_args.kwargs["version"])
+
+    def test_override_is_announced_before_the_first_probe_and_request(self):
+        """Everything cmd_flash asks of the network comes after the announcement:
+        the router boot-state probe (ping/ARP) and the ASU request. Each mock
+        snapshots stdout at the moment it is called."""
+        seen = {}
+
+        def boot_state(*_a, **_k):
+            seen["boot_state"] = self.out.getvalue()
+            return "openwrt"
+
+        def request(**_kwargs):
+            seen["request"] = self.out.getvalue()
+            return (self.image_path, {})
+
+        self.mocks["_detect_boot_state"].side_effect = boot_state
+        self.mocks["_request_custom_image"].side_effect = request
+        rc = self._run_capturing_stdout(self._override_args())
+        self.assertEqual(rc, 0)
+        line = (f"ASU version override: {self.VERSION} replaces "
+                "the model's openwrt.version (test-model)")
+        first = self.out.getvalue().strip().splitlines()[0]
+        self.assertIn(line, first)          # the first line of the run
+        self.assertIn(line, seen["boot_state"])
+        self.assertIn(line, seen["request"])
+
+    def test_announcement_names_the_pin_it_replaces(self):
+        self.mocks["load_model"].return_value = {"openwrt": {"version": "25"}}
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        rc = self._run_capturing_stdout(self._override_args())
+        self.assertEqual(rc, 0)
+        self.assertIn(
+            "ASU version override: 24.10.8 replaces the model's openwrt.version "
+            '"25" (test-model)', self.out.getvalue())
+
+    def test_announcement_survives_an_unknown_model(self):
+        # The profile build reports an unknown model; the announcement must
+        # not be the thing that dies on it.
+        self.mocks["load_model"].side_effect = FileNotFoundError("no such model")
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        rc = self._run_capturing_stdout(self._override_args())
+        self.assertEqual(rc, 0)
+        self.assertIn("ASU version override: 24.10.8 replaces the model's openwrt.version "
+                      "(test-model)", self.out.getvalue())
+
+    def test_without_the_flag_nothing_is_announced(self):
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        rc = self._run_capturing_stdout(self._override_args(version=None))
+        self.assertEqual(rc, 0)
+        self.assertNotIn("ASU version override", self.out.getvalue())
+
+    def _run_capturing_stdout(self, args):
+        from conwrt.flash_dispatcher import cmd_flash
+        self.out = io.StringIO()
+        with redirect_stdout(self.out):
+            return cmd_flash(args)
+
+
+class TestCmdFlashVersionRefused(CmdFlashTestCase):
+    """The real parser and the real _validate_args, through cmd_flash (the
+    setUp patches are delegated to the real ones): a refused --version exits 2
+    with nothing printed and before any probe or request."""
+
+    def _run_real(self, argv):
+        import conwrt
+        from conwrt.flash_dispatcher import cmd_flash
+        from conwrt.infrastructure import _validate_args as real_validate
+        self.mocks["_validate_args"].side_effect = real_validate
+        args = conwrt._build_parser().parse_args(argv)
+        self.out = io.StringIO()
+        with redirect_stdout(self.out):
+            return cmd_flash(args)
+
+    def _refused(self, *argv):
+        with self.assertRaises(SystemExit) as exc:
+            self._run_real(["flash", *argv])
+        self.assertEqual(exc.exception.code, 2)
+        self.mocks["_build_parser"].return_value.error.assert_called_once()
+        for name in ("fingerprint_router", "_active_fingerprint", "_detect_boot_state",
+                     "_request_custom_image", "_fetch_image", "run_preflight_checks"):
+            self.mocks[name].assert_not_called()
+        self.assertEqual(self.out.getvalue(), "")       # no announcement, no probe output
+        return self.mocks["_build_parser"].return_value.error.call_args[0][0]
+
+    def test_branch_track_is_refused(self):
+        msg = self._refused("--request-image", "--version", "25")
+        self.assertIn("full OpenWrt release only", msg)
+        self.assertIn("'25'", msg)
+
+    def test_empty_version_is_refused_not_ignored(self):
+        # `--version "$UNSET_VAR"` must not quietly flash the model's own version.
+        msg = self._refused("--request-image", "--version", "")
+        self.assertIn("full OpenWrt release only", msg)
+        self.assertIn("''", msg)
+
+    def test_explicit_source_image_is_refused(self):
+        msg = self._refused("--request-image", "--source-image", "--version", "24.10.8")
+        self.assertIn("--version and --source-image are mutually exclusive", msg)
+
+    def test_vanilla_path_is_refused(self):
+        # No --request-image: --source-image is the default there.
+        msg = self._refused("--version", "24.10.8")
+        self.assertIn("--version only valid with --request-image", msg)
+        self.assertIn("--release", msg)
+
+    def test_local_image_is_refused(self):
+        msg = self._refused("--image", "/tmp/fw.bin", "--version", "24.10.8")
+        self.assertIn("--version only valid with --request-image, not with --image.", msg)
+
+    _OK = ("--model-id", "test-model", "--no-password", "--no-voice",
+           "--ssh-key", "/tmp/key.pub", "--capture", "/tmp/conwrt-version-test.pcap")
+
+    def test_full_release_passes_real_validation_and_is_announced_first(self):
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        rc = self._run_real(["flash", "--request-image", "--version", "24.10.8", *self._OK])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            self.mocks["_request_custom_image"].call_args.kwargs["version"], "24.10.8")
+        first = self.out.getvalue().strip().splitlines()[0]
+        self.assertIn("ASU version override: 24.10.8 replaces the model's openwrt.version "
+                      "(test-model)", first)
+
+    def test_default_subcommand_form_reaches_the_request(self):
+        # `conwrt --request-image --version X` (no `flash` word): main() inserts
+        # the subcommand, and the flag still lands on the flash parser.
+        import conwrt
+        from conwrt.infrastructure import _validate_args as real_validate
+        self.mocks["_validate_args"].side_effect = real_validate
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        argv = ["conwrt", "--request-image", "--version", "24.10.8", *self._OK]
+        with patch("sys.argv", argv), redirect_stdout(io.StringIO()):
+            self.assertEqual(conwrt.main(), 0)
+        self.assertEqual(
+            self.mocks["_request_custom_image"].call_args.kwargs["version"], "24.10.8")
 
 
 class TestCmdFlashSerialMode(CmdFlashTestCase):
@@ -578,6 +782,76 @@ class TestCmdFlashFingerprintLog(CmdFlashTestCase):
         self.assertEqual(args.router_mac, "AA:BB:CC:DD:EE:FF")
 
 
+class TestCmdFlashSpecimenForThePasswordRung(CmdFlashTestCase):
+    """#1148: the post-flash password rung may only touch THE unit. cmd_flash
+    hands it the specimen's address: `--expect-mac`, else the router MAC the
+    flash already works with (given, or read off the unit before the flash)."""
+
+    def test_an_expected_mac_is_handed_to_the_rung(self):
+        ctx = self.captured_ctx()
+        self.run_cmd_flash(_make_args(image=self.image_path,
+                                      expect_mac="aa:bb:cc:00:11:22", router_mac="11:22:33:44:55:66"))
+        self.assertEqual(ctx.expect_mac, "aa:bb:cc:00:11:22")
+
+    def test_the_router_mac_stands_in_when_no_expected_mac_is_given(self):
+        ctx = self.captured_ctx()
+        self.run_cmd_flash(_make_args(image=self.image_path, router_mac="11:22:33:44:55:66"))
+        self.assertEqual(ctx.expect_mac, "11:22:33:44:55:66")
+
+    def test_a_br_lan_mac_read_before_the_flash_stands_in_too(self):
+        """The fingerprint's br-lan address becomes router_mac when none was
+        given: a live read of the unit that is about to be flashed is the
+        specimen as far as this run knows it."""
+        self.mocks["fingerprint_router"].return_value = {
+            "network": {"macs": {"br-lan": "AA:BB:CC:DD:EE:FF"}}}
+        ctx = self.captured_ctx()
+        self.run_cmd_flash(_make_args(image=self.image_path))
+        self.assertEqual(ctx.expect_mac, "AA:BB:CC:DD:EE:FF")
+
+    def test_nothing_known_no_gate(self):
+        ctx = self.captured_ctx()
+        self.run_cmd_flash(_make_args(image=self.image_path))
+        self.assertEqual(ctx.expect_mac, "")
+
+
+class TestCmdFlashLiteralPassword(CmdFlashTestCase):
+    """#1148: a literal --password is what the operator asked the unit to end
+    up with. It used to feed the ASU request only; the post-flash rung (which
+    sets it on a unit that came up blank, and records it) never saw it."""
+
+    def _request_args(self, **overrides):
+        overrides.setdefault("request_image", True)
+        overrides.setdefault("image", None)
+        overrides.setdefault("ssh_key", "/tmp/key.pub")
+        return _make_args(**overrides)
+
+    def test_a_request_image_flash_carries_the_literal_to_the_context(self):
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        ctx = self.captured_ctx()
+        rc = self.run_cmd_flash(self._request_args(password="chosen"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(ctx.explicit_password, "chosen")
+        self.assertTrue(ctx.password_set, "the image was asked to bake it")
+        self.assertEqual(self.mocks["_request_custom_image"].call_args.kwargs["password"], "chosen")
+
+    def test_a_sourced_image_flash_carries_the_literal_too(self):
+        """`--source-image --password X` passes validation; it is not unused."""
+        ctx = self.captured_ctx()
+        rc = self.run_cmd_flash(_make_args(image=None, request_image=False, password="chosen"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(ctx.explicit_password, "chosen")
+        self.assertEqual(ctx.password_set, False, "nothing was asked to bake it")
+
+    def test_a_random_password_is_not_a_literal(self):
+        self.mocks["_load_config"].return_value = _make_cfg(password_is_random=True)
+        self.mocks["_request_custom_image"].return_value = (self.image_path, {})
+        ctx = self.captured_ctx()
+        rc = self.run_cmd_flash(self._request_args())
+        self.assertEqual(rc, 0)
+        self.assertEqual(ctx.explicit_password, "")
+        self.assertTrue(ctx.password_set)
+
+
 class TestCmdFlashSourceImage(CmdFlashTestCase):
     def test_explicit_image_skips_sourcing(self):
         rc = self.run_cmd_flash(_make_args(image=self.image_path))
@@ -614,6 +888,49 @@ class TestCmdFlashSourceImage(CmdFlashTestCase):
         self.assertEqual(
             self.mocks["_fetch_image"].call_args.kwargs.get("suffix"), "squashfs-factory.bin")
 
+    def test_a_unit_that_runs_openwrt_is_given_the_sysupgrade_flavour(self):
+        """#1125: a model's `openwrt.image_suffix` is its recovery artefact (for
+        the COVR-X1860 a factory image for the D-Link upload). On a unit that
+        runs OpenWrt the flash is a `sysupgrade`, and that is not its image."""
+        self.mocks["_detect_boot_state"].return_value = "openwrt"
+        self.run_cmd_flash(_make_args(image=None, request_image=False))
+        self.assertEqual(
+            self.mocks["_fetch_image"].call_args.kwargs.get("suffix"), "squashfs-sysupgrade.bin")
+
+    def test_a_recovery_flash_keeps_the_models_declared_flavour(self):
+        for boot_state, extra in (("unknown", {}), ("openwrt", {"force_uboot": True})):
+            with self.subTest(boot_state=boot_state, **extra):
+                self.mocks["_detect_boot_state"].return_value = boot_state
+                self.mocks["_fetch_image"].reset_mock()
+                self.run_cmd_flash(_make_args(image=None, request_image=False, **extra))
+                self.assertEqual(self.mocks["_fetch_image"].call_args.kwargs.get("suffix"), None)
+
+    def test_mtd_write_keeps_the_models_declared_flavour(self):
+        self.mocks["_detect_boot_state"].return_value = "openwrt"
+        self.mocks["_build_profile_from_model"].return_value = _make_profile(
+            flash_method="mtd-write")
+        self.run_cmd_flash(_make_args(image=None, request_image=False))
+        self.assertEqual(self.mocks["_fetch_image"].call_args.kwargs.get("suffix"), None)
+
+    def test_the_env_decides_the_flavour_on_a_unit_that_runs_openwrt(self):
+        self.mocks["_detect_boot_state"].return_value = "openwrt"
+        with patch.dict("os.environ", {"CONWRT_IMAGE_SUFFIX": "squashfs-factory.bin"}):
+            self.run_cmd_flash(_make_args(image=None, request_image=False))
+        self.assertEqual(
+            self.mocks["_fetch_image"].call_args.kwargs.get("suffix"), "squashfs-factory.bin")
+
+    def test_the_flavour_change_is_said(self):
+        """The model declares a factory image and the unit runs OpenWrt: the
+        operator is told which flavour was sourced and why."""
+        self.mocks["_detect_boot_state"].return_value = "openwrt"
+        self.mocks["_declared_image_suffix"].return_value = "squashfs-factory.bin"
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_cmd_flash(_make_args(image=None, request_image=False))
+        self.assertEqual(rc, 0)
+        self.assertIn("squashfs-sysupgrade.bin (written by sysupgrade; squashfs-factory.bin "
+                      "is the model's recovery image)", out.getvalue())
+
     def test_suspend_wifi_wraps_and_restores(self):
         self.mocks["suspend_wifi"].return_value = "nmcli"
         rc = self.run_cmd_flash(_make_args(suspend_wifi=True))
@@ -625,6 +942,34 @@ class TestCmdFlashSourceImage(CmdFlashTestCase):
         self.run_cmd_flash(_make_args(suspend_wifi=False))
         self.mocks["suspend_wifi"].assert_not_called()
         self.mocks["restore_wifi"].assert_not_called()
+
+
+class TestCmdFlashNothingAnswered(CmdFlashTestCase):
+    """#1144: with no --ip the probe asks the model's default address. A unit
+    that runs elsewhere never hears it, and the operator was told only that a
+    router needs recovery."""
+
+    def _saying_nothing_answers(self, **overrides):
+        self.mocks["_detect_boot_state"].return_value = "unknown"
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.run_cmd_flash(_make_args(image=self.image_path, **overrides))
+        self.assertEqual(rc, 0)
+        return out.getvalue()
+
+    def test_the_address_asked_is_named_with_the_hint(self):
+        self.mocks["_build_profile_from_model"].return_value = _make_profile(
+            openwrt_ip="192.168.1.1")
+        said = self._saying_nothing_answers()
+        self.assertIn("No router answered at 192.168.1.1, the model's default address", said)
+        self.assertIn("If the unit runs elsewhere, pass --ip <addr>. Nothing was written yet.", said)
+        self.assertNotIn("No running router detected at this IP", said)
+
+    def test_with_an_explicit_address_there_is_no_hint(self):
+        said = self._saying_nothing_answers(ip="10.0.0.9", force_uboot=True)
+        self.assertIn("No router answered at 10.0.0.9 (--ip; expected", said)
+        self.assertNotIn("pass --ip <addr>", said)
+        self.assertNotIn("the model's default address", said)
 
 
 class TestCmdFlashRealValidation(CmdFlashTestCase):

@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import base64
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
 
 from config import ConwrtConfig, UseCaseConfig, WifiSTAConfig
 from profile import build_plan, print_plan
 from profile.plan import StepKind
-from profile.render import opkg_install_script
+from profile.render import names_a_secret, opkg_install_script, without_secrets
 
 
 def test_build_plan_collects_use_case_packages() -> None:
@@ -50,6 +56,97 @@ def test_opkg_install_script_apk_selfheal_and_offline_guard() -> None:
 def test_opkg_install_script_offline_guard_covers_every_package() -> None:
     script = opkg_install_script(["a-pkg", "b-pkg"])
     assert '[ -n "$(opkg list-installed a-pkg 2>/dev/null)" ] && [ -n "$(opkg list-installed b-pkg 2>/dev/null)" ]' in script
+
+
+def test_opkg_install_script_apk_swap_adds_before_removing() -> None:
+    """A conflicting swap on apk (wpad-basic-mbedtls -> wpad-mbedtls on
+    25.12.6) still tries `apk add` first and removes only after a
+    conflict that names the package to remove."""
+    script = opkg_install_script(["wpad-mbedtls", "mesh11sd"], ["wpad-basic-mbedtls"])
+    first_add = script.index("apk add wpad-mbedtls mesh11sd 2>&1")
+    swap = script.index("apk del wpad-basic-mbedtls && apk add wpad-mbedtls mesh11sd")
+    assert first_add < swap
+    assert '*conflicts*|*breaks*|*"trying to overwrite"*' in script
+    assert '*"$_cw_r"*) _cw_hit=1' in script
+    # the non-conflict path still removes afterwards
+    assert "apk del wpad-basic-mbedtls 2>/dev/null || true" in script
+
+
+# Stub apk: behaviour picked by $STUB_SCENARIO, every call logged. Once
+# something was removed, `add` succeeds — the state after a real swap.
+_APK_STUB = """#!/bin/sh
+echo "$1 $2" >> "$STUB_LOG"
+case "$1" in
+update)
+    [ "$STUB_SCENARIO" = offline ] && { echo "ERROR: network unreachable" >&2; exit 1; }
+    exit 0 ;;
+del)
+    : > "$STUB_LOG.removed"
+    exit 0 ;;
+add)
+    [ -e "$STUB_LOG.removed" ] && exit 0
+    case "$STUB_SCENARIO" in
+    offline) echo "ERROR: network unreachable" >&2; exit 1 ;;
+    missing) echo "ERROR: unable to select packages:"; echo "  no-such-pkg (no such package):"; exit 1 ;;
+    conflict) echo "ERROR: unable to select packages:"; echo "  wpad-basic-mbedtls-1.0-r6 conflicts wpad-mbedtls-1.0-r7"; exit 1 ;;
+    overwrite) echo "ERROR: kmod-ath10k-1.0: trying to overwrite lib/a.ko owned by kmod-ath10k-ct-1.0"; exit 1 ;;
+    foreign) echo "ERROR: unable to select packages:"; echo "  some-other-pkg-1.0 conflicts wpad-mbedtls-1.0-r7"; exit 1 ;;
+    esac ;;
+esac
+exit 0
+"""
+
+_WPAD = ["wpad-mbedtls"]
+_BASIC = ["wpad-basic-mbedtls"]
+_RETRIED = [["add", "wpad-mbedtls"], ["update"], ["add", "wpad-mbedtls"]]
+_REMOVED = ["del", "wpad-basic-mbedtls"]
+# scenario -> (packages, remove, exits ok, expected apk calls)
+_SWAP_CASES = {
+    "ok": (_WPAD, _BASIC, True, [["add", "wpad-mbedtls"], _REMOVED]),
+    "conflict": (_WPAD, _BASIC, True, [*_RETRIED, _REMOVED, ["add", "wpad-mbedtls"], _REMOVED]),
+    "overwrite": (
+        ["kmod-ath10k"], ["kmod-ath10k-ct"], True,
+        [["add", "kmod-ath10k"], ["update"], ["add", "kmod-ath10k"],
+         ["del", "kmod-ath10k-ct"], ["add", "kmod-ath10k"], ["del", "kmod-ath10k-ct"]],
+    ),
+    # never strip the working package on a dead feed or a bad name
+    "offline": (_WPAD, _BASIC, False, [["add", "wpad-mbedtls"], ["update"]]),
+    "missing": (_WPAD, _BASIC, False, _RETRIED),
+    "foreign": (_WPAD, _BASIC, False, _RETRIED),
+}
+
+
+def _shells() -> list[list[str]]:
+    sh = shutil.which("sh")
+    assert sh is not None
+    shells = [[sh, "-c"]]
+    busybox = shutil.which("busybox")
+    if busybox:
+        shells.append([busybox, "sh", "-c"])
+    return shells
+
+
+@pytest.mark.parametrize("shell", _shells(), ids=lambda s: s[0].rsplit("/", 1)[-1])
+@pytest.mark.parametrize("scenario", sorted(_SWAP_CASES))
+def test_opkg_install_script_apk_swap_guard(tmp_path: Path, shell: list[str], scenario: str) -> None:
+    """Executes the generated swap line under a real shell against a stub
+    apk: add first, remove only on a conflict that names the removal,
+    fail loudly otherwise."""
+    packages, remove, exits_ok, want = _SWAP_CASES[scenario]
+    log = tmp_path / "apk.log"
+    stub = tmp_path / "apk"
+    stub.write_text(_APK_STUB)
+    stub.chmod(0o755)
+    env = {
+        "PATH": f"{tmp_path}:{os.environ.get('PATH', '')}",
+        "STUB_LOG": str(log),
+        "STUB_SCENARIO": scenario,
+    }
+    proc = subprocess.run([*shell, opkg_install_script(packages, remove)], env=env,
+                          capture_output=True, text=True)
+    calls = [line.split() for line in log.read_text().splitlines()] if log.exists() else []
+    assert (proc.returncode == 0) is exits_ok, proc.stderr
+    assert calls == want
 
 
 def test_build_plan_wan_ssh_explicit_false_ignores_cfg() -> None:
@@ -381,3 +478,97 @@ def test_build_plan_tofb_fragment_in_defaults_script() -> None:
     # so assert on the last BLOCK's content, not the literal suffix.)
     last_block = defaults.rstrip().rsplit("\n(", 1)[-1]
     assert "/etc/init.d/tofb enabled" in last_block
+
+
+@pytest.mark.parametrize("mode", ["post_install", "preview", "asu_build"])
+def test_the_plan_never_shows_the_root_password(capsys, mode) -> None:
+    """Base64 is not a disguise. The plan summary and the dry-run step list
+    printed the password line exactly as it runs on the unit."""
+    from profile import ssh_steps_preview
+
+    plan = build_plan(ConwrtConfig(), mode=mode, password="Fleet-Passw0rd-1")
+    print_plan(plan)
+    shown = capsys.readouterr().out + "\n".join(ssh_steps_preview(plan))
+
+    assert "Fleet-Passw0rd-1" not in shown
+    assert base64.b64encode(b"Fleet-Passw0rd-1").decode() not in shown
+    assert "root password withheld" in shown
+    # what runs on the unit is untouched
+    (step,) = [s for s in plan.steps if s.kind == StepKind.PASSWORD]
+    assert "Fleet-Passw0rd-1" not in step.configure_script  # base64 there, as it must be
+    assert base64.b64encode(b"Fleet-Passw0rd-1").decode() in step.configure_script
+
+
+_WG_SECRET = "DUMMY-WG-PRIV-789="
+_WG_PSK = "DUMMY-WG-PSK-000="
+
+
+def _wireguard_config() -> ConwrtConfig:
+    return ConwrtConfig(use_cases=[UseCaseConfig(
+        name="wireguard-client",
+        params={"private_key": _WG_SECRET, "peer_public_key": "DUMMY-PEER-PUB=",
+                "peer_psk": _WG_PSK, "endpoint_host": "203.0.113.1",
+                "endpoint_port": 51820, "address": "10.9.0.2/32"})])
+
+
+@pytest.mark.parametrize("mode", ["post_install", "preview"])
+def test_the_plan_shows_no_secret_it_can_name(capsys, mode) -> None:
+    """`configure --dry-run` printed a WireGuard private key and preshared
+    key, line for line as they run on the unit (until 2026-12-11)."""
+    from profile import ssh_steps_preview
+
+    plan = build_plan(_wireguard_config(), mode=mode)
+    print_plan(plan)
+    shown = capsys.readouterr().out + "\n".join(ssh_steps_preview(plan))
+
+    assert _WG_SECRET not in shown and _WG_PSK not in shown
+    assert "uci set network.wg0.private_key='<redacted>'" in shown
+    # what runs on the unit is untouched
+    (step,) = [s for s in plan.steps if s.kind == StepKind.USE_CASE]
+    assert _WG_SECRET in step.configure_script and _WG_PSK in step.configure_script
+
+
+def test_a_secret_named_in_a_line_loses_only_its_value() -> None:
+    shown = without_secrets(
+        "uci set wireless.guest.key='wifi-psk' && uci commit wireless\n"
+        "      password: cloud-init\n"
+        "PrivateKey = ini-style\n"
+        "WG_PASS='pa$word'\n"
+        "wg_pass=$squid\n"
+        "_key=$(wg genkey)\n"
+        "uci set system.@system[0].hostname='probe'\n")
+    assert shown.splitlines() == [
+        "uci set wireless.guest.key='<redacted>' && uci commit wireless",
+        "      password: <redacted>",
+        "PrivateKey = <redacted>",
+        "WG_PASS='<redacted>'",
+        "wg_pass=$squid",
+        "_key=$(wg genkey)",
+        "uci set system.@system[0].hostname='probe'",
+    ]
+    for secret in ("wifi-psk", "cloud-init", "ini-style", "pa$word"):
+        assert secret not in shown
+
+
+def test_a_public_key_and_a_mode_are_no_secret() -> None:
+    """A peer's public key is meant to be read; `generate` names what the unit
+    does on first boot. The dry run keeps both."""
+    for line in ("uci set network.wg0_peer.public_key='peer='",
+                 "uci set network.wg0.private_key='generate'",
+                 'uci set network.wg0.private_key="$(wg genkey)"'):
+        assert without_secrets(line) == line and not names_a_secret(line)
+
+
+def test_a_secret_nothing_names_is_shown_and_said_to_be() -> None:
+    """The redaction reads names. It is no guarantee and does not claim one."""
+    line = "echo 'hunter2' > /etc/openvpn/pass"
+    assert without_secrets(line) == line and not names_a_secret(line)
+
+
+def test_a_script_carries_a_chosen_secret_only_when_one_is_named() -> None:
+    assert names_a_secret("uci set network.wg0.private_key='k'")
+    assert names_a_secret("# defaults\n      password: x\n")
+    assert not names_a_secret("# defaults\nuci set system.@system[0].hostname='probe'\n")
+    # the root password has its own line and its own rule
+    assert not names_a_secret("# defaults\nprintf 'abc' | base64 -d | passwd root\n")
+

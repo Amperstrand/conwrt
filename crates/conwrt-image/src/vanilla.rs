@@ -8,8 +8,20 @@
 use crate::error::ImageError;
 
 /// Fallback release when neither the model nor overrides provide one
-/// (`DEFAULT_RELEASE` in image_source.py).
-pub const DEFAULT_RELEASE: &str = "24.10.2";
+/// (`DEFAULT_RELEASE` in image_source.py). The default line is OpenWrt
+/// 25.12; `scripts/gen_status.py` reads this literal and the Python one
+/// and refuses to generate when they disagree.
+pub const DEFAULT_RELEASE: &str = "25.12.6";
+
+/// The deprecated release family (`DEPRECATED_RELEASE_FAMILY` in
+/// image_source.py): 24.10 is past end-of-support (September 2026) and its
+/// 6.6 kernels carry unpatched CVEs. Sourcing a `24.10.x` image is still
+/// allowed; the CLI announces [`deprecation_warning`] first.
+pub const DEPRECATED_RELEASE_FAMILY: [u32; 2] = [24, 10];
+
+/// The page a 24.10 deprecation points to (`DEPRECATION_DOC` in
+/// image_source.py).
+pub const DEPRECATION_DOC: &str = "docs/DEPRECATION-24.10.md";
 
 /// Fallback image flavour (`DEFAULT_IMAGE_SUFFIX` in image_source.py).
 pub const DEFAULT_IMAGE_SUFFIX: &str = "squashfs-sysupgrade.bin";
@@ -89,6 +101,40 @@ pub fn resolve_release(
     } else {
         Err(ImageError::InvalidRelease(candidate.to_string()))
     }
+}
+
+/// Numeric components of a full `X.Y.Z` release, `None` for anything
+/// else (majors, snapshots, junk).
+fn release_family(release: &str) -> Option<Vec<u32>> {
+    if !is_full_release(release) {
+        return None;
+    }
+    release.split('.').map(|part| part.parse().ok()).collect()
+}
+
+/// `true` for a full release on the deprecated 24.10 line
+/// (`is_deprecated_release` in image_source.py).
+#[must_use]
+pub fn is_deprecated_release(release: &str) -> bool {
+    release_family(release).is_some_and(|family| family[..2] == DEPRECATED_RELEASE_FAMILY)
+}
+
+/// The 24.10 deprecation warning for `release`, `None` off the line
+/// (`deprecation_warning` in image_source.py). Byte-for-byte the Python
+/// string — both sides are held to one golden — because the CLI prints it
+/// where Python logs it.
+#[must_use]
+pub fn deprecation_warning(release: &str) -> Option<String> {
+    if !is_deprecated_release(release) {
+        return None;
+    }
+    Some(format!(
+        "OpenWrt {release} is DEPRECATED: the 24.10 line is past end-of-support \
+         (September 2026) and its kernels carry unpatched CVEs. The default line \
+         is OpenWrt {DEFAULT_RELEASE}: pass --release {DEFAULT_RELEASE} to source \
+         it instead, or lift the model's openwrt.release pin once the species is \
+         requalified on 25.x ({DEPRECATION_DOC})."
+    ))
 }
 
 /// Resolves the image flavour suffix (no validation — any suffix goes,
@@ -249,6 +295,47 @@ mod tests {
         let err = resolve_release(&model, &ReleaseOverrides::default())
             .expect_err("major is not downloadable");
         assert!(matches!(err, ImageError::InvalidRelease(value) if value == "24"));
+    }
+
+    #[test]
+    fn default_release_is_a_full_release_on_the_2512_line() {
+        // Moving the default line is a deliberate act: this test, the
+        // Python twin and the model pins move together
+        // (docs/DEPRECATION-24.10.md).
+        assert!(is_full_release(DEFAULT_RELEASE), "{DEFAULT_RELEASE}");
+        assert!(
+            DEFAULT_RELEASE.starts_with("25.12."),
+            "default line moved to {DEFAULT_RELEASE}"
+        );
+        assert!(!is_deprecated_release(DEFAULT_RELEASE));
+    }
+
+    #[test]
+    fn deprecation_predicate_is_the_2410_family_only() {
+        for release in ["24.10.0", "24.10.2", "24.10.8"] {
+            assert!(is_deprecated_release(release), "{release}");
+        }
+        for release in [
+            "23.05.5", "24.9.9", "24.11.0", "25.12.6", "26.1.0", "24",    // ASU major
+            "24.10", // missing patch
+            "SNAPSHOT", "",
+        ] {
+            assert!(!is_deprecated_release(release), "{release}");
+        }
+    }
+
+    #[test]
+    fn deprecation_warning_is_the_shared_golden() {
+        // One golden for both implementations: Python's
+        // tests/test_default_release.py checks the same bytes.
+        const GOLDEN: &str =
+            include_str!("../../../tests/fixtures/parity/deprecation_warning_24.10.2.txt");
+        assert_eq!(
+            deprecation_warning("24.10.2").as_deref(),
+            Some(GOLDEN.trim_end_matches('\n'))
+        );
+        assert_eq!(deprecation_warning(DEFAULT_RELEASE), None);
+        assert_eq!(deprecation_warning("23.05.5"), None);
     }
 
     #[test]

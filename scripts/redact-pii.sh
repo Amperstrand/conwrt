@@ -43,6 +43,10 @@ PII_FILES=(
   models/zyxel-nr7101.json
   recipes/dlink/covr-x1860/notes.md
   recipes/asus/lyra-map-ac2200/NOTES.md
+  docs/nr7101/ESIM-ORDER-SAFETY-AND-REPLAY.md
+  docs/nr7101/STAGE2-MISSING-BLOCKS-PROFILE-VERIFY.md
+  docs/nr7101/FREE-PROFILE-AVAILABILITY.md
+  docs/NR7101-HANDOVER-2026-11-26.md
   recipes/zyxel/nr7101/open-issues.md
   recipes/zyxel/nr7101/serial-recovery-session-2026-06-28.md
   recipes/extreme-networks/ws-ap3915i/RECOVERY-2026-09-22-lan7-lan8.md

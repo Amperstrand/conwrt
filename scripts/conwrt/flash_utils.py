@@ -4,11 +4,12 @@ import json
 import os
 import subprocess
 import time
+from collections.abc import Sequence
 from typing import Optional
 
 from flash.context import log, ts
 from model_loader import find_model_by_board_name
-from ssh_utils import ssh_cmd, scp_cmd
+from ssh_utils import _read_boot_state, scp_cmd, ssh_cmd
 from platform_utils import detect_platform
 from config import load_config as _load_config
 from conwrt.monitors import check_ssh
@@ -23,7 +24,7 @@ def _scp_upload(device_ip: str, firmware_path: str, ssh_key: Optional[str] = Non
     remote_path = f"/tmp/{firmware_name}"
     size_mb = os.path.getsize(firmware_path) / 1024 / 1024
 
-    scp_command = scp_cmd(device_ip, firmware_path, f"root@{device_ip}:{remote_path}",
+    scp_command = scp_cmd(device_ip, firmware_path, remote_path,
                           key=ssh_key, connect_timeout=10)
 
     log(f"Uploading {firmware_name} ({size_mb:.1f} MB) via SCP to {device_ip}...")
@@ -47,8 +48,17 @@ def _scp_upload(device_ip: str, firmware_path: str, ssh_key: Optional[str] = Non
 
 
 def _flash_via_sysupgrade(device_ip: str, firmware_path: str, ssh_key: Optional[str] = None,
-                          keep_config: bool = False) -> bool:
-    """Upload firmware via SCP and run sysupgrade; resets config (-n) unless keep_config."""
+                          keep_config: bool = False,
+                          lan_ip: Optional[str] = None,
+                          authorized_keys: Optional[str] = None) -> bool:
+    """Upload firmware via SCP and run sysupgrade; resets config (-n) unless keep_config.
+
+    Identity overlay (#828): on OpenWrt targets the -n flash attaches the
+    post-flash overlay carrying the rogue-DHCP suppression PLUS whatever
+    identity ``resolve_overlay_identity`` derives (explicit lan_ip /
+    authorized_keys arguments here, else config.toml). Precedence lives
+    in profile.overlay.resolve_overlay_identity — the one decision place.
+    """
     ok, remote_path = _scp_upload(device_ip, firmware_path, ssh_key)
     if not ok:
         return False
@@ -59,13 +69,16 @@ def _flash_via_sysupgrade(device_ip: str, firmware_path: str, ssh_key: Optional[
         log(f"Firmware uploaded. Running sysupgrade (keeping settings) {remote_path}...")
         cmd = f"sysupgrade {remote_path}"
     elif on_openwrt:
-        from profile.overlay import build_overlay_tarball
-        overlay_path = build_overlay_tarball(disable_dhcp=True)
+        from profile.overlay import build_overlay_tarball, resolve_overlay_identity
+        ident_ip, ident_keys = resolve_overlay_identity(lan_ip, authorized_keys)
+        overlay_path = build_overlay_tarball(disable_dhcp=True,
+                                             lan_ip=ident_ip,
+                                             authorized_keys=ident_keys)
         try:
             overlay_name = os.path.basename(overlay_path)
             overlay_remote = f"/tmp/{overlay_name}"
             scp_result = subprocess.run(
-                scp_cmd(device_ip, overlay_path, f"root@{device_ip}:{overlay_remote}",
+                scp_cmd(device_ip, overlay_path, overlay_remote,
                         key=ssh_key, connect_timeout=10),
                 capture_output=True, text=True, timeout=30, check=False,
             )
@@ -150,14 +163,86 @@ def _flash_via_mtd_write(device_ip: str, firmware_path: str, ssh_key: Optional[s
         return False
 
 
+# Polls in a row without the install process that end the new-boot wait early.
+INSTALL_GONE_POLLS = 2
+
+
+def _install_processes_of(command: str) -> tuple[str, ...]:
+    """The processes a flash command leaves on the unit while it runs.
+
+    ``mtd``, the writer of the default command and of every model so far,
+    and the command word a custom command names instead of it.
+    """
+    words = command.split()
+    named = os.path.basename(words[0]) if words else ""
+    if named and named != "mtd" and named[0].isalnum() and named.replace("-", "").replace("_", "").isalnum():
+        return ("mtd", named)
+    return ("mtd",)
+
+
+def _wait_for_new_boot(device_ip: str, old_boot_id: str = "", timeout: int = 900,
+                       install_processes: Sequence[str] = ()) -> bool:
+    """Wait until the unit at *device_ip* runs a boot other than *old_boot_id*.
+
+    Answering on SSH is not proof of a reboot: a unit keeps answering for a
+    moment after ``reboot`` is accepted, and through a whole ``mtd write``.
+    With *old_boot_id* the wait ends only on a different boot id. Without
+    one it ends only after a poll has failed at least once, so the unit from
+    before the flash is never taken for the rebooted one (#1080).
+
+    *install_processes* names the processes the flash command leaves on the
+    unit while it writes (``sysupgrade``, ``mtd``, ``dd``...). A unit that
+    still runs one is still flashing, so only its boot id ends the wait. A
+    unit still on the boot from before the flash with none of them running
+    on INSTALL_GONE_POLLS polls in a row never rebooted: the flash did not
+    take effect, and the wait ends there (#1083). A poll that cannot read
+    the process list is no evidence: the wait goes on to the timeout.
+    """
+    log(f"Waiting for a new boot to answer at {device_ip}...")
+    start = ts()
+    saw_down = False
+    gone_polls = 0
+    boot_id = ""
+    while ts() - start < timeout:
+        boot_id, installing = _read_boot_state(device_ip, install_processes)
+        if not boot_id:
+            saw_down = True
+        elif boot_id != old_boot_id and (old_boot_id or saw_down):
+            log(f"A new boot answers at {device_ip} (boot id {boot_id}).")
+            return True
+        if installing is False and old_boot_id and boot_id == old_boot_id:
+            gone_polls += 1
+        else:
+            gone_polls = 0
+        if gone_polls >= INSTALL_GONE_POLLS:
+            log("No install process is running and the boot id is still the one "
+                f"from before the flash after {int(ts() - start)}s: the flash did not take effect.")
+            return False
+        time.sleep(10)
+    if boot_id and old_boot_id:
+        log(f"Unit at {device_ip} is still on the boot from before the flash after {timeout}s "
+            f"(boot id {boot_id}).")
+        log("The flash did not take effect, or the unit has not rebooted yet.")
+    elif boot_id:
+        log(f"Unit at {device_ip} answered on every poll and its boot id from before the flash "
+            f"is unknown, so no reboot is confirmed after {timeout}s.")
+    else:
+        log(f"Device did not come back at {device_ip} within {timeout}s")
+        log("Hint: the firmware may be incompatible with this device, or the device booted on a different subnet")
+    return False
+
+
 def _wait_for_sysupgrade_reboot(device_ip: str, timeout: int = 900) -> bool:
-    """Wait for device to come back after sysupgrade reboot.
+    """Wait until SSH answers at *device_ip*. This proves reachability, not a reboot.
 
     First boot of a custom image can take several minutes (NAND sysupgrade
     plus first-boot uci-defaults that wait on WiFi association and VPN
     handshakes) — 2026-10-08 x1860 reflash measured >180s.
+
+    A unit answers for a moment after a reboot is accepted, so a caller that
+    needs proof of a NEW boot uses ``_wait_for_new_boot`` instead (#1080).
     """
-    log(f"Waiting for device to reboot and SSH to come back at {device_ip}...")
+    log(f"Waiting for SSH to come back at {device_ip}...")
     start = ts()
     while ts() - start < timeout:
         if check_ssh(device_ip):

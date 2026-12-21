@@ -504,3 +504,66 @@ class TestFindModelByBoardName(TestCase):
             with patch("model_loader.MODELS_DIR", tmpdir):
                 model = model_loader.find_model_by_board_name("anything")
             self.assertIsNone(model)
+
+
+class TestDefaultModelsDir(TestCase):
+    """Tests for default_models_dir — checkout vs packed ipk layout."""
+
+    def test_checkout_layout_wins_when_models_dir_exists(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "models").mkdir()
+            module_file = root / "scripts" / "model_loader.py"
+            module_file.parent.mkdir()
+            module_file.touch()
+            self.assertEqual(
+                model_loader.default_models_dir(module_file),
+                (root / "models").resolve(),
+            )
+
+    def test_ipk_prefix_layout_resolved_when_checkout_models_missing(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            packed_models = root / "etc" / "conwrt" / "models"
+            packed_models.mkdir(parents=True)
+            module_file = root / "usr" / "share" / "conwrt" / "model_loader.py"
+            module_file.parent.mkdir(parents=True)
+            module_file.touch()
+            self.assertEqual(
+                model_loader.default_models_dir(module_file),
+                packed_models.resolve(),
+            )
+
+    def test_falls_back_to_etc_conwrt_models_when_neither_exists(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            module_file = root / "usr" / "share" / "conwrt" / "model_loader.py"
+            module_file.parent.mkdir(parents=True)
+            module_file.touch()
+            self.assertEqual(
+                model_loader.default_models_dir(module_file),
+                Path("/etc/conwrt/models"),
+            )
+
+    def test_models_dir_matches_resolver_and_read_at_call_time(self):
+        import tempfile
+
+        self.assertEqual(model_loader.MODELS_DIR, model_loader.default_models_dir())
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmpdir = Path(tmpdir)
+            _write_model(tmpdir, "dynamic-model-v1", SAMPLE_MODEL)
+            with patch("model_loader.MODELS_DIR", tmpdir):
+                self.assertEqual(
+                    [m["id"] for m in model_loader.list_models()],
+                    ["dynamic-model-v1"],
+                )
+                self.assertEqual(
+                    model_loader.load_model("dynamic-model-v1")["id"],
+                    "dynamic-model-v1",
+                )

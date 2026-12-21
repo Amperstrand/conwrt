@@ -17,6 +17,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+# The Rust `conwrt` binary as a session fixture: target dir resolved through
+# cargo metadata, always rebuilt incrementally. Imported from the parity
+# harness, not re-rolled here (conwrt#949).
+from test_parity_rust_models import conwrt_bin  # noqa: F401
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
@@ -204,20 +209,14 @@ class TestRustCanonicalCrossCheck:
     deprecated v1 reference. Pin their agreement so the deprecation
     can never silently fork."""
 
-    def _bin(self):
-        for cand in (
-            __import__("pathlib").Path(__file__).resolve().parents[1] / "target" / "debug" / "conwrt",
-        ):
-            if cand.exists():
-                return str(cand)
-        return __import__("shutil").which("conwrt")
-
-    def test_rust_fleet_derive_matches_python_v1(self):
-        bin_path = self._bin()
-        if bin_path is None:
-            pytest.skip("conwrt binary not built (cargo build -p conwrt-cli)")
+    def test_rust_fleet_derive_matches_python_v1(self, conwrt_bin):  # noqa: F811
+        # conwrt#949: this used to skip whenever ./target/debug/conwrt was
+        # absent. On a host whose cargo config redirects the target dir that
+        # is always, so the pin only ran when an alphabetically earlier
+        # harness happened to build first. Same contract as every other Rust
+        # cross-check now: always build; a failed build fails, it never skips.
         r = subprocess.run(
-            [bin_path, "fleet-derive", "--mac", MAC, "--salt", SALT,
+            [str(conwrt_bin), "fleet-derive", "--mac", MAC, "--salt", SALT,
              "--hostname-prefix", "nr7101", "--network", "fleet"],
             capture_output=True, text=True, timeout=30,
         )

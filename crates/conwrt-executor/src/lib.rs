@@ -18,6 +18,11 @@
 //! - [`bridge`] — [`TransferSink`](conwrt_agent_proto::server::TransferSink)
 //!   over [`TransferState`] (slice 3): what the firmware attaches to
 //!   `ServerCore` so stream frames land in the window.
+//! - [`paced`] — the ACK-paced variant of the same POST for tiny TCP
+//!   stacks that stall under bursts (D-Link COVR-C1200 A1 class): one
+//!   acknowledged write of at most 512 bytes at a time, a digest gate in
+//!   front of the multipart footer, and the connection-shape flash
+//!   trigger documented there.
 //! - [`trigger`] — the flash-trigger GET: stage two of the GL.iNet
 //!   two-stage recovery flow (#232 P1 4298093559), sent only after an
 //!   accepted upload verdict.
@@ -48,6 +53,7 @@ pub mod bridge;
 #[cfg(feature = "embassy-net")]
 pub mod embassy_net;
 pub mod multipart;
+pub mod paced;
 pub mod post;
 pub mod pump;
 pub mod transfer;
@@ -57,6 +63,10 @@ pub use bridge::ExecutorTransfer;
 #[cfg(feature = "embassy-net")]
 pub use embassy_net::TcpHttpIo;
 pub use multipart::Multipart;
+pub use paced::{
+    AckPatience, AckWaitError, Gate, PacedError, PacedIo, PacedOutcome, PacedPost, PacedVerdict,
+    RunningDigest, TRIGGER_GET,
+};
 pub use post::{HttpIo, PostError, PostOutcome, RecoveryPost, Verdict};
 pub use pump::{PostPump, PumpStep};
 pub use transfer::{TransferError, TransferState};

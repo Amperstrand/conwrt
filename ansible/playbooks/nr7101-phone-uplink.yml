@@ -1,0 +1,22 @@
+---
+# Wire a phone's Wi-Fi hotspot as an uplink on an NR7101.
+#
+# Usage (credentials never come from the repo):
+#   ansible-playbook -i inventory/nr7101.yml playbooks/nr7101-phone-uplink.yml \
+#     -e ansible_host=<unit> \
+#     -e nr7101_phone_ssid=<hotspot ssid> \
+#     -e nr7101_phone_psk="$(vault read -field=psk ...)"
+#
+# Read docs/nr7101/PHONE-TETHER-UPLINK.md first. Two things surprise operators:
+#   * Bluetooth is not available on this hardware at all;
+#   * this REPLACES the Wi-Fi uplink rather than adding a second live leg,
+#     because the radio is limited to one channel (#channels <= 1).
+
+- name: Configure a phone hotspot uplink on an NR7101
+  hosts: nr7101
+  gather_facts: false
+  # Declared STATICALLY on purpose: include_role resolves at runtime, so
+  # --syntax-check never parses the role and reports OK for a role whose task
+  # arguments cannot be split at all.
+  roles:
+    - ../roles/nr7101_phone_uplink

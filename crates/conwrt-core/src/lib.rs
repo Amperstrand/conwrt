@@ -41,8 +41,9 @@ pub use fingerprint::{FingerprintReport, OpenwrtRelease, confirm, parse_openwrt_
 pub use identify::{MatchKind, ModelMatch, identify_by_mac};
 pub use mock::MockProber;
 pub use plan::{
-    Plan, PlanOp, Profile, ServiceAction, SqmProfile, UciValue, Unsupported, VerificationCheck,
-    plan_profile, plan_profile_for_device, render_shell,
+    NotReverted, Plan, PlanOp, Profile, RollbackLimits, ServiceAction, SqmProfile, UciValue,
+    Unsupported, VerificationCheck, parse_openwrt_version, plan_profile, plan_profile_for_device,
+    render_shell,
 };
 pub use ssh::{
     HostKeyView, MemoryTrustStore, Refusal, RefusalReason, TrustDecision, TrustMode, TrustedHow,

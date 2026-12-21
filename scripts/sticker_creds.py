@@ -34,8 +34,8 @@ from typing import Any
 _SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_SCRIPT_DIR))
 
-from ssh_utils import run_ssh, ssh_cmd, scp_cmd  # noqa: E402
-from model_loader import load_model  # noqa: E402
+from ssh_utils import run_ssh, ssh_cmd, scp_cmd
+from model_loader import load_model
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -330,7 +330,7 @@ def dump_and_extract_config2(
     os.close(tmp_fd)
     try:
         scp_result = subprocess.run(
-            scp_cmd(ip, f"root@{ip}:{remote_path}", tmp_path, key=key),
+            scp_cmd(ip, tmp_path, remote_path, from_remote=True, key=key),
             capture_output=True, text=True, timeout=120, check=False,
         )
         if scp_result.returncode != 0:

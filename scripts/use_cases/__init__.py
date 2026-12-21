@@ -50,6 +50,10 @@ class UseCase:
     tested_notes: str = ""
     post_install_notes: str = ""
     requires_capabilities: list[str] = field(default_factory=list)
+    # The use case turns password login off. On a unit the plan holds no SSH
+    # key for, that leaves nobody a way in — so the plan builder tells it to
+    # leave password login alone instead (`disable_password_auth=None`).
+    disables_password_auth: bool = False
 
     def __post_init__(self) -> None:
         if self.build_configure_ops is not None and self.build_configure is _empty_configure:

@@ -1,0 +1,33 @@
+---
+# Lend a phone's SIM to an NR7101's modem, with the phone's Bluetooth end on a
+# laptop reached over SSH: phone -> Bluetooth -> laptop -> SSH -> router modem.
+#
+# This is NOT the phone's internet. The modem authenticates on the phone's
+# subscription and registers itself, and the phone has no network of its own
+# while the card is lent. For the phone's data over Wi-Fi, use
+# playbooks/nr7101-phone-uplink.yml instead.
+#
+# Usage:
+#   ansible-playbook -i inventory/nr7101.yml playbooks/nr7101-rsim-phone.yml \
+#     -e ansible_host=<unit> \
+#     -e nr7101_rsim_phone_address=AA:BB:CC:DD:EE:FF \
+#     -e nr7101_rsim_host=<user>@<laptop>
+#
+# Add -e nr7101_rsim_enable_uim_remote=true ONLY when you accept that the modem
+# is reset (cellular drops for about a minute). It is a one-time switch.
+#
+# SLOT HAZARD: this modem serves a remote card only while it runs on physical
+# slot 1. On slot 2 it powers the remote card down for good, 7 s after the first
+# SELECT. Check the slot before pointing the modem at a remote reader.
+
+- name: Lend a phone's SIM to the NR7101 modem over Bluetooth via a laptop
+  hosts: nr7101
+  gather_facts: false
+  # Defaults only — this play must NOT include the role, because the role's
+  # entry point converges the Wi-Fi hotspot uplink. Including it here would make
+  # a SIM-lending run silently rewrite the router's Wi-Fi.
+  vars_files:
+    - ../roles/nr7101_phone_uplink/defaults/main.yml
+  tasks:
+    - name: SIM-lending steps
+      ansible.builtin.include_tasks: ../roles/nr7101_phone_uplink/tasks/rsim.yml

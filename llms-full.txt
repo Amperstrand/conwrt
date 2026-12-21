@@ -338,7 +338,8 @@ append_to_inventory({"mac": "...", "model": "..."})  # None
     "target": "ramips/mt7621",
     "device": "dlink,covr-x1860-a1",
     "profile": "dlink_covr-x1860-a1",
-    "version": "24.10.2"
+    "version": "25",
+    "release": "25.12.6"
   },
   "hardware": {
     "soc": "MT7621AT",

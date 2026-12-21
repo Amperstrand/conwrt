@@ -1,0 +1,81 @@
+{
+  "families": [
+    {
+      "id": "zloader-1.30-multiboot",
+      "description": "Zyxel Z-LOADER with the Multiboot multicast receiver: accepts zycast 'ras' images with no authentication, no signature check, writes the image to both firmware partitions on MT7621-family devices.",
+      "fingerprints": [
+        { "string": "Z-LOADER V1.30", "where_": "serial console banner during power-on" },
+        { "string": "Multiboot Listening", "where_": "serial console while the receiver waits for a sender" },
+        { "string": "Image checking PASS", "where_": "serial console after a complete verified image" },
+        { "string": "Roll back to receive previous RAS packet ID", "where_": "serial console on a sequence gap" }
+      ],
+      "multicast_receiver": true,
+      "signature_gate": false,
+      "sources": [
+        "https://forum.openwrt.org/t/method-to-flash-any-nr7101/168033"
+      ],
+      "notes": "Banner observed as 'Z-LOADER V1.30 | 06/03/2020 08:39:30' on the NR7101 (MT7621AT, 256 MB RAM). The receiver logs each packet ('Received RAS packet ID: 0x3f13'), rolls back on gaps, verifies the RAS header checksum and image checksum, then erases 0x20000 blocks and writes the image to 0x00140000 and 0x02140000 (skipping factory bad blocks, e.g. 'bad block: 440000, try next: 460000')."
+    },
+    {
+      "id": "multiboot-1.6-signed",
+      "description": "Later Multiboot client ('version: 1.6') with a digital signature gate: receives the zycast stream and locates the signature header, but refuses to flash unsigned images.",
+      "fingerprints": [
+        { "string": "Multiboot client version: 1.6", "where_": "serial console during power-on" },
+        { "string": "Found the DIGITAL SIGN HEADER", "where_": "serial console while processing the multicast stream" },
+        { "string": "Verifying Digital Signature", "where_": "serial console before the (refused) flash commit" }
+      ],
+      "multicast_receiver": true,
+      "signature_gate": true,
+      "sources": [
+        "https://forum.openwrt.org/t/adding-openwrt-support-for-zyxel-ex5601-t0/155914/113"
+      ],
+      "notes": "Captured on a DX5401-B1: the stream is received and blocks are scanned ('Start block 472-End block 943', empty 4096-byte blocks skipped), the DIGITAL SIGN HEADER is found, and the unsigned image is then rejected. Unsigned zycast flashing is a dead end on this family."
+    },
+    {
+      "id": "zloader-2.x",
+      "description": "Older 'ZyXEL zloader' (proprietary loader/shell on top of U-Boot) with a debug shell and dual-boot management; zycast Multiboot receiver presence varies and is unverified.",
+      "fingerprints": [
+        { "string": "ZyXEL zloader v2.02", "where_": "serial console during power-on" },
+        { "string": "Zloader is the zyxel booloader which allow to dual-boot ubi or ubi2", "where_": "community documentation of the EX5601-T0 chain" }
+      ],
+      "multicast_receiver": false,
+      "signature_gate": false,
+      "sources": [
+        "https://patchwork.ozlabs.org/patch/1181971",
+        "https://lists.infradead.org/pipermail/lede-commits/2023-May/018475.html"
+      ],
+      "notes": "zloader v2.02 was documented on the NBG6716 (ath79). The EX5601-T0 keeps a dedicated 'zloader' partition in its stock layout, wrapped in the BL2/FIP ARM Trusted Firmware chain — on that device the Multiboot receiver is the v1.6 signed variant. Treat 'zloader found' as 'investigate', not as 'zycast works'."
+    },
+    {
+      "id": "zloader-2.0-multiboot",
+      "description": "ZyXEL's zloader on the EcoNet platform (little-endian MIPS32) with a 'Multiboot client version: 2.0' that the serial command ATMB starts. The boot path checks HDR2 images in Kernel and Kernel2; the bootloader's own multicast client is not an HDR2 route.",
+      "fingerprints": [
+        { "string": "ZyXEL zloader", "where_": "banner, printed on the serial console at power-on from the format 'ZyXEL zloader v%d.%d.%d (%s - %s)'" },
+        { "string": "Multiboot client version: 2.0", "where_": "serial console when ATMB starts the multicast client" }
+      ],
+      "match_all": true,
+      "multicast_receiver": true,
+      "signature_gate": false,
+      "sources": [
+        "docs/zycast/re-findings.md section 7: static decode of a 512 KiB Bootloader partition of an NR7102, 2026-12-20"
+      ],
+      "notes": "Identified in that partition only; nothing of this family has been seen on a serial console. The partition is an ECNT container whose two LZMA-alone stages hide the banner from a plain search: analyze bootloader decompresses them and matches there. match_all is set because 'ZyXEL zloader' is also the prefix of the zloader-2.x banner. The boot path reads HDR2 (magic, length, image CRC of the compressed payload, and an RSA step only when a hardware strap bit is set) and boots Kernel whenever it passes, Kernel2 only when it does not. The bootloader's multicast client is not an HDR2 route: by static reading its validator wants a 380- or 256-byte big-endian header, so it would refuse the vendor's own package. The install path on this family is the stock firmware's userspace daemon, a different receiver with its own timing (the profile's receiver block)."
+    },
+    {
+      "id": "atf-bl2-fip",
+      "description": "ARM Trusted Firmware boot chain (BL2 + FIP) without a Zyxel zloader/Multiboot partition: no zycast receiver expected.",
+      "fingerprints": [
+        { "string": "BL2", "where_": "partition label in flash layout / DTS" },
+        { "string": "FIP", "where_": "partition label in flash layout / DTS" },
+        { "string": "u-boot-env", "where_": "partition label in the flash layout / DTS" }
+      ],
+      "match_all": true,
+      "multicast_receiver": false,
+      "signature_gate": false,
+      "sources": [
+        "https://github.com/openwrt/openwrt/blob/master/target/linux/mediatek/dts/mt7986a-zyxel-ex5700-telenor.dts"
+      ],
+      "notes": "Layout signature rather than a string banner: a flash dump whose partition table starts with BL2/u-boot-env/Factory/FIP (no 'zloader' partition) is the counter-example to 'Zyxel = zycast-capable'. Example: EX5700-Telenor (MT7986A). match_all is set because 'BL2' and 'FIP' are three bytes each and occur by chance in any compressed image (the NR7102 vendor firmware used to be reported as this family); a dump is identified only when all three layout strings occur."
+    }
+  ]
+}

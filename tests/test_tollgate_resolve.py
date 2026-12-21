@@ -277,6 +277,9 @@ class TestDeployTollgatePostFlash:
         )
 
         assert result is False
+        assert mock_run.call_args.args[0] == [
+            "scp", "-O", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "/tmp/tollgate.ipk", "root@1.2.3.4:/tmp/tollgate-wrt.ipk"]
 
     @patch("subprocess.run")
     @patch("ssh_utils.ssh_cmd")

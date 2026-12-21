@@ -40,6 +40,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from conwrt.sshbench import ssh_opts
+from ssh_utils import scp_cmd
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WATCHER = r"""#!/bin/sh
@@ -92,7 +94,7 @@ def run(cmd, timeout=60, check=True, quiet=False):
 
 
 def ssh(rig, cmd, timeout=60, check=True):
-    return run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", rig, cmd],
+    return run(["ssh", *ssh_opts(timeout=10, batch=True), rig, cmd],
                timeout=timeout, check=check, quiet=True)
 
 
@@ -120,7 +122,7 @@ def main():
         return
 
     if args.from_lab:
-        import yaml, os
+        import yaml
         lab = Path(os.environ.get("CONWRT_LAB", os.path.join(REPO, "data"))) / "lab.yaml"
         cfg = yaml.safe_load(lab.read_text())
         d = cfg["devices"].get(args.from_lab) or sys.exit(f"--from-lab: unknown device {args.from_lab}")
@@ -174,14 +176,15 @@ def main():
 
     # 4. Stage image + watcher (idempotent).
     print(f"[4/6] staging image {args.image}")
-    run(["scp", "-O", "-q", args.image, f"{args.rig}:/tmp/dut-recovery.bin"])
+    run(scp_cmd(args.rig, args.image, "/tmp/dut-recovery.bin",
+                options=["-O", "-q", *ssh_opts(timeout=10)]))
     script = (WATCHER.replace("__RIP__", rip)
                      .replace("__ENDPOINT__", r["upload_endpoint"])
                      .replace("__FIELD__", r["upload_field"])
                      .replace("__EXPECT__", str(r.get("probe_expect_status", 200)))
                      .replace("__SIGNATURE__", str(r.get("probe_page_signature", "") or ""))
                      .replace("__LOOPS__", "600"))  # 20 min
-    run(["ssh", "-o", "BatchMode=yes", args.rig,
+    run(["ssh", *ssh_opts(batch=True), args.rig,
          f"cat > /tmp/dut-autoflash.sh <<'WEOF'\n{script}WEOF\n"
          "chmod +x /tmp/dut-autoflash.sh; "
          "pkill -f '[d]ut-autoflash' 2>/dev/null; "
@@ -222,8 +225,7 @@ def main():
         time.sleep(15)
     else:
         print(f"  WARNING: {dut_ip} not serving HTTP yet — check manually")
-    adopt = run(["ssh", "-J", args.rig, "-o", "BatchMode=yes",
-                 "-o", "StrictHostKeyChecking=accept-new",
+    adopt = run(["ssh", "-J", args.rig, *ssh_opts(batch=True),
                  f"root@{dut_ip}",
                  "ubus call system board | grep -E '\"model\"|\"version\"'; "
                  "uci set dhcp.lan.ignore='1'; uci set dhcp.lan.ra='disabled'; "
@@ -235,7 +237,7 @@ def main():
     print("  " + adopt.replace("\n", "\n  "))
     if args.pubkey:
         pub = open(os.path.expanduser(args.pubkey)).read().strip()
-        run(["ssh", "-J", args.rig, "-o", "BatchMode=yes", f"root@{dut_ip}",
+        run(["ssh", "-J", args.rig, *ssh_opts(batch=True), f"root@{dut_ip}",
              f"mkdir -p /etc/dropbear; echo '{pub}' >> /etc/dropbear/authorized_keys; "
              "chmod 600 /etc/dropbear/authorized_keys; echo KEY-INSTALLED"])
     mac = ssh(args.rig, f"ip neigh show dev {args.bay} | grep {dut_ip} "

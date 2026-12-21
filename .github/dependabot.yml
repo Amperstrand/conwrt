@@ -1,0 +1,14 @@
+# Every `uses:` under .github/workflows is pinned to a commit (#1009). This
+# opens a pull request when a pinned action publishes a release, so the pins
+# are bumped deliberately instead of rotting.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: ci
+    labels:
+      - ci-run

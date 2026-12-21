@@ -50,6 +50,8 @@ def test_apply_plan_phase_order_wifi_before_opkg_before_usecase() -> None:
         else:
             calls.append(f"other:{cmd_str[:40]}")
 
+        if cmd[-1].startswith("command -v apk"):
+            return _mock_run(0, stdout="opkg\n")  # the unit answers the manager probe
         return _mock_run(0, stdout="radio1" if "wireless" in cmd_str else "")
 
     log = MagicMock()
@@ -83,8 +85,12 @@ def test_apply_plan_triggers_scp_fallback_when_no_internet() -> None:
     from profile import build_plan
     plan = build_plan(cfg, mode="post_install")
 
+    def answer(*args, **kwargs):
+        cmd = args[0]
+        return _mock_run(0, stdout="opkg\n" if cmd[-1].startswith("command -v apk") else "")
+
     log = MagicMock()
-    with patch("profile.apply.subprocess.run", return_value=_mock_run(0)), \
+    with patch("profile.apply.subprocess.run", side_effect=answer), \
          patch("profile.apply._wait_for_internet", return_value=False), \
          patch("profile.apply._scp_install_packages", return_value=True) as mock_scp, \
          patch("profile.apply.time.sleep"):
@@ -109,6 +115,8 @@ def test_apply_plan_triggers_scp_fallback_on_opkg_failure() -> None:
         run_count += 1
         cmd = args[0] if args else kwargs.get("args", [])
         cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+        if cmd[-1].startswith("command -v apk"):
+            return _mock_run(0, stdout="opkg\n")  # the unit answers the manager probe
         if "opkg" in cmd_str:
             return _mock_run(1, stderr="opkg failed")
         return _mock_run(0)
@@ -192,6 +200,8 @@ def test_package_failure_logs_affected_use_cases() -> None:
         run_count += 1
         cmd = args[0] if args else kwargs.get("args", [])
         cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+        if cmd[-1].startswith("command -v apk"):
+            return _mock_run(0, stdout="opkg\n")  # the unit answers the manager probe
         if "opkg" in cmd_str:
             return _mock_run(1)
         return _mock_run(0)

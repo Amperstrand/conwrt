@@ -160,7 +160,7 @@ def flash_vm():
 
 def _run_conwrt(*args: str, timeout: int = 900) -> subprocess.CompletedProcess:
     cfg = REPO_ROOT / "tests" / "integration" / ".flash-test-config.toml"
-    cfg.write_text(f'[password]\nmode = "none"\n\n[ssh]\nkey = "{VM_KEY.with_suffix(".pub")}"\n')
+    cfg.write_text(f'[password]\nmode = "key-only"\n\n[ssh]\nkey = "{VM_KEY.with_suffix(".pub")}"\n')
     env = {**os.environ, "CONWRT_CONFIG": str(cfg)}
     try:
         return subprocess.run(

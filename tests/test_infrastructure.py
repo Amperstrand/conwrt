@@ -136,6 +136,60 @@ class TestValidateArgs(TestCase):
         result = _validate_args(args)
         assert result is None
 
+    # --version overrides the ASU request's version field: the must-flag table.
+
+    def test_version_with_request_image_full_release_is_ok(self):
+        # 23.05.5: the middle number is the zero-padded month — a real release.
+        for v in ("24.10.8", "25.12.0", "23.05.5", "21.02.7"):
+            assert _validate_args(self._ns(request_image=True, version=v)) is None
+
+    def test_version_with_no_source_image_is_ok(self):
+        # --no-source-image is the complement of the flag, not the conflict.
+        args = self._ns(request_image=True, source_image=False, version="24.10.8")
+        assert _validate_args(args) is None
+
+    def test_version_with_the_default_source_image_is_ok_unless_given(self):
+        # --source-image is on by default: only its being typed conflicts.
+        args = self._ns(request_image=True, source_image=True, version="24.10.8")
+        assert _validate_args(args) is None
+        args.source_image_explicit = True
+        result = _validate_args(args)
+        assert result is not None
+        assert "--version and --source-image are mutually exclusive" in result
+
+    def test_version_on_the_vanilla_path_is_refused(self):
+        # No --request-image: the default --source-image download would ignore it.
+        result = _validate_args(self._ns(source_image=True, version="24.10.8"))
+        assert result is not None
+        assert "--version only valid with --request-image" in result
+        assert "--release" in result
+
+    def test_version_with_image_is_refused(self):
+        result = _validate_args(self._ns(image="fw.bin", version="24.10.8"))
+        assert result is not None
+        assert "--version only valid with --request-image, not with --image." in result
+
+    def test_version_with_no_image_at_all_keeps_the_one_of_message(self):
+        result = _validate_args(self._ns(source_image=False, version="24.10.8"))
+        assert result is not None
+        assert "--source-image" in result
+
+    def test_version_non_full_release_is_refused(self):
+        # Everything ASU takes or is handed verbatim, but a flash must not ask for.
+        for v in ("25", "24.10", "25.12", "SNAPSHOT", "snapshot",
+                  "25.12.0-rc1", "25.12.6-r1", "v25.12.6",
+                  "25.12.6.1", "25..6", "25.12.-6",
+                  "", " 25.12.6", "25.12.6 ", "25.12.6\n"):
+            result = _validate_args(self._ns(request_image=True, version=v))
+            assert result is not None, v
+            assert "full OpenWrt release only" in result and repr(v) in result, (v, result)
+            assert "conwrt asu-preview --version" in result    # where a what-if belongs
+
+    def test_namespace_without_version_attr_is_fine(self):
+        args = self._ns(request_image=True)
+        assert not hasattr(args, "version")
+        assert _validate_args(args) is None
+
 
 class TestAutoDetectSerialPort(TestCase):
     @patch("glob.glob")

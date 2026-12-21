@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from typing import Optional
 
 from flash.context import Event, State, DEFAULT_IP, log, ts
-from flash.context import sha256_file
+from flash.context import sha256_file, _note_boot_id_before_flash
 from ssh_utils import ssh_cmd, scp_cmd
 from platform_utils import add_host_route, configure_interface_ip
 from conwrt.infrastructure import TFTPServerManager, RecoveryContext
@@ -101,6 +101,12 @@ def _extreme_confirm_or_fail(ctx: RecoveryContext, prompt: str) -> bool:
     return True
 
 
+# The sshpass branches of the two scp helpers below: the password is the
+# auth, so they carry no key, no BatchMode and no port.
+_SSHPASS_SCP_OPTIONS = ["-O", "-o", "StrictHostKeyChecking=no",
+                         "-o", "UserKnownHostsFile=/dev/null", "-o", "ConnectTimeout=10"]
+
+
 def _extreme_openwrt_ssh(ctx: RecoveryContext, command: str, timeout: int = 30) -> subprocess.CompletedProcess:
     """SSH to OpenWrt initramfs (root, no password). Uses sshpass for reliability."""
     import shutil
@@ -146,8 +152,9 @@ def _extreme_openwrt_scp_from_remote(ctx: RecoveryContext, remote_src: str, loca
         return subprocess.run(
             scp_cmd(
                 ctx.profile.openwrt_ip,
-                f"root@{ctx.profile.openwrt_ip}:{remote_src}",
                 local_dst,
+                remote_src,
+                from_remote=True,
                 key=ctx.ssh_key_path or None,
                 connect_timeout=10,
             ),
@@ -157,21 +164,14 @@ def _extreme_openwrt_scp_from_remote(ctx: RecoveryContext, remote_src: str, loca
             check=False,
         )
     return subprocess.run(
-        [
-            sshpass,
-            "-p",
-            "",
-            "scp",
-            "-O",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            "-o",
-            "ConnectTimeout=10",
-            f"root@{ctx.profile.openwrt_ip}:{remote_src}",
+        scp_cmd(
+            ctx.profile.openwrt_ip,
             local_dst,
-        ],
+            remote_src,
+            from_remote=True,
+            prefix=[sshpass, "-p", ""],
+            options=_SSHPASS_SCP_OPTIONS,
+        ),
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -190,7 +190,7 @@ def _extreme_openwrt_scp_to_remote(ctx: RecoveryContext, local_src: str, remote_
             scp_cmd(
                 ctx.profile.openwrt_ip,
                 local_src,
-                f"root@{ctx.profile.openwrt_ip}:{remote_dst}",
+                remote_dst,
                 key=ctx.ssh_key_path or None,
                 connect_timeout=10,
             ),
@@ -200,21 +200,13 @@ def _extreme_openwrt_scp_to_remote(ctx: RecoveryContext, local_src: str, remote_
             check=False,
         )
     return subprocess.run(
-        [
-            sshpass,
-            "-p",
-            "",
-            "scp",
-            "-O",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            "-o",
-            "ConnectTimeout=10",
+        scp_cmd(
+            ctx.profile.openwrt_ip,
             local_src,
-            f"root@{ctx.profile.openwrt_ip}:{remote_dst}",
-        ],
+            remote_dst,
+            prefix=[sshpass, "-p", ""],
+            options=_SSHPASS_SCP_OPTIONS,
+        ),
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -705,6 +697,13 @@ def _handle_extreme_sysupgrade_uploading(ctx: RecoveryContext, event_queue: queu
 
 
 def _handle_extreme_sysupgrade_flashing(ctx: RecoveryContext, event_queue: queue.Queue) -> None:
+    """Flash the uploaded sysupgrade image from the running initramfs.
+
+    The flash reboots the initramfs that is answering on SSH right now, so
+    the boot it is started from is recorded first: OPENWRT_BOOTING then
+    waits for a boot other than that one (#1080). ``sysupgrade`` is the
+    process the flash leaves on the unit while it runs.
+    """
     remote_name = os.path.basename(ctx.image_path)
     remote_path = f"/tmp/{remote_name}"
     ctx._say_fn("Flashing firmware. Do not unplug.")
@@ -714,8 +713,14 @@ def _handle_extreme_sysupgrade_flashing(ctx: RecoveryContext, event_queue: queue
     overlay_path = None
 
     if on_openwrt:
-        from profile.overlay import build_overlay_tarball
-        overlay_path = build_overlay_tarball(disable_dhcp=True)
+        # Identity overlay (#828): config-driven here (the ctx carries no
+        # per-run identity fields); precedence lives in
+        # profile.overlay.resolve_overlay_identity — the one decision place.
+        from profile.overlay import build_overlay_tarball, resolve_overlay_identity
+        ident_ip, ident_keys = resolve_overlay_identity()
+        overlay_path = build_overlay_tarball(disable_dhcp=True,
+                                             lan_ip=ident_ip,
+                                             authorized_keys=ident_keys)
         try:
             overlay_name = os.path.basename(overlay_path)
             overlay_remote = f"/tmp/{overlay_name}"
@@ -739,6 +744,7 @@ def _handle_extreme_sysupgrade_flashing(ctx: RecoveryContext, event_queue: queue
         log("Running sysupgrade -n from OpenWrt initramfs...")
         cmd = f"sysupgrade -n {shlex.quote(remote_path)}"
 
+    _note_boot_id_before_flash(ctx, ctx.profile.openwrt_ip, ("sysupgrade",))
     try:
         result = _extreme_openwrt_ssh(ctx, cmd, timeout=60)
         combined = (result.stdout or "") + (result.stderr or "")

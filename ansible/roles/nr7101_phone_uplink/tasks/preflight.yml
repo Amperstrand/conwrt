@@ -1,0 +1,82 @@
+---
+- name: Refuse to touch a unit that is not an NR7101
+  ansible.builtin.raw: |
+    set -u
+    board="$(cat /tmp/sysinfo/board_name 2>/dev/null || true)"
+    if [ "$board" != "zyxel,nr7101" ]; then
+      echo "identity:FAIL ($board)"
+      exit 1
+    fi
+    echo "identity:OK"
+  register: phone_identity
+  changed_when: false
+  failed_when: phone_identity.rc != 0
+
+- name: Refuse to converge without an SSID
+  ansible.builtin.assert:
+    that:
+      - nr7101_phone_ssid | length > 0
+    fail_msg: >-
+      nr7101_phone_ssid is empty. Supply it with -e, or from vault. Never commit
+      a real SSID or PSK to the repository.
+    quiet: true
+
+- name: Refuse to converge without a password unless the network is open
+  ansible.builtin.assert:
+    that:
+      - nr7101_phone_psk | length > 0 or nr7101_phone_encryption == "none"
+    fail_msg: >-
+      nr7101_phone_encryption is {{ nr7101_phone_encryption }} but
+      nr7101_phone_psk is empty. Supply the PSK out of band, or set
+      nr7101_phone_encryption=none deliberately.
+    quiet: true
+
+- name: Read the LAN addressing invariants before changing anything
+  # A phone uplink must never be the reason the LAN starts advertising addresses
+  # or an IPv6 default route. This is measured, not assumed: the role fails if the
+  # unit's own values differ from what the operator declared, because "helpfully"
+  # restoring them would be changing the operator's LAN policy behind their back.
+  ansible.builtin.raw: |
+    set -u
+    got="$(uci -q get dhcp.lan.dhcpv4 || echo missing)|$(uci -q get dhcp.lan.start || echo missing)|$(uci -q get dhcp.lan.limit || echo missing)|$(uci -q get dhcp.lan.ra || echo missing)|$(uci -q get dhcp.lan.dhcpv6 || echo missing)|$(uci -q get dhcp.lan.ndp || echo missing)"
+    echo "invariants:$got"
+  register: phone_lan_before
+  changed_when: false
+  failed_when: false
+
+- name: Assert the LAN invariants match the declared expectation
+  # Guarded on `.stdout is defined` because `raw` is SKIPPED in --check mode, and
+  # an unguarded assert then dies with "'dict object' has no attribute 'stdout'"
+  # — a confusing failure that looks like a real invariant violation. Skipping is
+  # correct: check mode cannot measure the unit, so it must not claim to.
+  when: phone_lan_before.stdout is defined
+  ansible.builtin.assert:
+    that:
+      - >-
+        phone_lan_before.stdout is search(
+          'invariants:' ~ nr7101_phone_lan_dhcpv4 ~ '\\|' ~
+          nr7101_phone_lan_start ~ '\\|' ~ nr7101_phone_lan_limit ~ '\\|' ~
+          nr7101_phone_lan_ra ~ '\\|' ~ nr7101_phone_lan_dhcpv6 ~ '\\|' ~
+          nr7101_phone_lan_ndp
+        )
+    fail_msg: >-
+      LAN addressing on the unit does not match the declared invariants.
+      Measured: {{ phone_lan_before.stdout }}. Expected
+      {{ nr7101_phone_lan_dhcpv4 }}/{{ nr7101_phone_lan_start }}/{{ nr7101_phone_lan_limit }}
+      with ra={{ nr7101_phone_lan_ra }}, dhcpv6={{ nr7101_phone_lan_dhcpv6 }},
+      ndp={{ nr7101_phone_lan_ndp }}. Resolve the difference deliberately before
+      adding a metered uplink; do not widen this role to paper over it.
+    quiet: true
+
+- name: Confirm wired management is reachable from this controller
+  # delegate_to localhost: this is a check about THIS machine's path to the unit.
+  # Run on the target it would need a Python interpreter, which the router image
+  # does not have ("/usr/bin/python3: not found"), and the failure would read as a
+  # role defect rather than a reachability fact.
+  delegate_to: localhost
+  ansible.builtin.wait_for:
+    host: "{{ ansible_host | default(inventory_hostname) }}"
+    port: 22
+    timeout: 5
+    state: started
+  changed_when: false

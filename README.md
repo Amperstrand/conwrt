@@ -61,6 +61,28 @@ conwrt scans for routers in recovery mode (and running OpenWrt), identifies the 
 | Zyxel GS1900-8HP | ✅ | ✅ | n/a | |
 | Extreme WS-AP3915i | ✅ | ✅ | n/a | |
 
+| Command | What it does |
+|---------|--------------|
+| `conwrt watch` | Scan loop: detect → prompt → flash (the just-works path) |
+| `conwrt probe` | One-shot table of what's on the wire (IP, state, model candidates) |
+| `conwrt auto` | Deep 5-phase detection (passive listen, LLDP, DHCP, ARP, probing) with menu |
+| `python3 scripts/conwrt_tui.py` | Interactive discovery TUI (preview/dry-run by design) |
+| `conwrt flash --model-id ID --request-image` | Direct flash of a known model |
+| `conwrt asu-preview --model-id ID` | Offline: the ASU build `--request-image` would request — POST body, defaults script, cache key, first-boot steps; no network (docs/FAST-TEST-IMAGES.md) |
+| `conwrt profile render|check|apply --profile FILE --model-id ID` | A declared-state file (`profile.v1`) against one device: the plan offline, the difference on the wire, apply and read again (docs/PROFILE-V1.md) |
+
+Dark or just-flashed unit (the detection-and-recovery first moves, in order — see docs/DETECTION-RECOVERY-TOOLING.md):
+
+| Command | What it does |
+|---------|--------------|
+| `conwrt listen` | Classify a boot/PoE-cycle capture into a JSON verdict + next action (kernel-up → v6door, ARP leak → alias-probe, vendor beacon → model hints) |
+| `conwrt discover` | The dark-unit ladder: positive control → v6 link-local → v4 archaeology → banners; credentials printed, never executed |
+| `conwrt v6door` | Dial a unit's derived `fe80::` link-local through an on-link host (survives every v4 failure mode) |
+| `conwrt adopt` | Post-flash adoption as one gate ladder: rogue-DHCP disarm, mgmt IP, SSH key — every value read back — and a root password as the last rung |
+| `conwrt initramfs-bake --model-id ID` | Emit the profile-baked overlay (uci-defaults identity + SDK build recipe) for a zycast stage-1 boot — DHCP-off forced, empty fragment refused (#784) |
+| EAD raw-L2 shell (see docs/EAD-EMERGENCY-ACCESS.md) | Deploy-on-demand root shell over broadcast Ethernet for bench troubleshooting — six upstream fixes required, fork branch `ead-bench-fixes`; **not recommended for production units** |
+| `conwrt felix-preflight --stage {flash,configure,esim} …` | The stage-gated checklist driver for the flash → configure → eSIM chain: machine-checkable gates with evidence, verdicts READY/BLOCKED/PENDING (#853, #876) |
+
 ## What makes this different
 
 - **No Windows tools** — replaces vendor-specific Windows-only flashing utilities (ZTE, others) with pure Linux
@@ -116,7 +138,7 @@ Device flashing targets (these mutate real hardware):
 | `make recovery` | Generic recovery flash for any model: probe the recovery web server, then `conwrt flash` (`MODEL=`, optional `IFACE=`) |
 
 ```bash
-make source-image MODEL=glinet-mt3000 RELEASE=24.10.2   # cache + verify only
+make source-image MODEL=zyxel-nr7101   # cache + verify only (repo default release)
 make recovery MODEL=glinet-mt3000 IFACE=enp0s31f6       # any model, recovery mode
 ```
 
@@ -386,7 +408,7 @@ automatically when neither `--image` nor `--request-image` is given.
 
 ```bash
 cargo run -q -p conwrt-cli -- source-image --model-id glinet-mt3000
-cargo run -q -p conwrt-cli -- source-image --model-id glinet-mt3000 --release 25.12.5
+cargo run -q -p conwrt-cli -- source-image --model-id glinet-mt3000 --release 25.12.6
 cargo run -q -p conwrt-cli -- source-image --model-id dlink-covr-x1860-a1   # model's image_suffix (factory)
 cargo run -q -p conwrt-cli -- source-image --model-id glinet-mt3000 --image-suffix squashfs-factory.bin
 
@@ -396,6 +418,15 @@ queue #3; `conwrt source-image` is the cache-compatible successor.)
 
 The **release** comes from `openwrt.release` in the model (falling back to the
 repo default); override with `--release` / `CONWRT_OPENWRT_RELEASE`.
+
+**The default line is OpenWrt 25.12** (`DEFAULT_RELEASE` in
+`scripts/conwrt/image_source.py`, mirrored by
+`crates/conwrt-image/src/vanilla.rs`). **OpenWrt 24.10 is deprecated**: a
+24.10.x image still downloads, with a warning on every path that sources
+one. Species not yet requalified on 25.x carry an explicit
+`openwrt.release` pin so they keep the image they had; the list, what the
+warning looks like, and how a species moves are in
+[`docs/DEPRECATION-24.10.md`](docs/DEPRECATION-24.10.md).
 
 The **image flavour** comes from `openwrt.image_suffix` in the model (e.g.
 `squashfs-factory.bin` for OEM web recovery, `initramfs-kernel.bin`,
@@ -455,7 +486,8 @@ python3 scripts/router-fingerprint.py --ip 192.168.1.1 --output fingerprint.json
 | `--image PATH` | Path to firmware image |
 | `--request-image` | Request custom image from ASU with baked-in settings |
 | `--source-image` / `--no-source-image` | Download the vanilla OpenWrt image for the model when neither `--image` nor `--request-image` is given (default: on) |
-| `--release VERSION` | OpenWrt release for `--source-image` (e.g. `24.10.2`); defaults to `openwrt.release` in the model |
+| `--release VERSION` | OpenWrt release for `--source-image` (e.g. `25.12.6`); defaults to `openwrt.release` in the model, then the repo default. A 24.10.x release is deprecated and warns |
+| `--version X.Y.Z` | With `--request-image`: ask ASU for this full OpenWrt release instead of the model's `openwrt.version`. Only the request's version field changes; announced before any request. Refused for a branch track or SNAPSHOT, without `--request-image`, or with `--source-image` (docs/FAST-TEST-IMAGES.md §4) |
 | `--image-suffix SUFFIX` | Vanilla image flavour for `--source-image` (e.g. `squashfs-factory.bin`); defaults to `openwrt.image_suffix`, then `squashfs-sysupgrade.bin` |
 | `--suspend-wifi` | Temporarily disable host WiFi during U-Boot recovery to avoid subnet collisions (restored afterwards) |
 | `--ssh-key PATH` | SSH public key to embed (auto-detected: id_ed25519.pub or id_rsa.pub) |
@@ -470,6 +502,26 @@ python3 scripts/router-fingerprint.py --ip 192.168.1.1 --output fingerprint.json
 | `--serial SPEC` | Optional serial boot-milestone monitor: `tcp://HOST:PORT[,baud]` (serial bridge, baud ignored) or `/dev/path[,baud]` — milestones detected from the serial stream alongside pcap; serial wins conflicts |
 | `--transport ssh\|ubus` | Transport for `configure` command: SSH shell or ubus HTTP |
 | `--version` | Print version and exit |
+
+### Apply a declared-state profile
+
+```bash
+# the difference between the device and the file — changes nothing
+conwrt profile check --profile my-ap.toml --model-id ID --ip 192.168.1.1 --trust-host-key SHA256:…
+# apply it, then read the device again: exit 0 only when nothing is left to do
+conwrt profile apply --profile my-ap.toml --model-id ID --ip 192.168.1.1 --trust-host-key SHA256:… --execute
+```
+
+What a `profile.v1` file can declare, what is refused before anything is
+sent, and the exit codes: [docs/PROFILE-V1.md](docs/PROFILE-V1.md).
+
+### Root password after a flash (2026-12-06)
+
+A successful flash ends with a root-password audit. A unit that came up with a blank root password (the stock-image default) gets one over the key-authenticated path: the password the image build was asked to bake, else a random one. A literal `--password` reaches this step on every path (it used to feed only the ASU request): with `--source-image` it is set on a unit that came up blank, and a key-only config does not cancel it. Every issued password is written to the gitignored `data/device-credentials.jsonl` (keyed by MAC) before it is set, and each record says on what basis it claims the password: `issued` (conwrt set it) or `assumed` (the run gave the unit that password — it baked it into the image or set it itself — and found a password present; not verified). A password nothing carried to the unit is never recorded for a unit that already has one of its own. The log says so and asks for the bench's secret store. An existing password is never replaced. `--no-password` (with `--request-image` or `--source-image`) or `[password] mode = "key-only"` in `config.toml` is the explicit opt-out, and the log says out loud that the unit was left as it is. `conwrt configure` and `conwrt adopt` (last rung) apply the same audit; `conwrt flow` carries a default step with the same policy (`--no-password` leaves it out). On `conwrt configure` a unit that has a password keeps it, `mode = "random"` included (until 2026-12-11 a routine `configure` replaced it with a fresh random one on every run); `--password` is the explicit way to replace it, and is recorded first like any other. The adopt rung needs a key path from the host running it: with `--via`, a management IP that host cannot route to ends the adoption there, loudly — keyed, still blank, nothing closed.
+
+Two rules keep this from locking anyone out. (1) A blank unit lets every login in — dropbear accepts a keyless login there, with any key or none — so a login that worked is no proof of a key. Before a blank password is replaced, a key this host can use must be on the unit's `authorized_keys` as a plain key line: nothing in front of it (a line that starts with an option — `command=`, `from=`, `restrict`, an expiry — is a restriction, not a way in) and of a type the client offers (`ssh-rsa`, `ssh-ed25519`, `ecdsa-sha2-nistp*`; never `ssh-dss` or an `sk-*` key). Otherwise the unit is left blank and the log says why (install a key first, then re-run). One rule for the Python audit and for the flow step's script, held together by a parity test. (2) The flow's default step only fills a blank: an existing password — yours included — is never touched. `--addon random-password` is the explicit way to force a new one.
+
+The password is also only ever set on THE unit (AGENTS.md: verify the specimen). Wherever conwrt knows a hardware address of the unit — `adopt`'s `--mac`, `flash`'s `--expect-mac` or router MAC — it is read back over the key path before anything is set, and a unit that does not carry it is left alone with a loud `specimen mismatch` (on a shared bench, another unit can hold the management address; `adopt` then goes on to the specimen's own link-local address). Any rung, `configure` and the flow scripts included, takes the address from `CONWRT_EXPECT_MAC=<mac>` in the environment when nothing else names it.
 
 ## Data Model
 
@@ -503,10 +555,11 @@ conwrt doesn't just install OpenWrt — it installs OpenWrt **pre-configured for
 **Status: 14/15 use cases tested on OpenWrt 24.10.2** (QEMU/SHC). See [test results](https://tests.tollgate.me/) (conwrt tab). Use cases requiring WiFi (guest-wifi, travelmate, ap-nostr-id) need physical hardware. MPTCP bonding requires OpenWrt 25.12+ or SNAPSHOT.
 
 <!-- BEGIN generated:test-status -->
-**Test status (generated — do not edit; sources: `tests/integration/_pins.py`, `docs/roadmap/parity-matrix.md`, the use-case registry; refresh: `make gen-status`):**
+**Test status (generated — do not edit; sources: `tests/integration/_pins.py`, `docs/roadmap/parity-matrix.md`, `DEFAULT_RELEASE` (Python and Rust), the use-case registry; refresh: `make gen-status`):**
 - QEMU/oracle image: OpenWrt **25.12.5** (single pin: `tests/integration/_pins.py`)
 - §4 typed-ops: **? of 34** presets ported with golden parity
-- 1.x registry: **46** presets, **16** still 1.x-untested (ap-nostr-id, ddns, fleet_identity, iot, ipv6-wan, maas-portable-lab, openperf_client, openperf_server, rescue-watchdog, vpn-ivpn, vpn-mullvad, vpn-node, vpn-nordvpn-ikev2, vpn-openvpn, vpn-pia-openvpn, vpn-surfshark)
+- 1.x registry: **50** presets, **17** still 1.x-untested (ap-nostr-id, ddns, fleet_identity, iot, ipv6-wan, maas-portable-lab, openperf_client, openperf_server, radius-nas, rescue-watchdog, vpn-ivpn, vpn-mullvad, vpn-node, vpn-nordvpn-ikev2, vpn-openvpn, vpn-pia-openvpn, vpn-surfshark)
+- Vanilla image default (`conwrt flash --source-image`, `make source-image`): OpenWrt **25.12.6**, one literal in Python and Rust; OpenWrt 24.10 is deprecated — species not yet requalified pin `openwrt.release` (`docs/DEPRECATION-24.10.md`)
 - Policy: 24.x models plan with a deprecation warning (CVE-2026-98432 / EoS — #607); mptcp-bonding requires ≥ 25.12 and a kernel ≥ 6.12.113
 <!-- END generated:test-status -->
 

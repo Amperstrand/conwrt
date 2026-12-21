@@ -40,6 +40,12 @@ pub struct ZycastArgs {
     /// must carry the ZyXEL RAS magic — a tar/sysupgrade container or any
     /// stray file is refused rather than flashed into bootloaders.
     pub allow_raw: bool,
+    /// Run EVERY gate (specimen attestation, magic, model-ID, pacing,
+    /// flash-mutex) and exit 0 — sending NOTHING. The dogfood/
+    /// pre-flight mode: prove the payload and flags are right before a
+    /// unit spends its listen window (#847 follow-up; felix-ready
+    /// handoff gate).
+    pub validate: bool,
 }
 
 /// CLI entry point.
@@ -70,12 +76,12 @@ fn enforce_flash_mutex() -> Result<(), String> {
 }
 
 fn inner(a: ZycastArgs) -> Result<ExitCode, String> {
-    if !a.confirm_specimen {
+    if !a.confirm_specimen && !a.validate {
         return Err(
             "refusing to send: multicast flashes EVERY ZyXEL bootloader in its listen \
              window on this segment. Verify the target specimen (MAC/serial gate, AGENTS \
              \"Verify the SPECIMEN\") and isolate sibling units, then re-run with \
-             --confirm-specimen."
+             --confirm-specimen (or --validate to run the payload gates only)."
                 .into(),
         );
     }
@@ -85,29 +91,16 @@ fn inner(a: ZycastArgs) -> Result<ExitCode, String> {
         .parse()
         .map_err(|e| format!("bad group address: {e}"))?;
     let image = std::fs::read(&a.image).map_err(|e| format!("read image: {e}"))?;
-    // Payload magic gate: kernel-slot flashes must be ZyXEL RAS images
-    // (0x8380_0000). A sysupgrade tar container ("sysu…"), a squashfs, or any
-    // stray file flashed raw into a bootloader slot is a brick. Found live:
-    // the Rust CLI happily accepted an ASU sysupgrade .bin as "type=ras"
-    // (that field is the PARTITION selector, not a format check).
-    if matches!(ty, ImageType::Ras | ImageType::Backup) && !a.allow_raw {
-        // Magic per the RE'd flash-commit gate (conwrt-bench
-        // docs/research/2026-11-10-zloader-re-findings.md §2 [P]):
-        // firmware images carry "HDR0", bootloader images "HDR4". (The
-        // legacy 83 80 00 00 constant was from a different ZyXEL family;
-        // NR7101 images would have tripped it — masked so far only
-        // because real runs used --allow-raw.)
-        const RAS_MAGICS: [[u8; 4]; 3] = [*b"HDR0", *b"HDR4", [0x83, 0x80, 0x00, 0x00]];
-        if image.len() < 4 || !RAS_MAGICS.iter().any(|m| image.starts_with(m)) {
-            return Err(
-                "refusing to send: payload does not carry a ZyXEL RAS magic \
-                 (HDR0/HDR4; or 83 80 00 00 legacy). Kernel-slot multicast of a non-RAS \
-                 file (tar/sysupgrade container, squashfs, arbitrary data) bricks every \
-                 listening unit. If this is a deliberate raw research payload, re-run \
-                 with --allow-raw."
-                    .into(),
-            );
-        }
+    // Payload magic gate (extracted to conwrt-protocols 2026-11-29 so the
+    // fixture tests can pin it — the #782/#847 lesson: the format question
+    // is answered offline, before any unit spends a listen window).
+    if let Err(e) = conwrt_zycast::protocol::validate_payload(&image, ty, a.allow_raw) {
+        return Err(format!(
+            "refusing to send: {e}. Kernel-slot multicast of a non-RAS \
+             file (tar/sysupgrade container, squashfs, arbitrary data) bricks \
+             every listening unit. If this is a deliberate raw research \
+             payload, re-run with --allow-raw."
+        ));
     }
     enforce_flash_mutex()?;
     if a.delay_ms < 10 {
@@ -131,11 +124,24 @@ fn inner(a: ZycastArgs) -> Result<ExitCode, String> {
             None => {
                 return Err(
                     "refusing to send: --expect-model given but the image carries no \
-                     RAS header to check (no HDR0/HDR4 magic) — cannot attest the model"
+                     RAS header to check (no HDR0/HDR4/0RDH/4RDH magic) — cannot attest the model"
                         .into(),
                 );
             }
         }
+    }
+    if a.validate {
+        println!(
+            "validate: all gates passed (magic, model{} , pacing, flash-mutex) — \
+             nothing sent; {} bytes ready as {ty}",
+            if a.expect_model.is_some() {
+                ", attested"
+            } else {
+                " (not requested)"
+            },
+            image.len()
+        );
+        return Ok(ExitCode::SUCCESS);
     }
     let chunks = chunk_count(image.len());
     let est = Duration::from_millis(chunks as u64 * a.delay_ms * a.loops as u64);
@@ -175,6 +181,7 @@ fn args(image: &str, allow_raw: bool) -> ZycastArgs {
         port: 5631,
         confirm_specimen: true,
         allow_raw,
+        validate: false,
         expect_model: None,
     }
 }
@@ -185,11 +192,12 @@ mod magic_gate_tests {
 
     #[test]
     fn hdr0_image_passes_the_magic_gate() {
-        // NR7101 reality: ZyXEL RAS files start "HDR0" (RE §2 [P]);
-        // the old 83 80 00 00 constant would have refused them.
+        // NR7101 reality: ZyXEL RAS files start the LE-stored magic
+        // "0RDH" (RE §2 [P], #836); ASCII "HDR0" is kept for synthetic
+        // payloads. Both spellings pass.
         let p = std::env::temp_dir().join("zycast-gate-test-ras.bin");
         let mut img = vec![0u8; 0x120];
-        img[0..4].copy_from_slice(b"HDR0");
+        img[0..4].copy_from_slice(b"0RDH");
         std::fs::write(&p, &img).unwrap();
         // Interface "nonexistent-zycast-test" so a PASSING gate then fails
         // at socket-bind — proving we got past the magic check.
@@ -203,8 +211,9 @@ mod magic_gate_tests {
     fn model_id_mismatch_is_refused_before_send() {
         let p = std::env::temp_dir().join("zycast-model-test.bin");
         let mut img = vec![0u8; 0x120];
-        img[0..4].copy_from_slice(b"HDR0");
-        img[0x11c..0x120].copy_from_slice(&0x0000_7101u32.to_be_bytes());
+        img[0..4].copy_from_slice(b"0RDH");
+        // #836: nibble-packed model field (real-image byte order)
+        img[0x11c..0x120].copy_from_slice(&[0x07, 0x01, 0x00, 0x01]);
         std::fs::write(&p, &img).unwrap();
         let mut a = args(p.to_str().unwrap(), false);
         a.expect_model = Some("6101".into());
@@ -219,8 +228,8 @@ mod magic_gate_tests {
     fn model_id_match_proceeds_past_the_preflight() {
         let p = std::env::temp_dir().join("zycast-model-ok.bin");
         let mut img = vec![0u8; 0x120];
-        img[0..4].copy_from_slice(b"HDR0");
-        img[0x11c..0x120].copy_from_slice(&0x0000_7101u32.to_be_bytes());
+        img[0..4].copy_from_slice(b"0RDH");
+        img[0x11c..0x120].copy_from_slice(&[0x07, 0x01, 0x00, 0x01]);
         std::fs::write(&p, &img).unwrap();
         let mut a = args(p.to_str().unwrap(), false);
         a.expect_model = Some("7101".into());
@@ -240,8 +249,8 @@ mod magic_gate_tests {
         assert!(r.is_err(), "tar must be refused");
         let msg = r.unwrap_err();
         assert!(
-            msg.contains("RAS magic"),
-            "message should name the check: {msg}"
+            msg.contains("sysupgrade tar") && msg.contains("two"),
+            "the tar refusal must teach the two-region reality: {msg}"
         );
     }
 
@@ -277,6 +286,42 @@ mod magic_gate_tests {
         // It must not have progressed to file reading (the path doesn't
         // exist; a read attempt would produce a different error).
         assert!(!msg.contains("read image"), "refusal must precede file IO");
+    }
+
+    #[test]
+    fn real_stock_header_passes_gates_without_allow_raw() {
+        // First 0x200 bytes of the stock NR7101 25.12.6 initramfs-recovery
+        // image (sha b4b6c10a…, #836): LE-stored magic + nibble-packed
+        // model. The gate used to refuse this exact file class — every
+        // real run needed --allow-raw.
+        const HDR: &[u8; 0x200] =
+            include_bytes!("../../../crates/conwrt-protocols/tests/fixtures/nr7101-ras-header.bin");
+        let p = std::env::temp_dir().join("zycast-real-header-test.bin");
+        std::fs::write(&p, HDR).unwrap();
+        let mut a = args(p.to_str().unwrap(), false);
+        a.interface = "nonexistent-zycast-test".into();
+        let msg = inner(a).unwrap_err();
+        assert!(!msg.contains("RAS magic"), "real magic must pass: {msg}");
+        assert!(
+            !msg.contains("--allow-raw"),
+            "gate must not demand raw: {msg}"
+        );
+    }
+
+    #[test]
+    fn real_stock_header_model_attests() {
+        const HDR: &[u8; 0x200] =
+            include_bytes!("../../../crates/conwrt-protocols/tests/fixtures/nr7101-ras-header.bin");
+        let p = std::env::temp_dir().join("zycast-real-model-test.bin");
+        std::fs::write(&p, HDR).unwrap();
+        let mut a = args(p.to_str().unwrap(), false);
+        a.expect_model = Some("7101".into());
+        a.interface = "nonexistent-zycast-test".into();
+        let msg = inner(a).unwrap_err();
+        assert!(
+            !msg.contains("model"),
+            "stock image must attest 7101: {msg}"
+        );
     }
 
     #[test]
@@ -335,5 +380,43 @@ mod hardening_tests {
         a.delay_ms = 1;
         let msg = inner(a).unwrap_err();
         assert!(msg.contains("pacing clamp"), "{msg}");
+    }
+}
+
+#[cfg(test)]
+mod validate_mode_tests {
+    use super::{args, inner};
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    fn real_header() -> PathBuf {
+        // the #847 fixture: header bytes carved from the sha-verified
+        // stock 25.12.6 image (b4b6c10a…) — the shape every real run hits
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/conwrt-protocols/tests/fixtures/nr7101-ras-header.bin")
+    }
+
+    #[test]
+    fn validate_passes_real_image_without_sending_or_specimen() {
+        // THE dogfood contract (#847 acceptance): a real NR7101 image
+        // passes every gate WITHOUT --allow-raw and WITHOUT the
+        // send-time specimen attestation — nothing is sent.
+        let mut a = args(real_header().to_str().unwrap(), false);
+        a.validate = true;
+        a.confirm_specimen = false;
+        a.expect_model = Some("7101".into());
+        let code = inner(a).expect("gates must pass on the real image");
+        assert_eq!(code, std::process::ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn validate_still_refuses_garbage() {
+        let mut tmp = tempfile::tempfile().unwrap();
+        tmp.write_all(b"\x1f\x8b garbage gzip").unwrap();
+        let mut a = args("/dev/null", false);
+        a.validate = true;
+        // reading /dev/null yields empty -> the TooShort refusal
+        let err = inner(a).expect_err("empty image must be refused");
+        assert!(err.contains("shorter than 4 bytes"), "got: {err}");
     }
 }

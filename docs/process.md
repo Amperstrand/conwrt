@@ -180,6 +180,16 @@ The 4 discovery steps are **read-only by design**. Once discovery is complete an
 
 **Why this matters:** The COMFAST CF-WR632AX was explored, model JSON committed, but never inventoried or SSH-keyed. A factory reset wiped the overlay (including the `95-random-lan-ip.done` marker), the device randomized its LAN IP, and the device became permanently inaccessible. The species-level model JSON told us what the device was, but we had no specimen-level record of where this specific unit was on the network.
 
+### step-05: bank-and-qualify
+
+**Goal:** Make the device safe to work on: bank it, map its recovery ladder, recommend the rehearsal path. This is the bridge between read-only discovery (steps 01–04) and any flash step.
+
+Once the specimen is adopted (checklist above), `prompts/step-05-bank-and-qualify.md` drives the qualification: a read-only partition census, the full bank of boot-deciding partitions (two verified copies, manifest + verification report, scope gaps stated plainly), the recovery-ladder map derived from the bank's own bytes (every door PROVEN, RUMOR, or UNKNOWN — an empty rung before a risky operation stops the work), the offline-qualification record, and a risk-ordered rehearsal-ladder recommendation with pre-registered verdicts and tripwire baselines.
+
+**Output:** `findings.json` with `bank`, `recovery_ladder`, `offline_qualification`, `rehearsal_ladder`, the gate checklist, and a `recommendation` of `ready-for-rehearsal` or `blockers-remain`.
+
+**Pattern source and case studies:** `docs/DEVICE-ONBOARDING-PLAYBOOK.md` (NR7102 and NR7103, species-level). Read it before running this step; the flash prompts (`serial-03/04`, `recovery-*`) come after its recommendation is accepted.
+
 ---
 
 ## 5. State Machine
@@ -447,6 +457,8 @@ documentation that claimed serial was required.
 When a device is inaccessible, try methods in order of reliability.
 Model-specific consolidated runbook: `docs/DLINK-RECOVERY-FLASH-RUNBOOK.md`
 (D-Link COVR-X1860 recovery-flash — one-request server class).
+D-Link COVR-C1200 A1 (tinytcp recovery loader, a different class):
+`docs/DLINK-C1200-RECOVERY-FLASH.md`.
 
 ```
 Device inaccessible?

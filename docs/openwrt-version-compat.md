@@ -4,10 +4,15 @@ Reference for flow and use-case authors targeting both OpenWRT release lines.
 
 ## Version Map
 
-| Release line | Latest stable | Package manager | Package format |
+| Release line | Newest on 2026-12-11 | Package manager | Package format |
 |---|---|---|---|
-| 24.10.x | 24.10.7 | opkg | `.ipk` |
-| 25.12.x | 25.12.5 | apk (apk-tools) | `.apk` |
+| 24.10.x | 24.10.8 (the last release of the line) | opkg | `.ipk` |
+| 25.12.x | 25.12.6 | apk (apk-tools) | `.apk` |
+
+The versions are a dated reading (ASU's `latest.json`, `docs/DEPRECATION-24.10.md`),
+not a standing fact: the current patch release is on
+<https://downloads.openwrt.org/releases/>, and which versions conwrt itself pins
+and tests against is governed by `docs/version-pins-ssot.md`.
 
 OpenWRT 25.x does NOT ship opkg. OpenWRT 24.x does NOT ship apk. A router
 running 25.x has no `opkg` binary, and vice versa. Detect at runtime:

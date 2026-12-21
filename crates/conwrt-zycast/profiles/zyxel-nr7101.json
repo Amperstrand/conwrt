@@ -1,0 +1,62 @@
+{
+  "model": "NR7101",
+  "vendor": "Zyxel",
+  "aliases": ["NR7101-EU01V1F", "Zyxel NR7101 5G NR Outdoor Router"],
+  "profile_version": 1,
+  "zytrx": {
+    "board_id": "NR7101",
+    "chip_id": "MT7621A",
+    "model_id": "0x07010001"
+  },
+  "hardware": {
+    "soc": "MT7621AT",
+    "architecture": "mipsel",
+    "ram_mb": 256,
+    "flash": {
+      "type": "NAND",
+      "size_bytes": 134217728,
+      "erase_block": 131072
+    }
+  },
+  "zycast": {
+    "destination": "225.0.0.0",
+    "port": 5631,
+    "source_port": 5634,
+    "chunk_size": 1024,
+    "packet_delay_ms": 10,
+    "supported_types": ["ras"],
+    "writes_both_partitions": true,
+    "write_map": {
+      "ras": ["Kernel@0x140000", "Kernel2@0x2140000"]
+    },
+    "max_image_bytes": 32243712,
+    "bootloader_family": "zloader-1.30-multiboot",
+    "signature_gate": false,
+    "default_flags": ["set-debug"],
+    "country_code": "FF"
+  },
+  "partitions": [
+    { "name": "Bootloader", "offset": 0, "size": 524288, "read_only": true },
+    { "name": "Config", "offset": 524288, "size": 524288, "read_only": false },
+    { "name": "Factory", "offset": 1048576, "size": 262144, "read_only": true },
+    { "name": "Kernel", "offset": 1310720, "size": 32243712, "read_only": false },
+    { "name": "ubi", "offset": 5521408, "size": 28016640, "read_only": false },
+    { "name": "Kernel2", "offset": 34865152, "size": 32243712, "read_only": false },
+    { "name": "wwan", "offset": 67108864, "size": 1048576, "read_only": false },
+    { "name": "data", "offset": 68157440, "size": 16777216, "read_only": false },
+    { "name": "rom-d", "offset": 84934656, "size": 1048576, "read_only": true },
+    { "name": "reserve", "offset": 85983232, "size": 524288, "read_only": false }
+  ],
+  "evidence": {
+    "grade": "proven",
+    "sources": [
+      "https://forum.openwrt.org/t/method-to-flash-any-nr7101/168033",
+      "https://github.com/openwrt/firmware-utils/blob/master/src/zycast.c",
+      "https://github.com/openwrt/firmware-utils/blob/master/src/zytrx.c",
+      "https://openwrt.org/toh/zyxel/nr7101",
+      "https://download.zyxel.com/NR7101/firmware/NR7101_V1.00(ABUV.11)C0.zip",
+      "https://download.zyxel.com/NR7101/firmware/NR7101_V1.00(ABUV.8)C0.zip"
+    ],
+    "notes": "Baseline device of the whole framework. zycast flashed successfully on real hardware with serial-console capture: 'Multiboot Listening...' while powering on, per-packet 'Received RAS packet ID' logs, rollback on gaps, 'Image checking PASS!'. The bootloader then writes the ras image to BOTH Kernel (0x140000) and Kernel2 (0x2140000), 16535069 bytes observed, 0x20000 erase blocks, factory bad block at 0x440000 skipped. Z-LOADER V1.30 (06/03/2020). Only the 'ras' type is enabled: the other protocol types (rom/romd/backup) exist on the wire but their per-device flash offsets are bootloader-hardcoded and unverified on this model. OpenWrt target: ramips/mt7621. Vendor packages read 2026-12-21 (OBSERVED; V1.00(ABUV.11)C0, 100ABUV11C0.bin, md5 9190e41ef1a4cf584cbd24c0c0bd66de; and V1.00(ABUV.8)C0, 100ABUV8C0.bin, md5 80524f7ae4a021b1b292fb53c90ad1ed; each equal to the MD5 in the release note of its zip): the plain generation with both CRCs verified; chipid MT7621A, boardid NR7101, model id bytes 07 01 00 01 in digit order, the rule's value, the table's and the bootloader gate's; fw_encrypt 0; the payload is a uImage 'OpenWrt Linux-3.10.14' (14,853,845 and 14,824,509 bytes) with no block after it. Their kernel configs say RALINK_MT7621, 256 MB of RAM, NAND with UBI and a 128 MB flash window; their root file systems carry no userspace multicast receiver."
+  }
+}

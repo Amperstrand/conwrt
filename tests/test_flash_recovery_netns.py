@@ -44,6 +44,14 @@ pytestmark = [
         or subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0,
         reason="needs Linux, iproute2, and passwordless sudo (isolated netns)",
     ),
+    # The fixture treats "sudo works" as "go ahead", and for root it always
+    # does; the script under test refuses euid 0 outright. As root the test
+    # ran every time, failed in a quarter of a second on that refusal, and
+    # exercised nothing (#1033).
+    pytest.mark.skipif(
+        hasattr(os, "geteuid") and os.geteuid() == 0,
+        reason="flash-recovery.sh refuses euid 0 (it sudo's as needed): run the suite as a normal user",
+    ),
 ]
 
 

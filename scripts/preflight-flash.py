@@ -26,6 +26,17 @@ Config (JSON) — see scripts/preflight-flash.example.json:
   "watch_max_age_s": 120
 }
 
+`transport` selects the campaign shape (default "tftp-fence", the checks above):
+
+  "http-recovery"  the unit serves HTTP (U-Boot recovery page) and the HOST is
+                   the client. `recovery_ip` is then the host's client address
+                   on the recovery subnet, `server_ip` the unit's address. The
+                   fence listener / RRQ / udp-69 checks do not apply and are
+                   replaced by: server routed via the campaign NIC, no open
+                   TCP connection to the server (the one-request server: an
+                   open or half-open connection means the window is spent),
+                   and an outgoing-allowed host firewall.
+
 Incident → check mapping (2026-11 MF286D campaign unless noted):
   duplicate recovery IP on two ifaces ... session-4 recovery-window loss
   host firewall dropping udp/69 ......... session-4 "silent serving" root cause
@@ -60,6 +71,12 @@ def run(cfg, args):
     nic = cfg.get("nic", "")
     rip = cfg.get("recovery_ip", "")
     dip = cfg.get("device_ip", "")
+    transport = cfg.get("transport", "tftp-fence")
+    if transport not in ("tftp-fence", "http-recovery"):
+        check("transport", "FAIL", f"unknown transport {transport!r}: tftp-fence | http-recovery")
+        return 2
+    http = transport == "http-recovery"
+    server = cfg.get("server_ip", "") if http else ""
 
     # 1. NIC exists and is up
     state = ip_out(f"ip link show {nic} 2>/dev/null | grep -o 'state [A-Z]*' | head -1")
@@ -83,7 +100,8 @@ def run(cfg, args):
         if ls.startswith("inet ") and (f" {rip}/" in ls or ls.startswith(f"inet {rip}/")):
             holders.append(cur or ls.split()[-1])
     if len(holders) == 1 and holders[0] == nic:
-        check("recovery IP unique + on campaign NIC", "PASS", f"{rip} only on {nic}")
+        role = "client address; the unit serves" if http else "fence bind"
+        check("recovery IP unique + on campaign NIC", "PASS", f"{rip} only on {nic} ({role})")
     else:
         check("recovery IP unique + on campaign NIC", "FAIL",
               f"{rip} on {holders or 'NOTHING'} (need exactly [{nic}] — duplicate = ARP race)"); fails += 1
@@ -97,28 +115,56 @@ def run(cfg, args):
         else:
             check("device subnet routed via campaign NIC", "FAIL",
                   f"{dip} routes via {dev}, not {nic} — replies will leave the wrong interface"); fails += 1
+    if server:
+        route = ip_out(f"ip route get {server} 2>/dev/null").split()
+        dev = route[route.index("dev")+1] if "dev" in route else "?"
+        if dev == nic:
+            check("recovery server routed via campaign NIC", "PASS", f"{server} dev {dev}")
+        else:
+            check("recovery server routed via campaign NIC", "FAIL",
+                  f"{server} routes via {dev}, not {nic} — the POST would leave the wrong interface"); fails += 1
 
     # 4. no FOREIGN tftp/dhcp listener stealing the fence (fence ownership)
     fence_port = cfg.get("fence", {}).get("port", 69)
     own, foreign = [], []
-    for l in sh(f"ss -ulnp | grep ':{fence_port}\\b' || true").splitlines():
-        m = re.search(r"pid=(\d+)", l)
-        cmd = sh(f"tr '\\0' ' ' < /proc/{m.group(1)}/cmdline") if m else ""
-        (own if ("flashd" in cmd or "tftp" in cmd.lower()) else foreign).append(cmd or l[:70])
-    if own:
-        check("fence :%d listener present" % fence_port, "PASS", own[0][:90])
-    elif foreign:
-        check("fence :%d listener present" % fence_port, "FAIL",
-              f"foreign listener owns :{fence_port}: {foreign[0][:100]}"); fails += 1
+    if http:
+        check(f"fence :{fence_port} listener present", "SKIP",
+              "http-recovery: the host is the HTTP client, the unit serves — no fence")
+        spent = sh(f"ss -tn state established state syn-sent | grep -F '{server}:80' || true") \
+            if server else ""
+        check("no open HTTP connection to the recovery server", "FAIL" if spent else "PASS",
+              f"{spent[:90]} — one-request server: an open connection means the window is spent"
+              if spent else "none")
+        fails += bool(spent)
     else:
-        check("fence :%d listener present" % fence_port, "FAIL", "no fence listening"); fails += 1
+        for l in sh(f"ss -ulnp | grep ':{fence_port}\\b' || true").splitlines():
+            m = re.search(r"pid=(\d+)", l)
+            cmd = sh(f"tr '\\0' ' ' < /proc/{m.group(1)}/cmdline") if m else ""
+            (own if ("flashd" in cmd or "tftp" in cmd.lower()) else foreign).append(cmd or l[:70])
+        if own:
+            check(f"fence :{fence_port} listener present", "PASS", own[0][:90])
+        elif foreign:
+            check(f"fence :{fence_port} listener present", "FAIL",
+                  f"foreign listener owns :{fence_port}: {foreign[0][:100]}"); fails += 1
+        else:
+            check(f"fence :{fence_port} listener present", "FAIL", "no fence listening"); fails += 1
     dhcp69 = sh(f"ss -ulnp | grep ':67\\b' | grep '{nic}' || true")
     check("DHCP authority on NIC (≤1)", "PASS" if dhcp69.count("dnsmasq") <= 1 else "FAIL",
           "one authority" if dhcp69 else "none (fine if not needed)"); fails += 0 if dhcp69.count("dnsmasq") <= 1 else 1
 
     # 5. host firewall must not eat fence traffic (session-4 root cause: ufw INPUT DROP)
     ufw = sh("ufw status 2>/dev/null | head -1")
-    if "active" in ufw.lower():
+    if http:
+        name = "firewall allows the client's outbound TCP"
+        if "active" not in ufw.lower():
+            check(name, "PASS", "ufw inactive — the host initiates the TCP connection; no inbound rule needed")
+        else:
+            policy = sh("ufw status verbose 2>/dev/null | grep -i 'Default:' | head -1")
+            ok = bool(policy) and "deny (outgoing)" not in policy.lower()
+            check(name, "PASS" if ok else "FAIL",
+                  policy or "ufw ACTIVE — outgoing policy not readable; verify the host can initiate TCP to the unit")
+            fails += 0 if ok else 1
+    elif "active" in ufw.lower():
         rule = sh(f"ufw status | grep -i '69/udp' | head -1")
         check("firewall allows udp/69 (ufw active!)", "PASS" if rule else "FAIL",
               rule or "ufw ACTIVE with no 69/udp allow — fence RRQs will be DROPPED")
@@ -129,7 +175,7 @@ def run(cfg, args):
               ufw or "inactive — direct nftables/iptables rules NOT fully audited, verify udp/69 reaches the fence"); warns += nft == "0"
 
     # 6. fence answers a REAL RRQ (probe) — proves serving, not just listening
-    if cfg.get("fence", {}).get("rrq_probe"):
+    if cfg.get("fence", {}).get("rrq_probe") and not http:
         if not shutil.which("tftp"):
             check("fence answers probe RRQ", "SKIP", "tftp client not installed (apt: tftp-hpa)")
         else:

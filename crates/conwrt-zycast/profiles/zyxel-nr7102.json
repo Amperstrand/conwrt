@@ -1,0 +1,62 @@
+{
+  "model": "NR7102",
+  "vendor": "Zyxel",
+  "aliases": ["Zyxel NR7102 5G NR Outdoor Router"],
+  "profile_version": 1,
+  "zytrx": {
+    "board_id": "NR7102",
+    "chip_id": "en7565",
+    "model_id": "0x07010002"
+  },
+  "hardware": {
+    "soc": null,
+    "architecture": null,
+    "ram_mb": null,
+    "flash": null
+  },
+  "zycast": {
+    "destination": "225.0.0.0",
+    "port": 5631,
+    "source_port": 5634,
+    "chunk_size": 1024,
+    "packet_delay_ms": 10,
+    "supported_types": ["ras"],
+    "writes_both_partitions": false,
+    "write_map": { "ras": ["Kernel"] },
+    "max_image_bytes": 31457280,
+    "bootloader_family": "zloader-2.0-multiboot",
+    "signature_gate": false,
+    "default_flags": [],
+    "country_code": "FF",
+    "send_hold": "the stock receiver is on the campaign stop-list: nothing is sent to this model until a named row in the owner's decision log says which unit, which image and which path (docs/NR7102-NR7103-PORTING-STATUS.md)"
+  },
+  "partitions": [
+    { "name": "bootloader", "offset": 0, "size": 524288, "read_only": true },
+    { "name": "Config", "offset": 524288, "size": 524288 },
+    { "name": "Factory", "offset": 1048576, "size": 262144 },
+    { "name": "Kernel", "offset": 1310720, "size": 31457280 },
+    { "name": "Kernel2", "offset": 32768000, "size": 31457280 },
+    { "name": "wwan", "offset": 64225280, "size": 1048576 },
+    { "name": "data", "offset": 65273856, "size": 16777216 },
+    { "name": "rom-d", "offset": 82051072, "size": 1048576 },
+    { "name": "reserve", "offset": 83099648, "size": 524288 },
+    { "name": "romfile", "offset": 83623936, "size": 262144 },
+    { "name": "reservearea", "offset": 83886080, "size": 2359296 }
+  ],
+  "evidence": {
+    "grade": "derived",
+    "sources": [
+      "https://forum.openwrt.org/t/method-to-flash-any-nr7101/168033",
+      "https://www.zyxel.com/global/en/products/mobile-broadband/nr7101",
+      "https://download.zyxel.com/NR7102/firmware/NR7102_V1.00(ABYD.2)C0.zip"
+    ],
+    "notes": "NOT an NR7101: the vendor image V1.00(ABYD.2)C0 carries chipid 'en7565' (EcoNet EN7565), boardid NR7102 and model id 0x07010002 (bytes 07 01 00 02), in a DIFFERENT container generation: on-disk magic 'HDR2' (48 44 52 32), a 656-byte header with little-endian integers, a plain LZMA-alone payload, fw_encrypt 0. Until 2026-12-20 this profile carried MT7621A and the NR7101's bootloader family; both were assumptions. Receiver: the stock firmware runs a USERSPACE multicast daemon (usr/sbin/zyMultiboot, same wire protocol as the NR7101: 225.0.0.0:5631) that accepts HDR2 images, writes ONLY the Kernel partition with mtd and then parks until a power cycle; the bench record counts seven accepted transfers for the 2026-12-13/14 campaign. That is an install path that needs a bootable stock system, not a rescue path like the NR7101's bootloader receiver, and a valid image that hangs early cannot be recovered without a serial console. Flags must be 0x00 (flag 0x01 is a persistent 'MRD' engineering write on this model), hence the empty default_flags. conwrt hdr2 check verifies an HDR2 image against the receivers' gates and hdr2 build derives one from a stock header (2026-12-21); analyze image and the send gates recognise the format, so --allow-raw is no longer needed, only --allow-unverified; a consistent header is not a bootable kernel, and the stock receiver is owner-gated on the campaign stop-list (docs/NR7102-NR7103-PORTING-STATUS.md). Next steps: docs/zycast/device-status.md; container generations: docs/zycast/issues/006-image-format-generations.md. UPDATE 2026-12-20, bootloader (static decode of a Bootloader partition dump; nothing captured on hardware): it is ZyXEL's zloader (banner 'ZyXEL zloader', built 07/13/2021) with a 'Multiboot client version: 2.0' reached by the serial command ATMB, and until 2026-12-21 no fingerprint family carried its strings. Its boot-time check of Kernel and Kernel2 is an HDR2 check: magic, total length, image CRC of the compressed payload, and an RSA step only when a hardware strap bit is set. Its own multicast client is not an HDR2 route: the validate-and-write function it shares with ATUR accepts a 380- or 256-byte big-endian header only, so by static reading it rejects the vendor's own package. The userspace daemon arms once /proc/uptime passes 55 s and then listens once, for 3 s. Details: docs/zycast/re-findings.md section 7. UPDATE 2026-12-21 (the receiver contract): the profile now carries the receiver class (a daemon that arms 55 s after power-on, waits 3 s for a first packet and parks after an accepted transfer), the partition layout of the model as /proc/mtd prints it (bootloader 512 KiB, Config 512 KiB, Factory 256 KiB, Kernel and Kernel2 30 MiB each, wwan 1 MiB, data 16 MiB, rom-d 1 MiB, reserve 512 KiB, romfile 256 KiB, reservearea 2304 KiB; erase block 128 KiB; the kernel/rootfs entries the running system adds inside each slot are left out), the write map (ras to Kernel only) and a size cap of 30 MiB, so the simulator can place the daemon's window and the size gate can decide. The bootloader boots Kernel whenever it passes its check and falls back to Kernel2 only when it does not, so a Kernel image that passes and hangs is booted again on every reset (docs/zycast/nr7102-nr7103-brick-review.md). A send is held: --allow-unverified does not lift it, --release-hold does, and that flag is for whoever holds the row the hold names. UPDATE 2026-12-21 (fingerprints): the bootloader family is zloader-2.0-multiboot, a record that matches only when both 'ZyXEL zloader' and 'Multiboot client version: 2.0' occur; analyze bootloader finds them inside the two LZMA-alone stages of the ECNT partition, where a plain search sees nothing."
+  },
+  "image_format": "hdr2",
+  "receiver": {
+    "class": "userspace",
+    "arms_after_s": 55,
+    "waits_s": 3,
+    "after_write": "parks"
+  }
+}

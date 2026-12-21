@@ -1,0 +1,43 @@
+---
+# Defaults for the NR7101 ECM cellular WAN.
+#
+# Values verified on a live unit 2026-12-05: RG502Q-EA, OpenWrt 25.12.4,
+# nadanada profile on 262/03, usb0 obtained 192.168.225.36/24 with default
+# route via 192.168.225.1, and an isolated LAN client reached the public
+# internet through cellular NAT.
+
+# The APN carried by the installed profile. Not guessed: it is what the
+# profile's own technical spec states.
+nr7101_ecm_apn: "data.esim"
+
+# The netdev the modem exposes in ECM mode.
+nr7101_ecm_netdev: "usb0"
+
+# UCI section name for the WAN interface.
+nr7101_ecm_iface: "cellular"
+
+# RG502Q-EA USB IDs. Recorded for provenance: the role reads the binding from
+# the netdev, not from these. Kept so the intent is documented and a future
+# unit that presents different IDs is easy to spot.
+nr7101_ecm_usb_vendor: "2c7c"
+nr7101_ecm_usb_product: "0800"
+
+# Marker recording the switch, so a re-run is a no-op and a rollback has the
+# previous value. Left on the unit deliberately: it is the audit trail.
+nr7101_ecm_marker: "/etc/nr7101-ecm.composition"
+
+# Probe target for proving traffic. A public IP, not a name, so a DNS
+# misconfiguration cannot be mistaken for a dead data path.
+nr7101_ecm_probe_target: "1.1.1.1"
+
+# AT ports to try when reading/setting the modem's composition. Order matters
+# on this unit: ttyUSB2 does not answer, ttyUSB1 and ttyUSB3 do.
+nr7101_ecm_at_devices:
+  - /dev/ttyUSB3
+  - /dev/ttyUSB2
+  - /dev/ttyUSB1
+
+# Opt-in: switch the modem to the ECM composition (AT+QCFG="usbnet",1) and
+# re-enumerate it. Off by default because the reset drops the WAN link for
+# ~30s. When the modem is already usbnet=1 this is a no-op.
+nr7101_ecm_set_composition: false

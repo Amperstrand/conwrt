@@ -33,6 +33,7 @@
   ],
   "serial_console": {
     "baud": 115200,
-    "parity": "n81"
+    "parity": "n81",
+    "verified_from": "fixture"
   }
 }

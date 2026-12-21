@@ -1,6 +1,6 @@
 from config import ConwrtConfig, UseCaseConfig
 from profile import build_plan
-from profile.ops import ShellCommand, UciCommit, UciSet, render_shell
+from profile.ops import ShellCommand, UciCommit, UciSet, render_shell, render_ubus
 from profile.plan import StepKind
 
 
@@ -130,6 +130,48 @@ class TestBuilderUseCaseOps:
         rendered = render_shell(uc_steps[0].ops)
         assert "uci set dropbear" in rendered
         assert "uci commit dropbear" in rendered
+
+    def test_ssh_hardening_without_a_key_leaves_password_login_alone(self):
+        """The use case turns password login off. With no SSH key in the plan
+        that would leave nobody a way in — in every mode, on both transports."""
+        cfg = ConwrtConfig(use_cases=[UseCaseConfig(name="ssh-hardening")])
+        for mode in ("post_install", "asu_build", "preview"):
+            plan = build_plan(cfg, mode=mode)
+            (step,) = [s for s in plan.steps
+                       if s.kind == StepKind.USE_CASE and s.use_case_name == "ssh-hardening"]
+            rendered = render_shell(step.ops)
+            assert "PasswordAuth" not in rendered, mode
+            assert "RootPasswordAuth" not in rendered, mode
+            assert "ssh-hardening: password login left as it is" in rendered, mode
+            assert "password_auth=as it is" in rendered, mode
+            # the rest of the hardening still applies
+            assert "MaxAuthTries='3'" in rendered and "uci commit dropbear" in rendered, mode
+            values = [c.params["values"] for c in render_ubus(step.ops) if c.method == "set"]
+            assert all("PasswordAuth" not in v for v in values), mode
+        assert "PasswordAuth" not in step.firstboot_script
+        assert "PasswordAuth" not in step.configure_script
+
+    def test_ssh_hardening_with_a_key_disables_password_login(self):
+        cfg = ConwrtConfig(ssh_public_key_text="ssh-ed25519 KEYBODY user@host",
+                           use_cases=[UseCaseConfig(name="ssh-hardening")])
+        plan = build_plan(cfg, mode="post_install")
+        kinds = [s.kind for s in plan.steps]
+        assert kinds.index(StepKind.SSH_KEY) < kinds.index(StepKind.USE_CASE)
+        (step,) = [s for s in plan.steps
+                   if s.kind == StepKind.USE_CASE and s.use_case_name == "ssh-hardening"]
+        rendered = render_shell(step.ops)
+        assert "PasswordAuth='off'" in rendered and "RootPasswordAuth='off'" in rendered
+        assert "left as it is" not in rendered
+
+    def test_ssh_hardening_keeps_an_explicit_choice_with_a_key_only(self):
+        """`disable_password_auth = false` turns password login back on; with
+        no key in the plan that is left alone as well (a key-only unit keeps
+        its hardening)."""
+        cfg = ConwrtConfig(use_cases=[
+            UseCaseConfig(name="ssh-hardening", params={"disable_password_auth": False})])
+        (step,) = [s for s in build_plan(cfg, mode="post_install").steps
+                   if s.kind == StepKind.USE_CASE and s.use_case_name == "ssh-hardening"]
+        assert "PasswordAuth='on'" not in render_shell(step.ops)
 
     def test_tether_use_case_has_ops(self):
         cfg = ConwrtConfig(

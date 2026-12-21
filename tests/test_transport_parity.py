@@ -12,8 +12,12 @@ from profile.ops import render_shell, render_ubus
 def _extract_uci_from_shell(script: str) -> list[tuple]:
     tuples: list[tuple] = []
     for line in script.split("\n"):
-        line = line.strip()
-        if not line or line.startswith("#"):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        # Only a column-0 line is a typed op: an indented `uci set` sits
+        # inside a shell block (a ShellCommand fallback), where it belongs
+        # to the condition around it and is not a UCI op of its own.
+        if line[:1].isspace():
             continue
         m = re.match(r"uci set ([\w-]+)\.([^.]+)\.(\S+?)='([^']*)'", line)
         if m:
@@ -191,12 +195,18 @@ class TestParityDoh:
 class TestParityMesh11sd:
     def test_default(self):
         from use_cases.mesh11sd import _build_mesh11sd_ops
-        _assert_parity(_build_mesh11sd_ops, {"mesh_id": "test-mesh"})
+        _assert_parity(_build_mesh11sd_ops, {"mesh_id": "test-mesh", "key": "meshpass123"})
 
     def test_with_ap(self):
         from use_cases.mesh11sd import _build_mesh11sd_ops
         _assert_parity(_build_mesh11sd_ops, {
-            "mesh_id": "test-mesh", "ssid": "MeshNet", "key": "secret",
+            "mesh_id": "test-mesh", "ssid": "MeshNet", "key": "meshpass123",
+        })
+
+    def test_roaming(self):
+        from use_cases.mesh11sd import _build_mesh11sd_ops
+        _assert_parity(_build_mesh11sd_ops, {
+            "mesh_id": "test-mesh", "key": "meshpass123", "encryption": "3", "fast_roaming": "1",
         })
 
 

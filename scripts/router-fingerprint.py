@@ -22,6 +22,7 @@ import socket
 import argparse
 import re
 import datetime
+import time
 from typing import Dict, Any, Optional
 from pathlib import Path
 
@@ -102,8 +103,24 @@ def extract_all_macs(text: str) -> Dict[str, str]:
 
     return macs
 
-def run_ssh_command(ip: str, quiet: bool = False) -> tuple[bool, str]:
-    """Run SSH command to router and return (success, raw_output)."""
+# A dial that lands in a dropbear or network restart is refused for a moment
+# (`configure` fingerprints right after ssh-hardening restarted dropbear).
+# Such an answer says nothing about the unit, so it is asked again. An answer
+# about the key or the account ("Permission denied") is final and is not.
+_REFUSED_IN_TRANSIT = (
+    "Connection reset", "Connection refused", "Connection closed", "Connection timed out",
+    "kex_exchange_identification", "Operation timed out", "No route to host",
+)
+_DIAL_ATTEMPTS = 4
+_DIAL_PAUSE = 2
+
+
+def run_ssh_command(ip: str, quiet: bool = False, key: Optional[str] = None) -> tuple[bool, str]:
+    """Run SSH command to router and return (success, raw_output).
+
+    *key* is the private key to dial with, when there is one. *quiet* keeps
+    every diagnostic off stderr; the caller reports the failure its own way.
+    """
     try:
         if not quiet:
             print(f'[+] SSHing into {ip}...', file=sys.stderr)
@@ -143,11 +160,18 @@ def run_ssh_command(ip: str, quiet: bool = False) -> tuple[bool, str]:
             "else echo 'no_modem_port'; fi"
         )
 
-        result = run_ssh(ip, commands, connect_timeout=5, timeout=40)
+        for attempt in range(_DIAL_ATTEMPTS):
+            result = run_ssh(ip, commands, key=key, connect_timeout=5, timeout=40)
+            if not (result.returncode == 255
+                    and any(mark in result.stderr for mark in _REFUSED_IN_TRANSIT)):
+                break
+            if attempt < _DIAL_ATTEMPTS - 1:
+                time.sleep(_DIAL_PAUSE)
 
         if result.returncode != 0:
-            print(f'[!] SSH command failed with code {result.returncode}', file=sys.stderr)
-            print(f'[!] Error: {result.stderr.strip()}', file=sys.stderr)
+            if not quiet:
+                print(f'[!] SSH command failed with code {result.returncode}', file=sys.stderr)
+                print(f'[!] Error: {result.stderr.strip()}', file=sys.stderr)
             return False, result.stderr
 
         return True, result.stdout
@@ -335,14 +359,37 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 FINGERPRINTS_DIR = REPO_ROOT / "data" / "fingerprints"
 
 
-def fingerprint_router(ip: str) -> Optional[Dict[str, Any]]:
+def fingerprint_router(ip: str, key: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Module API: fingerprint a router and return the result dict.
 
     Returns None if SSH fails. Does not print to stdout.
+
+    *key* is the private key conwrt dials with, when there is one. The unit is
+    asked with it first; one that does not hold it (a stock unit before the
+    key is installed) is then asked without, as before. A keyless dial is
+    answered only by a unit whose root password is blank: dropbear's `none`
+    login, the hole #1143 closes. So a unit hardened since — password set,
+    key installed — is reachable through *key* and through nothing else, and
+    until 2026-12-11 a `configure` that hardened a unit never wrote its
+    inventory entry for that reason.
+
+    A ``.pub`` path is dialed with the private half next to it, when there is
+    one; ``-i`` cannot use a public key.
     """
+    if key and key.endswith(".pub"):
+        private = Path(key[:-4]).expanduser()
+        key = str(private) if private.is_file() else None
+    if key:
+        success, raw_output = run_ssh_command(ip, quiet=True, key=key)
+        if success:
+            return _fingerprint_from(ip, raw_output)
     success, raw_output = run_ssh_command(ip, quiet=True)
     if not success:
         return None
+    return _fingerprint_from(ip, raw_output)
+
+
+def _fingerprint_from(ip: str, raw_output: str) -> Dict[str, Any]:
     result = parse_output_to_json(raw_output)
     result['ip'] = ip
     result['timestamp'] = datetime.datetime.now().isoformat()

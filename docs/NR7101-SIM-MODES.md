@@ -1,5 +1,9 @@
 # NR7101 SIM modes — local eSIM, physical ICE, Android phone SAP
 
+> **New here, starting from a boxed unit?** Start with
+> [nr7101/NR7101-ZERO-TO-DATA.md](nr7101/NR7101-ZERO-TO-DATA.md) — the
+> one-page on-ramp that chains flash → cellular stack → this guide.
+
 Status: hardware-proven on the Zyxel NR7101 / Quectel RG502Q-EA (2026-11-05).
 This is the **deployment guide** for the three supported SIM sources. The
 deep eSIM provisioning mechanics live in
@@ -20,6 +24,7 @@ it never writes to a device.
 | `local_esim_silentlink` | 9eSIM (ECP3 eUICC) in the modem slot | Telia NO 242/02 (roaming) | `internet` / `ipv4` | silent.link / nadanada profile |
 | `local_physical_ice` | physical ice+ card in the modem slot | ice+ NO 242/14 (home) | `ice.net` / `ipv4` | a plain physical SIM, no eSIM tooling |
 | `remote_android_sap` | phone SIM, lent over Bluetooth SAP | carrier of the phone SIM (bench: Telia NO 242/02) | `telia` / `ipv4v6` (override as needed) | keep the SIM in the phone; remote access only via SAP |
+| **Mode D: router-to-router** | donor NR7101's SIM, lent to borrower NR7101's modem via wwand-rsim | any seated SIM (donor's) | per the donor's SIM | the donor's SIM serves the borrower's modem; donor radio parked. See [nr7101/NR7101-RSIM-LENDING.md](nr7101/NR7101-RSIM-LENDING.md) |
 
 All three run through the same wwand stack and the same modem. The local
 modes put the card in the modem's own slot. The remote mode keeps the card
@@ -114,10 +119,15 @@ conwrt sim render remote_android_sap --json
 ### What you need
 
 - A 9eSIM (ECP3 eUICC) in the modem's active SIM slot.
+- **Card state verified (Gate 0):** profile map matches expectation —
+  a modem session that ended abnormally can leave the card silently
+  wiped (proven failure mode), so diff before/after every session; see
+  [NR7101-ESIM-PLAYBOOK.md](NR7101-ESIM-PLAYBOOK.md) §"Gate 0".
 - The profile installed and enabled. Use
   [NR7101-ESIM-PLAYBOOK.md](NR7101-ESIM-PLAYBOOK.md): the proven APDU
-  transport on this modem is **AT** (`LPAC_APDU=at
-  LPAC_APDU_AT_DEVICE=/dev/ttyUSB2`), not MBIM.
+  transport on this modem is **AT+CSIM** (`LPAC_APDU=at_csim
+  LPAC_APDU_AT_DEVICE=/dev/ttyUSB2`), not MBIM and not the demo `at`
+  driver (playbook §"The driver rule").
 - The wwand stack installed; `network.wwan0` present.
 
 ### Plan

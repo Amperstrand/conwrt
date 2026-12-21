@@ -8,6 +8,7 @@ Requires: qemu-system-x86_64, losetup, mount
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -15,7 +16,9 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Iterable
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -46,16 +49,27 @@ VM_OVERLAY = REPO_ROOT / "tests" / "integration" / ".openwrt-session.qcow2"
 # would let a CONWRT_TEST_OPENWRT_VERSION override boot the previously
 # cached image — the sidecar must miss when the release changes
 DIGEST_SIDECAR = VM_IMAGE.with_name(VM_IMAGE.name + f".sha256-{OPENWRT_VERSION}")
+# #1009 item 7: digest of the downloaded .img.gz archive verified against the
+# published OpenWrt sha256sums before unpacking. Distinct from DIGEST_SIDECAR
+# (which records the prepped, unpacked VM_IMAGE after _prepare_image mutates it).
+ARCHIVE_DIGEST_SIDECAR = VM_IMAGE.with_name(VM_IMAGE.name + f".sha256-archive-{OPENWRT_VERSION}")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-def _image_digest() -> str:
-    import hashlib
+class ImageDigestError(RuntimeError):
+    """The downloaded VM image archive failed SHA-256 verification."""
 
+
+def _file_sha256(path: Path) -> str:
     h = hashlib.sha256()
-    with VM_IMAGE.open("rb") as fh:
+    with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _image_digest() -> str:
+    return _file_sha256(VM_IMAGE)
 
 
 def _image_cache_valid() -> bool:
@@ -64,6 +78,133 @@ def _image_cache_valid() -> bool:
     if not DIGEST_SIDECAR.exists():
         return False
     return DIGEST_SIDECAR.read_text().strip() == _image_digest()
+
+
+def _image_sums_url(image_url: str) -> tuple[str, str]:
+    base_url, _, filename = image_url.rpartition("/")
+    if not base_url or not filename:
+        raise ValueError(f"cannot derive sha256sums URL from image URL: {image_url!r}")
+    return f"{base_url}/sha256sums", filename
+
+
+def _parse_sha256sums(text: str, filename: str) -> str | None:
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest, listed = parts
+        listed = listed.lstrip("*").strip()
+        if listed == filename:
+            lowered = digest.lower()
+            if _SHA256_HEX_RE.match(lowered):
+                return lowered
+    return None
+
+
+def _fetch_sha256sums(sums_url: str) -> str:
+    try:
+        r = subprocess.run(
+            ["curl", "-sfL", "--retry", "3", "--retry-delay", "2", sums_url],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise RuntimeError(f"could not fetch {sums_url}: {exc}") from exc
+    if r.returncode != 0 or not r.stdout.strip():
+        detail = r.stderr.strip() or f"rc={r.returncode}"
+        raise RuntimeError(f"could not fetch {sums_url}: {detail}")
+    return r.stdout
+
+
+def _archive_cache_digest(gz_path: Path, sidecar: Path, archive_name: str) -> str | None:
+    if not gz_path.is_file() or not sidecar.is_file():
+        return None
+    recorded = _parse_sha256sums(sidecar.read_text(encoding="utf-8", errors="replace"), archive_name)
+    if recorded is None:
+        return None
+    return recorded if _file_sha256(gz_path) == recorded else None
+
+
+def _verify_image_archive(
+    gz_path: Path,
+    image_url: str | None = None,
+    sidecar: Path | None = None,
+) -> str:
+    url = IMAGE_URL if image_url is None else image_url
+    sums_url, archive_name = _image_sums_url(url)
+    if sidecar is not None:
+        cached = _archive_cache_digest(gz_path, sidecar, archive_name)
+        if cached is not None:
+            return cached
+
+    def _fail(expected: str, found: str, detail: str = "") -> NoReturn:
+        gz_path.unlink(missing_ok=True)
+        if sidecar is not None:
+            sidecar.unlink(missing_ok=True)
+        suffix = f" ({detail})" if detail else ""
+        raise ImageDigestError(
+            f"image digest check failed for {archive_name} ({gz_path}): "
+            f"expected {expected}, found {found}{suffix}"
+        )
+
+    if not gz_path.is_file():
+        _fail(f"published sha256 in {sums_url}", "missing file")
+
+    actual = _file_sha256(gz_path)
+    try:
+        sums_text = _fetch_sha256sums(sums_url)
+    except RuntimeError as exc:
+        _fail(f"unavailable ({sums_url})", actual, str(exc))
+
+    expected = _parse_sha256sums(sums_text, archive_name)
+    if expected is None:
+        _fail(f"missing from {sums_url}", actual)
+
+    if actual != expected:
+        _fail(expected, actual)
+
+    if sidecar is not None:
+        sidecar.write_text(f"{expected}  {archive_name}\n")
+    return actual
+
+
+def _download_and_verify_archive(
+    gz_path: Path | None = None,
+    image_url: str | None = None,
+    sidecar: Path | None = None,
+) -> Path:
+    target = VM_IMAGE.with_suffix(".img.gz") if gz_path is None else gz_path
+    url = IMAGE_URL if image_url is None else image_url
+    record = ARCHIVE_DIGEST_SIDECAR if sidecar is None else sidecar
+    _, archive_name = _image_sums_url(url)
+
+    if _archive_cache_digest(target, record, archive_name) is None:
+        target.unlink(missing_ok=True)
+        record.unlink(missing_ok=True)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        print("Downloading OpenWrt x86_64 image...", flush=True)
+        try:
+            r = subprocess.run(
+                ["curl", "-fL", "--retry", "3", "--retry-delay", "2", "-o", str(target), url],
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            target.unlink(missing_ok=True)
+            pytest.fail(f"curl download failed: {exc}")
+        if r.returncode != 0:
+            target.unlink(missing_ok=True)
+            pytest.fail(f"curl download failed: {r.stderr}")
+        try:
+            _verify_image_archive(target, url, record)
+        except ImageDigestError as exc:
+            pytest.fail(str(exc))
+    return target
 
 
 VM_PIDFILE = REPO_ROOT / "tests" / "integration" / ".openwrt-session-vm.pid"
@@ -87,6 +228,18 @@ PREBAKE_PACKAGES = [
     "luci-proto-wireguard",
     "qrencode",
 ]
+PREBAKE_DIR = Path("/tmp/conwrt-prebake")
+# apk feeds split packages across subfeeds (base/luci/packages/...), and apk
+# file names are `name-version.arch.apk` (DASH before the version — the opkg
+# `name_version.ipk` convention is gone). A single-feed listing with an
+# underscore matcher finds nothing on 25.x: wireguard-tools lives in base/,
+# luci-app-sqm in luci/, sqm-scripts in packages/ (bench-verified 2026-10-31, #607 caveat).
+PREBAKE_FEEDS = ("base", "luci", "packages", "routing")
+# A feed that is being republished answers the listing and then refuses the
+# file for a moment (curl rc 22): the nightly went red on that and was green
+# on a rerun fifteen hours later (#956).
+PREBAKE_ATTEMPTS = 3
+PREBAKE_RETRY_WAIT = 3
 
 
 def pytest_collection_modifyitems(config, items):
@@ -232,7 +385,7 @@ INSTALL
         # Pre-bake: inject .apk files into image — QEMU guest can't reach apk repos
         sudo mkdir -p /mnt/owrt/tmp/prebake
         for pkg in {" ".join(PREBAKE_PACKAGES)}; do
-            apk_file=$(ls /tmp/conwrt-prebake/$pkg*.apk 2>/dev/null | head -1)
+            apk_file=$(ls {PREBAKE_DIR}/$pkg*.apk 2>/dev/null | head -1)
             if [ -n "$apk_file" ]; then
                 sudo cp "$apk_file" /mnt/owrt/tmp/prebake/
             fi
@@ -261,76 +414,145 @@ PREBAKE
     stamp.touch()
 
 
+class PrebakeFetchError(Exception):
+    """A package that a feed lists could not be fetched whole."""
+
+    def __init__(self, name: str, rc: int | None, size: int) -> None:
+        super().__init__(name)
+        self.name = name
+        self.rc = rc
+        self.size = size
+
+
+def _prebake_name(pkg: str, available: Iterable[str]) -> str | None:
+    """The apk the feeds give `pkg`: the exact package (`pkg-<digit>...`,
+    iperf3 and not iperf3-ssl — both start with `iperf3-`), else anything
+    that carries its name; None when nothing does."""
+    names = list(available)
+    exact = [
+        n for n in names if n.startswith(pkg + "-") and len(n) > len(pkg) + 1 and n[len(pkg) + 1].isdigit()
+    ]
+    candidates = exact or [n for n in names if n.startswith(pkg + "-")]
+    return sorted(candidates)[0] if candidates else None
+
+
+def _prebake_listing(feed: str) -> tuple[dict[str, str], str]:
+    """The feed's {apk filename: URL} and ''; or {} and the reason it could not be read."""
+    try:
+        listing = subprocess.run(["curl", "-sfL", feed + "/"], capture_output=True, text=True, timeout=60)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {}, type(exc).__name__
+    if listing.returncode != 0:
+        return {}, listing.stderr.strip()[:80]
+    found: dict[str, str] = {}
+    for name in re.findall(r'href="([^"]+\.apk)"', listing.stdout):
+        found.setdefault(name, feed + "/" + name)
+    return found, ""
+
+
+def _prebake_feeds(feed_urls: list[str], tries: int = PREBAKE_ATTEMPTS) -> dict[str, dict[str, str]]:
+    """{feed URL: {apk filename: URL}}; a feed that refuses is read again,
+    up to *tries* times, and is absent when it never answers."""
+    feeds: dict[str, dict[str, str]] = {}
+    for feed in feed_urls:
+        why = ""
+        for attempt in range(1, tries + 1):
+            found, why = _prebake_listing(feed)
+            if found:
+                feeds[feed] = found
+                break
+            if attempt < tries:
+                time.sleep(PREBAKE_RETRY_WAIT)
+        if feed not in feeds:
+            print(f"  Warning: could not fetch feed listing {feed} "
+                  f"({PREBAKE_ATTEMPTS} tries): {why}", flush=True)
+    return feeds
+
+
+def _prebake_fetch(
+    pkg: str, feeds: dict[str, dict[str, str]], feed_urls: list[str], prebake_dir: Path,
+) -> str | None:
+    """Fetch `pkg`'s apk into *prebake_dir* and name it; None when no feed has it.
+
+    Each later try reads the feeds again, so a file that a publish replaced
+    while the feed refused is followed to its new name. PrebakeFetchError when
+    a package the feeds listed could not be fetched whole in PREBAKE_ATTEMPTS
+    tries."""
+    rc: int | None = None
+    size = 0
+    refused = None
+    for attempt in range(1, PREBAKE_ATTEMPTS + 1):
+        if attempt > 1:
+            time.sleep(PREBAKE_RETRY_WAIT)
+            feeds = _prebake_feeds(feed_urls, tries=1)
+        available = {name: url for apks in feeds.values() for name, url in apks.items()}
+        match = _prebake_name(pkg, available)
+        if match is None:
+            if refused is None:
+                return None
+            continue
+        refused = match
+        out = prebake_dir / match
+        try:
+            download = subprocess.run(
+                ["curl", "-sfL", "-o", str(out), available[match]],
+                capture_output=True, timeout=120,
+            )
+            rc = download.returncode
+        except (subprocess.TimeoutExpired, OSError):
+            rc = -1
+        size = out.stat().st_size if out.exists() else 0
+        if rc == 0 and size > 0:
+            return match
+        out.unlink(missing_ok=True)
+        print(f"  {match}: refused (rc={rc}, size={size or 'absent'}) — "
+              f"try {attempt} of {PREBAKE_ATTEMPTS}", flush=True)
+    if refused is None:
+        return None
+    raise PrebakeFetchError(refused, rc, size)
+
+
 def _download_prebake_packages() -> None:
-    prebake_dir = Path("/tmp/conwrt-prebake")
+    prebake_dir = PREBAKE_DIR
     prebake_dir.mkdir(parents=True, exist_ok=True)
-    if any(prebake_dir.glob("*.apk")):
+
+    def have(pkg: str) -> bool:
+        return _prebake_name(pkg, [p.name for p in prebake_dir.glob("*.apk")]) is not None
+
+    if all(have(pkg) for pkg in PREBAKE_PACKAGES):
         return
     print("Downloading pre-bake packages...", flush=True)
-    import re
 
-    # apk feeds split packages across subfeeds (base/luci/packages/...),
-    # and apk file names are `name-version.arch.apk` (DASH before the
-    # version — the opkg `name_version.ipk` convention is gone). A
-    # single-feed listing with an underscore matcher finds nothing on
-    # 25.x: wireguard-tools lives in base/, luci-app-sqm in luci/,
-    # sqm-scripts in packages/ (bench-verified 2026-10-31, #607 caveat).
-    feed_urls = [PACKAGES_URL.rsplit("/", 1)[0] + "/" + feed for feed in ("base", "luci", "packages", "routing")]
-    available: dict[str, str] = {}  # apk filename -> full URL
-    feeds_reachable = 0
-    for feed in feed_urls:
-        listing = subprocess.run(
-            ["curl", "-sfL", feed + "/"],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        if listing.returncode != 0:
-            print(f"  Warning: could not fetch feed listing {feed}: {listing.stderr.strip()[:80]}")
-            continue
-        feeds_reachable += 1
-        for name in re.findall(r'href="([^"]+\.apk)"', listing.stdout):
-            available.setdefault(name, feed + "/" + name)
+    feed_urls = [PACKAGES_URL.rsplit("/", 1)[0] + "/" + feed for feed in PREBAKE_FEEDS]
+    feeds = _prebake_feeds(feed_urls)
     # Prebake gate (conwrt#374 item 3b — the "quiet skip" class): with NO
     # feed listing reachable the image would bake with zero packages and
     # the suite would proceed to red later for unrelated reasons. Fail
     # HERE, naming the actual problem.
-    if feeds_reachable == 0:
-        import pytest
+    if not feeds:
         pytest.fail(
             f"prebake: no package feed reachable ({', '.join(feed_urls)}) — "
             f"cannot pre-bake {PREBAKE_PACKAGES}; fix network/feed config "
             f"before preparing the image"
         )
     for pkg in PREBAKE_PACKAGES:
-        # Prefer the exact package: `pkg-<digit>...` (iperf3, not
-        # iperf3-ssl — both start with "iperf3-").
-        candidates = [
-            n for n in available if n.startswith(pkg + "-") and len(n) > len(pkg) + 1 and n[len(pkg) + 1].isdigit()
-        ]
-        if not candidates:
-            candidates = [n for n in available if n.startswith(pkg + "-")]
-        if not candidates:
-            print(f"  Warning: {pkg} not found in any prebake feed")
+        if have(pkg):
             continue
-        match = sorted(candidates)[0]
-        # Prebake gate (conwrt#374 item 3b): an ignored download failure
-        # left a missing or truncated apk that baked into the image (or
-        # silently skipped) — the suite then reds for unrelated reasons.
-        download = subprocess.run(
-            ["curl", "-sfL", "-o", str(prebake_dir / match),
-             available[match]],
-            capture_output=True, timeout=120,
-        )
-        out = prebake_dir / match
-        if download.returncode != 0 or not out.exists() or out.stat().st_size == 0:
-            import pytest
+        try:
+            match = _prebake_fetch(pkg, feeds, feed_urls, prebake_dir)
+        except PrebakeFetchError as exc:
+            # Prebake gate (conwrt#374 item 3b): an ignored download failure
+            # left a missing or truncated apk that baked into the image (or
+            # silently skipped) — the suite then reds for unrelated reasons.
             pytest.fail(
-                f"prebake: download failed for {match} "
-                f"(rc={download.returncode}, "
-                f"size={out.stat().st_size if out.exists() else 'absent'}) — "
+                f"prebake: download failed for {exc.name} "
+                f"(rc={exc.rc}, size={exc.size if exc.size else 'absent'}) — "
                 f"refusing to bake an incomplete image"
             )
+        if match is None:
+            print(f"  Warning: {pkg} not found in any prebake feed")
+            continue
+        print(f"  {match}", flush=True)
     print(f"  Pre-baked {len(list(prebake_dir.glob('*.apk')))} packages",
           flush=True)
 
@@ -368,26 +590,17 @@ def openwrt_vm():
         # derived state so nothing derived from the dirty image survives.
         for stale in (
             VM_IMAGE,
-            VM_IMAGE.with_suffix(".img.gz"),
             VM_IMAGE.with_name(VM_IMAGE.name + f".prepped-{OPENWRT_VERSION}"),
             VM_BASE,
             DIGEST_SIDECAR,
         ):
             stale.unlink(missing_ok=True)
-        print("Downloading OpenWrt x86_64 image...", flush=True)
-        VM_IMAGE.parent.mkdir(parents=True, exist_ok=True)
-        gz_path = VM_IMAGE.with_suffix(".img.gz")
-        r = subprocess.run(
-            ["curl", "-fL", "--retry", "3", "--retry-delay", "2", "-o", str(gz_path), IMAGE_URL],
-            capture_output=True,
-            text=True,
-        )
-        if r.returncode != 0:
-            pytest.fail(f"curl download failed: {r.stderr}")
+        gz_path = _download_and_verify_archive()
         # gunzip exit 2 = warning (e.g. "trailing garbage ignored"), not a real failure
         r = subprocess.run(["gunzip", "-f", str(gz_path)], capture_output=True, text=True)
         if r.returncode not in (0, 2) or not VM_IMAGE.exists():
             pytest.fail(f"gunzip failed (exit {r.returncode}): {r.stderr}")
+        ARCHIVE_DIGEST_SIDECAR.unlink(missing_ok=True)
         print(f"OpenWrt image ready: {VM_IMAGE} ({VM_IMAGE.stat().st_size} bytes)", flush=True)
         _download_prebake_packages()
         _prepare_image(VM_IMAGE)

@@ -16,6 +16,10 @@
 //! - `conwrt maas flash …` / `conwrt maas vm …` — MAAS portable-lab
 //!   operations (#169): the verify→write→verify→inject disk pipeline and
 //!   the VM lifecycle (create/list/describe/destroy) over a region API.
+//! - `conwrt profile render|check|apply --profile FILE --model-id ID` — a
+//!   declared-state file (`profile.v1`, ADR-0006) against one device:
+//!   rendered offline, read back as a delta, or applied and read again
+//!   (exit 0 only when the second read shows no drift).
 
 use clap::{Parser, Subcommand, ValueEnum};
 use conwrt_core::mock::{MockProber, NamedScenario};
@@ -32,10 +36,19 @@ use conwrt_core::plan::{
 };
 use conwrt_core::ssh::{HostKeyView, TrustMode, TrustStore};
 use conwrt_core::{DeviceState, Profile, confirm, diagnose, plan_profile};
-use conwrt_local_std::fingerprint::fingerprint;
+use conwrt_local_std::fingerprint::{board_matches, board_name_or_device, fingerprint};
 
+use desired::ProfileAction;
+
+mod analyze;
+mod desired;
+mod hdr2;
+#[cfg(target_os = "linux")]
+mod recovery_flash;
 mod watch;
 mod zycast;
+mod zycast_framework;
+mod zytrx;
 use conwrt_local_std::ssh::{SshOptions, SshTarget, connect, resolve_auth};
 use conwrt_local_std::trust::FileTrustStore;
 use core::net::IpAddr;
@@ -190,6 +203,19 @@ enum Command {
         #[arg(long, default_value = "/tmp/conwrt-flash-rescue.transcript")]
         transcript: String,
     },
+    /// D-Link tinytcp recovery flash over kernel sockets: sha256 and
+    /// envelope gates, 512-byte chunks each waited for, then the
+    /// connection that starts the write. One upload per recovery
+    /// session. Today: dlink-covr-c1200-a1 (models that declare
+    /// `paced_upload`). The upload path is proven on hardware with the
+    /// raw-socket uploader; this kernel-socket port is proven against a
+    /// loopback stand-in of the GPL server, its first hardware run is
+    /// pending — rehearse with --dry-run first.
+    #[cfg(target_os = "linux")]
+    RecoveryFlash {
+        #[command(flatten)]
+        recovery_flash: recovery_flash::RecoveryFlashArgs,
+    },
     /// Event-driven serial supervisor: watch the console for a boot
     /// signature and fire a staged recovery recipe the instant it
     /// matches — in-process, no subprocess latency (the bootdelay
@@ -304,6 +330,25 @@ enum Command {
         #[command(subcommand)]
         command: CacheCommand,
     },
+    /// Prepare an AP391x CFG1 block for the two-stage no-serial flash.
+    /// DRY-RUN by default. Field-validated on ap3915i-3893 (2026-11-18..23).
+    FlashAp391x {
+        /// Path to the stock CFG1 block backup (64 KiB, from the device).
+        #[arg(long)]
+        cfg1_backup: PathBuf,
+        /// TFTP server IP (serverip env var).
+        #[arg(long)]
+        tftp_server: String,
+        /// Temporary IP for the AP during TFTP boot (ipaddr env var).
+        #[arg(long)]
+        ap_ip: String,
+        /// Stage 1 (flash from stock) or final (OpenWrt permanent).
+        #[arg(long, default_value = "final")]
+        stage: String,
+        /// Write the prepared block to this file.
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Derive deterministic per-device fleet identity (replaces
     /// `scripts/fleet_secrets.py`): hostname, SSID, and root/wifi
     /// passwords for BOTH derivation versions — v1 (frozen, byte-
@@ -338,7 +383,9 @@ enum Command {
         /// Model id from `conwrt models`.
         #[arg(long)]
         model_id: String,
-        /// Full X.Y.Z release; defaults to the model's `openwrt.release`.
+        /// Full X.Y.Z release; defaults to the model's `openwrt.release`,
+        /// then the repo default (25.12.6). A 24.10.x release is
+        /// deprecated: it still downloads, with a warning.
         #[arg(long)]
         release: Option<String>,
         /// Image flavour (e.g. squashfs-factory.bin); defaults to the
@@ -401,39 +448,44 @@ enum Command {
         #[arg(long, default_value = "models")]
         dir: PathBuf,
     },
-    /// ZyXEL Multiboot multicast flash sender (Rust port of cmd/zycast;
-    /// framing golden-pinned to the Go reference). Bounded loops by
-    /// design — the bootloader listens on EVERY boot, so never leave a
-    /// sender running.
+    /// ZyXEL Multiboot multicast flash tooling. Supports both the
+    /// multi-platform profile framework subcommands (`profiles`, `validate`,
+    /// `send`, `simulate`, `observe`) and the legacy single-image flat
+    /// flags (`conwrt zycast <image> -i <iface> --confirm-specimen`).
+    #[command(args_conflicts_with_subcommands = true)]
     Zycast {
-        /// Firmware image to multicast.
-        image: PathBuf,
-        /// Egress interface (SO_BINDTODEVICE).
+        /// Framework subcommand (`profiles`, `validate`, `send`, `simulate`, `observe`).
+        #[command(subcommand)]
+        command: Option<zycast_framework::ZycastCommand>,
+        /// Firmware image to multicast (legacy flat mode).
+        image: Option<PathBuf>,
+        /// Egress interface (SO_BINDTODEVICE, legacy flat mode).
         #[arg(long, short = 'i')]
-        interface: String,
-        /// Image type: bootbase|rom|ras|romd|backup.
+        interface: Option<String>,
+        /// Image type: bootbase|rom|ras|romd|backup (legacy flat mode).
         #[arg(long, short = 't', default_value = "ras")]
         image_type: String,
-        /// Send loops before stopping.
+        /// Send loops before stopping (legacy flat mode).
         #[arg(long, default_value_t = conwrt_zycast::DEFAULT_LOOPS)]
         loops: u32,
-        /// Inter-packet delay in milliseconds.
+        /// Inter-packet delay in milliseconds (legacy flat mode).
         #[arg(long, default_value_t = conwrt_zycast::DEFAULT_DELAY_MS)]
         delay_ms: u64,
-        /// Multicast group.
+        /// Multicast group (legacy flat mode).
         #[arg(long, short = 'g', default_value = conwrt_zycast::DEFAULT_GROUP)]
         group: String,
-        /// Multicast port.
+        /// Multicast port (legacy flat mode).
         #[arg(long, short = 'p', default_value_t = conwrt_zycast::DEFAULT_PORT)]
         port: u16,
         /// Attest that the target specimen is verified (MAC/serial gate)
-        /// and sibling units are isolated. Required: the multicast hits
-        /// every ZyXEL bootloader in its listen window on the segment.
+        /// and sibling units are isolated. Required in legacy flat mode.
         #[arg(long)]
         confirm_specimen: bool,
+        /// Run every payload gate (magic/model/pacing/mutex) and exit
+        /// 0 without sending — the pre-flight dogfood mode (#847).
+        #[arg(long)]
+        validate: bool,
         /// Expected RAS model-ID field (hex, e.g. 7101 for NR7101).
-        /// Refuses before multicast what the bootloader's flash-commit
-        /// gate would refuse after receiving ("Wrong Model ID!!").
         #[arg(long)]
         expect_model: Option<String>,
         /// Attest that a non-RAS payload is deliberate (raw research
@@ -441,6 +493,24 @@ enum Command {
         /// RAS magic.
         #[arg(long)]
         allow_raw: bool,
+    },
+    /// Zyxel `HDR0` (zytrx) firmware image header tooling (`build`, `info`).
+    Zytrx {
+        /// `zytrx` subcommand.
+        #[command(subcommand)]
+        command: zytrx::ZytrxCommand,
+    },
+    /// Zyxel `HDR2` (EcoNet generation) firmware image tooling (`check`, `build`).
+    Hdr2 {
+        /// `hdr2` subcommand.
+        #[command(subcommand)]
+        command: hdr2::Hdr2Command,
+    },
+    /// Automated firmware/bootloader binary analysis (`image`, `bootloader`).
+    Analyze {
+        /// `analyze` subcommand.
+        #[command(subcommand)]
+        command: analyze::AnalyzeCommand,
     },
     /// Dark-watch: watch a dark/flapping target over time and classify WHY
     /// it is dark (boot loop with cycle period / hung after boot / silent /
@@ -523,6 +593,15 @@ enum Command {
         /// CONWRT_SSH_PASSWORD as fallback).
         #[arg(long)]
         password: Option<String>,
+    },
+    /// A declared-state file (`profile.v1`, ADR-0006) against one device:
+    /// `render` it offline, `check` the device against it, or `apply` it.
+    /// `apply` sends nothing without --execute, and exits 0 only when a
+    /// second read of the device shows no drift. Host keys are strict
+    /// here: pin one (--trust-host-key) or have it stored.
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
     },
     Plan {
         #[command(flatten)]
@@ -1552,9 +1631,18 @@ fn main() -> ExitCode {
             }
         }
         Command::Models { dir } => cmd_models_validate(&dir),
+        #[cfg(target_os = "linux")]
+        Command::RecoveryFlash { recovery_flash } => recovery_flash::run(recovery_flash),
         Command::Agent { command } => cmd_agent(command),
         Command::Maas { command } => cmd_maas(command),
         Command::Cache { command } => cmd_cache(command),
+        Command::FlashAp391x {
+            cfg1_backup,
+            tftp_server,
+            ap_ip,
+            stage,
+            output,
+        } => flash_ap391x(&cfg1_backup, &tftp_server, &ap_ip, &stage, output),
         Command::FleetDerive {
             mac,
             salt,
@@ -1624,6 +1712,16 @@ fn main() -> ExitCode {
         } => cmd_diagnose(ip, interface, http_port, ssh_port, key, &dir),
         Command::Probe { ip, scenario, dir } => cmd_probe(ip, scenario, &dir),
         Command::Zycast {
+            command: Some(cmd), ..
+        } => match zycast_framework::run(cmd) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("conwrt: error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        Command::Zycast {
+            command: None,
             image,
             interface,
             image_type,
@@ -1633,19 +1731,54 @@ fn main() -> ExitCode {
             port,
             confirm_specimen,
             allow_raw,
+            validate,
             expect_model,
-        } => zycast::run(zycast::ZycastArgs {
-            image,
-            interface,
-            image_type,
-            loops,
-            delay_ms,
-            group,
-            port,
-            confirm_specimen,
-            allow_raw,
-            expect_model,
-        }),
+        } => {
+            let Some(image) = image else {
+                eprintln!(
+                    "zycast: provide a subcommand (`profiles`, `validate`, `send`, `simulate`, `observe`) or `<IMAGE> -i <INTERFACE>`"
+                );
+                return ExitCode::from(2);
+            };
+            let Some(interface) = interface else {
+                eprintln!("zycast: missing required `--interface` / `-i` for flat send mode");
+                return ExitCode::from(2);
+            };
+            zycast::run(zycast::ZycastArgs {
+                image,
+                interface,
+                image_type,
+                loops,
+                delay_ms,
+                group,
+                port,
+                confirm_specimen,
+                allow_raw,
+                validate,
+                expect_model,
+            })
+        }
+        Command::Zytrx { command } => match zytrx::run(command) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("conwrt: error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        Command::Hdr2 { command } => match hdr2::run(command) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("conwrt: error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        Command::Analyze { command } => match analyze::run(command) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("conwrt: error: {e}");
+                ExitCode::from(1)
+            }
+        },
         Command::DarkWatch {
             ip,
             interface,
@@ -1702,6 +1835,24 @@ fn main() -> ExitCode {
             scenario,
             dir,
         } => cmd_plan(profile_args, &model_id, ip, scenario, &dir),
+        Command::Profile { action } => {
+            let (action, target, execute) = action.split();
+            desired::cmd_profile(desired::ProfileFileArgs {
+                action,
+                execute,
+                file: target.profile,
+                model_id: target.model_id,
+                ip: target.ip,
+                port: target.port,
+                user: target.user,
+                key: target.key,
+                password: target.password,
+                trust_host_key: target.trust_host_key,
+                learn_host_key: target.learn_host_key,
+                relearn_host_key: target.relearn_host_key,
+                dir: target.dir,
+            })
+        }
     }
 }
 fn load_registry(dir: &Path) -> (conwrt_types::registry::ModelRegistry, PathBuf) {
@@ -2034,7 +2185,7 @@ fn cmd_fingerprint(
     );
     ExitCode::SUCCESS
 }
-fn store_forget(addr: &str) {
+pub(crate) fn store_forget(addr: &str) {
     use conwrt_core::ssh::TrustStore;
     // The relearn hatch is operator-visible by contract — a failed
     // forget must be visible too, not a silent no-op (Codex P1 on #207).
@@ -3442,7 +3593,9 @@ struct SourceImageArgs<'a> {
 
 fn cmd_source_image(args: &SourceImageArgs<'_>, dir: &Path) -> ExitCode {
     use conwrt_image::downloads::{FetchOptions, ReqwestDownloadsClient, fetch_image};
-    use conwrt_image::vanilla::{ReleaseOverrides, SuffixOverrides, VanillaModel};
+    use conwrt_image::vanilla::{
+        ReleaseOverrides, SuffixOverrides, VanillaModel, deprecation_warning, resolve_release,
+    };
 
     let (registry, _) = load_registry(dir);
     let Some(model) = registry.models().iter().find(|m| m.id == args.model_id) else {
@@ -3496,6 +3649,19 @@ fn cmd_source_image(args: &SourceImageArgs<'_>, dir: &Path) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Resolve up front so a deprecated 24.10.x release is announced BEFORE
+    // anything is fetched — same inputs as `fetch_image`, same answer.
+    // image_source.py logs the identical line from `fetch_image`.
+    let release = match resolve_release(&vanilla_model, &options.release) {
+        Ok(release) => release,
+        Err(e) => {
+            eprintln!("source-image failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(warning) = deprecation_warning(&release) {
+        eprintln!("WARNING: {warning}");
+    }
     match runtime.block_on(fetch_image(
         &client,
         args.images_root,
@@ -3764,7 +3930,7 @@ fn cmd_agent(command: AgentCommand) -> ExitCode {
 /// After a successful connection, persist a first-use host key so the
 /// trust ladder's changed-key refusal protects *later* invocations
 /// (TOFU with a throwaway store accepts any spoofed endpoint once).
-fn persist_new_host_key(
+pub(crate) fn persist_new_host_key(
     kh_path: &Path,
     addr: &str,
     key: &HostKeyView,
@@ -3788,31 +3954,155 @@ fn persist_new_host_key(
     );
 }
 
-/// The modeled board name: `/tmp/sysinfo/board_name` reports the
-/// `openwrt.board_name` value (e.g. `AAOB`), NOT the image/DTS `device`
-/// id — older models without a modeled board name fall back to `device`.
-fn board_name_or_device(model: &conwrt_types::DeviceModel) -> &str {
-    model
-        .openwrt
-        .board_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|b| !b.is_empty())
-        .unwrap_or(&model.openwrt.device)
-}
+// ---------------------------------------------------------------------------
+// flash-ap391x: the two-stage no-serial CFG1 preparation (P1 Rust driver)
+// ---------------------------------------------------------------------------
 
-/// Live board_name acceptance: the modeled `board_name` when present,
-/// with the DTS `device` id accepted as an alias (some builds report
-/// the DTS name where board.json uses a short board id).
-fn board_matches(model: &conwrt_types::DeviceModel, board: &str) -> bool {
-    let modeled = board_name_or_device(model);
-    board == modeled
-        || board == model.openwrt.device
-        || model
-            .openwrt
-            .board_names
-            .as_deref()
-            .is_some_and(|names| names.iter().any(|name| name == board))
+/// Prepare an AP391x CFG1 block for the `extreme-rdwr-tftp-initramfs`
+/// flash method. Parses the stock backup, applies the species recipe
+/// (stage-1: `run boot_net` only; final: `run boot_openwrt; run boot_net`
+/// with the 0x83600000 load address — the Sept-2026 constraint was this
+/// address, not kernel version), and writes the new block.
+fn flash_ap391x(
+    cfg1_backup: &Path,
+    tftp_server: &str,
+    ap_ip: &str,
+    stage: &str,
+    output: Option<PathBuf>,
+) -> ExitCode {
+    const CRC_OFFSET: usize = 5; // AP391x: 4-byte CRC + 1-byte active flag
+
+    // 1. Read and parse the stock block
+    let data = match std::fs::read(cfg1_backup) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("conwrt: cannot read {cfg1_backup:?}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if data.len() != 65536 {
+        eprintln!(
+            "conwrt: CFG1 block must be exactly 65536 bytes (got {})",
+            data.len()
+        );
+        return ExitCode::from(2);
+    }
+    let mut env = match conwrt_core::uboot_env::UbootEnvBlock::from_bytes(&data, CRC_OFFSET) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("conwrt: cannot parse CFG1 block: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if !env.validate_crc() {
+        eprintln!(
+            "conwrt: WARNING: stock CFG1 CRC does not validate — the backup may be corrupt. Proceeding anyway (the new block gets a fresh CRC)."
+        );
+    }
+
+    let before: std::collections::BTreeMap<String, String> = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+
+    // 2. Apply the species recipe
+    env.set("WATCHDOG_COUNT", "0");
+    env.set("WATCHDOG_LIMIT", "0");
+    env.set("MOSTRECENTKERNEL", "0");
+    env.set("serverip", tftp_server);
+    env.set("ipaddr", ap_ip);
+
+    match stage {
+        "stage1" => {
+            // Stage 1: force TFTP boot (flash the initramfs from stock)
+            env.set("bootcmd", "run boot_net");
+            // boot_openwrt stays for the final transition
+            env.set(
+                "boot_openwrt",
+                "sf probe; sf read 0x83600000 0x280000 0xc00000; bootm 0x83600000",
+            );
+        }
+        "final" => {
+            // Final: flash first, TFTP fallback tail (semicolon, never ||)
+            env.set("bootcmd", "run boot_openwrt; run boot_net");
+            env.set(
+                "boot_openwrt",
+                "sf probe; sf read 0x83600000 0x280000 0xc00000; bootm 0x83600000",
+            );
+        }
+        _ => {
+            eprintln!("conwrt: --stage must be 'stage1' or 'final' (got {stage:?})");
+            return ExitCode::from(2);
+        }
+    }
+
+    // Strip ubi.mtd=0 from bootargs (causes kernel UBI attach failure)
+    if let Some(ba) = env.get("bootargs") {
+        let scrubbed: String = ba
+            .replace("ubi.mtd=0", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        env.set("bootargs", &scrubbed);
+    }
+
+    // 3. Serialize and verify
+    let new_block = env.to_bytes();
+    let reparsed = match conwrt_core::uboot_env::UbootEnvBlock::from_bytes(&new_block, CRC_OFFSET) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("conwrt: internal error — reparse failed: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    if !reparsed.validate_crc() {
+        eprintln!("conwrt: internal error — new block CRC does not validate");
+        return ExitCode::from(2);
+    }
+
+    // 4. Print the diff
+    let after: std::collections::BTreeMap<String, String> = reparsed
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let changed: Vec<&String> = before
+        .keys()
+        .chain(after.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter(|k| before.get(*k) != after.get(*k))
+        .collect();
+    println!(
+        "conwrt: CFG1 prepared ({stage} stage, {} keys changed)",
+        changed.len()
+    );
+    for k in &changed {
+        println!(
+            "  {k}:\n    old: {}\n    new: {}",
+            before.get(*k).map_or("<unset>", |v| v.as_str()),
+            after.get(*k).map_or("<unset>", |v| v.as_str()),
+        );
+    }
+
+    // 5. Write output
+    match output {
+        Some(path) => {
+            if let Err(e) = std::fs::write(&path, &new_block) {
+                eprintln!("conwrt: cannot write {path:?}: {e}");
+                return ExitCode::from(2);
+            }
+            println!("conwrt: wrote {} bytes to {path:?}", new_block.len());
+            println!("conwrt: next steps on the device:");
+            println!("  scp -O {path:?} root@<device>:/tmp/cfg1.bin");
+            println!("  flashcp /tmp/cfg1.bin /dev/mtd1   # CFG1 only; CFG2 stays pristine");
+        }
+        None => {
+            println!("conwrt: dry-run (no --output given). The prepared block is valid.");
+            println!("conwrt: next steps:");
+            println!("  conwrt flash-ap391x --output /tmp/cfg1-prepared.bin ... (to write)");
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]

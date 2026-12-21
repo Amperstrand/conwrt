@@ -243,7 +243,8 @@ class TestStage2FlashSuccess(TestCase):
     @patch("conwrt.handlers_edgeos.ts", return_value=4000.0)
     @patch("conwrt.handlers_edgeos.ssh_cmd", return_value=["ssh", "flash"])
     @patch("conwrt.handlers_edgeos.subprocess.run", return_value=_mock_run(stdout="Flash complete. Rebooting into permanent OpenWrt...", stderr="", returncode=0))
-    def test_flash_success_goes_to_openwrt_booting(self, mock_run, mock_ssh, mock_ts):
+    @patch("conwrt.handlers_edgeos._note_boot_id_before_flash")
+    def test_flash_success_goes_to_openwrt_booting(self, mock_note, mock_run, mock_ssh, mock_ts):
         ctx = _make_ctx(state=State.EDGEOS_STAGE2_FLASHING)
         eq = queue.Queue()
         _handle_edgeos_stage2_flashing(ctx, eq)
@@ -255,7 +256,8 @@ class TestStage2FlashConnectionClosed(TestCase):
     @patch("conwrt.handlers_edgeos.ts", return_value=4000.0)
     @patch("conwrt.handlers_edgeos.ssh_cmd", return_value=["ssh", "flash"])
     @patch("conwrt.handlers_edgeos.subprocess.run", return_value=_mock_run(stdout="", stderr="", returncode=1))
-    def test_flash_connection_closed_goes_to_openwrt_booting(self, mock_run, mock_ssh, mock_ts):
+    @patch("conwrt.handlers_edgeos._note_boot_id_before_flash")
+    def test_flash_connection_closed_goes_to_openwrt_booting(self, mock_note, mock_run, mock_ssh, mock_ts):
         ctx = _make_ctx(state=State.EDGEOS_STAGE2_FLASHING)
         eq = queue.Queue()
         _handle_edgeos_stage2_flashing(ctx, eq)
@@ -266,8 +268,41 @@ class TestStage2FlashTimeout(TestCase):
     @patch("conwrt.handlers_edgeos.ts", return_value=4000.0)
     @patch("conwrt.handlers_edgeos.ssh_cmd", return_value=["ssh", "flash"])
     @patch("conwrt.handlers_edgeos.subprocess.run", side_effect=subprocess.TimeoutExpired("ssh", 120))
-    def test_flash_timeout_still_goes_to_openwrt_booting(self, mock_run, mock_ssh, mock_ts):
+    @patch("conwrt.handlers_edgeos._note_boot_id_before_flash")
+    def test_flash_timeout_still_goes_to_openwrt_booting(self, mock_note, mock_run, mock_ssh, mock_ts):
         ctx = _make_ctx(state=State.EDGEOS_STAGE2_FLASHING)
         eq = queue.Queue()
         _handle_edgeos_stage2_flashing(ctx, eq)
+        self.assertEqual(ctx.state, State.OPENWRT_BOOTING)
+
+
+class TestStage2FlashNotesTheBootFirst(TestCase):
+    @patch("conwrt.handlers_edgeos.ts", return_value=4000.0)
+    @patch("conwrt.handlers_edgeos.ssh_cmd", return_value=["ssh", "flash"])
+    @patch("conwrt.handlers_edgeos.subprocess.run", return_value=_mock_run(stdout="Flash complete", returncode=0))
+    @patch("flash.context._read_boot_id", return_value="boot-a")
+    def test_the_boot_is_noted_before_the_flash_command(self, mock_read, mock_run, mock_ssh, mock_ts):
+        """The flash reboots the unit that is answering now (#1080): its boot is recorded first."""
+        order = MagicMock()
+        order.attach_mock(mock_read, "read_boot_id")
+        order.attach_mock(mock_run, "run")
+        ctx = _make_ctx(state=State.EDGEOS_STAGE2_FLASHING, openwrt_ip="10.0.0.5")
+        eq = queue.Queue()
+        _handle_edgeos_stage2_flashing(ctx, eq)
+        self.assertEqual([c[0] for c in order.mock_calls], ["read_boot_id", "run"])
+        mock_read.assert_called_once_with("10.0.0.5")
+        self.assertEqual(ctx.pre_flash_boot_id, "boot-a")
+        self.assertTrue(ctx.flash_from_running_boot)
+        self.assertEqual(ctx.state, State.OPENWRT_BOOTING)
+
+    @patch("conwrt.handlers_edgeos.ts", return_value=4000.0)
+    @patch("conwrt.handlers_edgeos.ssh_cmd", return_value=["ssh", "flash"])
+    @patch("conwrt.handlers_edgeos.subprocess.run", side_effect=subprocess.TimeoutExpired("ssh", 120))
+    @patch("flash.context._read_boot_id", return_value="")
+    def test_an_unreadable_boot_id_still_marks_the_flash(self, mock_read, mock_run, mock_ssh, mock_ts):
+        ctx = _make_ctx(state=State.EDGEOS_STAGE2_FLASHING)
+        eq = queue.Queue()
+        _handle_edgeos_stage2_flashing(ctx, eq)
+        self.assertEqual(ctx.pre_flash_boot_id, "")
+        self.assertTrue(ctx.flash_from_running_boot)
         self.assertEqual(ctx.state, State.OPENWRT_BOOTING)

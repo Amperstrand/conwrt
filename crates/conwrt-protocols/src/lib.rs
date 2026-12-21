@@ -13,11 +13,22 @@
 pub mod serial_io;
 pub mod xmodem_transfer;
 pub mod zycast;
+/// Generic `no_std` receiver state machine for profile-driven zycast
+/// simulation (rollback, multi-file segmentation, chunk discipline).
+pub mod zycast_fsm;
 /// RE-derived receive state machine + model-ID field reader. Host-side
 /// validation infrastructure (tests, the fake-Z-Loader simulator, sender
 /// preflights) — allocation-using, so gated to std builds; the no_std
 /// core keeps the encode/checksum half firmware needs.
 #[cfg(feature = "std")]
 pub mod zycast_receiver;
+/// Generic `no_std` multi-file zycast packet wire framing (flags, country
+/// code, multi-image bitmaps) used by the multi-platform zycast framework.
+pub mod zycast_wire;
+/// `HDR2` firmware image header (EcoNet generation): parser, the receivers'
+/// gates and a template builder (`no_std`).
+pub mod zyhdr2;
+/// `HDR0` (zytrx) firmware image header parser and builder (`no_std`).
+pub mod zytrx;
 
 pub use xmodem_transfer::{BlockLength, XmodemError, send_firmware};

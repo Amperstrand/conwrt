@@ -1,0 +1,131 @@
+# Declared-state profiles (`profile.v1`)
+
+A `profile.v1` file says what a router should *be* — packages, UCI
+sections and options, services — and `conwrt profile` reconciles one
+device with it: read the device, print the difference, apply only that,
+prove it by reading again (ADR-0006).
+
+Beyond the single-radio `examples/profile.v1/dumb-ap.toml`, two composed
+examples build a **WDS repeater pair** (a backhaul link on a dedicated
+radio, the house SSIDs rebroadcast, an isolated lan1 mgmt door):
+`examples/profile.v1/wds-repeater.toml` +
+`examples/profile.v1/wds-backhaul-ap.toml`, with the pairing discipline
+and the hardware findings in `docs/REPEATER-BACKHAUL.md`.
+
+```
+conwrt profile render --profile ap.toml --model-id <id>            # offline: the plan
+conwrt profile check  --profile ap.toml --model-id <id> --ip <ip>  # the difference
+conwrt profile apply  --profile ap.toml --model-id <id> --ip <ip>  # dry run
+conwrt profile apply  --profile ap.toml --model-id <id> --ip <ip> --execute
+```
+
+`--dir` names the model registry (default `models`). Auth is `--key` or
+`--password` (or `CONWRT_SSH_KEY` / `CONWRT_SSH_PASSWORD`). Host keys
+are **strict**: pass the device's key with `--trust-host-key
+SHA256:…` (the line `conwrt fingerprint` prints) or have it stored
+(`~/.config/conwrt/known_hosts`, `$CONWRT_KNOWN_HOSTS` overrides).
+`--learn-host-key` accepts a key on first use and stores it — an opt-in
+for a first contact, not for unattended runs. `--relearn-host-key`
+forgets the stored key first (after a reflash).
+
+Exit codes: **0** in the declared state (or converged after `--execute`),
+**1** drift, a refusal, or an apply that did not converge, **2** could
+not run (bad file, unknown model, connect failure, collector failure).
+
+## The file
+
+```toml
+schema_version = "profile.v1"
+id = "lab-ap"
+description = "one line, for humans"
+model = "dlink-covr-x1860-a1"      # optional: the board this file is written for
+min_openwrt = "24.10"              # optional: floor, judged on the device's own release
+requires = ["wifi"]                # optional: capability tags the model must carry
+
+packages = ["ip-bridge"]           # installed when missing (never removed)
+
+[uci."wireless.radio0"]            # config.section — a named section, or @type[n]
+section_type = "wifi-device"       # present = created when it does not exist
+channel = "11"                     # scalars
+band = "2g"
+htmode = "HE20"
+
+[uci."wireless.house"]
+section_type = "wifi-iface"
+ssid = "example"
+key = "secret://file/etc/conwrt/ap-psk"   # a reference — never the value
+network = "lan"
+
+[uci_absent]                       # what must NOT exist
+sections = ["wireless.default_radio0"]
+options  = ["wireless.radio0.disabled"]
+
+[[services]]
+name = "dnsmasq"
+enabled = false                    # enabled at boot?
+running = false                    # running now?
+
+[hooks]                            # run after the uci commits, only when uci changed
+wifi = true                        # `wifi reload` — never the bare `wifi`
+services = ["network"]             # `/etc/init.d/<name> reload`
+
+[[modules]]                        # a named block, composed into the profile
+id = "mgmt-vlan"
+conflicts = ["router-mode"]
+[modules.state]                    # … with the same keys as the body
+# packages / uci / uci_absent / services / hooks
+```
+
+Rules the validator enforces: every problem in one pass; the same
+option declared twice with two values is a conflict; a section declared
+both present and absent is a conflict; unknown keys are refused (with a
+"did you mean").
+
+What a profile does **not** do: remove an option it does not declare
+(a section's other options are left alone — list them under
+`uci_absent.options` to remove them), remove a package, run a shell
+command, or touch a config it names nowhere. A positional section
+(`@wifi-iface[0]`) is matched by position and never created.
+
+## Secrets
+
+A value that starts with `secret://` is a reference, resolved on the
+**host** at apply time:
+
+- `secret://env/NAME` — a process environment variable;
+- `secret://file/abs/path` — a host file readable by its owner only.
+
+The value never enters a plan, a log or an error: the plan carries the
+reference, the apply script carries the value (and is not printed), and
+a device-side check compares a SHA-256 digest. A reference that cannot
+be resolved stops the run before anything is sent.
+
+## What is sent, and when nothing is
+
+`check` and `apply` (without `--execute`) send one read-only collector
+script. `--execute` sends the plan only after all of these hold:
+
+1. the device proves it is OpenWrt (`/etc/openwrt_release`, read over the
+   authenticated session);
+2. its board matches the model, and the profile's `model` (if any)
+   matches the model id;
+3. the release the collector read agrees with the fingerprint's;
+4. the device's release meets `min_openwrt`;
+5. there are **no staged uci changes** on the device — committing them
+   would make someone else's half-finished edit permanent;
+6. every secret resolved.
+
+After the script runs, the device is read **again** through a fresh
+session: exit 0 only when nothing is left to do and every verification
+check passed. The apply is convergent — a second run finds nothing to
+do — so a lost connection mid-apply is answered by `check`, never by a
+blind retry.
+
+## Recovery
+
+Nothing a profile does is hidden: the dry run prints the exact script.
+To undo, change the profile (or point at the previous one) and apply
+again; `uci_absent` removes what an earlier revision created. A plan
+that restarts networking arms a deadman on the device
+(`CONWRT_DEADMAN_WINDOW`, default 300 s) — `wireless`-only plans do not
+touch the management path at all.

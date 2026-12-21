@@ -1,0 +1,40 @@
+---
+# READ-ONLY diagnosis of an NR7101 Wi-Fi client leg.
+#
+# Exists because "the Wi-Fi will not connect" has causes that look identical in
+# logread and are weeks apart in remedy:
+#
+#   ASSOC_TIMEOUT      the AP never answers the authentication frame — wrong
+#                      band, or an AP with no airtime. Retyping the PSK cannot
+#                      help.
+#   HANDSHAKE_TIMEOUT  the AP accepted the station (associated, aid assigned) and
+#                      the 4-way handshake then timed out. Visible only in
+#                      dmesg; the credential or the AP's WPA2/WPA3-PMF mode is the
+#                      likely cause.
+#   AUTH_FAIL          the AP answered and rejected the credential.
+#
+# Measured on this hardware, 2026-12-11: an AP that had been "failing
+# authentication" for hours turned out to be 5 GHz only (the MT7603 has one
+# 2.4 GHz band), and a second AP at channel utilisation 254/255 timed out on
+# every auth frame regardless of credentials. Both would have been "fixed" by a
+# password change exactly never.
+#
+# Measured 2026-12-16 on 192.168.1.1: the opposite error. 121 cycles of
+# `associated (aid=3)` followed by `Reason: 15=4WAY_HANDSHAKE_TIMEOUT` in dmesg,
+# with no handshake line in logread at all, so the classifier said ASSOC_TIMEOUT
+# and "not the password" — which the kernel log contradicts. Hence the dmesg read.
+#
+# This playbook CONTACTS the unit (ssh, read-only) and writes nothing.
+#
+# Usage:
+#   ansible-playbook -i 'localhost,' ansible/playbooks/nr7101-sta-diagnose.yml \
+#     -e nr7101_sta_diagnose_host=192.168.1.1 \
+#     -e nr7101_sta_diagnose_ssid=MyHotspot
+
+- name: Diagnose why the NR7101 Wi-Fi client leg will not associate
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  roles:
+    - ../roles/nr7101_sta_diagnose

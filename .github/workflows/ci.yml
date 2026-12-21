@@ -6,16 +6,26 @@ on:
   push:
     branches: [master]
 
+permissions:
+  contents: read
+  # paths-filter lists a pull request's files through the API
+  pull-requests: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.filter.outputs.code }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           fetch-depth: 2
-      - uses: dorny/paths-filter@v3
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
           filters: |
@@ -31,6 +41,7 @@ jobs:
               - 'go.sum'
               - 'pyproject.toml'
               - 'requirements.txt'
+              - 'requirements-dev.lock'
               - '*.py'
               - '*.sh'
               - '*.toml'
@@ -69,14 +80,26 @@ jobs:
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install OS tools
         run: sudo apt-get update && sudo apt-get install -y jq shellcheck
+      - name: Clear stale rustup clippy state (reused-runner conflict, #892)
+        # make ci reaches cargo/clippy via the rust parity/model tests;
+        # reused runners carry a stale clippy-preview that conflicts with
+        # the rust-toolchain.toml install ('detected conflict: bin/cargo-clippy'
+        # — reproduced on clean master, #889). Remove-then-add before any
+        # cargo invocation; a fresh runner is a no-op.
+        if: needs.changes.outputs.code == 'true'
+        run: |
+          rustup component remove clippy 2>/dev/null || true
+          rustup component add clippy
       - name: Install dev dependencies
-        run: python -m pip install --upgrade pip && python -m pip install -e '.[dev]'
+        run: "python -m pip install --require-hashes --only-binary :all: -r requirements-dev.lock"
       - name: Run non-hardware CI
         # STEP-level gate (the #558 job-level gate collapsed the matrix
         # to a single skipped check named `test`, while branch protection

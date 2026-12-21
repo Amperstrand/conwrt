@@ -27,6 +27,7 @@ os.environ.setdefault("CONWRT_RUST_MIGRATION_DELAY", "0")
 
 import shutil
 import stat
+import sys
 import tempfile
 from pathlib import Path
 
@@ -58,7 +59,30 @@ def _ssh_egress_stub():
     finally:
         os.environ["PATH"] = old_path
         if log_path.exists():
-            n = sum(1 for _ in log_path.open())
+            n = sum(1 for line in log_path.open())
             if n:
                 print(f"\n[conwrt] ssh stub intercepted {n} escaped network call(s); see {log_path}")
         shutil.rmtree(stub_dir, ignore_errors=True)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_probe_retry_wait():
+    """Same tier, same reason: the blank-password audit
+    (conwrt.device_credentials) retries a failing probe with a real pause
+    between tries, because a dropbear restart right before the audit is
+    routine. Against the egress stub every dial fails at once, so the retries
+    are only a wait (measured 2026-12-09: 8 s per unmocked configure test).
+    Tiers that dial for real keep the production pacing.
+    """
+    if os.environ.get("CONWRT_REAL_NETWORK") == "1":
+        yield
+        return
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+    from conwrt import device_credentials
+
+    saved = device_credentials._PROBE_RETRY_DELAY
+    device_credentials._PROBE_RETRY_DELAY = 0.0
+    try:
+        yield
+    finally:
+        device_credentials._PROBE_RETRY_DELAY = saved

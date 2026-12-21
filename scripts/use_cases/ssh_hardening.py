@@ -8,16 +8,28 @@ from profile.ops import Comment, Op, ServiceAction, ShellCommand, UciCommit, Uci
 from . import ParamDef, UseCase, register
 
 
+LEFT_AS_IS = (
+    "ssh-hardening: password login left as it is - this plan puts no SSH key on "
+    "the unit, and with password login off nobody could get in. Configure an "
+    "SSH key ([ssh] key, or --ssh-key) and run again to turn it off."
+)
+
+
 def _resolve_params(params: dict[str, Any]) -> dict[str, Any]:
-    password_auth = "off" if params.get("disable_password_auth", True) else "on"
-    root_password_auth = "off" if params.get("disable_password_auth", True) else "on"
+    # None leaves both settings exactly as they are. The plan builder asks for
+    # that when it puts no SSH key on the unit (UseCase.disables_password_auth):
+    # off would leave the unit with neither door open - with password login
+    # refused, dropbear's blank-password `none` login is refused as well - and
+    # on would give a key-only unit its password login back (#155).
+    disable = params.get("disable_password_auth", True)
+    password_auth = None if disable is None else ("off" if disable else "on")
     idle_timeout = params.get("idle_timeout", 300)
     max_auth_tries = params.get("max_auth_tries", 3)
     port = params.get("port", 22)
     gateway_ports = "no" if params.get("restrict_gateway_ports", True) else "yes"
     return {
         "password_auth": password_auth,
-        "root_password_auth": root_password_auth,
+        "root_password_auth": password_auth,
         "idle_timeout": idle_timeout,
         "max_auth_tries": max_auth_tries,
         "port": port,
@@ -27,20 +39,29 @@ def _resolve_params(params: dict[str, Any]) -> dict[str, Any]:
 
 def _build_ssh_hardening_ops(params: dict[str, Any]) -> list[Op]:
     r = _resolve_params(params)
-    return [
-        Comment(text="--- SSH hardening ---"),
-        UciSet(config="dropbear", section="@dropbear[0]", values={
-            "PasswordAuth": r["password_auth"],
-            "RootPasswordAuth": r["root_password_auth"],
-            "Port": str(r["port"]),
-            "IdleTimeout": str(r["idle_timeout"]),
-            "MaxAuthTries": str(r["max_auth_tries"]),
-            "GatewayPorts": r["gateway_ports"],
-        }),
+    settings = {
+        "PasswordAuth": r["password_auth"],
+        "RootPasswordAuth": r["root_password_auth"],
+        "Port": str(r["port"]),
+        "IdleTimeout": str(r["idle_timeout"]),
+        "MaxAuthTries": str(r["max_auth_tries"]),
+        "GatewayPorts": r["gateway_ports"],
+    }
+    ops: list[Op] = [Comment(text="--- SSH hardening ---")]
+    if r["password_auth"] is None:
+        ops.append(Comment(text=LEFT_AS_IS))
+    ops += [
+        UciSet(config="dropbear", section="@dropbear[0]",
+               values={name: value for name, value in settings.items() if value is not None}),
         UciCommit(config="dropbear"),
         ServiceAction(name="dropbear", action="restart"),
-        ShellCommand(command=f'echo "SSH hardened: password_auth={r["password_auth"]} idle={r["idle_timeout"]}s max_tries={r["max_auth_tries"]} port={r["port"]}"'),
+        ShellCommand(
+            command="echo \"SSH hardened: "
+                    f"password_auth={r['password_auth'] or 'as it is'} "
+                    f"idle={r['idle_timeout']}s max_tries={r['max_auth_tries']} port={r['port']}\""
+        ),
     ]
+    return ops
 
 
 register(UseCase(
@@ -65,4 +86,5 @@ register(UseCase(
     test_status="tested",
     tested_notes="ops unit tests, UciSet validation",
     requires_capabilities=[],
+    disables_password_auth=True,
 ))

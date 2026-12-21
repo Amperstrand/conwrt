@@ -70,7 +70,7 @@ def test_nordvpn_config_file_applies_and_kernel_accepts(openwrt_vm, wireguard_in
         config_toml = Path(tmp) / "config.toml"
         config_toml.write_text(textwrap.dedent(f"""\
             [password]
-            mode = "none"
+            mode = "key-only"
             [network]
             lan_ip_mode = "keep"
             [use_cases]

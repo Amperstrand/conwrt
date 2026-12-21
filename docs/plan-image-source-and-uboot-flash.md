@@ -53,7 +53,10 @@ Release precedence (first match wins):
 3. module `DEFAULT_RELEASE`.
 
 Only full versions (`24.10.2`) are valid for a download URL; the model's
-existing `openwrt.version` (`"24"`, used for ASU) is left untouched.
+existing `openwrt.version` (`"24"`, used for ASU) is left untouched. The
+repo default moved to OpenWrt 25.12 on 2026-12-11; a species qualified on
+another line pins `openwrt.release`, and 24.10 is deprecated
+([`DEPRECATION-24.10.md`](DEPRECATION-24.10.md)).
 
 URL shape (standard OpenWrt target layout):
 

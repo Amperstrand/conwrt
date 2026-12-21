@@ -59,7 +59,7 @@ def pty_ssh(port: int, command: str, tries: int = 12) -> str:
                "-o", "ConnectTimeout=8", "root@127.0.0.1", command]
         pid, fd = pty.fork()
         if pid == 0:
-            os.close(2); os.execvp(cmd[0], cmd)  # noqa: keep stderr out of pty
+            os.close(2); os.execvp(cmd[0], cmd)  # keep stderr out of the pty stream
         out = b""; deadline = time.time() + 15
         while time.time() < deadline:
             r, _, _ = select.select([fd], [], [], 1)
@@ -141,13 +141,18 @@ def detect_ports(tunnel_port: int) -> dict:
     if "__DONE__" not in o: die(f"port detection failed: {o[-200:]!r}")
     print(f"FACTORY STATE:\n{o[:600]}")
     ports = o.splitlines()[0].split()
-    import re as _re
-    bridge_m = _re.search(r"network\.@device\[\d+\]\.name='(\S+)'", o)
+    bridge_m = re.search(r"network\.@device\[\d+\]\.name='(\S+)'", o)
     bridge = bridge_m.group(1) if bridge_m else "br-lan"
-    ports_m = _re.search(r"network\.@device\[\d+\]\.ports='([^']+)'", o)
+    bridge_ports: list[str] = []
+    ports_m = re.search(r"network\.@device\[\d+\]\.ports=([^\r\n]*)", o)
     if ports_m:
-        bridge_ports = ports_m.group(1).split("' '")
-    else:
+        rest = ports_m.group(1)
+        quoted = re.findall(r"'([^']*)'", rest)
+        if quoted:
+            bridge_ports = [t for q in quoted for t in q.split()]
+        else:
+            bridge_ports = [t.strip("'") for t in rest.split() if t.strip("'")]
+    if not bridge_ports:
         bridge_ports = [p for p in ports if p not in ("lo", bridge, "dsa", "br-lan") and not p.startswith(("eth0", "lan0"))][:5]
     all_ports = [p for p in ports if p not in ("lo", bridge, "dsa") and not p.startswith(("br-", "dsa"))]
     wan = next((p for p in all_ports if p not in bridge_ports), all_ports[0] if all_ports else "eth0")

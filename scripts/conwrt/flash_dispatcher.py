@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import os
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -15,7 +16,7 @@ from typing import Callable, Optional
 _CONWRT_DIR = str(Path(__file__).resolve().parent.parent)  # scripts/ — sibling modules live here
 if _CONWRT_DIR not in sys.path:
     sys.path.insert(0, _CONWRT_DIR)
-from ssh_utils import check_ssh
+from ssh_utils import check_ssh, run_ssh
 from config import load_config as _load_config
 from model_loader import load_model
 from flash.device_profile import build_profile_from_model as _build_profile_from_model
@@ -26,6 +27,7 @@ from flash.context import (
     REBOOT_TIMEOUT,
     SERIAL_MILESTONES,
     State,
+    _note_boot_id_before_flash,
     apply_serial_milestone,
     drain_serial_milestones,
     log,
@@ -50,6 +52,7 @@ from platform_utils import (
 )
 from flash.preflight import run_preflight_checks
 
+from conwrt.device_credentials import ensure_root_password
 from conwrt.extreme import (
     _cleanup_extreme_tftp_assets,
     _setup_interface_ips,
@@ -62,7 +65,7 @@ from conwrt.extreme import (
 
 from conwrt.flash_utils import (
     _flash_via_sysupgrade, _flash_via_mtd_write,
-    _wait_for_sysupgrade_reboot, _find_model_id_by_board, _detect_ssh_key_path,
+    _wait_for_new_boot, _install_processes_of, _find_model_id_by_board, _detect_ssh_key_path,
     _verify_device_identity,
 )
 
@@ -112,9 +115,12 @@ from conwrt.infrastructure import (
 
 from conwrt.firmware import (
     _request_custom_image,
+    resolve_request_auth,
 )
 
 from conwrt.image_source import fetch_image as _fetch_image
+from conwrt.image_source import image_suffix as _declared_image_suffix
+from conwrt.image_source import sysupgrade_image_suffix as _sysupgrade_image_suffix
 
 from conwrt.device_inventory import _print_timeline, _record_inventory, auto_detect_interface
 from conwrt.cli import _build_parser
@@ -263,6 +269,7 @@ def _resolve_initial_state(mode: str, profile: object, boot_state: str,
             profile.recovery_ip,
             interface=interface,
             client_ip=getattr(profile, "client_ip", ""),
+            one_request=getattr(profile, "one_request_recovery", False),
         )
         if found:
             log(f"Recovery HTTP already live at {profile.recovery_ip} ({detail}) — skipping power cycle")
@@ -367,6 +374,38 @@ def _run_state_machine(
         )
         _restore_port_isolation(ctx)
         _record_inventory(ctx)
+        # Never leave a freshly flashed unit with a blank root password
+        # (owner decision 2026-12-06; until then a stock image plus this
+        # chain ended blank-with-a-key until somebody ran `configure`).
+        # It is the last step for the same reason it is last in `adopt`:
+        # the inventory fingerprint dials WITHOUT the flash key and reaches
+        # a stock unit only through the blank-password door this rung
+        # closes (seen on the test VM, 2026-12-09: run first, it cost the
+        # inventory record).
+        # "key-only" is the operator's explicit opt-out (--no-password, or
+        # [password] mode = "key-only"), on every flash path: honoured, and
+        # said out loud. The command line wins where it speaks: a flash that
+        # carries an auth type decided there (--password bakes one into the
+        # image) is not overridden by the config; a literal --password is not
+        # overridden by a key-only config either, on any path (#1148). Only a
+        # prebuilt --image flash, which carries none, defers to [password] mode.
+        explicit = ctx.explicit_password
+        key_only = ctx.auth_type == "key-only" or (not ctx.auth_type and cfg.password_is_key_only)
+        if key_only and not explicit:
+            log("  root password: key-only requested — left as it is "
+                "(blank if the image carries none, and dropbear accepts it)")
+        else:
+            _harden_root_password_post_flash(
+                openwrt_ip, ssh_key=ctx.ssh_key_path, model_id=ctx.profile.name,
+                # what this run wants on the unit: a literal --password first,
+                # then what the build drew, then the config's literal
+                provided=explicit or ctx.generated_password or cfg.password_literal or None,
+                # `baked`: the image build was asked to carry it. A prebuilt
+                # image (--source-image, --image) bakes nothing, so a password
+                # the unit already has is not assumed to be this one.
+                baked=bool(ctx.password_set),
+                expect_mac=ctx.expect_mac,
+            )
         return 0
 
     _print_timeline(ctx)
@@ -375,6 +414,41 @@ def _run_state_machine(
         log("Recording partial inventory (flash may still succeed).")
         _record_inventory(ctx)
     return 1
+
+
+def _harden_root_password_post_flash(ip: str, ssh_key: str, model_id: str,
+                                     provided: str | None = None, baked: bool = False,
+                                     expect_mac: str = "") -> bool:
+    """Post-flash rung of the root-password policy (conwrt.device_credentials).
+
+    A password the image build was asked to bake arrives as ``provided`` with
+    ``baked`` set: confirmed-and-recorded if it took, set if it did not. A
+    literal ``--password`` on a prebuilt image arrives with ``baked`` clear:
+    the rung sets it on a unit that came up blank, and never records it as
+    the password of a unit that came up with one (#1148: the wrong password
+    in the recovery record). A blank password is
+    replaced only once the audit has proven, from the unit's authorized_keys,
+    that a key of this host works there (see conwrt.device_credentials: on a
+    blank unit every dial gets in, so that is the only proof there is).
+    ``expect_mac`` is the specimen: the unit that came up at ``ip`` must carry
+    that hardware address or the rung sets nothing there (#1148).
+    Reported, never fatal: the flash itself succeeded, and the cases that
+    return False (no key of this host on the unit; a dial that timed out or
+    could not start) leave a reachable unit exactly as it is. It is the
+    LAST step of the chain: the inventory fingerprint before it gets into a
+    stock unit through the blank-password door this rung closes.
+    """
+    try:
+        result = ensure_root_password(ip, ssh_key or None, provided, model_id=model_id,
+                                      source="flash", log_fn=log, runner=run_ssh,
+                                      expect_mac=expect_mac, delivered=baked)
+    except (subprocess.SubprocessError, OSError) as exc:
+        log(f"  ⚠ root password not checked and not changed ({exc})")
+        return False
+    if not result.ok and (not result.reached or result.left_blank):
+        log("  → the unit is left as the image brought it up: `conwrt adopt` installs the "
+            "management key and sets a root password as its last rung")
+    return result.ok
 
 
 def _handle_detecting(ctx: RecoveryContext, event_queue: queue.Queue) -> None:
@@ -412,6 +486,7 @@ def _handle_detecting(ctx: RecoveryContext, event_queue: queue.Queue) -> None:
                 recovery_ip,
                 interface=ctx.interface,
                 client_ip=getattr(ctx.profile, "client_ip", ""),
+                one_request=getattr(ctx.profile, "one_request_recovery", False),
             )
             if found:
                 log(f"Recovery HTTP already live at {recovery_ip} ({detail}) — skipping power cycle")
@@ -431,9 +506,11 @@ def _handle_sysupgrade_uploading(ctx: RecoveryContext, event_queue: queue.Queue)
         model = load_model(ctx.profile.name)
         mtd_cfg = model.get("flash_methods", {}).get("mtd-write", {})
         mtd_command = mtd_cfg.get("command", "mtd -r write /tmp/firmware.bin firmware")
+        _note_boot_id_before_flash(ctx, openwrt_ip, _install_processes_of(mtd_command))
         success = _flash_via_mtd_write(openwrt_ip, ctx.image_path, ctx.ssh_key_path or None,
                                        mtd_command=mtd_command)
     else:
+        _note_boot_id_before_flash(ctx, openwrt_ip, ("sysupgrade",))
         success = _flash_via_sysupgrade(openwrt_ip, ctx.image_path, ctx.ssh_key_path or None,
                                         keep_config=ctx.keep_config)
     if success:
@@ -454,13 +531,14 @@ def _handle_sysupgrade_rebooting(ctx: RecoveryContext, event_queue: queue.Queue)
 def _handle_sysupgrade_booting(ctx: RecoveryContext, event_queue: queue.Queue) -> None:
     openwrt_ip = getattr(ctx.profile, "post_flash_ip", "") or ctx.profile.openwrt_ip or DEFAULT_IP
     method = "mtd-write" if ctx.profile.flash_method == "mtd-write" else "sysupgrade"
-    reboot_seen = _wait_for_sysupgrade_reboot(openwrt_ip)
+    reboot_seen = _wait_for_new_boot(openwrt_ip, old_boot_id=ctx.pre_flash_boot_id,
+                                     install_processes=ctx.install_processes)
     drain_serial_milestones(event_queue, ctx)
     if reboot_seen:
         ctx.mark_success(f"{method} recovery complete.", verify_fn=verify_router)
     else:
         ctx._say_fn("Device did not come back after flash.")
-        log(f"FAIL: SSH not available after {method} reboot.")
+        log(f"FAIL: no new boot at {openwrt_ip} after {method}.")
         ctx.state = State.FAILED
 
 
@@ -529,7 +607,27 @@ def _handle_rebooting(ctx: RecoveryContext, eq: queue.Queue) -> None:
 
 
 def _handle_openwrt_booting(ctx: RecoveryContext, eq: queue.Queue) -> None:
+    """Wait for the unit to answer after the flash.
+
+    A flash started from a running system leaves that system answering on
+    SSH until it reboots, so its first answer proves nothing: the wait ends
+    only on a boot other than the one the flash was started from (#1080).
+    After a bootloader flash (U-Boot, Zycast, serial) no such system
+    exists and the first answer counts.
+    """
     openwrt_ip = ctx.profile.openwrt_ip or ctx.profile.recovery_ip
+    if ctx.flash_from_running_boot or ctx.pre_flash_boot_id:
+        reboot_seen = _wait_for_new_boot(openwrt_ip, old_boot_id=ctx.pre_flash_boot_id,
+                                         install_processes=ctx.install_processes)
+        drain_serial_milestones(eq, ctx)
+        if reboot_seen:
+            ctx.mark_success("router recovered.", verify_fn=verify_router)
+        else:
+            ctx._say_fn("Device did not come back after flash.")
+            log(f"FAIL: no new boot at {openwrt_ip} after the flash.")
+            ctx.state = State.FAILED
+        return
+
     ssh_monitor = SSHMonitor(openwrt_ip, eq, poll_interval=5.0)
     ssh_thread = threading.Thread(target=ssh_monitor.run, daemon=True)
     ssh_thread.start()
@@ -620,11 +718,36 @@ def _verify_fallback_specimen(args: argparse.Namespace, fp: Optional[dict],
     return True, f"specimen: {live}"
 
 
+def _announce_version_override(version: str, model_id: Optional[str]) -> None:
+    """Say what ``--version`` replaces — BEFORE the first probe or request,
+    so a wrong release is seen while Ctrl-C is still free and before ASU is
+    asked for a build it keeps for 30 minutes only."""
+    pinned = None
+    if model_id:
+        try:
+            pinned = load_model(model_id).get("openwrt", {}).get("version") or None
+        except (OSError, ValueError, AttributeError, KeyError):
+            pass  # an unknown model is reported by the profile build below
+    if model_id and pinned:
+        replaces = f"the model's openwrt.version \"{pinned}\" ({model_id})"
+    elif model_id:
+        replaces = f"the model's openwrt.version ({model_id})"
+    else:
+        replaces = "the model's openwrt.version"
+    log(f"ASU version override: {version} replaces {replaces} in the ASU request; "
+        f"nothing else in the request changes")
+
+
 def cmd_flash(args: argparse.Namespace) -> int:
     parser = _build_parser()
     validation_error = _validate_args(args)
     if validation_error:
         parser.error(validation_error)
+
+    # First line of output for a --version run; nothing above it touches the network.
+    version_override = getattr(args, "version", None)
+    if version_override:
+        _announce_version_override(version_override, args.model_id)
 
     # Platform detection — warn about missing deps on OpenWrt
     if detect_platform() == "openwrt":
@@ -743,28 +866,19 @@ def cmd_flash(args: argparse.Namespace) -> int:
 
     if args.request_image:
         cfg = _load_config()
-        password = args.password
-        if not args.no_password and not args.password:
-            if cfg.password_is_key_only:
-                password = None
-                password_set = False
-                auth_type = "key-only"
-            elif cfg.password_is_random:
-                generated_password = _generate_random_password()
-                _say_fn("Random password generated. Check the console.")
-                password = generated_password
-                password_set = True
-                auth_type = "key-and-password"
-            elif cfg.password_literal:
-                password = cfg.password_literal
-                password_set = True
-                auth_type = "key-and-password"
-        elif args.password:
-            password_set = True
-            auth_type = "key-and-password"
-        elif args.no_password:
-            password_set = False
-            auth_type = "key-only"
+        # Same decision table the offline preview renders (conwrt asu-preview).
+        auth = resolve_request_auth(
+            password_flag=args.password,
+            no_password=args.no_password,
+            cfg=cfg,
+            random_password_fn=_generate_random_password,
+        )
+        password = auth.password
+        password_set = auth.password_set
+        auth_type = auth.auth_type
+        generated_password = auth.generated_password
+        if generated_password:
+            _say_fn("Random password generated. Check the console.")
 
         wan_ssh_enabled = args.wan_ssh or cfg.wan_ssh
 
@@ -784,10 +898,18 @@ def cmd_flash(args: argparse.Namespace) -> int:
             wan_ssh=wan_ssh_enabled,
             flash_method=effective_flash_method,
             say_fn=_say_fn,
+            password_is_random=bool(generated_password),
+            version=version_override,
         )
         if not image_path:
             print("ERROR: Failed to obtain firmware image.", file=sys.stderr)
             return 1
+    elif args.no_password:
+        # key-only is the operator's opt-out on every flash path: a sourced
+        # vanilla image flashed with --no-password must not pick up a root
+        # password from the post-flash rung (--image rejects the flag; there
+        # the opt-out is [password] mode = "key-only")
+        auth_type = "key-only"
 
     if args.initramfs:
         request_metadata["initramfs_path"] = args.initramfs
@@ -798,10 +920,22 @@ def cmd_flash(args: argparse.Namespace) -> int:
     if not image_path and getattr(args, "source_image", True):
         try:
             _say_fn("Sourcing vanilla OpenWrt image...")
+            # The flavour follows the path the image takes (#1125). On a unit
+            # that runs OpenWrt every flash method but mtd-write is a
+            # `sysupgrade`, and the model's `openwrt.image_suffix` is its
+            # recovery artefact (a factory image for an OEM upload): wrong
+            # for that path. A recovery flash keeps the declared flavour.
+            source_suffix = getattr(args, "image_suffix", None)
+            if use_sysupgrade and profile.flash_method != "mtd-write":
+                declared = _declared_image_suffix(args.model_id)
+                source_suffix = _sysupgrade_image_suffix(source_suffix)
+                if source_suffix != declared:
+                    log(f"Image flavour: {source_suffix} (written by sysupgrade; "
+                        f"{declared} is the model's recovery image)")
             image_path = _fetch_image(
                 args.model_id,
                 release=getattr(args, "release", None),
-                suffix=getattr(args, "image_suffix", None),
+                suffix=source_suffix,
                 log_fn=log,
             )
             log(f"Sourced image: {image_path}")
@@ -914,7 +1048,16 @@ def cmd_flash(args: argparse.Namespace) -> int:
             log(f"Uptime:     {uptime}")
         print()
     else:
-        log("No running router detected at this IP (expected — device needs recovery)")
+        # #1144: say which address was asked. Without --ip that is the model's
+        # default address, not the unit's: a router that runs elsewhere is up
+        # and healthy the whole time, and the operator is about to be asked
+        # for a power pull.
+        if getattr(args, "ip", None):
+            log(f"No router answered at {openwrt_ip} (--ip; expected — device needs recovery)")
+        else:
+            log(f"No router answered at {openwrt_ip}, the model's default address "
+                f"(expected — device needs recovery)")
+            log("            If the unit runs elsewhere, pass --ip <addr>. Nothing was written yet.")
         print()
 
     # AGENTS.md "Always Identify Before Flashing": with an --ip override we are
@@ -977,6 +1120,12 @@ def cmd_flash(args: argparse.Namespace) -> int:
         router_mac_uboot=args.uboot_mac,
         generated_password=generated_password,
         password_set=password_set,
+        explicit_password=getattr(args, "password", None) or "",
+        # AGENTS.md's specimen rule for the last step of the chain: the unit
+        # that comes up at the management address must be the one that was
+        # flashed. --expect-mac names it; else the router MAC serves — given,
+        # or read off the unit before the flash.
+        expect_mac=(getattr(args, "expect_mac", "") or args.router_mac or ""),
         keep_config=bool(getattr(args, "keep_config", False)),
         auth_type=auth_type,
         wan_ssh_enabled=wan_ssh_enabled,
