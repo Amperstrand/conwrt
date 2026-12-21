@@ -17,6 +17,10 @@ description = "AP side: WDS/SAE backhaul AP on the 6 GHz radio (fragment)"
 model = "zyxel-ex5700-telenor"
 min_openwrt = "24.10"
 
+# HE160 is possible on this radio only with an explicit 160-capable primary
+# ("1", "33", "65", ...): with "auto", hostapd takes the interface to
+# DISABLED (EX5700, 25.12.6). "auto" + HE80 stays the default here because
+# it is the boot-proven shape; HE160 has passed a full reload, not a reboot.
 [uci."wireless.radio1"]
 band = "6g"
 htmode = "HE80"

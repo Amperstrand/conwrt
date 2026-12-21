@@ -16,7 +16,7 @@
     "flash": "SPI NAND ~486MB (UBI)",
     "ram": "1GB DDR3",
     "ethernet_ports": "5x 1Gbps (4 LAN + 1 WAN)",
-    "wifi": "Tri-band WiFi 6E: 2.4GHz + 6GHz on one MT7916 DBDC chip, 5GHz (MT7986 integrated). 6GHz radio is WDS-backhaul capable (SAE only on that band; HE160 refused in DBDC). Verified live 2026-12-20 (radio0=2g, radio1=6g, radio2=5g)",
+    "wifi": "Tri-band WiFi 6E: 2.4GHz + 6GHz on one MT7916 DBDC chip, 5GHz (MT7986 integrated). 6GHz radio is WDS-backhaul capable (SAE only on that band; HE160 is refused with channel auto, it comes up with an explicit 160-capable primary — boot not yet tested). Verified live 2026-12-20/21 (radio0=2g, radio1=6g, radio2=5g; 6 GHz channel map and widths 2026-12-21)",
     "serial": "UART, 115200 8N1"
   },
   "mac_oui": ["00:0c:43"],
