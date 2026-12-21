@@ -204,7 +204,7 @@ fn zip_fota_status(f: &ZipFota) -> GateStatus {
                     // the archive does not hold is reported here and
                     // nothing refuses the image for it: what the bootloader
                     // does with such a name is not known, and the handoff
-                    // passed the image. Tracked in ISSUE-ZIPFOTA-MANIFEST-GATE;
+                    // passed the image. Tracked in #1307;
                     // the pin of this outcome is in the tests below.
                     Some(false) => "MANIFEST NAMES MEMBERS THE ARCHIVE DOES NOT HOLD",
                     None => "manifest not deep-checked (compressed, or its member CRC failed)",
@@ -1128,7 +1128,7 @@ mod tests {
     // names members the archive does not hold, and no test covered it.
     // What the bootloader does with such a name is not known, so the port
     // keeps the outcome and names it instead of deciding it: tracked in
-    // ISSUE-ZIPFOTA-MANIFEST-GATE. When that issue is resolved, this test
+    // #1307. When that issue is resolved, this test
     // is the one to flip.
     #[test]
     fn a_manifest_naming_missing_members_still_passes_the_header_gate() {

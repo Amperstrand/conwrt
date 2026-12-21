@@ -816,7 +816,7 @@ mod tests {
     // by `manifest_ok`, but nothing refuses the image for it: what the
     // receiver does with a name that has no data is not known. The send
     // gate passes such an image; the pin of that outcome is in
-    // `safety.rs`. Tracked in ISSUE-ZIPFOTA-MANIFEST-GATE.
+    // `safety.rs`. Tracked in #1307.
     #[test]
     fn a_manifest_naming_missing_members_is_reported_not_refused() {
         let data = container_with(

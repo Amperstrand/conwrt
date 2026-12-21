@@ -117,8 +117,7 @@ Where the receiver lives is **unknown**. The platform's boot chain is Qualcomm's
 zloader, and no bootloader, serial capture or stock rootfs of this model has been examined. The
 profile has no `receiver` block, so the receiver gate prints its default line ("bootloader-level
 receiver: it listens on every boot") for this model. That line is not evidence, and for a model
-whose window one operator never saw it is misleading: tracked in a GitHub issue filed from this
-work.
+whose window one operator never saw it is misleading: tracked in #1308.
 
 ## 7. Corrections to the 2026-12-21 sandbox report
 
@@ -181,6 +180,9 @@ protocol under no name.
   - the archive under any other profile's generation fails, with or without overrides;
   - a bare HDR1 image under an HDR0 or HDR2 profile is a generation mismatch.
 - `sim.rs`: the simulator refuses the generation (nothing is known of the receiver to model).
+  Its first refusal names the model id, not that: the gates run first, and the synthetic image
+  carries `0x00000000` for a profile without a model id (#1309). `--allow-unknown-model` shows
+  the model's own refusal.
 - `conwrt analyze image`: prints the member table, the boot image's header and the manifest
   check.
 - `crates/conwrt-zycast/profiles/zyxel-nr7302.json` (`image_format`, `sdx65-fota-zip`, the
@@ -193,7 +195,7 @@ Three things are **pinned, not endorsed**:
 
 1. A manifest that names a member the archive does not hold still passes the image-header gate
    (with the failure named in the gate's text). Nothing is known of what the receiver does with
-   such a manifest; a GitHub issue filed from this work tracks it.
+   such a manifest; #1307 tracks it.
 2. The profile's `model_id` is empty, so a container passes only with `--allow-unknown-model`.
 3. A deflated container, which is what the tooling writes, is never deep-verified.
 

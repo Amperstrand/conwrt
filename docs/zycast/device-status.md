@@ -440,7 +440,7 @@ the manifest), not a verification of the header's CRCs; an archive with stored
 members is verified down to both `HDR1` CRCs and passes. The manifest's MD5
 values are not checked by the CLI, and a manifest that names a member the
 archive does not hold does not fail the gate: the line says so in capitals and
-stays `[PASS]` (ISSUE-NR7302-PLACEHOLDER-MANIFEST). The simulator refuses the
+stays `[PASS]` (#1307). The simulator refuses the
 model: it has no model of the receiver.
 
 A profile may carry a **send hold** (`zycast.send_hold`): `send` and `validate`
@@ -497,6 +497,10 @@ Species-level only: nothing in them identifies a unit.
 | #1272 | the Multiboot 1.6 signature check (DX5401-B1, EX5601-T0) | a bootloader dump |
 | #1273 | the offline evidence round: two real dumps fingerprinted (the NR7101's, and the NR7102's statically on 2026-12-21 as `zloader-2.0-multiboot`), ten packages never parsed | a unit for `dd` and `/proc/mtd`, read-only; the packages need nothing but the download |
 | #1274 | first transfers: LTE5398-M904, then LTE3301-PLUS and LTE7490-M904 | a bench unit with a serial console |
+| #1307 | the NR7302's ZIP-FOTA manifest that names a member the archive does not hold still passes the `image-header` gate (pinned) | a serial capture of one transfer, or the update agent's code out of an OEM archive; until then a warning, not a pass |
+| #1308 | the `receiver` gate passes every profile without a `receiver` block as "it listens on every boot", the NR7302 included | a policy decision: a third state chosen from evidence the profile already carries |
+| #1309 | `simulate` fails at the model-id gate on its own synthetic image for every profile without a model id | code: a self-consistent synthetic image, or the gate lifted for it, and a `cli.rs` journey |
+| #1310 | the NR7102's receiver warning reads "once per bootand accepts nothing more" | one line and an assertion |
 
 ## Sources
 
