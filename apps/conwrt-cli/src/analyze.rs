@@ -68,7 +68,11 @@ fn analyze_image(path: &std::path::Path) -> Result<(), String> {
             println!("format    : zytrx (HDR0), all CRCs verified");
             println!("board id  : {}", board_id);
             println!("chip id   : {}", chip_id);
-            println!("model id  : {:#010x}", model_id);
+            println!(
+                "model id  : {:#010x} (the same four bytes reversed: {:#010x})",
+                model_id,
+                model_id.swap_bytes()
+            );
             println!("version   : {}", version);
             println!(
                 "payload   : {} bytes, uImage: {}",
@@ -78,11 +82,23 @@ fn analyze_image(path: &std::path::Path) -> Result<(), String> {
             if *payload_is_uimage {
                 describe_uimage(&image.data[zytrx::HEADER_LEN..]);
             }
-            // Match against the registry.
+            if let Ok(h) = zytrx::ZytrxHeader::parse(&image.data) {
+                let note = if h.kernel_chksum == zytrx::DEFAULT_KERNEL_CHKSUM {
+                    " (the dummy conwrt writes; no known receiver reads this field)"
+                } else {
+                    " (unchecked: no known receiver reads this field)"
+                };
+                println!("kernelCs  : {:#010x}{}", h.kernel_chksum, note);
+            }
+            // Match against the registry: the model id as the file stores it
+            // in the profile's byte order, or the board id. A profile that
+            // carries this id in the other byte order is still listed, with a
+            // note: the send gate refuses those bytes.
             let matches: Vec<&Profile> = registry::all()
                 .into_iter()
                 .filter(|p| {
-                    p.model_id() == Some(*model_id)
+                    p.model_id_in_file() == Some(*model_id)
+                        || p.model_id() == Some(*model_id)
                         || p.zytrx.board_id.eq_ignore_ascii_case(board_id)
                 })
                 .collect();
@@ -94,6 +110,15 @@ fn analyze_image(path: &std::path::Path) -> Result<(), String> {
                         "registry  : matches profile '{}' (grade {})",
                         m.model, m.evidence.grade
                     );
+                    if m.model_id_in_file() != Some(*model_id) {
+                        println!(
+                            "            note: profile {} stores its model id in {} order \
+                             ({:#010x}); the send gate refuses these bytes",
+                            m.model,
+                            m.zytrx.model_id_order,
+                            m.model_id_in_file().unwrap_or(0)
+                        );
+                    }
                     for t in &m.zycast.write_map {
                         println!("            zycast would write '{}' to {:?}", t.0, t.1);
                     }

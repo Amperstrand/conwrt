@@ -462,7 +462,7 @@ impl ReceiverSim {
             ImageFormat::Zytrx => match ZytrxHeader::parse(data) {
                 Ok(h) if self.strict_model_id => self
                     .profile
-                    .model_id()
+                    .model_id_in_file()
                     .filter(|exp| *exp != h.modelid)
                     .map(|exp| {
                         format!(
@@ -980,7 +980,7 @@ pub fn make_test_image(profile: &Profile, size: usize, version: &str) -> Vec<u8>
         &payload,
         &profile.zytrx.board_id,
         &profile.zytrx.chip_id.clone().unwrap_or_default(),
-        profile.model_id().unwrap_or(0),
+        profile.model_id_in_file().unwrap_or(0),
         version,
         &mut hdr,
     );

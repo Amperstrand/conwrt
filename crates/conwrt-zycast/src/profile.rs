@@ -24,7 +24,9 @@
 //! * Every `write_map` entry parses as `PartitionName@0xOFFSET` (or a bare
 //!   partition name, meaning "the whole partition"), the partition exists
 //!   in `partitions`, and `max_image_bytes` fits into every target.
-//! * `model_id`, when present, is 8 hex digits (4 BCD digits).
+//! * `model_id`, when present, is 8 hex digits (4 BCD digits), and
+//!   `model_id_order` is `digits` (the default) or `reversed`: the byte order
+//!   the model's vendor package stores the four digits in.
 //! * `receiver` names where the zycast receiver lives (the bootloader, or a
 //!   daemon in the running vendor firmware), how long after power-on it
 //!   arms, how long it then waits for a first packet, and what it does
@@ -234,6 +236,41 @@ pub struct Partition {
     pub read_only: bool,
 }
 
+/// Byte order of the four `modelid` bytes in an image file.
+///
+/// The model id is four BCD digits, one per byte. Every vendor package read
+/// so far stores them in digit order (`07 01 00 01` for the NR7101) except
+/// the NR5101's V1.00(ABVC.6)C1, which stores the same four bytes reversed
+/// (`01 00 01 05`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelIdOrder {
+    /// Digit order: `07 01 00 01`.
+    #[default]
+    Digits,
+    /// The four digit bytes reversed: `01 00 01 05`.
+    Reversed,
+}
+
+impl ModelIdOrder {
+    /// The model id as the file's four bytes read big-endian.
+    pub fn file_value(self, model_id: u32) -> u32 {
+        match self {
+            Self::Digits => model_id,
+            Self::Reversed => model_id.swap_bytes(),
+        }
+    }
+}
+
+impl std::fmt::Display for ModelIdOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Digits => "digit",
+            Self::Reversed => "reversed",
+        })
+    }
+}
+
 /// `zytrx` (HDR0) image identity for this model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -246,6 +283,10 @@ pub struct ZytrxIdentity {
     /// 4-BCD-digit model id (`"0x07010001"` style) if known; `null` when
     /// the vendor tooling has no entry for this model.
     pub model_id: Option<String>,
+    /// Byte order of the four `modelid` bytes in an image file:
+    /// `"digits"` (the default) or `"reversed"`.
+    #[serde(default)]
+    pub model_id_order: ModelIdOrder,
 }
 
 /// Flash memory description.
@@ -558,6 +599,15 @@ impl Profile {
         })
     }
 
+    /// The model id as an image file stores it for this model: the four
+    /// digit bytes in the profile's byte order, read big-endian. `zytrx
+    /// build` writes this value, and the send gate compares the file's
+    /// value with it.
+    pub fn model_id_in_file(&self) -> Option<u32> {
+        self.model_id()
+            .map(|m| self.zytrx.model_id_order.file_value(m))
+    }
+
     /// Resolve an image type by name against this profile's capabilities.
     pub fn supports(&self, ty: ImageType) -> bool {
         self.zycast
@@ -744,6 +794,35 @@ pub(crate) mod tests {
         assert!(p.supports(ImageType::Ras));
         assert!(!p.supports(ImageType::Romd));
         assert!(p.supports(ImageType::Backup));
+    }
+
+    #[test]
+    fn model_id_order_defaults_to_digits() {
+        let p = Profile::from_json(MINIMAL).expect("valid");
+        assert_eq!(p.zytrx.model_id_order, ModelIdOrder::Digits);
+        assert_eq!(p.model_id_in_file(), Some(0x0102_0304));
+    }
+
+    #[test]
+    fn model_id_order_reversed_swaps_the_bytes() {
+        let json = MINIMAL.replace(
+            "\"model_id\": \"0x01020304\"",
+            "\"model_id\": \"0x05010001\", \"model_id_order\": \"reversed\"",
+        );
+        let p = Profile::from_json(&json).expect("valid");
+        assert_eq!(p.zytrx.model_id_order, ModelIdOrder::Reversed);
+        assert_eq!(p.model_id(), Some(0x0501_0001));
+        // The four digit bytes of the NR5101's vendor header, read big-endian.
+        assert_eq!(p.model_id_in_file(), Some(0x0100_0105));
+    }
+
+    #[test]
+    fn unknown_model_id_order_is_rejected() {
+        let json = MINIMAL.replace(
+            "\"model_id\": \"0x01020304\"",
+            "\"model_id\": \"0x01020304\", \"model_id_order\": \"little\"",
+        );
+        assert!(Profile::from_json(&json).is_err());
     }
 
     #[test]

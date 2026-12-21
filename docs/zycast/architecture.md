@@ -63,6 +63,15 @@ A profile may carry `zycast.send_hold`: text that names who may lift it.
 `--allow-unverified` — it turns the hold into a warning — and nothing in conwrt
 can check who passes it. `simulate` ignores a hold: no packet leaves the host.
 
+`zytrx.model_id_order` names the byte order of the four `modelid` bytes in an
+image file: `digits` (the default; `07 01 00 01` for the NR7101) or `reversed`
+(the NR5101's vendor package; `01 00 01 05`). `zytrx build` writes the bytes in
+that order and the model-id gate compares the file's bytes with it, so an image
+that carries the right digits in the other order is refused. `analyze image`
+lists such a profile with a note instead of matching it silently. `kernelChksum`
+is the dummy `0x12345678` in every conwrt image; no receiver read so far loads
+the field, and `zytrx info` and `analyze image` say so.
+
 ## Test architecture
 
 * unit tests in each module;

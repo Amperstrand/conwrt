@@ -219,8 +219,17 @@ These did not survive:
   multicast client is not an `HDR2` route: the function that validates and writes
   its downloads (shared with `ATUR`) accepts a 380- or 256-byte big-endian header
   only (`re-findings.md`, section 7.2).
-- **W2 — model-id byte order per profile** (#1268). `zytrx build` always writes
-  digit order. A profile field is needed for builders that store it the other way
+- **W2 — model-id byte order per profile** (#1268). **Done 2026-12-21, no
+  hardware.** `zytrx build` always wrote digit order. The profile now carries
+  `zytrx.model_id_order` (`digits`, the default; `reversed` for the NR5101),
+  and `zytrx build` and the model-id gate use it. A built NR5101 image carries
+  `01 00 01 05`, the bytes of its vendor package; the NR5101's digits in NR7101
+  order are refused, with a message that names the order. Every other profile
+  keeps digit order, as before, and `analyze image` reads the field both ways
+  and notes a profile of the other order. What this does not do: say which
+  reading the NR5101's receiver uses (#1270). The earlier text of this item
+  follows.
+  A profile field is needed for builders that store it the other way
   (NR5101), before any NR5101 image is built.
 - **W3 — a contract for stock-userspace receivers** (#1269). **Done
   2026-12-21, no hardware.** The profile carries `receiver` (class, arm time,
@@ -258,6 +267,9 @@ These did not survive:
   device tree, and padded or truncated variants. Nor is it a byte or word sum,
   an Adler-32, or any four consecutive bytes of an MD5, SHA-1 or SHA-2 digest of
   them. It is probably computed over a build artifact that is not in the image.
+  Since 2026-12-21 `conwrt zytrx info` and `conwrt analyze image` print the
+  field with a note that it is a dummy and that no receiver read so far loads
+  it.
 - Outside this document: the NR5101's receiver (#1270), the NR7103 plain-image
   question (#1271), the offline evidence round (#1273), the next first transfers
   (#1274). `docs/zycast/device-status.md` section 6 lists them all.

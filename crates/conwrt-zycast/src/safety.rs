@@ -34,7 +34,7 @@
 //! deliberately ephemeral source port).
 
 use crate::image::{ImageKind, LoadedImage};
-use crate::profile::{AfterWrite, ImageFormat, Profile, ReceiverClass};
+use crate::profile::{AfterWrite, ImageFormat, ModelIdOrder, Profile, ReceiverClass};
 use conwrt_protocols::zycast_wire::ImageType;
 use std::fmt;
 use std::fs::File;
@@ -361,25 +361,40 @@ pub fn evaluate(
         });
 
         // --- model-id gate -----------------------------------------------
-        let expected = profile.model_id();
+        // Compared over the four bytes as the file stores them, in the byte
+        // order the profile names (`model_id_order`).
+        let expected = profile.model_id_in_file();
         let got = img.model_id();
         let status = match (expected, got) {
             (Some(exp), Some(g)) => {
                 if exp == g {
                     GateStatus::Pass(format!(
-                        "image model id {:#010x} matches {}",
-                        g, profile.model
+                        "image model id {:#010x} matches {} ({} order)",
+                        g, profile.model, profile.zytrx.model_id_order
                     ))
                 } else {
-                    GateStatus::Fail(format!(
+                    let mut msg = format!(
                         "image model id {:#010x} ({}) does not match the selected \
-                         profile {} ({:#010x}). Flashing another model's image is \
-                         the classic way to brick a device.",
+                         profile {} ({:#010x}, {} order). Flashing another model's \
+                         image is the classic way to brick a device.",
                         g,
                         img.board_id().unwrap_or("?"),
                         profile.model,
-                        exp
-                    ))
+                        exp,
+                        profile.zytrx.model_id_order
+                    );
+                    let other_order = match profile.zytrx.model_id_order {
+                        ModelIdOrder::Digits => profile.model_id().map(u32::swap_bytes),
+                        ModelIdOrder::Reversed => profile.model_id(),
+                    };
+                    if other_order == Some(g) {
+                        msg.push_str(&format!(
+                            " It carries this profile's own digits in the other byte \
+                             order; profile {} stores them in {} order.",
+                            profile.model, profile.zytrx.model_id_order
+                        ));
+                    }
+                    GateStatus::Fail(msg)
                 }
             }
             (None, Some(g)) => {
@@ -591,6 +606,31 @@ mod tests {
         let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
         assert!(!g.ok());
         assert!(g.first_failure().unwrap().name == "model-id");
+    }
+
+    #[test]
+    fn reversed_model_id_order_is_compared_in_the_profiles_order() {
+        let json = crate::profile::tests::MINIMAL.replace(
+            "\"model_id\": \"0x01020304\"",
+            "\"model_id\": \"0x05010001\", \"model_id_order\": \"reversed\"",
+        );
+        let p = Profile::from_json(&json).unwrap();
+        assert_eq!(p.model_id_in_file(), Some(0x0100_0105));
+
+        // The four digit bytes as the vendor package stores them.
+        let good = zytrx_image(0x0100_0105, "TEST-1", 4096);
+        let g = evaluate(&p, ImageType::Ras, Some(&good), &Overrides::default());
+        assert!(g.ok(), "{}", g);
+
+        // The same digits in digit order: this model's number, wrong bytes.
+        let wrong = zytrx_image(0x0501_0001, "TEST-1", 4096);
+        let g = evaluate(&p, ImageType::Ras, Some(&wrong), &Overrides::default());
+        let first = g.first_failure().expect("the gate refuses");
+        assert_eq!(first.name, "model-id");
+        match &first.status {
+            GateStatus::Fail(m) => assert!(m.contains("other byte order"), "{m}"),
+            other => panic!("expected a failure, got {:?}", other),
+        }
     }
 
     #[test]

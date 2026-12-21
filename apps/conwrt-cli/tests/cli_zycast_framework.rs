@@ -519,6 +519,72 @@ fn a_profile_model_id_refuses_another_models_image_despite_every_override() {
 }
 
 #[test]
+fn zytrx_build_writes_the_model_id_in_the_profiles_byte_order() {
+    use conwrt_protocols::zytrx::{HEADER_LEN, OFF_MODELID, ZytrxHeader};
+    // The NR5101's vendor package stores its four model-id digits reversed
+    // (`01 00 01 05`); the NR7101's stores them in digit order
+    // (`07 01 00 01`). `zytrx build` follows the profile either way.
+    let dir = tmpdir("model-id-order");
+    let payload = dir.join("payload.bin");
+    std::fs::write(&payload, vec![0x33u8; 1024]).unwrap();
+    for (profile, want) in [
+        ("nr5101", [0x01, 0x00, 0x01, 0x05]),
+        ("nr7101", [0x07, 0x01, 0x00, 0x01]),
+    ] {
+        let out = dir.join(format!("{profile}.bin"));
+        let status = conwrt()
+            .args([
+                "zytrx",
+                "build",
+                "--profile",
+                profile,
+                "--sw-version",
+                "x",
+                payload.to_str().unwrap(),
+                "--output",
+                out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status;
+        assert!(status.success(), "zytrx build failed for {profile}");
+        let data = std::fs::read(&out).unwrap();
+        assert_eq!(&data[OFF_MODELID..OFF_MODELID + 4], &want[..], "{profile}");
+    }
+
+    // The NR5101's digits in the NR7101's order, as an older build wrote
+    // them: analyze still names the profile and says the gate refuses it.
+    let mut hdr = [0u8; HEADER_LEN];
+    ZytrxHeader::build(
+        &[0x33u8; 1024],
+        "NR5101",
+        "MT7621A",
+        0x0501_0001,
+        "x",
+        &mut hdr,
+    );
+    let mut old = hdr.to_vec();
+    old.extend_from_slice(&[0x33u8; 1024]);
+    let old_path = dir.join("nr5101-digit-order.bin");
+    std::fs::write(&old_path, &old).unwrap();
+    let out = conwrt()
+        .args(["analyze", "image", old_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("matches profile 'NR5101'"), "{text}");
+    assert!(
+        text.contains(
+            "note: profile NR5101 stores its model id in reversed order \
+             (0x01000105); the send gate refuses these bytes"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("kernelCs  : 0x12345678 (the dummy"), "{text}");
+}
+
+#[test]
 fn signature_gated_profile_send_is_refused() {
     let dir = tmpdir("sig");
     let payload = dir.join("payload.bin");

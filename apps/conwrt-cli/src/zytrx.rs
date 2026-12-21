@@ -67,11 +67,14 @@ pub fn run(cmd: ZytrxCommand) -> Result<(), String> {
                     p.model
                 )
             })?;
+            // The four digit bytes go into the file in the byte order the
+            // profile names: what the model's vendor package uses.
+            let file_id = p.model_id_in_file().expect("model id parsed above");
             ZytrxHeader::build(
                 &payload,
                 &p.zytrx.board_id,
                 &chip_id,
-                model_id,
+                file_id,
                 &sw_version,
                 &mut hdr,
             );
@@ -86,11 +89,12 @@ pub fn run(cmd: ZytrxCommand) -> Result<(), String> {
             std::fs::write(&out_path, &out)
                 .map_err(|e| format!("cannot write {}: {}", out_path.display(), e))?;
             println!(
-                "wrote {} ({} bytes) for {} (model id {:#010x})",
+                "wrote {} ({} bytes) for {} (model id {:#010x}, {} order in the file)",
                 out_path.display(),
                 out.len(),
                 p.model,
-                model_id
+                model_id,
+                p.zytrx.model_id_order
             );
             Ok(())
         }
@@ -109,10 +113,19 @@ pub fn run(cmd: ZytrxCommand) -> Result<(), String> {
             println!("code     : {:?}", h.code.unwrap_or(""));
             println!("chipid   : {:?}", h.chipid.unwrap_or(""));
             println!("boardid  : {:?}", h.boardid.unwrap_or(""));
-            println!("modelid  : {:#010x}", h.modelid);
+            println!(
+                "modelid  : {:#010x} (the same four bytes reversed: {:#010x})",
+                h.modelid,
+                h.modelid.swap_bytes()
+            );
             println!("swVerInt : {:?}", h.sw_version_int.unwrap_or(""));
             println!("swVerExt : {:?}", h.sw_version_ext.unwrap_or(""));
-            println!("kernelCs : {:#010x}", h.kernel_chksum);
+            let chksum_note = if h.kernel_chksum == conwrt_protocols::zytrx::DEFAULT_KERNEL_CHKSUM {
+                " (the dummy conwrt writes; no known receiver reads this field)"
+            } else {
+                " (unchecked: no known receiver reads this field)"
+            };
+            println!("kernelCs : {:#010x}{}", h.kernel_chksum, chksum_note);
             // full verification (may fail if payload is damaged)
             match ZytrxHeader::parse(&data) {
                 Ok(_) => println!("verify   : all CRCs OK"),
