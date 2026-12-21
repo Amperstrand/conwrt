@@ -86,7 +86,7 @@ GENERATIONS: dict[bytes, tuple[str, int, str]] = {
 # Model ids that were READ off an artifact, with what the artifact was. The
 # rule's output for any other name is a prediction, and ``model-id`` says so.
 MEASURED: dict[str, tuple[int, str]] = {
-    "NR7101": (0x07010001, "OpenWrt zytrx.c board table (in-repo oracle copy)"),
+    "NR7101": (0x07010001, "OpenWrt zytrx.c board table and vendor images V1.00(ABUV.11)C0, V1.00(ABUV.8)C0"),
     "LTE3301-PLUS": (0x03030001, "OpenWrt zytrx.c board table and vendor image V1.00(ABQU.9)C0"),
     "LTE5398-M904": (0x05030908, "OpenWrt zytrx.c board table and vendor image V1.00(ABQV.6)C0"),
     "LTE7490-M904": (0x07040900, "OpenWrt zytrx.c board table and vendor image 1.00(ABQY.7)C0"),

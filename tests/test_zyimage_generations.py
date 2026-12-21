@@ -360,6 +360,8 @@ REAL_IMAGES = {
     "95667764de328a80c5f05aa7014bacec": ("hdr0-380-be", "LTE7490-M904", "1.00(ABQY.7)C0", "MT7621A", 0, "uimage", "be", 0, 0, None),
     "91e5052a8e490740e8d97bc63e7a6845": ("hdr0-380-be", "LTE7480-M804", "1.00(ABRA.9)C0", "MT7621A", 0, "uimage", "neither", 0, 0, None),
     "d5820b3699bd8ae1767ee12aa7ad382c": ("hdr0-380-be", "LTE3301-PLUS", "V1.00(ABQU.9)C0", "MT7621A", 0, "uimage", "be", 0, 0, None),
+    "9190e41ef1a4cf584cbd24c0c0bd66de": ("hdr0-380-be", "NR7101", "1.00(ABUV.11)C0", "MT7621A", 0, "uimage", "be", 0, 0, None),
+    "80524f7ae4a021b1b292fb53c90ad1ed": ("hdr0-380-be", "NR7101", "1.00(ABUV.8)C0", "MT7621A", 0, "uimage", "be", 0, 0, None),
 }
 
 
