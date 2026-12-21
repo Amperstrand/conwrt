@@ -317,7 +317,9 @@ the NR5101 it writes the model id in the byte order the vendor did not use (issu
 006, W2). `hdr2 build` derives the NR7102's 656-byte little-endian header from a
 stock header: only the lengths, both CRCs, the model id and the version are set,
 because the stock header carries fields conwrt does not model (the kernel load
-address, the product code). A template that does not verify by itself is refused.
+address, the product code). A template that does not verify by itself, that
+belongs to an encrypted image, or that carries another board's id than the
+profile is refused.
 
 ## 5. Corrections made on 2026-12-20
 

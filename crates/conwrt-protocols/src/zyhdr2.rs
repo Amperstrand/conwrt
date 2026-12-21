@@ -333,9 +333,10 @@ impl<'a> Hdr2Header<'a> {
 
     /// Serialize a header for `payload` into `out`, starting from
     /// `template`: the first 656 bytes of a stock image, which must verify
-    /// by itself. Only the lengths, both CRCs, the model id and the version
-    /// strings are set; the signature block and the tail length are zeroed;
-    /// every other field is the template's.
+    /// by itself and must not be the header of an encrypted image (the
+    /// payload here is plain). Only the lengths, both CRCs, the model id
+    /// and the version strings are set; the signature block and the tail
+    /// length are zeroed; every other field is the template's.
     pub fn build_from_template(
         template: &[u8],
         payload: &[u8],
@@ -355,6 +356,11 @@ impl<'a> Hdr2Header<'a> {
         if le32(template, OFF_CRC32_H) != header_crc(template) {
             return Err(Hdr2Error::TemplateUnusable(
                 "its header CRC does not verify",
+            ));
+        }
+        if le32(template, OFF_FW_ENCRYPT) != 0 {
+            return Err(Hdr2Error::TemplateUnusable(
+                "it is the header of an encrypted image",
             ));
         }
         if payload.len() > u32::MAX as usize - HEADER_LEN {
@@ -794,6 +800,15 @@ mod tests {
         assert_eq!(
             Hdr2Header::build_from_template(&not_hdr2, &[0; 32], NR7102, "v", &mut hdr),
             Err(Hdr2Error::TemplateUnusable("not an HDR2 header"))
+        );
+        let mut encrypted = stock_like_header(NR7102, "v");
+        put_le32(&mut encrypted, OFF_FW_ENCRYPT, 1);
+        seal(&mut encrypted);
+        assert_eq!(
+            Hdr2Header::build_from_template(&encrypted, &[0; 32], NR7102, "v", &mut hdr),
+            Err(Hdr2Error::TemplateUnusable(
+                "it is the header of an encrypted image"
+            ))
         );
     }
 

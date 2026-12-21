@@ -7,7 +7,9 @@
 //!   header (the first 656 bytes of a stock image). The stock header carries
 //!   fields this tool does not model (the kernel load address, the product
 //!   code), so it is kept, and only the lengths, both CRCs, the model id and
-//!   the version are set. Offline; nothing is sent.
+//!   the version are set. A template that does not verify, that belongs to an
+//!   encrypted image, or that carries another board's id than the profile is
+//!   refused. Offline; nothing is sent.
 
 use clap::Subcommand;
 use conwrt_protocols::zyhdr2::{self, GateReport, Hdr2Header, check};
@@ -122,15 +124,39 @@ fn report(report: &GateReport) -> bool {
     report.all_pass()
 }
 
-fn profile_model_id(profile: &Option<String>) -> Result<Option<u32>, String> {
+/// The profile named on the command line, if any.
+fn named_profile(
+    profile: &Option<String>,
+) -> Result<Option<&'static conwrt_zycast::Profile>, String> {
     match profile {
-        Some(name) => {
-            let p = registry::get(name).ok_or_else(|| format!("unknown profile '{}'", name))?;
-            p.model_id()
-                .map(Some)
-                .ok_or_else(|| format!("profile '{}' has no model id", p.model))
-        }
+        Some(name) => registry::get(name)
+            .map(Some)
+            .ok_or_else(|| format!("unknown profile '{}'", name)),
         None => Ok(None),
+    }
+}
+
+fn profile_model_id(profile: Option<&conwrt_zycast::Profile>) -> Result<Option<u32>, String> {
+    match profile {
+        Some(p) => p
+            .model_id()
+            .map(Some)
+            .ok_or_else(|| format!("profile '{}' has no model id", p.model)),
+        None => Ok(None),
+    }
+}
+
+/// The partition size to compare against: the flag, else the profile's
+/// largest partition, else none.
+fn partition_limit(flag: Option<u32>, profile: Option<&conwrt_zycast::Profile>) -> Option<u32> {
+    match (flag, profile) {
+        (Some(n), _) => Some(n),
+        (None, Some(p)) => p
+            .partitions
+            .iter()
+            .filter_map(|part| u32::try_from(part.size).ok())
+            .max(),
+        (None, None) => None,
     }
 }
 
@@ -145,16 +171,9 @@ pub fn run(cmd: Hdr2Command) -> Result<(), String> {
             let h = Hdr2Header::parse_lenient(&data)
                 .map_err(|e| format!("{}: {}", path.display(), e))?;
             show(&path, &data, &h);
-            let expected = profile_model_id(&profile)?;
-            let limit = match (partition_size, profile.as_deref().and_then(registry::get)) {
-                (Some(n), _) => Some(n),
-                (None, Some(p)) => p
-                    .partitions
-                    .iter()
-                    .filter_map(|part| u32::try_from(part.size).ok())
-                    .max(),
-                (None, None) => None,
-            };
+            let p = named_profile(&profile)?;
+            let expected = profile_model_id(p)?;
+            let limit = partition_limit(partition_size, p);
             println!("receivers : what the stock daemon and the bootloader's boot path check");
             let all = report(&check(&data, expected, limit));
             if all {
@@ -182,10 +201,19 @@ pub fn run(cmd: Hdr2Command) -> Result<(), String> {
         } => {
             let template = read(&template)?;
             let t = Hdr2Header::parse_lenient(&template).map_err(|e| format!("template: {}", e))?;
-            let model_id = match profile_model_id(&profile)? {
+            let p = named_profile(&profile)?;
+            let model_id = match profile_model_id(p)? {
                 Some(m) => m,
                 None => t.modelid,
             };
+            if let (Some(p), Some(board)) = (p, t.boardid) {
+                if !board.is_empty() && board != p.zytrx.board_id {
+                    return Err(format!(
+                        "the template carries board id {}, the profile is {}",
+                        board, p.zytrx.board_id
+                    ));
+                }
+            }
             let version =
                 sw_version.unwrap_or_else(|| t.sw_version_int.unwrap_or_default().to_string());
             if version.is_empty() {
@@ -206,7 +234,7 @@ pub fn run(cmd: Hdr2Command) -> Result<(), String> {
             let built = Hdr2Header::parse_lenient(&image).map_err(|e| e.to_string())?;
             show(&input, &image, &built);
             println!("receivers : what the stock daemon and the bootloader's boot path check");
-            if !report(&check(&image, Some(model_id), None)) {
+            if !report(&check(&image, Some(model_id), partition_limit(None, p))) {
                 return Err("the built image does not pass its own gates; nothing written".into());
             }
             let out_path = output.unwrap_or_else(|| {
