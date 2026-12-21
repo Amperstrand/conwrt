@@ -150,7 +150,15 @@
       "doors_kept": [
         "stock telnet survives if slot2 rejected"
       ],
-      "risk": "kernel-panics-after-valid-header = boot loop until serial"
+      "risk": "kernel-panics-after-valid-header = boot loop until serial",
+      "resources_required": [
+        "ssh-service",
+        "stock-ssh",
+        "packet-observer"
+      ],
+      "envelope": [
+        "partition-backup"
+      ]
     },
     "uboot-tftp": {
       "description": "Serial-gated on this bootbase generation: the atnr AT-command TFTP flash (no password). ESC into the Z-Loader shell within the bootdelay, then atnr 1,<file> with the tftpd on the host alias 192.168.1.3 (the bootloader's baked-in default server).",
@@ -158,7 +166,14 @@
       "client_ip": "192.168.1.3",
       "client_subnet": "255.255.255.0",
       "requires_serial": true,
-      "kit": "recipes/zyxel/lte3316-m604/recovery-kit/ (staged images + tftpd + the procedure)"
+      "kit": "recipes/zyxel/lte3316-m604/recovery-kit/ (staged images + tftpd + the procedure)",
+      "resources_required": [
+        "serial-console",
+        "tftp-server"
+      ],
+      "envelope": [
+        "partition-backup"
+      ]
     }
   },
   "backup": {
