@@ -2,9 +2,10 @@
 //!
 //! Three analysis lines:
 //!
-//! * `analyze image <file>` — classify a firmware image (zytrx/uImage/
-//!   bootbase/raw), verify all CRCs, dump every header field, and match
-//!   it against the model registry by model id / board id.
+//! * `analyze image <file>` — classify a firmware image (zytrx/HDR2/HDR1/
+//!   an NR7302 ZIP-FOTA container/uImage/bootbase/raw), verify all CRCs,
+//!   dump every header field, and match it against the model registry by
+//!   model id / board id.
 //! * `analyze bootloader <file>` — scan a bootloader (or full NAND dump)
 //!   for the fingerprint database strings, identify the bootloader
 //!   family, and report which profiles use that family. The strings are
@@ -169,6 +170,134 @@ fn analyze_image(path: &std::path::Path) -> Result<(), String> {
             }
             println!("note      : 'conwrt hdr2 check <file>' evaluates this image");
             println!("            against what the stock daemon and the bootloader check.");
+        }
+        imglib::ImageKind::Hdr1 {
+            board_id,
+            chip_id,
+            model_id,
+            version,
+            payload_len,
+        } => {
+            println!("format    : zytrx (HDR1), both CRCs verified");
+            println!("board id  : {}", board_id);
+            println!("chip id   : {}", chip_id);
+            println!(
+                "model id  : {:#010x} (big-endian BCD, digit order)",
+                model_id
+            );
+            println!("version   : {}", version);
+            println!(
+                "payload   : {} bytes (the rest of the file; its format is not known)",
+                payload_len
+            );
+            let matches: Vec<&Profile> = registry::all()
+                .into_iter()
+                .filter(|p| {
+                    p.model_id() == Some(*model_id)
+                        || p.zytrx.board_id.eq_ignore_ascii_case(board_id)
+                })
+                .collect();
+            if matches.is_empty() {
+                println!("registry  : no profile matches this model id or board id");
+            } else {
+                for m in matches {
+                    println!(
+                        "registry  : matches profile '{}' (grade {})",
+                        m.model, m.evidence.grade
+                    );
+                    if m.image_format() == conwrt_zycast::profile::ImageFormat::ZipFota {
+                        println!(
+                            "            note: {} takes {}; on its own this is the boot \
+                             image without its archive",
+                            m.model,
+                            m.image_format().description()
+                        );
+                    }
+                }
+            }
+        }
+        imglib::ImageKind::ZipFota(f) => {
+            use conwrt_zycast::zip_fota::{BootImageStatus, EXPECTED_MEMBERS};
+            println!(
+                "format    : NR7302 ZIP-FOTA container (Qualcomm SDX65), {} members",
+                f.members.len()
+            );
+            for m in &f.members {
+                let method = match m.method {
+                    0 => "stored",
+                    8 => "deflated",
+                    _ => "method?",
+                };
+                let known = EXPECTED_MEMBERS.contains(&m.name.as_str());
+                println!(
+                    "member    : {} ({} bytes, {}, crc32 {:08x}){}",
+                    m.name,
+                    m.size,
+                    method,
+                    m.crc32,
+                    if known {
+                        ""
+                    } else {
+                        "  (not in the field tooling's member list)"
+                    }
+                );
+            }
+            match &f.boot_image {
+                BootImageStatus::Verified(boot) => {
+                    println!(
+                        "boot image: {} header verified (both CRCs)",
+                        boot.generation
+                    );
+                    println!("board id  : {}", boot.board_id);
+                    println!("chip id   : {}", boot.chip_id);
+                    println!("model id  : {:#010x}", boot.model_id);
+                    if !boot.version.is_empty() {
+                        println!("version   : {}", boot.version);
+                    }
+                    if let Some(other) = f.boot_generation_mismatch() {
+                        println!(
+                            "            the NR7302 recipe pins HDR1; the send gate refuses {other}"
+                        );
+                    }
+                    let matches: Vec<&Profile> = registry::all()
+                        .into_iter()
+                        .filter(|p| {
+                            p.model_id() == Some(boot.model_id)
+                                || p.zytrx.board_id.eq_ignore_ascii_case(&boot.board_id)
+                        })
+                        .collect();
+                    if matches.is_empty() {
+                        println!("registry  : no profile matches this model id or board id");
+                    } else {
+                        for m in matches {
+                            println!(
+                                "registry  : matches profile '{}' (grade {})",
+                                m.model, m.evidence.grade
+                            );
+                        }
+                    }
+                }
+                BootImageStatus::Corrupt => {
+                    println!("boot image: stored but FAILED verification (ZIP CRC or its header)");
+                }
+                BootImageStatus::Compressed => println!(
+                    "boot image: compressed — its header could not be verified (structural \
+                     check only; run this on sdxlemur-boot.img after decompressing)"
+                ),
+            }
+            match f.manifest_ok {
+                Some(true) => println!("manifest  : all <image> entries name a member"),
+                Some(false) => {
+                    println!("manifest  : NAMES MEMBERS MISSING FROM THE ARCHIVE")
+                }
+                None => {
+                    println!("manifest  : not deep-checked (compressed, or its member CRC failed)")
+                }
+            }
+            println!(
+                "note      : the manifest's MD5 values are checked by \
+                 scripts/nr7302_container.py, not here."
+            );
         }
         imglib::ImageKind::UImage { name } => {
             println!("format    : bare uImage (no zytrx header)");

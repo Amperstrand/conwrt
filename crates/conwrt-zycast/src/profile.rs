@@ -33,7 +33,9 @@
 //!   after an accepted transfer. A profile without the block has the
 //!   bootloader-level receiver that listens on every boot.
 //! * `image_format` names the vendor container generation the receiver
-//!   takes; without it the plain `zytrx` (`HDR0`) generation.
+//!   takes; without it the plain `zytrx` (`HDR0`) generation. `hdr2` is the
+//!   656-byte little-endian generation, `zip_fota` the NR7302's ZIP archive
+//!   of FOTA partitions (see [`crate::zip_fota`]).
 //! * `send_hold` is a hold on `send` with its reason: nothing is sent to
 //!   that model until `--release-hold` is passed.
 
@@ -109,15 +111,27 @@ pub enum ImageFormat {
     Zytrx,
     /// The 656-byte little-endian header (`HDR2`), the EcoNet generation.
     Hdr2,
+    /// The NR7302's container: a ZIP archive of FOTA partitions whose boot
+    /// image carries an `HDR1` header (`crate::zip_fota`).
+    ZipFota,
 }
 
 impl ImageFormat {
-    /// The CLI builder for this generation.
+    /// What builds this generation. A `conwrt` builder where there is one;
+    /// the field tooling for the generations conwrt does not build.
     pub fn builder(self) -> &'static str {
         match self {
             Self::Zytrx => "conwrt zytrx build",
             Self::Hdr2 => "conwrt hdr2 build",
+            Self::ZipFota => {
+                "the field tooling (davidohne/Zyxel_NR7302 firmware/rebuild_firmware.sh)"
+            }
         }
+    }
+
+    /// Whether a `conwrt` command builds this generation.
+    pub fn has_builder(self) -> bool {
+        matches!(self, Self::Zytrx | Self::Hdr2)
     }
 
     /// The generation in words.
@@ -125,6 +139,10 @@ impl ImageFormat {
         match self {
             Self::Zytrx => "the plain generation (380-byte big-endian header)",
             Self::Hdr2 => "the HDR2 generation (656-byte little-endian header)",
+            Self::ZipFota => {
+                "the NR7302 ZIP-FOTA generation (a ZIP archive of FOTA partitions around \
+                 an HDR1 boot image)"
+            }
         }
     }
 
@@ -133,6 +151,7 @@ impl ImageFormat {
         match self {
             Self::Zytrx => "zytrx",
             Self::Hdr2 => "hdr2",
+            Self::ZipFota => "zip_fota",
         }
     }
 }
@@ -913,6 +932,32 @@ pub(crate) mod tests {
         assert_eq!(p.after_write(), AfterWrite::Reboot);
         assert_eq!(p.image_format(), ImageFormat::Zytrx);
         assert!(p.zycast.send_hold.is_none());
+    }
+
+    #[test]
+    fn a_zip_fota_profile_names_its_generation() {
+        // The profile spelling is the snake_case one every generation
+        // uses (`"zip_fota"`), not the hyphen the model is named by.
+        let text = MINIMAL.replace(
+            "\"evidence\": {",
+            "\"image_format\": \"zip_fota\",\n  \"evidence\": {",
+        );
+        let p = Profile::from_json(&text).unwrap();
+        assert_eq!(p.image_format(), ImageFormat::ZipFota);
+        assert_eq!(p.image_format().name(), "zip_fota");
+        assert_eq!(p.image_format().to_string(), "zip_fota");
+        assert!(!p.image_format().has_builder());
+        assert!(ImageFormat::Zytrx.has_builder() && ImageFormat::Hdr2.has_builder());
+        assert_eq!(
+            serde_json::to_string(&ImageFormat::ZipFota).unwrap(),
+            "\"zip_fota\""
+        );
+        // the hyphenated spelling is not accepted
+        let bad = MINIMAL.replace(
+            "\"evidence\": {",
+            "\"image_format\": \"zip-fota\", \"evidence\": {",
+        );
+        assert!(Profile::from_json(&bad).is_err());
     }
 
     /// `MINIMAL` with the block of a stock-userspace receiver, the plain

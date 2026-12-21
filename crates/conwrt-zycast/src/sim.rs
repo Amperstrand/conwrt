@@ -479,6 +479,16 @@ impl ReceiverSim {
             ImageFormat::Hdr2 => zyhdr2::check(data, self.profile.model_id(), None)
                 .daemon_refusal()
                 .map(|f| format!("Multiboot refuses the file: {f}")),
+            // The NR7302's ZIP-FOTA generation: nothing is known of what
+            // its receiver checks (no bootloader dump, no capture), so
+            // nothing is guessed. `simulate_transfer_with` refuses these
+            // profiles before an image is ever checked; this arm guards
+            // any other caller.
+            ImageFormat::ZipFota => Some(
+                "the checks of the ZIP-FOTA receiver are not known; the simulator does \
+                 not model them"
+                    .to_string(),
+            ),
         }
     }
 
@@ -799,6 +809,16 @@ pub fn simulate_transfer_with(
         },
         ov,
     )?;
+    // Nothing is known of what a ZIP-FOTA receiver checks, so there is no
+    // truthful receiver to simulate for that generation. Said before the
+    // geometry refusal: it is the more fundamental reason.
+    if profile.image_format() == ImageFormat::ZipFota {
+        return Err(crate::zycast::PlanError::Bad(format!(
+            "profile '{}': the checks of its ZIP-FOTA receiver are not known; \
+             the simulator does not model that generation",
+            profile.model
+        )));
+    }
     if effective_flash_geometry(profile).is_none() {
         return Err(crate::zycast::PlanError::Bad(format!(
             "profile '{}' has neither flash geometry nor a partition layout; \
@@ -949,9 +969,23 @@ fn hdr2_template(profile: &Profile) -> [u8; zyhdr2::HEADER_LEN] {
 }
 
 /// Generate a structurally valid image in the profile's generation (used
-/// by tests and the CLI self-test): a zytrx image, or an `HDR2` image
-/// whose payload starts with an LZMA-alone header as every stock one does.
+/// by tests and the CLI self-test): a zytrx image, an `HDR2` image whose
+/// payload starts with an LZMA-alone header as every stock one does, or a
+/// ZIP-FOTA container whose boot image carries the profile's identity
+/// (`size` is that image's payload; the archive adds its own overhead).
 pub fn make_test_image(profile: &Profile, size: usize, version: &str) -> Vec<u8> {
+    if profile.image_format() == ImageFormat::ZipFota {
+        let chip = profile.zytrx.chip_id.as_deref().unwrap_or("");
+        return crate::zip_fota::synthetic(
+            crate::zip_fota::BootIdentity {
+                model_id: profile.model_id().unwrap_or(0),
+                board_id: &profile.zytrx.board_id,
+                chip_id: chip,
+                version,
+            },
+            size,
+        );
+    }
     if profile.image_format() == ImageFormat::Hdr2 {
         let mut payload = vec![0u8; 13 + size];
         // The stock header bytes: properties 0x5d, dictionary 8 MiB.
