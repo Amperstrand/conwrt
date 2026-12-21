@@ -147,9 +147,14 @@ the decompressed stage 2.
 
 ### 7.1 What the boot path checks (Kernel and Kernel2)
 
-Function 0x83FB7CBC; argument 0 selects Kernel ("main"), 1 selects Kernel2
-("slave"). The boot code at 0x83FB1BF0, 0x83FB1E20 and 0x83FB1E30 tries main,
-then slave, and prints `no choose any image ,error!` when both fail.
+Function 0x83FB7CBC. One call checks one image and returns −1 at the first gate
+that fails: argument 0 selects Kernel ("main"), 1 selects Kernel2 ("slave").
+The caller decides what to try next. There are two callers (corrected
+2026-12-21): the boot function 0x83FB99F8, section 7.3, which is what runs at
+every boot, and the `linux` console command's handler 0x83FB1B94 (calls at
+0x83FB1BF0, 0x83FB1E20 and 0x83FB1E30: 0, then 0, then 1). The message
+`no choose any image ,error!` belongs to a call with any other argument, which
+no caller makes.
 
 | Gate | Reject message | Status | Evidence |
 |---|---|---|---|
@@ -160,9 +165,12 @@ then slave, and prints `no choose any image ,error!` when both fail.
 | the decompressed kernel must not overlap the bootloader's RAM image | `boot.img decompress kernel error, overlap bootram image.` | P | 0x83FB864C–0x83FB8680 |
 | `kernelChksum` (+0x16c) | never read | P | no instruction forms the header address +0x16c; every 0x16c displacement in the stage is stack-relative |
 
-**Which image is tried, and in what order (added 2026-12-21).** The handler behind
-the three call sites above is the bootloader's `linux` console command
-(command-table entry at file offset 0x3F494: handler 0x83FB1B94).
+**Which image is tried, and in what order (added 2026-12-21, corrected the same
+day).** The rows below describe the `linux` console command's handler
+(command-table entry at file offset 0x3F494: handler 0x83FB1B94). An earlier
+version called it the autoboot action. It is not: the boot path has its own
+function, 0x83FB99F8 (section 7.3), which makes the same two checks in the same
+order. The serial command stays a second way to boot an image by hand.
 
 | Claim | Status | Evidence |
 |---|---|---|
@@ -172,8 +180,8 @@ the three call sites above is the bootloader's `linux` console command
 | It then calls the check with 0 again and with 1 (0x83FB1E20, 0x83FB1E30); argument 1 verifies the image at `Kernel2`. Success prints `from main` (0x83FF1B5C) or `from slave` (0x83FF1B68) and stores a marker byte, 0 or 1, at one below the header's +0x80 value (0x80002000 in the stock header; what reads the marker was not traced) | P (the store), I (its meaning) | 0x83FB1E48, 0x83FB1EE8 |
 | When both fail it returns −1 to the command loop | P | 0x83FB1E3C–0x83FB1E44 |
 | Nothing else selects the image: the handler reads only the chip id (`*(0xBFB00064)`), the strap-class bit (`*(0xBFA10114)`) and `*(0xBFB40004)`. No reset-cause register, no watchdog status, no boot counter | P | every hardware address formed in 0x83FB1B94–0x83FB1F6C |
-| The `boot flag` and `MSTC … commit` messages are dead in this build: no instruction forms their addresses | P | strings @0x83FF3549, @0x83FF35AD, @0x83FF35E5, @0x83FF3646, @0x83FF8A41, @0x83FF8A5D; search over every `lui` + `addiu`/`ori` pair with either 16-bit high half |
-| A `TC Rescue Page` exists (HTML from file offset 0x46B3A), served by 0x83FCDD80 (callers 0x83FBDF80, 0x83FBE458). What starts it was not traced | X | strings; call sites |
+| The `boot flag` messages are live code, not dead. **Corrected 2026-12-21:** the earlier row searched for six string addresses that each lay one or two bytes past the start of the string. What they belong to: a digit stored in flash, read by 0x83FB86B0 (`==> boot flag = %d`) and written by 0x83FB893C. The boot function reads it after a failed check (section 7.3), and the two upgrade paths use it to choose the partition (`Upgrade to rootfs partition %d`). The three `MSTC …` functions (0x83FB87D4, 0x83FB8848, 0x83FB88D0) have no callers | P | references 0x83FB9D64, 0x83FB8960, 0x83FDF6A0, 0x83FE1584; the callers of the three functions |
+| A `TC Rescue Page` exists (HTML from file offset 0x46B3A). **Corrected 2026-12-21:** an earlier row named 0x83FCDD80 as the function that serves it, with two "callers" that are only epilogues nearby. 0x83FCDD80 is an option parser, called from 0x83FCDF80 and 0x83FCE458. The page is served by the HTTP request handler 0x83FB1FB0, which only `httpd_init` 0x83FB0654 registers (0x83FB06A0), which only the console command `httpd` starts (handler 0x83FB0590; command table 0x83FEF664, help text `Start Web Server`) | P | every reference to 0x83FB0590, 0x83FB0654, 0x83FB1FB0 and 0x83FCDD80; section 7.3 |
 
 **Consequence:** `Kernel2` is booted only when the image in `Kernel` fails the
 check in the table above. An image that passes it and hangs is booted again on
@@ -200,6 +208,7 @@ disables the model check.
 | CRC-32 of `[header length, end of file)` == +0x0c; CRC-32 of the 380-byte header with its +0x174 zeroed == +0x174 | `Wrong image checksum 0x%08X! should be 0x%08X`, `Wrong header checksum 0x%08X, should be 0x%08X` | P | 0x83FE30F0, 0x83FE3150–0x83FE31B0; strings @0x83FF8910, @0x83FF8A10 |
 | model id (+0x11c, 4 bytes) equal to the flashed id, unless disabled | `Wrong model ID!` / `Ignore checking model ID!` | P | 0x83FE31B4–0x83FE3204; flashed id at 0x840F0B40; `ATDC` = `disable check model mechanism` |
 | upgrade counter (+0x124) incremented while below 999, header CRC computed again | — | P | 0x83FE3210–0x83FE3268 |
+| after the write it prints `Update boot flag to %d` and then `writebootflagtoflash does not support.`: the boot-flag write after an upgrade is a stub in this build | — | P | 0x83FE3294–0x83FE32B4 |
 
 **Consequence, by static reading and never observed:** this path cannot accept the
 vendor's own `HDR2` package. A 656-byte header fails the first gate, because the
@@ -208,6 +217,69 @@ that passes the length gate needs a big-endian magic that no vendor package read
 far carries. On this build the `HDR2` format is handled by the boot path and by the
 stock userspace daemon, not by the bootloader's multicast client. A second helper
 (0x83FE2DCC) is called on every downloaded file before the validation and deals
-with flash page buffers; it was not traced to its end. Whether the client ever runs
-without the serial command, and for how long (`Hit any key to stop autoboot:%3d`),
-was not traced either.
+with flash page buffers; it was not traced to its end. Whether the client runs
+without the serial command is answered in section 7.3: its wait runs at every
+boot, but no path to its packet handler was found.
+
+### 7.3 The boot path, the wait before it and the halt after it (added 2026-12-21)
+
+Read the same way as the rest of this section; nothing here was observed on a
+unit.
+
+**How the boot is reached.** `main` (0x83FDDE5C) ends by reading the
+product-name byte at 0x840F0B00. When it is zero `main` prints
+`!!! Unknown product name of this board !!!` and runs a plain five-second wait
+for a serial key (0x83FDDD68: no Ethernet, no handler). Otherwise it calls
+0x83FE1150 with (5, 720). A return of 0 goes to the console loop (0x83FE0374,
+prompt `ZHAL> `); anything else goes to 0x83FDDD20, which reaches the boot
+function through 0x83FDF71C, 0x83FE1BBC and 0x83FB1F90.
+
+**The boot function, 0x83FB99F8.** An earlier version of section 7.1 took the
+`linux` console command for the autoboot action. The boot function is this one.
+
+| Claim | Status | Evidence |
+|---|---|---|
+| During init (0x83FB7840 → 0x83FBA39C) a byte at flash offset 0xFFB6, in the bootloader partition next to the tag `EGAP` at 0xFFB0, is copied to 0x84010FA0. Its low bit selects between two paths in the boot function. On the banked stock partition that byte is 0x00 | P (the copy and the readers); the byte was read off the dump | 0x83FBAC00, the only writer; readers 0x83FB9A5C, 0x83FB9D74, 0x83FB9FF4, 0x83FBA0B8 |
+| With the bit clear the function checks `Kernel` (call with argument 0 at 0x83FB9A6C). On failure it builds the `Kernel2` address, sets a second-pass flag in the delay slot of a jump and goes back to 0x83FB9A90, where it checks `Kernel2` (call with argument 1), whatever the boot-flag digit reads | P | 0x83FBA19C–0x83FBA1C8; 0x83FB9D94, 0x83FB9E00 |
+| When that fallback finds `Kernel2` valid and the digit read 0, it first hands the bootloader the digit 1 to write into flash, and stores 1 in the marker byte below the image's +0x80 value. The flash address is flash base + 0x200000 + `*(0x84010410)` − 9 × `*(0x8401179C)`. Its stock value was not read | P | 0x83FB9DC0–0x83FB9DD0; setter 0x83FB893C; write dispatcher 0x83FBDD64 |
+| When `Kernel2` fails too it prints `Dual image check failed, turn on red led!`, calls 0x83FB9528 with the argument 1, and returns −1. `no choose any image ,error!` is not printed on this path | P | 0x83FB9DA4–0x83FB9DBC, 0x83FB9E18–0x83FB9E2C; 0x83FB8144 |
+| With the bit set the function takes a dual-image path instead: it loads whichever image the digit names, `Kernel` for 1 and `Kernel2` for 0, **without the check**, through the copy helper 0x83FBDB60 or the decompressor 0x83FEF25C, and jumps to it | P | 0x83FB9E98–0x83FBA18C |
+| Nothing in the stage writes the byte at 0xFFB6: every instruction with the low half `0xFFB6` is one of the two reads | P | scan of every word of the stage |
+
+**The wait, 0x83FE1150.** The serial command `ATMB` (handler 0x83FDF390) calls
+the same function with `atoi` of its two arguments, or with 3 and 180 when they
+are missing.
+
+| Claim | Status | Evidence |
+|---|---|---|
+| It clears four download descriptors (0x83FFB7E0, 0x2024 bytes each), prints `Multiboot client version: 2.0`, clears three flags and one counter, and brings the Ethernet interface up at 192.168.1.1 with the MAC address read from 0x840F0B20 | P | 0x83FE1150–0x83FE120C; `0xC0A80101` at 0x83FE1C34; interface call 0x83FE1C4C |
+| It prints `\nHit any key to stop autoboot:%3d` with its first argument and waits that argument × 1000 ticks. The tick is 0x83FBCA6C; its unit was not measured | P (the arithmetic) | 0x83FE121C–0x83FE1250, 0x83FE12EC |
+| The wait ends three ways: the image-received flag (0x84049FE1), a key on the serial port (return 0), or the time (return −3). The function called inside the loop, 0x83FE1874, services the LED, not the network | P | 0x83FE1280, 0x83FE12CC–0x83FE12E4, 0x83FE12F0–0x83FE130C |
+| On the way in it stores the address of a packet handler, 0x83FE0A38, in the global 0x84010DA4; on every way out it stores 0 there | P | 0x83FE122C–0x83FE1238, 0x83FE1394–0x83FE1398 |
+| The handler checks that its second argument is 5631, the protocol's port number, and its fourth is 0x420, the payload length; that the buffer starts with `zyx`; then reads the 380-byte big-endian header of section 7.2 into the descriptors | P | 0x83FE0A94–0x83FE0B14; `zyx` @0x83FF83C8 |
+| **No path to the handler was found.** Nothing calls or jumps to 0x83FE0A38; its address is formed once, for that store. No instruction of either decompressed stage loads 0x84010DA4, forms its address, or holds it as a literal: every word of both stages was scanned for a load, a store or an address computation with the low half `0x0DA4`, and only the two stores match. The two functions called when the loop first finds no key, 0x83FE08E0 and 0x83FE08E8, are empty | P (the search) | stage 1 (0x7CA0 bytes) and stage 2 (0x603B0 bytes) |
+| When the wait ends with an image, the function prints `%s: download to address 0x%p, size=%u` for each descriptor that has one, writes it through 0x83FE2FD8 (section 7.2), prints `!!! Firmware upgrade success !!!` and then halts with `Reset your board! system halt...` (0x83FE0800); it does not reset | P | 0x83FE13A8–0x83FE15E8 |
+
+**After a failed boot.**
+
+| Claim | Status | Evidence |
+|---|---|---|
+| When the boot function returns −1, 0x83FDDD20 prints `\n!!! Fail to booting kernel !!!\n`, sets an LED pattern (0x83FE19D4) and calls 0x83FE0800 | P | 0x83FDDD20–0x83FDDD50 |
+| 0x83FE0800 prints `Reset your board! system halt...` and loops: the LED is serviced, the serial port is polled against a fixed four-byte control sequence with a window of 150 ticks per character, and only that sequence leaves the loop, into the console loop. Nothing of the network is started there | P | 0x83FE0800–0x83FE08DC; prompt `ZHAL> ` @0x83FF7B18 |
+| The `TC Rescue Page` needs that console. Its server is started by the console command `httpd` alone: the handler 0x83FB0590 has one reference (the command table at 0x83FEF664, help text `Start Web Server`), it is the only caller of `httpd_init` 0x83FB0654, and that is the only place the request handler 0x83FB1FB0 is registered. The request handler takes `username`, `passwd` and `filename=` from a multipart POST, compares the first two with fixed account strings compiled into the stage (not reproduced here), and accepts `tcboot.bin` and `tclinux.bin` | P | 0x83FEF664; 0x83FB0590; 0x83FB0610–0x83FB06A4; strings @0x83FF1BB1, @0x83FF1BCD, @0x83FF1BDC, @0x83FF1BE8, @0x83FF1BF4 |
+
+**Consequences, by static reading.**
+
+- For a stock unit the order of section 7.1 stands: `Kernel` whenever its check
+  passes, `Kernel2` only when that check fails, otherwise a halt. Two things
+  were missing from it. The first fallback to a valid `Kernel2` makes the
+  bootloader write one byte into flash (only when the boot-flag digit reads 0),
+  and the state after both checks fail is a halt loop whose one exit is the
+  serial port. Whether a watchdog resets the unit out of that loop was not
+  traced.
+- The multicast client's wait runs at every boot, for five countdown steps,
+  with the interface at 192.168.1.1. But no path delivers a datagram to its
+  handler, so by this reading the client receives nothing, at boot or under
+  `ATMB`. A resident part of the platform that is not in this partition cannot
+  be excluded by reading it. The rule does not change: a stream for another
+  model has no business on a segment where this unit is.
