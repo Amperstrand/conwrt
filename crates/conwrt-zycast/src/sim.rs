@@ -813,6 +813,15 @@ pub fn simulate_transfer_with(
                 .to_string(),
         );
     }
+    // The image types being sent, for the write-map refusal below (the
+    // files themselves move into the plan).
+    let mut types: Vec<String> = Vec::new();
+    for file in &files {
+        let ty = file.image_type.name().to_string();
+        if !types.contains(&ty) {
+            types.push(ty);
+        }
+    }
     // Gates first: blocked/signature-gated/unverified profiles must be
     // refused on their merits, not incidentally by missing geometry.
     let plan = build_plan(
@@ -844,6 +853,26 @@ pub fn simulate_transfer_with(
              the receiver simulator is unavailable for it",
             profile.model
         )));
+    }
+    // #1321: the write map is the simulator's model of where the receiver
+    // puts each image type (a real send never consults it). A profile
+    // with no target for a type being sent has nothing to say about this
+    // receiver's flash: refuse once, here — not as one rejection per file
+    // in a report that then runs to the datagram cap.
+    for ty in &types {
+        let modelled = profile
+            .zycast
+            .write_map
+            .get(ty)
+            .is_some_and(|targets| !targets.is_empty());
+        if !modelled {
+            return Err(crate::zycast::PlanError::Bad(format!(
+                "profile '{}': the profile records no write target for image type '{ty}' — \
+                 nothing is known of where this receiver writes, and the simulator does not \
+                 model it",
+                profile.model
+            )));
+        }
     }
     // A daemon that arms after power-on is placed on the sender's clock.
     // Without a measured arm time there is no saying where its window is.
