@@ -210,7 +210,8 @@ them is a hardware purchase:
   that are up answer as a GL-MT3000 (`glinet,gl-mt3000`) and a CF-WR632AX
   (`comfast,cf-wr632ax`); the NIC that reached the unit on 2026-12-18 is DOWN
   with `Link detected: no`; the FT232 consoles read silence at 57600.
-  `make failover-verify` has no target.
+  `make failover-verify` is in the Makefile and refuses to run without
+  `HOST=`; what is missing is a unit to point it at, not a target.
 
 An earlier version of this paragraph said "the bench has one healthy leg at a
 time ... so the second direction has nothing to move to", and ended "until a
