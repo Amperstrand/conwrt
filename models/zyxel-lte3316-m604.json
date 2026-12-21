@@ -12,7 +12,8 @@
     "device": "zyxel,lte3316-m604",
     "profile": "zyxel_lte3316-m604",
     "version": "0.0.0",
-    "_comment": "Requires the community MT7620 NFC NAND driver (openwrt-devel [PATCH 1/3] 2026-12-08, ramips: mt7620: add MediaTek MT7620 NAND controller driver) \u2014 not in mainline at port time; carried as a patch until upstreamed"
+    "_comment": "Requires the community MT7620 NFC NAND driver (openwrt-devel [PATCH 1/3] 2026-12-08, ramips: mt7620: add MediaTek MT7620 NAND controller driver) \u2014 not in mainline at port time; carried as a patch until upstreamed",
+    "default_ip": "192.168.1.1"
   },
   "hardware": {
     "soc": "MediaTek MT7620A (MIPS 24KEc @ 580MHz, mips32r2 LE)",
@@ -151,8 +152,12 @@
       "risk": "kernel-panics-after-valid-header = boot loop until serial"
     },
     "uboot-tftp": {
-      "description": "U-Boot serial menu options 1 (RAM) / 2 (flash); requires serial console",
-      "requires_serial": true
+      "description": "Serial-gated on this bootbase generation: the atnr AT-command TFTP flash (no password). ESC into the Z-Loader shell within the bootdelay, then atnr 1,<file> with the tftpd on the host alias 192.168.1.3 (the bootloader's baked-in default server).",
+      "recovery_ip": "192.168.1.1",
+      "client_ip": "192.168.1.3",
+      "client_subnet": "255.255.255.0",
+      "requires_serial": true,
+      "kit": "recipes/zyxel/lte3316-m604/recovery-kit/ (staged images + tftpd + the procedure)"
     }
   },
   "backup": {
