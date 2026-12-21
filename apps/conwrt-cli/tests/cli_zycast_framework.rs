@@ -87,6 +87,69 @@ fn a_flash_accepted_on_hardware_simulates_without_the_override() {
     assert!(text.contains("\"success\": true"), "{}", text);
 }
 
+/// #1309: a profile without a model id is not refused by `simulate` on
+/// the model-id gate, which would ask for an override against an image
+/// that does not exist (the simulator builds its own). The refusal, where
+/// there is one, names the model's own reason; where the run proceeds the
+/// report says that the gate was evaluated as allowed.
+#[test]
+fn a_profile_without_a_model_id_is_not_refused_by_simulate_on_the_model_id_gate() {
+    let model_id_line = "image carries 0x00000000";
+    for (profile, own_reason) in [
+        (
+            "nr7302",
+            "the checks of its ZIP-FOTA receiver are not known",
+        ),
+        ("dx5401-b1", "profile is blocked"),
+        ("ex5700", "profile is blocked"),
+    ] {
+        let out = conwrt()
+            .args(["zycast", "simulate", "--profile", profile])
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success(), "{profile}");
+        assert!(said.contains(own_reason), "{profile}: {said}");
+        assert!(!said.contains(model_id_line), "{profile}: {said}");
+    }
+    // The WSM20 with the override its grade asks for: the run proceeds and
+    // the report carries the assumption. (That its simulation then writes
+    // nothing is a separate finding on the profile's write map, #1309.)
+    let out = conwrt()
+        .args([
+            "zycast",
+            "simulate",
+            "--profile",
+            "wsm20",
+            "--allow-unverified",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let said = format!("{stdout}{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!said.contains(model_id_line), "{said}");
+    let report: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
+        panic!(
+            "the report is JSON ({e}): {}",
+            &stdout[..stdout.len().min(400)]
+        )
+    });
+    let notes = report["notes"]
+        .as_array()
+        .expect("the report carries notes");
+    assert!(
+        notes.iter().any(|n| n
+            .as_str()
+            .is_some_and(|n| n.contains("the profile has no known model id")
+                && n.contains("a real send needs --allow-unknown-model"))),
+        "{notes:?}"
+    );
+}
+
 #[test]
 fn full_user_journey_build_validate_analyze_simulate() {
     let dir = tmpdir("journey");

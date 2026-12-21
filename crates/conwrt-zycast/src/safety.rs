@@ -195,19 +195,28 @@ fn fota_container_under_other(wants: ImageFormat, bytes: usize, profile: &Profil
 /// The image-header outcome for a ZIP-FOTA container under a ZIP-FOTA
 /// profile, by how deeply its boot image could be verified.
 fn zip_fota_status(f: &ZipFota) -> GateStatus {
+    // #1307: a stored manifest that names members the archive does not
+    // hold fails the image, whatever the state of the boot image. The
+    // manifest is read on its own: an archive with a compressed boot image
+    // and a manifest naming missing members is no less inconsistent. The
+    // tooling writes the manifest from the same partition list it zips, so
+    // such a container is never one it built, and what the receiver does
+    // with a name that has no data is not known.
+    if let Some(false) = f.manifest_ok {
+        return GateStatus::Fail(format!(
+            "NR7302 ZIP-FOTA container: the manifest names members the archive does not \
+             hold ({}) — instructions the receiver cannot follow; the field tooling never \
+             writes one",
+            f.manifest_missing.join(", ")
+        ));
+    }
     match &f.boot_image {
         BootImageStatus::Verified(boot) => match boot.generation {
             BootGeneration::Hdr1 => {
                 let manifest = match f.manifest_ok {
                     Some(true) => "every <image> name in the manifest is a member",
-                    // PINNED, not endorsed. A manifest that names members
-                    // the archive does not hold is reported here and
-                    // nothing refuses the image for it: what the bootloader
-                    // does with such a name is not known, and the handoff
-                    // passed the image. Tracked in #1307;
-                    // the pin of this outcome is in the tests below.
-                    Some(false) => "MANIFEST NAMES MEMBERS THE ARCHIVE DOES NOT HOLD",
                     None => "manifest not deep-checked (compressed, or its member CRC failed)",
+                    Some(false) => unreachable!("checked before the boot image"),
                 };
                 GateStatus::Pass(format!(
                     "NR7302 ZIP-FOTA container: {} members, boot image HDR1 header \
@@ -296,9 +305,17 @@ pub fn evaluate(
     // --- receiver gate --------------------------------------------------
     let rx = profile.receiver.as_ref();
     let receiver_gate = match rx.map(|r| r.class) {
-        None | Some(ReceiverClass::Bootloader) => {
-            GateStatus::Pass("bootloader-level receiver: it listens on every boot".into())
-        }
+        // #1308: the sentence used to be "it listens on every boot", a
+        // measured fact for the NR7101 and an inference for its MT7621
+        // siblings; for other profiles it is neither, and a field report
+        // contradicts it for the NR7302. No profile declares a
+        // bootloader-level receiver, so the default says only what holds:
+        // the profile records none.
+        None | Some(ReceiverClass::Bootloader) => GateStatus::Pass(
+            "assumed bootloader-level: the profile records no receiver, so whether its \
+             window opens on every boot is not stated here"
+                .into(),
+        ),
         Some(ReceiverClass::Userspace) => {
             let timing = match (rx.unwrap().arms_after_s, rx.unwrap().waits_s) {
                 (Some(arm), Some(wait)) => {
@@ -311,7 +328,7 @@ pub fn evaluate(
                 (None, None) => "its arm time was not measured".to_string(),
             };
             let after = if profile.after_write() == AfterWrite::Parks {
-                "and accepts nothing more until a power cycle"
+                " and accepts nothing more until a power cycle"
             } else {
                 ""
             };
@@ -855,17 +872,40 @@ mod tests {
                     "{m}"
                 );
                 assert!(m.contains("not a rescue path"), "{m}");
+                // #1310: the joined sentence reads as one.
+                assert!(
+                    m.contains("once per boot and accepts nothing more until a power cycle"),
+                    "{m}"
+                );
+                assert!(!m.contains("bootand"), "{m}");
             }
             other => panic!("expected a warning, got {other:?}"),
         }
-        // The bootloader-level default passes silently.
+        // A receiver that reboots after a write adds nothing to the sentence.
+        let mut reboots = userspace(ImageFormat::Zytrx);
+        reboots.receiver.as_mut().unwrap().after_write = crate::profile::AfterWrite::Reboot;
+        let g1 = evaluate(&reboots, ImageType::Ras, Some(&img), &Overrides::default());
+        match &gate(&g1, "receiver").status {
+            GateStatus::Warn(m) => assert!(m.contains("once per boot. An image"), "{m}"),
+            other => panic!("expected a warning, got {other:?}"),
+        }
+        // #1308: the default passes, and says only what holds: no receiver
+        // is recorded, so the gate does not state that it listens on every
+        // boot.
         let g0 = evaluate(
             &profile(),
             ImageType::Ras,
             Some(&img),
             &Overrides::default(),
         );
-        assert!(matches!(gate(&g0, "receiver").status, GateStatus::Pass(_)));
+        match &gate(&g0, "receiver").status {
+            GateStatus::Pass(m) => {
+                assert!(m.contains("assumed bootloader-level"), "{m}");
+                assert!(m.contains("the profile records no receiver"), "{m}");
+                assert!(!m.contains("it listens on every boot"), "{m}");
+            }
+            other => panic!("expected the default to pass, got {other:?}"),
+        }
     }
 
     fn hdr2_image(model_id: u32, size: usize) -> LoadedImage {
@@ -1155,14 +1195,15 @@ mod tests {
         );
     }
 
-    // PINNED, not endorsed. The handoff passed a container whose manifest
-    // names members the archive does not hold, and no test covered it.
-    // What the bootloader does with such a name is not known, so the port
-    // keeps the outcome and names it instead of deciding it: tracked in
-    // #1307. When that issue is resolved, this test
-    // is the one to flip.
+    // #1307: a manifest that names members the archive does not hold
+    // fails the image-header gate, with the names, and no override
+    // carries it. The tooling writes the manifest from the same partition
+    // list it zips, so it never writes such a manifest; the handoff
+    // passed one, and no test covered it. The refusal comes before the
+    // boot image's state: a compressed boot image alone is a warning, and
+    // must not carry an inconsistent manifest past the gate with it.
     #[test]
-    fn a_manifest_naming_missing_members_still_passes_the_header_gate() {
+    fn a_manifest_naming_missing_members_fails_the_header_gate() {
         let p = zip_fota_profile();
         let data = crate::zip_fota::container_with(
             &crate::zip_fota::synthetic_boot_image(
@@ -1172,11 +1213,33 @@ mod tests {
             b"<fota><partition><image>missing.ubi</image></partition></fota>",
         );
         let img = loaded("<zip-fota>", data);
+        for ov in [Overrides::default(), every_override()] {
+            let g = evaluate(&p, ImageType::Ras, Some(&img), &ov);
+            assert!(!g.ok(), "{ov:?}: {g}");
+            let first = g.first_failure().unwrap();
+            assert_eq!(first.name, "image-header", "{ov:?}");
+            let h = first.to_string();
+            assert!(
+                h.contains("manifest names members the archive does not hold (missing.ubi)"),
+                "{ov:?}: {h}"
+            );
+        }
+
+        let mixed = crate::zip_fota::container_with_deflated_boot(
+            &crate::zip_fota::synthetic_boot_image(
+                crate::zip_fota::BootIdentity::nr7302(0x0102_0304, "v"),
+                64,
+            ),
+            b"<fota><partition><image>missing.ubi</image></partition></fota>",
+        );
+        let img = loaded("<zip-fota>", mixed);
         let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
-        assert!(g.ok(), "{}", g);
-        let h = gate(&g, "image-header").to_string();
+        assert!(!g.ok(), "{g}");
+        let first = g.first_failure().unwrap();
+        assert_eq!(first.name, "image-header", "{g}");
+        let h = first.to_string();
         assert!(
-            h.contains("MANIFEST NAMES MEMBERS THE ARCHIVE DOES NOT HOLD"),
+            h.contains("manifest names members the archive does not hold (missing.ubi)"),
             "{h}"
         );
     }

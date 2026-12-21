@@ -124,9 +124,12 @@ nothing else (recommended), with the host at a static address.
 Where the receiver lives is **unknown**. No bootloader, serial capture or stock rootfs of this
 model has been examined, and nothing in the repository names the loader: whether a Zyxel zloader
 is present at all is not known. The profile has no `receiver` block, so the receiver gate
-prints its default line ("bootloader-level receiver: it listens on every boot") for this
-model. That line is not evidence, and for a model whose window one account never saw it is
-misleading: tracked in #1308.
+prints its default line for this model: "assumed bootloader-level: the profile records no
+receiver, so whether its window opens on every boot is not stated here". Nothing is recorded either
+way here, and the line the gate used to print ("it listens on every boot") claimed a window
+that one account never saw. The sentence now says only what the profile carries (#1308); a
+third state that separates a captured receiver from an inferred one is still open, since it
+needs the profile to say which it is.
 
 ## 7. Corrections to the 2026-12-21 sandbox report
 
@@ -194,11 +197,18 @@ protocol under no name.
   - a compressed boot image is a warning (a structural check); a corrupt one, or one of another
     generation, is a failure;
   - the archive under any other profile's generation fails, with or without overrides;
-  - a bare HDR1 image under an HDR0 or HDR2 profile is a generation mismatch.
-- `sim.rs`: the simulator refuses the generation (nothing is known of the receiver to model).
-  Its first refusal names the model id, not that: the gates run first, and the synthetic image
-  carries `0x00000000` for a profile without a model id (#1309). `--allow-unknown-model` shows
-  the model's own refusal.
+  - a bare HDR1 image under an HDR0 or HDR2 profile is a generation mismatch;
+  - a stored manifest that names members the archive does not hold fails the image-header gate,
+    with the names, and no override carries it, whatever the state of the boot image (a
+    compressed boot image on its own is a warning; it does not carry an inconsistent manifest
+    past the gate). The tooling writes the manifest from the same
+    partition list it zips, so such a container is never one it built; what the receiver does
+    with a name that has no data is not known. (#1307, closed 2026-12-21.)
+- `sim.rs`: the simulator refuses the generation (nothing is known of the receiver to model),
+  and that is its first refusal. The gates run first, but where the profile has no model id
+  the model-id gate is evaluated as allowed for the simulator's own image — the synthetic
+  image carries `0x00000000`, and no packet leaves the host — and the report says so
+  (#1309). A real send still needs `--allow-unknown-model`.
 - `conwrt analyze image`: prints the member table, the boot image's header and the manifest
   check.
 - `crates/conwrt-zycast/profiles/zyxel-nr7302.json` (`image_format`, `sdx65-fota-zip`, the
@@ -207,13 +217,16 @@ protocol under no name.
   test. The Python side follows the tooling's member list, manifest layout and two CRC writes;
   the Rust side reads the same files through the CLI; every value both can see must match.
 
-Three things are **pinned, not endorsed**:
+Two things are **pinned, not endorsed**:
 
-1. A manifest that names a member the archive does not hold still passes the image-header gate
-   (with the failure named in the gate's text). Nothing is known of what the receiver does with
-   such a manifest; #1307 tracks it.
-2. The profile's `model_id` is empty, so a container passes only with `--allow-unknown-model`.
-3. A deflated container, which is what the tooling writes, is never deep-verified.
+1. The profile's `model_id` is empty, so a container passes only with `--allow-unknown-model`.
+2. A deflated container, which is what the tooling writes, is never deep-verified.
+
+A third pin is closed (2026-12-21): a manifest that names a member the archive does not hold
+fails the image-header gate, with the names. What the receiver does with such a manifest is
+still not known; the refusal does not wait on it. The manifest's MD5 values stay with the
+script: the tooling deflates every member, so a real image has no plain bytes for the CLI to
+hash.
 
 ## 10. Open questions
 

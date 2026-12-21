@@ -687,6 +687,9 @@ pub struct SimReport {
     pub files: Vec<SimFileOutcome>,
     /// The receiver of the profile, and its window when it arms late.
     pub receiver: ReceiverReport,
+    /// What the simulation assumed to run at all (#1309), each in plain
+    /// words for the operator.
+    pub notes: Vec<String>,
 }
 
 /// The sender's virtual clock: when each datagram leaves, from the plan's
@@ -794,6 +797,22 @@ pub fn simulate_transfer_with(
     driver: SimDriverConfig,
     ov: &Overrides,
 ) -> Result<SimReport, crate::zycast::PlanError> {
+    // #1309: where the profile has no known model id, the image carries
+    // none the model-id gate can check (the test image is built with
+    // 0x00000000), and the gate would refuse it for an image nobody
+    // holds. No packet leaves the host, so for such a profile that gate
+    // is evaluated as if the unknown id had been allowed — and the report
+    // says so. A real send still needs the operator's override.
+    let mut notes = Vec::new();
+    let mut gate_overrides = ov.clone();
+    if profile.model_id().is_none() && !ov.allow_unknown_model {
+        gate_overrides.allow_unknown_model = true;
+        notes.push(
+            "the profile has no known model id: the model-id gate was evaluated as \
+             allowed for the simulator's own image; a real send needs --allow-unknown-model"
+                .to_string(),
+        );
+    }
     // Gates first: blocked/signature-gated/unverified profiles must be
     // refused on their merits, not incidentally by missing geometry.
     let plan = build_plan(
@@ -807,7 +826,7 @@ pub fn simulate_transfer_with(
             loops: crate::zycast::LoopPolicy::Infinite,
             ..SendOptions::default()
         },
-        ov,
+        &gate_overrides,
     )?;
     // Nothing is known of what a ZIP-FOTA receiver checks, so there is no
     // truthful receiver to simulate for that generation. Said before the
@@ -938,6 +957,7 @@ pub fn simulate_transfer_with(
                 rejection: f.rejection.clone(),
             })
             .collect(),
+        notes,
         receiver: ReceiverReport {
             class: profile.receiver_class().name().to_string(),
             arms_after_s: profile.receiver.as_ref().and_then(|r| r.arms_after_s),

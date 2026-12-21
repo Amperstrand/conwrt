@@ -46,8 +46,10 @@ crates/conwrt-protocols    no_std: zycast packets + checksum
    pre-flight verification.
 9. **Simulator is profile-driven** — the NR7101 is one profile; the same
    sim runs every model in the matrix test.
-10. **Two receiver classes** — a profile without a `receiver` block has a
-   bootloader-level receiver that listens on every boot. A `receiver` block
+10. **Two receiver classes** — a profile without a `receiver` block is
+   assumed to have a bootloader-level receiver, and the receiver gate says
+   only that: the profile records no receiver, so whether its window
+   opens on every boot is not stated (#1308). A `receiver` block
    (`class: userspace`) describes a daemon in the vendor firmware: it arms
    `arms_after_s` after power-on, waits `waits_s` for a first packet and,
    with `after_write: parks`, takes one transfer per power cycle. The plan
