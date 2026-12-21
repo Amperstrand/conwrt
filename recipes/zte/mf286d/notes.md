@@ -54,6 +54,11 @@ registry + bench evidence, not here.
   use a clean supply during flash windows.
 - MAC derivation: single factory MAC; WAN/WLAN derive by +1/+2/+3 — ART/config
   partitions are irreplaceable per-unit data.
+- Boot-log lines that are NORMAL on a healthy unit: `power-on reason … cold boot`,
+  `smd_channel_probe_now … not initialized`, and the modem loader's
+  `Failed to load modem` (an early retry that succeeds later) appear on every
+  boot. Never diagnose from them alone; judge the modem by its interfaces coming
+  up (AT on ttyUSB2, QMI on cdc-wdm0).
 
 ## Recovery ladder (no serial available)
 

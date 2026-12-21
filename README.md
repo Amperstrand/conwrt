@@ -37,7 +37,7 @@ After flash, apply a profile:
 
 Each supported router is defined as structured JSON in `models/`. The engine is generic; the knowledge is data. Adding a new species = writing a JSON file, not code.
 
-See [models/zte-mf286d-v2.json](models/zte-mf286d-v2.json) for a full example — every lesson from a 48-hour reverse-engineering campaign captured as structured data: partition safety maps, recovery strategies, modem interfaces, diagnostics, and eSIM capabilities.
+See [models/zte-mf286d.json](models/zte-mf286d.json) for a full example — flash methods, partition maps, signatures and modem access as structured data, with the bench findings behind them.
 
 ## Quick Start
 
