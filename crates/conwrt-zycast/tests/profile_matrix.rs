@@ -223,6 +223,56 @@ fn blocked_grade_profiles_are_refused() {
     }
 }
 
+/// #1321: a profile that records no write target for the image being
+/// sent has nothing to say about where its receiver writes. The
+/// simulator refuses once, on that ground, after the gates — not with one
+/// rejection per file in a report that runs to the datagram cap.
+#[test]
+fn a_profile_with_no_write_target_for_the_image_is_refused_once() {
+    let held = conwrt_zycast::safety::Overrides {
+        allow_unverified: true,
+        ..conwrt_zycast::safety::Overrides::default()
+    };
+    let mut refused_here = 0;
+    for p in registry::all() {
+        let has_targets = p
+            .zycast
+            .write_map
+            .get(ImageType::Ras.name())
+            .is_some_and(|t| !t.is_empty());
+        if has_targets || sim::effective_flash_geometry(p).is_none() {
+            continue;
+        }
+        let img = sim::make_test_image(p, 4096, "9.99(TEST.0)");
+        let res = sim::simulate_transfer_with(
+            p,
+            vec![sim::file_input(ImageType::Ras, img)],
+            SimDriverConfig::default(),
+            &held,
+        );
+        match res {
+            // refused on its merits by a gate (blocked, signature gate, a
+            // hold): the earlier and the more fundamental reason
+            Err(PlanError::Gates(_)) => {}
+            Err(PlanError::Bad(msg)) => {
+                assert!(
+                    msg.contains("records no write target for image type 'ras'")
+                        && msg.contains("does not model it"),
+                    "{}: unclear refusal: {}",
+                    p.model,
+                    msg
+                );
+                refused_here += 1;
+            }
+            other => panic!("{} with no write map produced {:?}", p.model, other),
+        }
+    }
+    assert!(
+        refused_here >= 1,
+        "no profile reached the write-map refusal; the test proves nothing"
+    );
+}
+
 #[test]
 fn profiles_without_geometry_refuse_the_simulator_clearly() {
     for p in registry::all() {

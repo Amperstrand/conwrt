@@ -116,9 +116,10 @@ fn a_profile_without_a_model_id_is_not_refused_by_simulate_on_the_model_id_gate(
         assert!(said.contains(own_reason), "{profile}: {said}");
         assert!(!said.contains(model_id_line), "{profile}: {said}");
     }
-    // The WSM20 with the override its grade asks for: the run proceeds and
-    // the report carries the assumption. (That its simulation then writes
-    // nothing is a separate finding on the profile's write map, #1309.)
+    // The WSM20 with the override its grade asks for refuses on its own
+    // ground: its profile records no write target, so nothing is known of
+    // where its receiver writes (#1321). Said once, not as one rejection
+    // per file — and still not on the model-id line.
     let out = conwrt()
         .args([
             "zycast",
@@ -127,6 +128,36 @@ fn a_profile_without_a_model_id_is_not_refused_by_simulate_on_the_model_id_gate(
             "wsm20",
             "--allow-unverified",
         ])
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!out.status.success(), "{said}");
+    assert!(
+        said.contains("records no write target for image type 'ras'"),
+        "{said}"
+    );
+    assert!(!said.contains(model_id_line), "{said}");
+
+    // The same profile with a write target, from a file: the run proceeds
+    // and the report carries the assumption.
+    let dir = tmpdir("no-model-id");
+    let shipped = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/conwrt-zycast/profiles/zyxel-wsm20.json"
+    );
+    let mut profile: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(shipped).unwrap()).unwrap();
+    profile["zycast"]["write_map"] = serde_json::json!({ "ras": ["firmware"] });
+    let path = dir.join("wsm20-with-a-write-map.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&profile).unwrap()).unwrap();
+    let out = conwrt()
+        .args(["zycast", "simulate", "--profile"])
+        .arg(&path)
+        .arg("--allow-unverified")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
