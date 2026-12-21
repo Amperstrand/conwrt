@@ -88,3 +88,24 @@ header checksum and no fragmentation.
 The full chain: multicast accepted → UDP 5631 → receiver (byte-19 type,
 single-fold checksum) → chunk assembly → write to the inactive slot
 with max+1 sequence → boot picks the highest sequence.
+
+## THE DEFINITIVE FINDING (2026-12-21, the boot main at file 0x2000C)
+
+The automatic boot path decoded end-to-end:
+  Z-LOADER banner → init → bootdelay = **1 second hardcoded** (the env's 5 is
+  unused) → printf("Hit ESC key to stop autoboot:") → ONE loop iteration:
+  printf("%2d"), delay(1s), **kbhit()/getc() — the SERIAL keyboard only** →
+  boot from flash (slot selection by imageSequence). **NO network calls
+  anywhere in the automatic boot.**
+
+The "wait multiboot..." receiver function (file 0x26334), the ARP responder,
+the TFTP paths, and the AT commands are ALL serial-menu-gated on this
+generation (the 2019 MitraStar bootbase). The NR7101-class Z-Loaders
+auto-listen at every boot; this one does not — that is why every remote
+avenue (three zycast dialects incl. broadcast, the ARP probe across all
+boot windows, the reset-hold MRD restore — which worked, 3-blink-confirm)
+went into a void: the network never runs without serial.
+
+**Conclusion: serial is the only recovery door. Everything is prepared for
+it (the console driver, the tftpd on 192.168.1.3 with the validated image,
+the AT-command map with the no-password atnr TFTP flash, the full bank).**
