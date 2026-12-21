@@ -287,9 +287,11 @@ fn analyze_image(path: &std::path::Path) -> Result<(), String> {
             }
             match f.manifest_ok {
                 Some(true) => println!("manifest  : all <image> entries name a member"),
-                Some(false) => {
-                    println!("manifest  : NAMES MEMBERS MISSING FROM THE ARCHIVE")
-                }
+                Some(false) => println!(
+                    "manifest  : NAMES MEMBERS MISSING FROM THE ARCHIVE: {} \
+                     (zycast refuses this image)",
+                    f.manifest_missing.join(", ")
+                ),
                 None => {
                     println!("manifest  : not deep-checked (compressed, or its member CRC failed)")
                 }

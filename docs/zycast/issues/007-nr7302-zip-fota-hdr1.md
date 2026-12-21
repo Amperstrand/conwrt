@@ -197,7 +197,11 @@ protocol under no name.
   - a compressed boot image is a warning (a structural check); a corrupt one, or one of another
     generation, is a failure;
   - the archive under any other profile's generation fails, with or without overrides;
-  - a bare HDR1 image under an HDR0 or HDR2 profile is a generation mismatch.
+  - a bare HDR1 image under an HDR0 or HDR2 profile is a generation mismatch;
+  - a stored manifest that names members the archive does not hold fails the image-header gate,
+    with the names, and no override carries it. The tooling writes the manifest from the same
+    partition list it zips, so such a container is never one it built; what the receiver does
+    with a name that has no data is not known. (#1307, closed 2026-12-21.)
 - `sim.rs`: the simulator refuses the generation (nothing is known of the receiver to model).
   Its first refusal names the model id, not that: the gates run first, and the synthetic image
   carries `0x00000000` for a profile without a model id (#1309). `--allow-unknown-model` shows
@@ -210,13 +214,16 @@ protocol under no name.
   test. The Python side follows the tooling's member list, manifest layout and two CRC writes;
   the Rust side reads the same files through the CLI; every value both can see must match.
 
-Three things are **pinned, not endorsed**:
+Two things are **pinned, not endorsed**:
 
-1. A manifest that names a member the archive does not hold still passes the image-header gate
-   (with the failure named in the gate's text). Nothing is known of what the receiver does with
-   such a manifest; #1307 tracks it.
-2. The profile's `model_id` is empty, so a container passes only with `--allow-unknown-model`.
-3. A deflated container, which is what the tooling writes, is never deep-verified.
+1. The profile's `model_id` is empty, so a container passes only with `--allow-unknown-model`.
+2. A deflated container, which is what the tooling writes, is never deep-verified.
+
+A third pin is closed (2026-12-21): a manifest that names a member the archive does not hold
+fails the image-header gate, with the names. What the receiver does with such a manifest is
+still not known; the refusal does not wait on it. The manifest's MD5 values stay with the
+script: the tooling deflates every member, so a real image has no plain bytes for the CLI to
+hash.
 
 ## 10. Open questions
 

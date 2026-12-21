@@ -198,16 +198,23 @@ fn zip_fota_status(f: &ZipFota) -> GateStatus {
     match &f.boot_image {
         BootImageStatus::Verified(boot) => match boot.generation {
             BootGeneration::Hdr1 => {
+                // #1307: a stored manifest that names members the archive
+                // does not hold fails the image. The tooling writes the
+                // manifest from the same partition list it zips, so such a
+                // container is never one it built, and what the receiver
+                // does with a name that has no data is not known.
+                if let Some(false) = f.manifest_ok {
+                    return GateStatus::Fail(format!(
+                        "NR7302 ZIP-FOTA container: the manifest names members the \
+                         archive does not hold ({}) — instructions the receiver cannot \
+                         follow; the field tooling never writes one",
+                        f.manifest_missing.join(", ")
+                    ));
+                }
                 let manifest = match f.manifest_ok {
                     Some(true) => "every <image> name in the manifest is a member",
-                    // PINNED, not endorsed. A manifest that names members
-                    // the archive does not hold is reported here and
-                    // nothing refuses the image for it: what the bootloader
-                    // does with such a name is not known, and the handoff
-                    // passed the image. Tracked in #1307;
-                    // the pin of this outcome is in the tests below.
-                    Some(false) => "MANIFEST NAMES MEMBERS THE ARCHIVE DOES NOT HOLD",
                     None => "manifest not deep-checked (compressed, or its member CRC failed)",
+                    Some(false) => unreachable!("handled above"),
                 };
                 GateStatus::Pass(format!(
                     "NR7302 ZIP-FOTA container: {} members, boot image HDR1 header \
@@ -1186,14 +1193,13 @@ mod tests {
         );
     }
 
-    // PINNED, not endorsed. The handoff passed a container whose manifest
-    // names members the archive does not hold, and no test covered it.
-    // What the bootloader does with such a name is not known, so the port
-    // keeps the outcome and names it instead of deciding it: tracked in
-    // #1307. When that issue is resolved, this test
-    // is the one to flip.
+    // #1307: a manifest that names members the archive does not hold
+    // fails the image-header gate, with the names, and no override
+    // carries it. The tooling writes the manifest from the same partition
+    // list it zips, so it never writes such a manifest; the handoff
+    // passed one, and no test covered it.
     #[test]
-    fn a_manifest_naming_missing_members_still_passes_the_header_gate() {
+    fn a_manifest_naming_missing_members_fails_the_header_gate() {
         let p = zip_fota_profile();
         let data = crate::zip_fota::container_with(
             &crate::zip_fota::synthetic_boot_image(
@@ -1203,13 +1209,17 @@ mod tests {
             b"<fota><partition><image>missing.ubi</image></partition></fota>",
         );
         let img = loaded("<zip-fota>", data);
-        let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
-        assert!(g.ok(), "{}", g);
-        let h = gate(&g, "image-header").to_string();
-        assert!(
-            h.contains("MANIFEST NAMES MEMBERS THE ARCHIVE DOES NOT HOLD"),
-            "{h}"
-        );
+        for ov in [Overrides::default(), every_override()] {
+            let g = evaluate(&p, ImageType::Ras, Some(&img), &ov);
+            assert!(!g.ok(), "{ov:?}: {g}");
+            let first = g.first_failure().unwrap();
+            assert_eq!(first.name, "image-header", "{ov:?}");
+            let h = first.to_string();
+            assert!(
+                h.contains("manifest names members the archive does not hold (missing.ubi)"),
+                "{ov:?}: {h}"
+            );
+        }
     }
 
     #[test]

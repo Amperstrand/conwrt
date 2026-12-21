@@ -39,8 +39,8 @@
 //! against synthetic images built to exactly that recipe. The record is
 //! `docs/zycast/issues/007-nr7302-zip-fota-hdr1.md`.
 //!
-//! Three limits are known and pinned by the tests of this module and of
-//! [`crate::safety`]:
+//! Two limits are known and pinned by the tests of this module and of
+//! [`crate::safety`], and one former limit is closed:
 //!
 //! 1. The end-of-central-directory scan takes the last signature in the
 //!    search window, as Python's `zipfile` does. An archive comment that
@@ -48,8 +48,11 @@
 //!    refused as a broken ZIP rather than parsed.
 //! 2. A stored manifest whose ZIP CRC does not verify is reported like a
 //!    deflated one: not deep-checked.
-//! 3. A manifest that names members missing from the archive is reported,
-//!    and the `image-header` gate still passes the image.
+//! 3. (closed, #1307) A manifest that names members missing from the
+//!    archive is reported with their names, and the `image-header` gate
+//!    fails the image: the tooling writes the manifest from the same
+//!    partition list it zips, so a name without a member is never an
+//!    image it built, and what the receiver does with one is not known.
 
 use std::fmt;
 
@@ -167,6 +170,10 @@ pub struct ZipFota {
     /// archive. `None` when the manifest was not deep-checked: it is
     /// compressed, or it is stored and its ZIP CRC did not verify.
     pub manifest_ok: Option<bool>,
+    /// The `<image>` names in the manifest that are not members of the
+    /// archive, in manifest order, each once. Empty when every name is a
+    /// member and when the manifest was not deep-checked.
+    pub manifest_missing: Vec<String>,
 }
 
 impl ZipFota {
@@ -432,7 +439,9 @@ fn boot_status(bytes: &[u8]) -> BootImageStatus {
 /// Parse an NR7302 ZIP-FOTA container. `Ok` requires the boot image and
 /// the manifest members, a sound layout for every member and the bytes
 /// of every other stored member matching their CRC-32; the rest is
-/// reported, not enforced.
+/// reported, not enforced here (a stored manifest that names members
+/// the archive does not hold is reported with their names, and the
+/// `image-header` gate fails the image for it).
 pub fn parse(data: &[u8]) -> Result<ZipFota, ZipFotaError> {
     if !is_zip(data) {
         return Err(ZipFotaError::NotZip);
@@ -463,8 +472,10 @@ pub fn parse(data: &[u8]) -> Result<ZipFota, ZipFotaError> {
     // `<image>…</image>` name must be a member (the tooling's own
     // validator reports a listed image that is not in the archive).
     let mut manifest_ok = None;
+    let mut manifest_missing = Vec::new();
     if let Some(bytes) = member_bytes_verified(data, &dir, MANIFEST_MEMBER) {
-        manifest_ok = Some(manifest_names_ok(bytes, &dir));
+        manifest_missing = manifest_missing_names(bytes, &dir);
+        manifest_ok = Some(manifest_missing.is_empty());
     }
 
     // Every other stored member is a partition image, and the receiver
@@ -486,27 +497,30 @@ pub fn parse(data: &[u8]) -> Result<ZipFota, ZipFotaError> {
         members: dir.iter().map(|(m, _)| m.clone()).collect(),
         boot_image,
         manifest_ok,
+        manifest_missing,
     })
 }
 
 /// Heuristic manifest check (no XML dependency): every `<image>X` value
 /// must name a member. The manifest's MD5 values need the uncompressed
 /// bytes of every member, so they stay in the Python cross-check.
-fn manifest_names_ok(bytes: &[u8], dir: &Directory) -> bool {
+fn manifest_missing_names(bytes: &[u8], dir: &Directory) -> Vec<String> {
+    let mut missing: Vec<String> = Vec::new();
     let mut p = 0;
-    let mut ok = true;
     while let Some(start) = find_sub(bytes, b"<image>", p) {
         let s = start + b"<image>".len();
         let Some(e) = find_sub(bytes, b"</image>", s) else {
-            return false;
+            // an element that never closes: nothing after it can be read
+            missing.push(String::from_utf8_lossy(&bytes[s..]).into_owned());
+            break;
         };
         let name = String::from_utf8_lossy(&bytes[s..e]).into_owned();
-        if !dir.iter().any(|(m, _)| m.name == name) {
-            ok = false;
+        if !dir.iter().any(|(m, _)| m.name == name) && !missing.contains(&name) {
+            missing.push(name);
         }
         p = e;
     }
-    ok
+    missing
 }
 
 fn find_sub(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
@@ -910,20 +924,40 @@ mod tests {
         data[at] ^= 0xFF;
     }
 
-    // PINNED, not endorsed — module limit 3 (see the module docs). A
-    // manifest that names a member the archive does not hold is reported
-    // by `manifest_ok`, but nothing refuses the image for it: what the
-    // receiver does with a name that has no data is not known. The send
-    // gate passes such an image; the pin of that outcome is in
-    // `safety.rs`. Tracked in #1307.
+    // #1307: a manifest that names members the archive does not hold is
+    // reported with their names, each once and in manifest order, and an
+    // element that never closes counts as one. The `image-header` gate
+    // fails the image for it (pinned in `safety.rs`); the parser itself
+    // still reads the container, so that `analyze image` can say which
+    // names are missing.
     #[test]
-    fn a_manifest_naming_missing_members_is_reported_not_refused() {
+    fn a_manifest_naming_missing_members_is_reported_with_their_names() {
         let data = container_with(
             &synthetic_boot_image(nr7302("v"), 16),
-            b"<fota><partition><image>missing.ubi</image></partition></fota>",
+            b"<fota><partition><image>missing.ubi</image></partition>\
+              <partition><image>oemapp.ubi</image></partition>\
+              <partition><image>missing.ubi</image></partition>\
+              <partition><image>also-missing.bin</image></partition></fota>",
         );
         let f = parse(&data).expect("the container still parses");
         assert_eq!(f.manifest_ok, Some(false));
+        assert_eq!(f.manifest_missing, ["missing.ubi", "also-missing.bin"]);
+
+        let data = container_with(
+            &synthetic_boot_image(nr7302("v"), 16),
+            b"<fota><partition><image>never-closed.ubi</partition></fota>",
+        );
+        let f = parse(&data).expect("the container still parses");
+        assert_eq!(f.manifest_ok, Some(false));
+        assert_eq!(f.manifest_missing, ["never-closed.ubi</partition></fota>"]);
+
+        let f = parse(&container_with(
+            &synthetic_boot_image(nr7302("v"), 16),
+            b"<fota><partition><image>oemapp.ubi</image></partition></fota>",
+        ))
+        .expect("container");
+        assert_eq!(f.manifest_ok, Some(true));
+        assert!(f.manifest_missing.is_empty());
     }
 
     // PINNED, not endorsed — module limit 2. A stored manifest whose ZIP
