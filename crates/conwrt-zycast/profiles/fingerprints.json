@@ -47,6 +47,21 @@
       "notes": "zloader v2.02 was documented on the NBG6716 (ath79). The EX5601-T0 keeps a dedicated 'zloader' partition in its stock layout, wrapped in the BL2/FIP ARM Trusted Firmware chain — on that device the Multiboot receiver is the v1.6 signed variant. Treat 'zloader found' as 'investigate', not as 'zycast works'."
     },
     {
+      "id": "zloader-2.0-multiboot",
+      "description": "ZyXEL's zloader on the EcoNet platform (little-endian MIPS32) with a 'Multiboot client version: 2.0' that the serial command ATMB starts. The boot path checks HDR2 images in Kernel and Kernel2; the bootloader's own multicast client is not an HDR2 route.",
+      "fingerprints": [
+        { "string": "ZyXEL zloader", "where_": "banner, printed on the serial console at power-on from the format 'ZyXEL zloader v%d.%d.%d (%s - %s)'" },
+        { "string": "Multiboot client version: 2.0", "where_": "serial console when ATMB starts the multicast client" }
+      ],
+      "match_all": true,
+      "multicast_receiver": true,
+      "signature_gate": false,
+      "sources": [
+        "docs/zycast/re-findings.md section 7: static decode of a 512 KiB Bootloader partition of an NR7102, 2026-12-20"
+      ],
+      "notes": "Identified in that partition only; nothing of this family has been seen on a serial console. The partition is an ECNT container whose two LZMA-alone stages hide the banner from a plain search: analyze bootloader decompresses them and matches there. match_all is set because 'ZyXEL zloader' is also the prefix of the zloader-2.x banner. The boot path reads HDR2 (magic, length, image CRC of the compressed payload, and an RSA step only when a hardware strap bit is set) and boots Kernel whenever it passes, Kernel2 only when it does not. The bootloader's multicast client is not an HDR2 route: by static reading its validator wants a 380- or 256-byte big-endian header, so it would refuse the vendor's own package. The install path on this family is the stock firmware's userspace daemon, a different receiver with its own timing (the profile's receiver block)."
+    },
+    {
       "id": "atf-bl2-fip",
       "description": "ARM Trusted Firmware boot chain (BL2 + FIP) without a Zyxel zloader/Multiboot partition: no zycast receiver expected.",
       "fingerprints": [
