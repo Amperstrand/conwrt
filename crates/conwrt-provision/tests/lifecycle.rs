@@ -417,7 +417,26 @@ fn a_failed_ack_is_retied_next_cycle_without_rerunning_the_payload() {
 /// the atomic cancel is confirmed. One test owns /tmp/conwrt-deadman.
 #[test]
 fn the_deadman_protocol_end_to_end_fails_closed() {
-    let _ = std::fs::remove_dir_all("/tmp/conwrt-deadman");
+    let fixture = Fixture::new("deadman");
+    let device = fixture.device_root();
+    let uci_state = device.join("uci-state");
+    fs::write(&uci_state, b"").unwrap();
+    let stub = write_stub_uci(&device, &uci_state);
+    let uci = stub.to_str().expect("utf8");
+    pin_agent(&device);
+    // THIS test's deadman state lives in the fixture's own root: the
+    // global /tmp path is only for real devices — a parallel test's
+    // cycle must never see this test's arming (found as a CI flake:
+    // the lifecycle suite's other cycles consulted a /tmp armed by
+    // this test mid-flight)
+    let dm = device.join("deadman");
+    let dm_current = dm.join("current");
+    let _ = std::fs::remove_dir_all(&dm);
+    std::fs::create_dir_all(&dm_current).unwrap();
+    let mut agent = load_agent(MAC, &device.join("device.key"), &device.join("fleet.pub"))
+        .expect("agent config");
+    agent.deadman_root = dm.clone();
+    let state_path = device.join("provision.json");
 
     /// fetch fails after N successes (N=1: the cycle's own fetch works,
     /// the post-apply probe dies — the severed-management-path case).
@@ -440,25 +459,16 @@ fn the_deadman_protocol_end_to_end_fails_closed() {
         }
     }
 
-    let fixture = Fixture::new("deadman");
-    let device = fixture.device_root();
-    let uci_state = device.join("uci-state");
-    fs::write(&uci_state, b"").unwrap();
-    let stub = write_stub_uci(&device, &uci_state);
-    let uci = stub.to_str().expect("utf8");
-    pin_agent(&device);
-    let agent = load_agent(MAC, &device.join("device.key"), &device.join("fleet.pub"))
-        .expect("agent config");
-    let state_path = device.join("provision.json");
-
     // a payload whose script arms the window itself (the stand-in for
     // the real arm block: the protocol file the agent interacts with)
     let arming = |epoch: u64, ssid: &str| {
         let mut payload = payload(epoch, ssid, uci);
         payload.deadman = true;
-        payload.script.push_str(
-            "mkdir -p /tmp/conwrt-deadman/current\n: > /tmp/conwrt-deadman/current/armed\n",
-        );
+        payload.script.push_str(&format!(
+            "mkdir -p {}/current\n: > {}/current/armed\n",
+            dm.display(),
+            dm.display()
+        ));
         payload
     };
 
@@ -472,7 +482,7 @@ fn the_deadman_protocol_end_to_end_fails_closed() {
             checks_passed: 1
         }
     );
-    assert!(Path::new("/tmp/conwrt-deadman/current/cancel").exists());
+    assert!(dm_current.join("cancel").exists());
     let ack = fixture.store.get_ack(MAC).expect("the ack");
     assert!(ack.deadman_cancelled);
     assert_eq!(load_state(&state_path).unwrap().applied_epoch, 1);
@@ -480,7 +490,7 @@ fn the_deadman_protocol_end_to_end_fails_closed() {
     // 2. the severed path: the script arms, checks pass, but the
     // post-apply probe FAILS — no cancel, the epoch does not advance,
     // the window stays armed (recovery will revert)
-    fs::remove_file("/tmp/conwrt-deadman/current/cancel").unwrap();
+    fs::remove_file(dm_current.join("cancel")).unwrap();
     let mut severed = ProbeBreak {
         inner: HttpTransport::new(fixture.bound),
         fetches: std::cell::Cell::new(0),
@@ -499,10 +509,7 @@ fn the_deadman_protocol_end_to_end_fails_closed() {
         failed.iter().any(|f| f.contains("management path")),
         "{failed:?}"
     );
-    assert!(
-        Path::new("/tmp/conwrt-deadman/current/armed").exists(),
-        "recovery stays armed"
-    );
+    assert!(dm_current.join("armed").exists(), "recovery stays armed");
     assert_eq!(
         load_state(&state_path).unwrap().applied_epoch,
         1,
@@ -527,8 +534,8 @@ fn the_deadman_protocol_end_to_end_fails_closed() {
 
     // 4. a rollback IN FLIGHT is also busy: the revert removes `armed`
     // as its FIRST step and writes `fired` — busy until `done` lands
-    fs::remove_file("/tmp/conwrt-deadman/current/armed").unwrap();
-    fs::write("/tmp/conwrt-deadman/current/fired", b"").unwrap();
+    fs::remove_file(dm_current.join("armed")).unwrap();
+    fs::write(dm_current.join("fired"), b"").unwrap();
     seal_to_store(&fixture.store, &payload(3, "plain-3", uci));
     assert_eq!(
         run_cycle(&agent, &state_path, &mut transport).unwrap(),
@@ -536,7 +543,7 @@ fn the_deadman_protocol_end_to_end_fails_closed() {
     );
 
     // done: the rollback finished — the device is free again
-    fs::write("/tmp/conwrt-deadman/current/done", b"").unwrap();
+    fs::write(dm_current.join("done"), b"").unwrap();
     assert_eq!(
         run_cycle(&agent, &state_path, &mut transport).unwrap(),
         Outcome::Applied {
@@ -552,10 +559,10 @@ fn the_deadman_protocol_end_to_end_fails_closed() {
 
     // 5. old payloads (no done marker): a `fired` older than the grace
     // bound counts as finished — the agent must not wedge forever
-    let _ = std::fs::remove_dir_all("/tmp/conwrt-deadman");
-    std::fs::create_dir_all("/tmp/conwrt-deadman/current").unwrap();
-    let fired = "/tmp/conwrt-deadman/current/fired";
-    fs::write(fired, b"").unwrap();
+    let _ = std::fs::remove_dir_all(&dm);
+    std::fs::create_dir_all(dm.join("current")).unwrap();
+    let fired = dm_current.join("fired");
+    fs::write(&fired, b"").unwrap();
     std::process::Command::new("touch")
         .arg("-d")
         .arg("3 minutes ago")
@@ -571,7 +578,7 @@ fn the_deadman_protocol_end_to_end_fails_closed() {
         }
     );
 
-    let _ = std::fs::remove_dir_all("/tmp/conwrt-deadman");
+    let _ = std::fs::remove_dir_all(&dm);
 }
 
 /// Malformed state is a hard error, never fresh state (treating it as

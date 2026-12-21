@@ -116,6 +116,8 @@ impl World {
             .arg(self.dir.join("fleet.pub"))
             .arg("--state")
             .arg(&self.state_file)
+            .arg("--deadman-dir")
+            .arg(self.dir.join("deadman"))
             .arg("--once")
             .output()
             .expect("run the agent binary")
@@ -186,6 +188,8 @@ fn a_refused_envelope_exits_one_and_a_bad_config_exits_two() {
         .arg(world.dir.join("fleet.pub"))
         .arg("--state")
         .arg(&world.state_file)
+        .arg("--deadman-dir")
+        .arg(world.dir.join("deadman"))
         .arg("--once")
         .output()
         .expect("run");

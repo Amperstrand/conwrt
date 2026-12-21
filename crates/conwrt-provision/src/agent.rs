@@ -13,7 +13,7 @@
 use std::fs;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -161,6 +161,11 @@ pub struct Agent {
     pub device_key: [u8; 32],
     /// The fleet public key, raw.
     pub fleet_pub: [u8; 32],
+    /// The deadman state root this agent interacts with. The production
+    /// default matches the payload scripts' baked path
+    /// (`/tmp/conwrt-deadman`); tests point it at an isolated scratch
+    /// root so parallel cycles never see another test's arming.
+    pub deadman_root: PathBuf,
 }
 
 /// Load the agent's keypair from its config files.
@@ -183,6 +188,7 @@ pub fn load_agent(
         mac12,
         device_key,
         fleet_pub,
+        deadman_root: PathBuf::from(conwrt_core::plan::DEADMAN_DIR),
     })
 }
 
@@ -319,8 +325,8 @@ pub fn apply_payload(_agent: &Agent, payload: &Payload) -> (bool, Vec<AckCheck>)
 /// for those, a `fired` older than [`REVERT_GRACE_SECS`] counts as
 /// finished (a revert's work is seconds; a wedged one is an operator
 /// matter, and blocking the agent forever is the worse failure).
-pub fn deadman_busy() -> bool {
-    let current = Path::new("/tmp/conwrt-deadman/current");
+pub fn deadman_busy(agent: &Agent) -> bool {
+    let current = &agent.deadman_root.join("current");
     if current.join("armed").exists() {
         return true;
     }
@@ -347,11 +353,16 @@ pub const REVERT_GRACE_SECS: u64 = 120;
 /// device CONFIRMED the cancel (`deadman-cancelled` echoed — the mv
 /// won, or the cancel already existed in this generation); an armed
 /// window that already started rolling back fails here.
-pub fn cancel_deadman() -> bool {
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(conwrt_core::plan::deadman_cancel_cmd())
-        .output();
+pub fn cancel_deadman(agent: &Agent) -> bool {
+    // the same atomic handshake, rendered against this agent's root
+    let command = format!(
+        "(mv {}/current/armed {}/current/cancel 2>/dev/null \
+         || [ -e {}/current/cancel ]) && echo deadman-cancelled",
+        agent.deadman_root.display(),
+        agent.deadman_root.display(),
+        agent.deadman_root.display()
+    );
+    let output = Command::new("sh").arg("-c").arg(command).output();
     matches!(&output, Ok(out) if out.status.success() && String::from_utf8_lossy(&out.stdout).contains("deadman-cancelled"))
 }
 
@@ -405,7 +416,7 @@ pub fn run_cycle(
     // it (the device would sit divergent from its recorded state).
     // Wait for the window to fire or be cancelled, or the revert to
     // finish, first.
-    if deadman_busy() {
+    if deadman_busy(agent) {
         return Ok(Outcome::RollbackPending {
             epoch: payload.epoch,
         });
@@ -424,7 +435,7 @@ pub fn run_cycle(
     let deadman_cancelled = if applied && all_passed && payload.deadman {
         let path_verified = transport.fetch_envelope(&agent.mac12).is_ok();
         if path_verified {
-            cancel_deadman()
+            cancel_deadman(agent)
         } else {
             eprintln!(
                 "conwrt-provision: the management path did not verify after apply — \

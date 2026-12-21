@@ -23,7 +23,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use conwrt_provision::agent::{HttpTransport, Outcome, load_agent, resolve, run_cycle};
+use conwrt_provision::agent::{Agent, HttpTransport, Outcome, load_agent, resolve, run_cycle};
 
 struct Args {
     server: String,
@@ -31,6 +31,7 @@ struct Args {
     device_key: PathBuf,
     fleet_pubkey: PathBuf,
     state: PathBuf,
+    deadman_dir: Option<PathBuf>,
     interval: Option<u64>,
 }
 
@@ -40,6 +41,7 @@ fn parse_args() -> Result<Args, String> {
     let mut device_key = None;
     let mut fleet_pubkey = None;
     let mut state = None;
+    let mut deadman_dir = None;
     let mut interval: Option<u64> = None;
     let mut argv = std::env::args().skip(1);
     while let Some(arg) = argv.next() {
@@ -50,6 +52,7 @@ fn parse_args() -> Result<Args, String> {
             "--device-key" => device_key = Some(PathBuf::from(value()?)),
             "--fleet-pubkey" => fleet_pubkey = Some(PathBuf::from(value()?)),
             "--state" => state = Some(PathBuf::from(value()?)),
+            "--deadman-dir" => deadman_dir = Some(PathBuf::from(value()?)),
 
             "--interval" => {
                 let text = value()?;
@@ -72,6 +75,7 @@ fn parse_args() -> Result<Args, String> {
         device_key: device_key.ok_or("--device-key is required")?,
         fleet_pubkey: fleet_pubkey.ok_or("--fleet-pubkey is required")?,
         state: state.ok_or("--state is required")?,
+        deadman_dir,
 
         interval,
     })
@@ -99,6 +103,14 @@ fn main() -> ExitCode {
             eprintln!("conwrt-provision-agent: config: {error}");
             return ExitCode::from(2);
         }
+    };
+    let agent = if let Some(dir) = &args.deadman_dir {
+        Agent {
+            deadman_root: dir.clone(),
+            ..agent
+        }
+    } else {
+        agent
     };
     let address = match resolve(&args.server) {
         Ok(address) => address,
