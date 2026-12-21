@@ -1,0 +1,24 @@
+[package]
+name = "conwrt-provision"
+description = "Encrypted desired-state delivery (provision.v1): per-device HKDF keys, sealed and fleet-signed envelopes, the serving store, and the device agent core (ADR-0006 payload layer)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+conwrt-core = { path = "../conwrt-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { version = "0.10" }
+hkdf = { version = "0.12" }
+chacha20poly1305 = { version = "0.10" }
+ed25519-dalek = "3"
+getrandom = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

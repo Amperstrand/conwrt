@@ -145,6 +145,14 @@ pub fn render_shell(plan: &Plan) -> String {
                 options,
             } => {
                 script.push_str(&format!("# uci {config}.{section}={section_type}\n"));
+                // `uci set` cannot seed a config whose file does not
+                // exist yet (real-device finding, ap3915i-3893 2026-12-20:
+                // the bare set exits "Entry not found"); an empty file is
+                // a valid empty config, and touch is idempotent on one
+                // that exists
+                script.push_str(&format!(
+                    "[ -e \"/etc/config/{config}\" ] || touch \"/etc/config/{config}\"\n"
+                ));
                 script.push_str(&format!(
                     "uci set {config}.{}={}\n",
                     uci_token(section),

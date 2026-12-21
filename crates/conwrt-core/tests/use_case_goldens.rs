@@ -183,6 +183,10 @@ fn command_lines(script: &str) -> Vec<String> {
         .filter(|l| !l.trim_start().starts_with('#'))
         .filter(|l| l.trim() != "set -e")
         .filter(|l| !l.starts_with("opkg install "))
+        // 2.x-only config-seed guard (uci set cannot seed a new config;
+        // real-device finding 2026-12-20) — same exclusion class as the
+        // install preamble above
+        .filter(|l| !l.starts_with("[ -e \"/etc/config/"))
         .filter(|l| !l.starts_with("if command -v apk "))
         .filter(|l| !l.starts_with("&& apk add "))
         // mptcp-bonding 1.x package one-liner

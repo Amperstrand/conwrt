@@ -1,0 +1,22 @@
+[package]
+name = "conwrt-provision-agent"
+description = "The provision.v1 device agent: poll, verify, open, apply, checks, ack (docs/PROVISION-V1.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "conwrt-provision-agent"
+path = "src/main.rs"
+
+[dependencies]
+conwrt-provision = { path = "../../crates/conwrt-provision" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+conwrt-provision = { path = "../../crates/conwrt-provision" }
+serde_json = { workspace = true }

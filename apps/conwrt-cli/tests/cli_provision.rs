@@ -1,0 +1,447 @@
+//! Binary integration tests for `conwrt provision` (docs/PROVISION-V1.md):
+//! the envelope builder (the only place where the fleet keys and a
+//! profile's secrets meet), the serving store as a real child process,
+//! the ack ledger reader, and the fleet keygen.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+
+use conwrt_provision::envelope::{Envelope, Payload};
+use conwrt_provision::keys::{device_key, hex, parse_key32};
+use conwrt_provision::server::Store;
+
+const MODEL: &str = "dlink-covr-x1860-a1";
+const MAC: &str = "dc:b8:08:6c:00:01";
+const MAC12: &str = "dcb8086c0001";
+const FLEET_SALT: &str = "cli-test-fleet-salt";
+const PSK: &str = "correct-horse-battery";
+/// A TEST-ONLY fleet seed (never a real key).
+const FLEET_SEED: [u8; 32] = [3u8; 32];
+
+fn conwrt() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_conwrt"));
+    command.env("CONWRT_PROFILE_TEST_PSK", PSK);
+    command
+}
+
+fn repo_models() -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../models")
+        .to_str()
+        .expect("utf-8 path")
+        .to_string()
+}
+
+fn scratch(tag: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("conwrt-cli-provision-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+}
+
+fn profile(dir: &Path) -> String {
+    let file = dir.join("profile.toml");
+    std::fs::write(
+        &file,
+        r#"
+schema_version = "profile.v1"
+id = "prov-ap"
+description = "a provisioned AP"
+model = "dlink-covr-x1860-a1"
+packages = ["ip-bridge"]
+
+[uci."wireless.ap"]
+section_type = "wifi-iface"
+ssid = "provisioned"
+key = "secret://env/CONWRT_PROFILE_TEST_PSK"
+network = "lan"
+
+[uci_absent]
+sections = ["wireless.default_radio0"]
+
+[hooks]
+wifi = true
+"#,
+    )
+    .expect("write the profile");
+    file.to_str().expect("utf-8 path").to_string()
+}
+
+fn fleet_files(dir: &Path) -> (String, String) {
+    let salt = dir.join("fleet-salt");
+    std::fs::write(&salt, format!("{FLEET_SALT}\n")).expect("salt file");
+    let seed = dir.join("fleet-seed");
+    std::fs::write(&seed, hex(&FLEET_SEED)).expect("seed file");
+    (
+        salt.to_str().expect("utf-8").to_string(),
+        seed.to_str().expect("utf-8").to_string(),
+    )
+}
+
+/// Build one envelope; returns the store dir.
+fn build_envelope(dir: &Path, epoch: &str) -> (String, String) {
+    let (salt, seed) = fleet_files(dir);
+    let out = dir.join("store");
+    let output = conwrt()
+        .args(["provision", "envelope"])
+        .arg("--profile")
+        .arg(profile(dir))
+        .args(["--model-id", MODEL])
+        .args(["--mac", MAC])
+        .args(["--epoch", epoch])
+        .arg("--fleet-salt-file")
+        .arg(&salt)
+        .arg("--signing-key-file")
+        .arg(&seed)
+        .arg("--out")
+        .arg(&out)
+        .args(["--dir", &repo_models()])
+        .output()
+        .expect("run conwrt provision envelope");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    (stdout.into_owned(), stderr.into_owned())
+}
+
+fn open_envelope(dir: &Path) -> Payload {
+    let bytes = std::fs::read(dir.join("store/envelopes").join(format!("{MAC12}.json")))
+        .expect("the envelope file");
+    let envelope: Envelope = serde_json::from_slice(&bytes).expect("parses");
+    let key = device_key(MAC12, FLEET_SALT).expect("device key");
+    let pub_bytes =
+        parse_key32(&conwrt_provision::keys::fleet_public_hex(&FLEET_SEED)).expect("pub");
+    envelope
+        .open(MAC12, &key, &pub_bytes)
+        .expect("the CLI-built envelope opens with the derived key")
+}
+
+#[test]
+fn envelope_seals_the_instantiated_plan_and_hides_the_secret() {
+    let dir = scratch("envelope");
+    let (stdout, stderr) = build_envelope(&dir, "1");
+
+    // the sealed bytes carry no plaintext and no secret
+    let sealed = std::fs::read(dir.join("store/envelopes").join(format!("{MAC12}.json"))).unwrap();
+    let sealed_text = String::from_utf8_lossy(&sealed);
+    assert!(!sealed_text.contains(PSK), "{sealed_text}");
+    assert!(!sealed_text.contains("ip-bridge"), "{sealed_text}");
+    assert!(!stdout.contains(PSK), "{stdout}");
+    assert!(!stderr.contains(PSK), "{stderr}");
+
+    // opening it with the derived key yields the instantiated plan
+    let payload = open_envelope(&dir);
+    assert_eq!(payload.epoch, 1);
+    assert_eq!(payload.profile_id, "profile.v1:prov-ap");
+    assert!(payload.script.contains("install package ip-bridge"));
+    assert!(payload.script.contains("wifi reload"));
+    assert!(
+        payload.script.contains(PSK),
+        "the payload is the instantiated plan — the secret is inside the seal"
+    );
+    assert!(
+        payload
+            .checks
+            .iter()
+            .any(|check| check.description.contains("wireless.ap.key"))
+    );
+
+    // auto-epoch: the second build is one past the first
+    build_envelope(&dir, "auto");
+    assert_eq!(open_envelope(&dir).epoch, 2);
+}
+
+#[test]
+fn a_network_restarting_profile_seals_the_deadman_lifecycle() {
+    let dir = scratch("deadman");
+    // hooks.services = ["network"]: the plan reloads networking, so the
+    // sealed script must be the GUARDED lifecycle — the deadman arm
+    // (snapshot + detached revert + cancel window), not a bare plan
+    let file = dir.join("network-profile.toml");
+    std::fs::write(
+        &file,
+        r#"
+schema_version = "profile.v1"
+id = "net-ap"
+description = "a network-reloading AP"
+model = "dlink-covr-x1860-a1"
+
+[uci."wireless.ap"]
+section_type = "wifi-iface"
+ssid = "provisioned"
+key = "secret://env/CONWRT_PROFILE_TEST_PSK"
+network = "lan"
+
+[hooks]
+services = ["network"]
+"#,
+    )
+    .expect("write the profile");
+    let (salt, seed) = fleet_files(&dir);
+    let out = dir.join("store");
+    let output = conwrt()
+        .args(["provision", "envelope"])
+        .arg("--profile")
+        .arg(&file)
+        .args(["--model-id", MODEL])
+        .args(["--mac", MAC])
+        .args(["--epoch", "1"])
+        .arg("--fleet-salt-file")
+        .arg(&salt)
+        .arg("--signing-key-file")
+        .arg(&seed)
+        .arg("--out")
+        .arg(&out)
+        .args(["--deadman-window", "120"])
+        .args(["--dir", &repo_models()])
+        .output()
+        .expect("run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("deadman armed"), "{stdout}");
+
+    let payload = open_envelope(&dir);
+    assert!(payload.deadman, "the payload declares the arm");
+    assert!(
+        payload.script.contains("/tmp/conwrt-deadman"),
+        "the sealed script arms the deadman:\n{}",
+        payload.script
+    );
+    assert!(
+        payload.script.contains("revert.sh"),
+        "the detached revert script is staged"
+    );
+    assert!(
+        payload.script.contains("revert staged uci baselines"),
+        "the staged-uci revert preamble is present"
+    );
+    // 120s window, 5s poll → 24 polls baked into the revert loop
+    assert!(
+        payload.script.contains("-lt 24"),
+        "the window is the argument: {}",
+        "120s"
+    );
+}
+
+#[test]
+fn a_stale_epoch_is_refused_at_build_time() {
+    let dir = scratch("stale");
+    build_envelope(&dir, "7");
+    let (salt, seed) = fleet_files(&dir);
+    let out = dir.join("store"); // the SAME store: epoch 7 is already there
+    let output = conwrt()
+        .args(["provision", "envelope"])
+        .arg("--profile")
+        .arg(profile(&dir))
+        .args(["--model-id", MODEL])
+        .args(["--mac", MAC])
+        .args(["--epoch", "7"])
+        .arg("--fleet-salt-file")
+        .arg(&salt)
+        .arg("--signing-key-file")
+        .arg(&seed)
+        .arg("--out")
+        .arg(&out)
+        .args(["--dir", &repo_models()])
+        .output()
+        .expect("run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("not newer"),
+        "expected the staleness refusal, got: {stderr}"
+    );
+}
+
+#[test]
+fn an_unresolvable_secret_refuses_before_anything_is_sealed() {
+    let dir = scratch("unresolved");
+    let (salt, seed) = fleet_files(&dir);
+    let out = dir.join("store");
+    // no CONWRT_PROFILE_TEST_PSK in this child's environment
+    let output = Command::new(env!("CARGO_BIN_EXE_conwrt"))
+        .env_remove("CONWRT_PROFILE_TEST_PSK")
+        .args(["provision", "envelope"])
+        .arg("--profile")
+        .arg(profile(&dir))
+        .args(["--model-id", MODEL])
+        .args(["--mac", MAC])
+        .args(["--epoch", "1"])
+        .arg("--fleet-salt-file")
+        .arg(&salt)
+        .arg("--signing-key-file")
+        .arg(&seed)
+        .arg("--out")
+        .arg(&out)
+        .args(["--dir", &repo_models()])
+        .output()
+        .expect("run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("placeholders") || stderr.contains("unresolved"),
+        "expected the placeholder refusal, got: {stderr}"
+    );
+    assert!(!out.join("envelopes").join(format!("{MAC12}.json")).exists());
+}
+
+/// Serve the store as a child process; returns the child and its bound
+/// address (parsed from the startup line on stderr).
+fn serve_child(dir: &Path) -> (Child, String) {
+    let store = dir.join("store");
+    let mut child = conwrt()
+        .args(["provision", "serve"])
+        .arg("--dir")
+        .arg(&store)
+        .args(["--bind", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn conwrt provision serve");
+    let stderr = child.stderr.take().expect("stderr piped");
+    let mut line = String::new();
+    {
+        let mut reader = BufReader::new(stderr);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).expect("read the startup line");
+            if n > 0 && line.contains("on 127.0.0.1:") {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the server never announced its address"
+            );
+        }
+    }
+    // the reader holds the pipe; drop it so the child is not blocked
+    let address = line
+        .rsplit("on ")
+        .next()
+        .and_then(|tail| tail.split_whitespace().next())
+        .expect("parse the bound address")
+        .to_string();
+    (child, address)
+}
+
+fn http_get(address: &str, path: &str) -> (String, Vec<u8>) {
+    let mut stream = TcpStream::connect(address).expect("connect to the server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes(),
+        )
+        .expect("request");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("response");
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.as_bytes().to_vec())
+        .unwrap_or_default();
+    (text, body)
+}
+
+#[test]
+fn serve_answers_the_envelope_and_404s_the_unknown() {
+    let dir = scratch("serve");
+    build_envelope(&dir, "1");
+    let (mut child, address) = serve_child(&dir);
+
+    let (head, body) = http_get(&address, &format!("/device/{MAC12}/envelope"));
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let envelope: Envelope = serde_json::from_slice(&body).expect("served envelope parses");
+    assert_eq!(envelope.device, MAC12);
+
+    let (head, _) = http_get(&address, "/device/000000000000/envelope");
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+
+    let (head, _) = http_get(&address, "/etc/passwd");
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+
+    child.kill().expect("kill the server");
+    let _ = child.wait();
+}
+
+#[test]
+fn acks_and_keygen_read_and_write_the_expected_files() {
+    let dir = scratch("acks");
+    // empty ledger: a clean statement, not silence
+    let output = conwrt()
+        .args(["provision", "acks"])
+        .arg("--dir")
+        .arg(dir.join("store"))
+        .output()
+        .expect("run conwrt provision acks");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "no acks yet"
+    );
+
+    // keygen: a fresh 0600 seed, twice-different
+    let first = dir.join("seed-1");
+    let output = conwrt()
+        .args(["provision", "keygen"])
+        .arg("--out")
+        .arg(&first)
+        .output()
+        .expect("run keygen");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = std::fs::read_to_string(&first).expect("seed written");
+    assert!(parse_key32(&text).is_ok(), "{text}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&first).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the seed file is 0600");
+    }
+    let second = dir.join("seed-2");
+    conwrt()
+        .args(["provision", "keygen"])
+        .arg("--out")
+        .arg(&second)
+        .output()
+        .expect("run keygen again");
+    assert_ne!(
+        std::fs::read_to_string(&first).unwrap(),
+        std::fs::read_to_string(&second).unwrap()
+    );
+}
+
+/// A sanity pin on the store API the tests rely on.
+#[test]
+fn the_store_layout_is_envelopes_and_acks() {
+    let dir = scratch("layout");
+    let store = Store::new(&dir).expect("store");
+    let ack = conwrt_provision::agent::Ack {
+        device: MAC12.into(),
+        epoch: 1,
+        checks: vec![conwrt_provision::agent::AckCheck {
+            description: "ok".into(),
+            pass: true,
+        }],
+        applied: true,
+        deadman_cancelled: true,
+        sent_unix: 42,
+    };
+    store.put_ack(MAC12, &ack).unwrap();
+    assert!(dir.join("acks").join(format!("{MAC12}.json")).exists());
+    assert_eq!(store.get_ack(MAC12).as_ref(), Some(&ack));
+}
