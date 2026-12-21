@@ -307,6 +307,40 @@ fn deadman_not_armed_for_non_network_plan() {
     );
 }
 
+/// A plan that restarts networking and commits no uci config: there is
+/// nothing to snapshot, so there is nothing to restore.
+fn reload_only_plan() -> Plan {
+    Plan {
+        profile_id: "reload-only".into(),
+        model_id: "test".into(),
+        ops: vec![PlanOp::Service {
+            name: "network".into(),
+            action: ServiceAction::Restart,
+        }],
+        verification: vec![VerificationCheck {
+            description: "probe marker".into(),
+            command: "cat /tmp/reload-only".into(),
+            expect_contains: "applied".into(),
+        }],
+        warnings: Vec::new(),
+    }
+}
+
+/// A network restart with nothing committed arms nothing. Read off
+/// `restarts_network` alone it reads as armed, and the executor would
+/// then wait for a cancel that cannot come.
+#[test]
+fn deadman_not_armed_for_a_network_restart_with_nothing_committed() {
+    let plan = reload_only_plan();
+    assert!(plan.restarts_network());
+    assert!(!plan.arms_deadman());
+    let script = render_apply_script(&plan);
+    assert!(
+        !script.contains("conwrt-deadman"),
+        "nothing to restore, nothing armed:\n{script}"
+    );
+}
+
 /// The typed `Service { network, Restart }` op arms: snapshots exactly the
 /// committed configs, after the #427 revert preamble, before the first
 /// mutation, with a detached cancel-poll revert script.
@@ -658,6 +692,24 @@ async fn deadman_cancelled_after_verified_apply() {
     assert!(outcome.fully_verified());
     assert!(outcome.deadman_armed);
     assert!(outcome.deadman_cancelled, "cancel was sent and confirmed");
+    assert!(!outcome.channel_lost);
+    drop(session);
+}
+
+/// The same plan through the executor: a plain verified apply, with no
+/// cancel to wait for (no response is scripted for one).
+#[tokio::test]
+async fn a_network_restart_with_nothing_committed_is_a_plain_apply() {
+    let fixture = Fixture::start().await;
+    let plan = reload_only_plan();
+    let script = render_apply_script(&plan);
+    fixture.set_exec_response(&script, 0, "");
+    fixture.set_exec_response("cat /tmp/reload-only", 0, "applied\n");
+
+    let session = connected(&fixture).await;
+    let outcome = apply_plan(&session, &plan).await.expect("apply");
+    assert!(outcome.fully_verified(), "{outcome:?}");
+    assert!(!outcome.deadman_armed, "nothing was armed");
     assert!(!outcome.channel_lost);
     drop(session);
 }

@@ -68,7 +68,9 @@ The device side is `conwrt-provision-agent` (apps/conwrt-provision-agent)
 
 The payload's script is the SAME guarded lifecycle the SSH executor
 runs (`conwrt profile apply --execute`): staged-uci revert before the
-first mutation, and — when the plan restarts networking — the deadman
+first mutation, and — when the plan restarts networking AND commits a
+uci config (`Plan::arms_deadman`, the one predicate the renderer, the
+SSH executor, this builder and the rollback report all ask) — the deadman
 (snapshot + detached revert script + cancel window,
 `conwrt-core/plan/deadman.rs`). The agent cancels the deadman with the
 atomic handshake once every check passes; an **unconfirmed cancel is a
@@ -114,7 +116,11 @@ instead of staying wedged. `--deadman-window` on the builder (default
 The payload is JSON: `{profile_id, model_id, epoch, script, deadman,
 checks}` — `script` is the rendered guarded apply script (BusyBox `ash`,
 `set -e`), the same artifact `conwrt profile render` prints; `deadman`
-says whether it armed the revert window; `checks` are the plan's
+says whether the script armed the revert window — it is `true` only
+then: a plan that restarts networking without committing a config has
+nothing to restore, arms nothing and declares none (a payload that
+claimed one would have the agent wait for a cancel that never comes,
+never record the epoch, and re-apply every cycle); `checks` are the plan's
 read-only verification commands. Secrets appear only inside the sealed
 payload — and after apply, in the device's uci, which is the existing
 profile.v1 secret model (device-side digest checks prove them).
@@ -204,7 +210,8 @@ not an agent-time one.
 The agent is one more client of the same convergent machinery: apply is
 idempotent, `conwrt profile check` is the oracle, and a plan that
 restarts networking arms the same deadman as a direct apply
-(`CONWRT_DEADMAN_WINDOW`). Agent state is plain JSON; the envelope
+(`CONWRT_DEADMAN_WINDOW`) — by the same rule: only with a committed
+config to restore. Agent state is plain JSON; the envelope
 store is a directory of files. Nothing about the delivery layer
 introduces an unrecoverable state.
 

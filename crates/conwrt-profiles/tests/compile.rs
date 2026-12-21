@@ -1595,6 +1595,10 @@ fn staged_changes_and_channel_hooks_are_called_out() {
         PlanOp::Service { name, action: ServiceAction::Reload } if name == "network"
     )));
     assert!(compiled.plan.restarts_network());
+    // and it is an arm in fact: a reload hook is planned only when a
+    // config was touched, and every touched config is committed — so a
+    // compiled plan never restarts networking with nothing to restore
+    assert!(compiled.plan.arms_deadman());
     assert!(compiled.plan.rollback_limits().deadman_armed);
     assert_eq!(
         compiled.plan.warnings,
