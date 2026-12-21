@@ -27,9 +27,11 @@ window where a second agent would have seen phantom config.
    firewall`. Never `uci commit <a> <b>` — busybox uci rejects it as a
    usage error, not a syntax error you'd notice.
 2. **Gate on staging emptiness, not on `uci show`**: after the commit,
-   `uci changes` must print nothing, and the values must be read back
-   with `uci get` from the *committed* state (a fresh SSH session, or
-   after the reload) before declaring the change real.
+   `uci changes` must print nothing — only then is the staged state truly
+   in `/etc/config` and a `uci get` readback means committed state. No
+   "fresh session" trick exists: `/tmp/.uci` is shared across SSH
+   sessions and survives reloads, so reconnecting never yields
+   committed-only reads (the staging-debris rule's other edge).
 3. **stderr is part of the contract**: a uci chain that prints usage
    text has failed, even when the surrounding `;` chain continues. When
    driving devices over SSH, check exit codes or route each commit
