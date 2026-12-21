@@ -78,7 +78,10 @@ python3 scripts/zyimage_generations.py model-id <MODEL>
 The rule takes the four digits of the model number, one decimal digit per
 byte. Compare with the package: if they agree, the package is an anchor. If
 they disagree, **the package wins** — record the exception in issue 006 and
-leave the rule alone until a second example confirms a pattern.
+in `EXCEPTIONS` of `scripts/zyimage_generations.py`, and leave the rule alone
+until a second example confirms a pattern. The first one is the LTE7480-M804's
+(`07 04 08 01`, where the rule gives `07 04 08 00`). Whether the profile then
+takes the package's value as its `model_id` is the owner's call: ask.
 
 Watch the byte order. The rule value is written in digit order (big-endian)
 in every package seen except one (the NR5101), whose builder wrote the four

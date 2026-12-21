@@ -264,7 +264,7 @@ def test_corrupt_uimage_crcs_are_reported_not_hidden() -> None:
         ("LTE5398-M904", 0x05030908),
         ("LTE3301-PLUS", 0x03030001),
         ("LTE7490-M904", 0x07040900),
-        ("LTE7480-M804", 0x07040800),  # a prediction too: its profile has no model id
+        ("LTE7480-M804", 0x07040800),  # the rule's value; its vendor package carries another one
         ("EX5601-T0", 0x05060001),  # a prediction: no artifact has been read
         ("WSM20", None),
         ("DX5401-B1", 0x05040001),  # a prediction as well
@@ -278,13 +278,29 @@ def test_model_id_rule(model: str, expected: int | None) -> None:
 
 
 def test_a_prediction_is_never_reported_as_measured() -> None:
-    # The LTE7480-M804's 0x07040800 was once listed as measured, sourced to a
-    # profile that holds no model id: no artifact carries that value.
+    # No artifact has been read for the EX5601-T0, so the rule's value is a
+    # prediction and the command says so. (The LTE7480-M804's own value was
+    # once listed as measured, sourced to a profile that holds no model id.)
+    model = "EX5601-T0"
+    assert model not in gen.MEASURED and model not in gen.EXCEPTIONS
+    out = run_cli("model-id", model)
+    assert out.returncode == 0
+    assert b"0x05060001" in out.stdout and b"PREDICTION" in out.stdout
+    assert b"measured" not in out.stdout
+
+
+def test_a_package_that_breaks_the_rule_is_reported_as_such() -> None:
+    # The LTE7480-M804's vendor package carries 0x07040801 where the rule
+    # gives 0x07040800. The package is the fact; the rule stays as it is.
+    value, source = gen.EXCEPTIONS["LTE7480-M804"]
+    assert value == 0x07040801 and value != gen.model_rule("LTE7480-M804")
+    assert "V1.00(ABRA.9)C0" in source
     assert "LTE7480-M804" not in gen.MEASURED
     out = run_cli("model-id", "LTE7480-M804")
     assert out.returncode == 0
-    assert b"0x07040800" in out.stdout and b"PREDICTION" in out.stdout
-    assert b"measured" not in out.stdout
+    assert b"0x07040800" in out.stdout and b"0x07040801" in out.stdout
+    assert b"RULE BROKEN" in out.stdout
+    assert b"PREDICTION" not in out.stdout and b"measured" not in out.stdout
 
 
 def test_measured_table_only_names_rule_consistent_models() -> None:
@@ -342,6 +358,8 @@ REAL_IMAGES = {
     "155cdb07d95bf3b634c8a559274be3b0": ("hdr0-380-be", "NR7103", "V1.00(ACCZ.1)C0", "mt6890", 1, "encrypted", "be", 720, 25, 512),
     "d8507cbf0561fb72a092d68b99e8c657": ("hdr0-380-be", "LTE5398-M904", "V1.00(ABQV.6)C0", "MT7621A", 0, "uimage", "be", 0, 0, None),
     "95667764de328a80c5f05aa7014bacec": ("hdr0-380-be", "LTE7490-M904", "1.00(ABQY.7)C0", "MT7621A", 0, "uimage", "be", 0, 0, None),
+    "91e5052a8e490740e8d97bc63e7a6845": ("hdr0-380-be", "LTE7480-M804", "1.00(ABRA.9)C0", "MT7621A", 0, "uimage", "neither", 0, 0, None),
+    "d5820b3699bd8ae1767ee12aa7ad382c": ("hdr0-380-be", "LTE3301-PLUS", "V1.00(ABQU.9)C0", "MT7621A", 0, "uimage", "be", 0, 0, None),
 }
 
 
