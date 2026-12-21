@@ -80,8 +80,11 @@ byte. Compare with the package: if they agree, the package is an anchor. If
 they disagree, **the package wins** — record the exception in issue 006 and
 in `EXCEPTIONS` of `scripts/zyimage_generations.py`, and leave the rule alone
 until a second example confirms a pattern. The first one is the LTE7480-M804's
-(`07 04 08 01`, where the rule gives `07 04 08 00`). Whether the profile then
-takes the package's value as its `model_id` is the owner's call: ask.
+(`07 04 08 01`, where the rule gives `07 04 08 00`). The profile takes the
+package's value as its `model_id` (the owner left that call to the evidence on
+2026-12-21): a built image then carries the vendor's bytes, and the send gate
+compares against them instead of accepting any model with
+`--allow-unknown-model`. Say so in the pull request.
 
 Watch the byte order. The rule value is written in digit order (big-endian)
 in every package seen except one (the NR5101), whose builder wrote the four

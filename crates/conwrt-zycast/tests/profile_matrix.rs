@@ -298,3 +298,11 @@ fn only_the_nr5101_stores_its_model_id_reversed() {
         }
     }
 }
+
+#[test]
+fn the_lte7480_takes_its_model_id_from_its_package() {
+    let p = registry::get("lte7480-m804").expect("LTE7480-M804 profile must exist");
+    // The vendor package carries 07 04 08 01; the rule would give 07 04 08 00.
+    assert_eq!(p.model_id(), Some(0x0704_0801));
+    assert_eq!(p.model_id_in_file(), p.model_id());
+}

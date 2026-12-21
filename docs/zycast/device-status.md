@@ -47,7 +47,7 @@ accepted transfer. A profile without the block has a bootloader-level receiver.
 | NR7101 | proven | MT7621AT, plain `0RDH` package | tested (flash proven on hardware; receiver serial-verified) | serial-verified: Kernel + Kernel2 | it is the baseline | `send` by default; simulator on | nothing for zycast | — |
 | LTE5388-M804 | proven | MT7621A, plain `0RDH` package | tested (zycast flash accepted 2026-12-13, then a permanent OpenWrt install) | inferred (same board as LTE5398-M904) | yes at the flash level; no serial capture of the receiver | `send` by default; simulator on | optional: dump the bootloader from the running unit to confirm the family | `prompts/zycast-01-offline-evidence.md` (dump variant) |
 | LTE5398-M904 | documented | MT7621AT, plain `0RDH` package (read 2026-12-21) | documented by the OpenWrt port author; never exercised by this project | inferred (family) | expected to be; not shown | `send` by default; simulator on | the cheapest model to turn into "tested": serial header known (J5, 57600 8N1) | `prompts/zycast-02-first-transfer.md` |
-| LTE7480-M804 | documented | MT7621A, plain `0RDH` package (read 2026-12-21) | documented by a community port; thread not archived | unknown | probably not the same bootloader chain; unknown | `send` by default (no model id: `--allow-unknown-model`); simulator off | a human archives the install thread; then dump the bootloader for the write map | `prompts/zycast-01-offline-evidence.md` |
+| LTE7480-M804 | documented | MT7621A, plain `0RDH` package (read 2026-12-21) | documented by a community port; thread not archived | unknown | probably not the same bootloader chain; unknown | `send` by default (model id from the vendor package); simulator off | a human archives the install thread; then dump the bootloader for the write map | `prompts/zycast-01-offline-evidence.md` |
 | NR7302 | field-tested | SoC not recorded; no serial, no geometry | field (third-party guide, reference tool, 1–2 h) | unknown | unknown: nothing captured, and the guide's 1–2 hours is far slower than the NR7101's minutes | `send` by default at 20 ms pacing (no model id: `--allow-unknown-model`); simulator off | from a unit that already runs a custom image: dump the bootloader and `/proc/mtd` | `prompts/zycast-01-offline-evidence.md` (dump variant) |
 | LTE3301-PLUS | derived | MT7621A, plain `0RDH` package (read 2026-12-21) | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | confirm the upstream install instructions name zycast, then a first transfer with serial attached | `prompts/zycast-02-first-transfer.md` |
 | LTE7490-M904 | derived | MT7621A, plain `0RDH` package (read 2026-12-21) | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | same as LTE3301-PLUS | `prompts/zycast-02-first-transfer.md` |
@@ -128,9 +128,11 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
   3.10.14 payload of 14,821,152 bytes and no block after it. Its root file system
   carries no userspace multicast receiver. The model id in the package is
   `0x07040801` (`07 04 08 01`), where the rule gives `0x07040800`: the first
-  package that disagrees with the rule. The profile's model id stays empty until
-  the owner says whether a built image should carry the package's bytes; until
-  then `zytrx build` refuses the model.
+  package that disagrees with the rule. The profile takes the package's value as
+  its `model_id` (decided 2026-12-21, when the owner left the call to the
+  evidence): a built image carries the vendor's bytes, and the send gate
+  compares against them instead of accepting any model with
+  `--allow-unknown-model`. Which reading the receiver uses is still unknown.
 - Unknown: the write map, the bootloader family, whether "the tool" is zycast.
 - Next step: archive the thread (it sits behind an anti-bot wall); then dump the
   bootloader from a unit.
@@ -437,7 +439,9 @@ it, and each change says what was wrong before:
 - `docs/NR7103-PLATFORM-RESEARCH.md` said the multicast path enforces the RSA and
   AES gate. It does not; a dated note is appended there.
 - A later pass the same day: the LTE7480-M804's model id was listed as measured,
-  sourced to a profile that holds none. It is the rule's prediction.
+  sourced to a profile that holds none. It is the rule's prediction. (The
+  profile has carried a model id only since the vendor package was read:
+  `0x07040801`, the package's bytes, not the rule's prediction.)
   The NR7103's block after the payload was called "not decodable"; it decodes to
   512 bytes once its 25-byte prefix is split with the header's +0x88 field.
 
