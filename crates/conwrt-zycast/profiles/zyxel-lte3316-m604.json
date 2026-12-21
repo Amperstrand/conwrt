@@ -43,8 +43,7 @@
     "default_flags": [
       "set-debug"
     ],
-    "country_code": "FF",
-    "_dialect_warning": "THIS receiver decodes the image type from packet BYTE 19 (the older MitraStar dialect), NOT byte 20 as the conwrt/zycast.c reference wire and this framework's sender emit. The framework 'send' subcommand WILL be silently rejected ('get unknow file flag', serial-only). Use the corrected standalone sender: recipes/zyxel/lte3316-m604/re/zycast-v2-sender.py (validated against the receiver simulation in the same directory)."
+    "country_code": "FF"
   },
   "partitions": [
     {
@@ -121,6 +120,6 @@
       "stock slot image parses as zytrx (boardid LTE3316-M604, chipid mt7620a, model id 0x03030106); the flash-boot path validates magic + crc32_h (disassembly)",
       "first zycast attempt 2026-12-20 (~22:24Z): 15 loops x 7217 chunks, mid-stream power cycle, no effect \u2014 payload carried stale len_t/crc32_p copied from the stock image (the suspected rejection cause; fix staged as v3)"
     ],
-    "notes": "REceiver strings captured from the banked bootloader (unlike LTE5388's never-captured receiver) but no successful transfer yet; the listen-window arming is unconfirmed (the boot countdown function is flag-gated in the disassembly; the NR7101/DX5401 families listen unconditionally). Slot selection = imageSequence (proven: slot-2 seq=2 booted over slot-1 seq=1). U-Boot passes hardcoded root=/dev/mtdblock5 \u2014 any persistent image must keep rootfs at mtd index 5."
+    "notes": "DIALECT WARNING \u2014 THIS receiver decodes the image type from packet BYTE 19 (the older MitraStar dialect), NOT byte 20 as the conwrt/zycast.c reference wire and this framework's sender emit. The framework 'send' subcommand WILL be silently rejected ('get unknow file flag', serial-only). Use the corrected standalone sender: recipes/zyxel/lte3316-m604/re/zycast-v2-sender.py (validated against the receiver simulation in the same directory). || REceiver strings captured from the banked bootloader (unlike LTE5388's never-captured receiver) but no successful transfer yet; the listen-window arming is unconfirmed (the boot countdown function is flag-gated in the disassembly; the NR7101/DX5401 families listen unconditionally). Slot selection = imageSequence (proven: slot-2 seq=2 booted over slot-1 seq=1). U-Boot passes hardcoded root=/dev/mtdblock5 \u2014 any persistent image must keep rootfs at mtd index 5."
   }
 }
