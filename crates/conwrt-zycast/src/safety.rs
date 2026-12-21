@@ -417,11 +417,6 @@ pub fn evaluate(
                  this receiver takes",
                 img.data.len()
             )),
-            ImageKind::UImage { .. } if ov.allow_raw => GateStatus::Warn(
-                "raw uImage accepted via --allow-raw (no zytrx header: the \
-                 receiver cannot verify it, and neither can we)"
-                    .into(),
-            ),
             ImageKind::ZyNosBootbase { .. } => GateStatus::Fail(
                 "ZyNOS bootbase blob: this is a BOOTLOADER image, not firmware; \
                  zycast must not carry it"
@@ -429,7 +424,8 @@ pub fn evaluate(
             ),
             // Under a ZIP-FOTA profile the overrides do not reach a file
             // that is not the archive: nothing is known of what that
-            // receiver does with one.
+            // receiver does with one. This arm stands above both
+            // --allow-raw arms on purpose — a bare uImage is such a file.
             _ if wants == ImageFormat::ZipFota => GateStatus::Fail(format!(
                 "{} offered to {}, which takes {}: only the archive can be sent under \
                  this profile, and --allow-raw does not apply",
@@ -440,6 +436,11 @@ pub fn evaluate(
                 profile.model,
                 wants.description()
             )),
+            ImageKind::UImage { .. } if ov.allow_raw => GateStatus::Warn(
+                "raw uImage accepted via --allow-raw (no zytrx header: the \
+                 receiver cannot verify it, and neither can we)"
+                    .into(),
+            ),
             other if ov.allow_raw => GateStatus::Warn(format!(
                 "{} accepted via --allow-raw: no header to validate, the \
                  receiver decides alone",
@@ -1033,6 +1034,36 @@ mod tests {
             assert!(!g.ok(), "{}", g);
             assert_eq!(g.first_failure().unwrap().name, "image-header");
         }
+    }
+
+    #[test]
+    fn a_bare_uimage_stays_refused_under_a_zip_fota_profile_with_the_overrides() {
+        // --allow-raw carries a bare uImage under every other profile. Under
+        // a ZIP-FOTA profile it must not: the archive-only refusal stands
+        // above the override, so the model-id gate (which lets an image
+        // without an id through --allow-unknown-model) is never reached.
+        let p = zip_fota_profile();
+        let mut bytes = vec![0x27, 0x05, 0x19, 0x56];
+        bytes.extend_from_slice(&[0u8; 60]);
+        let img = loaded("<uimage>", bytes);
+        assert!(matches!(img.kind, ImageKind::UImage { .. }));
+        for ov in [Overrides::default(), every_override()] {
+            let g = evaluate(&p, ImageType::Ras, Some(&img), &ov);
+            assert!(!g.ok(), "{ov:?}: {g}");
+            let first = g.first_failure().unwrap();
+            assert_eq!(first.name, "image-header", "{ov:?}");
+            let text = first.to_string();
+            assert!(
+                text.contains("a bare uImage") && text.contains("--allow-raw does not apply"),
+                "{ov:?}: {text}"
+            );
+        }
+        // the override still carries the same file under an HDR0 profile
+        let g = evaluate(&profile(), ImageType::Ras, Some(&img), &every_override());
+        assert!(
+            matches!(gate(&g, "image-header").status, GateStatus::Warn(_)),
+            "{g}"
+        );
     }
 
     #[test]

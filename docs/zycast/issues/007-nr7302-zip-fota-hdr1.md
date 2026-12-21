@@ -174,7 +174,8 @@ protocol under no name.
 - `safety.rs`, pinned by tests:
   - under a ZIP-FOTA profile only the archive passes the image-header gate. A bare image of any
     generation, a raw file or a ZIP that is not this container fails it, and `--allow-raw` does
-    not apply;
+    not apply. A bare uImage is refused there with both overrides given: that refusal stands
+    above the `--allow-raw` arms;
   - a compressed boot image is a warning (a structural check); a corrupt one, or one of another
     generation, is a failure;
   - the archive under any other profile's generation fails, with or without overrides;
