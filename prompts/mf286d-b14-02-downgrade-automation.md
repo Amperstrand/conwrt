@@ -23,8 +23,12 @@ firmware first (documented painful; see forum.openwrt.org/t/175362 posts by
 
 ## What conwrt already has (proven on device 1, B12 baseline)
 
-- Full 22-partition verified backup incl. modem partitions
-  (`~/mf286d-re/firehose_backup.py`, ACQ-2026-11-06 evidence).
+- A verified 22-partition backup of the **router** (`~/mf286d-re/firehose_backup.py`,
+  factory-mode acquisition of `mtd0..21` incl. the NOR chain; ACQ-2026-11-06
+  evidence). It is router-side only: **no verified modem backup exists**
+  (EFS2/EFSBAK/TZ/aboot/mibib), and the `backup-dryrun*` modem dumps are
+  placeholders (recipes/zte/mf286d/modem/POLICY-HUNT.md §1). Nothing listed
+  here is recovery material for the modem.
 - dload transport spec + client (`~/mf286d-re/dload_client.py`,
   EXP-015/017), bootloader blank-download flash path with fence
   (`scripts/zte-blankdl-flashd.py`, EXP-018), resolve_uboot.
