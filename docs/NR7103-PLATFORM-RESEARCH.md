@@ -63,9 +63,12 @@ DISTRIB_DESCRIPTION='OpenWrt 19.07.7 r11306-c4a6851c72'
 | `md1img_a/b`, `md1dsp_a/b` | 160/20 MB | the 5G modem firmware images (A/B) |
 | `user_data` | 2.5 GB | ext4 `/data` (the runtime/user partition; mostly unused) |
 
-- The `misc`/`para`/`boot_para`/`flashinfo` partitions read as **all zeros**
-  in the banked dump — slot selection is not Android-bootctl-style there;
-  the LK binary holds the logic (fastboot-era MTK LK).
+- `para` reads as all zeros in the banked dump. `misc` is not empty
+  (corrected 2026-12-21): past its first 2048 bytes it holds an A/B boot
+  control block — `00 41 42 30` as a magic, then for each slot one byte each
+  of priority, tries, success and an upgrade-type flag, slot A first. The
+  stock upgrade scripts read and write that block (section 4); how the
+  bootloader weighs its fields is not decoded.
 
 ## 3. Boot flow
 
@@ -127,6 +130,42 @@ experimental boot).
     > plain OpenWrt sysupgrade image is not that. So a multicast payload for this
     > model would be such a tar in a plain 380-byte header with the right model id
     > — a design question for the owner before any transfer (#1271).
+    >
+    > **Third pass, 2026-12-21** (the A/B policy of the stock upgrade path, read
+    > from the stock scripts; nothing was run). The stock unit's `misc` carries
+    > the A/B boot control block, so `sysupgrade` takes its A/B path:
+    >
+    > - It picks the running slot by the block's priorities and writes **the
+    >   other slot only**. Each tar member goes to that slot's partition after
+    >   the whole target partition is zero-filled; every partition of that slot
+    >   the tar does not replace (the bootloader, TEE, modem and the rest) is
+    >   copied from the running slot. `boot_para` is cleared afterwards.
+    > - It then writes the block so that the new slot has the higher priority,
+    >   three tries and success clear, and the running slot a priority one step
+    >   lower. The running slot is never written.
+    > - A stock boot marks its own slot successful once its daemons are up
+    >   (`etc/init.d/zmtk_boot_done`). An image without that step never does.
+    >   The banked unit's block has both slots marked successful, A one step
+    >   ahead of B.
+    > - The bootloader carries the code for the scheme and for a rootfs
+    >   signature check. The `lk` partition holds two 32-bit ARM images, `lk`
+    >   and `aee_lk`, each followed by the vendor's certificate chain, then the
+    >   device tree. The A/B messages ("[LK_AB] …", "bootslot=a") and the
+    >   verifier's ("load rootfs_sig", "ROOTFS_SIG_VFY Success", from
+    >   `sboot/rootfs_sig_vfy.c`) are in `aee_lk`. Neither is decoded: whether
+    >   three failed boots really send the unit back to the old slot, and
+    >   whether the rootfs check runs on a retail unit, are not known.
+    >
+    > What that means for a multicast image (#1271): the write is confined to
+    > the inactive slot, the gentlest write this platform has. But a custom
+    > image would sit in a slot that is never marked successful, next to a
+    > rootfs-signature check it cannot satisfy, and the fallback is untested.
+    > Decision, 2026-12-21: the multicast path stays a last door for a unit
+    > without ssh or a web page, not an install path. While root is available,
+    > the inactive slot is written over ssh with the same partition set and
+    > the same slot flags, read back, and the boot-slot trial comes first. No
+    > build for the multicast path until the trial answers the fallback
+    > question.
 
 Recovery material: the full partition backup (53 files, SHA256-verified)
 restores any partition byte-for-byte via paths 1 or 2.
@@ -194,7 +233,9 @@ binaries lives in the private research repo, not here.)
 ## 9. LK boot-mode mechanism (from the banked lk_a)
 
 The LK reads the **`misc` partition** for the boot mode ("Boot mode:%s is
-selected!", "[LK_AB] open misc fail" — the A/B slot logic also consults it).
+selected!", "[LK_AB] open misc fail" — the A/B slot logic also consults it;
+those A/B messages sit in the partition's second image, `aee_lk`, see the
+third pass in section 4).
 Modes: `normal`, `recovery`, `factory`, `fastboot`. Entering fastboot from
 the running system (root) = write the Android-style bootloader boot
 message to `misc` + reboot. Caveat: fastboot is a USB protocol — the
