@@ -3622,6 +3622,57 @@ fn rollback_limits_network_restart_arms_the_deadman() {
 }
 
 #[test]
+fn a_network_restart_with_nothing_committed_arms_no_deadman() {
+    // The script, the rollback report and every caller that asks agree:
+    // a plan that restarts networking without committing a uci config
+    // arms nothing (there is nothing to snapshot or restore), and says
+    // so. Read as armed, the executor would wait for a cancel that
+    // cannot come and the provisioning agent would re-apply every cycle.
+    let bare = ops_plan(vec![
+        PlanOp::Service {
+            name: "network".into(),
+            action: ServiceAction::Restart,
+        },
+        PlanOp::EnsurePackage {
+            name: "ip-bridge".into(),
+        },
+    ]);
+    assert!(bare.restarts_network());
+    assert!(!bare.arms_deadman());
+    let limits = bare.rollback_limits();
+    assert!(!limits.deadman_armed);
+    assert!(limits.committed_configs.is_empty());
+    assert!(limits.to_string().starts_with("deadman NOT armed"));
+    let script = render_apply_script_windowed(&bare, 300);
+    assert!(!script.contains("DM_ROOT="), "{script}");
+    assert!(!script.contains("revert staged uci baselines"), "{script}");
+
+    let committed = ops_plan(vec![
+        PlanOp::CommitUci {
+            config: "network".into(),
+        },
+        PlanOp::Service {
+            name: "network".into(),
+            action: ServiceAction::Restart,
+        },
+    ]);
+    assert!(committed.arms_deadman());
+    assert!(committed.rollback_limits().deadman_armed);
+    assert!(render_apply_script_windowed(&committed, 300).contains("DM_ROOT="));
+
+    // a commit embedded in a verbatim shell payload counts for both the
+    // arm and the report's list: it is what the deadman snapshots
+    let tethered = ops_plan(vec![PlanOp::Shell {
+        command: "uci commit network; /etc/init.d/network restart".into(),
+    }]);
+    assert!(tethered.arms_deadman());
+    let limits = tethered.rollback_limits();
+    assert!(limits.deadman_armed);
+    assert_eq!(limits.committed_configs, vec!["network".to_string()]);
+    assert!(render_apply_script_windowed(&tethered, 300).contains("DM_ROOT="));
+}
+
+#[test]
 fn rollback_limits_dedupe_configs_and_list_enable_start() {
     let plan = ops_plan(vec![
         PlanOp::CommitUci {

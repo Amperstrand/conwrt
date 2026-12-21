@@ -528,8 +528,9 @@ pub enum NotReverted {
 /// Everything else a plan changes stays changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RollbackLimits {
-    /// True when the plan restarts `network` — the only class for which
-    /// the executor arms its device-side revert.
+    /// True when the plan restarts `network` AND commits a uci config —
+    /// the only class for which the apply script arms its device-side
+    /// revert (with nothing committed there is nothing to restore).
     pub deadman_armed: bool,
     /// UCI configs the plan commits — the only state a deadman revert
     /// restores.
@@ -606,15 +607,9 @@ impl Plan {
     /// deadman arms at all, and what no failure path restores.
     #[must_use]
     pub fn rollback_limits(&self) -> RollbackLimits {
-        let mut committed_configs: Vec<String> = Vec::new();
         let mut not_reverted: Vec<NotReverted> = Vec::new();
         for op in &self.ops {
             match op {
-                PlanOp::CommitUci { config } => {
-                    if !committed_configs.contains(config) {
-                        committed_configs.push(config.clone());
-                    }
-                }
                 PlanOp::EnsurePackage { name } => {
                     not_reverted.push(NotReverted::Package { name: name.clone() })
                 }
@@ -635,8 +630,10 @@ impl Plan {
             }
         }
         RollbackLimits {
-            deadman_armed: self.restarts_network(),
-            committed_configs,
+            // the same predicate the rendered script acts on, and the
+            // same config list its deadman snapshots
+            deadman_armed: self.arms_deadman(),
+            committed_configs: super::deadman::committed_configs(self),
             not_reverted,
         }
     }

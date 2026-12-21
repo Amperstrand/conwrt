@@ -214,7 +214,11 @@ fn build(args: EnvelopeArgs) -> ExitCode {
     // verification; a severed channel leaves the deadman armed and the
     // device reverts at window expiry instead of staying wedged.
     let window = args.deadman_window.unwrap_or_else(deadman_window_secs);
-    let deadman = plan.restarts_network();
+    // the SAME answer the sealed script acts on: a plan that restarts
+    // networking without committing a config arms nothing (there is
+    // nothing to restore), and a payload that claimed otherwise would
+    // wait for a cancel that never comes
+    let deadman = plan.arms_deadman();
     let payload = Payload {
         profile_id: compiled.profile_id.clone(),
         model_id: model.id.clone(),

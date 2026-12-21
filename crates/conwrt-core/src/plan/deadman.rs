@@ -250,10 +250,29 @@ trap 'rc=$?; [ "$rc" -eq 0 ] && echo done > "$DM_DIR/complete"' EXIT
     )
 }
 
+impl Plan {
+    /// Whether applying this plan arms the device-side deadman: the plan
+    /// restarts networking AND commits at least one uci config. A revert
+    /// restores snapshotted configs, so a plan with nothing to snapshot
+    /// arms nothing and has nothing to cancel afterwards. Every caller
+    /// that asks — the renderers, the executor's recovery, the envelope
+    /// builder's `deadman` flag, the rollback report — gets the same
+    /// answer here, and it is the answer the rendered script acts on.
+    /// (Asked of [`Plan::restarts_network`] alone, a network-restarting
+    /// plan that commits nothing reads as armed: the SSH executor then
+    /// waits for a cancel that cannot come, and the provisioning agent,
+    /// told the payload armed a deadman, never records the epoch and
+    /// re-applies the script every cycle.)
+    #[must_use]
+    pub fn arms_deadman(&self) -> bool {
+        self.restarts_network() && !committed_configs(self).is_empty()
+    }
+}
+
 /// Every uci config this plan commits — typed `CommitUci` ops plus
 /// tether-style `uci commit <cfg>` embedded in verbatim shell payloads
 /// (Codex #446 P1-1).
-fn committed_configs(plan: &Plan) -> Vec<String> {
+pub(super) fn committed_configs(plan: &Plan) -> Vec<String> {
     let mut configs: Vec<String> = Vec::new();
     let push = |configs: &mut Vec<String>, config: String| {
         if !configs.contains(&config) {
@@ -287,9 +306,11 @@ fn committed_configs(plan: &Plan) -> Vec<String> {
 /// `set -e` (every config the plan commits gets `uci -q revert` BEFORE
 /// the first mutation, so staging debris an aborted earlier session left
 /// in `/tmp/.uci` can never merge into this run's commits — the AGENTS
-/// revert rule, #427), plus — when the plan restarts networking — the
-/// deadman arm block. Plan-level `RevertUci` ops stay as-is; a double
-/// revert is a harmless no-op.
+/// revert rule, #427), plus — when the plan restarts networking AND
+/// commits a config ([`Plan::arms_deadman`]) — the deadman arm block.
+/// Nothing committed, nothing armed: a plan that restarts networking
+/// without a uci commit gets the bare script. Plan-level `RevertUci`
+/// ops stay as-is; a double revert is a harmless no-op.
 ///
 /// The caller that arms with `window_secs` must cancel with
 /// [`deadman_cancel_cmd`] once the apply is verified good — the cancel
@@ -302,7 +323,7 @@ pub fn render_apply_script_windowed(plan: &Plan, window_secs: u64) -> String {
     if configs.is_empty() {
         return script;
     }
-    let armed = plan.restarts_network();
+    let armed = plan.arms_deadman();
     let mut preamble =
         String::from("# revert staged uci baselines before mutating (executor, #427)\n");
     for config in &configs {

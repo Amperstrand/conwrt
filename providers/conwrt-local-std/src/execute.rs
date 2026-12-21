@@ -122,7 +122,7 @@ pub fn render_apply_script(plan: &Plan) -> String {
 /// verification check is **data**, not an error — inspect the outcome.
 pub async fn apply_plan(session: &SshSession, plan: &Plan) -> Result<ApplyOutcome, SshError> {
     let script = render_apply_script(plan);
-    let armed = plan.restarts_network();
+    let armed = plan.arms_deadman();
     let output = session.exec_stdin("sh -s", &script).await?;
     // A channel that closed before delivering an exit status on a
     // network-restarting plan means the script's fate is UNKNOWN — it may
@@ -200,7 +200,7 @@ where
     Fut: Future<Output = Result<SshSession, SshError>>,
 {
     let script = render_apply_script_windowed(plan, window_secs);
-    let armed = plan.restarts_network();
+    let armed = plan.arms_deadman();
     // The protected window starts when the apply script arms the
     // device-side deadman (the first thing `sh -s` runs). Recovery must
     // respect the SAME deadline (Codex #597 P1): whatever part of the
