@@ -35,6 +35,10 @@ Two kinds of receiver exist and they are not interchangeable:
   needs a bootable stock system, it writes one slot, and an image that is accepted
   but hangs cannot be recovered through it.
 
+The profile's `receiver` block carries what was measured of such a daemon: when it
+arms after power-on, how long it waits for a first packet, and what it does after an
+accepted transfer. A profile without the block has a bootloader-level receiver.
+
 ## 1. Status at a glance
 
 <!-- status-table-start -->
@@ -47,8 +51,8 @@ Two kinds of receiver exist and they are not interchangeable:
 | NR7302 | field-tested | SoC not recorded; no serial, no geometry | field (third-party guide, reference tool, 1–2 h) | unknown | unknown: nothing captured, and the guide's 1–2 hours is far slower than the NR7101's minutes | `send` by default at 20 ms pacing (no model id: `--allow-unknown-model`); simulator off | from a unit that already runs a custom image: dump the bootloader and `/proc/mtd` | `prompts/zycast-01-offline-evidence.md` (dump variant) |
 | LTE3301-PLUS | derived | MT7621A, upstream images | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | confirm the upstream install instructions name zycast, then a first transfer with serial attached | `prompts/zycast-02-first-transfer.md` |
 | LTE7490-M904 | derived | MT7621A, upstream images | hypothesized (listed in the upstream zytrx table) | inferred (DTS) | expected to be; not shown | `send` with `--allow-unverified`; simulator on | same as LTE3301-PLUS | `prompts/zycast-02-first-transfer.md` |
-| NR7102 | derived | EcoNet EN7565, `HDR2` package | tested on hardware, but through the stock-userspace daemon (bench record, seven transfers of 2026-12-13/14) | unknown to conwrt (the daemon writes Kernel only) | no: other container, other receiver class | `conwrt hdr2 check` verifies an `HDR2` image against the receivers' gates and `hdr2 build` derives one from a stock header; nothing sends without `--allow-unverified`; simulator off | framework work (issue 006, W3); hardware is owner-gated | `docs/NR7102-NR7103-PORTING-STATUS.md` |
-| NR7103 | blocked | MediaTek MT6890, encrypted `0RDH` package | decoded (receiver binary read); tested-negative once (the vendor's encrypted package did not flash) | unknown | no | refuses (blocked) | framework work only; hardware is owner-gated | `docs/NR7102-NR7103-PORTING-STATUS.md` |
+| NR7102 | derived | EcoNet EN7565, `HDR2` package | tested on hardware, but through the stock-userspace daemon (bench record, seven transfers of 2026-12-13/14) | Kernel@0x140000 only (stock daemon; the partition layout is the model's `/proc/mtd`) | no: other container, other receiver class | `hdr2 check` and `hdr2 build`; the profile carries the receiver's window (arms at 55 s, waits 3 s, parks), the layout and a 30 MiB cap, so the simulator places the window and the plan refuses a stream too short to reach it; simulator on; `send` is held until `--release-hold` | a first send on a unit needs a named row in the owner's decision log | `docs/NR7102-NR7103-PORTING-STATUS.md` |
+| NR7103 | blocked | MediaTek MT6890, encrypted `0RDH` package | decoded (receiver binary read); tested-negative once (the vendor's encrypted package did not flash) | unknown (the daemon hands the file to `/sbin/sysupgrade`) | no | refuses (blocked); the profile carries the receiver class: a 10 s window, an arm time no capture confirms, one transfer per power cycle | the arm time, then the plain-image design question (#1271); hardware is owner-gated | `docs/NR7102-NR7103-PORTING-STATUS.md` |
 | NR5101 | unverified | MT7621A, encrypted package (`fw_encrypt` 1) | hypothesized (nothing captured) | unknown | unknown: same SoC, newer package generation | `send` with `--allow-unverified`; simulator off; a conwrt-built image carries the model id in the other byte order from the vendor's | capture the boot log at power-on (bootloader-level or userspace receiver?); then dump the bootloader | `prompts/serial-02-bootloader-explore.md` |
 | WSM20 | unverified | MT7621A (Multy M1), zloader 2.x | hypothesized (no zycast evidence at all) | inferred (DTS only) | no evidence either way | `send` with `--allow-unverified` and `--allow-unknown-model`; simulator on | parse the vendor package, then dump the bootloader | `prompts/zycast-01-offline-evidence.md` |
 | EX5601-T0 | unverified | MT7986A (Filogic 830), zloader chain; Multiboot 1.6 suspected | hypothesized gate: its sibling DX5401-B1 was refused | unknown | no | refuses (signature gate; no override) | decode the Multiboot 1.6 signature check from a bootloader dump; use the upstream install path meanwhile | `prompts/re-04-bootloader-reflash-lab.md` |
@@ -172,9 +176,23 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
   verifies by itself. `analyze image` and the send gates recognise the format
   and its model id, so `--allow-raw` is no longer needed. A consistent header is
   not a bootable kernel: nothing sends without `--allow-unverified`.
-- Next step: framework work — a profile contract for userspace receivers (issue
-  006, W3). Any send on a real unit is owner-gated: the stock receiver is on the
-  campaign stop-list.
+- Known (2026-12-21, the receiver contract, read off the model's `/proc/mtd`):
+  the partition layout of the model — bootloader 512 KiB, Config 512 KiB, Factory
+  256 KiB, `Kernel` and `Kernel2` 30 MiB each, `wwan` 1 MiB, `data` 16 MiB,
+  `rom-d` 1 MiB, `reserve` 512 KiB, `romfile` 256 KiB, `reservearea` 2304 KiB,
+  erase block 128 KiB. The profile carries it, the write map (`ras` to `Kernel`
+  only), the 30 MiB size cap, the receiver's timing and the `HDR2` generation.
+  So the simulator runs on this profile and places the daemon's window on the
+  sender's clock, and `send` refuses a stream that ends before it: at the 10 ms
+  pacing, the default 15 loops cover the window from about 370 KiB of image
+  upward, and a 30 MiB vendor image needs one loop.
+- The profile carries a **send hold**: the stock receiver is on the campaign
+  stop-list, so `send` and `validate` refuse until `--release-hold` is passed.
+  `--allow-unverified` does not lift it. The flag is for whoever holds the row
+  the hold names; nothing in conwrt can check that.
+- Next step: a first send on a unit is the owner's decision. A session that has
+  that decision starts the sender first, then power-cycles the unit, and keeps
+  the rollback artifacts of the brick review at hand.
 
 ### NR7103 — decoded, blocked
 
@@ -209,8 +227,15 @@ and `0x07030003`; neither has been read off an image, so they stay predictions.
   gone and the daemon listens again — whatever the transfer did or did not write.
 - The write paths of both units and what is left if a result does not boot:
   `docs/zycast/nr7102-nr7103-brick-review.md`.
-- Next step: framework work only. The correction to the earlier platform write-up is
-  in `docs/NR7103-PLATFORM-RESEARCH.md` (dated note of 2026-12-20).
+- Known (2026-12-21, the receiver contract): the profile carries the receiver
+  class — a daemon with a 10 s window that takes one transfer per power cycle —
+  and no arm time, because no capture on file confirms one. That is why the
+  simulator refuses this profile even if the grade were lifted: it cannot place
+  the window.
+- Next step: the arm time, and the plain-image design question (#1271), then
+  the owner's decision; hardware is owner-gated. The correction to the earlier
+  platform write-up is in `docs/NR7103-PLATFORM-RESEARCH.md` (dated note of
+  2026-12-20).
 
 ### NR5101 — hypothesized, with two concrete obstacles
 
@@ -298,7 +323,7 @@ conwrt zytrx build --profile lte5398-m904 --sw-version "9.99(TEST.0)" payload.bi
 conwrt analyze image recovery.bin
 
 # the NR7102 generation: check an HDR2 image, or build one from a stock header
-conwrt hdr2 check --profile NR7102 --partition-size 31457280 100ABYD2C0.bin
+conwrt hdr2 check --profile NR7102 100ABYD2C0.bin
 conwrt hdr2 build --template 100ABYD2C0.bin --sw-version "9.99(ABYD.2)conwrt" payload.bin
 
 # the gates, without traffic
@@ -307,6 +332,13 @@ conwrt zycast send --profile lte5398-m904 --dry-run recovery.bin
 
 # the receiver simulator: a synthetic image of the given size, no traffic
 conwrt zycast simulate --profile lte5398-m904 --image-size 8000000
+
+# a receiver that arms late: the hold names itself; the simulator places the window;
+# the dry run states the start rule and whether the loops reach the window
+conwrt zycast validate --profile NR7102 --allow-unverified recovery.hdr2.bin
+conwrt zycast simulate --profile NR7102 --allow-unverified
+conwrt zycast simulate --profile NR7102 --allow-unverified --loops 15
+conwrt zycast send --profile NR7102 --allow-unverified --release-hold --dry-run --interface 192.0.2.1 recovery.hdr2.bin
 
 # passive: is anything else sending on the flashing port?
 conwrt zycast observe --seconds 60
@@ -320,6 +352,27 @@ because the stock header carries fields conwrt does not model (the kernel load
 address, the product code). A template that does not verify by itself, that
 belongs to an encrypted image, or that carries another board's id than the
 profile is refused.
+
+Each builder refuses a profile of the other generation and names the one to use:
+`zytrx build` sends the NR7102 to `hdr2 build`, and `hdr2 build` sends every other
+model back. The same holds for a send: an image of the other generation fails the
+`image-header` gate, unless `--allow-raw` carries the operator's own judgement.
+
+A profile may carry a **send hold** (`zycast.send_hold`): `send` and `validate`
+refuse until `--release-hold`, which turns the hold into a warning. No other
+override lifts it, and `simulate` never applies it, because no packet leaves the
+host. The NR7102 carries one: its stock receiver is on the campaign stop-list.
+
+**A receiver that arms late.** The profile's `receiver` block says when the daemon
+arms after power-on, how long it waits for a first packet and what it does after a
+write. For a receiver with a measured arm time, `send` refuses a bounded stream
+that ends before the window and names the loop count that would cover it; the dry
+run prints the start rule — start the sender first, then power the unit on. The
+`receiver` gate is a warning, never a pass-or-fail: a userspace receiver is an
+install path and not a rescue path. `simulate` runs such a receiver on a virtual
+clock and reports `receiver.window` — whether the stream reached the window and
+when the receiver took its first packet. `--loops N` rehearses a bounded stream;
+the command exits non-zero when those loops end too early.
 
 ## 5. Corrections made on 2026-12-20
 
@@ -351,7 +404,7 @@ Species-level only: nothing in them identifies a unit.
 | --- | --- | --- |
 | #1267 | the NR7102's `HDR2` image: conwrt cannot build or validate it | done 2026-12-21 without hardware (`conwrt hdr2 check`, `hdr2 build`); a first send on a unit needs the owner's go |
 | #1268 | `zytrx build` writes the model id in digit order whatever the model, and a dummy `kernelChksum` | no hardware |
-| #1269 | a contract for userspace receivers (NR7102, NR7103) in the simulator and the send gates | no hardware |
+| #1269 | a contract for userspace receivers (NR7102, NR7103) in the simulator and the send gates | done 2026-12-21 without hardware: the profile contract (`receiver`, `image_format`, `send_hold`), the window model in the simulator, a plan that refuses a stream too short to reach the window, and the NR7102's partition layout and send hold |
 | #1270 | the NR5101's receiver: nothing is known; capture the boot log and read the stock daemon | a serial console, listening only |
 | #1271 | would the NR7103's daemon accept a plain image? Design first; the owner decides before any transfer | no hardware until then |
 | #1272 | the Multiboot 1.6 signature check (DX5401-B1, EX5601-T0) | a bootloader dump |

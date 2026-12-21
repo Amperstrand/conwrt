@@ -159,8 +159,16 @@ that has been rehearsed offline and named in an owner's row.
   daemon and the bootloader's boot path apply, `hdr2 build` derives an image
   from a stock header, and `analyze image` and the send gates recognise the
   format (#1267). That closes the gap where a file could be sent without its
-  CRCs ever being checked here. One gap remains: nothing in code knows about the
-  stop-list, so the one flag is the only barrier (#1269).
+  CRCs ever being checked here. The same day the profile took over the rest
+  (#1269): it carries the stop-list as a **send hold**, so `send` and
+  `validate` refuse until `--release-hold` and no other flag lifts it; it
+  carries the daemon's window, so the plan refuses a stream that would end
+  before the daemon arms (every image under about 370 KiB at the default 15
+  loops) and the dry run states the start rule; and it carries the write map
+  and the partition layout, so an oversized image fails a gate instead of a
+  daemon. One limit stays: conwrt cannot see the decision log, so the flag
+  is for whoever holds the row, and a released send still writes `Kernel`
+  with no door behind it.
 
 ## 5. Recovery artifacts, checked 2026-12-21 (read-only)
 
