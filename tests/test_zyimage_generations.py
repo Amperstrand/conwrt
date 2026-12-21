@@ -364,8 +364,34 @@ REAL_IMAGES = {
     "80524f7ae4a021b1b292fb53c90ad1ed": ("hdr0-380-be", "NR7101", "1.00(ABUV.8)C0", "MT7621A", 0, "uimage", "be", 0, 0, None),
 }
 
+# Where each recorded package came from: the vendor's public download for nine,
+# a private copy for the tenth. To run the test below, fetch the nine, unpack
+# each zip, and point CONWRT_ZY_IMAGES at a directory that holds the `.bin`
+# files.
+REAL_IMAGE_SOURCES = {
+    "78a2a82d03ed31e49f8b26cde9c1cfda": "https://download.zyxel.com/NR5101/firmware/NR5101_V1.00(ABVC.6)C1.zip",
+    "181854aa26948eb96e764817843ec2b1": "https://download.zyxel.com/LTE5388-M804/firmware/LTE5388-M804_1.00(ABSQ.4)C0.zip",
+    "596ef2320bba4b0452c497368512830a": "https://download.zyxel.com/NR7102/firmware/NR7102_V1.00(ABYD.2)C0.zip",
+    "155cdb07d95bf3b634c8a559274be3b0": "the campaign's banked copy of the stock package; not found on the vendor's download path",
+    "d8507cbf0561fb72a092d68b99e8c657": "https://download.zyxel.com/LTE5398-M904/firmware/LTE5398-M904_V1.00(ABQV.6)C0.zip",
+    "95667764de328a80c5f05aa7014bacec": "https://download.zyxel.com/LTE7490-M904/firmware/LTE7490-M904_V1.00(ABQY.7)C0.zip",
+    "91e5052a8e490740e8d97bc63e7a6845": "https://download.zyxel.com/LTE7480-M804/firmware/LTE7480-M804_V1.00(ABRA.9)C0.zip",
+    "d5820b3699bd8ae1767ee12aa7ad382c": "https://download.zyxel.com/LTE3301-PLUS/firmware/LTE3301-PLUS_V1.00(ABQU.9)C0.zip",
+    "9190e41ef1a4cf584cbd24c0c0bd66de": "https://download.zyxel.com/NR7101/firmware/NR7101_V1.00(ABUV.11)C0.zip",
+    "80524f7ae4a021b1b292fb53c90ad1ed": "https://download.zyxel.com/NR7101/firmware/NR7101_V1.00(ABUV.8)C0.zip",
+}
 
-@pytest.mark.skipif(not os.environ.get("CONWRT_ZY_IMAGES"), reason="set CONWRT_ZY_IMAGES to a directory of vendor .bin files")
+
+def test_every_recorded_package_says_where_it_comes_from() -> None:
+    assert set(REAL_IMAGE_SOURCES) == set(REAL_IMAGES)
+    for digest, source in REAL_IMAGE_SOURCES.items():
+        assert source.startswith("https://download.zyxel.com/") or "banked copy" in source, digest
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CONWRT_ZY_IMAGES"),
+    reason="set CONWRT_ZY_IMAGES to a directory of the recorded vendor .bin files (REAL_IMAGE_SOURCES says where each comes from)",
+)
 def test_real_vendor_images_match_the_recorded_facts() -> None:
     directory = Path(os.environ["CONWRT_ZY_IMAGES"])
     found: dict[str, Path] = {}
@@ -374,7 +400,9 @@ def test_real_vendor_images_match_the_recorded_facts() -> None:
         if digest in REAL_IMAGES:
             found[digest] = path
     missing = sorted(set(REAL_IMAGES) - set(found))
-    assert not missing, f"not found under {directory}: {missing}"
+    assert not missing, "not found under {}: {}".format(
+        directory, "; ".join(f"{digest[:8]} ({REAL_IMAGE_SOURCES[digest]})" for digest in missing)
+    )
     for digest, path in found.items():
         info = gen.parse(path.read_bytes())
         generation, board, version, chip, enc, payload_class, order, tail, prefix, decoded = REAL_IMAGES[digest]
