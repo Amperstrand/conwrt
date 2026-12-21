@@ -1,0 +1,230 @@
+{
+  "id": "zyxel-lte3316-m604",
+  "vendor": "Zyxel",
+  "description": "LTE3316-M604 indoor LTE Cat-6 CPE (MT7620A + Quectel EP06, VoLTE-capable). STATUS: serial-gated after a first-flash kernel hang (2026-12-21). The no-serial recovery path is REAL but unreachable on this bootloader generation: the full RE (see recipes/zyxel/lte3316-m604/re/) decoded the zycast receiver, the RAS/zytrx image format (byte-exact reproduction), the write path, and the boot main \u2014 the automatic boot never runs the network on this MitraStar bootbase, so every network door is serial-menu-gated. The protocol work is validated and the corrected zycast sender + receiver simulation are in the recipe; serial recovery is prepared (recovery-kit/). A no-serial path for this species would need a bootloader with auto-listen (the NR7101 class) \u2014 pull requests for a no-serial approach (e.g. a serial-free unlock, an auto-listen bootloader swap, or a corrected-protocol flow on an auto-listen unit) are welcome.",
+  "lan_subnet": "192.168.1.0/24",
+  "stock_default_ip": "192.168.1.1",
+  "mac_oui": [
+    "D4:1A:D1"
+  ],
+  "openwrt": {
+    "target": "ramips/mt7620",
+    "device": "zyxel,lte3316-m604",
+    "profile": "zyxel_lte3316-m604",
+    "version": "25",
+    "_comment": "The working image is a CUSTOM build from OpenWrt main + the community MT7620 NFC NAND driver patch (not yet mainline; see the recipe). The release pin records the line the ASU fallback resolves \u2014 a vanilla 25.12.6 image will NOT boot usefully on this species (no NAND support in mainline mt7620); flash only the custom-built artifacts from recipes/zyxel/lte3316-m604/recovery-kit/.",
+    "default_ip": "192.168.1.1",
+    "release": "25.12.6"
+  },
+  "hardware": {
+    "soc": "MediaTek MT7620A (MIPS 24KEc @ 580MHz, mips32r2 LE)",
+    "flash": "128MB parallel SLC NAND (MT7620 NFC, 2K pages, 128KB erase blocks; bad blocks at factory-test locations)",
+    "ram": "128MB DDR2",
+    "ethernet": "GbE ports on MT7620 GSW (port map empirically TBD; portmap llllw)",
+    "wifi": "2.4GHz 802.11n (MT7620A wmac) + 5GHz 802.11ac (MT7612E PCIe)",
+    "modem": "Quectel EP06 LTE Cat-6 (USB 2c7c:0306, QMI + serial ports)",
+    "voice": "SLIC (VoLTE), gpio-controlled volte_mode/voip_mode straps",
+    "usb": "1x USB 2.0 (internal, for the modem)",
+    "power": "12V DC barrel"
+  },
+  "serial_configuration": {
+    "console": "UARTF (stock SDK ttyS1 = mainline ttyS1) @ 57600 8N1 for kernel; U-Boot menu @ 115200 (env baudrate)",
+    "_comment": "Unpopulated header on PCB (J?) \u2014 pinout TBD at first physical access; stock kernel cmdline console=ttyS1,57600n8"
+  },
+  "boot_sequence": {
+    "bootloader": "U-Boot 1.1.3 (Ralink/Zyxel SDK build, 2019-12-06)",
+    "menu": "Serial menu after bootdelay: 1=load kernel to SDRAM via TFTP, 2=load kernel+write to flash via TFTP, 3=boot from flash (default), 4=U-Boot CLI, 5=write bootloader via TFTP",
+    "image_format": {
+      "name": "Zyxel RAS ('0RDH')",
+      "header_size": "0x17C",
+      "magic": [
+        "0RDH",
+        "1RDH",
+        "2RDH"
+      ],
+      "fields": {
+        "0x04": "kernel offset (0x17C)",
+        "0x50": "kernel_len (uImage size incl. 64-byte header)",
+        "0x124": "image sequence (dual-slot selection)",
+        "0x174": "checksum: ~CRC32(header[0:0x17C] with field zeroed), big-endian"
+      },
+      "kernel": "LZMA uImage, load/entry 0x80000000 (standard OpenWrt ramips)",
+      "_comment": "Boot path validates: magic, header checksum, uImage magic + header CRC. kernelChksum field 0x58 not verified in flash-boot path."
+    },
+    "dual_slot": {
+      "slot1": "mtd 'firmware_now' @ 0x300000 (50MB) \u2014 active on stock",
+      "slot2": "mtd 'firmware' @ 0x3600000 (50MB) \u2014 ERASED on stock units",
+      "selection": "Validated headers of both slots read at every boot; selection by image sequence (empirically: writing slot2 with sequence > slot1's selects it). Stock slot1 carries imageSequence=1.",
+      "bootargs": "U-Boot passes 'console=ttyS1,57600n8 <extra> BootImage=<n> root=/dev/mtdblock5 rootfstype=squashfs,jffs2' \u2014 the rootfs partition MUST be mtd index 5 in any OpenWrt partition map"
+    }
+  },
+  "partition_layout": {
+    "_comment": "Stock layout (OpenWrt DTS keeps indices for the root=mtdblock5 constraint; ALL placeholder partition preserves index parity)",
+    "partitions": [
+      {
+        "index": 0,
+        "name": "ALL",
+        "offset": "0x000000",
+        "size": "0x8000000",
+        "note": "whole flash, read-only"
+      },
+      {
+        "index": 1,
+        "name": "Bootloader",
+        "offset": "0x000000",
+        "size": "0x100000",
+        "note": "U-Boot, read-only"
+      },
+      {
+        "index": 2,
+        "name": "Ubootenv",
+        "offset": "0x100000",
+        "size": "0x100000",
+        "note": "fw_printenv/fw_setenv from stock Linux"
+      },
+      {
+        "index": 3,
+        "name": "Factory",
+        "offset": "0x200000",
+        "size": "0x100000",
+        "note": "read-only; nvmem: 2.4G eeprom@0x0, 5G eeprom@0x8000, LAN MAC@0x28, WAN MAC@0x2e"
+      },
+      {
+        "index": 4,
+        "name": "firmware_now",
+        "offset": "0x300000",
+        "size": "0x3200000",
+        "note": "slot 1: RAS header + uImage + rootfs on stock; 'kernel' (4MB) in OpenWrt layout"
+      },
+      {
+        "index": 5,
+        "name": "rootfs",
+        "offset": "stock 0x426a4b / OpenWrt 0x700000",
+        "size": "rest of slot",
+        "note": "squashfs; MUST stay at mtd index 5"
+      },
+      {
+        "index": 6,
+        "name": "Config",
+        "offset": "0x3500000",
+        "size": "0x100000",
+        "note": "stock jffs2 /data; bad block at 0x3500000 on observed unit"
+      },
+      {
+        "index": 7,
+        "name": "firmware",
+        "offset": "0x3600000",
+        "size": "0x3200000",
+        "note": "slot 2, erased on stock; bad block at 0x6000000 on observed unit"
+      },
+      {
+        "index": 8,
+        "name": "Config_2",
+        "offset": "0x6800000",
+        "size": "0x100000"
+      },
+      {
+        "index": 9,
+        "name": "rom-d",
+        "offset": "0x6900000",
+        "size": "0x100000"
+      },
+      {
+        "index": 10,
+        "name": "Certificate",
+        "offset": "0x6a00000",
+        "size": "0x100000"
+      },
+      {
+        "index": 11,
+        "name": "Backup",
+        "offset": "0x6b00000",
+        "size": "0x1380000",
+        "note": "RSA public key (PEM) on stock"
+      }
+    ]
+  },
+  "flash_methods": {
+    "stock-linux-mtd": {
+      "description": "From stock root (telnet port 23, root/1234 on ABMP builds), mtd_write to the inactive slot; slot-1 stays stock as fallback",
+      "doors_kept": [
+        "stock telnet survives if slot2 rejected"
+      ],
+      "risk": "kernel-panics-after-valid-header = boot loop until serial",
+      "resources_required": [
+        "ssh-service",
+        "stock-ssh",
+        "packet-observer"
+      ],
+      "envelope": [
+        "partition-backup"
+      ]
+    },
+    "uboot-tftp": {
+      "description": "Serial-gated on this bootbase generation: the atnr AT-command TFTP flash (no password). ESC into the Z-Loader shell within the bootdelay, then atnr 1,<file> with the tftpd on the host alias 192.168.1.3 (the bootloader's baked-in default server).",
+      "recovery_ip": "192.168.1.1",
+      "client_ip": "192.168.1.3",
+      "client_subnet": "255.255.255.0",
+      "requires_serial": true,
+      "kit": "recipes/zyxel/lte3316-m604/recovery-kit/ (staged images + tftpd + the procedure)",
+      "resources_required": [
+        "serial-console",
+        "tftp-server"
+      ],
+      "envelope": [
+        "partition-backup"
+      ]
+    }
+  },
+  "backup": {
+    "method": "nc push from stock root (dd | nc <host> <port>) \u2014 host firewall must allow the device",
+    "partitions": "all 11 MTD partitions, MD5-verified, two copies",
+    "evidence": "data/bank/lte3316-m604-20261220/ (local)"
+  },
+  "cellular": {
+    "modem": "Quectel EP06 (Cat-6, QMI)",
+    "usb_ids": {
+      "vendor": "2c7c",
+      "product": "0306"
+    },
+    "packages": [
+      "kmod-usb-net-qmi-wwan",
+      "kmod-usb-serial-option",
+      "uqmi"
+    ],
+    "gpio": {
+      "lte_power": "GPIO 10 (active high)",
+      "lte_reset": "GPIO 9 (active low)"
+    }
+  },
+  "signatures": {
+    "nmap": [
+      "23/tcp telnet (BusyBox login: 'LTE3316-M604 login:')",
+      "53/tcp domain",
+      "80/tcp http (Zyxel Web Configurator, Vue SPA)",
+      "443/tcp https"
+    ],
+    "http_title": ".::Welcome to the Web-Based Configurator::."
+  },
+  "tested_hardware": {
+    "_comment": "facts below validated on one unit (2026-12-20)",
+    "firmware_observed": "V2.00-era build, kernel 3.10.14 built 2021-05-28 (jeffary@OPAL-Server), BusyBox 1.22.1",
+    "telnet_root": "root/1234 (observed on ABMP-era firmware)",
+    "factory_eeprom_layout": {
+      "wmac_2g": "0x0",
+      "mt7612_5g": "0x8000",
+      "lan_mac": "0x28",
+      "wan_mac": "0x2e"
+    }
+  },
+  "capabilities": [
+    "ethernet",
+    "wifi",
+    "lte",
+    "cellular",
+    "usb",
+    "serial",
+    "tftp"
+  ],
+  "_comment": "Drafted 2026-12-20 during first bring-up; finalized fields after hardware validation"
+}

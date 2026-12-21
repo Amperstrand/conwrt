@@ -162,15 +162,24 @@ gates, escape-hatch discipline); `docs/DARK-DEVICE-PLAYBOOK.md` (finding units t
 nothing); `prompts/serial-*` (console work); `prompts/brick-risk-audit.md` (the pre-flash
 audit); `docs/zycast.md` and `docs/DLINK-RECOVERY-FLASH-RUNBOOK.md` (device-specific flash
 paths); `docs/gotchas.md` (the accumulated lessons); `docs/redaction.md` (public-layer
-hygiene); the private bench repo's rules for anything on real hardware.
+hygiene); the private bench repo's rules for anything on real hardware; and
+`docs/lessons/2026-12-21-lte3316-serial-free.md` (the serial-free campaign post-mortem —
+the L1–L6 rules and the pre-flight that would have caught this brick on day one).
 
 ## 6. The onboarding gate checklist (copy into a new campaign)
 
 - [ ] Discovery findings complete (steps 01–04); species identified, specimen adopted (§4.5)
+- [ ] **Serial-free feasibility probed (L2, 2026-12-21 lesson)**: ARP-probe a
+      healthy power-on *before any write* — reply ⇒ the bootloader's network
+      runs automatically; silence ⇒ wire serial NOW while the unit is healthy
+      (a console first proven on a bricked unit is a rumor)
+- [ ] Boot main decoded: the automatic path's call list, from the entry
+      function — which doors are automatic vs serial-menu-gated
 - [ ] Bank: full, two verified copies, manifest + verification report, scope gaps stated
 - [ ] Recovery ladder: every door listed, each PROVEN or marked RUMOR; no empty rung before any risky op
 - [ ] Offline qualification: image built and (where possible) QEMU-booted; what simulation cannot prove stated
 - [ ] Rehearsal ladder written: rungs risk-ordered, dry-run first, RAM-only before any persistence
+- [ ] First image is non-hangable: initramfs, new drivers as modules, no GPIO hogs — a fallback that only covers validation failures is not a fallback (L1)
 - [ ] Verdict instruments: checker of record fixed, two-way validated (P6), no open findings against it (P9)
 - [ ] Composition: cross-block variable flows gated (P7); empty-environment block runs clean
 - [ ] Binary-of-record: hashes pinned at every hop; superseded/ plan; K5 re-runs planned

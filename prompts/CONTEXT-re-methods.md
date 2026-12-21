@@ -109,3 +109,35 @@ device and no risk. For Zyxel's `zytrx` containers:
 - **Keep the artifacts out of the repo.** Tests that need real packages pick
   them by MD5 from a directory named in an environment variable and skip
   otherwise (`tests/test_zyimage_generations.py`).
+
+## Bootloader decode (see re-07; LTE3316 campaign)
+
+- **The ARP probe is the cheapest architectural answer in RE**: a raw-socket
+  who-has loop during a power-on tells you in 10 seconds whether the
+  bootloader's automatic boot path processes frames at all — the
+  serial-free question — before any disassembly or any flash. A bootloader
+  that never answers ARP will never answer anything you send, whatever
+  receiver code its binary contains.
+- **A reference wire implementation is a generation, not a spec**: decode
+  the receiver's parser from its binary. The LTE3316 spoke an older
+  zycast dialect (image type at packet byte 19 vs the reference's 20; a
+  single-fold non-complemented checksum) — both differences silent, both
+  found only by reading the receiver's own code.
+- **PIC MIPS GOT resolution is the expensive part of bootloader RE**:
+  per-function `gp = disp + $t9`, stale stored pointers corrected at boot
+  by a segment delta, and runtime-resolved zero slots. Pin one known
+  function (a decoded checksum) to calibrate the delta before trusting
+  any slot; expect some doors to be statically undecodable and say so.
+- **Ghidra headless + small Java scripts = batch decompilation**: import
+  at a base address, force-disassemble the non-erased runs, create
+  functions at prologue-scanned starts, decompile to per-function .c
+  files, then grep the C. Ghidra 12 has no Jython — write .java.
+- **Two-way format validation**: a builder that reproduces a known-good
+  artifact byte-for-byte (the LTE3316's stock RAS header), plus a parser
+  simulation that assembles the builder's output and rejects the mutants.
+  Round-tripping with your own simulation proves nothing; the byte-exact
+  reproduction of the real artifact is the anchor.
+- **Start RE from the boot entry, not the feature strings**: the entry
+  function's call graph bounds everything the device does without
+  serial. The LTE3316's receiver decoded beautifully — and was serial-
+  menu-gated; the boot main (decoded last) had the answer.
