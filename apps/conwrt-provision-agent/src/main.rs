@@ -77,6 +77,14 @@ fn parse_args() -> Result<Args, String> {
     })
 }
 
+/// Print + flush: under procd the stdout is a pipe, and a pipe-blocked
+/// buffer would swallow every log line until exit.
+fn say(text: &str) {
+    use std::io::Write as _;
+    println!("{text}");
+    let _ = std::io::stdout().flush();
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(args) => args,
@@ -106,15 +114,19 @@ fn main() -> ExitCode {
                 epoch,
                 checks_passed,
             }) => {
-                println!("applied epoch {epoch} ({checks_passed} checks green)");
+                say(&format!(
+                    "applied epoch {epoch} ({checks_passed} checks green)"
+                ));
                 ExitCode::SUCCESS
             }
             Ok(Outcome::NoChange { epoch, applied }) => {
-                println!("nothing to do: epoch {epoch} <= applied {applied}");
+                say(&format!(
+                    "nothing to do: epoch {epoch} <= applied {applied}"
+                ));
                 ExitCode::SUCCESS
             }
             Ok(Outcome::AckRecovered { epoch }) => {
-                println!("ack for epoch {epoch} delivered (a retried send)");
+                say(&format!("ack for epoch {epoch} delivered (a retried send)"));
                 ExitCode::SUCCESS
             }
             Ok(Outcome::RollbackPending { epoch }) => {
@@ -143,11 +155,13 @@ fn main() -> ExitCode {
                     epoch,
                     checks_passed,
                 }) => {
-                    println!("applied epoch {epoch} ({checks_passed} checks green)");
+                    say(&format!(
+                        "applied epoch {epoch} ({checks_passed} checks green)"
+                    ));
                 }
                 Ok(Outcome::NoChange { .. }) => {}
                 Ok(Outcome::AckRecovered { epoch }) => {
-                    println!("ack for epoch {epoch} delivered (a retried send)");
+                    say(&format!("ack for epoch {epoch} delivered (a retried send)"));
                 }
                 Ok(Outcome::RollbackPending { epoch }) => {
                     eprintln!("rollback window still armed — epoch {epoch} not applied; waiting");

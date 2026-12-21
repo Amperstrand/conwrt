@@ -210,13 +210,19 @@ introduces an unrecoverable state.
 
 ## P1 / P2 (hardware and persistence)
 
-- **P1**: the agent cross-compiled for the DUT arch, the ws3915i seated
-  in bench bay 1002 over ethernet first, then the provisioning SSID on
-  a bench AP bridged to the bay VLAN — zero-touch from power-on to a
-  converged, `profile check`-green device.
-- **P2**: `provisiond` init.d service + uci config on the device; the
-  eventual-delivery demonstration — host changes the desired state, the
-  device's next poll applies the delta, the oracle returns to green.
+- **P1 (DONE 2026-12-20, ap3915i-3893, bay 1002)**: the agent
+  cross-compiled (armv7 musl) and run live — two sealed epochs delivered
+  over the isolated bay VLAN, the independent `profile check` oracle
+  green both times, ciphertext-only serving. Evidence:
+  conwrt-bench sessions/2026-12-20-provision-p1-3893.md.
+- **P2**: `provisiond` — the agent as an OpenWrt procd service
+  (`apps/conwrt-provision-agent/openwrt/provisiond.init` +
+  `provision.conf`): the binary lives at `/usr/bin/conwrt-provision-agent`
+  (persistent overlay), config at `/etc/config/provision` (server,
+  device_mac, interval), keys + state pinned under `/etc/conwrt/`.
+  procd respawns the poll loop; the reboot re-assertion and the
+  no-touch eventual delivery (host seals a new epoch, the service's
+  next poll converges the device) are the acceptance tests.
 
 ## Relation to prior art in this repo
 
