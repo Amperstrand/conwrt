@@ -61,7 +61,10 @@ crates/conwrt-protocols    no_std: zycast packets + checksum
     header, or the NR7302's ZIP-FOTA archive (a ZIP of FOTA partitions around an
     `HDR1` boot image). The `image-header` gate judges an image against that
     generation, so an image that is valid for another model fails it by name.
-    The ZIP-FOTA generation is the strict case: only the archive passes, a bare
+    The ZIP-FOTA generation is the strict case: only the archive passes — and only an
+    archive of exactly the tooling's six members, each stored or deflated, with no byte
+    outside its members, its central directory and its end record, is read as
+    one — a bare
     `HDR1` boot image is refused with no override, and what is verified inside
     depends on how the archive was packed — every stored member's CRC-32 and the
     boot image down to its `HDR1` CRCs, deflated members only the archive's layout (each

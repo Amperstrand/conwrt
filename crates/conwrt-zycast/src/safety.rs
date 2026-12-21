@@ -199,15 +199,25 @@ fn zip_fota_status(f: &ZipFota) -> GateStatus {
     // hold fails the image, whatever the state of the boot image. The
     // manifest is read on its own: an archive with a compressed boot image
     // and a manifest naming missing members is no less inconsistent. The
-    // tooling writes the manifest from the same partition list it zips, so
-    // such a container is never one it built, and what the receiver does
-    // with a name that has no data is not known.
+    // tooling's own validator reports a listed image that is not in the
+    // archive as an error (its build completes regardless), and what the
+    // receiver does with a name that has no data is not known.
+    //
+    // A stored manifest that names no image at all fails it for the same
+    // reason: the tooling reads the manifest as XML for its partition
+    // entries, and nothing shows a vendor file without one.
+    if f.manifest_names_no_image {
+        return GateStatus::Fail(
+            "NR7302 ZIP-FOTA container: the manifest names no image at all — \
+             instructions the receiver cannot follow"
+                .into(),
+        );
+    }
     if let Some(false) = f.manifest_ok {
         return GateStatus::Fail(format!(
             "NR7302 ZIP-FOTA container: the manifest names members the archive does not \
-             hold ({}) — instructions the receiver cannot follow; the field tooling never \
-             writes one",
-            f.manifest_missing.join(", ")
+             hold ({}) — instructions the receiver cannot follow",
+            f.missing_manifest_names()
         ));
     }
     match &f.boot_image {
@@ -215,7 +225,7 @@ fn zip_fota_status(f: &ZipFota) -> GateStatus {
             BootGeneration::Hdr1 => {
                 let manifest = match f.manifest_ok {
                     Some(true) => "every <image> name in the manifest is a member",
-                    None => "manifest not deep-checked (compressed, or its member CRC failed)",
+                    None => "manifest not deep-checked (compressed)",
                     Some(false) => unreachable!("checked before the boot image"),
                 };
                 GateStatus::Pass(format!(
@@ -234,12 +244,21 @@ fn zip_fota_status(f: &ZipFota) -> GateStatus {
              its header verification"
                 .into(),
         ),
-        BootImageStatus::Compressed => GateStatus::Warn(
-            "ZIP-FOTA container: sdxlemur-boot.img is compressed, so its HDR1 header \
-             could not be verified (structural check only — decompress it manually \
-             if you want certainty)"
-                .into(),
-        ),
+        BootImageStatus::Compressed => {
+            // The tooling deflates every member, so a compressed boot image
+            // comes with a compressed manifest: the warning says which, so
+            // the operator knows what was read and what was not.
+            let manifest = match f.manifest_ok {
+                Some(true) => "; every <image> name in the manifest is a member",
+                None => "; the manifest is compressed too, so its names were not read",
+                Some(false) => unreachable!("checked before the boot image"),
+            };
+            GateStatus::Warn(format!(
+                "ZIP-FOTA container: sdxlemur-boot.img is compressed, so its HDR1 header \
+                 could not be verified (structural check only{manifest} — decompress it \
+                 manually if you want certainty)"
+            ))
+        }
     }
 }
 
@@ -1006,6 +1025,25 @@ mod tests {
         )
     }
 
+    /// A stored manifest naming every image the archive holds, as the
+    /// tooling's does: for a test whose subject is the boot image.
+    fn sound_manifest() -> Vec<u8> {
+        let mut xml = String::from("<fota>");
+        for image in [
+            "oemapp.ubi",
+            "sdxlemur-sysfs.ubi",
+            "sdxlemur-boot.img",
+            "NON-HLOS.ubi",
+            "multifota.bin",
+        ] {
+            xml.push_str("<partition><image>");
+            xml.push_str(image);
+            xml.push_str("</image><newmd5>0</newmd5></partition>");
+        }
+        xml.push_str("</fota>");
+        xml.into_bytes()
+    }
+
     fn every_override() -> Overrides {
         Overrides {
             allow_raw: true,
@@ -1125,10 +1163,13 @@ mod tests {
     #[test]
     fn a_boot_image_of_the_wrong_generation_is_fatal_by_name() {
         let p = zip_fota_profile();
+        // The manifest names every member, so that the manifest rules
+        // leave this failure to the boot image.
+        let manifest = sound_manifest();
         // an HDR0 image, CRCs valid, as the archive's boot member
         let data = crate::zip_fota::container_with(
             &zytrx_image(0x0102_0304, "TEST-1", 64).data,
-            b"<fota/>",
+            &manifest,
         );
         let img = loaded("<zip-fota>", data);
         let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
@@ -1142,7 +1183,7 @@ mod tests {
         damaged[381] ^= 0xFF;
         let img = loaded(
             "<zip-fota>",
-            crate::zip_fota::container_with(&damaged, b"<fota/>"),
+            crate::zip_fota::container_with(&damaged, &manifest),
         );
         let g = evaluate(&p, ImageType::Ras, Some(&img), &every_override());
         let first = g.first_failure().unwrap();
@@ -1150,7 +1191,7 @@ mod tests {
         assert!(first.to_string().contains("failed its ZIP CRC"), "{first}");
         // … and one whose bytes were altered behind the archive's CRC.
         let boot = crate::zip_fota::synthetic_boot_image(id, 64);
-        let mut data = crate::zip_fota::container_with(&boot, b"<fota/>");
+        let mut data = crate::zip_fota::container_with(&boot, &manifest);
         let at = data
             .windows(boot.len())
             .position(|w| w == boot.as_slice())
@@ -1195,13 +1236,75 @@ mod tests {
         );
     }
 
+    // The gate's text says what was read. The boot image stored and the
+    // manifest deflated: the pass says the manifest was not read. The boot
+    // image deflated — the tooling's shape has every member deflated — the
+    // warning says the manifest was not read either; with a stored
+    // manifest beside it, that the names were checked.
+    #[test]
+    fn the_header_gate_says_whether_the_manifest_was_read() {
+        let p = zip_fota_profile();
+        let ov = Overrides {
+            allow_unknown_model: true,
+            ..Overrides::default()
+        };
+        // the test profile's model id, which the stored boot image names
+        let id = crate::zip_fota::BootIdentity::nr7302(0x0102_0304, "v");
+
+        let mixed = loaded(
+            "<zip-fota>",
+            crate::zip_fota::synthetic_member_deflated(id, 16, crate::zip_fota::MANIFEST_MEMBER),
+        );
+        let g = evaluate(&p, ImageType::Ras, Some(&mixed), &ov);
+        assert!(g.ok(), "{g}");
+        let h = gate(&g, "image-header").to_string();
+        assert!(
+            h.contains("HDR1 header verified")
+                && h.contains("manifest not deep-checked (compressed)"),
+            "{h}"
+        );
+
+        // the NR7302's own profile, which has no model id of its own: a
+        // compressed boot image needs --allow-unknown-model, as anywhere
+        let p = crate::registry::get("nr7302").expect("the NR7302 profile");
+        let all_deflated = loaded(
+            "<zip-fota>",
+            crate::zip_fota::synthetic_all_deflated(id, 64),
+        );
+        let g = evaluate(p, ImageType::Ras, Some(&all_deflated), &ov);
+        let h = gate(&g, "image-header").to_string();
+        assert!(
+            h.contains(
+                "structural check only; the manifest is compressed too, so its names were not read"
+            ),
+            "{h}"
+        );
+
+        let mixed = loaded(
+            "<zip-fota>",
+            crate::zip_fota::container_with_deflated_boot(
+                &crate::zip_fota::synthetic_boot_image(id, 16),
+                &sound_manifest(),
+            ),
+        );
+        let g = evaluate(p, ImageType::Ras, Some(&mixed), &ov);
+        assert!(g.ok(), "{g}");
+        let h = gate(&g, "image-header").to_string();
+        assert!(
+            h.contains("structural check only; every <image> name in the manifest is a member"),
+            "{h}"
+        );
+    }
+
     // #1307: a manifest that names members the archive does not hold
     // fails the image-header gate, with the names, and no override
-    // carries it. The tooling writes the manifest from the same partition
-    // list it zips, so it never writes such a manifest; the handoff
-    // passed one, and no test covered it. The refusal comes before the
-    // boot image's state: a compressed boot image alone is a warning, and
-    // must not carry an inconsistent manifest past the gate with it.
+    // carries it. The tooling keeps the vendor's manifest and its
+    // validator reports such a one as an error, so it is no image to
+    // send on; what the receiver does with a name that has no data is not
+    // known. The handoff passed one, and no test covered it. The refusal
+    // comes before the boot image's state: a compressed boot image alone
+    // is a warning, and must not carry an inconsistent manifest past the
+    // gate with it.
     #[test]
     fn a_manifest_naming_missing_members_fails_the_header_gate() {
         let p = zip_fota_profile();
@@ -1242,6 +1345,85 @@ mod tests {
             h.contains("manifest names members the archive does not hold (missing.ubi)"),
             "{h}"
         );
+    }
+
+    // The rule of #1307 covers a stored manifest that names no image at
+    // all: the tooling keeps the vendor's fotaconfig.xml, reads it as XML
+    // for its partition entries, and nothing shows a vendor file without
+    // one. It passed as "every <image> name in the manifest is a member",
+    // which held for want of a name. Like #1307's, the refusal comes
+    // whatever the state of the boot image.
+    #[test]
+    fn a_manifest_naming_no_image_at_all_fails_the_header_gate() {
+        let p = zip_fota_profile();
+        let boot = crate::zip_fota::synthetic_boot_image(
+            crate::zip_fota::BootIdentity::nr7302(0x0102_0304, "v"),
+            64,
+        );
+        for manifest in [&b"<fota/>"[..], b"not xml at all"] {
+            let img = loaded(
+                "<zip-fota>",
+                crate::zip_fota::container_with(&boot, manifest),
+            );
+            for ov in [Overrides::default(), every_override()] {
+                let g = evaluate(&p, ImageType::Ras, Some(&img), &ov);
+                assert!(!g.ok(), "{manifest:?} {ov:?}: {g}");
+                let first = g.first_failure().unwrap();
+                assert_eq!(first.name, "image-header", "{manifest:?} {ov:?}");
+                let h = first.to_string();
+                assert!(
+                    h.contains("manifest names no image at all"),
+                    "{manifest:?} {ov:?}: {h}"
+                );
+            }
+        }
+
+        // The boot member marked deflated: a compressed boot image alone
+        // is a warning, and does not carry this manifest past the gate.
+        let mixed = crate::zip_fota::container_with_deflated_boot(&boot, b"<fota/>");
+        let img = loaded("<zip-fota>", mixed);
+        for ov in [Overrides::default(), every_override()] {
+            let g = evaluate(&p, ImageType::Ras, Some(&img), &ov);
+            assert!(!g.ok(), "{ov:?}: {g}");
+            let first = g.first_failure().unwrap();
+            assert_eq!(first.name, "image-header", "{ov:?}: {g}");
+            let h = first.to_string();
+            assert!(h.contains("manifest names no image at all"), "{ov:?}: {h}");
+        }
+    }
+
+    // The names in the gate's text are bounded: a manifest gets to choose
+    // eight, and the text says there may be more. Unbounded, a stored
+    // manifest chose the length of the failure message.
+    #[test]
+    fn a_manifest_with_many_missing_names_names_eight_in_the_gate_text() {
+        let p = zip_fota_profile();
+        let mut manifest = Vec::new();
+        for i in 0..40 {
+            manifest.extend_from_slice(format!("<image>absent-{i:02}.ubi</image>").as_bytes());
+        }
+        let img = loaded(
+            "<zip-fota>",
+            crate::zip_fota::container_with(
+                &crate::zip_fota::synthetic_boot_image(
+                    crate::zip_fota::BootIdentity::nr7302(0x0102_0304, "v"),
+                    64,
+                ),
+                &manifest,
+            ),
+        );
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &Overrides::default());
+        let first = g.first_failure().unwrap();
+        assert_eq!(first.name, "image-header");
+        let h = first.to_string();
+        assert!(
+            h.contains(
+                "does not hold (absent-00.ubi, absent-01.ubi, absent-02.ubi, absent-03.ubi, \
+                 absent-04.ubi, absent-05.ubi, absent-06.ubi, absent-07.ubi, …)"
+            ),
+            "{h}"
+        );
+        assert!(!h.contains("absent-08"), "{h}");
     }
 
     #[test]
@@ -1294,5 +1476,46 @@ mod tests {
         drop(m1);
         // After release it can be taken again.
         assert!(FlashMutex::acquire(45678).is_ok());
+    }
+
+    // PINNED, not endorsed (#1313). The NR7302's profile carries no model
+    // id of its own, so the model-id gate has nothing to compare the boot
+    // image's id with, and `--allow-unknown-model` carries a container
+    // whose boot image names ANOTHER model as readily as one with no id.
+    // The override's text says "unknown"; here the id is known, and it is
+    // not this model's. What the override should mean is a decision — the
+    // WSM20's grade asks for it, and a CLI test pins that it carries the
+    // NR7101's image there — so the outcome is pinned, not changed. When
+    // #1313 is resolved, this is the test to flip.
+    #[test]
+    fn an_override_carries_a_container_whose_boot_image_names_another_model() {
+        let p = crate::registry::get("nr7302").expect("the NR7302 profile");
+        assert!(p.model_id().is_none());
+        let other = crate::zip_fota::BootIdentity {
+            model_id: 0x0701_0001,
+            board_id: "NR7101",
+            chip_id: "MT7621A",
+            version: "1.00(ABUV.10)C0",
+        };
+        let img = loaded(
+            "<zip-fota>",
+            crate::zip_fota::container_with(
+                &crate::zip_fota::synthetic_boot_image(other, 64),
+                b"<fota><partition><image>oemapp.ubi</image></partition></fota>",
+            ),
+        );
+        let g = evaluate(p, ImageType::Ras, Some(&img), &Overrides::default());
+        assert_eq!(g.first_failure().unwrap().name, "model-id");
+        let ov = Overrides {
+            allow_unknown_model: true,
+            ..Overrides::default()
+        };
+        let g2 = evaluate(p, ImageType::Ras, Some(&img), &ov);
+        assert!(g2.ok(), "{}", g2);
+        let m = gate(&g2, "model-id").to_string();
+        assert!(
+            m.contains("0x07010001") && m.contains("--allow-unknown-model"),
+            "{m}"
+        );
     }
 }

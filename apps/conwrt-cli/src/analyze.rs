@@ -217,29 +217,18 @@ fn analyze_image(path: &std::path::Path) -> Result<(), String> {
             }
         }
         imglib::ImageKind::ZipFota(f) => {
-            use conwrt_zycast::zip_fota::{BootImageStatus, EXPECTED_MEMBERS};
+            use conwrt_zycast::zip_fota::BootImageStatus;
             println!(
                 "format    : NR7302 ZIP-FOTA container (Qualcomm SDX65), {} members",
                 f.members.len()
             );
+            // exactly the tooling's six members, each stored or deflated:
+            // the parser refuses anything else before this is printed
             for m in &f.members {
-                let method = match m.method {
-                    0 => "stored",
-                    8 => "deflated",
-                    _ => "method?",
-                };
-                let known = EXPECTED_MEMBERS.contains(&m.name.as_str());
+                let method = if m.method == 0 { "stored" } else { "deflated" };
                 println!(
-                    "member    : {} ({} bytes, {}, crc32 {:08x}){}",
-                    m.name,
-                    m.size,
-                    method,
-                    m.crc32,
-                    if known {
-                        ""
-                    } else {
-                        "  (not in the field tooling's member list)"
-                    }
+                    "member    : {} ({} bytes, {}, crc32 {:08x})",
+                    m.name, m.size, method, m.crc32
                 );
             }
             match &f.boot_image {
@@ -285,15 +274,17 @@ fn analyze_image(path: &std::path::Path) -> Result<(), String> {
                      check only; run this on sdxlemur-boot.img after decompressing)"
                 ),
             }
-            match f.manifest_ok {
-                Some(true) => println!("manifest  : all <image> entries name a member"),
-                Some(false) => println!(
-                    "manifest  : NAMES MEMBERS MISSING FROM THE ARCHIVE: {} \
-                     (zycast refuses this image)",
-                    f.manifest_missing.join(", ")
-                ),
-                None => {
-                    println!("manifest  : not deep-checked (compressed, or its member CRC failed)")
+            if f.manifest_names_no_image {
+                println!("manifest  : names no <image> at all (zycast refuses this image)");
+            } else {
+                match f.manifest_ok {
+                    Some(true) => println!("manifest  : all <image> entries name a member"),
+                    Some(false) => println!(
+                        "manifest  : NAMES MEMBERS MISSING FROM THE ARCHIVE: {} \
+                         (zycast refuses this image)",
+                        f.missing_manifest_names()
+                    ),
+                    None => println!("manifest  : not deep-checked (compressed)"),
                 }
             }
             println!(
