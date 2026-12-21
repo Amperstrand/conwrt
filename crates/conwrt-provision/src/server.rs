@@ -11,10 +11,11 @@
 //! POST /device/<mac12>/ack        → 204, the ack appended to the ledger
 //! ```
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use crate::agent::Ack;
@@ -77,6 +78,12 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_atomically_with(path, |file| file.write_all(bytes))
 }
 
+/// Counts the temporary files this process has made. The server serves
+/// each connection on its own thread, so the pid alone does not make a
+/// temporary name unique: two overlapping posts for one device shared one
+/// staging file.
+static TEMPORARY_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// [`write_atomically`] with the writing done by `fill`.
 fn write_atomically_with(
     path: &Path,
@@ -84,9 +91,21 @@ fn write_atomically_with(
 ) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // A temporary file of its own for this write, created and never
+    // truncated: `create_new` refuses a name that exists (one left behind
+    // by an earlier process with this number), and the next number is
+    // taken instead.
+    let (tmp, file) = loop {
+        let n = TEMPORARY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
     let written = (|| {
-        let mut file = File::create(&tmp)?;
+        let mut file = file;
         fill(&mut file)?;
         file.sync_all()?;
         fs::rename(&tmp, path)
@@ -312,6 +331,67 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(left, [std::ffi::OsString::from("aabbccddeeff.json")]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Two connections are served on two threads, so two ack posts for one
+    // device can overlap. Both used to write through the same temporary
+    // file (its name carried the pid only): the second truncated the
+    // first's staging file, one renamed the shared inode into the ledger
+    // while the other was still writing it, and the other's rename then
+    // failed. Each write now has a temporary file of its own: every
+    // overlapping write succeeds, a reader alongside sees one whole file
+    // or another, and no temporary file is left.
+    #[test]
+    fn overlapping_writes_of_one_file_each_land_whole() {
+        let dir = std::env::temp_dir().join(format!(
+            "conwrt-provision-store-{}-overlap",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ack.json");
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let path = path.clone();
+            let stop = stop.clone();
+            thread::spawn(move || {
+                let mut seen = 0;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    if let Ok(s) = fs::read_to_string(&path) {
+                        let whole = s.starts_with("{\"writer\":") && s.ends_with('}');
+                        assert!(whole, "a partial file was published: {s:?}");
+                        seen += 1;
+                    }
+                }
+                seen
+            })
+        };
+        let writers: Vec<_> = (0..8)
+            .map(|w| {
+                let path = path.clone();
+                thread::spawn(move || {
+                    (0..200).all(|i| {
+                        write_atomically(&path, format!("{{\"writer\":{w},\"i\":{i}}}").as_bytes())
+                            .is_ok()
+                    })
+                })
+            })
+            .collect();
+        let all_ok: Vec<bool> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let seen = reader.join().unwrap();
+        assert!(seen > 0, "the reader never saw the file");
+        assert!(
+            all_ok.iter().all(|ok| *ok),
+            "an overlapping write failed: {all_ok:?}"
+        );
+        let left: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, [std::ffi::OsString::from("ack.json")]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
