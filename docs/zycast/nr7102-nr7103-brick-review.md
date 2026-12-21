@@ -130,6 +130,19 @@ Three RAM boots on this unit reached their first checkpoint in about 10 ms each
 (`docs/NR7102-NR7103-PORTING-STATUS.md`), which is the evidence that early
 kernel code runs reliably here; a flash boot has not been tried.
 
+**Added 2026-12-21, from the decoded check** (`docs/zycast/re-findings.md`,
+section 7.3). The bootloader tests both slots with one function that gives up at
+the first failing gate: the magic `HDR2` and the declared length (0x83FB809C),
+then the copy of the payload from flash (0x83FB80E8), then its CRC (0x83FB8120).
+So four bytes at the start of a slot are enough to turn it off, before the
+bootloader reads any of its payload, and the same four bytes restore it. The
+bootloader keeps no boot count: a slot whose magic is damaged is skipped on every
+reset until its bytes are whole again. Two facts to plan the counter around: the
+first fallback to a valid `Kernel2` makes the bootloader write one byte of its
+own into flash, at an address computed from the partition table that was not
+resolved, so the counter's home has to stay clear of it; and if both slots fail,
+the unit halts with the serial port as the only door.
+
 **Flags.** Flag 0x01 is a persistent engineering write on this model; a send
 must carry flags 0x00, which is why the profile's default flags are empty.
 
