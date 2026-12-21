@@ -77,3 +77,5 @@ lesson to the matching CONTEXT file rather than forking the prompt.
 (If a new prompt is added, add its row here and its transferable lessons
 to a CONTEXT file — the INDEX is the catalog, the CONTEXT files are the
 memory.)
+
+| [re-07-bootloader-decode](re-07-bootloader-decode.md) | a banked bootloader image and the question "how does this device actually boot / which recovery doors exist / what does the receiver parse" — banked-image RE without hardware | LTE3316 |

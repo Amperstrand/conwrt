@@ -154,6 +154,7 @@ fn render_prints_the_plan_with_references_never_values() {
         "profile.v1:dumb-ap",
         "install package ip-bridge",
         "wireless.ap=wifi-iface",
+        "[ -e \"/etc/config/wireless\" ] || touch \"/etc/config/wireless\"",
         "wireless.default_radio0",
         "wifi reload",
         "uci commit wireless",

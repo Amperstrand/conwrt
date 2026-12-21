@@ -749,7 +749,9 @@ fn compile_uci(
             // offline: the whole declared section, from any starting state
             (None, _) => {
                 out.declared += usize::from(section.section_type.is_some()) + section.options.len();
-                let (ops, checks) = full_section(section, None, true, out);
+                // a store (the envelope builder) resolves the secrets;
+                // the offline render passes none, so its placeholders stay
+                let (ops, checks) = full_section(section, secrets, true, out);
                 let declares_something = !ops.is_empty();
                 out.change(
                     target,

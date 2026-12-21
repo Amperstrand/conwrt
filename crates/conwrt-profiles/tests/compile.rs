@@ -348,6 +348,20 @@ fn offline_render_is_the_full_idempotent_plan_with_placeholders() {
     let plan = &compiled.plan;
 
     assert_eq!(compiled.profile_id, format!("{SCHEMA_VERSION}:ap"));
+    // a store (the provision envelope builder) resolves the secrets in
+    // the offline plan too; the render keeps placeholders because it
+    // passes no store — both behaviors are pinned here
+    let with_store = compile_with(&parse(PROFILE), None, Some(&MapStore::with_test_secret()));
+    let instantiated = with_store.instantiate();
+    assert!(
+        carries_placeholders(&instantiated).is_empty(),
+        "{:?}",
+        instantiated.verification
+    );
+    assert!(
+        carries_placeholders(plan).len() == 2,
+        "render (no store): the reference and the digest placeholder stay"
+    );
     assert!(plan.ops.iter().all(|op| !matches!(
         op,
         PlanOp::Service {

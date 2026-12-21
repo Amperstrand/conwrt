@@ -75,6 +75,12 @@ _DROP_LINE_PREFIXES = (
     # 1.x mptcp-bonding renders its EnsurePackage as a single best-effort
     # line — same semantic as the 2.x preamble above, so both drop.
     "apk add curl 2>/dev/null",
+    # 2.x-only config-seed guard: `uci set` cannot create a section in a
+    # config whose file does not exist (real-device finding 2026-12-20),
+    # so 2.x touches the file first — an idempotence guard for the SAME
+    # semantic set (1.x only ever writes into existing configs; the Rust
+    # parity.rs command_lines mirrors).
+    '[ -e "/etc/config/',
 )
 
 

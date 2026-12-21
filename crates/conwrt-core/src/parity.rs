@@ -968,6 +968,12 @@ pub fn command_lines(script: &str) -> Vec<String> {
             // 1.x mptcp-bonding one-liner package install — same semantic
             // as the structured-op preamble above (pytest side mirrors).
             && !l.starts_with("apk add curl 2>/dev/null")
+            // 2.x-only config-seed guard: `uci set` cannot create a
+            // section in a config whose file does not exist (real-device
+            // finding 2026-12-20), so 2.x touches the file first — an
+            // idempotence guard for the SAME semantic set (1.x only ever
+            // writes into existing configs; pytest side mirrors).
+            && !l.starts_with("[ -e \"/etc/config/")
         })
         .collect()
 }

@@ -1,0 +1,248 @@
+//! The serving store: minimal HTTP/1.1 over `std::net`, one thread per
+//! connection. Serves **ciphertext only** — no device key, no fleet
+//! seed, nothing secret is needed or held here (envelopes are built
+//! where the keys live). The ack ledger records what devices report.
+//!
+//! Two routes, both validated against a strict mac12 shape (no path
+//! traversal, no directory listing):
+//!
+//! ```text
+//! GET  /device/<mac12>/envelope   → 200 + the envelope JSON, or 404
+//! POST /device/<mac12>/ack        → 204, the ack appended to the ledger
+//! ```
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::thread;
+
+use crate::agent::Ack;
+
+/// The store layout: `envelopes/<mac12>.json` and `acks/<mac12>.json`.
+#[derive(Debug, Clone)]
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    /// A store rooted at `root` (created on demand).
+    pub fn new(root: &Path) -> std::io::Result<Self> {
+        fs::create_dir_all(root.join("envelopes"))?;
+        fs::create_dir_all(root.join("acks"))?;
+        Ok(Self {
+            root: root.to_path_buf(),
+        })
+    }
+
+    /// Write one device's envelope (the sealed JSON).
+    pub fn put_envelope(&self, mac12: &str, bytes: &[u8]) -> std::io::Result<()> {
+        fs::write(
+            self.root.join("envelopes").join(format!("{mac12}.json")),
+            bytes,
+        )
+    }
+
+    /// Read one device's envelope.
+    pub fn get_envelope(&self, mac12: &str) -> Option<Vec<u8>> {
+        fs::read(self.root.join("envelopes").join(format!("{mac12}.json"))).ok()
+    }
+
+    /// Record the latest ack for a device.
+    pub fn put_ack(&self, mac12: &str, ack: &Ack) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(ack).expect("ack serializes");
+        fs::write(self.root.join("acks").join(format!("{mac12}.json")), bytes)
+    }
+
+    /// Read a device's latest ack.
+    pub fn get_ack(&self, mac12: &str) -> Option<Ack> {
+        let bytes = fs::read(self.root.join("acks").join(format!("{mac12}.json"))).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+}
+
+/// A bound provisioning server: `bind` first (the caller can report the
+/// address), then `serve_forever` (the accept loop, one thread per
+/// connection).
+#[derive(Debug)]
+pub struct Server {
+    listener: TcpListener,
+    store: Store,
+}
+
+impl Server {
+    /// Bind the listener and take ownership of the store.
+    pub fn bind(store: Store, bind: SocketAddr) -> std::io::Result<Self> {
+        Ok(Self {
+            listener: TcpListener::bind(bind)?,
+            store,
+        })
+    }
+
+    /// The address actually bound (port 0 picks an ephemeral one).
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// The accept loop: serves until the listener errors. Ctrl-C ends
+    /// the process; there is no in-band shutdown to get wrong.
+    pub fn serve_forever(self) -> std::io::Result<()> {
+        for stream in self.listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            let store = self.store.clone();
+            thread::spawn(move || {
+                let _ = handle(store, stream);
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Bind + serve on a background thread (tests, embedded use). Returns
+/// the bound address.
+pub fn serve_background(store: Store, bind: SocketAddr) -> std::io::Result<SocketAddr> {
+    let server = Server::bind(store, bind)?;
+    let bound = server.local_addr()?;
+    thread::spawn(move || {
+        let _ = server.serve_forever();
+    });
+    Ok(bound)
+}
+
+/// One connection: read the request, route it, answer.
+fn handle(store: Store, mut stream: TcpStream) -> std::io::Result<()> {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    // read until the header terminator arrived (bodies are small and
+    // Content-Length-delimited; the loop bounds the read)
+    loop {
+        if raw.windows(4).any(|w| w == b"\r\n\r\n") || raw.len() > 64 * 1024 {
+            if let Some(need) = body_needed(&raw) {
+                if raw.len() >= need {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..read]);
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let mut lines = text.lines();
+    let request_line = lines.next().unwrap_or_default().to_string();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let path = parts.next().unwrap_or_default();
+    let mac = device_of(path);
+    let route = route_of(path);
+    let answer = match (method, route, mac.as_deref()) {
+        ("GET", "envelope", Some(mac12)) if crate::keys::mac_is_valid(mac12) => {
+            match store.get_envelope(mac12) {
+                Some(bytes) => reply(200, "application/json", &bytes),
+                None => reply(404, "text/plain", b"no envelope for this device\n"),
+            }
+        }
+        ("POST", "ack", Some(mac12)) if crate::keys::mac_is_valid(mac12) => {
+            match post_body(&raw).and_then(|body| serde_json::from_slice::<Ack>(&body).ok()) {
+                Some(ack) if ack.device == mac12 => match store.put_ack(mac12, &ack) {
+                    Ok(()) => reply(204, "text/plain", b""),
+                    // the ledger was NOT updated: tell the device so it
+                    // keeps the ack pending and retries — a 204 here
+                    // would silently lose the only record of progress
+                    Err(e) => {
+                        eprintln!("ack store write failed for {mac12}: {e}");
+                        reply(500, "text/plain", b"ack not recorded\n")
+                    }
+                },
+                _ => reply(400, "text/plain", b"malformed ack\n"),
+            }
+        }
+        _ => reply(404, "text/plain", b"unknown route\n"),
+    };
+    stream.write_all(&answer)?;
+    Ok(())
+}
+
+/// Extract the POST body (after the header terminator).
+fn post_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    Some(raw[split + 4..].to_vec())
+}
+
+/// How many total bytes the request needs (header + Content-Length).
+fn body_needed(raw: &[u8]) -> Option<usize> {
+    let text = String::from_utf8_lossy(raw);
+    let split = text.find("\r\n\r\n")? + 4;
+    let length = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Length:").map(str::trim))
+        .and_then(|v| v.parse::<usize>().ok())?;
+    Some(split + length)
+}
+
+/// `envelope` or `ack` from `/device/<mac12>/<route>`.
+fn route_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or_default()
+}
+
+/// `<mac12>` from `/device/<mac12>/<route>`, path-traversal safe.
+fn device_of(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/device/")?;
+    let mac = rest.split('/').next()?;
+    Some(mac.to_string())
+}
+
+/// Build a minimal HTTP/1.1 response.
+fn reply(status: u16, content_type: &str, body: &[u8]) -> Vec<u8> {
+    let reason = match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        404 => "Not Found",
+        _ => "Error",
+    };
+    let mut head = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\n");
+    if status != 204 {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    let mut out = head.into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_parse_and_traversal_is_rejected() {
+        assert_eq!(
+            device_of("/device/aabbccddeeff/envelope").as_deref(),
+            Some("aabbccddeeff")
+        );
+        assert_eq!(route_of("/device/aabbccddeeff/envelope"), "envelope");
+        assert_eq!(route_of("/device/aabbccddeeff/ack"), "ack");
+        assert_eq!(
+            device_of("/device/../secrets/envelope").as_deref(),
+            Some("..")
+        );
+        // the handler validates mac12 shape: ".." fails the gate
+        assert!(!crate::keys::mac_is_valid(".."));
+        assert_eq!(device_of("/other/path"), None);
+    }
+
+    #[test]
+    fn replies_are_well_formed() {
+        let ok = reply(200, "application/json", b"{}");
+        let text = String::from_utf8_lossy(&ok);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.contains("Content-Length: 2\r\n"));
+        let empty = reply(204, "text/plain", b"");
+        assert!(String::from_utf8_lossy(&empty).starts_with("HTTP/1.1 204 No Content\r\n"));
+    }
+}
