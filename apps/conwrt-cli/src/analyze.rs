@@ -648,6 +648,10 @@ mod tests {
     /// The stage of `stage()`, compressed as an LZMA-alone stream that
     /// states its size and carries no end-of-payload marker: the shape a
     /// bootloader container holds, which liblzma's own encoder never writes.
+    /// The bytes are fixed here for that reason. Python's `lzma` is no help
+    /// either: it writes the size as "unknown" and ends with the marker, and
+    /// patching the size by hand leaves the marker in, which the vendored
+    /// decoder refuses.
     const KNOWN_SIZE_STREAM: &[u8] = &[
         0x5d, 0x00, 0x00, 0x80, 0x00, 0x20, 0x4e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x6f, 0xfd, 0xf7, 0xc2, 0x80, 0xf4, 0x66, 0xba, 0xeb, 0x4c, 0xc0, 0x06, 0x05, 0x4b, 0xc6,
