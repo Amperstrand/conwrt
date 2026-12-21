@@ -9,7 +9,7 @@ fleet, applied and proven by the device itself.
 conwrt provision envelope --profile ap.toml --model-id <id> --mac <mac> \
     --epoch auto --fleet-salt-file <file> --signing-key-file <file> \
     --out envelopes/          # seal one device's desired state
-conwrt provision serve --dir envelopes --bind 192.168.102.1:8080
+conwrt provision serve --dir envelopes --bind 192.168.1.1:8080
 conwrt provision acks --dir envelopes
 conwrt provision keygen --out fleet-seed
 ```

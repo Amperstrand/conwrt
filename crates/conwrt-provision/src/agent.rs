@@ -453,7 +453,8 @@ pub fn run_cycle(
         .collect();
     if applied && all_passed && payload.deadman && !deadman_cancelled {
         failed.push(
-            "the management path did not verify or the cancel was not confirmed —              recovery stays armed"
+            "the management path did not verify or the cancel was not confirmed — \
+             recovery stays armed"
                 .into(),
         );
     }

@@ -4,8 +4,8 @@
 # /etc/config/provision:
 #
 #   config agent 'agent'
-#       option server    '192.168.102.10:18080'
-#       option device_mac 'b4:2d:56:25:38:93'
+#       option server    '192.168.1.1:8080'
+#       option device_mac 'aa:bb:cc:dd:ee:ff'
 #       option interval  '30'
 #
 # The agent's keys and state are pinned files: /etc/conwrt/device.key
