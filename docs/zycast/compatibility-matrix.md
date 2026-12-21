@@ -18,6 +18,12 @@ refuses. A signature gate has no override.
   override. Whether that is observed or inferred is in the notes.
 - **simulator**: `✔` means the profile carries flash geometry, so
   `conwrt zycast simulate` can run once the gates allow the profile at all.
+- **receiver class**: on the NR7101 the receiver is in the bootloader and listens
+  on every boot. On the NR7102 and the NR7103 it is a daemon in the stock
+  firmware that listens once per boot: an install path that needs a bootable
+  stock system, not a rescue path. The profile's `receiver` block carries its
+  timing, and `conwrt zycast send` refuses a stream that ends before the
+  receiver's window opens.
 
 | model | grade | bootloader family | zycast `ras` | write map known | size cap | signature gate | OpenWrt | simulator | notes |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -31,7 +37,7 @@ refuses. A signature gate has no override.
 | LTE7490-M904 | derived | zloader-1.30-multiboot | ✔ (inferred) | family layout (DTS) | 0x1ec0000 | no | upstream (ramips/mt7621) | ✔ | model id 0x07040900 from the upstream zytrx.c board table; no transfer recorded |
 | NR5101 | unverified | unknown | ? | unknown | unknown | no | no | ✖ | MT7621A like the NR7101, but a newer vendor package generation: encrypted, with a block after the payload, and the model id stored little-endian (0x05010001 as bytes 01 00 01 05); the receiver has never been captured; nothing is known about its write targets or flags |
 | NR7101 | proven | zloader-1.30-multiboot | ✔ | Kernel@0x140000 + Kernel2@0x2140000 (serial-verified, dual write) | 0x1ec0000 | no | upstream (ramips/mt7621) | ✔ | baseline; Z-LOADER V1.30; bad block 0x440000 skipped on hardware; writes BOTH partitions; a bootloader-level receiver on every boot |
-| NR7102 | derived | unknown-multiboot | receiver proven on hardware, conwrt path unsupported | unknown (the stock daemon writes Kernel only) | unknown | no | no | ✖ | NOT an NR7101: EcoNet EN7565, vendor container "HDR2" (656-byte little-endian header, plain LZMA). The receiver is a userspace daemon in the stock firmware (`usr/sbin/zyMultiboot`), proven by a bench campaign; flags must be 0x00. conwrt can neither build nor validate HDR2: nothing sends without `--allow-unverified` and `--allow-raw`; owner-gated |
+| NR7102 | derived | unknown-multiboot | ✔ (receiver proven on hardware; the conwrt path is held) | Kernel@0x140000 only (stock daemon, single write; layout read off the model's `/proc/mtd`) | 0x1e00000 | no | no | ✔ | NOT an NR7101: EcoNet EN7565, vendor container "HDR2" (656-byte little-endian header, plain LZMA). The receiver is a userspace daemon in the stock firmware (`usr/sbin/zyMultiboot`) that arms 55 s after power-on, listens once for 3 s and parks after a write: an install path, not a rescue path, and the bootloader boots `Kernel` again on every reset. `conwrt hdr2 check` and `hdr2 build` cover the format; the plan refuses a stream that ends before the window; a send is held until a named row in the owner's decision log exists (`--release-hold`); flags must be 0x00 |
 | NR7103 | blocked | unknown | ✖ (receiver decoded; nothing ever accepted) | unknown | unknown | no | no | ✖ | MT6890, Airoha boot ROM — not the NR7101 chain. Vendor package encrypted (`fw_encrypt` 1). The stock userspace daemon `sbin/zyMultiboot` checks the magic, the model id and both CRCs, has NO signature check, and refuses encrypted images, including the vendor's own package. Owner-gated |
 | NR7302 | field-tested | unknown-multiboot | ✔ (field procedure) | unknown | unknown | no | no | ✖ | xpla guide: `zycast -t 20 -f`, 1–2 h, isolated switch; the guide says most findings also apply to NR7301/NR7303; no serial capture, no geometry; the model id has never been read off an image |
 | WSM20 | unverified | zloader-2.x | ? | unknown (DTS layout only) | 0x2800000 | no | upstream (ramips/mt7621) | ✔ | Multy M1; no zycast evidence at all; DTS ≠ bootloader map; the family record lists no multicast receiver |

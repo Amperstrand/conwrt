@@ -26,7 +26,8 @@ pub enum Hdr2Command {
         #[arg(long)]
         profile: Option<String>,
         /// Size in bytes of the partition the daemon writes to (default:
-        /// the profile's largest partition, else not compared)
+        /// the profile's `ras` target, else its largest partition, else not
+        /// compared)
         #[arg(long)]
         partition_size: Option<u32>,
     },
@@ -146,16 +147,28 @@ fn profile_model_id(profile: Option<&conwrt_zycast::Profile>) -> Result<Option<u
     }
 }
 
-/// The partition size to compare against: the flag, else the profile's
-/// largest partition, else none.
+/// The partition size to compare against: the flag, else the smallest of
+/// the partitions the profile's daemon writes a `ras` image to, else the
+/// profile's largest partition, else none.
 fn partition_limit(flag: Option<u32>, profile: Option<&conwrt_zycast::Profile>) -> Option<u32> {
     match (flag, profile) {
         (Some(n), _) => Some(n),
-        (None, Some(p)) => p
-            .partitions
-            .iter()
-            .filter_map(|part| u32::try_from(part.size).ok())
-            .max(),
+        (None, Some(p)) => {
+            let targets = p.ras_targets();
+            let sizes: Vec<u64> = if targets.is_empty() {
+                p.partitions.iter().map(|part| part.size).collect()
+            } else {
+                targets
+                    .iter()
+                    .filter_map(|t| p.partition(t))
+                    .map(|part| part.size)
+                    .collect()
+            };
+            sizes
+                .into_iter()
+                .filter_map(|s| u32::try_from(s).ok())
+                .min()
+        }
         (None, None) => None,
     }
 }
@@ -199,9 +212,20 @@ pub fn run(cmd: Hdr2Command) -> Result<(), String> {
             input,
             output,
         } => {
+            // The profile's generation is settled before anything is read.
+            let p = named_profile(&profile)?;
+            if let Some(p) = p {
+                if p.image_format() != conwrt_zycast::profile::ImageFormat::Hdr2 {
+                    return Err(format!(
+                        "{} takes {}; build it with {}",
+                        p.model,
+                        p.image_format().description(),
+                        p.image_format().builder()
+                    ));
+                }
+            }
             let template = read(&template)?;
             let t = Hdr2Header::parse_lenient(&template).map_err(|e| format!("template: {}", e))?;
-            let p = named_profile(&profile)?;
             let model_id = match profile_model_id(p)? {
                 Some(m) => m,
                 None => t.modelid,
