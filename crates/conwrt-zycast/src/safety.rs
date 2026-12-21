@@ -296,9 +296,17 @@ pub fn evaluate(
     // --- receiver gate --------------------------------------------------
     let rx = profile.receiver.as_ref();
     let receiver_gate = match rx.map(|r| r.class) {
-        None | Some(ReceiverClass::Bootloader) => {
-            GateStatus::Pass("bootloader-level receiver: it listens on every boot".into())
-        }
+        // #1308: the sentence used to be "it listens on every boot", a
+        // measured fact for the NR7101 and an inference for its MT7621
+        // siblings; for other profiles it is neither, and a field report
+        // contradicts it for the NR7302. No profile declares a
+        // bootloader-level receiver, so the default says only what holds:
+        // the profile records none.
+        None | Some(ReceiverClass::Bootloader) => GateStatus::Pass(
+            "assumed bootloader-level: the profile records no receiver, so whether its \
+             window opens on every boot is not stated here"
+                .into(),
+        ),
         Some(ReceiverClass::Userspace) => {
             let timing = match (rx.unwrap().arms_after_s, rx.unwrap().waits_s) {
                 (Some(arm), Some(wait)) => {
@@ -872,14 +880,23 @@ mod tests {
             GateStatus::Warn(m) => assert!(m.contains("once per boot. An image"), "{m}"),
             other => panic!("expected a warning, got {other:?}"),
         }
-        // The bootloader-level default passes silently.
+        // #1308: the default passes, and says only what holds: no receiver
+        // is recorded, so the gate does not state that it listens on every
+        // boot.
         let g0 = evaluate(
             &profile(),
             ImageType::Ras,
             Some(&img),
             &Overrides::default(),
         );
-        assert!(matches!(gate(&g0, "receiver").status, GateStatus::Pass(_)));
+        match &gate(&g0, "receiver").status {
+            GateStatus::Pass(m) => {
+                assert!(m.contains("assumed bootloader-level"), "{m}");
+                assert!(m.contains("the profile records no receiver"), "{m}");
+                assert!(!m.contains("it listens on every boot"), "{m}");
+            }
+            other => panic!("expected the default to pass, got {other:?}"),
+        }
     }
 
     fn hdr2_image(model_id: u32, size: usize) -> LoadedImage {

@@ -124,9 +124,12 @@ nothing else (recommended), with the host at a static address.
 Where the receiver lives is **unknown**. No bootloader, serial capture or stock rootfs of this
 model has been examined, and nothing in the repository names the loader: whether a Zyxel zloader
 is present at all is not known. The profile has no `receiver` block, so the receiver gate
-prints its default line ("bootloader-level receiver: it listens on every boot") for this
-model. That line is not evidence, and for a model whose window one account never saw it is
-misleading: tracked in #1308.
+prints its default line for this model: "assumed bootloader-level: the profile records no
+receiver, so whether its window opens on every boot is not stated here". Nothing is recorded either
+way here, and the line the gate used to print ("it listens on every boot") claimed a window
+that one account never saw. The sentence now says only what the profile carries (#1308); a
+third state that separates a captured receiver from an inferred one is still open, since it
+needs the profile to say which it is.
 
 ## 7. Corrections to the 2026-12-21 sandbox report
 
