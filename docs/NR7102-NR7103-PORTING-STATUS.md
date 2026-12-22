@@ -1,6 +1,6 @@
 # NR7102 / NR7103 OpenWrt porting — campaign status, roadmap, and the safety/backup method
 
-Status snapshot: **2026-12-20** (checked with `date -u`). This is the public, species-level
+Status snapshot: **2026-12-22** (checked with `date -u`). This is the public, species-level
 status surface; the live record (coordinator state, decision log, evidence, per-stage
 reports) lives in the private bench repository. Pattern background:
 `docs/DEVICE-ONBOARDING-PLAYBOOK.md` (the same campaign's distilled patterns, P1–P13).
@@ -67,8 +67,10 @@ promoted example of that final step.
   decisive both ways; the owner's decision packet (the outcome, the analysis, the
   annex, the ready stack) is complete and banked.** The fast-path transfer (the owner's
   adoption of the proven > 389× lever) is authored in the session texts and cleared by
-  its review.
-- **M4:** the later rungs — the kernel to userspace init in RAM; the RAM-persistence probe (rehearsed offline, re-pointed for revision 14).
+  its review. **Since §10 (2026-12-20): the pull form is proven live, and the RAM rendezvous
+  did not survive a warm return — the marker page read back as a diagnostic fill — so this
+  rung's instrument is an open design decision again.**
+- **M4:** the later rungs — the kernel to userspace init in RAM; the RAM-persistence probe (rehearsed offline, re-pointed for revision 14; **not run — and §10 found two kseg1-written RAM regions that did not survive a warm return: what survives, and how it is read back, is the open question**).
 - **M5:** the flash-write qualification — the reviewed procedure that writes OpenWrt persistently. **This rung, like every flash write on this device, is owner-gated by the lane's stop-list.**
 - **M6:** the first persistent OpenWrt boot, with the stock preserved as the fallback path.
 - **M7:** promotion — the species record in `models/`, the patches, and the upstreaming work (the EN7565 upstream research is banked).
@@ -318,3 +320,43 @@ re-run on the new launcher; and two short qualification sessions last run on the
 NR7103, the module-handover design's first two offline conditions closed under emulation — the vendor's
 module layout recovered from the stock bytes, the silent no-init load reproduced and fixed, the reset and
 the jump to the 6.6 kernel with its door both passing — and nothing has run on that unit.
+
+## 10. 2026-12-20 — the early-console probe: POSITIVE (the kernel's own early-console path works on silicon); the fed image's first run back in-band — the fourth return by a designed exit; neither RAM instrument survived
+Two further one-attempt sessions ran on 2026-12-20, both in the pull form (§5.5), now proven live end to end.
+In emulation — never on the unit — the lane had found that its kernel, as then built, faults in timer
+initialization, and that the "stop at the first checkpoint" images stop only the watchdog feed, not the kernel;
+so, on its reading, §7's frozen kernel ran on and hung before that fault (amending §9's "not a boot problem"),
+the first suspect being its earliest serial output — a UART poll 29 instructions after that checkpoint. **B1**
+runs the kernel's own early-console path, then panics deliberately on that spot; **S2** is the "fed" image (the
+timer fix, a watchdog feed and a RAM trace at every stage), built to always come back.
+
+**B1 — POSITIVE (18:04 UTC, launcher revision 15). The stock system was back 17.7 s after the drop — the centre
+of the band the review pre-registered (16.6–25.1 s).** In its words: *the UART output path works on silicon AND
+the designed exit works there … nothing past the site is shown.* On ONE observation the kernel's early-console
+path works on this silicon and the designed panic at the site resets the SoC — the third return by a designed
+exit; the transcript matched the checker of record and ruled out a refused launch; ten boot-critical partitions
+were identical before and after. **The markers did not survive:** the read-back returned 0 of 3 — a diagnostic
+fill, not the records. The kernel's RAM log, the only way to tell the site's panic from a fatal exception's,
+was conditional on the markers and was not read: that residual (the review's SB1) is unadjudicated.
+
+**S2 — an in-band return (21:11 UTC, launcher revision 16). Back 18.7 s after the drop (17.9 s on the raw
+uptime reading), in the pre-registered band of 17.4–21.1 s** — the fourth return by a designed exit; the
+transcript and the ten partitions as in B1; no power cycle was needed in either session. **The RAM trace did
+not survive:** the header read back as a diagnostic fill, not the image's magic. Both outcomes were
+pre-registered before the launch; the negative one was taken as written (one read, no retry): *record the
+negative (it is evidence), fall back to the clock+transcript bands.* **Where the kernel stopped is
+unresolved:** the clock names neither the place nor the exit that returned it, and the raw reading does not
+fully exclude a stop in the decompressor. **So the RAM-logging leg is dead for this reset class:** two
+instruments 16 pages apart, written through the same uncached kseg1 alias, lost to the same fill.
+
+**What it changes.** The exit design is proven (a RAM boot with no deliberate stop has run once and come back
+by itself); naming where the kernel stops is not. **The next instrument must leave the unit by the network
+before the reset or sit in a region that survives it; the design is the owner's next decision.** Both attempts
+are spent: any live step needs a new review, a new GO row and the owner's word.
+
+**Two discipline notes.** (1) *A gate can be unmatchable on the unit — and still work.* B1's first dispatch
+stopped fail-closed at its pull identity gate: the unit's BusyBox `ls` colorizes filenames, so a pattern
+written for a bare name cannot match the right answer. The launch was never typed, the pulled file removed and
+verified gone, the attempt not consumed; a fix of two glob characters passed live at the next dispatch. (2) *A
+pre-registered negative branch fires as written* — the negative was recorded as evidence, nothing
+reinterpreted.
