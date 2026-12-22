@@ -476,6 +476,43 @@
   changed_when: "'written' in failover_metric.stdout"
   failed_when: failover_metric.rc != 0
 
+- name: Stage the STA key on the controller, out of every command line
+  # conwrt#1324: a raw body interpolating the PSK puts it in /bin/sh -c's
+  # argv on the unit, and `ps` is world-readable there — no_log only hides
+  # task output. The copy module's `content` rides its module payload
+  # (never a command line), so the key starts its journey here. Pass the
+  # PSK from a vaulted var file (--extra-vars @file), not -e on the
+  # controller command line: -e keeps it in the controller's argv for the
+  # whole play.
+  when: (nr7101_failover_sta_psk | length > 0) and (nr7101_failover_manage_sta | bool)
+  ansible.builtin.copy:
+    content: "{{ nr7101_failover_sta_psk }}"
+    dest: "/tmp/nr7101-sta.key.{{ inventory_hostname }}"
+    mode: "0600"
+  delegate_to: localhost
+  no_log: true
+
+- name: Push the staged key to the unit (scp -O, the role's transfer idiom)
+  # Paths only in argv — dropbear has no sftp-server, so scp -O is the
+  # transfer this role already uses for its binaries. The staged local copy
+  # is removed here; the unit copy is removed by the STA vif task (a trap
+  # covers its failure paths too).
+  when: (nr7101_failover_sta_psk | length > 0) and (nr7101_failover_manage_sta | bool)
+  ansible.builtin.shell: |
+    set -e
+    host="{{ ansible_host }}"
+    port="{{ ansible_port | default(22) }}"
+    user="{{ ansible_user | default('root') }}"
+    opts="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={{ nr7101_failover_known_hosts }}"
+    local="/tmp/nr7101-sta.key.{{ inventory_hostname }}"
+    scp -O -q $opts -P "$port" "$local" "$user@$host:{{ nr7101_failover_sta_key_file }}"
+    ssh $opts -p "$port" "$user@$host" "chmod 600 {{ nr7101_failover_sta_key_file }}"
+    rm -f "$local"
+  args:
+    executable: /bin/sh
+  delegate_to: localhost
+  no_log: true
+
 - name: Own the STA vif definition
   # Re-encoded from the hand-applied config of 2026-12-09. The key is NEVER a
   # repo value: it is preserved from the unit, or supplied at run time from the
@@ -491,6 +528,7 @@
   when: nr7101_failover_manage_sta | bool
   ansible.builtin.raw: |
     set -e
+    trap 'rm -f {{ nr7101_failover_sta_key_file }} 2>/dev/null || true' EXIT
     sec='{{ nr7101_failover_sta_section }}'
     old_ssid="$(uci -q get "wireless.$sec.ssid" || true)"
     old_mode="$(uci -q get "wireless.$sec.mode" || true)"
@@ -504,7 +542,12 @@
     [ "$have" = "$want" ] || fields=1
     key=0
     {% if nr7101_failover_sta_psk | length > 0 %}
-    [ "$have_key" = "{{ nr7101_failover_sta_psk }}" ] || key=1
+    # conwrt#1324: the supplied key is read from the staged file (cat's argv
+    # is the path; the value goes into a shell variable), never compared
+    # against an interpolated literal.
+    supplied="$(cat {{ nr7101_failover_sta_key_file }} 2>/dev/null || true)"
+    if [ -z "$supplied" ]; then echo "sta-key-staging-missing"; exit 1; fi
+    [ "$have_key" = "$supplied" ] || key=1
     {% else %}
     if [ "$fields" = 1 ] && { [ "$old_ssid" != "{{ nr7101_failover_sta_ssid }}" ] || [ "$old_enc" != "{{ nr7101_failover_sta_encryption }}" ]; } && [ -n "$have_key" ]; then
       {% if nr7101_failover_keep_sta_key | bool %}
@@ -530,7 +573,16 @@
       changed=1
     fi
     if [ "$key" = 1 ]; then
-      uci set wireless."$sec".key="{{ nr7101_failover_sta_psk }}"
+      # conwrt#1324: the key must not enter any argv — uci takes it through
+      # batch STDIN. printf is an ash builtin (no child process), and the
+      # single-quote escape is the standard ' -> '\'' form so a PSK may
+      # contain quotes or spaces.
+      # Unquoted command substitution: an assignment never word-splits, and
+      # the outer quotes would make the line's double-quote count odd —
+      # ansible's argument splitter counts flat, and the raw task would
+      # fail --syntax-check ("unbalanced jinja2 block or quotes").
+      esc=$(printf %s "$supplied" | sed "s/'/'\\\\''/g")
+      printf "set wireless.%s.key='%s'\n" "$sec" "$esc" | uci batch
       changed=1
     fi
     if [ "$changed" = 1 ]; then uci commit wireless; echo written; else echo unchanged; fi

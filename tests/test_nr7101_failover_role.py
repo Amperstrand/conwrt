@@ -12,6 +12,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import time
 
 import pytest
 
@@ -230,15 +231,38 @@ def test_psk_default_is_empty():
 
 
 def test_psk_is_never_a_literal_in_the_role():
-    """The only assignment to the STA key must interpolate the runtime var."""
-    body = read(TASKS)
-    # Tolerate either quoting shape now that values are no longer wrapped in
-    # literal single quotes; what matters is that the KEY is interpolated, never
-    # hardcoded.
-    assignments = re.findall(r'\.key="([^"]*)"', body)
-    assert assignments, "the STA key is never written — the role cannot own it"
-    for value in assignments:
-        assert value == "{{ nr7101_failover_sta_psk }}", value
+    """conwrt#1324: the PSK var may be interpolated in exactly ONE place —
+    the staging copy task's `content:` (the copy module's payload, which
+    never rides a command line). A raw/shell body interpolating it puts the
+    key in /bin/sh -c's argv on the unit, where ps is world-readable; a
+    when-condition is fine (ansible evaluates it controller-side)."""
+    import yaml
+    tasks = [t for t in yaml.safe_load(read(TASKS)) if isinstance(t, dict)]
+    value_refs = []
+    for t in tasks:
+        # str() of nested module dicts too — the copy task's `content`
+        # lives under `ansible.builtin.copy`.
+        body = " ".join(
+            str(v) for k, v in t.items() if k not in ("when", "name")
+        )
+        # The VALUE interpolation form is what reaches a command line. A
+        # jinja `{% if nr7101_failover_sta_psk | length > 0 %}` tag inside a
+        # body is a controller-side branch on the var — the rendered body
+        # never carries the value — so it is allowed. A task that merely
+        # NAMES the variable in a message (the #1231 sanitized reason task)
+        # may stay loggable by design.
+        if "{{ nr7101_failover_sta_psk" in body:
+            value_refs.append(t.get("name", "<unnamed>"))
+            assert t.get("no_log") is True, (
+                f"task {t.get('name')!r} interpolates the PSK without no_log")
+    assert value_refs == ["Stage the STA key on the controller, "
+                          "out of every command line"], value_refs
+    # and the staged value is the copy task's content — the module payload
+    for t in tasks:
+        if t.get("name") == "Stage the STA key on the controller, out of every command line":
+            assert (t["ansible.builtin.copy"]["content"]
+                    == "{{ nr7101_failover_sta_psk }}"), t
+            assert t["ansible.builtin.copy"]["mode"] == "0600", t
 
 
 def test_psk_touching_task_is_no_log():
@@ -281,6 +305,24 @@ case "$cmd" in
     [ -n "$v" ] || { [ "$QUIET" = 1 ] || echo "uci: Entry not found" >&2; exit 1; }
     printf '%s\n' "$v" ;;
   set) k="${1%%=*}"; v="${1#*=}"; put "$k" "$v" ;;
+  batch)
+    # conwrt#1324: directives arrive on STDIN (never argv). The role only
+    # sends `set key=value` lines, with the value single-quote-wrapped and
+    # ' escaped as '\''.
+    while IFS= read -r line; do
+      [ -n "$line" ] || continue
+      case "$line" in
+        "set "*)
+          rest="${line#set }"
+          k="${rest%%=*}"; v="${rest#*=}"
+          case "$v" in
+            \'*\') v="${v#\'}"; v="${v%\'}" ;;
+          esac
+          v="$(printf %s "$v" | sed "s/'\\\\''/'/g")"
+          put "$k" "$v" ;;
+        *) echo "uci-batch: unsupported: $line" >&2; exit 1 ;;
+      esac
+    done ;;
   commit) printf '%s\n' "$1" >> "$STUB/uci.commits" ;;
   *) exit 1 ;;
 esac
@@ -288,6 +330,7 @@ esac
 
 
 def _render_sta_task(*, ssid: str = "StarGate", psk: str = "",
+                     key_file: str = "/tmp/nr7101-sta.key",
                      keep: bool = False) -> dict:
     """Render only the STA vif task with the vars it reads."""
     import yaml
@@ -308,6 +351,8 @@ def _render_sta_task(*, ssid: str = "StarGate", psk: str = "",
         "nr7101_failover_sta_encryption": "psk2",
         "nr7101_failover_sta_network": "wwan",
         "nr7101_failover_sta_psk": psk,
+        # conwrt#1324: the unit-side path the staged key lands on
+        "nr7101_failover_sta_key_file": key_file,
         "nr7101_failover_keep_sta_key": keep,
     }
     for task in yaml.safe_load(TASKS.read_text()):
@@ -343,7 +388,7 @@ def _sta_world(tmp_path, *, ssid: str = "EnterSSID-2.4GHz",
     return {
         "env": {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}",
                 "UCI_DB": str(db), "STUB": str(stub)},
-        "stub": stub, "db": db,
+        "stub": stub, "db": db, "tmp": tmp_path,
     }
 
 
@@ -355,6 +400,12 @@ def _sta_get(h: dict, option: str) -> str:
 
 
 def _run_sta_task(h: dict, **kw):
+    # conwrt#1324: when a psk is supplied the harness stages it exactly the
+    # way the role does — in a file, never in the command line.
+    if kw.get("psk"):
+        key_file = h["tmp"] / "nr7101-sta.key"
+        key_file.write_text(kw["psk"] + "\n")
+        kw.setdefault("key_file", str(key_file))
     shell = _render_sta_task(**kw)["ansible.builtin.raw"]
     return subprocess.run(["sh", "-c", shell], env=h["env"],
                           capture_output=True, text=True, timeout=30)
@@ -408,6 +459,58 @@ def test_sta_converge_with_matching_ssid_preserves_the_key(tmp_path):
     assert "unchanged" in res.stdout, res.stdout
     assert _sta_get(h, "key") == "current-network-secret"
     assert not (h["stub"] / "uci.commits").exists()
+
+
+def test_the_sta_key_never_reaches_a_process_command_line(tmp_path):
+    """conwrt#1324's acceptance test: run the real rendered STA task with a
+    sentinel PSK staged in the key file and sample `ps -eo args` while it
+    runs — no process command line may carry the sentinel. The positive
+    control runs FIRST (the old shape: the sentinel interpolated into the
+    raw body, exactly the issue's repro) and the same probe must CATCH it —
+    an untested detector is a rumor."""
+    sentinel = "SENTINEL-PSK-DO-NOT-USE-9f1c"
+    h = _sta_world(tmp_path)
+
+    # positive control: the pre-#1324 shape held open long enough to sample
+    old_body = f'sleep 4 # uci set wireless."$sec".key="{sentinel}"'
+    proc = subprocess.Popen(["sh", "-c", old_body])
+    try:
+        seen = subprocess.run(["ps", "-eo", "args"],
+                              capture_output=True, text=True).stdout
+        assert sentinel in seen, (
+            "the probe is blind — it cannot see the old exposure shape")
+    finally:
+        proc.kill()
+        proc.wait()
+
+    # the real task, padded so the sampling window covers the run
+    key_file = h["tmp"] / "nr7101-sta.key"
+    key_file.write_text(sentinel + "\n")
+    shell = _render_sta_task(
+        ssid="StarGate", psk=sentinel, key_file=str(key_file)
+    )["ansible.builtin.raw"]
+    leaked = None
+    proc = subprocess.Popen(
+        ["sh", "-c", shell + "\nsleep 2"], env=h["env"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        for _ in range(30):
+            seen = subprocess.run(["ps", "-eo", "args"],
+                                  capture_output=True, text=True).stdout
+            if sentinel in seen:
+                leaked = seen
+                break
+            if proc.poll() is not None and subprocess.run(
+                    ["pgrep", "-f", "sleep 2"], capture_output=True
+            ).returncode != 0:
+                break
+            time.sleep(0.1)
+    finally:
+        proc.kill()
+        proc.wait()
+    assert leaked is None, f"the sentinel leaked into argv:\n{leaked}"
+    # the flow worked, not just stayed silent: the key landed in UCI
+    assert _sta_get(h, "key") == sentinel
 
 
 # --- conwrt#1231: a fail-closed guard must still say why it closed -------------
