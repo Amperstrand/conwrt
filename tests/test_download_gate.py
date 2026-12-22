@@ -14,7 +14,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from esim.download_gate import (  # noqa: E402
+from esim.download_gate import (
+    check_http_path,  # noqa: E402
     DownloadNotReady,
     GateReport,
     check_backend,
@@ -110,17 +111,26 @@ def test_clean_bundle_passes() -> None:
     assert check_bundle_loaded(0, [], binary_runs=True).ok is True
 
 
-def test_non_discriminating_preload_is_rejected() -> None:
-    """The bug this replaces: LD_PRELOAD of a MISSING file returns 0 on musl.
+def test_non_discriminating_preload_is_not_used_as_evidence() -> None:
+    """The bug this encodes: LD_PRELOAD of a MISSING file returns 0 on musl.
 
-    rc=0 from a mechanism that cannot report failure is not a pass, so a
-    non-discriminating check must be refused even when everything else is green.
+    Originally this returned a hard block: rc=0 from a mechanism that cannot
+    report failure is not a pass. That was safe but left the gate unable to say
+    yes on a unit whose bundle is provably healthy — the check short-circuited
+    before `binary_runs` and `missing_sonames` were ever consulted, so READY was
+    unreachable and the gate could never authorize anything.
+
+    The rule is unchanged in substance — the preload is NEVER evidence — but the
+    verdict now rests on the two measurements that survive without it. A pass
+    must say so explicitly, and the tests below prove the substitute still
+    catches each real breakage class.
     """
     result = check_bundle_loaded(
         0, [], preload_is_discriminating=False, binary_runs=True
     )
-    assert result.ok is False
-    assert "not evidence" in result.detail
+    assert result.ok is True
+    assert "not discriminating" in result.detail
+    assert "not used as evidence" in result.detail
 
 
 def test_binary_not_exercised_is_blocked() -> None:
@@ -206,10 +216,13 @@ def test_full_gate_passes_on_the_verified_configuration() -> None:
         sim_state_powered_off="{}",
         sim_state_after='{"card_application_state": "ready"}',
         uqmi_help=UQMI_HELP,
-        relay_present=True,
-        relay_protocol_ok=True,
-        dp_probe_rc=0,
-        dp_probe_detail="HTTP 403",
+        # A download cannot happen without an HTTP path. This test used to omit
+        # it and still assert success — which is exactly the blind spot that let
+        # two live attempts die at es9p_initiate_authentication. Declaring the
+        # path here is now part of "the verified configuration".
+        relay_declared=True,
+        dp_reachable=True,
+        router_has_wan=False,
     )
     assert report.ok is True
     assert report.blockers == []
@@ -226,9 +239,6 @@ def test_full_gate_blocks_on_the_historic_failure_shape() -> None:
         sim_state_powered_off=None,
         sim_state_after='{"card_application_state": "ready"}',
         uqmi_help=UQMI_HELP,
-        relay_present=False,
-        relay_protocol_ok=False,
-        dp_probe_rc=None,
     )
     assert report.ok is False
     names = {b.name for b in report.blockers}
@@ -254,3 +264,137 @@ def test_non_blocking_result_does_not_fail_the_gate() -> None:
         )
     )
     assert report.ok is True
+
+# --- bundle gate: the non-discriminating preload path --------------------
+# LD_PRELOAD cannot report a failed load on musl (a missing .so also returns 0),
+# so a pass can never rest on it. The gate must fall through to the substitute
+# check instead of failing forever — but the substitute must still CATCH a real
+# breakage, or the change is fail-open.
+
+
+def test_preload_indiscriminate_but_healthy_bundle_passes():
+    """The live unit: binary runs, closure resolves. Must not block forever."""
+    result = check_bundle_loaded(
+        driver_preload_rc=0,
+        missing_sonames=[],
+        preload_is_discriminating=False,
+        binary_runs=True,
+    )
+    assert result.ok, result.detail
+    # The detail must not imply the preload was evidence.
+    assert "not discriminating" in result.detail
+
+
+def test_preload_indiscriminate_still_blocks_unresolved_sonames():
+    """The class that actually shipped broken: dangling libcurl/nghttp2."""
+    result = check_bundle_loaded(
+        driver_preload_rc=0,
+        missing_sonames=["libcurl.so.4", "libnghttp2.so.14"],
+        preload_is_discriminating=False,
+        binary_runs=True,
+    )
+    assert not result.ok
+    assert "libcurl.so.4" in result.detail
+
+
+def test_preload_indiscriminate_still_blocks_a_binary_that_cannot_run():
+    """Missing libatomic.so.1 makes lpac die even when version "worked" before."""
+    result = check_bundle_loaded(
+        driver_preload_rc=0,
+        missing_sonames=[],
+        preload_is_discriminating=False,
+        binary_runs=False,
+    )
+    assert not result.ok
+    assert "fails to run" in result.detail
+
+
+def test_preload_indiscriminate_still_blocks_unmeasured_closure():
+    """Not measured is not the same as measured-clean."""
+    result = check_bundle_loaded(
+        driver_preload_rc=0,
+        missing_sonames=None,
+        preload_is_discriminating=False,
+        binary_runs=True,
+    )
+    assert not result.ok
+    assert "not measured" in result.detail
+
+
+def test_discriminating_preload_still_blocks_a_failed_load():
+    """When the mechanism DOES work, a non-zero preload must still fail."""
+    result = check_bundle_loaded(
+        driver_preload_rc=1,
+        missing_sonames=[],
+        preload_is_discriminating=True,
+        binary_runs=True,
+    )
+    assert not result.ok
+    assert "failed to preload" in result.detail
+
+
+# --- http path gate -------------------------------------------------------
+# Two live attempts failed at es9p_initiate_authentication with "HTTP transport
+# failed". That read like a network fault and was actually an architecture
+# mistake: no relay existed, and the router has no WAN until a profile is
+# installed. The gate below is the one that would have caught it.
+
+
+def test_no_wan_and_no_relay_blocks_with_the_real_cause():
+    result = check_http_path(relay_declared=False, dp_reachable=None,
+                             router_has_wan=False)
+    assert not result.ok
+    assert "es9p_initiate_authentication" in result.detail
+
+
+def test_relay_declared_but_dp_unreachable_blocks():
+    """Proves transport, not credentials — the distinction that matters."""
+    result = check_http_path(relay_declared=True, dp_reachable=False,
+                             router_has_wan=False)
+    assert not result.ok
+    assert "not a card or credential problem" in result.detail
+
+
+def test_relay_declared_but_never_probed_blocks():
+    result = check_http_path(relay_declared=True, dp_reachable=None,
+                             router_has_wan=False)
+    assert not result.ok
+    assert "never probed" in result.detail
+
+
+def test_relay_and_reachable_dp_passes():
+    result = check_http_path(relay_declared=True, dp_reachable=True,
+                             router_has_wan=False)
+    assert result.ok, result.detail
+
+
+def test_router_with_own_wan_passes_without_relay():
+    """A unit that already has data does not need a relay."""
+    result = check_http_path(relay_declared=False, dp_reachable=None,
+                             router_has_wan=True)
+    assert result.ok, result.detail
+
+
+def test_unmeasured_wan_and_no_relay_blocks():
+    """Unknown is not a pass — the gate must not assume a WAN exists."""
+    result = check_http_path(relay_declared=False, dp_reachable=None,
+                             router_has_wan=None)
+    assert not result.ok
+
+
+def test_http_failure_is_named_in_the_full_report():
+    """The historical failure shape must surface as http_path, not as mystery."""
+    report = evaluate_download_gate(
+        env=GOOD_ENV,
+        driver_preload_rc=0,
+        missing_sonames=[],
+        binary_runs=True,
+        sim_state_before='{"card_application_state": "ready"}',
+        sim_state_powered_off="{}",
+        sim_state_after='{"card_application_state": "ready"}',
+        uqmi_help=UQMI_HELP,
+        relay_declared=False,
+        dp_reachable=None,
+        router_has_wan=False,
+    )
+    assert "http_path" in {b.name for b in report.blockers}

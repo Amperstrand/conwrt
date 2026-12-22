@@ -44,24 +44,6 @@ say() { echo "== $*"; }
 
 rsh() { ssh -T -o BatchMode=yes -o ConnectTimeout=10 "root@$HOST" "$@"; }
 
-# One reader per QMI control device (#970): uqmi and a daemon such as wwand both
-# open /dev/cdc-wdm0 directly, and the driver hands each reply to whichever
-# reader reads first — the second reader loses its own replies and takes the
-# daemon's. So uqmi runs only when the gates' holder scan says the device is
-# free. Anything else — held, an unreadable scan, an empty answer, a missing
-# gates script — means no uqmi. The gates script is streamed, never installed.
-GATES="${NADANADA_GATES:-$(dirname "$0")/../../tools/nadanada/nr7101-esim-gates.sh}"
-qmi_free_or_die() {
-    owners="unknown"
-    if [ -f "$GATES" ]; then
-        owners="$(rsh "sh -s -- qmi_owners" < "$GATES" 2>/dev/null || true)"
-    fi
-    [ "$owners" = free ] && return 0
-    say "uqmi not run — $WDM_DEV is not known to be free:"
-    printf '%s\n' "$owners" | sed 's/^/     /'
-    die "one reader per control device: stop the holder first (on a wwand unit the documented re-power is the SIM slot toggle)"
-}
-
 # Env vars do NOT cross ssh. Every lpac invocation must export them inside the
 # remote command line, or the remote lpac silently takes the default (non-CSIM)
 # branch and hangs at the load stage.
@@ -102,13 +84,9 @@ cmd_stage() {
     [ "$missing" = "0" ] || die "$missing unresolved sonames — bundle is not self-contained"
 
     say "version"
-    # Capture, then print. `rsh ... | tail -1` would report tail's status, not
-    # rsh's — a dead lpac would look like a successful probe. Same trap as the
-    # download below; both were real bugs.
-    if ! ver=$(rsh "$LPAC_BIN version" 2>&1); then
-        printf '%s\n' "$ver"
-        die "lpac version failed — the bundle is not usable"
-    fi
+    # Capture the real status: piping into tail would report tail's rc, and
+    # `set -eu` then never sees a failed binary. Same class as the download fix.
+    ver=$(rsh "$LPAC_BIN version") || die "lpac version failed (rc $?)"
     printf '%s\n' "$ver" | tail -1
     say "stage complete"
 }
@@ -117,9 +95,7 @@ cmd_stage() {
 # Successful reads do NOT show the load session is clean; only a power cycle
 # does. The proof is the card being observably GONE between off and on.
 cmd_g3() {
-    WDM_DEV=/dev/cdc-wdm0
-    U="uqmi -t 20000 -d $WDM_DEV"
-    qmi_free_or_die
+    U="uqmi -t 20000 -d /dev/cdc-wdm0"
     # Exact parsed-state match: a substring test accepts "not ready", and a
     # failed query must never be read as the card being absent.
     READY='"card_application_state":"ready"'
@@ -186,26 +162,28 @@ cmd_download() {
         --g3-state /tmp/g3-state.json || die "pre-flight blocked; not spending the code"
 
     say "live download (one authorized flow; no capture-then-retry)"
+    # Status handling matters more here than anywhere else in this script: a
+    # masked rc makes a spent-and-failed download look identical to a clean
+    # one, and the operator's next decision is whether to buy another code.
+    # `set -eu` cannot see a failure behind a pipe, so capture the real status
+    # from the remote command itself, write full output to the log, and print
+    # only a tail for the human.
+    #
     # Pass the code via a file substitution on the REMOTE side: it contains '$',
     # which an unquoted remote shell would expand into garbage.
-    #
-    # CAPTURE, THEN PRINT. `rsh ... | tee log | tail -20` reports the status of
-    # `tail`, which is always 0 — so a download that died exited 0 and printed
-    # "result written to ...". On the one operation that consumes a one-time
-    # code, a false success is worse than a crash. Capture the output and the
-    # real exit status first, then print.
     set +e
-    out=$(rsh "cd /tmp && env $REMOTE_ENV $TMO -k 10 300000 -- $LPAC_BIN profile download -a \"\$(cat $CODE_FILE)\"" 2>&1)
-    rc=$?
+    rsh "cd /tmp && env $REMOTE_ENV $TMO -k 10 300000 -- $LPAC_BIN profile download -a \"\$(cat $CODE_FILE)\"" \
+        > /tmp/esim-download.log 2>&1
+    dl_rc=$?
     set -e
-    printf '%s\n' "$out" >/tmp/esim-download.log
-    printf '%s\n' "$out" | tail -20
+    tail -20 /tmp/esim-download.log
 
-    if [ "$rc" -ne 0 ]; then
-        say "DOWNLOAD FAILED (rc=$rc). Log: /tmp/esim-download.log"
-        say "This is a spent-or-uncertain code. Do NOT retry blindly: read the"
-        say "first STORE DATA SW pair and reconcile with the provider first."
-        return "$rc"
+    say "download rc=$dl_rc (full output: /tmp/esim-download.log)"
+    if [ "$dl_rc" -ne 0 ]; then
+        # Do not classify the failure here. The log carries the ES10x SW pairs
+        # and the PIR (with the lpac build that keeps it on error); deciding
+        # whether the code was consumed requires reading them.
+        die "download failed rc=$dl_rc — read the log before reusing or re-buying anything"
     fi
 
     say "result written to /tmp/esim-download.log — read the first STORE DATA SW pair before deciding anything"

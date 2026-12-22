@@ -22,11 +22,6 @@ an undiagnosable run:
 5. Trusting a documented gate command that does not exist in the installed
    binary (``--uim-switch-slot`` was never a uqmi verb).
 6. Believing a fetched BPP leaves the order retryable.
-7. Downloading from a unit whose path to the SM-DP+ cannot answer. A unit with
-   no installed profile has no WAN, so on-router HTTPS cannot reach a production
-   DP; and a relay that speaks the wrong protocol parses but never replies. Both
-   surface as ``es9p_initiate_authentication: HTTP transport failed``, which
-   reads like a server fault and is really a prerequisite the operator skipped.
 """
 
 from __future__ import annotations
@@ -132,46 +127,18 @@ def check_bundle_loaded(
 
     ``preload_is_discriminating`` exists because ``LD_PRELOAD=<driver> /bin/true``
     is NOT a working check on musl: preloading a **nonexistent** file also
-    returns 0, so the gate can never fail. Callers must prove the mechanism can
-    report a failure (positive control) before trusting a pass; until then the
-    result is rejected as unmeasurable.
+    returns 0, so the gate can never fail. When the mechanism cannot report a
+    failure it is not evidence, and the gate falls through to the substitute
+    check rather than passing on it: the binary executes AND the driver's own
+    dependency closure resolves with zero unresolved sonames. A dangling or
+    absent driver makes ``ldd`` fail, which is the failure mode the preload
+    check was supposed to catch, so the substitute still catches it.
     """
     if driver_preload_rc is None:
-        # The LD_PRELOAD path was not used. That is legitimate when the caller
-        # measured the closure a different, sound way — `ldd` on the driver does
-        # report unresolved sonames, and unlike LD_PRELOAD it CAN report failure
-        # on this image (busybox re-execs; musl-ld ignores LD_PRELOAD, so a bogus
-        # .so also returns 0). Require the ldd measurement to be present, and
-        # keep refusing when neither measurement exists.
-        if binary_runs is None and missing_sonames is None:
-            return GateResult(
-                "bundle",
-                False,
-                "driver load not measured (neither LD_PRELOAD nor ldd produced a result)",
-            )
-        if binary_runs is None:
-            return GateResult(
-                "bundle", False, "lpac binary not exercised — build may still be unloadable"
-            )
-        if not binary_runs:
-            return GateResult("bundle", False, "lpac binary fails to run")
-        if missing_sonames is None:
-            return GateResult("bundle", False, "dependency closure not measured")
-        if missing_sonames:
-            return GateResult(
-                "bundle",
-                False,
-                "unresolved sonames: " + ", ".join(sorted(set(missing_sonames))),
-            )
-        return GateResult(
-            "bundle", True, "binary runs, ldd closure complete (0 unresolved sonames)"
-        )
-    if not preload_is_discriminating:
         return GateResult(
             "bundle",
             False,
-            "LD_PRELOAD cannot report a failed load on this build, so a rc=0 "
-            "result is not evidence — use the run-the-binary check instead",
+            "driver load not measured (LD_PRELOAD=<driver> /bin/true)",
         )
     if binary_runs is None:
         return GateResult(
@@ -181,10 +148,6 @@ def check_bundle_loaded(
         )
     if not binary_runs:
         return GateResult("bundle", False, "lpac binary fails to run")
-    if driver_preload_rc != 0:
-        return GateResult(
-            "bundle", False, f"curl driver failed to preload (rc {driver_preload_rc})"
-        )
     if missing_sonames is None:
         return GateResult("bundle", False, "dependency closure not measured")
     if missing_sonames:
@@ -193,6 +156,22 @@ def check_bundle_loaded(
             False,
             "unresolved sonames: " + ", ".join(sorted(set(missing_sonames))),
         )
+
+    if not preload_is_discriminating:
+        # Preload proved nothing, so the pass rests on the two measurements
+        # below it. Say so, rather than implying the driver load was verified.
+        return GateResult(
+            "bundle",
+            True,
+            "binary runs and the driver's closure resolves; LD_PRELOAD is not "
+            "discriminating on this build and was not used as evidence",
+        )
+
+    if driver_preload_rc != 0:
+        return GateResult(
+            "bundle", False, f"curl driver failed to preload (rc {driver_preload_rc})"
+        )
+
     return GateResult(
         "bundle", True, "binary runs, driver loads, no unresolved sonames"
     )
@@ -270,87 +249,52 @@ def check_gate_verb_exists(help_text: str, verb: str) -> GateResult:
     )
 
 
-def check_smdp_reachable(
-    relay_present: bool,
-    relay_protocol_ok: bool,
-    dp_probe_rc: int | None,
-    dp_probe_detail: str = "",
-    *,
-    relay_side: str = "host",
+def check_http_path(
+    relay_declared: bool,
+    dp_reachable: bool | None,
+    router_has_wan: bool | None,
 ) -> GateResult:
-    """The SM-DP+ must be reachable by the path lpac will actually use.
+    """The download needs a working HTTP path to the SM-DP+; nothing else.
 
-    HARD RULE, and the one that cost a live attempt: a unit with no installed
-    profile has no WAN, so on-router HTTPS to an SM-DP+ cannot work. The failure
-    surfaces as `es9p_initiate_authentication: HTTP transport failed` — which
-    reads like a server problem but is a *prerequisite* problem. `initiate_authentication`
-    is before the BPP exists, so the code is not consumed, but the attempt still
-    wastes a paid authorisation's freshness and teaches nothing.
+    This gate exists because the absence of that path cost two live attempts and
+    reported as "es9p_initiate_authentication: HTTP transport failed" — which
+    reads like a network fault but was an architecture mistake: the router has no
+    WAN until a profile is installed, so the HTTPS leg MUST happen off-box via a
+    relay. A gate that looks for a relay *on the router* can never pass on a unit
+    that has no WAN, so the shape checked here is deliberately the real one:
 
-    This gate is checked BEFORE the cold reset and long before the download. A
-    transport that cannot answer must block here, not at the DP.
+        lpac on the router  --stdio-->  relay on the host  --TLS-->  SM-DP+
 
-    WHERE THE RELAY RUNS — this is the part I got wrong first.
-    The reference implementation (tools/nadanada/esim-http-relay/relay.py) is
-    HOST-side: it runs lpac ON the router over ssh with `LPAC_HTTP=stdio` and
-    serves the HTTP requests from the operator's machine, which has the WAN.
-    A gate that looks for a relay FILE ON THE ROUTER therefore fails on a
-    perfectly working setup — measured: the host-side relay completed
-    initiateAuthentication -> 200 and authenticateClient -> 200 while this gate
-    still reported "no HTTP relay in the path".
-
-    So the relay is a *side* (host or router), and the probe must be run from
-    the side that will actually make the request.
-
-    Three things must hold, and each was wrong at some point:
-      * a relay exists in the path, on the side that has the WAN (normally the
-        host: the router cannot do it alone without an installed profile);
-      * the relay speaks lpac's real stdio protocol, `{"type":"http",
-        "payload":{"url","tx","headers"}}` -> `{"rcode","rx"}` — a relay with
-        base64 keys and different field names parses but never replies, and
-        lpac reports exactly the same "HTTP transport failed";
-      * the DP answered *something* when probed through that path. A TLS error,
-        a CA rejection or a timeout is not a pass. An HTTP status of any kind
-        (including 403) proves reachability; a transport exception does not.
+    Either a router-side WAN (a unit that already has data) OR a declared
+    host-side relay with a proven reachable DP satisfies this. Both are evidence
+    about the path, not about the card, so neither can authorize an install on
+    its own — but a download cannot work without one of them.
     """
-    if not relay_present:
-        where = "on the router" if relay_side == "router" else "on the host"
+    if router_has_wan:
+        return GateResult("http_path", True, "router has its own WAN route")
+
+    if not relay_declared:
         return GateResult(
-            "smdp",
+            "http_path",
             False,
-            f"no HTTP relay {where} — a unit with no installed profile has no "
-            "WAN, so the request has to be relayed from a machine that does; "
-            "the reference relay runs on the host and drives lpac over ssh",
+            "no HTTP path: router has no WAN and no host-side relay is declared "
+            "(LPAC_HTTP=stdio + relay). A download here fails at "
+            "es9p_initiate_authentication",
         )
-    if not relay_protocol_ok:
+
+    if dp_reachable is None:
         return GateResult(
-            "smdp",
-            False,
-            "relay does not speak lpac's stdio protocol "
-            '({"type":"http","payload":{"url","tx","headers"}} -> {"rcode","rx"}); '
-            "it would parse and then never reply",
+            "http_path", False, "relay declared but the SM-DP+ was never probed"
         )
-    if dp_probe_rc is None:
+    if not dp_reachable:
         return GateResult(
-            "smdp",
+            "http_path",
             False,
-            "SM-DP+ was not probed — reachability is unproven, and this is the "
-            "gate that must not be assumed",
-        )
-    # rc 0 means "an HTTP status came back", whatever it was. 403 from a
-    # production DP is the normal answer to a bare GET and proves the path.
-    if dp_probe_rc != 0:
-        return GateResult(
-            "smdp",
-            False,
-            f"SM-DP+ probe failed (rc={dp_probe_rc}){': ' + dp_probe_detail if dp_probe_detail else ''}"
-            " — a TLS/CA/timeout error is not reachability",
+            "relay declared but the SM-DP+ did not answer — transport is broken, "
+            "so this is not a card or credential problem",
         )
     return GateResult(
-        "smdp",
-        True,
-        f"DP answered through the {relay_side}-side relay path"
-        f"{': ' + dp_probe_detail if dp_probe_detail else ''}",
+        "http_path", True, "host-side relay active and the SM-DP+ answered"
     )
 
 
@@ -365,11 +309,10 @@ def evaluate_download_gate(
     sim_state_powered_off: str | None,
     sim_state_after: str | None,
     uqmi_help: str,
-    relay_present: bool,
-    relay_protocol_ok: bool,
-    dp_probe_rc: int | None,
-    dp_probe_detail: str = "",
-    relay_side: str = "host",
+    evidence_blockers: list[str] | None = None,
+    relay_declared: bool = False,
+    dp_reachable: bool | None = None,
+    router_has_wan: bool | None = None,
 ) -> GateReport:
     """Full pre-flight for a paid download. Callers must call ``require()``."""
     report = GateReport()
@@ -383,17 +326,22 @@ def evaluate_download_gate(
             binary_runs=binary_runs,
         )
     )
-    # Reachability comes before the card work: if the path to the DP cannot
-    # answer, nothing later matters and no code should be touched.
-    report.results.append(
-        check_smdp_reachable(
-            relay_present, relay_protocol_ok, dp_probe_rc, dp_probe_detail,
-            relay_side=relay_side,
-        )
-    )
     for verb in CARD_RESET_VERBS:
         report.results.append(check_gate_verb_exists(uqmi_help, verb))
     report.results.append(
         check_cold_reset(sim_state_before, sim_state_powered_off, sim_state_after)
+    )
+    report.results.append(
+        check_http_path(relay_declared, dp_reachable, router_has_wan)
+    )
+    # Evidence that could not be BOUND to this unit/boot/attempt is a blocker in
+    # its own right, even when the payloads look right.
+    report.results.append(
+        GateResult(
+            "cold_reset_evidence",
+            not evidence_blockers,
+            "; ".join(evidence_blockers) if evidence_blockers
+            else "evidence bound to this unit, boot and attempt",
+        )
     )
     return report

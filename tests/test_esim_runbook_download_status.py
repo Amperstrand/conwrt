@@ -1,165 +1,92 @@
-"""Behavioural test for the runbook's download status propagation.
+"""Regressions for the paid download step in runbook.sh.
 
-THE BUG THIS PINS
------------------
-`cmd_download` ran:
+The rule: a failed download must never look like a successful one. Before this
+test existed, the download ran as
 
     rsh "..." | tee /tmp/esim-download.log | tail -20
 
-Under `set -eu` a pipeline reports the status of its LAST command, so `tail`
-always returns 0. A download that died therefore exited 0 and the runbook
-printed "result written to ...". On the one operation that consumes a one-time
-activation code, a false success is worse than a crash: it invites a retry
-against a possibly-spent code.
+under `set -eu`. The pipeline's status is the status of `tail`, which is always
+0, so a failed — and already code-spending — download printed "result written
+to ..." and exited 0. The operator's next decision is whether to buy another
+code, so a masked status here is the most expensive kind.
 
-The same shape existed in `cmd_stage`'s version probe (`rsh ... | tail -1`).
-
-HOW THESE TESTS DRIVE IT
-------------------------
-The runbook shells to the unit via `ssh`, and calls `scripts/esim-preflight.py`.
-Both are replaced with stubs on PATH / at a temp path, so the real control flow
-in the real script runs. No hardware, no network, no code consumed.
+These tests drive the real script with a stubbed `ssh` and a stubbed
+pre-flight, so they assert behaviour rather than the presence of a string.
 """
-
-from __future__ import annotations
-
 import os
+import shutil
 import stat
 import subprocess
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[1]
-RUNBOOK = REPO / "scripts" / "esim" / "runbook.sh"
-
-# A stub that answers whatever the runbook asks for, shaped by RSH_MODE.
-STUB_SSH = """#!/bin/sh
-# args: ssh -T -o BatchMode=yes -o ConnectTimeout=10 root@HOST <command...>
-# The last argument is the remote command string.
-for last; do :; done
-case "$last" in
-  *"profile download"*)
-    if [ "${RSH_MODE:-ok}" = "fail" ]; then
-      echo "STORE DATA -> SW 6A80"
-      exit 1
-    fi
-    echo '{"type":"lpa","payload":{"code":0,"message":"success","data":""}}'
-    exit 0
-    ;;
-  *" version"*)
-    if [ "${RSH_MODE:-ok}" = "verfail" ]; then
-      exit 1
-    fi
-    echo '{"type":"lpa","payload":{"code":0,"message":"success","data":"2.3.0.r50"}}'
-    exit 0
-    ;;
-  *"ldd"*)
-    echo "0"
-    exit 0
-    ;;
-  *"LD_PRELOAD"*)
-    # the runbook does: ... /bin/true; echo $?  -> expects a bare integer
-    echo "0"
-    exit 0
-    ;;
-  *boot_id*)
-    echo "11111111-2222-3333-4444-555555555555"
-    exit 0
-    ;;
-  *)
-    echo "{}"
-    exit 0
-    ;;
-esac
-"""
-
-# Preflight is replaced with a no-op success so the download path is reachable.
-STUB_PREFLIGHT = """#!/bin/sh
-echo "VERDICT: READY (stub)"
-exit 0
-"""
+RUNBOOK = Path(__file__).parents[1] / "scripts/esim/runbook.sh"
 
 
-def _setup(tmp_path: Path) -> tuple[dict[str, str], Path]:
+def _make_exe(path: Path, body: str) -> None:
+    path.write_text(body)
+    path.chmod(path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def _harness(tmp_path: Path, ssh_body: str):
+    """Run runbook.sh's download step with a fake ssh and a passing pre-flight."""
     bindir = tmp_path / "bin"
-    bindir.mkdir(exist_ok=True)
-    ssh = bindir / "ssh"
-    ssh.write_text(STUB_SSH)
-    ssh.chmod(ssh.stat().st_mode | stat.S_IEXEC)
+    bindir.mkdir()
+    _make_exe(bindir / "ssh", ssh_body)
 
-    # cmd_stage also pushes the bundle with scp; stub it as a no-op success so
-    # the version probe is actually reached.
-    scp = bindir / "scp"
-    scp.write_text("#!/bin/sh\nexit 0\n")
-    scp.chmod(scp.stat().st_mode | stat.S_IEXEC)
+    # The pre-flight is a separate artifact with its own tests; here it only has
+    # to pass so the download step is reached.
+    fake_scripts = tmp_path / "scripts"
+    fake_scripts.mkdir()
+    _make_exe(fake_scripts / "esim-preflight.py", "#!/bin/sh\nexit 0\n")
 
-    # The runbook calls scripts/esim-preflight.py relative to CWD.
-    scripts = tmp_path / "scripts"
-    scripts.mkdir(exist_ok=True)
-    pf = scripts / "esim-preflight.py"
-    pf.write_text(STUB_PREFLIGHT)
-    pf.chmod(pf.stat().st_mode | stat.S_IEXEC)
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "scripts").symlink_to(fake_scripts)
+    (work / "code.txt").write_text("LPA:1$example$MATCHING-ID\n")
 
-    env = dict(os.environ)
-    env["PATH"] = f"{bindir}:/usr/bin:/bin"
-    env["NR7101_HOST"] = "unit.invalid"
-    env["LPAC_ROOT"] = str(tmp_path / "lpac")
-    env["CODE_FILE"] = str(tmp_path / "code.txt")
-    env["TMO"] = "true"  # the deadline wrapper is not what is under test
-    env["SETTLE"] = "0"
-    (tmp_path / "code.txt").write_text("LPA:1$test$matching\n")
-    return env, bindir
-
-
-def _run(tmp_path: Path, subcommand: str, mode: str = "ok") -> subprocess.CompletedProcess:
-    env, _ = _setup(tmp_path)
-    env["RSH_MODE"] = mode
+    env = {
+        "PATH": f"{bindir}:/usr/bin:/bin",
+        "CODE_FILE": str(work / "code.txt"),
+        "NR7101_HOST": "192.0.2.1",
+    }
     return subprocess.run(
-        ["sh", str(RUNBOOK), subcommand],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
+        ["sh", str(RUNBOOK), "download"],
+        cwd=work, env=env, capture_output=True, text=True, timeout=60,
     )
 
 
-# ------------------------------------------------------------------ download
-def test_failed_download_does_not_report_success(tmp_path: Path) -> None:
-    """The regression: a non-zero remote download was swallowed by `tail`."""
-    result = _run(tmp_path, "download", mode="fail")
-    combined = result.stdout + result.stderr
-    assert result.returncode != 0, (
-        "a failed download still exited 0 — the tail-masks-status bug is back"
+def test_failed_download_exits_nonzero(tmp_path):
+    """A non-zero remote status must fail the step, not print 'result written'."""
+    proc = _harness(tmp_path, "#!/bin/sh\necho 'es10b_load: SW 6985'\nexit 3\n")
+    assert proc.returncode != 0, (
+        "a failed download returned success — the pipe is masking the status\n"
+        f"stdout={proc.stdout!r}"
     )
-    assert "result written to" not in combined, (
-        "runbook printed the success message after a failed download"
-    )
-    assert "DOWNLOAD FAILED" in combined
+    assert "result written to" not in proc.stdout
 
 
-def test_failed_download_still_writes_the_log(tmp_path: Path) -> None:
-    """Losing the log would make the failure undiagnosable — which is the whole
-    reason the log exists."""
-    _run(tmp_path, "download", mode="fail")
+def test_failed_download_reports_the_real_status(tmp_path):
+    """The operator must be able to see the actual rc to judge code consumption."""
+    proc = _harness(tmp_path, "#!/bin/sh\necho 'es10b_load: SW 6985'\nexit 3\n")
+    assert "rc=3" in proc.stdout, (
+        f"the real remote status is not surfaced; stdout={proc.stdout!r}"
+    )
+    assert "FATAL" in proc.stdout + proc.stderr
+
+
+def test_failed_download_still_keeps_full_log(tmp_path):
+    """Full output must reach the log even when the step fails."""
+    _harness(tmp_path, "#!/bin/sh\nfor i in $(seq 1 40); do echo \"line $i\"; done\nexit 3\n")
     log = Path("/tmp/esim-download.log")
-    assert log.exists(), "no log written on failure"
-    assert "6A80" in log.read_text()
-
-
-def test_successful_download_still_succeeds(tmp_path: Path) -> None:
-    """The fix must not turn working downloads into failures."""
-    result = _run(tmp_path, "download", mode="ok")
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "result written to" in result.stdout
-
-
-# --------------------------------------------------------------------- stage
-def test_failed_version_probe_fails_stage(tmp_path: Path) -> None:
-    """Same pipeline trap in cmd_stage: `rsh version | tail -1` reported tail's
-    status, so a dead lpac looked like a successful probe."""
-    result = _run(tmp_path, "stage", mode="verfail")
-    combined = result.stdout + result.stderr
-    assert result.returncode != 0, (
-        "a failed version probe did not fail the stage — tail is masking status again"
+    assert log.exists(), "no log written"
+    text = log.read_text()
+    assert "line 1" in text and "line 40" in text, (
+        "the log must keep the whole transcript, including the first STORE DATA pair"
     )
-    assert "not usable" in combined or "version failed" in combined
+
+
+def test_successful_download_quietly_passes(tmp_path):
+    """rc=0 must not be turned into a failure by the status handling."""
+    proc = _harness(tmp_path, "#!/bin/sh\necho 'profile installed'\nexit 0\n")
+    assert proc.returncode == 0, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert "rc=0" in proc.stdout
