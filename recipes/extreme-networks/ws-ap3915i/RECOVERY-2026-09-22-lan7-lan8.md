@@ -16,7 +16,7 @@ in `scripts/bench_discover.py`.
    (earlier DHCP-era sightings .197/.161/.3).
 2. **Probe**: `ip addr add 192.168.13.250/24 dev switch.1007` → lan7
    answered ping at .253 instantly. lan8 ignored v4 entirely.
-3. **v6 discovery**: lan8's link-local `fe80::b62d:56ff:fe25:86bd` was in
+3. **v6 discovery**: lan8's link-local `fe80::b62d:56ff:fexx:xxxx` was in
    the switch's NDP cache (probes had touched it) and answered ping6. Its
    MAC also appeared in VLAN 1's neigh table (stale dual-untagged port config).
 4. **Access**: `ProxyJump`+zone-scoped v6 FAILS (jump sshd can't dial it);
@@ -41,7 +41,7 @@ after ~10s. From that data alone:
 
 | Path | Would it have worked? | Why |
 |---|---|---|
-| **EUI-64 link-local derivation** | **YES — the killer move** | `fe80::<MAC with FFFE + XOR 0x02>` — b4:2d:56:xx:xx:xx → fe80::b62d:56ff:fe25:xxxx (derivation shown for the redacted example). Linux/OpenWrt default link-locals are EUI-64. ping6 on the access VLAN → alive → banner → dbclient. Zero history needed. |
+| **EUI-64 link-local derivation** | **YES — the killer move** | `fe80::<MAC with FFFE + XOR 0x02>` — b4:2d:56:xx:xx:xx → fe80::b62d:56ff:fexx:xxxx (derivation shown for the redacted example). Linux/OpenWrt default link-locals are EUI-64. ping6 on the access VLAN → alive → banner → dbclient. Zero history needed. |
 | **Long passive listen** | YES | Both units RA every ~16s forever (odhcpd ULA). September's ~90s races treated boot-window as the only signal period. |
 | **Sweep the probe host's own subnets** | YES | The switch LIVED in 192.168.13.0/24. A .13 sweep on the access VLANs would have found lan7 in minutes. |
 | **Credential brute force** | YES | Dropbear has no lockout. A ~10-entry ladder (empty/conwrt/<bench-password-2026>/new2day/admin/admin...) cracks both units. |

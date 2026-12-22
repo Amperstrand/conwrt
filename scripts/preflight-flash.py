@@ -12,10 +12,10 @@ Usage:
 
 Config (JSON) — see scripts/preflight-flash.example.json:
 {
-  "nic": "enx00e04c3e7b58",
+  "nic": "enx00e04cxxxxxx",
   "recovery_ip": "192.0.0.1",          # fence bind; must exist on exactly ONE host iface
   "device_ip": "192.168.32.1",         # device management address (verify-alive)
-  "device_mac": "c8:ea:f8:00:07:8d",   # specimen gate (AGENTS.md MAC/serial rule)
+  "device_mac": "c8:ea:f8:xx:xx:xx",   # specimen gate (AGENTS.md MAC/serial rule)
   "payload": {"path": "...", "sha256": "...", "size": 393216,
                "expect_magic": {"offset": 0, "hex": "55424923", "what": "UBI# EC header"}},
   "rollback": {"path": "...", "sha256": "..."},
