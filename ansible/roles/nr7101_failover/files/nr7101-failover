@@ -293,7 +293,7 @@ table_has_backstop() {
 	# so an anchored `42760$` never matches and the daemon re-replaced and
 	# re-logged the backstop on every tick. Measured on the unit 2026-12-15.
 	ip route show table "pbr_$1" 2>/dev/null \
-		| grep -q "^unreachable default metric $FAILCLOSED_METRIC[[:space:]]*$"
+		| grep -q "^unreachable default metric ${FAILCLOSED_METRIC}[[:space:]]*$"
 }
 
 table_fail_closed() {
