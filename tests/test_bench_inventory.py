@@ -29,11 +29,11 @@ FDB_RAW = "\n".join([
     "a0:36:9c:11:22:33 dev lan1 vlan 1 master switch permanent",
     "a0:36:9c:11:22:33 dev lan2 vlan 1002 master switch static",
     "dc:b8:08:6c:ea:7f dev lan2 vlan 1002 master switch used 12 sec ago",
-    "b4:2d:56:25:47:a2 dev lan3 vlan 1003 master switch used 4 sec ago",
-    "b4:2d:56:25:79:b1 dev lan4 vlan 1004 master switch used 0 sec ago",
-    "b4:2d:56:24:ad:97 dev lan5 vlan 1005 master switch used 30 sec ago",
+    "b4:2d:56:00:00:01 dev lan3 vlan 1003 master switch used 4 sec ago",
+    "b4:2d:56:00:00:03 dev lan4 vlan 1004 master switch used 0 sec ago",
+    "b4:2d:56:00:00:04 dev lan5 vlan 1005 master switch used 30 sec ago",
     "aa:bb:cc:dd:ee:ff dev lan7 vlan 1007 offload used 2 sec ago",
-    "b4:2d:56:25:47:a2 dev lan3 local offload",
+    "b4:2d:56:00:00:01 dev lan3 local offload",
 ])
 
 NEIGH_RAW = "\n".join([
@@ -41,10 +41,10 @@ NEIGH_RAW = "\n".join([
     "192.0.2.51 dev switch.1002 lladdr dc:b8:08:6c:ea:7f  REACHABLE",
     "fe80::deb8:8ff:fe6c:ea7f dev switch.1002 lladdr dc:b8:08:6c:ea:7f router STALE",
     "--vlan 1004",
-    "192.168.104.51 lladdr b4:2d:56:25:79:b1 ref 1 used 0/0/0 probes 1 REACHABLE",
+    "192.168.104.51 lladdr b4:2d:56:00:00:03 ref 1 used 0/0/0 probes 1 REACHABLE",
     "192.168.104.99  used 0/0/0 probes 6 FAILED",
     "--vlan 1005",
-    "fe80::b62d:56ff:fe24:ad:97 lladdr b4:2d:56:24:ad:97 router used 0/0/0 probes 1 STALE",
+    "fe80::b62d:56ff:fe00:00:04 lladdr b4:2d:56:00:00:04 router used 0/0/0 probes 1 STALE",
     "--vlan 1007",
     "192.168.107.51 dev switch.1007 lladdr aa:bb:cc:dd:ee:ff  REACHABLE",
 ])
@@ -54,11 +54,11 @@ PLACES = {
     "places": [
         {"name": "ap-lan2", "mac": "DC:B8:08:6C:EA:7F", "dut_ip": "192.0.2.51",
          "reset_allowed": True, "password": "seekrit"},
-        {"name": "ap-lan3", "mac": "b4:2d:56:25:47:a2", "dut_ip": "192.0.2.52",
+        {"name": "ap-lan3", "mac": "b4:2d:56:00:00:01", "dut_ip": "192.0.2.52",
          "reset_allowed": True},
-        {"name": "ap-lan4", "mac": "b4:2d:56:25:79:b1", "dut_ip": "192.168.104.51",
+        {"name": "ap-lan4", "mac": "b4:2d:56:00:00:03", "dut_ip": "192.168.104.51",
          "reset_allowed": True},
-        {"name": "ap-lan5", "mac": "b4:2d:56:24:ad:97", "dut_ip": "192.168.105.51",
+        {"name": "ap-lan5", "mac": "b4:2d:56:00:00:04", "dut_ip": "192.168.105.51",
          "reset_allowed": False, "power_export": False},
         {"name": "ap-lan6", "mac": "11:22:33:44:55:66", "dut_ip": "192.0.2.53",
          "reset_allowed": False},
@@ -92,7 +92,7 @@ def registry(tmp_path: Path) -> bi.Registry:
 def test_parse_fdb_filters_static_and_keeps_dynamic() -> None:
     fdb = bi.parse_fdb(FDB_RAW)
     assert fdb["lan2"] == {"dc:b8:08:6c:ea:7f"}          # permanent/static self filtered
-    assert fdb["lan3"] == {"b4:2d:56:25:47:a2"}
+    assert fdb["lan3"] == {"b4:2d:56:00:00:01"}
     assert "lan1" not in fdb
     assert fdb["lan7"] == {"aa:bb:cc:dd:ee:ff"}
 
@@ -105,8 +105,8 @@ def test_parse_neigh_skips_failed_and_maps_vlan() -> None:
     assert all(ip != "192.168.104.99" for ip, _ in neigh[1004])  # FAILED: no lladdr
     # BusyBox `ip neigh show dev X` omits the dev token (live switch shape,
     # observed 2026-09-23): the --vlan marker scopes the block, not the dev field
-    assert ("192.168.104.51", "b4:2d:56:25:79:b1") in neigh[1004]
-    assert ("fe80::b62d:56ff:fe24:ad:97", "b4:2d:56:24:ad:97") in neigh[1005]
+    assert ("192.168.104.51", "b4:2d:56:00:00:03") in neigh[1004]
+    assert ("fe80::b62d:56ff:fe00:00:04", "b4:2d:56:00:00:04") in neigh[1005]
 
 
 def test_parse_poe_info_tolerates_string_entries() -> None:
@@ -155,7 +155,7 @@ def test_classify_full_matrix() -> None:
 def test_classify_detects_move() -> None:
     obs = observations()
     # lan4's unit re-homed to lan7; lan7's stranger removed
-    obs["lan7"].macs = {"b4:2d:56:25:79:b1"}
+    obs["lan7"].macs = {"b4:2d:56:00:00:03"}
     obs["lan4"].macs = set()
     obs["lan4"].poe = "disabled"
     with tempfile.TemporaryDirectory() as td:
@@ -316,7 +316,7 @@ def test_classify_moved_survives_probe_failure() -> None:
     """Unit confirmed on another port: registry bookkeeping wins over the
     stale-cache dark verdict on the vacated port."""
     obs = observations()
-    obs["lan7"].macs = {"b4:2d:56:25:79:b1"}      # lan4's unit on lan7
+    obs["lan7"].macs = {"b4:2d:56:00:00:03"}      # lan4's unit on lan7
     obs["lan4"].macs = set()
     obs["lan4"].ips = {}
     obs["lan4"].poe = "Delivering power"
@@ -465,19 +465,19 @@ def test_update_places_records_move_and_preserves_secrets(tmp_path: Path) -> Non
     path.write_text(json.dumps(PLACES_WITH_LAN7))
     r = bi.Registry.load(path)
     obs = observations()
-    obs["lan7"].macs = {"b4:2d:56:25:79:b1"}      # lan4 unit moved to lan7
+    obs["lan7"].macs = {"b4:2d:56:00:00:03"}      # lan4 unit moved to lan7
     obs["lan4"].macs = set()
     obs["lan4"].poe = "disabled"
     findings = bi.classify(r, obs)
     changes = bi.update_places(r, findings, obs)
     assert any("cleared" in c and "lan4" in c for c in changes)
-    assert any("lan7" in c and "b4:2d:56:25:79:b1" in c for c in changes)
+    assert any("lan7" in c and "b4:2d:56:00:00:03" in c for c in changes)
     saved = json.loads(path.read_text())
     by_name = {e["name"]: e for e in saved["places"]}
     assert by_name["ap-lan2"]["password"] == "seekrit"      # unknown keys preserved
     assert by_name["ap-lan4"]["mac"] == ""                   # vacated
     assert "moved to lan7" in by_name["ap-lan4"]["note"]
-    assert by_name["ap-lan7"]["mac"] == "b4:2d:56:25:79:b1"  # re-homed
+    assert by_name["ap-lan7"]["mac"] == "b4:2d:56:00:00:03"  # re-homed
     assert saved["labgrid_host"] == "example-exporter"       # top-level keys preserved
 
 

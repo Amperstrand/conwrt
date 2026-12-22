@@ -15,8 +15,8 @@ import pytest
 import bench_adopt as ba
 import bench_flash as bf
 
-PLACE = ba.Place("ap-lan4", "b4:2d:56:25:79:b1", "192.168.104.51")
-NO_RESET = ba.Place("ap-lan5", "b4:2d:56:24:ad:97", "192.168.105.51",
+PLACE = ba.Place("ap-lan4", "b4:2d:56:00:00:03", "192.168.104.51")
+NO_RESET = ba.Place("ap-lan5", "b4:2d:56:00:00:04", "192.168.105.51",
                     reset_allowed=False)
 
 

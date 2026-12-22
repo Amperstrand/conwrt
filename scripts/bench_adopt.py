@@ -33,7 +33,7 @@ Design rules from that session's audit — every one is an assertion here:
     nothing is trusted to have "printed".
 
 Places registry (local-only, data/bench/places.json):
-  {"places": [{"name": "ap-lan4", "mac": "b4:2d:56:25:79:b1",
+  {"places": [{"name": "ap-lan4", "mac": "b4:2d:56:00:00:03",
                "dut_ip": "192.0.2.51", "reset_allowed": true}]}
 """
 
