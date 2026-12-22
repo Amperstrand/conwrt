@@ -27,7 +27,9 @@ crates/conwrt-protocols    no_std: zycast packets + checksum
    exclusively; the bind is the mutex. `flock` backup for port 0.
 2. **Model-ID validation is mandatory** — profile `zytrx.model_id` vs the
    image's `HDR0` model id; mismatch is fatal (no override). Profiles
-   without a model id require `--allow-unknown-model`.
+   without a model id require `--allow-unknown-model`, which covers ids
+   the registry does not know — an id registered to another bundled model
+   is refused above every override (#1313).
 3. **Full-image validation** — `HDR0` magic, both CRC-32s (vendor
    variant: zlib CRC-32 register **without** final XOR), length fields,
    uImage payload detection, size vs the bootloader's write targets.
