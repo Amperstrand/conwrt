@@ -89,7 +89,7 @@ These were the decisive indicators in the packet capture:
 
 - `OpenWrt.lan.bootps` replying with DHCP offers.
 - ARP replies: `OpenWrt.lan is-at 14:91:82:XX:XX:XX`.
-- IPv6 router advertisements from `fe80::1691:82ff:fe94:c71d`.
+- IPv6 router advertisements from `fe80::1691:82ff:feXX:XXXX`.
 - DNS replies from `OpenWrt.lan.domain` returning `Refused` for upstream queries.
 
 If you see those, the flash succeeded and the router is already in OpenWrt, even if earlier polling windows expired.

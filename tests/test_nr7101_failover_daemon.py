@@ -735,8 +735,8 @@ def test_a_non_p2p_leg_is_not_marked_p2p(tmp_path):
 # whenever that device has ANY route at all. Measured on this host 2026-12-21 on
 # a NIC whose only route was 192.168.98.0/24 and which had zero default routes:
 #
-#   $ ip route get 1.1.1.1 oif enx6c6e0750c33b
-#   1.1.1.1 dev enx6c6e0750c33b src 192.168.98.201 uid 1000
+#   $ ip route get 1.1.1.1 oif enx6c6e07xxxxxx
+#   1.1.1.1 dev enx6c6e07xxxxxx src 192.168.98.201 uid 1000
 #
 # So `egress=own` — and verify.yml's "the restored leg owns the egress" — were
 # true for a device with no default path, which is not evidence of anything.
