@@ -4,9 +4,10 @@
 //!
 //! The fixture (`tests/fixtures/ap391x_cfg1_stock_redacted.bin`) is a
 //! sanitized reconstruction of the ap3915i-3893 stock CFG1 captured during
-//! the 2026-11-18 zero-serial bring-up (identity values redacted, CRC
-//! recomputed by `scripts/uboot_env.py`). The recipe assertions encode the
-//! exact change set that was flashed to hardware and cold-boot-verified.
+//! the 2026-11-18 zero-serial bring-up (identity values redacted, every MAC
+//! replaced with an `00:11:22:…` placeholder, CRC recomputed by
+//! `scripts/uboot_env.py`). The recipe assertions encode the exact change
+//! set that was flashed to hardware and cold-boot-verified.
 
 use conwrt_core::uboot_env::UbootEnvBlock;
 use std::collections::BTreeMap;
@@ -39,6 +40,39 @@ fn golden_stock_block_parses_with_valid_crc() {
             .expect("boot_net")
             .starts_with("tftpboot 0x83600000")
     );
+}
+
+#[test]
+fn fixture_carries_no_unit_address() {
+    // The first sanitizing pass missed ethaddr, iotaddr and radioaddr: the
+    // block kept the addresses of the unit it was captured from (#1334).
+    // Every MAC-shaped value in it must belong to the placeholder family.
+    let env = UbootEnvBlock::from_bytes(&fixture(), CRC_OFFSET).expect("stock block parses");
+    let is_mac = |v: &str| {
+        v.len() == 17
+            && v.bytes().enumerate().all(|(i, b)| {
+                if i < 16 && (i + 1) % 3 == 0 {
+                    b == b':'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+    };
+    let macs: Vec<(&str, &str)> = env.iter().filter(|(_, v)| is_mac(v)).collect();
+    assert!(
+        macs.len() >= 5,
+        "the block carries five MAC-shaped values, found {}",
+        macs.len()
+    );
+    for (key, value) in &macs {
+        // The message names the key and its OUI only: a regression here
+        // means a real address is back in the fixture.
+        assert!(
+            value.starts_with("00:11:22:"),
+            "{key} carries an address outside the placeholder family (OUI {})",
+            &value[..8]
+        );
+    }
 }
 
 #[test]
