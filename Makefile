@@ -17,10 +17,15 @@ help: ## Show this help
 lint: ## Run ruff, severity-gated shellcheck (when installed), and shell syntax checks
 	@echo "Running ruff..."
 	@ruff check scripts tests tools
-	@echo "Running shellcheck (severity=error) over scripts/ + recipes/ + tests/smoke.sh + tools/nadanada/..."
+	@echo "Running shellcheck (severity=error) over scripts/ + recipes/ + tests/smoke.sh + tools/nadanada/ + ansible role scripts..."
 	@if command -v shellcheck >/dev/null 2>&1; then \
 		shellcheck --severity=error $(SCRIPTS_DIR)/*.sh $(SCRIPTS_DIR)/lib/*.sh $(SCRIPTS_DIR)/conwrt-lite/lib/*.sh recipes/*/*.sh recipes/*/*/*.sh tests/smoke.sh tools/nadanada/*.sh 2>/dev/null \
 			|| { echo "FAIL: shellcheck findings at severity=error (see above)"; exit 1; }; \
+		ROLE_SH="$$(grep -l '^#!.*sh' ansible/roles/*/files/* 2>/dev/null || true)"; \
+		if [ -n "$$ROLE_SH" ]; then \
+			shellcheck --severity=error -s dash $$ROLE_SH 2>/dev/null \
+				|| { echo "FAIL: shellcheck findings at severity=error in ansible role scripts (see above)"; exit 1; }; \
+		fi; \
 		echo "  OK: no severity=error findings"; \
 	else \
 		echo "  SKIP: shellcheck not installed (CI installs it; local boxes may not have it)"; \
