@@ -416,9 +416,27 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
             if let Some(b) = image.board_id() {
                 println!("image board id : {}", b);
             }
+            // #1314: the last line is the one a script or a tired operator
+            // reads — print it from the statuses, not from ok(): a WARN is
+            // not a pass even when the send is allowed.
+            let warned: Vec<&str> = report
+                .gates
+                .iter()
+                .filter(|g| g.status.is_warn())
+                .map(|g| g.name)
+                .collect();
             if report.ok() {
                 println!();
-                println!("OK: all gates passed");
+                if warned.is_empty() {
+                    println!("OK: all gates passed");
+                } else {
+                    println!(
+                        "OK: no gate failed ({} warning{}: {})",
+                        warned.len(),
+                        if warned.len() == 1 { "" } else { "s" },
+                        warned.join(", ")
+                    );
+                }
                 Ok(())
             } else {
                 println!();

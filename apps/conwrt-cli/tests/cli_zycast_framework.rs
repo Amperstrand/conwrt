@@ -1121,3 +1121,68 @@ fn a_profile_file_that_fails_to_parse_names_the_file_and_error() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn a_warn_gate_summarizes_as_no_gate_failed_not_all_passed() {
+    // #1314: "OK: all gates passed" was printed whenever ok() held —
+    // including with WARN gates. The last line is what scripts and tired
+    // operators read; a warning is not a pass. The LTE3301-PLUS profile
+    // is grade `derived`: its grade gate is a documented WARN (send
+    // allowed with the override, note attached) — the honest summary is
+    // "no gate failed", never "all gates passed".
+    let d = tmpdir("warn-gate");
+    let payload = d.join("payload.bin");
+    std::fs::write(&payload, vec![0x42u8; 1024]).unwrap();
+    let image = d.join("image.bin");
+    assert!(
+        conwrt()
+            .args([
+                "zytrx",
+                "build",
+                "--profile",
+                "lte3301-plus",
+                "--sw-version",
+                "1.00(ABUV.0)D0",
+                payload.to_str().unwrap(),
+                "--output",
+                image.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success(),
+        "the zytrx build must succeed"
+    );
+    let out = conwrt()
+        .args([
+            "zycast",
+            "validate",
+            "--profile",
+            "lte3301-plus",
+            "--allow-unverified",
+        ])
+        .arg(image.to_str().unwrap())
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("WARN") || text.contains("warning"),
+        "the fixture should show at least one warning:\n{}",
+        text
+    );
+    assert!(
+        !text.contains("all gates passed"),
+        "a WARN run must not claim all gates passed:\n{}",
+        text
+    );
+    assert!(
+        text.contains("no gate failed"),
+        "the honest summary line is missing:\n{}",
+        text
+    );
+}
