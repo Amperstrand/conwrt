@@ -906,6 +906,9 @@ def test_a_dying_instance_does_not_delete_a_new_instances_lock(tmp_path):
         assert h["lock"].read_text().strip() == str(other.pid)
     finally:
         other.kill()
+        if proc.poll() is None:
+            proc.kill()      # a failed wait must not leave the daemon looping
+        proc.wait()
 
 
 def test_the_stop_flag_is_a_loop_condition_not_a_bare_rm(tmp_path):

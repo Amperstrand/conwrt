@@ -18,6 +18,10 @@ start_service() {
 	# Restart on exit, but never in a tight loop: a failed probe is not a
 	# reason to exit, and a genuine crash should back off by 5s.
 	procd_set_param respawn 3600 5 0
+	# A TERM that lands mid-tick (four pings at 2s, then a pbr reload) ends in
+	# SIGKILL under procd's 5s default, and a killed daemon never runs its
+	# EXIT trap: the lock is left stale. Fifteen seconds covers one whole tick.
+	procd_set_param term_timeout 15
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance

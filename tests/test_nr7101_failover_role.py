@@ -156,6 +156,10 @@ def test_init_script_is_procd_managed_after_network():
     body = read(INIT)
     assert "USE_PROCD=1" in body
     assert "procd_set_param respawn" in body
+    assert "procd_set_param term_timeout" in body, (
+        "without a term timeout procd kills the daemon 5s into a stop that can "
+        "take one whole tick; SIGKILL skips the EXIT trap and leaves the lock stale"
+    )
     assert re.search(r"START=(\d+)", body)
     assert int(re.search(r"START=(\d+)", body).group(1)) >= 90
 
@@ -1030,6 +1034,77 @@ def test_the_running_gate_matches_the_executable_name_exactly():
         "the verdict must be compared whole, anchored, so `not-running` and a "
         "stray CR cannot satisfy it"
     )
+    assert "grep -q -- '--loop'" in _code_lines(task), (
+        "the verdict counts every process named nr7101-failover, one-shot runs "
+        "included: it says `running` while only `--once` or `--status` is alive. "
+        "It must use the restart task's predicate"
+    )
+    assert "/proc/$pid/cmdline" in _code_lines(task)
+
+
+def _daemon_stand_in(tmp_path: pathlib.Path, *argv: str) -> subprocess.Popen:
+    """A process with the daemon's shape: a `#!/bin/sh` script whose basename
+    is nr7101-failover, started by path as procd starts it. The kernel names
+    the process after the script, not the interpreter, so `pgrep -x` sees it.
+    """
+    stand_in = tmp_path / "nr7101-failover"
+    stand_in.write_text("#!/bin/sh\nsleep 60\n")
+    stand_in.chmod(0o755)
+    proc = subprocess.Popen([str(stand_in), *argv])
+    seen = subprocess.run(["pgrep", "-x", "nr7101-failover"], capture_output=True)
+    if seen.returncode != 0:
+        proc.kill()
+        proc.wait()
+        raise AssertionError("the stand-in is not visible to pgrep -x on this host")
+    return proc
+
+
+def _daemon_verdict(tmp_path: pathlib.Path) -> str:
+    res = subprocess.run(["sh", "-c", _state_read_task()], cwd=tmp_path,
+                         capture_output=True, text=True, timeout=120)
+    verdict = [l for l in res.stdout.splitlines() if l.startswith("daemon=")]
+    assert verdict, "no daemon=<verdict> line; got:\n" + res.stdout
+    return verdict[-1]
+
+
+def test_the_running_gate_reports_running_for_the_loop_instance(tmp_path):
+    """Positive control: a loop instance must make the REAL body say running.
+
+    Without this, a gate that never says `running` passes every negative test.
+    """
+    assert subprocess.run(["pgrep", "-x", "nr7101-failover"],
+                          capture_output=True).returncode != 0, (
+        "this host is already running an nr7101-failover process"
+    )
+    proc = _daemon_stand_in(tmp_path, "--loop")
+    try:
+        assert _daemon_verdict(tmp_path) == "daemon=running"
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+@pytest.mark.parametrize("argv", ["--once", "--status"])
+def test_the_running_gate_does_not_count_a_one_shot_run(tmp_path, argv):
+    """`--once` and `--status` are the daemon's own executable, not the daemon.
+
+    A verdict that counted the name said `running` while a one-shot probe was
+    alive and no loop was.
+    """
+    assert subprocess.run(["pgrep", "-x", "nr7101-failover"],
+                          capture_output=True).returncode != 0, (
+        "this host is already running an nr7101-failover process"
+    )
+    proc = _daemon_stand_in(tmp_path, argv)
+    try:
+        assert subprocess.run(["pgrep", "-x", "nr7101-failover"],
+                              capture_output=True).returncode == 0, (
+            "control: the stand-in IS visible to the name match"
+        )
+        assert _daemon_verdict(tmp_path) == "daemon=not-running"
+    finally:
+        proc.kill()
+        proc.wait()
 
 
 def test_the_running_gate_reports_not_running_on_a_host_with_no_daemon(tmp_path):
