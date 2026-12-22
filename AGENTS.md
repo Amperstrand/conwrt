@@ -407,6 +407,29 @@ database, so dependency checks fail on every `kmod-*`: use `opkg install
   not ask for — "Package installs auto-start services", under Escape-Hatch
   Discipline
 
+### Variant swaps are not offline installs (25.12)
+
+Swapping a package VARIANT on the unit (wpad-basic-mbedtls → wpad-mbedtls
+for 802.11s, for example) is a different operation from the offline flow
+above, with three traps (measured on a COVR-C1200 A1, 2026-12-21):
+
+- **A fetched local `.apk` is refused**: `apk add /tmp/pkgs/*.apk` fails with
+  `UNTRUSTED signature` — the image trusts the feed index, not a file.
+  Install online from the feed when the unit has WAN, and put BOTH packages
+  in one transaction at the same release (the r11 wpad needs the r11
+  hostapd-common): `apk add wpad-mbedtls hostapd-common`. Version skew
+  between a variant and its companion is a wedged radio.
+- **The swap leaves the service stopped**: the package hooks restart the
+  wireless stack while wpad is gone and nothing starts the new one — every
+  AP dead for minutes, `ubus call service list '{"name":"wpad"}'` returns
+  `{}`, and every wifi script hangs on `ubus wait_for wpa_supplicant`. Run
+  `/etc/init.d/wpad start` after the swap and verify that
+  hostapd/wpa_supplicant processes exist.
+- **Never gate the result on a piped exit code**: `apk add … 2>&1 | tail;
+  echo rc=$?` reported `rc=0` for a refused install — the ERROR line was the
+  only truthful output (the "never gate on `$?` behind a pipe" rule, paid
+  for again).
+
 ## External Repository Etiquette
 
 **Never contribute to, comment on, or file issues against repositories outside the Amperstrand organization.** This includes starring, fork-sync PRs, issue comments, and discussion posts. We reference external repos for research only — we don't want to spam maintainers.
