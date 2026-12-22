@@ -133,7 +133,13 @@
     "One upload per recovery session: a second POST is answered with 'Firmware Invalid' and writes nothing. Power-cycle the unit to re-arm.",
     "After flashing from stock firmware or the recovery UI, perform a factory reset so OpenWrt restores its UCI defaults (the OEM config partition is not part of factory.bin).",
     "USB-C powered (5V 3A): no PoE. A bench switch port shows no PD for this unit.",
-    "Stock OpenWrt config speaks on port 2 (LAN, 192.168.1.1) after boot; port 1 is a DHCP-client WAN."
+    "Stock OpenWrt config speaks on port 2 (LAN, 192.168.1.1) after boot; port 1 is a DHCP-client WAN.",
+    "Variant swaps are not offline installs (25.12): a FETCHED local .apk is refused with 'UNTRUSTED signature' — the image trusts the feed index, not a file. Install online from the feed when the unit has WAN, both packages in ONE transaction at the same release (the r11 wpad needs the r11 hostapd-common): `apk add wpad-mbedtls hostapd-common`.",
+    "A wpad variant swap leaves the wpad service STOPPED: the package hooks restart the wireless stack while wpad is gone and nothing starts the new one — every AP dead ~2.5 minutes, `ubus call service list '{\"name\":\"wpad\"}'` returns {}, and every wifi script hangs on `ubus wait_for wpa_supplicant`. Run `/etc/init.d/wpad start` after the swap and verify hostapd/wpa_supplicant processes exist.",
+    "ath10k-CT runs 802.11s WITH SAE on this board (QCA9888: kmod-ath10k-ct 6.12.112.2025.12.01~bb84e159-r1, ath10k-firmware-qca9888-ct 10.4b-ct-9888-fW-14, wpad-mbedtls 2025.08.26~ca266cc2-r11): peers with non-CT nodes (ath10k-ahb, mt7621) on ch 36 / VHT80 — three peers 10 s after config apply, 73 s after a reboot. The community 'CT mesh is limited' warning does not apply to this pairing; no non-CT driver swap needed.",
+    "A 5 GHz radio with its AP on a DFS channel cannot scan ('Resource busy (-16)'): move the AP to ch 36 first, then scan.",
+    "Normal boot-log noise on this board (not faults): `ag71xx-legacy ... invalid MAC address, using random address` (the bare eth0; the VLAN interfaces keep the ART MACs), `netifd: radio0: command failed: Not supported (-122)`, and `peer-unmap-event: unknown peer id 0` when an ath10k vif is removed.",
+    "uci commit rewrites the whole config file and DROPS ITS COMMENTS (measured on /etc/config/firewall)."
   ],
   "tested_hardware": {
     "recovery-http": {

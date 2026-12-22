@@ -676,3 +676,30 @@ in. Anything configured earlier may be gone afterwards.
 image accepts root with an empty password (dropbear "none" auth): install a
 key and turn password authentication off as the first configuration step,
 on an isolated segment.
+
+## apk on 25.12
+
+### A wpad variant swap refuses local files, wedges the radios, and lies through a pipe
+
+Converting a COVR-C1200 A1 (25.12.6 ASU image) from house AP to an 802.11s
+mesh node needs `wpad-mbedtls` over the shipped `wpad-basic-mbedtls`. Three
+traps in one afternoon (2026-12-21):
+
+- `apk add /tmp/pkgs/*.apk` of the fetched variant fails with `UNTRUSTED
+  signature` — the image trusts the feed index, not a file. Install online:
+  `apk add wpad-mbedtls hostapd-common`, both packages in ONE transaction,
+  same release (the r11 wpad needs the r11 hostapd-common).
+- The swap's hooks restart the wireless stack while wpad is gone and leave
+  the service stopped: no hostapd/wpa_supplicant, every wifi script hanging
+  on `ubus wait_for wpa_supplicant`, every AP dead ~2.5 minutes.
+  `/etc/init.d/wpad start` fixes it; the service is enabled, so boots are
+  fine.
+- The refused install still printed `add rc=0` when read as
+  `apk add … 2>&1 | tail; echo rc=$?` — the pipe ate the exit code and the
+  ERROR line was the only truthful output.
+
+**Rule:** a variant swap is an online two-package transaction, followed by
+an explicit service restart and a process check — and its result is read
+unpiped. Species facts for the model JSON (the ath10k-CT 802.11s-with-SAE
+pairing, the DFS-scan limit) are recorded in
+`models/dlink-covr-c1200-a1.json`.
