@@ -1092,3 +1092,32 @@ fn builders_refuse_a_profile_of_the_other_generation() {
     );
     assert!(text.contains("conwrt zytrx build"), "{text}");
 }
+
+#[test]
+fn a_profile_file_that_fails_to_parse_names_the_file_and_error() {
+    // #1316: a file that exists but does not parse used to be reported as
+    // "unknown profile", sending the operator to the list — the real
+    // problem (a JSON/schema error) was never shown.
+    let d = tmpdir("bad-profile");
+    let bad = d.join("bad.json");
+    std::fs::write(&bad, "{").unwrap();
+    let out = conwrt()
+        .args(["zycast", "validate", "--profile"])
+        .arg(&bad)
+        .arg("/dev/null")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "a malformed profile must fail");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        text.contains("profile file") && text.contains("is not a valid profile"),
+        "the error must name the file and say it is invalid:\n{}",
+        text
+    );
+    assert!(
+        !text.contains("unknown profile"),
+        "the unknown-profile message must not appear for a file that exists:\n{}",
+        text
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

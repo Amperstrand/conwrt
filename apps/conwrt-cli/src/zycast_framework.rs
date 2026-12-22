@@ -179,23 +179,20 @@ impl OverrideArgs {
 }
 
 fn load_profile(name: &str) -> Result<Profile, String> {
-    registry::get(name)
-        .cloned()
-        .or_else(|| {
-            let p = PathBuf::from(name);
-            if p.exists() {
-                registry::load_profile_file(&p).ok()
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| {
-            format!(
-                "unknown profile '{}'. Use `conwrt zycast profiles` to list them, \
-                 or pass a path to a profile JSON file.",
-                name
-            )
-        })
+    if let Some(p) = registry::get(name) {
+        return Ok(p.clone());
+    }
+    let p = PathBuf::from(name);
+    if p.exists() {
+        registry::load_profile_file(&p)
+            .map_err(|e| format!("profile file '{}' is not a valid profile: {}", name, e))
+    } else {
+        Err(format!(
+            "unknown profile '{}'. Use `conwrt zycast profiles` to list them, \
+             or pass a path to a profile JSON file.",
+            name
+        ))
+    }
 }
 
 fn print_gates(gates: &[conwrt_zycast::safety::Gate]) {
