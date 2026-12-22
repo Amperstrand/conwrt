@@ -526,7 +526,7 @@ def test_default_step_runs_under_bash_too(tmp_path):
 # hardware addresses are read over the key path before anything is set, and a
 # unit that does not carry the address is left exactly as it is.
 
-SPECIMEN = "b4:2d:56:25:79:b1"
+SPECIMEN = "b4:2d:56:00:00:03"
 STRANGER = "00:11:22:33:44:55\n00:11:22:33:44:56\n"
 
 

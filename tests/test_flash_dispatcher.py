@@ -1944,11 +1944,11 @@ class TestRunStateMachine(TestCase):
                 password_literal=None, password_is_key_only=False)
             mocks["_apply_profile_post_flash"].return_value = "192.168.1.1"
             ctx = _make_ctx(state=State.COMPLETE)
-            ctx.expect_mac = "b4:2d:56:25:79:b1"
+            ctx.expect_mac = "b4:2d:56:00:00:03"
             self.runner(ctx, queue.Queue(), None, None)
         self.mock_harden.assert_called_once_with(
             "192.168.1.1", ssh_key="", model_id="test-model", provided=None,
-            expect_mac="b4:2d:56:25:79:b1", baked=False)
+            expect_mac="b4:2d:56:00:00:03", baked=False)
 
     def test_a_literal_password_on_the_command_line_reaches_the_rung(self):
         """#1148: `flash --request-image --password X` with a literal Y in the
@@ -2062,10 +2062,10 @@ class TestHardenRung(TestCase):
                 ok=False, reached=True, left_blank=False, not_the_specimen=True,
                 reason="... specimen mismatch ...")
             self.assertFalse(fd._harden_root_password_post_flash(
-                "1.2.3.4", "", "m", expect_mac="b4:2d:56:25:79:b1"))
+                "1.2.3.4", "", "m", expect_mac="b4:2d:56:00:00:03"))
             audit.assert_called_once_with("1.2.3.4", None, None, model_id="m", source="flash",
                                           log_fn=fd.log, runner=fd.run_ssh,
-                                          expect_mac="b4:2d:56:25:79:b1", delivered=False)
+                                          expect_mac="b4:2d:56:00:00:03", delivered=False)
 
     def test_points_at_adopt_when_the_unit_stayed_blank(self):
         """A stock image comes up with no key: the rung cannot get in, and

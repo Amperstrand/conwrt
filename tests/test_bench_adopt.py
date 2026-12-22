@@ -14,7 +14,7 @@ import pytest
 
 import bench_adopt as ba
 
-PLACE = ba.Place("ap-lan4", "b4:2d:56:25:79:b1", "192.168.104.51")
+PLACE = ba.Place("ap-lan4", "b4:2d:56:00:00:03", "192.168.104.51")
 
 # A valid receipt for PLACE — stage_reset must see one of these (fail-closed).
 RECEIPT = ba.EnvelopeReceipt(
@@ -26,7 +26,7 @@ RECEIPT = ba.EnvelopeReceipt(
 PREFLIGHT_OK = """extreme-networks,ws-ap3915i
 DISTRIB_RELEASE='24.10.2'
  20:46:34 up 4 min,  load average: 0.00, 0.07, 0.04
-    inet6 fe80::b62d:56ff:fe25:79b1/64 scope global br-lan"""
+    inet6 fe80::b62d:56ff:fe00:0003/64 scope global br-lan"""
 
 RESET_FACTORY = """ 20:46:34 up 2 min,  load average: 0.00, 0.07, 0.04
 ls: /etc/dropbear/authorized_keys: No such file or directory
@@ -50,15 +50,17 @@ VERIFY_OK = """SSH-OK-NEW-IP
 static
     inet 192.168.104.51/24 brd 192.168.104.255 scope global br-lan
 DISTRIB_RELEASE='24.10.2'
-192.168.104.51 dev switch.1004 lladdr b4:2d:56:25:79:b1 ref 1 used 0/0/0 probes 1 REACHABLE"""
+192.168.104.51 dev switch.1004 lladdr b4:2d:56:00:00:03 ref 1 used 0/0/0 probes 1 REACHABLE"""
 
 
 class TestEui64GroundTruth:
     @pytest.mark.parametrize("mac,expected", [
-        ("b4:2d:56:25:79:b1", "fe80::b62d:56ff:fe25:79b1"),  # observed switch.1004
-        ("b4:2d:56:25:47:a2", "fe80::b62d:56ff:fe25:47a2"),  # observed switch.1003
+        # Placeholder tails on the AP3915i OUI, one per bay; the expected
+        # column is the address as `ip addr` prints it (leading zeros gone).
+        ("b4:2d:56:00:00:03", "fe80::b62d:56ff:fe00:3"),     # observed switch.1004
+        ("b4:2d:56:00:00:01", "fe80::b62d:56ff:fe00:1"),     # observed switch.1003
         ("dc:b8:08:6c:ea:7f", "fe80::deb8:8ff:fe6c:ea7f"),   # observed switch.1002
-        ("b4:2d:56:24:ad:97", "fe80::b62d:56ff:fe24:ad97"),  # observed switch.1005
+        ("b4:2d:56:00:00:04", "fe80::b62d:56ff:fe00:4"),     # observed switch.1005
     ])
     def test_live_observed_pairs(self, mac: str, expected: str) -> None:
         assert ba.eui64_linklocal(mac) == expected
@@ -77,7 +79,7 @@ class TestPlaceDerivation:
         assert ba.Place("ap-lan7", "m", "i").vlan == 1007
 
     def test_linklocal_property(self) -> None:
-        assert PLACE.linklocal == "fe80::b62d:56ff:fe25:79b1"
+        assert PLACE.linklocal == "fe80::b62d:56ff:fe00:3"
 
 
 SWITCH_KEY = ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJb4PBnGmVcWqX0OZ8pT"
@@ -259,7 +261,7 @@ class TestResetPostconditions:
         ba.stage_reset(_runner(canned, tmp_path), envelope=RECEIPT)
 
     def test_reset_refused_for_tftp_dependent_unit(self, tmp_path: Path) -> None:
-        lan5 = ba.Place("ap-lan5", "b4:2d:56:24:ad:97", "192.168.105.51",
+        lan5 = ba.Place("ap-lan5", "b4:2d:56:00:00:04", "192.168.105.51",
                         reset_allowed=False)
         with pytest.raises(ba.AdoptError, match="refused"):
             ba.stage_reset(_runner("", tmp_path, place=lan5))
@@ -682,7 +684,7 @@ class TestRecorderScript:
             "the 'armed' line proves the loop is executing, not just forked"
 
     def test_log_path_is_per_place(self) -> None:
-        other = ba.Place("ap-lan5", "b4:2d:56:24:ad:97", "192.168.105.51")
+        other = ba.Place("ap-lan5", "b4:2d:56:00:00:04", "192.168.105.51")
         assert ba.recorder_log_path(PLACE) == "/tmp/bench-aliveness-ap-lan4.log"
         assert ba.recorder_log_path(other) == "/tmp/bench-aliveness-ap-lan5.log"
 
@@ -702,7 +704,7 @@ class TestRecorderLoopUnderBinSh:
 
     @pytest.mark.parametrize("probe_out,expected", [
         ("REC-ALIVE", "up"),
-        ("dbclient: Connection to root@fe80::b62d:56ff:fe25:79b1%switch.1004:22 "
+        ("dbclient: Connection to root@fe80::b62d:56ff:fe00:0003%switch.1004:22 "
          "exited: Remote closed the connection", "auth-dead"),
         ("dbclient: Authentications that can continue: publickey,password",
          "auth-dead"),

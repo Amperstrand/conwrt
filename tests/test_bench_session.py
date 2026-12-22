@@ -29,8 +29,8 @@ from config import load_config
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEST_SWITCH = "192.0.2.10"          # TEST-NET-1: never a real bench address
 TEST_COORD = "192.0.2.221:20408"
-PLACE = ba.Place("ap-lan4", "b4:2d:56:25:79:b1", "192.0.2.51")
-NO_IP_PLACE = ba.Place("ap-lan5", "b4:2d:56:24:ad:97", "")
+PLACE = ba.Place("ap-lan4", "b4:2d:56:00:00:03", "192.0.2.51")
+NO_IP_PLACE = ba.Place("ap-lan5", "b4:2d:56:00:00:04", "")
 
 
 @pytest.fixture(autouse=True)
@@ -231,7 +231,7 @@ class TestDirectSshTarget:
 
     def test_no_ip_falls_back_to_scoped_link_local(self) -> None:
         t = bs.DirectBench().ssh_target(NO_IP_PLACE)
-        assert t.host == "fe80::b62d:56ff:fe24:ad97"
+        assert t.host == "fe80::b62d:56ff:fe00:4"
         assert t.zone == "switch.1005" and t.jump == TEST_SWITCH
 
     def test_bare_name_needs_place_record(self) -> None:

@@ -18,7 +18,7 @@ Generalizes the 2026-09-22 lan7/lan8 recovery into a repeatable methodology:
                              dbclient commands for the operator.
 
 Usage:
-    python3 scripts/bench_discover.py plan --mac b4:2d:56:25:47:a2 \
+    python3 scripts/bench_discover.py plan --mac b4:2d:56:00:00:01 \
         --iface switch.1007 --probe-host my-switch --control-ip 192.168.13.1
 
     python3 scripts/bench_discover.py run   --mac ... --probe-host my-switch \

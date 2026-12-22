@@ -46,7 +46,7 @@ REGISTRY_FIXTURE = {
     "places": [
         {"name": "ap-lan2", "mac": "dc:b8:08:6c:ea:7f", "dut_ip": "192.0.2.51",
          "reset_allowed": True, "serial_console": "via ap-lan4 bridge", "password": "SECRETPW"},
-        {"name": "ap-lan3", "mac": "b4:2d:56:25:47:a2", "dut_ip": "192.0.2.52",
+        {"name": "ap-lan3", "mac": "b4:2d:56:00:00:01", "dut_ip": "192.0.2.52",
          "reset_allowed": True},
     ]
 }

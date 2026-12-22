@@ -15,7 +15,7 @@ from conwrt import adopt as A  # noqa: E402
 from conwrt import v6door as V  # noqa: E402
 
 PLAN = A.AdoptPlan(
-    mac="b4:2d:56:25:79:b1",
+    mac="b4:2d:56:00:00:03",
     mgmt_ip="192.168.104.51/24",
     hostname="ap-lan4",
     ssh_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIConwrtKEY root@switch",
@@ -110,7 +110,7 @@ class FakeKeyRunner:
 class TestEui64:
     def test_known_vectors(self) -> None:
         assert V.derive_linklocal("00:11:22:33:44:55") == "fe80::211:22ff:fe33:4455"
-        assert V.derive_linklocal("B4:2D:56:25:79:B1") == "fe80::b62d:56ff:fe25:79b1"
+        assert V.derive_linklocal("B4:2D:56:00:00:03") == "fe80::b62d:56ff:fe00:3"
 
     def test_rejects_garbage(self) -> None:
         with pytest.raises(ValueError):

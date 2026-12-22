@@ -56,7 +56,7 @@ class TestEui64:
     @pytest.mark.parametrize("mac,ll", [
         ("00:11:22:33:44:55", "fe80::0211:22ff:fe33:4455"),
         ("52:54:00:12:34:56", "fe80::5054:00ff:fe12:3456"),
-        ("b4:2d:56:25:47:a2", "fe80::b62d:56ff:fe25:47a2")  # U/L bit already set,
+        ("b4:2d:56:00:00:01", "fe80::b62d:56ff:fe00:0001")  # U/L bit already set,
     ])
     def test_vectors(self, mac, ll):
         assert overnight.eui64(mac) == ll
@@ -65,7 +65,7 @@ class TestEui64:
 class TestClassifyHardware:
     def test_network_dead_when_v6_ping_fails(self, monkeypatch):
         _patch_seams(monkeypatch, switch=lambda cmd: (0, "V6-FAIL"))
-        r = overnight.classify_hardware("192.168.104.51", "b4:2d:56:25:47:a2", 1004)
+        r = overnight.classify_hardware("192.168.104.51", "b4:2d:56:00:00:01", 1004)
         assert r["outcome"] == "network-dead"
 
     def test_managed_with_all_files(self, monkeypatch):
@@ -74,7 +74,7 @@ class TestClassifyHardware:
                 return (0, "AUTH-OK\nup 1 min")
             return (0, "OK:/etc/shadow\nOK:/etc/config/network\nOK:/etc/dropbear/authorized_keys")
         _patch_seams(monkeypatch, switch=lambda cmd: (0, "V6-OK"), dut=dut)
-        r = overnight.classify_hardware("192.168.104.51", "b4:2d:56:25:47:a2", 1004)
+        r = overnight.classify_hardware("192.168.104.51", "b4:2d:56:00:00:01", 1004)
         assert r["outcome"] == "managed" and r["auth"] == "key"
         assert r.get("missing_files") == []
 
@@ -84,7 +84,7 @@ class TestClassifyHardware:
                 return (0, "AUTH-OK\nup 1 min")
             return (0, "OK:/etc/shadow\nMISS:/etc/dropbear/authorized_keys")
         _patch_seams(monkeypatch, switch=lambda cmd: (0, "V6-OK"), dut=dut)
-        r = overnight.classify_hardware("192.168.104.51", "b4:2d:56:25:47:a2", 1004)
+        r = overnight.classify_hardware("192.168.104.51", "b4:2d:56:00:00:01", 1004)
         assert r["outcome"] == "partial"
         assert "/etc/dropbear/authorized_keys" in r["missing_files"]
 
@@ -93,7 +93,7 @@ class TestClassifyHardware:
                      switch=lambda cmd: (0, "V6-OK" if "ping6" in cmd else ""),
                      dut=lambda cmd: (0, ""),
                      v6=lambda cmd: (0, "FACTORY-OK"))
-        r = overnight.classify_hardware("192.168.104.51", "b4:2d:56:25:47:a2", 1004)
+        r = overnight.classify_hardware("192.168.104.51", "b4:2d:56:00:00:01", 1004)
         assert r["outcome"] == "factory" and r["auth"] == "empty-password"
 
     def test_auth_dead_when_banner_only(self, monkeypatch):
@@ -101,7 +101,7 @@ class TestClassifyHardware:
                      switch=lambda cmd: (0, "SSH-2.0-dropbear2020.81") if "nc " in cmd else (0, "V6-OK" if "ping6" in cmd else ""),
                      dut=lambda cmd: (0, ""),
                      v6=lambda cmd: (0, ""))
-        r = overnight.classify_hardware("192.168.104.51", "b4:2d:56:25:47:a2", 1004)
+        r = overnight.classify_hardware("192.168.104.51", "b4:2d:56:00:00:01", 1004)
         assert r["outcome"] == "auth-dead"
         assert "banner present" in r["detail"]
 
@@ -110,7 +110,7 @@ class TestClassifyHardware:
                      switch=lambda cmd: (0, "V6-OK" if "ping6" in cmd else ""),
                      dut=lambda cmd: (0, ""),
                      v6=lambda cmd: (0, ""))
-        r = overnight.classify_hardware("192.168.104.51", "b4:2d:56:25:47:a2", 1004)
+        r = overnight.classify_hardware("192.168.104.51", "b4:2d:56:00:00:01", 1004)
         assert r["outcome"] == "no-dropbear"
 
 
@@ -129,7 +129,7 @@ class TestTrackHardware:
         monkeypatch.setattr(overnight, "dut_ssh",
                             lambda ip, cmd, timeout=30: (0, "FB-RC=0"))
         monkeypatch.setattr(overnight.time, "sleep", lambda s: None)
-        overnight.track_hardware(1, "192.168.104.51", "b4:2d:56:25:47:a2", 1004)
+        overnight.track_hardware(1, "192.168.104.51", "b4:2d:56:00:00:01", 1004)
         cycle_rows = [r for r in rows if r.get("track") == "hardware"]
         assert cycle_rows and cycle_rows[-1]["outcome"] == "PASS"
         assert rows[-1]["track"] == "hardware-summary"  # summary trails the cycles
@@ -146,7 +146,7 @@ class TestTrackHardware:
         monkeypatch.setattr(overnight, "dut_ssh",
                             lambda ip, cmd, timeout=30: (0, "FB-RC=0"))
         monkeypatch.setattr(overnight.time, "sleep", lambda s: None)
-        overnight.track_hardware(5, "192.168.104.51", "b4:2d:56:25:47:a2", 1004)
+        overnight.track_hardware(5, "192.168.104.51", "b4:2d:56:00:00:01", 1004)
         # THE ROULETTE stops the campaign — not 5 cycles
         assert len(cycles_ran) == 1
         cycle_rows = [r for r in rows if r.get("track") == "hardware"]
@@ -158,7 +158,7 @@ class TestTrackHardware:
         monkeypatch.setattr(overnight, "dut_v6_shell", lambda m, v, cmd, timeout=30: (1, "no route"))
         monkeypatch.setattr(overnight, "classify_hardware", lambda *a: pytest.fail("must not classify"))
         monkeypatch.setattr(overnight.time, "sleep", lambda s: None)
-        overnight.track_hardware(2, "192.168.104.51", "b4:2d:56:25:47:a2", 1004)
+        overnight.track_hardware(2, "192.168.104.51", "b4:2d:56:00:00:01", 1004)
         outcomes = [r.get("outcome") for r in rows if r.get("track") == "hardware"]
         assert outcomes.count("firstboot-unreachable") == 2
 
@@ -168,7 +168,7 @@ class TestTrackHardware:
         monkeypatch.setattr(overnight, "dut_ssh",
                             lambda ip, cmd, timeout=30: (0, "FB-RC=0"))
         monkeypatch.setattr(overnight.time, "sleep", lambda s: None)
-        overnight.track_hardware(1, "192.168.104.51", "b4:2d:56:25:47:a2", 1004)
+        overnight.track_hardware(1, "192.168.104.51", "b4:2d:56:00:00:01", 1004)
         cycle_rows = [r for r in rows if r.get("track") == "hardware"]
         assert cycle_rows[-1]["outcome"].startswith("PASS")
 
@@ -193,7 +193,7 @@ class TestMain:
     def test_hardware_track_runs_with_env_args(self, monkeypatch, rows, capsys):
         monkeypatch.setattr("sys.argv", ["overnight.py", "--cycles", "1"])
         monkeypatch.setenv("CONWRT_DUT_IP", "192.168.104.51")
-        monkeypatch.setenv("CONWRT_DUT_MAC", "b4:2d:56:25:47:a2")
+        monkeypatch.setenv("CONWRT_DUT_MAC", "b4:2d:56:00:00:01")
         monkeypatch.setenv("CONWRT_DUT_VLAN", "1004")
         monkeypatch.setattr(overnight, "track_hardware",
                             lambda cycles, ip, mac, vlan: rows.append({"cycles": cycles}))

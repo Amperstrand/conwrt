@@ -42,7 +42,7 @@ def fake_switch_ssh(monkeypatch: pytest.MonkeyPatch, switch_has_key: bool):
 class TestAdoptUnitSwitchKey:
     def test_healthy_flow_embeds_switch_key(self, monkeypatch) -> None:
         calls = fake_switch_ssh(monkeypatch, switch_has_key=True)
-        assert overnight.adopt_unit("192.168.104.51", "b4:2d:56:25:79:b1", 1004)
+        assert overnight.adopt_unit("192.168.104.51", "b4:2d:56:00:00:03", 1004)
         assert calls[0] == "cat /root/.ssh/id_ed25519.pub", \
             "the switch's pubkey must be fetched switch-side first"
         keys_cmd = next(c for c in calls if "KEYS-OK" in c)
@@ -53,7 +53,7 @@ class TestAdoptUnitSwitchKey:
 
     def test_missing_switch_key_refuses_adoption(self, monkeypatch, capsys) -> None:
         calls = fake_switch_ssh(monkeypatch, switch_has_key=False)
-        assert overnight.adopt_unit("192.168.104.51", "b4:2d:56:25:79:b1", 1004) is False
+        assert overnight.adopt_unit("192.168.104.51", "b4:2d:56:00:00:03", 1004) is False
         assert "refusing to adopt" in capsys.readouterr().out
         assert not any("KEYS-OK" in c for c in calls), \
             "must not push anything to the DUT without the switch key"
@@ -61,7 +61,7 @@ class TestAdoptUnitSwitchKey:
     def test_payload_installs_key_exactly_once_on_factory_stub(
             self, monkeypatch, tmp_path) -> None:
         calls = fake_switch_ssh(monkeypatch, switch_has_key=True)
-        overnight.adopt_unit("192.168.104.51", "b4:2d:56:25:79:b1", 1004)
+        overnight.adopt_unit("192.168.104.51", "b4:2d:56:00:00:03", 1004)
         keys_cmd = next(c for c in calls if "KEYS-OK" in c)
         # remote command = from 'mkdir' to the KEYS-OK echo (marker-extract:
         # the line carries several quotes — DROPBEAR_PASSWORD='', the remote
@@ -92,7 +92,7 @@ class TestAdoptReadbackGate:
             return real(cmd, timeout)
 
         monkeypatch.setattr(overnight, "switch_ssh", lying_ssh)
-        assert overnight.adopt_unit("192.168.104.51", "b4:2d:56:25:79:c1", 1004) is False
+        assert overnight.adopt_unit("192.168.104.51", "b4:2d:56:00:00:05", 1004) is False
         assert "readback mismatch" in capsys.readouterr().out
         committed = [c for c in calls if "uci commit network" in c and "echo" not in c]
         assert not any("ADOPT-OK" in c for c in calls if "uci commit" in c), \

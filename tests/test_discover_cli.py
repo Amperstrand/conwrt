@@ -17,7 +17,7 @@ from bench_discover import DiscoverContext, build_ladder  # noqa: E402
 from conwrt import discover as discover_mod  # noqa: E402
 
 CTX = DiscoverContext(
-    mac="b4:2d:56:25:47:a2", iface="switch.1007",
+    mac="b4:2d:56:00:00:01", iface="switch.1007",
     probe_host="bench-switch", control_ip="192.168.13.1",
 )
 
@@ -47,12 +47,12 @@ class TestLadderInvariantsThroughThePromotion:
 
     def test_wrapper_plan_runs_offline(self, capsys):
         rc = discover_mod.main(
-            ["plan", "--mac", "b4:2d:56:25:47:a2", "--iface", "switch.1007",
+            ["plan", "--mac", "b4:2d:56:00:00:01", "--iface", "switch.1007",
              "--control-ip", "192.168.13.1"])
         out = capsys.readouterr().out
         assert rc == 0
         assert "0-control" in out
-        assert "fe80::b62d:56ff:fe25:47a2" in out
+        assert "fe80::b62d:56ff:fe00:0001" in out
 
     def test_cli_dispatch_end_to_end(self):
         proc = subprocess.run(
@@ -70,6 +70,6 @@ class TestLadderInvariantsThroughThePromotion:
     def test_run_requires_probe_host(self, capsys):
         with pytest.raises(SystemExit):
             discover_mod.main(
-                ["run", "--mac", "b4:2d:56:25:47:a2", "--iface", "switch.1007",
+                ["run", "--mac", "b4:2d:56:00:00:01", "--iface", "switch.1007",
                  "--control-ip", "192.168.13.1", "--probe-host", "",
                  "--json", ""])
