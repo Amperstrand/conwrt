@@ -102,6 +102,19 @@ fn inner(a: ZycastArgs) -> Result<ExitCode, String> {
              payload, re-run with --allow-raw."
         ));
     }
+    // #1317: the flat path is the research path. It runs its own payload
+    // gates (magic, pacing, flash-mutex, optional model attest) and NONE of
+    // the profile framework's gates — a profile is what knows generation,
+    // geometry, receiver and signature. Say so at the point of use, loudest
+    // where --allow-raw carried the image past the only format check this
+    // path has (under a profile --allow-raw is a warning on ONE gate; here
+    // it was the whole check).
+    if a.allow_raw {
+        println!("research path: --allow-raw carried this image past the payload magic");
+        println!("gate — the flat sender runs NO profile gates (generation, model id,");
+        println!("size, receiver, signature). Probe undocumented receivers only, on an");
+        println!("isolated segment, with an image you can afford to lose.");
+    }
     enforce_flash_mutex()?;
     if a.delay_ms < 10 {
         return Err("pacing clamp (2026-11-10 lesson): <10ms (477pps class) never accepted — bootloader poll-loop drops chunks. Use the proven 10ms.".into());
@@ -131,8 +144,14 @@ fn inner(a: ZycastArgs) -> Result<ExitCode, String> {
         }
     }
     if a.validate {
+        // #1317: enumerate what ran and name what did not — "all gates"
+        // must never read as the profile framework's gate set. The phrase
+        // "all gates passed" itself is load-bearing: esim_preflight greps
+        // it, so it stays verbatim.
         println!(
-            "validate: all gates passed (magic, model{} , pacing, flash-mutex) — \
+            "validate: all gates passed (magic, model{} , pacing, flash-mutex — \
+             the flat research path's payload gates ONLY; no profile gates ran: \
+             use `conwrt zycast validate --profile <model>` for those) — \
              nothing sent; {} bytes ready as {ty}",
             if a.expect_model.is_some() {
                 ", attested"
@@ -153,6 +172,8 @@ fn inner(a: ZycastArgs) -> Result<ExitCode, String> {
     );
     println!("iface: {}, dst: {group}:{}", a.interface, a.port);
     println!("loops: {}, est send time: {est:?}", a.loops);
+    // #1317: the send log must say which gate set protected this send.
+    println!("flat research path: no profile gates ran (magic/pacing/mutex only)");
     let cfg = SendConfig {
         group,
         port: a.port,

@@ -257,6 +257,28 @@ pre-built, sha-pinned alternative for repeat provisioners.
 
 **Recommendation**: Use the Go binary. It is the only implementation tested on real hardware, includes PoE control and boot detection, and produces a single static binary that runs on any OpenWrt switch. The Rust port is the protocol library + parity reference (the `conwrt zycast` CLI subcommand over `conwrt-protocols::zycast` — the no_std encoder — plus the `conwrt-zycast` sender crate; #447/#498 merged 2026-10-24) — byte-identical on the wire to Go (verified 2026-10-22 via loopback capture and qemu-mipsel), with the packet encoder `no_std` so an MCU sender can reuse it. Its mipsel artifact must be built on the soft-float musl lane: a `build-std` gnu build links hard-float glibc and dies with `Illegal instruction` on the FPU-less MT7621 (1004Kc) despite running under qemu (qemu emulates the FPU). The correct lane is the digest-pinned `openwrt/sdk:ramips-mt7621-<release>` image with the feed's rust (toolchain-lane writeup, 2026-10-22).
 
+### The two Rust CLI paths: flat (research) vs profile (operations)
+
+`conwrt zycast` has two send surfaces, and they promise the same flag
+(`--allow-raw`) while enforcing different things (#1317):
+
+- **The profile framework** — `conwrt zycast send --profile <model> <image>`
+  and `conwrt zycast validate --profile <model> <image>`: runs the full gate
+  set (profile grade, image generation/header, model id, size, receiver,
+  signature, erase flags) from the profile's recorded evidence. This is the
+  operations path — the one recipes and flashing runbooks use.
+- **The flat path** — `conwrt zycast -i <iface> <image> [--validate]`: the
+  research sender that predates profiles (NR7101 bring-up era). It runs its
+  own payload gates — magic, pacing, flash-mutex, optional
+  `--expect-model` attest — and NONE of the profile gates: no profile means
+  nothing knows the generation, geometry, receiver or signature. `--allow-raw`
+  here bypasses the **only** format check this path has (under a profile it
+  is a warning on ONE gate), so the CLI prints the research notice at the
+  point of use and the validate summary names its own gate set and the
+  omission. Use it to probe undocumented receivers, on an isolated segment,
+  with an image you can afford to lose; use the framework for everything
+  else.
+
 ## 3. Compiling the Go Binary
 
 ```bash
