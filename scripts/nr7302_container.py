@@ -229,7 +229,12 @@ def cross_check_rust(bin_: Path, path: Path, stored: bool, expect: dict[str, obj
     for name, (status, text) in gates.items():
         if name != "profile":
             print(f"        [{status}] {name:<13} {text}")
-    assert "OK: all gates passed" in all_out, "safety gates"
+    # #1314: the honest summary line — "all gates passed" when nothing
+    # warned, "no gate failed (N warnings: ...)" when gates warned (the
+    # built container's image-header gate is a documented WARN).
+    assert (
+        "OK: all gates passed" in all_out or "OK: no gate failed" in all_out
+    ), "safety gates"
     status, text = gates["image-header"]
     assert "ZIP-FOTA container" in text, text
     if stored:

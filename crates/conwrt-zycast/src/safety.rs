@@ -84,6 +84,12 @@ impl GateStatus {
     pub fn is_fail(&self) -> bool {
         matches!(self, Self::Fail(_))
     }
+
+    /// Whether the gate passed with a warning the operator should read
+    /// (the send is allowed, the note is not a pass).
+    pub fn is_warn(&self) -> bool {
+        matches!(self, Self::Warn(_))
+    }
 }
 
 /// The named result of one gate.
