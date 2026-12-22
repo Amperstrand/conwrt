@@ -201,6 +201,60 @@ fn print_gates(gates: &[conwrt_zycast::safety::Gate]) {
     }
 }
 
+/// The confirmation lines for a Userspace-class receiver (a daemon in the
+/// stock firmware). `dual`: whether the profile records that the receiver
+/// writes both firmware partitions (#1319 — the backups line follows the
+/// profile, not a hardcoded "both").
+fn userspace_confirmation(dual: bool) -> Vec<String> {
+    let partitions = if dual {
+        "both firmware partitions"
+    } else {
+        "the firmware partition"
+    };
+    vec![
+        "acknowledgement or rollback. The receiver is a daemon in the stock".into(),
+        "firmware and listens once per boot: power-cycle the unit NOW, while".into(),
+        "this sender streams. After an accepted transfer it takes nothing".into(),
+        "more until the next power cycle. Keep a backup of the partition".into(),
+        format!("it writes ({partitions}) and the vendor image as the rollback artifact."),
+    ]
+}
+
+/// The confirmation lines for a bootloader-class receiver, or a profile that
+/// records no receiver at all (every such profile today). #1319: the
+/// partitions line follows `writes_both_partitions`, and the 10-minute write
+/// window is attributed to its only source — the NR7101's bench incidents
+/// (docs/zycast.md §1b) — because no profile records a write window of its
+/// own. The number is a floor to follow, not a measurement for the model
+/// being flashed.
+fn bootloader_confirmation(dual: bool) -> Vec<String> {
+    let partitions = if dual {
+        "both firmware partitions"
+    } else {
+        "the firmware partition"
+    };
+    vec![
+        format!("acknowledgement or rollback. Keep backups of {partitions} and"),
+        "keep the vendor image for this model as the rollback artifact.".into(),
+        "Reboot or power the device on while this sender streams; do not".into(),
+        "power-cycle it again until the stream has ended and the write".into(),
+        "window (10 more minutes) is over. The 10 minutes is the NR7101's".into(),
+        "measured window (docs/zycast.md §1b), followed as a floor: no".into(),
+        "profile records a write window of its own.".into(),
+    ]
+}
+
+/// The line printed after a completed send. #1319: the window is attributed
+/// to the NR7101 (docs/zycast.md §1b) and marked as a floor — no profile
+/// records its own write window — and the writer is "the receiver", not
+/// "the bootloader": thirteen of the fifteen profiles have no receiver
+/// record at all, and two of those name a userspace daemon.
+const STREAM_ENDED_LINE: &str = "Stream ended. Do NOT power-cycle the device for the next \
+     10 minutes (the NR7101's measured window, docs/zycast.md §1b — a floor: \
+     no profile records its own write window): the receiver can keep writing \
+     for minutes after it has the image, and a power cut inside that window \
+     wedges the unit. One boot cycle after that engages the new image.";
+
 fn print_plan_summary(plan: &conwrt_zycast::zycast::SendPlan) {
     println!();
     println!("Send plan:");
@@ -513,19 +567,23 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
-                if plan.profile.receiver_class() == conwrt_zycast::profile::ReceiverClass::Userspace
+                // #1319: the confirmation says what the PROFILE records.
+                // "both firmware partitions" only where writes_both_partitions
+                // is true, and the 10-minute window is attributed to its only
+                // source (the NR7101's bench incidents, docs/zycast.md §1b) —
+                // no profile records a write window of its own, so the number
+                // is a floor everywhere it is printed, never a measurement
+                // for the model being flashed.
+                let dual = plan.profile.zycast.writes_both_partitions;
+                let lines = if plan.profile.receiver_class()
+                    == conwrt_zycast::profile::ReceiverClass::Userspace
                 {
-                    println!("acknowledgement or rollback. The receiver is a daemon in the stock");
-                    println!("firmware and listens once per boot: power-cycle the unit NOW, while");
-                    println!("this sender streams. After an accepted transfer it takes nothing");
-                    println!("more until the next power cycle. Keep a backup of both firmware");
-                    println!("partitions and the vendor image as the rollback artifact.");
+                    userspace_confirmation(dual)
                 } else {
-                    println!("acknowledgement or rollback. Keep backups of both firmware");
-                    println!("partitions, and keep the vendor image for this model as the");
-                    println!("rollback artifact. Reboot or power the device on while this");
-                    println!("sender streams; do not power-cycle it again until the");
-                    println!("stream has ended and the write window (10 more minutes) is over.");
+                    bootloader_confirmation(dual)
+                };
+                for l in &lines {
+                    println!("{}", l);
                 }
                 if !confirm("Ready to flash? This cannot be undone.") {
                     return Err("aborted by user".into());
@@ -578,12 +636,7 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
                     String::new()
                 }
             );
-            println!(
-                "Stream ended. Do NOT power-cycle the device for the next 10 minutes: \
-                 the bootloader writes the kernel for minutes after it has received \
-                 the image, and a power cut inside that window wedges the unit. \
-                 One boot cycle after that engages the new image."
-            );
+            println!("{}", STREAM_ENDED_LINE);
             Ok(())
         }
 
@@ -654,5 +707,63 @@ pub fn run(cmd: ZycastCommand) -> Result<(), String> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod confirmation_tests {
+    use super::*;
+
+    fn joined(dual: bool) -> (String, String) {
+        (
+            bootloader_confirmation(dual).join("\n"),
+            userspace_confirmation(dual).join("\n"),
+        )
+    }
+
+    #[test]
+    fn the_confirmations_name_the_partitions_the_profile_records() {
+        // #1319: "both firmware partitions" only where the profile says the
+        // receiver writes both (five profiles record false, the NR7302 and
+        // the LTE3316-M604 among them — they were told to back up both).
+        let (boot_dual, user_dual) = joined(true);
+        assert!(boot_dual.contains("both firmware partitions"));
+        assert!(user_dual.contains("both firmware partitions"));
+        let (boot_one, user_one) = joined(false);
+        assert!(
+            boot_one.contains("the firmware partition")
+                && !boot_one.contains("both firmware partitions"),
+            "{boot_one}"
+        );
+        assert!(
+            user_one.contains("the firmware partition")
+                && !user_one.contains("both firmware partitions"),
+            "{user_one}"
+        );
+    }
+
+    #[test]
+    fn the_bootloader_confirmation_attributes_the_write_window() {
+        // The 10 minutes is the NR7101's bench measurement, from
+        // docs/zycast.md §1b — printed for every profile without a receiver
+        // record, so it must say whose number it is and that it is a floor.
+        let (boot, _) = joined(false);
+        assert!(boot.contains("10 more minutes"), "{boot}");
+        assert!(boot.contains("NR7101"), "{boot}");
+        assert!(boot.contains("docs/zycast.md §1b"), "{boot}");
+        assert!(boot.contains("floor"), "{boot}");
+    }
+
+    #[test]
+    fn the_stream_ended_line_attributes_the_write_window() {
+        assert!(STREAM_ENDED_LINE.contains("10 minutes"));
+        assert!(STREAM_ENDED_LINE.contains("NR7101"));
+        assert!(STREAM_ENDED_LINE.contains("docs/zycast.md §1b"));
+        assert!(STREAM_ENDED_LINE.contains("floor"));
+        // Not "the bootloader writes the kernel": thirteen of the fifteen
+        // profiles record no receiver, and two of the recorded ones are
+        // userspace daemons — the writer is whoever the profile names.
+        assert!(!STREAM_ENDED_LINE.contains("the bootloader writes"));
+        assert!(STREAM_ENDED_LINE.contains("One boot cycle"));
     }
 }

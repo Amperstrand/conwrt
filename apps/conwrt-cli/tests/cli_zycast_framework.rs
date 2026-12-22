@@ -1233,3 +1233,126 @@ fn a_warn_gate_summarizes_as_no_gate_failed_not_all_passed() {
         text
     );
 }
+
+#[test]
+fn the_send_confirmation_says_what_the_profile_records() {
+    // #1319: the confirmation must name the partitions the PROFILE records
+    // ("both firmware partitions" only where writes_both_partitions is
+    // true) and attribute the 10-minute write window to the NR7101
+    // (docs/zycast.md §1b) instead of presenting one model's measurement
+    // as every model's. The send aborts at the prompt (stdin is EOF), so
+    // the text is captured with no socket ever opened.
+    let dir = tmpdir("send-confirm");
+    let payload = dir.join("payload.bin");
+    std::fs::write(&payload, vec![0x33u8; 1024]).unwrap();
+
+    // NR7101 records writes_both_partitions = true.
+    let image = dir.join("nr7101.bin");
+    assert!(
+        conwrt()
+            .args([
+                "zytrx",
+                "build",
+                "--profile",
+                "nr7101",
+                "--sw-version",
+                "c",
+                payload.to_str().unwrap(),
+                "--output",
+                image.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let out = conwrt()
+        .args([
+            "zycast",
+            "send",
+            "--profile",
+            "nr7101",
+            "--image-type",
+            "ras",
+            image.to_str().unwrap(),
+            "--interface",
+            "192.0.2.1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "the abort must exit non-zero");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("aborted by user"),
+        "the send must stop at the prompt (no traffic was sent):\n{}",
+        text
+    );
+    assert!(
+        text.contains("both firmware partitions") && text.contains("NR7101"),
+        "the NR7101 confirmation names both partitions and the window's source:\n{}",
+        text
+    );
+    assert!(
+        text.contains("docs/zycast.md") && text.contains("floor"),
+        "the window must be attributed and marked a floor:\n{}",
+        text
+    );
+
+    // LTE3316-M604 records writes_both_partitions = false: the confirmation
+    // must not tell the operator to back up both partitions.
+    let image = dir.join("lte3316.bin");
+    assert!(
+        conwrt()
+            .args([
+                "zytrx",
+                "build",
+                "--profile",
+                "lte3316-m604",
+                "--sw-version",
+                "c",
+                payload.to_str().unwrap(),
+                "--output",
+                image.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let out = conwrt()
+        .args([
+            "zycast",
+            "send",
+            "--profile",
+            "lte3316-m604",
+            "--image-type",
+            "ras",
+            "--allow-unverified",
+            image.to_str().unwrap(),
+            "--interface",
+            "192.0.2.1",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("aborted by user"),
+        "the send must stop at the prompt (no traffic was sent):\n{}",
+        text
+    );
+    assert!(
+        text.contains("the firmware partition") && !text.contains("both firmware partitions"),
+        "a single-partition profile backs up one partition:\n{}",
+        text
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
