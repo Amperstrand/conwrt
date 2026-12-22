@@ -128,6 +128,9 @@ nr7101_failover_sta_leg: wwan
 nr7101_failover_sta_device: phy0-sta0
 nr7101_failover_sta_metric: 20
 nr7101_failover_sta_psk: ""
+# conwrt#1324: the unit-side path the staged key lands on. A path (not a
+# secret) — safe to interpolate into command lines.
+nr7101_failover_sta_key_file: /tmp/nr7101-sta.key
 
 # A key belongs to a SSID, not to a vif. When the SSID or encryption is about to
 # change and the unit already carries a key but no `nr7101_failover_sta_psk` was
