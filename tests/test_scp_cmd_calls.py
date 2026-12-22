@@ -168,6 +168,8 @@ SHELL_SCP_LINES = {
      "log \"RESTAGE FAILED — md5 $GOT2 after scp; manual intervention\""),
     ("scripts/mac-lifeline-guard.sh",
      "log \"scp failed — check Mac image copy at $FIT_LOCAL\""),
+    ("scripts/esim/runbook.sh",
+     "scp -O -q \"$tmp/d.tgz\" \"root@$HOST:/tmp/d.tgz\" || die \"scp failed\""),
 }
 
 
