@@ -718,12 +718,17 @@
     # match found the task shell on a host with no daemon at all (measured
     # 2026-12-21); and the verdict was read back with `'running' in stdout`,
     # which is satisfied by the string `not-running`. Match the executable NAME
-    # (pgrep -x compares comm) and count the matches, so only a real process
-    # can produce the word.
+    # (pgrep -x compares comm), and count only the loop instance: `--once` and
+    # `--status` are the same executable, and a one-shot probe alive on the
+    # unit is not a running daemon. This is the predicate of the restart task,
+    # so the verdict and the restart cannot disagree about what running means.
     daemon=not-running
-    if [ "$(pgrep -x nr7101-failover 2>/dev/null | wc -l)" -gt 0 ]; then
-      daemon=running
-    fi
+    for pid in $(pgrep -x nr7101-failover 2>/dev/null); do
+      if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q -- '--loop'; then
+        daemon=running
+        break
+      fi
+    done
     echo "daemon=$daemon"
   register: failover_state
   changed_when: false
