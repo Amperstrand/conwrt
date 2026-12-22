@@ -87,7 +87,16 @@ fn assert_pinned_cells(row: &[&str], p: &conwrt_zycast::profile::Profile, what: 
         "{what}: {} signature gate",
         p.model
     );
-    let simulator = if sim::effective_flash_geometry(p).is_some() {
+    // #1321: the simulator cell means "simulate runs to completion", not
+    // merely "the profile carries geometry": a profile with no write
+    // target for a supported image type refuses every file (EX5601-T0,
+    // WSM20), which an ✔ must not hide.
+    let simulator = if sim::effective_flash_geometry(p).is_some()
+        && p.zycast
+            .supported_types
+            .iter()
+            .any(|ty| p.zycast.write_map.get(ty).is_some_and(|t| !t.is_empty()))
+    {
         "✔"
     } else {
         "✖"
