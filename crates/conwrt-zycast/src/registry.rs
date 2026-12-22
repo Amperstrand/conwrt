@@ -97,6 +97,19 @@ pub fn all() -> Vec<&'static Profile> {
     registry().values().collect()
 }
 
+/// Resolve a model id (as the image file stores it) to the bundled profile
+/// it is registered to, matching the digits in either byte order: the four
+/// BCD digits identify the model, and a swapped order is still that model's
+/// digits (the `model-id` gate treats the other order as a mismatch, not as
+/// a different model). `None` means no bundled profile carries the id —
+/// genuinely unknown to the registry.
+pub fn by_model_id(id: u32) -> Option<&'static Profile> {
+    all().into_iter().find(|p| {
+        p.model_id()
+            .is_some_and(|n| n == id || n.swap_bytes() == id)
+    })
+}
+
 /// All embedded profiles filtered by evidence grade.
 pub fn by_grade(grade: EvidenceGrade) -> Vec<&'static Profile> {
     all()

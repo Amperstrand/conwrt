@@ -17,7 +17,7 @@
 //! | image-type        | the requested image type is not accepted by this profile   |
 //! | bootbase          | a bootloader image is requested (needs `allow_bootbase` on profile AND CLI) |
 //! | image-header      | the image is not a fully valid image of the generation the receiver takes (unless raw allowed); for the NR7302's ZIP-FOTA generation the archive only, a compressed boot image warning |
-//! | model-id          | the image's model id does not match the profile (or is unknown) |
+//! | model-id          | the image's model id does not match the profile, is unknown, or is registered to another bundled model (the last above every override) |
 //! | size              | the image does not fit the bootloader's write targets        |
 //! | erase-flags       | destructive post-transfer flags were requested              |
 //! | mutex             | another sender holds the flash mutex                        |
@@ -545,7 +545,25 @@ pub fn evaluate(
                 }
             }
             (None, Some(g)) => {
-                if ov.allow_unknown_model {
+                // #1313: `--allow-unknown-model` covers ids the registry
+                // does not know. An id the bundled registry assigns to
+                // ANOTHER model is not unknown: the registry already says
+                // which device this image is for, and the `(Some, Some)`
+                // arm above refuses the same situation with no override at
+                // all — so this refusal sits above every override too.
+                // Digits in either byte order count: a swapped order is
+                // still that model's digits.
+                if let Some(other) = crate::registry::by_model_id(g) {
+                    GateStatus::Fail(format!(
+                        "profile {} has no model id, but the image's model id \
+                         {:#010x} is registered to {} — flashing another model's \
+                         image is the classic way to brick a device. \
+                         --allow-unknown-model covers ids the registry does not \
+                         know, not ids it assigns to another model. If {} and {} \
+                         truly share this id, fix the profile data; do not send.",
+                        profile.model, g, other.model, other.model, profile.model
+                    ))
+                } else if ov.allow_unknown_model {
                     GateStatus::Warn(format!(
                         "profile has no model id; image is {:#010x} accepted via \
                          --allow-unknown-model",
@@ -778,6 +796,54 @@ mod tests {
             GateStatus::Fail(m) => assert!(m.contains("other byte order"), "{m}"),
             other => panic!("expected a failure, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn registered_foreign_id_is_refused_even_with_the_unknown_model_override() {
+        // #1313: the profile has no model id, so the operator reaches for
+        // --allow-unknown-model — but the image's id is NR7101's, and the
+        // registry says so. "Unknown model" must not override a
+        // KNOWN-model answer: the (Some, Some) arm above refuses the same
+        // situation with no override at all.
+        let p = Profile::from_json(
+            &crate::profile::tests::MINIMAL
+                .replace("\"model_id\": \"0x01020304\"", "\"model_id\": null"),
+        )
+        .unwrap();
+        assert_eq!(p.model_id(), None);
+        let ov = Overrides {
+            allow_unknown_model: true,
+            ..Default::default()
+        };
+
+        // NR7101's registered id, digit order.
+        let img = zytrx_image(0x0701_0001, "TEST-1", 4096);
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &ov);
+        let gate = g.gates.iter().find(|x| x.name == "model-id").unwrap();
+        match &gate.status {
+            GateStatus::Fail(m) => {
+                assert!(m.contains("registered to NR7101"), "{m}");
+                assert!(m.contains("brick"), "{m}");
+            }
+            other => panic!("expected a failure above the override, got {:?}", other),
+        }
+
+        // The same digits in the other byte order are still NR7101's.
+        let img = zytrx_image(0x0701_0001u32.swap_bytes(), "TEST-1", 4096);
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &ov);
+        let gate = g.gates.iter().find(|x| x.name == "model-id").unwrap();
+        assert!(gate.status.is_fail(), "{}", g);
+
+        // An id NO bundled profile owns is the override's legitimate case.
+        let img = zytrx_image(0x9988_7766, "TEST-1", 4096);
+        let g = evaluate(&p, ImageType::Ras, Some(&img), &ov);
+        let gate = g.gates.iter().find(|x| x.name == "model-id").unwrap();
+        assert!(!gate.status.is_fail(), "{}", g);
+        assert!(
+            g.ok(),
+            "an unregistered id behind the override sends: {}",
+            g
+        );
     }
 
     #[test]
@@ -1484,17 +1550,16 @@ mod tests {
         assert!(FlashMutex::acquire(45678).is_ok());
     }
 
-    // PINNED, not endorsed (#1313). The NR7302's profile carries no model
-    // id of its own, so the model-id gate has nothing to compare the boot
-    // image's id with, and `--allow-unknown-model` carries a container
-    // whose boot image names ANOTHER model as readily as one with no id.
-    // The override's text says "unknown"; here the id is known, and it is
-    // not this model's. What the override should mean is a decision — the
-    // WSM20's grade asks for it, and a CLI test pins that it carries the
-    // NR7101's image there — so the outcome is pinned, not changed. When
-    // #1313 is resolved, this is the test to flip.
+    // RESOLVED (#1313): the NR7302's profile carries no model id of its
+    // own, so the model-id gate has nothing to compare the boot image's id
+    // with — but the registry has: an id the bundled registry assigns to
+    // ANOTHER model is not "unknown", and `--allow-unknown-model` no longer
+    // carries it. The refusal sits above every override, exactly as the
+    // (Some, Some) arm refuses a foreign id with no override at all; the
+    // digits count in either byte order. Ids no bundled profile owns stay
+    // the override's legitimate case.
     #[test]
-    fn an_override_carries_a_container_whose_boot_image_names_another_model() {
+    fn an_override_does_not_carry_a_container_whose_boot_image_names_another_model() {
         let p = crate::registry::get("nr7302").expect("the NR7302 profile");
         assert!(p.model_id().is_none());
         let other = crate::zip_fota::BootIdentity {
@@ -1517,10 +1582,14 @@ mod tests {
             ..Overrides::default()
         };
         let g2 = evaluate(p, ImageType::Ras, Some(&img), &ov);
-        assert!(g2.ok(), "{}", g2);
+        assert!(
+            !g2.ok(),
+            "a registered foreign id is above the override: {}",
+            g2
+        );
         let m = gate(&g2, "model-id").to_string();
         assert!(
-            m.contains("0x07010001") && m.contains("--allow-unknown-model"),
+            m.contains("registered to NR7101") && m.contains("brick"),
             "{m}"
         );
     }

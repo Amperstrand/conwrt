@@ -516,8 +516,7 @@ fn unverified_profile_send_is_refused() {
     // (later steps fail loudly if the build broke)
 
     // WSM20 is unverified and carries no model id: refused without the
-    // override, allowed with it (the image carries another model's id, so
-    // --allow-unknown-model is needed as well).
+    // overrides.
     let out = conwrt()
         .args([
             "zycast",
@@ -530,6 +529,9 @@ fn unverified_profile_send_is_refused() {
         .unwrap();
     assert!(!out.status.success());
 
+    // #1313: the image's id is NR7101's — registered, not unknown. The
+    // overrides do not carry it: a known-model answer sits above
+    // --allow-unknown-model, exactly as the (Some, Some) mismatch does.
     let out = conwrt()
         .args([
             "zycast",
@@ -542,11 +544,56 @@ fn unverified_profile_send_is_refused() {
         ])
         .output()
         .unwrap();
+    assert!(!out.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        text.contains("registered to NR7101"),
+        "the refusal must name the model the registry assigns the id to:\n{}",
+        text
+    );
+
+    // An id NO bundled profile owns is the override's legitimate case:
+    // patch the id (and fix the header CRC) and the send is allowed again.
+    let unknown = dir.join("unknown-id.bin");
+    std::fs::copy(&image, &unknown).unwrap();
+    patch_model_id(&unknown, 0x9988_7766);
+    let out = conwrt()
+        .args([
+            "zycast",
+            "validate",
+            "--profile",
+            "wsm20",
+            "--allow-unverified",
+            "--allow-unknown-model",
+            unknown.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
+}
+
+/// Patch a built zytrx image's model id to an unregistered value and fix
+/// the header CRC — the #1313 fixture: an id NO bundled profile owns, which
+/// is what `--allow-unknown-model` is actually for.
+fn patch_model_id(image: &std::path::Path, new_id: u32) {
+    use conwrt_protocols::zytrx::{HEADER_LEN, OFF_CRC32_H, OFF_MODELID, crc32_register};
+    let mut data = std::fs::read(image).unwrap();
+    assert!(data.len() >= HEADER_LEN, "not a zytrx image");
+    data[OFF_MODELID..OFF_MODELID + 4].copy_from_slice(&new_id.to_be_bytes());
+    // crc32_h is the raw register over the 380 header bytes with the
+    // crc32_h field itself zeroed (the C tool computes it before assigning).
+    let mut scratch = data[..HEADER_LEN].to_vec();
+    scratch[OFF_CRC32_H..OFF_CRC32_H + 4].fill(0);
+    data[OFF_CRC32_H..OFF_CRC32_H + 4].copy_from_slice(&crc32_register(&scratch).to_be_bytes());
+    std::fs::write(image, data).unwrap();
 }
 
 #[test]
