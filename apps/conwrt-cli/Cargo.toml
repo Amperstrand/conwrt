@@ -22,6 +22,7 @@ path = "src/bin/conwrt_plan_render.rs"
 conwrt-types = { path = "../../crates/conwrt-types" }
 conwrt-core = { path = "../../crates/conwrt-core", features = ["parity-fixture"] }
 conwrt-local-std = { path = "../../providers/conwrt-local-std" }
+libc = "0.2"
 conwrt-agent-proto = { path = "../../crates/conwrt-agent-proto" }
 conwrt-image = { path = "../../crates/conwrt-image" }
 conwrt-serial = { path = "../../crates/conwrt-serial" }
