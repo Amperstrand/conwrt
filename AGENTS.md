@@ -1011,8 +1011,11 @@ merely discourage them:
    `scripts/dev-session.sh` appends `{session, worktree, ports, areas}` to
    the gitignored `data/active-sessions.jsonl` ledger; change a lane's row
    with `scripts/dev-session.sh note <name> key=value`, never by hand
-   (#988). Before starting work
-   in an area, check `gh pr list` and the ledger — overlapping streams are
+   (#988). Starting a lane for an issue, pass `--issue <n>` so the claim
+   is in the row (#1346). Before starting work on an issue, run
+   `scripts/dev-session.sh claims <n>` — it reads the live ledger rows and
+   the open PRs that reference the issue in one command. Before starting
+   work in an area, check `gh pr list` and the ledger — overlapping streams are
    a coordination failure even when git itself merges cleanly.
 5. **Expect master to move at machine speed.** Sibling agents merge PRs in
    minutes. Fetch immediately before merging, rebase instead of resolving

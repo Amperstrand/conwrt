@@ -10,6 +10,17 @@
 #   scripts/dev-session.sh start <name> [base-ref]   # default base: origin/master;
 #                                                     # writes worktree-local
 #                                                     # .cargo/config.toml
+#   scripts/dev-session.sh start <name> --issue <n> [base-ref]
+#                                                     # record the issue this lane
+#                                                     # is on in its ledger row, so
+#                                                     # `claims` can answer "is
+#                                                     # anyone on it?" (#1346);
+#                                                     # warns when another live row
+#                                                     # already names the issue
+#   scripts/dev-session.sh claims <n>                # list the live lanes and the
+#                                                     # open PRs that claim issue
+#                                                     # <n> — the pre-flight check
+#                                                     # before starting work on it
 #   scripts/dev-session.sh stop <name>                # reap target/, remove worktree,
 #                                                     # drop merged branch, prune,
 #                                                     # delete merged [gone]-remote
@@ -216,8 +227,21 @@ lane_data_files() { # worktree
 
 case "$cmd" in
   start)
-    name="${1:?usage: dev-session.sh start <name> [base-ref]}"
-    base="${2:-origin/master}"
+    name="${1:?usage: dev-session.sh start <name> [--issue <n>] [base-ref]}"
+    shift
+    issue=""
+    base="origin/master"
+    base_set=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --issue)
+          [ $# -ge 2 ] || { echo "ERROR: --issue needs an issue number" >&2; exit 2; }
+          issue="$2"; shift 2 ;;
+        *)
+          [ "$base_set" = 1 ] && { echo "ERROR: one base-ref only (already have '$base', got '$1')" >&2; exit 2; }
+          base="$1"; base_set=1; shift ;;
+      esac
+    done
     worktree="$(dirname "$REPO_ROOT")/conwrt-$name"
     [ -e "$worktree" ] && { echo "ERROR: $worktree already exists" >&2; exit 1; }
     # </dev/null on every call that can reach the network: from an agent shell
@@ -233,6 +257,30 @@ case "$cmd" in
     ensure_cargo_isolation "$worktree"
     mkdir -p "$(pid_dir "$name")"
     ledger_add "$name" "$worktree" ""
+    # #1346: an issue carried no claim — the only trace that a lane was on it
+    # was its PR, and only once the PR existed. `start --issue <n>` records
+    # the claim in the lane's row so `claims <n>` can answer "is anyone on
+    # it?", and warns when another live row already names the same issue.
+    if [ -n "$issue" ]; then
+        ledger_rewrite note "$LEDGER" "$name" "issue=$issue" >/dev/null
+        dupes="$(python3 - "$LEDGER" "$issue" "$name" <<'PY'
+import json, sys
+path, issue, mine = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    rows = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
+except OSError:
+    sys.exit(0)
+for row in rows:
+    if str(row.get("issue", "")) == issue and row.get("session") != mine:
+        print(row.get("session", "?"))
+PY
+)"
+        if [ -n "$dupes" ]; then
+            echo "WARNING: issue #$issue is also claimed by live lane(s):" >&2
+            printf '  %s\n' $dupes >&2
+            echo "  coordinate before starting work on it (AGENTS.md rule 4)." >&2
+        fi
+    fi
     if [ -n "${CONWRT_CREDENTIALS_FILE:-}" ]; then
         case "$CONWRT_CREDENTIALS_FILE" in
           /*)
@@ -397,6 +445,67 @@ EOF
     shift
     [ $# -gt 0 ] || { echo "usage: dev-session.sh note <name> key=value [key=value ...]" >&2; exit 2; }
     ledger_rewrite note "$LEDGER" "$name" "$@"
+    ;;
+  claims)
+    # #1346: the pre-flight answer to "is anyone on this issue?". One command
+    # reads both places a claim can live: the session ledger (rows written by
+    # `start --issue`, live until `stop` drops them) and the open PRs whose
+    # title or body references the issue.
+    issue="${1:?usage: dev-session.sh claims <issue-number>}"
+    shift
+    [ $# -eq 0 ] || { echo "usage: dev-session.sh claims <issue-number>" >&2; exit 2; }
+    found=0
+    if [ -f "$LEDGER" ]; then
+        lanes="$(python3 - "$LEDGER" "$issue" <<'PY'
+import json, sys
+path, issue = sys.argv[1], sys.argv[2]
+try:
+    rows = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
+except OSError:
+    sys.exit(0)
+for row in rows:
+    if str(row.get("issue", "")) == issue:
+        print(f"  lane {row.get('session', '?')} (worktree {row.get('worktree', '?')}, started {row.get('started', '?')})")
+PY
+)"
+        if [ -n "$lanes" ]; then
+            found=1
+            echo "issue #$issue is claimed by live lane(s):"
+            printf '%s\n' "$lanes"
+        fi
+    fi
+    prs=""
+    if command -v gh >/dev/null 2>&1; then
+        tmp="$(mktemp)"
+        if gh pr list --state open --limit 100 --json number,title,headRefName,body \
+            </dev/null >"$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+            prs="$(python3 - "$tmp" "$issue" <<'PY'
+import json, re, sys
+path, issue = sys.argv[1], sys.argv[2]
+try:
+    prs = json.load(open(path, encoding="utf-8"))
+except (OSError, ValueError):
+    sys.exit(0)
+pat = re.compile(r"#%s(?![0-9])" % re.escape(issue))
+for pr in prs:
+    if pat.search(pr.get("title", "")) or pat.search(pr.get("body", "") or ""):
+        print(f"  PR #{pr.get('number', '?')} {pr.get('title', '')} [{pr.get('headRefName', '?')}]")
+PY
+)"
+        fi
+        rm -f "$tmp"
+    fi
+    if [ -n "$prs" ]; then
+        found=1
+        echo "issue #$issue is referenced by open PR(s):"
+        printf '%s\n' "$prs"
+    fi
+    if [ "$found" = 0 ]; then
+        echo "issue #$issue is unclaimed: no live ledger row, no open PR references it"
+    fi
+    if [ -z "$prs" ] && ! command -v gh >/dev/null 2>&1; then
+        echo "(gh unavailable: the open-PR half of the check was skipped)" >&2
+    fi
     ;;
   sweep)
     # Worktree reaper (AGENTS.md "Worktree lifecycle and disk reaping"):

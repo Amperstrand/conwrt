@@ -909,3 +909,74 @@ def test_start_reports_credentials_location_and_override(lab):
     r_abs_in = lab.start("c4", extra_env={"CONWRT_CREDENTIALS_FILE": abs_in_lane})
     abs_in_line = next(line for line in r_abs_in.stdout.splitlines() if line.startswith("creds:"))
     assert abs_in_lane in abs_in_line and "lane-local" in abs_in_line
+
+
+# --- #1346: an issue carries a claim ---------------------------------------------
+
+
+def test_start_issue_records_the_claim_in_the_row(lab):
+    r = lab.run("start", "a", "--issue", "1346")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert lab.sessions()["a"]["issue"] == "1346"
+    # a claim is not a network question: start must not call gh
+    assert lab.gh_calls() == []
+    lab.run("stop", "a")
+    assert "a" not in lab.sessions()
+
+
+def test_start_warns_when_another_live_lane_claims_the_issue(lab):
+    lab.run("start", "a", "--issue", "1346")
+    r = lab.run("start", "b", "--issue", "1346")
+    assert r.returncode == 0, r.stdout + r.stderr  # a warning, never a refusal
+    assert "issue #1346 is also claimed" in r.stderr
+    assert "\n  a" in r.stderr, r.stderr
+    # a stopped lane releases its claim: once a AND b are stopped, the next
+    # lane on the same issue gets no warning
+    lab.run("stop", "a")
+    lab.run("stop", "b")
+    r = lab.run("start", "c", "--issue", "1346")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "also claimed" not in r.stderr
+    lab.run("stop", "c")
+
+
+def test_claims_answers_is_anyone_on_this_issue(lab):
+    lab.run("start", "a", "--issue", "1346")
+    r = lab.run("claims", "1346")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "issue #1346 is claimed by live lane" in r.stdout
+    assert f"lane a (worktree {lab.lane('a')}" in r.stdout
+    # the open-PR half of the check ran too (the fake gh logs every call)
+    assert any("pr list" in call for call in lab.gh_calls())
+
+
+def test_claims_says_unclaimed_when_nobody_has_it(lab):
+    lab.run("start", "a", "--issue", "1346")  # a different issue
+    r = lab.run("claims", "4242")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "issue #4242 is unclaimed" in r.stdout
+    lab.run("stop", "a")
+
+
+def test_claims_after_stop_says_unclaimed(lab):
+    lab.run("start", "a", "--issue", "5")
+    lab.run("stop", "a")
+    r = lab.run("claims", "5")
+    assert "issue #5 is unclaimed" in r.stdout, r.stdout
+
+
+def test_start_accepts_issue_and_base_in_either_order(lab):
+    r = lab.run("start", "a", "--issue", "7", "origin/master")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert lab.sessions()["a"]["issue"] == "7"
+    lab.run("stop", "a")
+    r = lab.run("start", "b", "origin/master", "--issue", "7")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert lab.sessions()["b"]["issue"] == "7"
+    lab.run("stop", "b")
+
+
+def test_start_rejects_a_second_positional(lab):
+    r = lab.run("start", "a", "origin/master", "another-base")
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "one base-ref only" in r.stderr
