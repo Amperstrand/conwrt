@@ -259,7 +259,9 @@ def collect(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--host", default="192.168.1.1")
-    ap.add_argument("--slot", type=int, default=1)
+    ap.add_argument("--slot", type=int, default=1,
+                    help="LOGICAL QMI slot (NOT the AT+QUIMSLOT physical number — "
+                         "they differ on this modem; see docs/ESIM-GATE-ORDER.md)")
     ap.add_argument("--settle", type=int, default=10,
                     help="seconds between power-off and the observation")
     ap.add_argument("--record", default=DEFAULT_RECORD)
