@@ -19,12 +19,23 @@ Where this runs / when it can't:
     so a relay that parses but never replies is distinguishable from one on the wrong side.
   - SSH host key note: the router hop passes `StrictHostKeyChecking=no` (not changed
     here; keep this in mind before pointing it at a shared L2).
+  - SPKI pins (folded from the felixfelix relay work, #1355): a host in the PINS
+    table is verified against its pin on first use — a mismatch stops the relay
+    before any ES9+ bytes leave this host. An unpinned host is refused when
+    NADANADA_RELAY_REQUIRE_PIN=1 and warned about otherwise.
+  - The `@@CODE@@` argument sentinel: substituted by the REMOTE shell from a 0600
+    file (NADANADA_CODE_FILE, default /tmp/nadanada-code.txt), so the
+    activation-code credential never appears in an argv, a command line, or a
+    transcript. Stage the file over ssh's stdin before the download.
 
 Host variables: NADANADA_ROUTER (ssh destination), NADANADA_AT_DEVICE (the router-side
 AT port), NADANADA_CA_BUNDLE (PEM for the SM-DP+ TLS check), NADANADA_RELAY_STOP_BEFORE
-(an ES9+ function the relay answers itself instead of sending it to the SM-DP+). The lpac
-variables in PASSTHROUGH_ENV are forwarded to the router only when set on this host."""
-import os, re, subprocess, json, sys, urllib.request, ssl
+(an ES9+ function the relay answers itself instead of sending it to the SM-DP+),
+NADANADA_RELAY_REQUIRE_PIN (refuse unpinned SM-DP+ hosts), NADANADA_CODE_FILE (the
+remote file `@@CODE@@` becomes). The lpac variables in PASSTHROUGH_ENV are forwarded
+to the router only when set on this host."""
+import os, re, subprocess, json, sys, urllib.request, urllib.parse, ssl
+import base64, hashlib, socket, shlex
 
 CTX = os.environ.get(
     "NADANADA_CA_BUNDLE",
@@ -75,9 +86,99 @@ def remote_env(environ):
     return env
 
 
+# The activation-code sentinel and the file the remote shell substitutes it
+# from. See quote_args.
+CODE_SENTINEL = "@@CODE@@"
+CODE_FILE = os.environ.get("NADANADA_CODE_FILE", "/tmp/nadanada-code.txt")
+
+# SPKI SHA-256 pins for the production SM-DP+ endpoints this relay has carried
+# live traffic for (folded from the felixfelix relay work, #1355). A pinned
+# host is verified on first use; a mismatch stops the relay before any ES9+
+# bytes leave this host. A host NOT in the table is refused when
+# NADANADA_RELAY_REQUIRE_PIN=1 (the provisioner sets this) and warned about
+# otherwise — CA verification alone is weaker than a pin, and the relay should
+# say so rather than imply one happened.
+PINS = {
+    "rsp-3104.idemia.io": "9nsU/MYatMNCFsy1aHRmHKz54MLcHlbtsEkXII7qwq4=",
+}
+
+
+def _der_tlv(buf: bytes, i: int) -> tuple[int, int]:
+    """(value_start, value_len) for the DER TLV at offset i."""
+    i += 1  # tag
+    length = buf[i]
+    i += 1
+    if length & 0x80:
+        n = length & 0x7F
+        length = int.from_bytes(buf[i:i + n], "big")
+        i += n
+    return i, length
+
+
+def spki_pin(der_cert: bytes) -> str:
+    """base64(SHA-256(SubjectPublicKeyInfo)) for a DER certificate.
+
+    Minimal DER walk: the SPKI is the 7th TLV of the certificate (version,
+    serial, sigalg, issuer, validity, subject, subjectPublicKeyInfo).
+    """
+    start, _ = _der_tlv(der_cert, 0)            # Certificate SEQUENCE
+    tbs_start, _ = _der_tlv(der_cert, start)    # TBSCertificate SEQUENCE
+    j = tbs_start
+    for _ in range(6):
+        vs, ln = _der_tlv(der_cert, j)
+        j = vs + ln
+    spki_start, ln = _der_tlv(der_cert, j)
+    return base64.b64encode(hashlib.sha256(der_cert[j:spki_start + ln]).digest()).decode()
+
+
+def verify_host(host: str) -> None:
+    """Pin check on first use, before any request is relayed.
+
+    A pinned host must present the pinned SPKI (the CA chain is verified by
+    the same handshake); an unpinned host is refused when pins are required
+    and warned about otherwise. Fails closed: no verification, no bytes.
+    """
+    if host not in PINS:
+        if os.environ.get("NADANADA_RELAY_REQUIRE_PIN") == "1":
+            print(f"relay: no SPKI pin for {host} and pins are required (NADANADA_RELAY_REQUIRE_PIN=1) — refusing to relay",
+                  file=sys.stderr, flush=True)
+            sys.exit(3)
+        print(f"relay: WARNING: no SPKI pin for {host} — relaying on CA verification alone",
+              file=sys.stderr, flush=True)
+        return
+    ctx = ssl.create_default_context(cafile=CTX)
+    with socket.create_connection((host, 443), timeout=20) as raw:
+        with ctx.wrap_socket(raw, server_hostname=host) as tls:
+            der = tls.getpeercert(binary_form=True)
+            if not der:
+                print(f"relay: no certificate presented by {host}", file=sys.stderr, flush=True)
+                sys.exit(3)
+            got = spki_pin(der)
+    if got != PINS[host]:
+        print(f"relay: SPKI pin MISMATCH for {host}: {got} != {PINS[host]}", file=sys.stderr, flush=True)
+        sys.exit(3)
+
+
 def quote_args(args):
-    """The lpac arguments, each one word to the remote shell whatever they contain."""
-    return " ".join("'" + a.replace("'", "'\\''") + "'" for a in args)
+    """The lpac arguments, each one word to the remote shell whatever they contain.
+
+    The one exception is the ``@@CODE@@`` sentinel (folded from the felixfelix
+    relay work, #1355): the activation-code credential — the matching ID is
+    what spends the order — is substituted by the REMOTE shell from a 0600
+    file, so it never appears in this process's argv, in the remote command
+    line, or in a transcript. Stage it first over ssh's stdin:
+
+        printf '%s' "$MATCH" | ssh root@unit "cat > /tmp/nadanada-code.txt && chmod 600 /tmp/nadanada-code.txt"
+
+    NADANADA_CODE_FILE names the file (default /tmp/nadanada-code.txt).
+    """
+    words = []
+    for a in args:
+        if a == CODE_SENTINEL:
+            words.append('"$(cat %s)"' % shlex.quote(CODE_FILE))
+        else:
+            words.append("'" + a.replace("'", "'\\''") + "'")
+    return " ".join(words)
 
 
 def remote_cmd(args, environ):
@@ -121,6 +222,7 @@ def main():
                          stderr=subprocess.STDOUT, text=True, bufsize=1)
     assert p.stdin is not None and p.stdout is not None
     print(f"[relay] lpac {' '.join(args)}", flush=True)
+    verified: set[str] = set()
     for line in p.stdout:
         line = line.rstrip()
         if line:
@@ -134,6 +236,12 @@ def main():
         pl = j["payload"]
         url, tx_hex = pl["url"], pl.get("tx") or ""
         headers = pl.get("headers") or []
+        # Pin check on first use of a host, before any request — stopped or
+        # not — is relayed: the SPKI pin must hold before bytes move.
+        host = urllib.parse.urlparse(url).hostname or ""
+        if host and host not in verified:
+            verify_host(host)
+            verified.add(host)
         if stop and url.rsplit("/", 1)[-1] == stop:
             body, rcode = stop_reply(stop), 200
             print(f"[relay] {url} -> not sent: stopped before {stop}", flush=True)
