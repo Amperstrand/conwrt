@@ -1356,3 +1356,31 @@ fn the_send_confirmation_says_what_the_profile_records() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_closed_output_pipe_does_not_exit_101() {
+    // #1315: Rust starts with SIGPIPE ignored, so `conwrt zycast profiles
+    // | head` used to die with exit 101 — the panic exit status — the
+    // moment the reader closed the pipe. main() restores the default
+    // disposition now: the writer ends with SIGPIPE (or exits cleanly if
+    // everything was already written), never as a "panic". Spawn with a
+    // piped stdout and drop the read end immediately — before the child's
+    // first write — so the closed pipe is certain to be hit.
+    use std::io::Read;
+    let mut child = conwrt()
+        .args(["zycast", "profiles"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut out = child.stdout.take().unwrap();
+    let mut first = [0u8; 1];
+    let _ = out.read(&mut first); // make sure the pipe is live, then close it
+    drop(out);
+    let status = child.wait().unwrap();
+    assert_ne!(
+        status.code(),
+        Some(101),
+        "exit 101 is the panic status; a closed pipe must not look like one"
+    );
+}

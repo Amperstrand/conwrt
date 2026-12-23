@@ -43,7 +43,7 @@ postcard-rpc = { version = "0.12", default-features = false, features = ["cobs"]
 embedded-io = "0.7"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"  # #1315: deny, not forbid — one scoped allow (SIGPIPE in main)
 missing_docs = "warn"
 
 [workspace.lints.clippy]

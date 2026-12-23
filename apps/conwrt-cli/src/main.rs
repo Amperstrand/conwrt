@@ -1416,6 +1416,20 @@ enum AgentCommand {
     },
 }
 fn main() -> ExitCode {
+    // #1315: Rust starts with SIGPIPE ignored, so `conwrt ... | head` dies
+    // with exit 101 (indistinguishable from a panic) instead of ending
+    // quietly when the reader closes the pipe. Restore the default
+    // disposition once, at startup: a closed pipe is how every other CLI in
+    // a pipeline ends.
+    //
+    // The one `unsafe` in this crate, and the reason the workspace lint is
+    // `deny` rather than `forbid` (#1315's owner decision): `signal()` is
+    // async-signal-safe, is called as the first statement of main — before
+    // any thread exists — and its effect is process-global by design.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     match cli.command {
         Command::BenchRescue {
