@@ -37,6 +37,32 @@ STATE=${TOLLGATE_MODE_STATE:-/tmp/tollgate-mode.state}
 TGJSON=${TOLLGATE_MODE_JSON:-/etc/tollgate/config.json}
 log() { ${TOLLGATE_MODE_LOGGER:-logger} -t tollgate-mode "$@"; }
 
+# Uplink health, when an mt3000-ssid-gate (or compatible) daemon publishes it:
+# a state file with a `healthy_uplinks=` line, refreshed every poll. While the
+# file is fresh, eligibility follows probe health; when it is absent or stale,
+# netifd link state decides exactly as before.
+HEALTH=${TOLLGATE_MODE_HEALTH_STATE:-/var/run/mt3000-ssid-gate/state}
+HEALTH_MAX_AGE=${TOLLGATE_MODE_HEALTH_MAX_AGE:-60}
+
+health_fresh() {
+    [ -r "$HEALTH" ] || return 1
+    now=$(date +%s) || return 1
+    mtime=$(date -r "$HEALTH" +%s 2>/dev/null) || return 1
+    [ $((now - mtime)) -le "$HEALTH_MAX_AGE" ]
+}
+
+health_has() {
+    sed -n '\''s/^healthy_uplinks=//p'\'' "$HEALTH" 2>/dev/null | tr '\'','\'' '\''\n'\'' | grep -qxF "$1"
+}
+
+iface_why() {
+    if health_fresh; then echo "probe-health"; else echo "link-state"; fi
+}
+
+iface_ok() {
+    if health_fresh; then health_has "$1"; else iface_up "$1"; fi
+}
+
 apply_price() {
     [ "$1" = "-" ] && return 0
     [ -f "$TGJSON" ] || return 0
@@ -58,11 +84,11 @@ iface_up() {
 pick_active() {
     OVRN=$(cat "$OVR" 2>/dev/null)
     if [ -n "$OVRN" ] && [ "$OVRN" != "auto" ]; then
-        iface_up "$OVRN" && { echo "$OVRN"; return 0; }
+        iface_ok "$OVRN" && { echo "$OVRN"; return 0; }
         log "override $OVRN is down — falling back to auto"
     fi
     sort -k2 -n "$CONF" | while read IF M PR; do
-        iface_up "$IF" && { echo "$IF"; return 0; }
+        iface_ok "$IF" && { echo "$IF"; return 0; }
     done
 }
 
@@ -75,7 +101,7 @@ evaluate() {
     PR=$(awk -v i="$A" '\''$1 == i {print $3}'\'' "$CONF")
     [ -n "$PR" ] || PR=-
     apply_price "$PR"
-    log "active uplink: $A (price $PR)"
+    log "active uplink: $A (price $PR, $(iface_why))"
 }
 
 rotate_button() {

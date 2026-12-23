@@ -127,7 +127,7 @@ Evidence logs are local under `data/cutover/` (gitignored; no keys).
 
 | Prior art | What it does | What this preset takes / leaves |
 |---|---|---|
-| `net-roles` (`scripts/use_cases/net_roles.py`, NR7101 lane) | Orders uplinks as netifd metrics (passive failover), and optionally installs `tollgate-mode`: a daemon that picks the active uplink by **link state only** (`ubus ... up`) and rewrites TollGate pricing; a WPS button rotates a manual override. | Same metric-first model and the same "one daemon, one state file" shape. This preset adds a **through-the-leg health probe** and a conditional SSID; it does not touch pricing. `tollgate-mode`'s `pick_active` is the natural consumer for a future health signal. |
+| `net-roles` (`scripts/use_cases/net_roles.py`, NR7101 lane) | Orders uplinks as netifd metrics (passive failover), and optionally installs `tollgate-mode`: a daemon that picks the active uplink by **link state only** (`ubus ... up`) and rewrites TollGate pricing; a WPS button rotates a manual override. | Same metric-first model and the same "one daemon, one state file" shape. This preset adds a **through-the-leg health probe** and a conditional SSID; it does not touch pricing. `tollgate-mode` now consumes this gate's health state while its file is fresh (see "TollGate integration"). |
 | `mwan3` (`scripts/use_cases/mwan3.py`) | Health-checked per-flow multi-WAN with policies and sticky rules; needs iptables-nft on 24.10+ and is heavy on flash. | Confirms the probe/track-IP approach; not used because the MT3000 needs only route-metric failover plus an SSID gate, and mwan3's dependency set is unnecessary here. |
 | `pbr` (`scripts/use_cases/pbr.py`) | nft-native policy routing; no probe of its own. | The NR7101 lane pairs pbr with a separate probe daemon (`ansible/roles/nr7101_failover`), the same split as here: netifd metrics for forwarding, a probe daemon for health. |
 | `nr7101-failover` (`docs/nr7101/FAILOVER-PBR.md`, `ansible/roles/nr7101_failover`) | Probes through each leg (`ping -I <dev>`), requires netifd `up`, distinguishes `net`/`reach`/`link`, rewrites the policy only when the winner changes, and reports with `--status`. It also records the "state file is memory, not truth" lesson: status compares the file against live policy. | The closest sibling. This preset keeps the through-leg probe, debounce, live-route readback and a status command. It leaves pbr out because the MT3000's three uplinks already have distinct metrics and netifd fails over on metric alone; the gate only demotes unhealthy routes. The p2p "reach is undefined" case is why this preset probes internet hosts rather than a gateway. |
@@ -135,22 +135,21 @@ Evidence logs are local under `data/cutover/` (gitignored; no keys).
 | `travelmate` | STA uplink selection and captive-portal handling. | Different problem: choosing an AP, not choosing among wired/USB/STA uplinks. |
 | OpenWrt `netifd` metrics | Passive failover for new flows; no health check. | Used as the transport for the decision; the gate adds health and the SSID consequence. |
 
-## Bringing this into TollGate later
+## TollGate integration
 
-The gate already produces the two things a TollGate integration needs:
+`net-roles`' `tollgate-mode` daemon consumes this gate's state file directly.
+While `/var/run/mt3000-ssid-gate/state` is fresh (`healthy_uplinks=` line, at
+most 60 s old), a link is eligible for pricing only if the gate's probes say it
+is healthy — an admin-up link that carries nothing no longer keeps a working
+uplink's price. When the file is absent or stale (gate not installed, or its
+daemon dead), `tollgate-mode` keeps its original netifd link-state behaviour,
+so standalone `net-roles` is unchanged. Its `active uplink` log line names the
+source: `probe-health` or `link-state`. The path and the max age are
+env-overridable (`TOLLGATE_MODE_HEALTH_STATE`,
+`TOLLGATE_MODE_HEALTH_MAX_AGE`).
 
-1. **A machine-readable state file** — `/var/run/mt3000-ssid-gate/state`
-   carries `healthy_uplinks`, `active_default`, per-uplink
-   `base_metric`/`ok_streak`/`fail_streak`, and `conditional_visible`.
-2. **A single decision point** — `poll_once` computes health and applies the
-   metric; a pricing hook belongs there, not in a second probe loop.
-
-The shortest path is to extend `net-roles`' `tollgate-mode` daemon (or a
-TollGate-side reader) to consume this state instead of its link-only
-`iface_up`: when `active_default` changes, apply the price for that uplink
-type, exactly as `apply_price` does today. That keeps one probe implementation
-and one state file, and avoids two daemons fighting over routes. Until then
-this preset is deliberately standalone; no TollGate behaviour depends on it.
+This keeps one probe implementation and one state file, and the two daemons
+never fight over routes: only the gate touches routes.
 
 ## Related
 
