@@ -283,13 +283,15 @@ esim-cold-reset: ## NR7101: gates INCLUDING the cold re-power (FREE — REQUIRED
 	@$(ESIM_RUN) -e nr7101_esim_run_repower=true
 ## Usage: make esim-cold-reset HOST=192.0.2.10
 
-esim-preflight: ## NR7101: the free SM-DP+ reachability + transport preflight (scripts/esim-preflight.py)
-	@test -n "$(HOST)" || { echo "Usage: make esim-preflight HOST=<unit-ip> [DP=rsp-3104.idemia.io]"; exit 1; }
+esim-preflight: ## NR7101: the full download verdict (host-side, FREE; re-powers the card unless COLLECT_COLD_RESET=0)
+	@test -n "$(HOST)" || { echo "Usage: make esim-preflight HOST=<unit-ip> [DP=rsp-3104.idemia.io] [COLLECT_COLD_RESET=0]"; exit 1; }
 	@echo "NOTE: --collect-cold-reset re-powers the card. Pass COLLECT_COLD_RESET=0 to skip."
-	@python3 scripts/esim-preflight.py --host "$(HOST)" \
+	@echo "      The verdict fails closed: BLOCKED means do not spend an activation code."
+	@sh tools/nadanada/nr7101-esim-gates.sh preflight --host "$(HOST)" \
 		$(if $(DP),--dp $(DP),) \
 		--gates tools/nadanada/nr7101-esim-gates.sh \
 		--relay-path "$$PWD/tools/nadanada/esim-http-relay/relay.py" \
+		--evidence /tmp/g3-evidence.json \
 		$(if $(filter 0,$(COLLECT_COLD_RESET)),,--collect-cold-reset)
 ## Usage: make esim-preflight HOST=192.0.2.10 DP=rsp-3104.idemia.io
 
@@ -335,7 +337,7 @@ esim-bogus-proof: ## NR7101: prove the pre-BPP protocol end-to-end with a BOGUS 
 ## activation_code "invalid" — a green-looking run that proved nothing.
 
 esim-tests: ## NR7101: the hardware-free test suites for the gates and the role
-	@python3 -m pytest tests/test_nr7101_esim_gates.py tests/test_nr7101_ansible_role.py -q
+	@python3 -m pytest tests/test_nr7101_esim_gates.py tests/test_esim_gates_preflight.py tests/test_esim_collect_reset.py tests/test_esim_preflight_fail_closed.py tests/test_esim_qmi_owners.py tests/test_download_gate.py tests/test_reset_evidence.py tests/test_nr7101_ansible_role.py -q
 
 ipk: ## Build conwrt ipk for OpenWrt
 	@$(SCRIPTS_DIR)/build_ipk.sh --output dist $(ARGS)
