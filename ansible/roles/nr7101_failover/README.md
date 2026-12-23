@@ -255,8 +255,13 @@ The API takes `{"device": "<radio>"}`; `{"radio0": {}}` returns
 ## The PSK
 
 Never a repo value. The role preserves `wireless.<sta>.key` from the unit. If it
-is absent, pass `-e nr7101_failover_sta_psk=...` from the vault; that task is
-`no_log`. `ubus call network.wireless status` echoes the key in plaintext — do
+is absent, supply it from a **vaulted var file** — `--extra-vars
+@nr7101-failover-vault.yml` — never `-e nr7101_failover_sta_psk=...` on the
+command line: `-e` keeps the value in the **controller's argv for the whole
+play**, and `no_log` only hides task output, not command lines (conwrt#1324).
+On the unit the key now travels a `0600` file over `scp -O` and reaches uci
+through batch stdin — it never appears in any process command line on either
+side. `ubus call network.wireless status` echoes the key in plaintext — do
 not paste its output into a PR, an issue, or a chat message.
 
 A key belongs to a SSID, not to a vif. If the role is about to change
