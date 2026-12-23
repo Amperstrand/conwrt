@@ -1706,7 +1706,7 @@ fn ssid_gate_payload_defaults_and_substitutions() {
     let key_at = explicit.find("MGMT_KEY='").expect("key assignment");
     assert!(
         explicit[key_at..].starts_with(
-            "MGMT_KEY='correct-horse-battery'\n(umask 077; mkdir -p '/etc/conwrt/ssid-gate'; printf"
+            "MGMT_KEY='correct-horse-battery'\nmkdir -p '/etc/conwrt/ssid-gate'\n(umask 077; printf '%s\\n' \"$MGMT_KEY\" > '/etc/conwrt/ssid-gate/mgmt.key') \\\n    && chmod 600 '/etc/conwrt/ssid-gate/mgmt.key' \\\n"
         ),
         "unexpected key block: {}",
         &explicit[key_at..(key_at + 160).min(explicit.len())]
@@ -1720,6 +1720,9 @@ fn ssid_gate_payload_defaults_and_substitutions() {
         !daemon.contains("correct-horse-battery"),
         "key leaked into daemon"
     );
+    assert!(explicit.contains(
+        "|| { echo \"mt3000-ssid-gate: could not write the management key file\" >&2; exit 1; }"
+    ));
     assert!(!explicit.contains("@@"));
     let debug = format!(
         "{:?}",

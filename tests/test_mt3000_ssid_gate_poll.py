@@ -37,22 +37,26 @@ printf '%s' "$json" | tr -d '\n\t' \
     | sed -n 's/.*"'"$key"'"[ ]*:[ ]*"\{0,1\}\([^",}]*\)"\{0,1\}.*/\1/p' | head -n 1
 """,
     "ip": r"""#!/bin/sh
-# ip -4 route show [default via GW dev DEV] | ip -4 route {replace,del} default via GW dev DEV metric N
+# A tiny route table that REMEMBERS replace/del: one default route per line,
+# "GW DEV METRIC" (metric 0 = no metric printed, as BusyBox ip does).
 echo "ip $*" >> "$FAKE/ip.log"
-[ "$1 $2 $3" = "-4 route show" ] || exit 0
-if [ "$4" = "default" ] && [ "$5" = "via" ]; then
-    gw="$6"; dev="$8"
-    if [ -f "$FAKE/route-$dev" ]; then
-        read -r rgw rmet < "$FAKE/route-$dev"
-        [ "$rgw" = "$gw" ] && echo "default via $gw dev $dev  metric $rmet"
-    fi
-    exit 0
-fi
-for f in "$FAKE"/route-*; do
-    [ -f "$f" ] || continue
-    d=${f##*/route-}; read -r gw met < "$f"
-    echo "default via $gw dev $d  metric $met"
-done
+T="$FAKE/routes"
+[ -f "$T" ] || : > "$T"
+case "$1 $2 $3" in
+    "-4 route show")
+        if [ "$4" = "default" ] && [ "$5" = "via" ]; then
+            awk -v g="$6" -v d="$8" '$1==g && $2==d { print ($3=="0" ? "default via " $1 " dev " $2 : "default via " $1 " dev " $2 "  metric " $3) }' "$T"
+        else
+            awk '{ print ($3=="0" ? "default via " $1 " dev " $2 : "default via " $1 " dev " $2 "  metric " $3) }' "$T"
+        fi ;;
+    "-4 route replace")
+        gw="$6"; dev="$8"; met="${10}"
+        grep -v "^$gw $dev $met\$" "$T" > "$T.tmp"; mv "$T.tmp" "$T"
+        echo "$gw $dev $met" >> "$T" ;;
+    "-4 route del")
+        gw="$6"; dev="$8"; met="${10:-0}"
+        grep -v "^$gw $dev $met\$" "$T" > "$T.tmp"; mv "$T.tmp" "$T" ;;
+esac
 exit 0
 """,
     "ping": r"""#!/bin/sh
@@ -131,8 +135,9 @@ def _poll(tmp_path: Path, ifaces: dict, routes: dict, *, uplinks="usbwan:20", cy
     fake.mkdir()
     for name, status in ifaces.items():
         (fake / f"iface-{name}.json").write_text(json.dumps(status))
-    for dev, (gw, metric) in routes.items():
-        (fake / f"route-{dev}").write_text(f"{gw} {metric}\n")
+    (fake / "routes").write_text(
+        "".join(f"{gw} {dev} {metric}\n" for dev, (gw, metric) in routes.items())
+    )
     for name, value in _UCI_DEFAULTS.items():
         (fake / name).write_text(value)
     for dev, (ping, http) in (probes or {}).items():
@@ -188,6 +193,7 @@ def _poll(tmp_path: Path, ifaces: dict, routes: dict, *, uplinks="usbwan:20", cy
         "probe": read("probe.log"),
         "ssid5_disabled": read("uci-ssid5-disabled").strip(),
         "state": (state / "state").read_text() if (state / "state").exists() else "",
+        "routes": read("routes"),
     }
 
 
@@ -200,17 +206,26 @@ def _states(result: dict, iface: str = "usbwan") -> list[str]:
     return out
 
 
+def _replace_metrics(result: dict) -> set[str]:
+    """Every metric the daemon ever installed with `route replace`."""
+    out = set()
+    for line in result["ip"].splitlines():
+        if "route replace default" in line:
+            out.add(line.rsplit(" ", 1)[-1])
+    return out
+
+
 class TestPollLoop:
     def test_steady_healthy_link_comes_up_without_demotion(self, tmp_path):
         r = _poll(tmp_path, {"usbwan": _iface("usb0", "192.0.2.1")},
                   {"usb0": ("192.0.2.1", 20)}, probes={"usb0": ("ok", "000")})
         assert _states(r) == ["unknown", "up", "up"]
-        assert "route replace default via 192.0.2.1 dev usb0 metric 1020" not in r["ip"]
+        assert r["routes"] == "192.0.2.1 usb0 20\n"
         assert r["ssid5_disabled"] == "0"
         assert "conditional_visible=1" in r["state"]
         assert "uplink_usbwan=up base_metric=20 route_metric=20" in r["state"]
 
-    def test_bad_probes_demote_hide_the_ssid_and_recover(self, tmp_path):
+    def test_bad_probes_demote_hide_the_ssid_and_recover_to_the_base(self, tmp_path):
         r = _poll(tmp_path, {"usbwan": _iface("usb0", "192.0.2.1")},
                   {"usb0": ("192.0.2.1", 20)}, cycles=6,
                   probes={"usb0": ("ok", "000")},
@@ -218,8 +233,9 @@ class TestPollLoop:
         assert _states(r) == ["unknown", "up", "up", "down", "down", "up"]
         assert "route replace default via 192.0.2.1 dev usb0 metric 1020" in r["ip"]
         assert "route del default via 192.0.2.1 dev usb0 metric 20" in r["ip"]
-        assert "route replace default via 192.0.2.1 dev usb0 metric 20" in r["ip"]
-        assert "route del default via 192.0.2.1 dev usb0 metric 1020" in r["ip"]
+        # recovered to the CONFIGURED base, exactly once demoted and restored
+        assert r["routes"] == "192.0.2.1 usb0 20\n"
+        assert _replace_metrics(r) == {"20", "1020"}
         # hide, show (first verified poll), hide (outage), show (recovery) —
         # the daemon always starts fail-safe: hidden until an uplink verifies
         assert [l for l in r["uci"].splitlines() if l.startswith("uci set wireless.ssid5.disabled=")] == [
@@ -232,16 +248,42 @@ class TestPollLoop:
         assert "unhealthy after 2 probes" in r["logger"]
         assert "uplink usbwan healthy" in r["logger"]
 
-    def test_demotion_targets_the_live_route_metric_not_the_configured_base(self, tmp_path):
-        # configured base 20, but netifd installed the route with metric 7
+    def test_long_outage_does_not_ratchet_the_metric(self, tmp_path):
+        """Regression: the daemon used to read its own demoted route back as
+        the new base, so every poll while down added DOWN_METRIC_OFFSET again
+        (1020 -> 2020 -> ...) and recovery restored the ratcheted value."""
         r = _poll(tmp_path, {"usbwan": _iface("usb0", "192.0.2.1")},
-                  {"usb0": ("192.0.2.1", 7)}, cycles=4,
+                  {"usb0": ("192.0.2.1", 20)}, cycles=9,
                   probes={"usb0": ("ok", "000")},
-                  before={3: _set_ping("usb0", "bad")})
-        assert _states(r) == ["unknown", "up", "up", "down"]
-        assert "route replace default via 192.0.2.1 dev usb0 metric 1007" in r["ip"]
+                  before={**{n: _set_ping("usb0", "bad") for n in range(3, 8)},
+                          8: _set_ping("usb0", "ok")})
+        assert _states(r) == ["unknown", "up", "up", "down", "down", "down", "down", "down", "up"]
+        assert _replace_metrics(r) == {"20", "1020"}, r["ip"]
+        assert r["routes"] == "192.0.2.1 usb0 20\n"
+
+    def test_netifd_route_re_added_while_down_is_pruned_again(self, tmp_path):
+        # netifd re-installs its own default route mid-outage (interface
+        # event): the next poll must remove it again so it cannot win
+        readd = 'echo "192.0.2.1 usb0 20" >> "$FAKE/routes"\n'
+        r = _poll(tmp_path, {"usbwan": _iface("usb0", "192.0.2.1")},
+                  {"usb0": ("192.0.2.1", 20)}, cycles=6,
+                  probes={"usb0": ("ok", "000")},
+                  before={3: _set_ping("usb0", "bad"), 5: readd})
+        assert _states(r) == ["unknown", "up", "up", "down", "down", "down"]
+        assert r["routes"] == "192.0.2.1 usb0 1020\n"
+
+    def test_live_metric_that_differs_from_the_configured_base(self, tmp_path):
+        # configured base 20, but netifd installed the route with metric 7:
+        # demotion still wins (the 7 is pruned), recovery restores 20, and
+        # the mismatch is logged once
+        r = _poll(tmp_path, {"usbwan": _iface("usb0", "192.0.2.1")},
+                  {"usb0": ("192.0.2.1", 7)}, cycles=6,
+                  probes={"usb0": ("ok", "000")},
+                  before={3: _set_ping("usb0", "bad"), 5: _set_ping("usb0", "ok")})
+        assert _states(r) == ["unknown", "up", "up", "down", "down", "up"]
+        assert r["routes"] == "192.0.2.1 usb0 20\n"
         assert "route del default via 192.0.2.1 dev usb0 metric 7" in r["ip"]
-        assert "route_metric=7" in r["state"]
+        assert r["logger"].count("live route metric 7 differs from its configured base 20") == 1, r["logger"]
 
     def test_flapping_link_is_forced_down_after_the_unresolved_budget(self, tmp_path):
         # alternating good/bad never reaches OK_NEED or FAIL_NEED on its own
@@ -256,6 +298,7 @@ class TestPollLoop:
         assert "route replace default via 192.0.2.1 dev usb0 metric 1020" in r["ip"]
         assert "uci set wireless.ssid5.disabled=1" in r["uci"]
         assert r["ssid5_disabled"] == "0"
+        assert r["routes"] == "192.0.2.1 usb0 20\n"
 
     def test_http_204_fallback_is_only_tried_after_ping_fails(self, tmp_path):
         r = _poll(tmp_path, {"usbwan": _iface("usb0", "192.0.2.1")},
@@ -269,6 +312,7 @@ class TestPollLoop:
         r = _poll(tmp_path, {"usbwan": _iface("usb0", None)}, {}, probes={"usb0": ("ok", "204")})
         assert _states(r) == ["unknown", "down", "down"]
         assert r["probe"] == ""
+        assert r["routes"] == ""
 
     def test_second_uplink_down_does_not_hide_the_ssid_while_one_is_healthy(self, tmp_path):
         before = {3: _set_ping("usb0", "bad")}
@@ -280,12 +324,10 @@ class TestPollLoop:
         assert _states(r, "usbwan") == ["unknown", "up", "up", "down"]
         assert _states(r, "wan") == ["unknown", "up", "up", "up"]
         assert "route replace default via 192.0.2.1 dev usb0 metric 1020" in r["ip"]
-        # the healthy uplink keeps its base route; the "del ... metric 1010"
-        # line is the idempotent cleanup of a demoted route that never existed
-        assert "route replace default via 192.0.2.254 dev eth0 metric 1010" not in r["ip"]
         assert "healthy_uplinks=wan" in r["state"]
         assert "conditional_visible=1" in r["state"]
         assert r["ssid5_disabled"] == "0"
+        assert sorted(r["routes"].splitlines()) == ["192.0.2.1 usb0 1020", "192.0.2.254 eth0 10"]
 
 
 class TestMgmtKeyFile:
@@ -293,7 +335,8 @@ class TestMgmtKeyFile:
     embedded in the daemon script."""
 
     @staticmethod
-    def _boot_safe(tmp_path: Path, *, key_file: str | None) -> tuple[str, str]:
+    def _boot_safe(tmp_path: Path, *, key_file: str | None,
+                   existing_key: str | None = None, source_key: str = "") -> tuple[str, str]:
         stubs = tmp_path / "stubs"
         stubs.mkdir()
         log = tmp_path / "calls.log"
@@ -303,8 +346,15 @@ class TestMgmtKeyFile:
             "#!/bin/sh\n"
             f'echo "uci $*" >> "{log}"\n'
             'case "$*" in\n'
-            '  *"wireless.mgmt"*) exit 1 ;;\n'
-            '  *"wireless.default_radio1.key"*) exit 1 ;;\n'
+            '  *"wireless.mgmt.key"*) echo "$EXISTING_KEY"; [ -n "$EXISTING_KEY" ] ;;\n'
+            '  *"wireless.default_radio1.key"*) echo "$SOURCE_KEY"; [ -n "$SOURCE_KEY" ] ;;\n'
+            '  *"wireless.mgmt.ssid"*) echo mt3000-mgmt ;;\n'
+            '  *"wireless.mgmt.device"*) echo radio1 ;;\n'
+            '  *"wireless.mgmt.network"*) echo lan ;;\n'
+            '  *"wireless.mgmt.mode"*) echo ap ;;\n'
+            '  *"wireless.mgmt.encryption"*) echo psk2 ;;\n'
+            '  *"wireless.mgmt.disabled"*) echo 0 ;;\n'
+            '  *"wireless.mgmt"*) [ -n "$EXISTING_KEY" ] ;;\n'
             '  *"wireless.ssid5.disabled"*) echo 1 ;;\n'
             '  *"wireless.ssid5.ssid"*) echo 5 ;;\n'
             '  *"wireless.ssid5"*) exit 0 ;;\n'
@@ -321,6 +371,8 @@ class TestMgmtKeyFile:
         env = dict(os.environ)
         env["PATH"] = f"{stubs}:{env['PATH']}"
         env["GATE_STATE_DIR"] = str(tmp_path / "state")
+        env["EXISTING_KEY"] = existing_key or ""
+        env["SOURCE_KEY"] = source_key
         if key_file is not None:
             env["GATE_MGMT_KEY_FILE"] = key_file
         proc = subprocess.run(["/bin/sh", str(daemon), "boot-safe"], env=env,
@@ -336,6 +388,20 @@ class TestMgmtKeyFile:
         assert calls.count("uci commit") == 1, calls
         assert calls.count("wifi reconf radio1") == 1, calls
         assert "filekey12345" not in output
+
+    def test_explicit_key_file_is_authoritative_and_rotates_a_different_key(self, tmp_path):
+        key_file = tmp_path / "mgmt.key"
+        key_file.write_text("filekey12345\n")
+        calls, _ = self._boot_safe(tmp_path, key_file=str(key_file), existing_key="oldkey12345")
+        assert "uci set wireless.mgmt.key=filekey12345" in calls, calls
+        assert "oldkey12345" not in calls.replace("uci -q get wireless.mgmt.key", "")
+        assert calls.count("uci commit") == 1, calls
+
+    def test_a_source_key_never_replaces_a_working_credential(self, tmp_path):
+        calls, _ = self._boot_safe(tmp_path, key_file=None, existing_key="oldkey12345",
+                                   source_key="srckey12345")
+        assert "srckey12345" not in calls, calls
+        assert "uci commit" not in calls, calls   # nothing to change
 
     def test_without_any_key_it_fails_closed_and_writes_nothing(self, tmp_path):
         calls, _ = self._boot_safe(tmp_path, key_file=None)

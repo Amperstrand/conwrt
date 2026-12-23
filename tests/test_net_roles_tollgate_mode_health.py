@@ -110,3 +110,5 @@ class TestTollgateModeHealth:
     def test_the_default_path_is_the_mt3000_gate_state_file(self):
         # the two presets are tied together by this path; change both or neither
         assert "TOLLGATE_MODE_HEALTH_STATE:-/var/run/mt3000-ssid-gate/state" in _MODE_DAEMON
+        # longer than one default gate poll cycle (5 s interval + probes)
+        assert "TOLLGATE_MODE_HEALTH_MAX_AGE:-120" in _MODE_DAEMON

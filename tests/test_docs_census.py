@@ -37,6 +37,15 @@ def _census() -> tuple[list[str], list[str], list[str]]:
     return pinned_2410, pinned_2512, unpinned
 
 
+def test_every_model_is_in_exactly_one_census_group() -> None:
+    """A pin outside 24.10.x/25.12.x would otherwise vanish from the counts."""
+    pinned_2410, pinned_2512, unpinned = _census()
+    every = pinned_2410 + pinned_2512 + unpinned
+    assert len(every) == len(set(every)), "a model landed in two groups"
+    assert len(every) == len(list(MODELS.glob("*.json"))), sorted(
+        {p.stem for p in MODELS.glob("*.json")} - set(every))
+
+
 def test_deprecation_doc_census_matches_the_corpus() -> None:
     doc = _doc("DEPRECATION-24.10.md")
     pinned_2410, pinned_2512, unpinned = _census()

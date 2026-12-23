@@ -72,8 +72,10 @@ ensure_mgmt() {
         *) log "error: mgmt_encryption must be psk2, psk3, or sae"; return 1 ;;
     esac
     credential=""
+    credential_from_file=0
     if [ -n "$MGMT_KEY_FILE" ] && [ -r "$MGMT_KEY_FILE" ]; then
         credential="$(cat "$MGMT_KEY_FILE" 2>/dev/null || true)"
+        [ -n "$credential" ] && credential_from_file=1
     fi
     if [ -z "$credential" ]; then
         for src in $MGMT_KEY_SOURCE; do
@@ -83,7 +85,10 @@ ensure_mgmt() {
     fi
     exists=0
     uci -q get "wireless.$MGMT_SECTION" >/dev/null 2>&1 && exists=1
-    if [ "$exists" = "1" ]; then
+    # An explicit key file is authoritative (it rotates a different existing
+    # key). A key reused from mgmt_key_source only fills in a missing one and
+    # never replaces a working credential.
+    if [ "$exists" = "1" ] && [ "$credential_from_file" != "1" ]; then
         existing="$(uci -q get "wireless.$MGMT_SECTION.key" 2>/dev/null || true)"
         [ -n "$existing" ] && credential="$existing"
     fi
@@ -171,9 +176,8 @@ iface_status() {
     up="$(printf '%s' "$st" | jsonfilter -e '@.up' 2>/dev/null || true)"
     dev="$(printf '%s' "$st" | jsonfilter -e '@.l3_device' 2>/dev/null || true)"
     gw="$(printf '%s' "$st" | jsonfilter -e '@.route[0].nexthop' 2>/dev/null || true)"
-    # netifd's ubus status omits the route metric; read the live route so a
-    # config whose base metric differs from the real one still demotes the
-    # route netifd actually installed (and restores that same metric).
+    # netifd's ubus status omits the route metric. Read it for the state
+    # file and the mismatch warning only — never as the demotion base.
     metric=""
     if [ -n "$gw" ]; then
         metric="$(ip -4 route show default via "$gw" dev "$dev" 2>/dev/null \
@@ -206,12 +210,39 @@ apply_uplink_metric() {
     down="$((base + DOWN_METRIC_OFFSET))"
     case "$health" in
         up)
+            # Always restore to the configured base and always from the
+            # configured base: the demoted value is never read back.
             ip -4 route replace default via "$gw" dev "$dev" metric "$base" 2>/dev/null || true
             ip -4 route del default via "$gw" dev "$dev" metric "$down" 2>/dev/null || true
+            # anything else in the demoted range is ours (or an older
+            # daemon's ratcheted leftover) — drop it
+            ip -4 route show default via "$gw" dev "$dev" 2>/dev/null | while read -r line; do
+                case "$line" in
+                    *"metric "*) m=${line##*metric }; m=${m%% *} ;;
+                    *) continue ;;
+                esac
+                case "$m" in ''|*[!0-9]*) continue ;; esac
+                [ "$m" -ge "$down" ] && ip -4 route del default via "$gw" dev "$dev" metric "$m" 2>/dev/null
+            done
             ;;
         down)
+            # Demote, then remove every other default route for this uplink,
+            # so netifd's own route cannot win while the uplink is unhealthy
+            # even when its metric differs from the configured base.
             ip -4 route replace default via "$gw" dev "$dev" metric "$down" 2>/dev/null || true
-            ip -4 route del default via "$gw" dev "$dev" metric "$base" 2>/dev/null || true
+            ip -4 route show default via "$gw" dev "$dev" 2>/dev/null | while read -r line; do
+                case "$line" in
+                    *"metric "*) m=${line##*metric }; m=${m%% *} ;;
+                    *) m=0 ;;
+                esac
+                case "$m" in ''|*[!0-9]*) continue ;; esac
+                [ "$m" = "$down" ] && continue
+                if [ "$m" = "0" ]; then
+                    ip -4 route del default via "$gw" dev "$dev" 2>/dev/null || true
+                else
+                    ip -4 route del default via "$gw" dev "$dev" metric "$m" 2>/dev/null || true
+                fi
+            done
             ;;
     esac
 }
@@ -225,6 +256,7 @@ init_state() {
         eval "lastgood_${name}=never"
         eval "rm_${name}=unknown"
         eval "obs_${name}=0"
+        eval "warned_${name}=0"
     done
     cycle=0
 }
@@ -267,16 +299,17 @@ poll_once() {
     for spec in $UPLINKS; do
         name="${spec%%:*}"
         base="${spec##*:}"
-        eval "h=\$h_${name}; ok=\$ok_${name}; fail=\$fail_${name}; lastgood=\$lastgood_${name}; obs=\$obs_${name}"
+        eval "h=\$h_${name}; ok=\$ok_${name}; fail=\$fail_${name}; lastgood=\$lastgood_${name}; obs=\$obs_${name}; warned=\$warned_${name}"
+        h0="$h"
 
         st="$(iface_status "$name")"
         up="$(printf '%s\n' "$st" | sed -n '1p')"
         dev="$(printf '%s\n' "$st" | sed -n '2p')"
         gw="$(printf '%s\n' "$st" | sed -n '3p')"
         route_metric="$(printf '%s\n' "$st" | sed -n '4p')"
-        # Apply the demotion to the route netifd actually installed; the
-        # configured base is only a fallback before the route exists.
-        [ -n "$route_metric" ] && base="$route_metric"
+        # `base` stays the CONFIGURED metric. Reading it back from the route
+        # table ratcheted: once this daemon demotes a route, the next poll
+        # took the demoted value for the new base.
 
         good=0
         if [ "$up" = "true" ] && [ -n "$dev" ] && [ -n "$gw" ]; then
@@ -321,7 +354,17 @@ poll_once() {
             fi
         fi
 
-        eval "h_${name}=$h; ok_${name}=$ok; fail_${name}=$fail; lastgood_${name}=$lastgood; rm_${name}=${route_metric:-unknown}; obs_${name}=$obs"
+        # A healthy uplink whose live route metric differs from the configured
+        # base is a config error (demotion still works: it prunes every other
+        # default route for the uplink). Say so once.
+        if [ "$h0" = "up" ] && [ "$h" = "up" ] && [ -n "$route_metric" ] && [ "$route_metric" != "$base" ]; then
+            [ "$warned" = "1" ] || log "warning: uplink $name live route metric $route_metric differs from its configured base $base; demotion uses $base"
+            warned=1
+        else
+            warned=0
+        fi
+
+        eval "h_${name}=$h; ok_${name}=$ok; fail_${name}=$fail; lastgood_${name}=$lastgood; rm_${name}=${route_metric:-unknown}; obs_${name}=$obs; warned_${name}=$warned"
         apply_uplink_metric "$dev" "$gw" "$base" "$h"
 
         if [ "$h" = "up" ]; then

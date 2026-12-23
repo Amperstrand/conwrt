@@ -560,7 +560,8 @@ EOF
                 fi
             done <<< "$lane_data"
             echo "These files are gitignored and would be deleted with the worktree."
-            echo "Preserve them in $REPO_ROOT/data/ (keep mode 0600 on device-credentials.jsonl),"
+            echo "Preserve data/ files in $REPO_ROOT/data/ (keep mode 0600 on device-credentials.jsonl),"
+            echo "and config.toml somewhere outside the lane (or remove it if it is only a copy),"
             echo "remove the lane copy, then re-run: scripts/dev-session.sh stop $name"
             echo "session '$name' NOT stopped: its worktree and its ledger row are kept"
         } >&2
@@ -793,7 +794,7 @@ for pr in json.load(sys.stdin):
             elif compgen -G "$(pid_dir "$(lane_session "$wt")")/*.pid" >/dev/null; then
                 action="PROTECTED (leftover pidfiles — run stop)"
             elif [ -n "$(lane_data_files "$wt")" ]; then
-                action="PROTECTED (lane-local credentials/inventory — run stop)"
+                action="PROTECTED (lane-local credentials/inventory/config/evidence — run stop)"
             else
                 action="retire (remove worktree + branch)"
                 retired=0

@@ -21,7 +21,9 @@ log() { ${TOLLGATE_MODE_LOGGER:-logger} -t tollgate-mode "$@"; }
 # file is fresh, eligibility follows probe health; when it is absent or stale,
 # netifd link state decides exactly as before.
 HEALTH=${TOLLGATE_MODE_HEALTH_STATE:-/var/run/mt3000-ssid-gate/state}
-HEALTH_MAX_AGE=${TOLLGATE_MODE_HEALTH_MAX_AGE:-60}
+# Longer than one gate poll cycle at the default gate settings, so a slow
+# probe cycle cannot flip eligibility between probe health and link state.
+HEALTH_MAX_AGE=${TOLLGATE_MODE_HEALTH_MAX_AGE:-120}
 
 health_fresh() {
     [ -r "$HEALTH" ] || return 1

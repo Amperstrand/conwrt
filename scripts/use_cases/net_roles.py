@@ -27,8 +27,11 @@ enabled list).
 With `auto_switch`, the `tollgate-mode` daemon follows uplink HEALTH when an
 `mt3000-ssid-gate` daemon publishes it (`/var/run/mt3000-ssid-gate/state`,
 `healthy_uplinks=` line): a link that is admin-up but fails the gate's probes
-is skipped for pricing while that state file is fresh (<= 60 s old). With no
-state file, or a stale one, it keeps its original link-state behaviour.
+is skipped for pricing while that state file is fresh (at most 120 s old,
+longer than one gate poll cycle). With no state file, or a stale one, it
+keeps its original link-state behaviour. Uplink NAMES must match: the daemon
+looks up its own `iface` names in the gate's `healthy_uplinks`, so an uplink
+the gate does not monitor counts as unhealthy while the file is fresh.
 """
 from __future__ import annotations
 
@@ -66,7 +69,9 @@ log() { ${TOLLGATE_MODE_LOGGER:-logger} -t tollgate-mode "$@"; }
 # file is fresh, eligibility follows probe health; when it is absent or stale,
 # netifd link state decides exactly as before.
 HEALTH=${TOLLGATE_MODE_HEALTH_STATE:-/var/run/mt3000-ssid-gate/state}
-HEALTH_MAX_AGE=${TOLLGATE_MODE_HEALTH_MAX_AGE:-60}
+# Longer than one gate poll cycle at the default gate settings, so a slow
+# probe cycle cannot flip eligibility between probe health and link state.
+HEALTH_MAX_AGE=${TOLLGATE_MODE_HEALTH_MAX_AGE:-120}
 
 health_fresh() {
     [ -r "$HEALTH" ] || return 1

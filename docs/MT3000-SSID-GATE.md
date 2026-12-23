@@ -21,11 +21,14 @@ The preset installs one procd service, `/usr/bin/mt3000-ssid-gate`, plus the
    alternates good/bad and so never reaches either threshold is treated as
    down once it has been observed `ok_need + fail_need` times without
    resolving (flap guard) — it would otherwise stay `unknown` forever;
-4. reads the live default-route metric netifd installed for that uplink and
-   raises it by `down_metric_offset` while unhealthy (and removes the demoted
-   route when healthy again), so netifd/kernel fail over passively and fail
-   back without a reboot. The `uplinks` base metric is the fallback before a
-   route exists; the demotion always targets the route netifd actually owns;
+4. while an uplink is unhealthy, replaces its default route with one at
+   `base_metric + down_metric_offset` and removes every other default route
+   for that uplink, so netifd/kernel fail over passively; when it is healthy
+   again it restores the route at the configured `base_metric` and drops the
+   demoted one (failback). The configured `base_metric` is authoritative and
+   is never read back from the route table — reading back a route this daemon
+   demoted itself would raise the metric on every poll. A healthy uplink
+   whose live route metric differs from its configured base is logged once;
 5. shows the conditional SSID (`conditional_ssid`, section `gated_section`)
    only while at least one uplink is healthy, and hides it otherwise. The
    toggle is a targeted `wifi reconf <gated_radio>`, which leaves the other
@@ -100,10 +103,13 @@ It never prints a key. `mt3000-ssid-gate once` runs a single probe cycle, and
 - `mgmt_key_file`: the daemon reads a root-only file (provision it mode 0600)
   instead of, or before, the UCI key sources.
 - `mgmt_key`: an explicit PSK. The installer writes it once — under
-  `umask 077`, so the file is 0600 from creation — to `mgmt_key_file`, or to
-  `/etc/conwrt/ssid-gate/mgmt.key` when that is unset. It is never part of the
-  daemon script, the status command does not print it, and Rust `Debug`
-  redacts it. Plan previews redact it (`profile.render.without_secrets`).
+  `umask 077` and then `chmod 600`, so the file is 0600 whether it is new or
+  pre-existing — to `mgmt_key_file`, or to `/etc/conwrt/ssid-gate/mgmt.key`
+  when that is unset, and stops with an error if the write fails. An explicit
+  key file is authoritative: if it differs from the management section's
+  current key, the key is rotated. It is never part of the daemon script, the
+  status command does not print it, and Rust `Debug` redacts it. Plan previews
+  redact it (`profile.render.without_secrets`).
   The configure payload itself carries it once, as any UCI key would, so it
   must only ever live in the local, gitignored `config.toml`. Do not commit it.
 
@@ -120,6 +126,13 @@ It never prints a key. `mt3000-ssid-gate once` runs a single probe cycle, and
 - Blackholing both `usb0` and the STA device: both went unhealthy (metrics
   1020/1030), the conditional SSID was hidden, and the management SSID stayed
   visible; removing the rules restored both routes and the conditional SSID.
+- Failback with the demotion fix (2026-12-23, later the same day): a
+  router-probe blackhole on `usb0` (temporary `nft` rule in the `output` chain
+  only, so forwarded client traffic was unaffected) demoted the default route
+  to metric 1020 and held it there across polls (3 to 6 failed probes) instead
+  of ratcheting, hid the conditional SSID and kept the management SSID up;
+  removing the rule restored metric 20 exactly and showed the conditional SSID
+  again.
 
 Evidence logs are local under `data/cutover/` (gitignored; no keys).
 
@@ -139,14 +152,20 @@ Evidence logs are local under `data/cutover/` (gitignored; no keys).
 
 `net-roles`' `tollgate-mode` daemon consumes this gate's state file directly.
 While `/var/run/mt3000-ssid-gate/state` is fresh (`healthy_uplinks=` line, at
-most 60 s old), a link is eligible for pricing only if the gate's probes say it
-is healthy — an admin-up link that carries nothing no longer keeps a working
+most 120 s old — longer than one gate poll cycle at the gate's default
+settings), a link is eligible for pricing only if the gate's probes say it is
+healthy — an admin-up link that carries nothing no longer keeps a working
 uplink's price. When the file is absent or stale (gate not installed, or its
 daemon dead), `tollgate-mode` keeps its original netifd link-state behaviour,
 so standalone `net-roles` is unchanged. Its `active uplink` log line names the
 source: `probe-health` or `link-state`. The path and the max age are
 env-overridable (`TOLLGATE_MODE_HEALTH_STATE`,
 `TOLLGATE_MODE_HEALTH_MAX_AGE`).
+
+**Uplink names must match.** `tollgate-mode` looks up its own uplink `iface`
+names in the gate's `healthy_uplinks`; the two presets ship different default
+names (`waneth` vs `wan`/`usbwan`/`wwan`), so align them explicitly — an
+uplink the gate does not monitor counts as unhealthy while the file is fresh.
 
 This keeps one probe implementation and one state file, and the two daemons
 never fight over routes: only the gate touches routes.

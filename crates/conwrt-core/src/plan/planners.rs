@@ -3516,11 +3516,14 @@ pub(super) fn plan_ssid_gate(
         let dir = target
             .rsplit_once('/')
             .map_or("/", |(d, _)| if d.is_empty() { "/" } else { d });
+        let q_file = shell_quote(&target);
         let block = format!(
-            "MGMT_KEY={}\n(umask 077; mkdir -p {}; printf '%s\\n' \"$MGMT_KEY\" > {})\nunset MGMT_KEY\n",
+            "MGMT_KEY={}\nmkdir -p {}\n(umask 077; printf '%s\\n' \"$MGMT_KEY\" > {}) \\\n    && chmod 600 {} \\\n    && [ -s {} ] \\\n    || {{ echo \"mt3000-ssid-gate: could not write the management key file\" >&2; exit 1; }}\nunset MGMT_KEY\n",
             shell_quote(&gate.mgmt_key),
             shell_quote(dir),
-            shell_quote(&target)
+            q_file,
+            q_file,
+            q_file
         );
         (target, block)
     };
