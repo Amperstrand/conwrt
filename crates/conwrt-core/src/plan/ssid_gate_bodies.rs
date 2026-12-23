@@ -4,7 +4,7 @@
 
 /// 1.x `_GATE_TEMPLATE` (byte-exact).
 pub(super) const INSTALL_TEMPLATE: &str = r#"mkdir -p /usr/bin /etc/init.d
-cat > /usr/bin/mt3000-ssid-gate << 'GATE_EOF'
+@@MGMT_KEY_WRITE_BLOCK@@cat > /usr/bin/mt3000-ssid-gate << 'GATE_EOF'
 #!/bin/sh
 # conwrt mt3000-ssid-gate: connectivity-aware uplink failover + conditional
 # SSID gate. Generated from config.toml — change the use-case parameters,
@@ -17,7 +17,8 @@ cat > /usr/bin/mt3000-ssid-gate << 'GATE_EOF'
 # ones are restored (failback). At least one healthy uplink keeps conditional
 # SSID "@@CONDITIONAL_SSID@@" (section @@GATED_SECTION@@) visible; otherwise
 # it is hidden. Management SSID "@@MGMT_SSID@@" (section @@MGMT_SECTION@@)
-# stays available and WPA2/WPA3-protected. No secret is printed or logged.
+# stays available and WPA2/WPA3-protected. The key comes from MGMT_KEY_FILE
+# or existing UCI sections and is never embedded in this file or logged.
 PATH="${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}"
 export PATH
 
@@ -43,8 +44,6 @@ MGMT_NETWORK="${GATE_MGMT_NETWORK:-@@MGMT_NETWORK@@}"
 MGMT_ENCRYPTION="${GATE_MGMT_ENCRYPTION:-@@MGMT_ENCRYPTION@@}"
 MGMT_KEY_SOURCE="${GATE_MGMT_KEY_SOURCE:-@@MGMT_KEY_SOURCE@@}"
 MGMT_KEY_FILE="${GATE_MGMT_KEY_FILE:-@@MGMT_KEY_FILE@@}"
-@@MGMT_KEY_ASSIGNMENT@@
-if [ -n "${GATE_MGMT_KEY:-}" ]; then MGMT_KEY="$GATE_MGMT_KEY"; fi
 UPLINK_SECTION="${GATE_UPLINK_SECTION:-@@UPLINK_SECTION@@}"
 UPLINK_SSID="${GATE_UPLINK_SSID:-@@UPLINK_SSID@@}"
 LOG_TAG="${GATE_LOG_TAG:-@@LOG_TAG@@}"
@@ -73,9 +72,7 @@ ensure_mgmt() {
         *) log "error: mgmt_encryption must be psk2, psk3, or sae"; return 1 ;;
     esac
     credential=""
-    if [ -n "$MGMT_KEY" ]; then
-        credential="$MGMT_KEY"
-    elif [ -n "$MGMT_KEY_FILE" ] && [ -r "$MGMT_KEY_FILE" ]; then
+    if [ -n "$MGMT_KEY_FILE" ] && [ -r "$MGMT_KEY_FILE" ]; then
         credential="$(cat "$MGMT_KEY_FILE" 2>/dev/null || true)"
     fi
     if [ -z "$credential" ]; then
@@ -227,6 +224,7 @@ init_state() {
         eval "fail_${name}=0"
         eval "lastgood_${name}=never"
         eval "rm_${name}=unknown"
+        eval "obs_${name}=0"
     done
     cycle=0
 }
@@ -242,9 +240,9 @@ write_state() {
         for spec in $UPLINKS; do
             name="${spec%%:*}"
             base="${spec##*:}"
-            eval "h=\$h_${name}; ok=\$ok_${name}; fail=\$fail_${name}; lg=\$lastgood_${name}; rm=\$rm_${name}"
-            printf 'uplink_%s=%s base_metric=%s route_metric=%s ok_streak=%s fail_streak=%s last_ok=%s\n' \
-                "$name" "$h" "$base" "$rm" "$ok" "$fail" "$lg"
+            eval "h=\$h_${name}; ok=\$ok_${name}; fail=\$fail_${name}; lg=\$lastgood_${name}; rm=\$rm_${name}; obs=\$obs_${name}"
+            printf 'uplink_%s=%s base_metric=%s route_metric=%s ok_streak=%s fail_streak=%s obs_streak=%s last_ok=%s\n' \
+                "$name" "$h" "$base" "$rm" "$ok" "$fail" "$obs" "$lg"
         done
         printf 'healthy_uplinks=%s\n' "${healthy_list:-none}"
         printf 'active_default=%s\n' "${active:-none}"
@@ -269,7 +267,7 @@ poll_once() {
     for spec in $UPLINKS; do
         name="${spec%%:*}"
         base="${spec##*:}"
-        eval "h=\$h_${name}; ok=\$ok_${name}; fail=\$fail_${name}; lastgood=\$lastgood_${name}"
+        eval "h=\$h_${name}; ok=\$ok_${name}; fail=\$fail_${name}; lastgood=\$lastgood_${name}; obs=\$obs_${name}"
 
         st="$(iface_status "$name")"
         up="$(printf '%s\n' "$st" | sed -n '1p')"
@@ -308,7 +306,22 @@ poll_once() {
             fi
         fi
 
-        eval "h_${name}=$h; ok_${name}=$ok; fail_${name}=$fail; lastgood_${name}=$lastgood; rm_${name}=${route_metric:-unknown}"
+        # Flap guard: a link that alternates good/bad every probe never
+        # reaches OK_NEED or FAIL_NEED, so it would stay "unknown" forever —
+        # never demoted, yet never healthy. Once it has been observed
+        # OK_NEED + FAIL_NEED times without resolving, treat it as down.
+        if [ "$h" != "unknown" ]; then
+            obs=0
+        else
+            obs=$((obs + 1))
+            if [ "$obs" -ge "$((OK_NEED + FAIL_NEED))" ]; then
+                h="down"
+                obs=0
+                log "event: uplink $name unresolved after $((OK_NEED + FAIL_NEED)) probes (flapping) - treated as down"
+            fi
+        fi
+
+        eval "h_${name}=$h; ok_${name}=$ok; fail_${name}=$fail; lastgood_${name}=$lastgood; rm_${name}=${route_metric:-unknown}; obs_${name}=$obs"
         apply_uplink_metric "$dev" "$gw" "$base" "$h"
 
         if [ "$h" = "up" ]; then
@@ -394,7 +407,7 @@ case "$MODE" in
         ;;
 esac
 GATE_EOF
-chmod @@GATE_MODE@@ /usr/bin/mt3000-ssid-gate
+chmod 755 /usr/bin/mt3000-ssid-gate
 cat > /etc/init.d/mt3000-ssid-gate << 'INIT_EOF'
 #!/bin/sh /etc/rc.common
 # conwrt mt3000-ssid-gate: procd service. START=18 runs before the network

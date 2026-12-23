@@ -65,7 +65,8 @@ class TestRendering:
             'MGMT_NETWORK="${GATE_MGMT_NETWORK:-lan}"',
             'MGMT_ENCRYPTION="${GATE_MGMT_ENCRYPTION:-psk2}"',
             'MGMT_KEY_SOURCE="${GATE_MGMT_KEY_SOURCE:-default_radio1 ssid5}"',
-            'MGMT_KEY=',
+            'MGMT_KEY_FILE="${GATE_MGMT_KEY_FILE:-}"',
+            "chmod 755 /usr/bin/mt3000-ssid-gate",
             'UPLINK_SSID="${GATE_UPLINK_SSID:-2.4}"',
             'LOG_TAG="${GATE_LOG_TAG:-mt3000-ssid-gate}"',
             'STATE_DIR="${GATE_STATE_DIR:-/var/run/mt3000-ssid-gate}"',
@@ -81,8 +82,9 @@ class TestRendering:
 
     def test_default_never_embeds_a_management_key(self):
         s = _script()
-        assert "MGMT_KEY=''" not in s
-        assert "MGMT_KEY=" in s
+        assert "MGMT_KEY='" not in s
+        assert "umask 077" not in s
+        assert 'MGMT_KEY_FILE="${GATE_MGMT_KEY_FILE:-}"' in s
         assert not names_a_secret(s)
 
     def test_custom_params_reach_the_payload(self):
@@ -146,15 +148,27 @@ class TestRendering:
         rendered = render_shell(_build_ops(params))
         assert rendered == _script(params)
 
-    def test_explicit_key_is_embedded_for_apply_but_redacted_for_display(self):
+    def test_explicit_key_goes_to_a_0600_file_not_the_daemon(self):
         secret = "correct-horse-battery"
         s = _script({"mgmt_key": secret})
         assert f"MGMT_KEY='{secret}'" in s
-        assert "chmod 700 /usr/bin/mt3000-ssid-gate" in s
+        assert "(umask 077; mkdir -p '/etc/conwrt/ssid-gate'; printf" in s
+        assert "> '/etc/conwrt/ssid-gate/mgmt.key')" in s
+        assert secret not in _daemon(s), "the daemon script must not carry the key"
+        assert 'MGMT_KEY_FILE="${GATE_MGMT_KEY_FILE:-/etc/conwrt/ssid-gate/mgmt.key}"' in _daemon(s)
+        # Display: the named assignment is what the preview redactor hides.
         assert names_a_secret(s)
         shown = without_secrets(s)
         assert secret not in shown
         assert "<redacted>" in shown
+
+    def test_explicit_key_honours_a_custom_key_file(self):
+        secret = "correct-horse-battery"
+        s = _script({"mgmt_key": secret, "mgmt_key_file": "/etc/keys/mg.key"})
+        assert "mkdir -p '/etc/keys'; printf" in s
+        assert "> '/etc/keys/mg.key')" in s
+        assert secret not in _daemon(s)
+        assert 'MGMT_KEY_FILE="${GATE_MGMT_KEY_FILE:-/etc/keys/mg.key}"' in _daemon(s)
 
 
 class TestValidation:
@@ -235,7 +249,6 @@ class TestStatusCommand:
         env = dict(os.environ)
         env["PATH"] = f"{stubs}:{env['PATH']}"
         env["GATE_STATE_DIR"] = str(state)
-        env["GATE_MGMT_KEY"] = "supersecret-do-not-print"
         proc = subprocess.run(
             ["/bin/sh", str(daemon), "status"],
             env=env, capture_output=True, text=True, timeout=10,

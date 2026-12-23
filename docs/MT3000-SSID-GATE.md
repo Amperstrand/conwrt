@@ -17,7 +17,10 @@ The preset installs one procd service, `/usr/bin/mt3000-ssid-gate`, plus the
    `curl --interface <dev>` (the fallback exists because some upstreams drop
    router-originated ICMP while forwarded traffic works);
 3. debounces the result: `ok_need` consecutive good probes mark an uplink
-   healthy, `fail_need` consecutive bad probes mark it unhealthy;
+   healthy, `fail_need` consecutive bad probes mark it unhealthy. A link that
+   alternates good/bad and so never reaches either threshold is treated as
+   down once it has been observed `ok_need + fail_need` times without
+   resolving (flap guard) — it would otherwise stay `unknown` forever;
 4. reads the live default-route metric netifd installed for that uplink and
    raises it by `down_metric_offset` while unhealthy (and removes the demoted
    route when healthy again), so netifd/kernel fail over passively and fail
@@ -62,8 +65,8 @@ All parameters live under `[use_cases.mt3000-ssid-gate]` in `config.toml`
 | `mgmt_network` | `lan` | Network attached to the management SSID |
 | `mgmt_encryption` | `psk2` | `psk2`, `psk3`, or `sae` — never open |
 | `mgmt_key_source` | `default_radio1 ssid5` | Existing sections whose key is reused at runtime |
-| `mgmt_key_file` | empty | Optional root-only file holding the PSK |
-| `mgmt_key` | empty | Optional explicit PSK (8–63 printable ASCII); previews redact it; the daemon file is installed mode 700 |
+| `mgmt_key_file` | empty | Root-only file the daemon reads the PSK from (the installer writes `mgmt_key` here) |
+| `mgmt_key` | empty | Optional explicit PSK (8–63 printable ASCII); written once to a 0600 key file, never into the daemon |
 | `uplink_ssid` | `2.4` | Upstream STA SSID reported by status (not configured here) |
 | `uplink_section` | `wwan_sta` | `wireless` STA section reported by status |
 | `boot_safe` | `true` | Hide the conditional SSID before network-up |
@@ -94,13 +97,15 @@ It never prints a key. `mt3000-ssid-gate once` runs a single probe cycle, and
 - Default: no PSK is embedded in the generated script. At runtime the daemon
   reads an existing `wireless.<section>.key` and writes it into the management
   section; it never logs the value. This is the recommended path.
-- `mgmt_key_file`: the daemon reads a root-only file (mode 0600) instead.
-  Provision it out-of-band; the generated script contains only the path.
-- `mgmt_key`: an explicit PSK. It is written into the generated configure
-  script and then into UCI, so it must only ever live in the local, gitignored
-  `config.toml`. Plan previews redact it (`profile.render.without_secrets`);
-  the status command does not print it, the Rust `Debug` output redacts it,
-  and the daemon file is installed mode 700. Do not commit it.
+- `mgmt_key_file`: the daemon reads a root-only file (provision it mode 0600)
+  instead of, or before, the UCI key sources.
+- `mgmt_key`: an explicit PSK. The installer writes it once — under
+  `umask 077`, so the file is 0600 from creation — to `mgmt_key_file`, or to
+  `/etc/conwrt/ssid-gate/mgmt.key` when that is unset. It is never part of the
+  daemon script, the status command does not print it, and Rust `Debug`
+  redacts it. Plan previews redact it (`profile.render.without_secrets`).
+  The configure payload itself carries it once, as any UCI key would, so it
+  must only ever live in the local, gitignored `config.toml`. Do not commit it.
 
 ## Live evidence (2026-12-23, GL-MT3000 / OpenWrt 25.12.7)
 

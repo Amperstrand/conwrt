@@ -1643,7 +1643,7 @@ fn ssid_gate_payload_defaults_and_substitutions() {
         "CONDITIONAL_SSID=\"${GATE_CONDITIONAL_SSID:-5}\"",
         "MGMT_SSID=\"${GATE_MGMT_SSID:-mt3000-mgmt}\"",
         "MGMT_KEY_SOURCE=\"${GATE_MGMT_KEY_SOURCE:-default_radio1 ssid5}\"",
-        "MGMT_KEY=",
+        "chmod 755 /usr/bin/mt3000-ssid-gate",
         "flock -n 9",
         "curl -4 --interface",
         "exec /usr/bin/mt3000-ssid-gate status",
@@ -1703,7 +1703,23 @@ fn ssid_gate_payload_defaults_and_substitutions() {
         ..SsidGateProfile::default()
     })));
     assert!(explicit.contains("MGMT_KEY='correct-horse-battery'"));
-    assert!(explicit.contains("chmod 700 /usr/bin/mt3000-ssid-gate"));
+    let key_at = explicit.find("MGMT_KEY='").expect("key assignment");
+    assert!(
+        explicit[key_at..].starts_with(
+            "MGMT_KEY='correct-horse-battery'\n(umask 077; mkdir -p '/etc/conwrt/ssid-gate'; printf"
+        ),
+        "unexpected key block: {}",
+        &explicit[key_at..(key_at + 160).min(explicit.len())]
+    );
+    let daemon_start = explicit
+        .find("cat > /usr/bin/mt3000-ssid-gate << 'GATE_EOF'\n")
+        .expect("daemon heredoc");
+    let daemon = &explicit[daemon_start..];
+    let daemon = daemon.split("\nGATE_EOF").next().unwrap();
+    assert!(
+        !daemon.contains("correct-horse-battery"),
+        "key leaked into daemon"
+    );
     assert!(!explicit.contains("@@"));
     let debug = format!(
         "{:?}",

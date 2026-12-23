@@ -130,9 +130,10 @@ wan_ssh = false
 # mgmt_network = "lan"
 # mgmt_encryption = "psk2"        # psk2, psk3, or sae — never open
 # mgmt_key_source = "default_radio1 ssid5"  # reuse an existing UCI key at runtime
-# # mgmt_key_file = "/etc/conwrt/ssid-gate/mgmt.key"  # optional root-only PSK file
-# # mgmt_key = "..."              # optional explicit PSK — never commit it; the
-# #                               # default reuses mgmt_key_source and embeds nothing
+# # mgmt_key_file = "/etc/conwrt/ssid-gate/mgmt.key"  # root-only PSK file the daemon reads
+# # mgmt_key = "..."              # optional explicit PSK — never commit it. The installer
+# #                               # writes it to a 0600 key file (mgmt_key_file, or the
+# #                               # default path above); the daemon script never carries it.
 # uplink_ssid = "2.4"            # reported by status (the STA itself is configured elsewhere)
 # uplink_section = "wwan_sta"
 # boot_safe = true                # hide the conditional SSID before network-up
