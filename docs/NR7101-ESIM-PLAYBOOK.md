@@ -455,8 +455,12 @@ POST /esim/purchase → bolt11 → pay → POST /esim/complete.
 APDU on-router + HTTP relayed to an interneted host (`LPAC_HTTP=stdio`);
 the host relay does TLS against the GSMA RSP2 Root CI1 — `relay.py` verifies
 the chain and the host name against the bundled `tools/nadanada/gsma-ci-bundle.pem`
-and pins no SPKI (2026-12-07 wording) — and the default system store CANNOT
-verify the SM-DP+ chain.
+and pins the SM-DP+'s SPKI (the #1355 fold: a pinned host must match on first
+use, an unpinned one is refused under `NADANADA_RELAY_REQUIRE_PIN=1`) — and
+the default system store CANNOT verify the SM-DP+ chain. The provisioner
+passes the matching ID as the `@@CODE@@` sentinel, substituted on the unit
+from a 0600 file staged over ssh's stdin: the credential never appears in an
+argv, a command line, or a transcript.
 
 ```sh
 lpac profile download -s <smdp> -m <matching-id> -i <imei>
@@ -465,6 +469,12 @@ lpac profile download -s <smdp> -m <matching-id> -i <imei>
 # device. The provisioner asks the gates first (qmi_owners) — one reader per
 # QMI control device (#970).
 ```
+
+**Before the paid step, the verdict**: the provisioner's Phase 4b runs
+`sh tools/nadanada/nr7101-esim-gates.sh preflight --collect-cold-reset` (the
+one pre-flight surface, #1355): the cold re-power with attempt-scoped
+evidence, the bundle closure, the uqmi verbs and the HTTP path, all decided
+by the verdict module — `BLOCKED` stops the run before the code is spent.
 
 **THE CONSUMPTION RULE**: with this build, failures before
 `getBoundProfilePackage` leave the code usable (the order is preserved);
@@ -525,8 +535,10 @@ likely cost wwand two UIM channel opens, and the eUICC answered `6A81` to
 every MANAGE CHANNEL until rung 4 cleared it. `sh nr7101-esim-gates.sh
 qmi_owners` lists the holders, and every `uqmi` in the gates goes through that
 check. G3's cold re-power is uqmi too: on a wwand unit the documented re-power
-is rung 4, and the provisioner stops before the paid step
-(`NADANADA_SKIP_REPOWER=1` says the toggle was done).
+is rung 4, and the provisioner stops before the paid step — open the
+daemon-stop window (`tools/nadanada/wwand-window.sh`, restart armed first) so
+the collector can run; the old `NADANADA_SKIP_REPOWER=1` bypass is gone
+(#1355): an unproven load session is not a spendable state.
 
 **ONE reader per AT port (#977).** On a unit that runs wwand, lpac is the
 second reader by design: `ubus call wwand status` reports `at_tty:

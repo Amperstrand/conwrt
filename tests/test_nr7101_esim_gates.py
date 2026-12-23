@@ -979,30 +979,41 @@ def test_no_lpac_call_bypasses_the_guard():
 
 
 # --------------------------------------------------------------------------
-# the provisioner must actually call the repower before the paid step
+# the provisioner must actually run the pre-flight verdict before the paid step
 # --------------------------------------------------------------------------
 def test_provisioner_runs_g3_before_the_download():
     """The biggest omission: the original script had no cold re-power at all."""
     text = PROVISION.read_text()
     assert "PHASE 4b" in text, "the G3 phase is missing from the provisioner"
-    assert "gate_cold_repower" in text, "the provisioner must delegate to the tested sequence"
+    assert "preflight" in text, "the provisioner must call the one gate surface"
 
     # and it must run BEFORE the download, not after
     i_repower = text.index("PHASE 4b")
     i_download = text.index("PHASE 5")
     assert i_repower < i_download, "G3 must precede the paid download"
 
-    # skipping must be possible but explicit and loud
-    assert "NADANADA_SKIP_REPOWER" in text
+    # the old bypass is GONE and must stay gone: NADANADA_SKIP_REPOWER let
+    # the paid step run on an unproven load session, which is exactly what
+    # the verdict exists to refuse (the #1355 fold removed it deliberately;
+    # the header and Phase 4b comments record why — comments may name it,
+    # code may not)
+    code_text = "\n".join(
+        ln for ln in text.splitlines() if not ln.lstrip().startswith("#")
+    )
+    assert "NADANADA_SKIP_REPOWER" not in code_text, (
+        "NADANADA_SKIP_REPOWER must not come back: it bypassed the verdict"
+    )
 
 
 def test_provisioner_refuses_to_spend_without_a_clean_session():
-    """If the repower cannot be proven, the code must not be spent."""
+    """If the verdict is not READY, the code must not be spent."""
     text = PROVISION.read_text()
     i = text.index("PHASE 4b")
-    block = text[i : i + 2000]
-    assert "die " in block, "a failed re-power must die, not continue to the download"
+    block = text[i : i + 3000]
+    assert "die " in block, "a blocked verdict must die, not continue to the download"
     assert "do NOT spend the code" in block
+    # the verdict line, not the exit status alone, is the gate
+    assert "VERDICT: READY" in block
 
 
 def test_gates_script_has_no_state_mutating_default():
@@ -1094,8 +1105,12 @@ case "$*" in
   *qmi_owners*)         cat > /dev/null; cat "$SHIM/owners.out" 2>/dev/null || echo free ;;
   *at_owners*)          cat > /dev/null; cat "$SHIM/at-owners.out" 2>/dev/null || echo free ;;
   *"ubus call wwand status"*) cat "$SHIM/ubus.out" 2>/dev/null ;;
-  *gate_cold_repower*)  cat > /dev/null; cat "$SHIM/repower.out" 2>/dev/null
-                        [ ! -f "$SHIM/repower.rc" ] || exit "$(cat "$SHIM/repower.rc")" ;;
+  *"cat >"*)
+    # the matching-ID staging: arrives over STDIN (never the command line);
+    # the staged payload is kept so a test can prove the argv stayed clean.
+    code="$(cat)"
+    printf '%s' "$code" > "$SHIM/staged-code.txt"
+    echo staged ;;
 esac
 exit 0
 """,
@@ -1123,6 +1138,14 @@ rc_for() {
   [ ! -f "$SHIM/$1.rc" ] || exit "$(cat "$SHIM/$1.rc")"
 }
 case "$*" in
+  # the gates script's preflight subcommand execs python3 with the esim
+  # module; the shim stands in for collect+verdict together (the collector
+  # and the verdict have their own suites). preflight.out is the verdict
+  # transcript; the provisioner gates on BOTH the exit status and the
+  # VERDICT: READY line.
+  *esim/preflight.py*)
+    printf 'preflight %s\\n' "$*" >> "$SHIM/calls.log"
+    answer preflight; rc_for preflight ;;
   *"profile list"*)        answer profile-list; rc_for profile-list ;;
   *"notification list"*)   answer notification-list; rc_for notification-list ;;
   *"notification process"*) echo '{"type":"lpa","payload":{"code":0,"message":"success"}}'; rc_for notification-process ;;
@@ -1176,12 +1199,22 @@ OK_PROFILE_LIST = '{"type":"lpa","payload":{"code":0,"message":"success","data":
 OK_NOTIFICATIONS = (
     '{"type":"lpa","payload":{"code":0,"message":"success","data":[{"seqNumber":1,"iccid":"89000000000000000001"}]}}'
 )
-PROOF_LINE = "[gate] PASS  card ready again after 1s\n"
+READY_VERDICT = (
+    "[gate] PASS  cold_reset: state sequence matches\n"
+    "[gate] PASS  bundle: binary runs, driver loads, no unresolved sonames\n"
+    "VERDICT: READY — all gates pass; a download may be attempted.\n"
+)
+BLOCKED_VERDICT = (
+    "[FAIL] cold_reset_evidence: no cold-reset evidence at /tmp/g3-evidence.json\n"
+    "VERDICT: BLOCKED — do not spend an activation code.\n"
+)
 
 
 def _green_before_repower(run):
+    """Everything a run needs to reach Phase 5: Gate 0 reads + the pre-flight verdict."""
     (run.shim_dir / "profile-list.out").write_text(OK_PROFILE_LIST + "\n")
     (run.shim_dir / "notification-list.out").write_text(OK_NOTIFICATIONS + "\n")
+    (run.shim_dir / "preflight.out").write_text(READY_VERDICT)
 
 
 def test_provisioner_gate0_is_not_satisfied_by_the_notification_list(provisioner):
@@ -1213,7 +1246,6 @@ def test_provisioner_reads_the_imei_on_the_router_even_without_uqmi_on_the_host(
     """`command -v uqmi` ran on the HOST and was always false: the primary path was dead."""
     _green_before_repower(provisioner)
     (provisioner.shim_dir / "imei.out").write_text('"123456789012345"\n')
-    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
     assert not (provisioner.shim_dir / "uqmi").exists(), "the shim dir must not carry uqmi"
     r, out = provisioner()
     assert "PHASE 4b" in out, out
@@ -1221,30 +1253,87 @@ def test_provisioner_reads_the_imei_on_the_router_even_without_uqmi_on_the_host(
     assert "uqmi -t 8000" in ssh_calls and "--get-imei" in ssh_calls
     assert "IMEI: 123456789012345" in out, "the router-side IMEI never reached the download arguments"
     assert " -i 123456789012345" in (provisioner.shim_dir / "relay.args").read_text()
-    assert "cold re-power OK" in out
+    assert "pre-flight verdict READY" in out
 
 
-def test_provisioner_repower_verdict_needs_the_proof_line(provisioner):
-    """ssh exited 0 and printed nothing: not a re-power proof."""
+def test_provisioner_verdict_needs_the_ready_line(provisioner):
+    """The verdict subcommand exited 0 and printed nothing: not a READY."""
     _green_before_repower(provisioner)
-    (provisioner.shim_dir / "repower.out").write_text("")  # empty transcript, exit 0
+    (provisioner.shim_dir / "preflight.out").write_text("")  # empty transcript, exit 0
     r, out = provisioner()
     assert r.returncode != 0, out
-    assert "carries no 'card ready again' proof" in out
-    assert "PHASE 5" not in out, "the code was spent after an unproven re-power"
+    assert "pre-flight verdict BLOCKED" in out
+    assert "PHASE 5" not in out, "the code was spent after an unproven verdict"
 
 
-def test_provisioner_refuses_a_failed_repower_before_the_paid_step(provisioner):
+def test_provisioner_refuses_a_blocked_verdict_before_the_paid_step(provisioner):
     _green_before_repower(provisioner)
-    (provisioner.shim_dir / "repower.out").write_text(
-        "[gate] FAIL  card still answers after power-off — not a real reset\n"
-    )
-    (provisioner.shim_dir / "repower.rc").write_text("1")
+    (provisioner.shim_dir / "preflight.out").write_text(BLOCKED_VERDICT)
+    (provisioner.shim_dir / "preflight.rc").write_text("1")
     r, out = provisioner()
     assert r.returncode != 0, out
     assert "do NOT spend the code" in out
-    assert "not a real reset" in out, "the gate's reason must reach the operator"
+    assert "VERDICT: BLOCKED" in out, "the verdict's reason must reach the operator"
     assert "PHASE 5" not in out
+    assert "profile download" not in (provisioner.shim_dir / "relay.args").read_text(), (
+        "the download ran after a BLOCKED verdict"
+    )
+
+
+def test_provisioner_runs_the_verdict_between_the_imei_and_the_download(provisioner):
+    """Gate-before-spend ordering (#1355): the verdict is the LAST thing before Phase 5."""
+    _green_before_repower(provisioner)
+    (provisioner.shim_dir / "imei.out").write_text('"123456789012345"\n')
+    r, out = provisioner()
+    assert "PHASE 5" in out, out  # the stub download fails; reaching it is the point
+    calls = (provisioner.shim_dir / "calls.log").read_text().splitlines()
+    verdict_lines = [i for i, c in enumerate(calls) if c.startswith("preflight ")]
+    download_lines = [i for i, c in enumerate(calls) if "profile download" in c]
+    assert verdict_lines, "the pre-flight verdict never ran"
+    assert download_lines, "the download never ran"
+    assert verdict_lines[0] < download_lines[0], "the verdict must precede the paid step"
+
+
+def test_provisioner_the_matching_id_never_appears_in_an_argv(provisioner):
+    """The credential that spends the order rides ssh's STDIN, not a command line.
+
+    Before the fold the matching ID was a plain relay argument: visible in the
+    host's ps, the unit's remote command line, and every transcript.
+    """
+    _green_before_repower(provisioner)
+    r, out = provisioner()
+    assert "PHASE 5" in out, out  # the stub download fails; reaching it is the point
+    relay_args = (provisioner.shim_dir / "relay.args").read_text()
+    ssh_args = (provisioner.shim_dir / "ssh.args").read_text()
+    assert "ABC123" not in relay_args, "the matching ID reached the relay's argv"
+    assert "ABC123" not in ssh_args, "the matching ID reached an ssh command line"
+    assert "-m @@CODE@@" in relay_args, "the sentinel must name where the code goes"
+    staged = (provisioner.shim_dir / "staged-code.txt").read_text()
+    assert staged == "ABC123", "the matching ID must be staged over stdin exactly once"
+
+
+def test_provisioner_refuses_to_spend_when_staging_fails(provisioner):
+    """No staged file, no download: the sentinel would substitute nothing."""
+    _green_before_repower(provisioner)
+    ssh = provisioner.shim_dir / "ssh"
+    ssh.write_text(
+        "#!/bin/sh\n"
+        'printf \'%s\\n\' "$*" >> "$SHIM/ssh.args"\n'
+        'case "$*" in\n'
+        '  *at_owners*) cat > /dev/null; echo free ;;\n'
+        '  *qmi_owners*) cat > /dev/null; echo free ;;\n'
+        '  *"cat >"*) cat > /dev/null; exit 255 ;;\n'
+        'esac\n'
+        "exit 0\n"
+    )
+    ssh.chmod(ssh.stat().st_mode | 0o111)
+    r, out = provisioner()
+    assert r.returncode != 0, out
+    assert "refusing to spend the code" in out
+    # the phase banner prints before the staging; the pin is that nothing was SPENT
+    assert "profile download" not in (provisioner.shim_dir / "relay.args").read_text(), (
+        "the download ran with no staged code"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -1267,7 +1356,6 @@ def test_provisioner_never_runs_uqmi_on_a_held_device(provisioner):
     _green_before_repower(provisioner)
     (provisioner.shim_dir / "owners.out").write_text(HELD)
     (provisioner.shim_dir / "imei.out").write_text('"123456789012345"\n')
-    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
     r, out = provisioner()
     assert r.returncode != 0, out
     assert "do NOT spend the code" in out
@@ -1275,35 +1363,45 @@ def test_provisioner_never_runs_uqmi_on_a_held_device(provisioner):
     calls = _ssh_calls(provisioner)
     assert "qmi_owners" in calls
     assert "--get-imei" not in calls, "uqmi ran next to the daemon"
-    assert "gate_cold_repower" not in calls, "G3 ran uqmi next to the daemon"
+    assert "preflight" not in (provisioner.shim_dir / "calls.log").read_text(), (
+        "the collector ran uqmi next to the daemon"
+    )
     assert "1708 ucode" in out and "wwand" in out, "the operator must see who holds the device"
-    assert "SIM slot toggle" in out and "NADANADA_SKIP_REPOWER=1" in out
+    assert "wwand-window.sh" in out, "the remedy must name the window command"
     assert (provisioner.evidence_dir / "qmi-owners.txt").read_text() == HELD
 
 
 def test_provisioner_takes_the_imei_from_wwand_when_qmi_is_held(provisioner):
-    """ubus is a socket: reading the IMEI there contends with nobody."""
+    """ubus is a socket: reading the IMEI there contends with nobody.
+
+    The run still stops at Phase 4b — the collector needs uqmi and the device
+    is held — but the IMEI path is proven on the way there: the operator who
+    opens the window and re-runs gets -i from wwand, not a missing IMEI.
+    """
     _green_before_repower(provisioner)
     (provisioner.shim_dir / "owners.out").write_text(HELD)
     (provisioner.shim_dir / "imei.out").write_text('"111111111111111"\n')  # must not be used
     (provisioner.shim_dir / "ubus.out").write_text('{"imei": "123456789012345", "state": "READY"}\n')
-    r, out = provisioner(env_extra={"NADANADA_SKIP_REPOWER": "1"})
-    assert "PHASE 5" in out, out
+    r, out = provisioner()
+    assert r.returncode != 0, out
+    assert "PHASE 5" not in out, "the old NADANADA_SKIP_REPOWER bypass is gone: no spend on an unproven session"
     assert "--get-imei" not in _ssh_calls(provisioner)
     assert "IMEI: 123456789012345 (via wwand (ubus))" in out
-    assert " -i 123456789012345" in (provisioner.shim_dir / "relay.args").read_text()
+    assert "profile download" not in (provisioner.shim_dir / "relay.args").read_text()
 
 
 def test_provisioner_runs_without_the_imei_when_the_device_is_held_and_wwand_has_none(
     provisioner,
 ):
-    """The IMEI is optional; a held device must not block the download (#970)."""
+    """The IMEI is optional; its absence is a warning, and the held device —
+    not the missing IMEI — is what stops the run (#970)."""
     _green_before_repower(provisioner)
     (provisioner.shim_dir / "owners.out").write_text(HELD)
-    r, out = provisioner(env_extra={"NADANADA_SKIP_REPOWER": "1"})
-    assert "PHASE 5" in out, out
+    r, out = provisioner()
+    assert r.returncode != 0, out
+    assert "PHASE 5" not in out
     assert "the QMI device is held and wwand did not expose it" in out
-    assert " -i " not in (provisioner.shim_dir / "relay.args").read_text()
+    assert "profile download" not in (provisioner.shim_dir / "relay.args").read_text()
 
 
 @pytest.mark.parametrize(
@@ -1319,7 +1417,6 @@ def test_provisioner_treats_anything_but_free_as_held(provisioner, answer):
     _green_before_repower(provisioner)
     (provisioner.shim_dir / "owners.out").write_text(answer)
     (provisioner.shim_dir / "imei.out").write_text('"123456789012345"\n')
-    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
     r, out = provisioner()
     assert r.returncode != 0, out
     assert "--get-imei" not in _ssh_calls(provisioner), out
@@ -1332,7 +1429,6 @@ def test_provisioner_does_not_run_uqmi_without_the_gates_script(provisioner):
     call — it used to stop later, at the re-power, after the Gate 0 reads."""
     _green_before_repower(provisioner)
     (provisioner.shim_dir / "imei.out").write_text('"123456789012345"\n')
-    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
     r, out = provisioner(env_extra={"NADANADA_GATES": "/nonexistent/nr7101-esim-gates.sh"})
     assert r.returncode != 0, out
     assert "missing gates script" in out, "the reason must be the missing script, not a holder"
@@ -1382,7 +1478,7 @@ def test_provisioner_asks_who_holds_the_AT_port_and_goes_on_when_it_is_free(prov
         "".join(line + "\n" for line in (OK_PROFILE_LIST, INSTALLED))
     )
     (provisioner.shim_dir / "notification-list.out").write_text(EMPTY_QUEUE + "\n")
-    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    (provisioner.shim_dir / "preflight.out").write_text(READY_VERDICT)
     r, out = provisioner()
     assert r.returncode == 0, out
     assert "RESULT: SUCCESS" in out
@@ -1405,7 +1501,7 @@ AT_TIMEOUT = '{"type":"lpa","payload":{"code":-1,"message":"euicc_init","data":"
 def _reaches_the_paid_step(provisioner, notifications):
     (provisioner.shim_dir / "profile-list.out").write_text(OK_PROFILE_LIST + "\n")
     (provisioner.shim_dir / "notification-list.out").write_text(notifications)
-    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    (provisioner.shim_dir / "preflight.out").write_text(READY_VERDICT)
 
 
 def test_provisioner_reports_a_failed_install_instead_of_dying(provisioner):
@@ -1423,7 +1519,7 @@ def test_provisioner_survives_a_drained_queue(provisioner):
     (provisioner.shim_dir / "notification-list.seq").write_text(
         "".join(line + "\n" for line in (OK_NOTIFICATIONS, OK_NOTIFICATIONS, EMPTY_QUEUE, EMPTY_QUEUE))
     )
-    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    (provisioner.shim_dir / "preflight.out").write_text(READY_VERDICT)
     r, out = provisioner()
     assert "pending before: 1 | remaining after: 0" in out, out
     assert "RESULT:" in out, "the run died before its summary"
@@ -1435,7 +1531,7 @@ def test_provisioner_does_not_count_a_failed_read_as_zero_remaining(provisioner)
     (provisioner.shim_dir / "notification-list.seq").write_text(
         "".join(line + "\n" for line in (OK_NOTIFICATIONS, OK_NOTIFICATIONS, AT_TIMEOUT, EMPTY_QUEUE))
     )
-    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    (provisioner.shim_dir / "preflight.out").write_text(READY_VERDICT)
     r, out = provisioner()
     assert "remaining after: UNKNOWN" in out and "may still be pending" in out, out
 
@@ -1446,7 +1542,7 @@ def test_provisioner_reports_a_successful_first_install_on_a_fresh_card(provisio
         "".join(line + "\n" for line in (OK_PROFILE_LIST, INSTALLED))
     )
     (provisioner.shim_dir / "notification-list.out").write_text(EMPTY_QUEUE + "\n")
-    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    (provisioner.shim_dir / "preflight.out").write_text(READY_VERDICT)
     r, out = provisioner()
     assert "NEW PROFILE ON CARD: ICCID 89000000000000000001" in out, out
     assert "RESULT: SUCCESS" in out, out
@@ -1479,7 +1575,7 @@ def test_provisioner_retries_the_notification_baseline_once(provisioner):
     (provisioner.shim_dir / "notification-list.seq").write_text(
         "".join(line + "\n" for line in (AT_TIMEOUT, OK_NOTIFICATIONS, OK_NOTIFICATIONS, EMPTY_QUEUE, EMPTY_QUEUE))
     )
-    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
+    (provisioner.shim_dir / "preflight.out").write_text(READY_VERDICT)
     r, out = provisioner()
     assert "one retry" in out, out
     relay_calls = (provisioner.shim_dir / "relay.args").read_text().splitlines()
@@ -1650,7 +1746,6 @@ def _diag_file(run):
 def test_provisioner_stops_when_a_diagnostic_switch_is_missing_or_blank(provisioner, name, value):
     """Everything else in this rig would pass; the only thing off is the switch."""
     _green_before_repower(provisioner)
-    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
     if value is None:
         r, out = provisioner(env_unset=[name])
     else:
@@ -1706,7 +1801,6 @@ def test_the_diagnostics_gate_precedes_the_paid_step_in_the_source():
 )
 def test_provisioner_refuses_a_gates_script_that_does_not_prove_the_switches(provisioner, tmp_path, body):
     _green_before_repower(provisioner)
-    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
     other = tmp_path / "other-gates.sh"
     other.write_text(body)
     r, out = provisioner(env_extra={"NADANADA_GATES": str(other)})
@@ -1834,26 +1928,31 @@ def test_a_failed_read_after_power_on_is_not_the_card_back(gate_env, tail):
     assert "card ready again" not in r.stdout
 
 
-def test_provisioner_takes_the_repower_status_over_a_proof_line(provisioner):
-    """#986: the status is authoritative. A transcript that carries the proof line from an ssh that FAILED is not a reset."""
+def test_provisioner_takes_the_verdict_status_over_a_ready_line(provisioner):
+    """#986's rule, applied to the verdict: the status is authoritative. A
+    transcript that carries VERDICT: READY from a call that FAILED is not a
+    pass."""
     _green_before_repower(provisioner)
-    (provisioner.shim_dir / "repower.out").write_text(PROOF_LINE)
-    (provisioner.shim_dir / "repower.rc").write_text("255")
+    (provisioner.shim_dir / "preflight.out").write_text(READY_VERDICT)
+    (provisioner.shim_dir / "preflight.rc").write_text("255")
     r, out = provisioner()
-    assert r.returncode != 0, "a failed ssh with the proof line in its output was read as a re-power"
-    assert "cold re-power failed" in out and "do NOT spend the code" in out
+    assert r.returncode != 0, "a failed verdict call with READY in its output was read as READY"
+    assert "pre-flight verdict BLOCKED (rc=255)" in out and "do NOT spend the code" in out
     assert "PHASE 5" not in out
 
 
-def test_provisioner_does_not_read_a_failed_power_off_sample_as_a_reset(provisioner):
-    """The gate's own FAIL line for the power-off, with ssh's status lost (0): not a re-power."""
+def test_provisioner_does_not_read_a_blocked_verdict_as_ready(provisioner):
+    """The verdict's own FAIL line, with the exit status lost (0): not a READY."""
     _green_before_repower(provisioner)
-    (provisioner.shim_dir / "repower.out").write_text("[gate] FAIL  uim-power-off refused\n")
-    (provisioner.shim_dir / "repower.rc").write_text("0")
+    (provisioner.shim_dir / "preflight.out").write_text(
+        "[FAIL] cold_reset: card not observed GONE after power-off\n"
+        "VERDICT: BLOCKED — do not spend an activation code.\n"
+    )
+    (provisioner.shim_dir / "preflight.rc").write_text("0")
     r, out = provisioner()
     assert r.returncode != 0
-    assert "carries no 'card ready again' proof" in out
-    assert "uim-power-off refused" in out, "the gate's reason must reach the operator"
+    assert "pre-flight verdict BLOCKED" in out
+    assert "do not spend an activation code" in out, "the verdict's reason must reach the operator"
     assert "PHASE 5" not in out
 
 

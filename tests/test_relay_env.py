@@ -252,3 +252,181 @@ def test_relay_docstring_documents_host_side_contract(monkeypatch):
     assert '{"type":"http","payload":{"rcode","rx"}}' in doc
     assert "StrictHostKeyChecking=no" in mod.SSH
     assert "StrictHostKeyChecking=no" in doc and "shared L2" in doc
+
+
+# --------------------------------------------------------------------------
+# the @@CODE@@ sentinel — the activation-code credential never sees an argv
+# (folded from the felixfelix relays, #1355: the matching ID is what spends
+# the order, and it used to ride the remote command line in plain sight)
+# --------------------------------------------------------------------------
+def test_the_code_sentinel_is_substituted_by_the_remote_shell(monkeypatch):
+    mod = _relay(monkeypatch)
+    args = ["profile", "download", "-s", "smdp.example", "-m", mod.CODE_SENTINEL]
+
+    cmd = mod.remote_cmd(args, {})[-1]
+
+    # one word, and the remote shell — not this host — reads the file
+    assert '"$(cat /tmp/nadanada-code.txt)"' in cmd
+    assert shlex.split(cmd)[-1] == "$(cat /tmp/nadanada-code.txt)"
+    assert "lpac" in cmd
+
+
+def test_the_code_file_comes_from_the_host_variable(monkeypatch, tmp_path):
+    staged = tmp_path / "staged-code.txt"
+    monkeypatch.setenv("NADANADA_CODE_FILE", str(staged))
+    mod = _relay(monkeypatch)  # loaded after the env: CODE_FILE is import-time
+
+    cmd = mod.remote_cmd(["-m", mod.CODE_SENTINEL], {})[-1]
+
+    assert f'"$(cat {staged})"' in cmd
+
+
+def test_a_real_matching_id_never_reaches_the_command_line(monkeypatch):
+    """The sentinel exists so the credential never crosses an argv."""
+    mod = _relay(monkeypatch)
+    secret = "SUPERSECRET-MATCHING-ID"
+    args = ["profile", "download", "-s", "smdp.example", "-m", mod.CODE_SENTINEL]
+
+    cmd = mod.remote_cmd(args, {})[-1]
+
+    assert secret not in cmd
+    assert shlex.split(cmd).count("-m") == 1
+
+
+# --------------------------------------------------------------------------
+# the SPKI pins (folded from the felixfelix relays, #1355)
+# --------------------------------------------------------------------------
+def _tlv(tag: int, body: bytes) -> bytes:
+    if len(body) < 128:
+        return bytes([tag, len(body)]) + body
+    n = (len(body).bit_length() + 7) // 8
+    return bytes([tag, 0x80 | n]) + len(body).to_bytes(n, "big") + body
+
+
+def _synthetic_cert(spki_tlv: bytes) -> bytes:
+    """A DER certificate whose 7th TBS field is spki_tlv (version..subject faked)."""
+    six = b"".join(_tlv(0x30, b"x") for _ in range(6))
+    tbs = _tlv(0x30, six + spki_tlv)
+    return _tlv(0x30, tbs)
+
+
+def _pin_of(spki_tlv: bytes) -> str:
+    import base64
+    import hashlib
+    return base64.b64encode(hashlib.sha256(spki_tlv).digest()).decode()
+
+
+class _FakeTLS:
+    def __init__(self, der: bytes) -> None:
+        self._der = der
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def getpeercert(self, binary_form: bool = False):
+        return self._der if binary_form else {}
+
+
+class _FakeRaw:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _fake_handshake(monkeypatch, mod, der: bytes) -> None:
+    monkeypatch.setattr(mod.socket, "create_connection", lambda addr, timeout: _FakeRaw())
+    monkeypatch.setattr(
+        mod.ssl, "create_default_context",
+        lambda cafile=None: SimpleNamespace(
+            wrap_socket=lambda raw, server_hostname: _FakeTLS(der)
+        ),
+    )
+
+
+def test_spki_pin_walks_the_der_to_the_subject_public_key_info(monkeypatch):
+    """The pin is base64(SHA-256(SPKI TLV)) — the walk must land on exactly that."""
+    import base64
+    import hashlib
+    mod = _relay(monkeypatch)
+    spki_tlv = _tlv(0x30, b"PUBLIC-KEY-BYTES" * 4)
+    der = _synthetic_cert(spki_tlv)
+
+    assert mod.spki_pin(der) == base64.b64encode(hashlib.sha256(spki_tlv).digest()).decode()
+
+
+def test_an_unpinned_host_is_relayed_with_a_warning(monkeypatch, capsys):
+    mod = _relay(monkeypatch)
+    mod.verify_host("smdp.example")  # not in PINS, pins not required
+    assert "no SPKI pin for smdp.example" in capsys.readouterr().err
+
+
+def test_an_unpinned_host_is_refused_when_pins_are_required(monkeypatch, capsys):
+    mod = _relay(monkeypatch)
+    monkeypatch.setenv("NADANADA_RELAY_REQUIRE_PIN", "1")
+    with pytest.raises(SystemExit) as stopped:
+        mod.verify_host("smdp.example")
+    assert stopped.value.code == 3
+    assert "required" in capsys.readouterr().err
+
+
+def test_a_pinned_host_with_the_wrong_key_is_refused(monkeypatch, capsys):
+    mod = _relay(monkeypatch)
+    der = _synthetic_cert(_tlv(0x30, b"a-wrong-key"))
+    _fake_handshake(monkeypatch, mod, der)
+
+    with pytest.raises(SystemExit) as stopped:
+        mod.verify_host("rsp-3104.idemia.io")
+
+    assert stopped.value.code == 3
+    assert "SPKI pin MISMATCH" in capsys.readouterr().err
+
+
+def test_a_pinned_host_with_the_right_key_relays(monkeypatch, capsys):
+    mod = _relay(monkeypatch)
+    spki_tlv = _tlv(0x30, b"the-right-key")
+    der = _synthetic_cert(spki_tlv)
+    monkeypatch.setitem(mod.PINS, "test.example", _pin_of(spki_tlv))
+    _fake_handshake(monkeypatch, mod, der)
+
+    mod.verify_host("test.example")  # must not raise
+
+    assert "MISMATCH" not in capsys.readouterr().err
+
+
+def test_the_pin_check_runs_before_the_first_request_is_relayed(monkeypatch, capsys, tmp_path):
+    """First use of a host verifies the pin BEFORE urlopen fires (#1355 fold)."""
+    real_popen = subprocess.Popen
+    mod = _relay(monkeypatch)
+    monkeypatch.setattr(subprocess, "Popen", real_popen)
+    order: list[str] = []
+    monkeypatch.setattr(mod, "verify_host", lambda host: order.append(f"pin:{host}"))
+    monkeypatch.setattr(
+        mod.urllib.request, "urlopen",
+        lambda req, context, timeout: (
+            order.append(f"get:{req.full_url}"),
+            SimpleNamespace(read=lambda: b"ok", status=200),
+        )[1],
+    )
+    fake_ssh = tmp_path / "ssh"
+    fake_ssh.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "print(json.dumps({'type': 'http', 'payload': {'url': 'https://smdp.example/es9plus/initiate',\n"
+        "                                                'tx': '0102', 'headers': []}}), flush=True)\n"
+        "sys.stdin.readline()\n"
+        "sys.exit(0)\n")
+    fake_ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setattr(sys, "argv", ["relay.py", "--", "profile", "list"])
+
+    with pytest.raises(SystemExit) as stopped:
+        mod.main()
+    assert stopped.value.code == 0
+
+    assert order.index("pin:smdp.example") < order.index("get:https://smdp.example/es9plus/initiate")
+

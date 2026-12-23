@@ -31,6 +31,10 @@
 #   ssh root@<router> 'sh /usr/libexec/nr7101-esim-gates.sh qmi_owners'
 #   ssh root@<router> 'sh /usr/libexec/nr7101-esim-gates.sh at_owners'
 #   sh nr7101-esim-gates.sh gate_diagnostics     # on the host relay.py runs on
+#   sh nr7101-esim-gates.sh preflight --host <unit>   # HOST-SIDE: the full
+#       download verdict (the esim library's gates, facts gathered over ssh).
+#       With --collect-cold-reset it re-powers the eUICC first, every uqmi
+#       holder-checked below, and writes the bound evidence record.
 #
 # The gates are deliberately POSIX sh + BusyBox only: this image has no bash,
 # no `stat`, no `readelf`, no `timeout` applet and no fractional `sleep`.
@@ -687,6 +691,33 @@ gate_cold_repower() {
 }
 
 # ------------------------------------------------------------------ run_all
+# HOST-SIDE preflight: the full download verdict (the esim library).
+#
+# This is the ONE pre-flight surface for a paid download (conwrt#1355): the
+# verdict module scripts/esim/download_gate.py is the library, and THIS
+# script is the surface that calls it. The runbook and the stand-alone
+# esim-preflight.py CLI of the felixfelix branches folded into this
+# subcommand; they do not exist as separate entry points.
+#
+# It runs on the HOST (it execs python3, which the unit does not have) and
+# gathers its facts over ssh: bundle closure, uqmi verbs, cold-reset
+# evidence, WAN/relay/DP reachability. With --collect-cold-reset it powers
+# the eUICC down and back up FIRST (uqmi, the holder scan in front of every
+# call, no override) and writes the attempt-scoped record the verdict then
+# consumes — so READY always rests on evidence minted in the same run, never
+# on a file that predates it.
+preflight() {
+  here="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+  py="$here/../../scripts/esim/preflight.py"
+  if [ ! -f "$py" ]; then
+    fail "preflight: $py not found — run from a checkout (host-side subcommand; the unit has no python3)"
+    return 2
+  fi
+  command -v python3 >/dev/null 2>&1 \
+    || { fail "preflight: python3 not found — host-side subcommand"; return 2; }
+  exec python3 "$py" "$@"
+}
+
 run_all() {
   repower=0
   # An unknown option used to mean "no re-power" with a passing verdict.
@@ -714,6 +745,7 @@ run_all() {
 
 case "${1:-}" in
   run_all)            shift; run_all "$@" ;;
+  preflight)          shift; preflight "$@" ;;
   gate_artifact)      gate_artifact ;;
   gate_closure)       gate_closure ;;
   gate_at_port)       gate_at_port ;;
@@ -730,6 +762,9 @@ case "${1:-}" in
 nr7101-esim-gates.sh — pre-flight gates for the NR7101 eSIM install path
 
   run_all [--repower]   every gate in order; --repower enables G3
+  preflight [opts]      HOST-SIDE: the full download verdict (esim library);
+                        --host <unit> required; --collect-cold-reset re-powers
+                        the card and writes the evidence record first
   gate_artifact         binary present (+ sha256 when LPAC_SHA256_EXPECTED set)
   gate_closure          no dangling symlinks / unresolved libs in the bundle
   gate_at_port          nobody else holds APDU_DEV (one reader per AT port, conwrt#977)
@@ -752,6 +787,9 @@ restart armed first: tools/nadanada/wwand-window.sh is that as one command.
 gate_diagnostics is the one gate outside run_all: relay.py forwards
 LPAC_APDU_DEBUG and LPAC_DEBUG_ES10B from the environment of ITS OWN host, so
 that gate is run in the shell the relay runs in, not streamed to the unit.
+preflight is host-side too (it execs python3 with scripts/esim/preflight.py):
+run it from a checkout on the host the download is driven from —
+`sh nr7101-esim-gates.sh preflight --host <unit>`.
 
 Env: LPAC_HOME LPAC_BIN APDU_DEV WDM_DEV PROC_ROOT SIM_SLOT REPOWER_SECS
      LPAC_SHA256_EXPECTED TRUE_BIN LPAC_APDU_DEBUG LPAC_DEBUG_ES10B

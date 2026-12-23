@@ -30,14 +30,19 @@
 #   4. Who holds the QMI device (the one-reader law, conwrt#970), then IMEI
 #      collection: uqmi DMS --get-imei on the router ONLY while nothing else
 #      holds the device; ubus/wwand otherwise. For -i (PR 3, the nibble fix).
-#   4b. G3 cold re-power (mandatory): delegates to nr7101-esim-gates.sh
-#      gate_cold_repower — power-off, card PROVEN absent, power-on, card ready.
-#      Refused while another reader holds the QMI device: on a wwand unit the
-#      documented re-power is the SIM slot toggle, and the run stops here
-#      unless NADANADA_SKIP_REPOWER=1 says the operator did it.
-#   5. THE DOWNLOAD: relay.py -- profile download -s <smdp> -m <matching>
-#      -i <imei> [-c <cc>]   (full output captured; the no-cancel fork build
-#      sends no CancelSession on error — ESIM-ORDER-SAFETY-AND-REPLAY.md §1)
+#   4b. G3 cold re-power + the pre-flight verdict (mandatory, THE #1355 fold):
+#       the gates script's `preflight --collect-cold-reset` re-powers the
+#       eUICC (uqmi holder-checked in front of every call, no override) and
+#       the verdict module decides READY from attempt-scoped evidence —
+#       bundle closure, card gone/ready, unit/boot/attempt binding, HTTP
+#       path. BLOCKED stops the run before the paid step. There is no
+#       NADANADA_SKIP_REPOWER any more: an unproven load session is not a
+#       spendable state; open the daemon-stop window instead.
+#   5. THE DOWNLOAD: relay.py -- profile download -s <smdp> -m @@CODE@@
+#      -i <imei> [-c <cc>]   (the matching ID is substituted on the unit from
+#      a 0600 file — it never appears in an argv; full output captured; the
+#      no-cancel fork build sends no CancelSession on error —
+#      ESIM-ORDER-SAFETY-AND-REPLAY.md §1)
 #   6. PIR delivery: notification list -> notification process (PR 4).
 #   7. Gate 0 AFTER + new-ICCID detection + evidence bundle.
 #   8. Summary.
@@ -287,63 +292,87 @@ else
   log "WARNING: IMEI not readable via uqmi or wwand — download will run without -i (the check-digit nibble fix goes untested)"
 fi
 
-# ---------- Phase 4b: G3 COLD RE-POWER (mandatory before a paid download) ----------
+# ---------- Phase 4b: G3 COLD RE-POWER + THE PRE-FLIGHT VERDICT ----------
 # MISSING FROM THE ORIGINAL SCRIPT, and this is the omission that matters most:
 # a `6985` (conditions of use not satisfied) on the FIRST STORE DATA is a
 # card-state refusal that survives reads. Every read gate above can be green
 # while the load session is latched, so "profile list works" is not evidence.
 #
-# Implemented by delegating to the gates script so the sequence exists in one
-# place: tools/nadanada/nr7101-esim-gates.sh gate_cold_repower. That function
-# proves BOTH ends (card genuinely disappears, then returns ready) — a
-# power-off that returns success while the card still answers is the failure
-# mode that has been mistaken for a reset before.
+# THE FOLD (conwrt#1355): one gate implementation. The gates script's
+# `preflight` subcommand runs the verdict module (scripts/esim/download_gate.py)
+# with facts gathered over ssh, and --collect-cold-reset re-powers the eUICC
+# FIRST — uqmi under the gates' own holder scan, in front of every call, no
+# override (#970) — writing the attempt-scoped record into THIS run's evidence
+# dir. The verdict then consumes the record it just watched being minted:
+# READY can never rest on evidence that predates this attempt (the #986
+# review's "one record authorizes every download" class).
 #
-# The namespace trap it encodes: AT+QUIMSLOT numbers the PHYSICAL slot (this
-# card is 2) while QMI numbers the LOGICAL one (the same card is 1). The
-# upstream checklist's `--uim-switch-slot` verb does not exist in the stock
-# 25.12.4 uqmi; --uim-power-off/--uim-power-on with --uim-slot does.
-if [ "${NADANADA_SKIP_REPOWER:-0}" = "1" ]; then
-  log "PHASE 4b: cold re-power SKIPPED by NADANADA_SKIP_REPOWER=1 — the load session is NOT proven clean"
-else
-  log "PHASE 4b: G3 cold re-power (mandatory — reads do not prove a clean load session)"
-  [ -f "$GATES" ] \
-    || die "missing gates script $GATES — cannot prove a clean load session, refusing to spend the code"
-  # The one-reader law (conwrt#970) stops this here, before anything is spent:
-  # G3 is uqmi, uqmi is refused while another reader holds the device, and
-  # an unproven load session is exactly what the paid step must not get. On a
-  # wwand unit the documented re-power is the SIM slot toggle — it interrupts
-  # the line for about two minutes, so it is the operator's step, not this
-  # script's; NADANADA_SKIP_REPOWER=1 then says it was done.
-  if [ "$QMI_HELD" -eq 1 ]; then
-    printf '%s\n' "$QMI_OWNERS" | sed 's/^/    /' | tee -a "$EVIDIR/run.log"
-    die "cold re-power needs uqmi and the QMI device has another reader — do NOT spend the code on an unproven load session. On a wwand unit: do the SIM slot toggle first (docs/NR7101-ESIM-PLAYBOOK.md, the recovery ladder), then re-run with NADANADA_SKIP_REPOWER=1"
-  fi
-  ssh "${SSH_OPTS[@]}" "$ROUTER" "sh -s -- gate_cold_repower" < "$GATES" \
-    > "$EVIDIR/repower.txt" 2>&1 || {
-      tail -5 "$EVIDIR/repower.txt"
-      die "cold re-power failed — do NOT spend the code on an unproven load session"
-    }
-  # ssh's status alone is not the verdict: a gate that exits 0 without the
-  # proof line (empty transcript, wrong gate) must not read as "re-power OK".
-  grep -q 'PASS  card ready again' "$EVIDIR/repower.txt" \
-    || { tail -5 "$EVIDIR/repower.txt"; die "cold re-power transcript carries no 'card ready again' proof — do NOT spend the code on an unproven load session"; }
-  log "cold re-power OK (card confirmed absent, then ready): $(grep -c PASS "$EVIDIR/repower.txt") proof(s)"
+# NADANADA_SKIP_REPOWER IS GONE. It let the paid step run on an UNPROVEN load
+# session ("the operator did the slot toggle"), which is exactly what this
+# gate exists to refuse — the verdict cannot be bypassed, so the flag had no
+# honest meaning left. On a unit whose QMI device is held: open the
+# daemon-stop window (tools/nadanada/wwand-window.sh — its restart is armed
+# first) so the collector can run, then re-run. On a wwand unit the SIM slot
+# toggle alone does not free the device; the window does.
+log "PHASE 4b: G3 cold re-power + pre-flight verdict (mandatory — reads do not prove a clean load session)"
+[ -f "$GATES" ] \
+  || die "missing gates script $GATES — cannot prove a clean load session, refusing to spend the code"
+# The one-reader law (conwrt#970) stops this here, before anything is spent:
+# the collector is uqmi, uqmi is refused while another reader holds the
+# device, and an unproven load session is exactly what the paid step must
+# not get. On a wwand unit the documented re-power is the SIM slot toggle —
+# but the collection still needs the device free, and the window is the
+# command for that (open <tag> 480 before the run, close after).
+if [ "$QMI_HELD" -eq 1 ]; then
+  printf '%s\n' "$QMI_OWNERS" | sed 's/^/    /' | tee -a "$EVIDIR/run.log"
+  die "the cold-reset collector needs uqmi and the QMI device has another reader — do NOT spend the code on an unproven load session. Open the daemon-stop window (tools/nadanada/wwand-window.sh open <tag> 480; its restart is armed first) and re-run; on a wwand unit the SIM slot toggle alone does not free the device"
 fi
+# The backend the download will actually use (relay.py's remote env hardcodes
+# the same pair) is declared here so the verdict checks the real shape; the
+# diagnostic switches flow from this shell (Phase 2c proved both set).
+PREFLIGHT_OUT="$EVIDIR/preflight.txt"
+PREFLIGHT_RC=0
+LPAC_APDU="${LPAC_APDU:-at_csim}" LPAC_APDU_AT_HEX="${LPAC_APDU_AT_HEX:-UPPER}" \
+  sh "$GATES" preflight --host "$ROUTER" \
+    --gates "$GATES" --dp "$SMDP" --relay-path "$RELAY" \
+    --evidence "$EVIDIR/g3-evidence.json" --collect-cold-reset \
+    > "$PREFLIGHT_OUT" 2>&1 || PREFLIGHT_RC=$?
+tail -15 "$PREFLIGHT_OUT" | sed 's/^/    /' | tee -a "$EVIDIR/run.log"
+# ssh's status alone is not the verdict (the repower rule, applied to the
+# verdict itself): an older gates script answers with its usage and exits 2,
+# and anything that exits 0 without the READY line is no verdict either.
+if [ "$PREFLIGHT_RC" -ne 0 ] || ! grep -q 'VERDICT: READY' "$PREFLIGHT_OUT"; then
+  die "pre-flight verdict BLOCKED (rc=$PREFLIGHT_RC) — do NOT spend the code: the blockers are named in $PREFLIGHT_OUT"
+fi
+log "pre-flight verdict READY (cold re-power, bundle closure, evidence binding and HTTP path all proven): $(grep -c PASS "$PREFLIGHT_OUT") PASS line(s)"
 sleep "${RELAY_SETTLE:-10}"
 
 # ---------- Phase 5: THE DOWNLOAD ----------
 log "PHASE 5: profile download (direct, split transport) — the live fire"
-DL_ARGS=(profile download -s "$SMDP" -m "$MATCH")
+# THE MATCHING ID NEVER SEES AN ARGV (kept from the rebased head, #1355): it
+# is the credential that spends the order, and it used to ride the relay's
+# command line — this process's argv, the unit's `ps`, and every transcript.
+# It is staged to a 0600 file on the unit over ssh's STDIN (not the command
+# line), and the relay's @@CODE@@ sentinel substitutes it on the REMOTE side.
+CODE_REMOTE="${NADANADA_CODE_FILE:-/tmp/nadanada-code.txt}"
+printf '%s' "$MATCH" | ssh "${SSH_OPTS[@]}" "$ROUTER" \
+  "cat > '$CODE_REMOTE' && chmod 600 '$CODE_REMOTE' && echo staged" \
+  >> "$EVIDIR/run.log" 2>&1 \
+  || die "could not stage the matching ID on the unit (ssh stdin path; see run.log) — refusing to spend the code"
+DL_ARGS=(profile download -s "$SMDP" -m "@@CODE@@")
 [ -n "$IMEI" ] && DL_ARGS+=(-i "$IMEI")
 [ -n "$CC" ] && DL_ARGS+=(-c "$CC")
 # Detached discipline (bench AGENTS): the download MUST survive a tool/SSH
 # timeout — a SIGKILL mid-BPP-load leaves no CancelSession. Run the relay
 # detached on the HOST (setsid + on-disk log), poll for completion up to 10 min.
+# The relay needs the pin discipline (NADANADA_RELAY_REQUIRE_PIN=1: an
+# unpinned SM-DP+ is refused, a pinned one must match) and the staged code
+# file's path for the @@CODE@@ substitution.
 DL_LOG="$EVIDIR/download-run.log"
 DL_PIDFILE="$EVIDIR/download.pid"
 run_download() {
-  setsid nohup timeout 600 python3 "$RELAY" -- "${DL_ARGS[@]}" > "$DL_LOG" 2>&1 < /dev/null &
+  NADANADA_CODE_FILE="$CODE_REMOTE" NADANADA_RELAY_REQUIRE_PIN=1 \
+    setsid nohup timeout 600 python3 "$RELAY" -- "${DL_ARGS[@]}" > "$DL_LOG" 2>&1 < /dev/null &
   echo $! > "$DL_PIDFILE"
 }
 run_download

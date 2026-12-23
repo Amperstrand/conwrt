@@ -88,7 +88,7 @@ make esim-check                            # parse playbook + role, contact noth
 make esim-gates-dry-run HOST=<your-unit>   # read gates, writes nothing
 make esim-gates        HOST=<your-unit>    # install if absent, then every read gate
 make esim-cold-reset   HOST=<your-unit>    # ...plus the cold re-power (paid-download precondition)
-make esim-preflight    HOST=<your-unit> DP=<smdp-host>   # SM-DP+ reachability + transport
+make esim-preflight    HOST=<your-unit> DP=<smdp-host>   # the full download verdict (re-powers the card)
 make esim-dp-reach     DP=<smdp-host>      # free: any HTTP status proves TLS + routing
 make esim-bogus-proof  HOST=<your-unit>    # free: full pre-BPP exchange, expected to end "Refused"
 make esim-relay        HOST=<your-unit> ARGS='profile list'

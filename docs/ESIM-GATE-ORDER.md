@@ -33,6 +33,33 @@ a transport that cannot read must never be asked to install.
 `gate_diagnostics` is deliberately **not** in `run_all`: it reads the
 provisioner's host environment, which a unit-side run cannot see.
 
+## The pre-flight verdict (host-side, the one pre-flight surface)
+
+`preflight` is also outside `run_all`, and also host-side: it execs python3
+with `scripts/esim/preflight.py`, which gathers the facts over ssh and hands
+them to the verdict module `scripts/esim/download_gate.py` (conwrt#1355: the
+felixfelix runbook and stand-alone CLI folded into this one subcommand —
+`nr7101-esim-gates.sh` is the surface, the library is the implementation).
+It aggregates what the unit-side gates prove individually, plus what only the
+host can measure:
+
+| Gate (verdict name) | Proves | Cost if skipped |
+|---|---|---|
+| `backend` + `diagnostics` | the download's APDU backend is `at_csim`/`UPPER` and both lpac trace switches are on in the driving shell | the paid step runs blind or on the demo carrier |
+| `bundle` | binary runs AND the driver's closure resolves (`ldd` clean) — never resting on the musl `LD_PRELOAD` non-failure | two published bundles answered `lpac version` with the driver dead |
+| `verb:--uim-power-off/-on` | the card-reset verbs exist in the INSTALLED uqmi (its `--help`, recognised by shape — a transport error cannot satisfy it) | `--uim-switch-slot` was never a uqmi verb; a checklist naming it is a silent nothing |
+| `cold_reset` + `cold_reset_evidence` | the card was observed GONE between off and on, from a record bound to this unit, this boot, this attempt, every step rc=0 | "ready" proves nothing without the gone observation; a shape-only or stale record authorized a download on the wrong unit |
+| `http_path` | router WAN **or** a declared host-side relay with a reachable SM-DP+ (bare GET — nothing consumed) | two live attempts died at `es9p_initiate_authentication` reading as a network fault |
+
+Run it where the download is driven from:
+`sh tools/nadanada/nr7101-esim-gates.sh preflight --host <unit> ...`
+(`make esim-preflight HOST=<unit>`). With `--collect-cold-reset` it re-powers
+the eUICC first — uqmi under the gates' holder scan, in front of every call,
+no override — writing the attempt-scoped record the verdict then consumes, so
+READY always rests on evidence minted in the same run. `BLOCKED` means: do
+not spend an activation code. `tools/nadanada/nadanada-provision-lpac.sh`
+runs this as Phase 4b, immediately before its download phase.
+
 ## Two namespaces, not one
 
 On a modem where AT numbers the **physical** slot and QMI numbers the
