@@ -558,8 +558,8 @@ conwrt doesn't just install OpenWrt — it installs OpenWrt **pre-configured for
 <!-- BEGIN generated:test-status -->
 **Test status (generated — do not edit; sources: `tests/integration/_pins.py`, `docs/roadmap/parity-matrix.md`, `DEFAULT_RELEASE` (Python and Rust), the use-case registry; refresh: `make gen-status`):**
 - QEMU/oracle image: OpenWrt **25.12.5** (single pin: `tests/integration/_pins.py`)
-- §4 typed-ops: **? of 34** presets ported with golden parity
-- 1.x registry: **50** presets, **17** still 1.x-untested (ap-nostr-id, ddns, fleet_identity, iot, ipv6-wan, maas-portable-lab, openperf_client, openperf_server, radius-nas, rescue-watchdog, vpn-ivpn, vpn-mullvad, vpn-node, vpn-nordvpn-ikev2, vpn-openvpn, vpn-pia-openvpn, vpn-surfshark)
+- §4 typed-ops: **44 of 44** presets ported with golden parity
+- 1.x registry: **51** presets, **17** still 1.x-untested (ap-nostr-id, ddns, fleet_identity, iot, ipv6-wan, maas-portable-lab, openperf_client, openperf_server, radius-nas, rescue-watchdog, vpn-ivpn, vpn-mullvad, vpn-node, vpn-nordvpn-ikev2, vpn-openvpn, vpn-pia-openvpn, vpn-surfshark)
 - Vanilla image default (`conwrt flash --source-image`, `make source-image`): OpenWrt **25.12.6**, one literal in Python and Rust; OpenWrt 24.10 is deprecated — species not yet requalified pin `openwrt.release` (`docs/DEPRECATION-24.10.md`)
 - Policy: 24.x models plan with a deprecation warning (CVE-2026-98432 / EoS — #607); mptcp-bonding requires ≥ 25.12 and a kernel ≥ 6.12.113
 <!-- END generated:test-status -->
@@ -675,6 +675,7 @@ any specimen via env pins (`CONWRT_HW_TARGET/KEY/EXPECT_MAC`).
 | `doh` | DNS-over-HTTPS via https-dns-proxy for encrypted DNS | No |
 | `mwan3` | Multi-WAN failover or load balancing | No |
 | `net-roles` | Interface role assignment for constrained devices (NR7101 class): ordered sim/wifi/ethernet uplinks as failover metrics, tagged-VLAN uplink/mgmt doors, optional tollgate-mode engine (uplink-aware pricing + WPS-button override) | No |
+| `mt3000-ssid-gate` | MT3000 uplink failover (Ethernet/USB/WiFi) + conditional 5GHz SSID gate, with a WPA2 management SSID and `mt3000-ssid-gate status` ([docs](docs/MT3000-SSID-GATE.md)) | No |
 | `travelmate` | Auto-connect to captive portal WiFi | No |
 | `tollgate` | Bitcoin/Lightning payment gateway (ipk from GitHub CI) | Yes (ipk deploy) |
 | `wireguard-client` | VPN tunnel (auto-generates keys per device) | Auto (registration) |

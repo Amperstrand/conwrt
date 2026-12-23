@@ -33,6 +33,7 @@ EXPECTED: dict[str, tuple[str, str]] = {
     "mesh11sd": ("both", "auto"),
     "mptcp-bonding": ("both", "auto"),
     "mwan3": ("both", "auto"),
+    "mt3000-ssid-gate": ("both", "auto"),
     "nodns": ("ssh", "auto"),
     "openclash": ("ssh", "auto"),
     "pbr": ("both", "auto"),

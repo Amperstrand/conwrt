@@ -48,36 +48,43 @@ The warning depends on the release, not on how it was chosen: an explicit
 Read from `models/*.json` with `DEFAULT_RELEASE` applied; every model's
 resolution is asserted in `tests/test_default_release.py`.
 
-**17 species are pinned to 24.10.2.** Each was sourcing that image before, so
+**15 species are pinned to 24.10.2.** Each was sourcing that image before, so
 nothing changes for them today. A pin means "not requalified on 25.x yet",
 never a preference:
 
 `asus-lyra-map-ac2200`, `extreme-networks-ws-ap3915i`, `glinet-gl-ar150`,
 `glinet-gl-ar300m-lite`, `glinet-gl-ar300m-nand`, `glinet-gl-ar300m-nor`,
-`glinet-mt3000`, `glinet-mt6000`, `linksys-mx4200-v1`, `linksys-whw03-v1`,
+`glinet-mt6000`, `linksys-mx4200-v1`, `linksys-whw03-v1`,
 `linksys-whw03-v2`, `raspberrypi-4b`, `ubnt-edgerouter-x`, `virtual-x86-64`,
-`zyxel-ex5700-telenor`, `zyxel-gs1900-24e`, `zyxel-wx5600-t0`.
+`zyxel-gs1900-24e`, `zyxel-wx5600-t0`.
 
-16 of the 17 declare `openwrt.version` `24`/`24.10`. `zyxel-gs1900-24e`
+14 of the 15 declare `openwrt.version` `24`/`24.10`. `zyxel-gs1900-24e`
 declares `25` and is the one deliberate exception: 25.12 renames its image
 profile to `zyxel_gs1900-24e-a1`, so without the pin `source-image` would ask
 for a file that no longer exists. It moves when profile and version move
 together in its own PR.
 
-**4 species pin a 25.12.x release** and none is on the deprecated line:
-`comfast-cf-wr632ax` and `glinet-gl-e750` (`25.12.5`), `dlink-covr-x1860-a1`
-and `zte-mf286d` (`25.12.6`). All four declare `openwrt.version` `25`.
-`dlink-covr-x1860-a1` is the first species to have left 24.10 by the
-procedure below. Its flash-and-apply runs on 25.12 were already on file — a
-25.12.5 recovery flash with the configuration applied (2026-10-08), a
-25.12.6 recovery flash (2026-12-07), and 25.12.6 sysupgrades after which the
-mesh came back (#1139; `docs/FAST-TEST-IMAGES.md`, section 8) — while
+**8 species pin a 25.12.x release** and none is on the deprecated line:
+`comfast-cf-wr632ax` and `glinet-gl-e750` (`25.12.5`);
+`dlink-covr-c1200-a1`, `dlink-covr-x1860-a1`, `glinet-mt3000` (`25.12.7`);
+`zte-mf286d`, `zyxel-ex5700-telenor`, `zyxel-lte3316-m604` (`25.12.6`).
+All eight declare `openwrt.version` `25`.
+
+`dlink-covr-x1860-a1` was the first species to leave 24.10 by the procedure
+below. Its flash-and-apply runs on 25.12 were already on file — a 25.12.5
+recovery flash with the configuration applied (2026-10-08), a 25.12.6
+recovery flash (2026-12-07), and 25.12.6 sysupgrades after which the mesh came
+back (#1139; `docs/FAST-TEST-IMAGES.md`, section 8) — while
 `openwrt.version` still said `24`. That disagreement had a cost: the ASU path
 bakes the `version` branch, so `conwrt flash --request-image` would have built
 this species a 24.10 image (#1139).
 
-**5 species follow the default** and moved with it, from `24.10.2` to
-`25.12.6`. All four with a `25` qualification had been sourcing an image from
+`glinet-mt3000` followed on 2026-12-23: a unit was flashed and configured on
+25.12.7, and its live uplink-failover + conditional-SSID gate is recorded in
+`docs/MT3000-SSID-GATE.md`.
+
+**6 species follow the default** and moved with it, from `24.10.2` to
+`25.12.6`. The five with a `25` qualification had been sourcing an image from
 a line they were not qualified on; that is corrected, not broken:
 
 | Species | Effect of the move |
@@ -86,6 +93,7 @@ a line they were not qualified on; that is corrected, not broken:
 | `zyxel-gs1900-8hp-a1`, `zyxel-gs1900-8hp-b1` | Their profile names do not exist in 24.10.2, so `source-image` found nothing before; it finds the 25.12.6 image now |
 | `ubnt-edgerouter-6p` | No working default either way: its image is `…-squashfs-sysupgrade.tar` on both lines, so it needs `--image-suffix` |
 | `zyxel-gs1920-24` | Qualified on `snapshot`; its profile is in neither full release, so `source-image` cannot serve it on either line |
+| `zyxel-lte5388-m804` | Qualified on `25`; follows the default (25.12.6) |
 
 ### Pins whose image the default suffix does not match
 

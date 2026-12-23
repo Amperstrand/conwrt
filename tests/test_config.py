@@ -212,6 +212,23 @@ class TestLoadConfigToml:
         assert cfg.wifi_ap.ssid == "MyNet"
         assert cfg.wifi_ap.channel == "36"
 
+    def test_wifi_ap_array(self, tmp_path):
+        p = self._write(
+            tmp_path,
+            '[[network.ap]]\n'
+            'band = "2.4ghz"\nssid = "Net24"\nchannel = "1"\nkey = "pass24"\n\n'
+            '[[network.ap]]\n'
+            'band = "5ghz"\nssid = "Net5"\nchannel = "36"\n'
+            'encryption = "psk3"\nkey = "pass5"\n',
+        )
+        cfg = load_config(p)
+        assert [ap.ssid for ap in cfg.wifi_aps] == ["Net24", "Net5"]
+        assert [ap.band for ap in cfg.wifi_aps] == ["2.4ghz", "5ghz"]
+        assert [ap.channel for ap in cfg.wifi_aps] == ["1", "36"]
+        assert cfg.wifi_aps[1].encryption == "psk3"
+        assert cfg.wifi_aps[1].key == "pass5"
+        assert cfg.wifi_ap.ssid == "Net24"
+
     def test_use_cases(self, tmp_path):
         p = self._write(tmp_path, '[use_cases]\nenabled = ["sqm", "tether"]\n\n[use_cases.sqm]\ndownload_kbps = 100')
         cfg = load_config(p)

@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from config import ConwrtConfig, WifiAPConfig
+from config import ConwrtConfig, WifiAPConfig, load_config
 from profile import build_plan
 from profile.builder import (
     _VALID_HOSTNAME_RE,
@@ -575,6 +575,25 @@ class TestWifiApStep:
         assert len(steps) == 2
         assert steps[0].wifi_params["index"] == 0
         assert steps[1].wifi_params["index"] == 1
+
+    def test_multi_ap_toml_builds_both_band_steps(self, tmp_path):
+        p = tmp_path / "config.toml"
+        p.write_text(
+            '[[network.ap]]\n'
+            'band = "2.4ghz"\nssid = "Net24"\nchannel = "1"\nkey = "pass24"\n\n'
+            '[[network.ap]]\n'
+            'band = "5ghz"\nssid = "Net5"\nchannel = "36"\nkey = "pass5"\n'
+        )
+        cfg = load_config(p)
+        plan = build_plan(cfg, mode="post_install")
+        steps = [s for s in plan.steps if s.kind == StepKind.WIFI_AP]
+        assert len(steps) == 2
+        assert [s.wifi_params["ssid"] for s in steps] == ["Net24", "Net5"]
+        assert [s.wifi_detect_band for s in steps] == ["2.4ghz", "5ghz"]
+        assert [s.wifi_params["channel"] for s in steps] == ["1", "36"]
+        assert "Net24" in steps[0].firstboot_script
+        assert "Net5" in steps[1].firstboot_script
+        assert "channel='36'" in steps[1].firstboot_script
 
 
 # ===================================================================

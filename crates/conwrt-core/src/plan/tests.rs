@@ -1633,6 +1633,163 @@ fn rescue_watchdog_payload_is_verbatim_with_target_substituted() {
 }
 
 #[test]
+fn ssid_gate_payload_defaults_and_substitutions() {
+    let script = render_shell(&plan_for(Profile::SsidGate(SsidGateProfile::default())));
+    for marker in [
+        "cat > /usr/bin/mt3000-ssid-gate << 'GATE_EOF'",
+        "START=18",
+        "INTERVAL=\"${GATE_INTERVAL:-5}\"",
+        "UPLINKS=\"${GATE_UPLINKS:-wan:10 usbwan:20 wwan:30}\"",
+        "CONDITIONAL_SSID=\"${GATE_CONDITIONAL_SSID:-5}\"",
+        "MGMT_SSID=\"${GATE_MGMT_SSID:-mt3000-mgmt}\"",
+        "MGMT_KEY_SOURCE=\"${GATE_MGMT_KEY_SOURCE:-default_radio1 ssid5}\"",
+        "MGMT_KEY=",
+        "flock -n 9",
+        "curl -4 --interface",
+        "exec /usr/bin/mt3000-ssid-gate status",
+        "/usr/bin/mt3000-ssid-gate-status",
+    ] {
+        assert!(script.contains(marker), "missing {marker:?}");
+    }
+    assert!(!script.contains("@@"));
+    assert!(script.contains("/usr/bin/mt3000-ssid-gate boot-safe"));
+
+    let custom = render_shell(&plan_for(Profile::SsidGate(SsidGateProfile {
+        interval: 7,
+        ok_need: 3,
+        fail_need: 4,
+        down_metric_offset: 500,
+        heartbeat_cycles: 0,
+        probe_hosts: "1.0.0.1".into(),
+        probe_url: "http://example.com/204".into(),
+        probe_timeout: 2,
+        uplinks: "wan:10 usbwan:20".into(),
+        conditional_ssid: "five".into(),
+        mgmt_ssid: "mgmt-five".into(),
+        mgmt_encryption: "sae".into(),
+        mgmt_key_source: "default_radio1".into(),
+        uplink_ssid: "upstream".into(),
+        boot_safe: false,
+        log_tag: "gate-test".into(),
+        state_dir: "/tmp/gate".into(),
+        ..SsidGateProfile::default()
+    })));
+    for marker in [
+        "INTERVAL=\"${GATE_INTERVAL:-7}\"",
+        "OK_NEED=\"${GATE_OK_NEED:-3}\"",
+        "FAIL_NEED=\"${GATE_FAIL_NEED:-4}\"",
+        "DOWN_METRIC_OFFSET=\"${GATE_DOWN_METRIC_OFFSET:-500}\"",
+        "HEARTBEAT_CYCLES=\"${GATE_HEARTBEAT_CYCLES:-0}\"",
+        "PROBE_HOSTS=\"${GATE_PROBE_HOSTS:-1.0.0.1}\"",
+        "PROBE_URL=\"${GATE_PROBE_URL:-http://example.com/204}\"",
+        "PROBE_TIMEOUT=\"${GATE_PROBE_TIMEOUT:-2}\"",
+        "UPLINKS=\"${GATE_UPLINKS:-wan:10 usbwan:20}\"",
+        "CONDITIONAL_SSID=\"${GATE_CONDITIONAL_SSID:-five}\"",
+        "MGMT_SSID=\"${GATE_MGMT_SSID:-mgmt-five}\"",
+        "MGMT_ENCRYPTION=\"${GATE_MGMT_ENCRYPTION:-sae}\"",
+        "UPLINK_SSID=\"${GATE_UPLINK_SSID:-upstream}\"",
+        "LOG_TAG=\"${GATE_LOG_TAG:-gate-test}\"",
+        "STATE_DIR=\"${GATE_STATE_DIR:-/tmp/gate}\"",
+    ] {
+        assert!(custom.contains(marker), "missing {marker:?}");
+    }
+    let init_start = custom
+        .find("cat > /etc/init.d/mt3000-ssid-gate << 'INIT_EOF'")
+        .unwrap();
+    assert!(!custom[init_start..].contains("/usr/bin/mt3000-ssid-gate boot-safe"));
+
+    let explicit = render_shell(&plan_for(Profile::SsidGate(SsidGateProfile {
+        mgmt_key: "correct-horse-battery".into(),
+        ..SsidGateProfile::default()
+    })));
+    assert!(explicit.contains("MGMT_KEY='correct-horse-battery'"));
+    assert!(explicit.contains("chmod 700 /usr/bin/mt3000-ssid-gate"));
+    assert!(!explicit.contains("@@"));
+    let debug = format!(
+        "{:?}",
+        SsidGateProfile {
+            mgmt_key: "correct-horse-battery".into(),
+            ..SsidGateProfile::default()
+        }
+    );
+    assert!(!debug.contains("correct-horse-battery"), "{debug}");
+    assert!(debug.contains("<redacted>"), "{debug}");
+}
+
+#[test]
+fn ssid_gate_param_bounds_and_capability_gate() {
+    assert!(SsidGateProfile::default().validate().is_ok());
+    for bad in [
+        SsidGateProfile {
+            interval: 1,
+            ..SsidGateProfile::default()
+        },
+        SsidGateProfile {
+            uplinks: "wan:10 wan:20".into(),
+            ..SsidGateProfile::default()
+        },
+        SsidGateProfile {
+            uplinks: "my-wan:10".into(),
+            ..SsidGateProfile::default()
+        },
+        SsidGateProfile {
+            mgmt_section: "ssid5".into(),
+            ..SsidGateProfile::default()
+        },
+        SsidGateProfile {
+            conditional_ssid: "5\n".into(),
+            ..SsidGateProfile::default()
+        },
+        SsidGateProfile {
+            mgmt_key: "abc@@defgh".into(),
+            ..SsidGateProfile::default()
+        },
+        SsidGateProfile {
+            probe_hosts: "1.1.1.1 not-an-ip".into(),
+            ..SsidGateProfile::default()
+        },
+        SsidGateProfile {
+            probe_url: "ftp://example.com/204".into(),
+            ..SsidGateProfile::default()
+        },
+        SsidGateProfile {
+            conditional_ssid: "bad;ssid".into(),
+            ..SsidGateProfile::default()
+        },
+        SsidGateProfile {
+            mgmt_encryption: "none".into(),
+            ..SsidGateProfile::default()
+        },
+        SsidGateProfile {
+            mgmt_key: "short".into(),
+            ..SsidGateProfile::default()
+        },
+        SsidGateProfile {
+            state_dir: "relative".into(),
+            ..SsidGateProfile::default()
+        },
+    ] {
+        assert!(
+            matches!(bad.validate(), Err(Unsupported::InvalidParams(_))),
+            "expected refusal for {bad:?}"
+        );
+    }
+    let refusal = plan_profile(
+        &DeviceState::OpenWrt,
+        &model_with_capabilities(None),
+        &Profile::SsidGate(SsidGateProfile::default()),
+    )
+    .expect_err("must refuse");
+    assert!(matches!(
+        refusal,
+        Unsupported::MissingCapability {
+            capability: ref c,
+            ..
+        } if c == "wifi"
+    ));
+}
+
+#[test]
 fn mwan3_shape_members_policy_rules_and_track_ip_fix() {
     let script = render_shell(&plan_for(Profile::Mwan3(Mwan3Profile::default())));
     assert!(script.contains("uci -q delete mwan3 >/dev/null 2>&1 || true"));
@@ -3252,6 +3409,18 @@ fn tether_variant_scripts_and_packages() {
             script.contains("99-usb-tether-adb << 'HOTPLUG_EOF'"),
             wants_adb
         );
+        assert_eq!(
+            script.contains("usb-tether-ui.awk << 'UI_AWK_EOF'"),
+            wants_adb
+        );
+        assert_eq!(script.contains("flock -n 9 || exit 0"), wants_adb);
+        assert_eq!(script.contains("ALREADY usb=true"), wants_adb);
+        assert_eq!(
+            script.contains("input tap \"$TAP_X\" \"$TAP_Y\""),
+            wants_adb
+        );
+        assert!(!script.contains("svc usb setFunctions"));
+        assert!(!script.contains("+ 28") && !script.contains("+ 65"));
         assert_eq!(
             script.contains("adb"),
             wants_adb || variant == TetherVariant::Auto

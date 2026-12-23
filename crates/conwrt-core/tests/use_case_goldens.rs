@@ -139,11 +139,12 @@ use conwrt_core::plan::{
     DohProfile, FipsBluetoothRfcommProfile, GuestWifiProfile, IotProfile, Ipv6WanProfile,
     Mesh11sdProfile, MptcpBondingProfile, Mwan3Profile, NodnsProfile, OpenClashProfile,
     OpenPerfClientProfile, OpenPerfServerProfile, PbrProfile, Profile, RadiusNasProfile,
-    RescueWatchdogProfile, SqmProfile, SshHardeningProfile, SslProfile, TetherProfile,
-    TetherVariant, TollgateProfile, TollgateSecurityProfile, TravelmateProfile, VpnIvpnProfile,
-    VpnMullvadProfile, VpnNodeProfile, VpnNordvpnIke2Profile, VpnNordvpnOpenvpnProfile,
-    VpnNordvpnProfile, VpnOpenvpnProfile, VpnPiaOpenvpnProfile, VpnPiaProfile, VpnSurfsharkProfile,
-    WireguardClientProfile, WireguardServerProfile, plan_profile, render_shell,
+    RescueWatchdogProfile, SqmProfile, SshHardeningProfile, SsidGateProfile, SslProfile,
+    TetherProfile, TetherVariant, TollgateProfile, TollgateSecurityProfile, TravelmateProfile,
+    VpnIvpnProfile, VpnMullvadProfile, VpnNodeProfile, VpnNordvpnIke2Profile,
+    VpnNordvpnOpenvpnProfile, VpnNordvpnProfile, VpnOpenvpnProfile, VpnPiaOpenvpnProfile,
+    VpnPiaProfile, VpnSurfsharkProfile, WireguardClientProfile, WireguardServerProfile,
+    plan_profile, render_shell,
 };
 use conwrt_core::state::DeviceState;
 use conwrt_types::DeviceModel;
@@ -431,6 +432,14 @@ fn rescue_watchdog_matches_1x_golden() {
             target: "192.168.105.10".into(),
         }),
         include_str!("goldens/rescue-watchdog.sh"),
+    );
+}
+
+#[test]
+fn mt3000_ssid_gate_matches_1x_golden() {
+    assert_plan_matches_golden(
+        Profile::SsidGate(SsidGateProfile::default()),
+        include_str!("goldens/mt3000-ssid-gate.sh"),
     );
 }
 

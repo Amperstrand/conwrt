@@ -32,10 +32,11 @@ def _pins_version() -> str:
     return _pins.OPENWRT_VERSION
 
 
-def _matrix_count() -> str:
+def _matrix_counts() -> tuple[str, str]:
+    """Typed and total preset counts from the parity matrix §4 row."""
     text = (REPO / "docs" / "roadmap" / "parity-matrix.md").read_text()
-    m = re.search(r"(\d+) of 34 use cases typed", text)
-    return m.group(1) if m else "?"
+    m = re.search(r"(\d+) of (\d+) use cases typed", text)
+    return (m.group(1), m.group(2)) if m else ("?", "?")
 
 
 def _default_release() -> str:
@@ -72,7 +73,7 @@ def _preset_census() -> tuple[int, list[str], int]:
 
 def generate() -> str:
     version = _pins_version()
-    count = _matrix_count()
+    typed, total_presets = _matrix_counts()
     default = _default_release()
     total, untested_list, untested_count = _preset_census()
     untested_names = f" ({', '.join(sorted(untested_list))})" if untested_list else ""
@@ -83,7 +84,7 @@ def generate() -> str:
         f"`make gen-status`):**\n"
         f"- QEMU/oracle image: OpenWrt **{version}** "
         f"(single pin: `tests/integration/_pins.py`)\n"
-        f"- §4 typed-ops: **{count} of 34** presets ported with golden parity\n"
+        f"- §4 typed-ops: **{typed} of {total_presets}** presets ported with golden parity\n"
         f"- 1.x registry: **{total}** presets, "
         f"**{untested_count}** still 1.x-untested{untested_names}\n"
         f"- Vanilla image default (`conwrt flash --source-image`, "

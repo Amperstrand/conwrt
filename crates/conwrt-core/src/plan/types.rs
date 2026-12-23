@@ -33,6 +33,8 @@ pub enum Profile {
     Mesh11sd(Mesh11sdProfile),
     /// Self-healing reboot when the management target goes unreachable.
     RescueWatchdog(RescueWatchdogProfile),
+    /// MT3000 uplink failover + conditional SSID gate.
+    SsidGate(SsidGateProfile),
     /// Multi-WAN failover / load balancing.
     Mwan3(Mwan3Profile),
     /// nftables-native policy-based routing.
@@ -126,6 +128,7 @@ impl Profile {
             Profile::Adguard(_) => "adguard",
             Profile::Mesh11sd(_) => "mesh11sd",
             Profile::RescueWatchdog(_) => "rescue-watchdog",
+            Profile::SsidGate(_) => "mt3000-ssid-gate",
             Profile::Mwan3(_) => "mwan3",
             Profile::Pbr(_) => "pbr",
             Profile::Nodns(_) => "nodns",
@@ -178,6 +181,7 @@ impl Profile {
             Profile::Adguard(_) => &[],
             Profile::Mesh11sd(_) => &["wifi"],
             Profile::RescueWatchdog(_) => &[],
+            Profile::SsidGate(_) => &["wifi"],
             Profile::Mwan3(_) => &[],
             Profile::Pbr(_) => &[],
             Profile::Nodns(_) => &[],

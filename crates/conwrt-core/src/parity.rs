@@ -25,7 +25,7 @@ use crate::plan::{
     FleetIdentityProfile, GuestWifiProfile, IotProfile, Ipv6WanProfile, Mesh11sdProfile,
     MptcpBondingProfile, Mwan3Profile, NetRolesProfile, NetUplink, NodnsProfile, OpenClashProfile,
     OpenPerfClientProfile, OpenPerfServerProfile, PbrProfile, Profile, RescueWatchdogProfile,
-    SqmProfile, SshHardeningProfile, SslProfile, TetherProfile, TetherVariant,
+    SqmProfile, SshHardeningProfile, SsidGateProfile, SslProfile, TetherProfile, TetherVariant,
     TollgateCellularProfile, TollgateProfile, TollgateSecurityProfile, TravelmateProfile,
     VpnIvpnProfile, VpnMullvadProfile, VpnNodeProfile, VpnNordvpnIke2Profile,
     VpnNordvpnOpenvpnProfile, VpnNordvpnProfile, VpnOpenvpnProfile, VpnPiaOpenvpnProfile,
@@ -516,6 +516,71 @@ pub fn profile_from_fixture(fixture: &serde_json::Value) -> Result<Profile, Stri
                 target: get_str(&params, "target").unwrap_or_else(|| "192.168.1.254".into()),
             };
             Ok(Profile::RescueWatchdog(p))
+        }
+        "mt3000-ssid-gate" => {
+            let mut p = SsidGateProfile::default();
+            if let Some(v) = get_str(&params, "uplinks") {
+                p.uplinks = v;
+            }
+            p.interval = get_u32(&params, "interval", p.interval);
+            p.ok_need = get_u32(&params, "ok_need", p.ok_need);
+            p.fail_need = get_u32(&params, "fail_need", p.fail_need);
+            p.down_metric_offset = get_u32(&params, "down_metric_offset", p.down_metric_offset);
+            p.heartbeat_cycles = get_u32(&params, "heartbeat_cycles", p.heartbeat_cycles);
+            if let Some(v) = get_str(&params, "probe_hosts") {
+                p.probe_hosts = v;
+            }
+            if let Some(v) = get_str(&params, "probe_url") {
+                p.probe_url = v;
+            }
+            p.probe_timeout = get_u32(&params, "probe_timeout", p.probe_timeout);
+            if let Some(v) = get_str(&params, "conditional_ssid") {
+                p.conditional_ssid = v;
+            }
+            if let Some(v) = get_str(&params, "gated_section") {
+                p.gated_section = v;
+            }
+            if let Some(v) = get_str(&params, "gated_radio") {
+                p.gated_radio = v;
+            }
+            if let Some(v) = get_str(&params, "mgmt_ssid") {
+                p.mgmt_ssid = v;
+            }
+            if let Some(v) = get_str(&params, "mgmt_section") {
+                p.mgmt_section = v;
+            }
+            if let Some(v) = get_str(&params, "mgmt_radio") {
+                p.mgmt_radio = v;
+            }
+            if let Some(v) = get_str(&params, "mgmt_network") {
+                p.mgmt_network = v;
+            }
+            if let Some(v) = get_str(&params, "mgmt_encryption") {
+                p.mgmt_encryption = v;
+            }
+            if let Some(v) = get_str(&params, "mgmt_key_source") {
+                p.mgmt_key_source = v;
+            }
+            if let Some(v) = get_str(&params, "mgmt_key_file") {
+                p.mgmt_key_file = v;
+            }
+            if let Some(v) = get_str(&params, "mgmt_key") {
+                p.mgmt_key = v;
+            }
+            if let Some(v) = get_str(&params, "uplink_ssid") {
+                p.uplink_ssid = v;
+            }
+            if let Some(v) = get_str(&params, "uplink_section") {
+                p.uplink_section = v;
+            }
+            p.boot_safe = get_bool(&params, "boot_safe", p.boot_safe);
+            if let Some(v) = get_str(&params, "log_tag") {
+                p.log_tag = v;
+            }
+            if let Some(v) = get_str(&params, "state_dir") {
+                p.state_dir = v;
+            }
+            Ok(Profile::SsidGate(p))
         }
         "tether" | "tether-android" | "tether-android-adb" | "tether-ios" => {
             let variant = match use_case {

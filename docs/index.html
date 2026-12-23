@@ -259,6 +259,24 @@ python3 scripts/conwrt.py auto</div>
         </tr>
         <tr>
           <td class="vendor">D-Link</td>
+          <td class="model">D-Link COVR-C1200<br><small class="id">dlink-covr-c1200-a1</small></td>
+          <td class="soc">QCA9563</td>
+          <td>128MB</td>
+          <td>NOR 16MB</td>
+<td></td>
+<td><span class="badge defined">defined</span></td>
+<td><span class="badge tested">tested</span></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+          <td class="caps"><span class="cap">ethernet</span> <span class="cap">wifi</span> </td>
+        </tr>
+        <tr>
+          <td class="vendor">D-Link</td>
           <td class="model">COVR-X1860 A1 mesh WiFi<br><small class="id">dlink-covr-x1860-a1</small></td>
           <td class="soc">MT7621AT</td>
           <td>256MB</td>
@@ -565,7 +583,7 @@ python3 scripts/conwrt.py auto</div>
         </tr>
         <tr>
           <td class="vendor">Zyxel</td>
-          <td class="model">EX5700 (Telenor) — MediaTek MT7986B, WiFi 6 tri-band<br><small class="id">zyxel-ex5700-telenor</small></td>
+          <td class="model">EX5700 (Telenor) — MediaTek MT7986, WiFi 6E tri-band (2.4 + 5 + 6 GHz)<br><small class="id">zyxel-ex5700-telenor</small></td>
           <td class="soc">MT7986B (Filogic 830) quad-core Cortex-A53</td>
           <td>1GB DDR3</td>
           <td>SPI NAND ~486MB (UBI)</td>
@@ -655,6 +673,42 @@ python3 scripts/conwrt.py auto</div>
         </tr>
         <tr>
           <td class="vendor">Zyxel</td>
+          <td class="model">LTE3316-M604 indoor LTE Cat-6 CPE (MT7620A + Quectel EP06, VoLTE-capable). STATUS: serial-gated after a first-flash kernel hang (2026-12-21). The no-serial recovery path is REAL but unreachable on this bootloader generation: the full RE (see recipes/zyxel/lte3316-m604/re/) decoded the zycast receiver, the RAS/zytrx image format (byte-exact reproduction), the write path, and the boot main — the automatic boot never runs the network on this MitraStar bootbase, so every network door is serial-menu-gated. The protocol work is validated and the corrected zycast sender + receiver simulation are in the recipe; serial recovery is prepared (recovery-kit/). A no-serial path for this species would need a bootloader with auto-listen (the NR7101 class) — pull requests for a no-serial approach (e.g. a serial-free unlock, an auto-listen bootloader swap, or a corrected-protocol flow on an auto-listen unit) are welcome.<br><small class="id">zyxel-lte3316-m604</small></td>
+          <td class="soc">MediaTek MT7620A (MIPS 24KEc @ 580MHz, mips32r2 LE)</td>
+          <td>128MB DDR2</td>
+          <td>128MB parallel SLC NAND (MT7620 NFC, 2K pages, 128KB erase blocks; bad blocks at factory-test locations)</td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+          <td class="caps"><span class="cap">ethernet</span> <span class="cap">wifi</span> <span class="cap">usb</span> <span class="cap">cellular</span> </td>
+        </tr>
+        <tr>
+          <td class="vendor">Zyxel</td>
+          <td class="model">Zyxel LTE5388-M804 4G LTE-A indoor IAD. Same board as the LTE5398-M904 (one kernel config): the upstream OpenWrt image for the M904 runs on this model with the zytrx header rebuilt for model id 0x05030808.<br><small class="id">zyxel-lte5388-m804</small></td>
+          <td class="soc">MT7621A</td>
+          <td></td>
+          <td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td></td>
+<td><span class="badge defined">defined</span></td>
+          <td class="caps"><span class="cap">cellular</span> </td>
+        </tr>
+        <tr>
+          <td class="vendor">Zyxel</td>
           <td class="model">NR7101 — 5G/NR outdoor router, MediaTek MT7621<br><small class="id">zyxel-nr7101</small></td>
           <td class="soc">MT7621A (MediaTek) dual-core MIPS 1004Kc @ 880MHz</td>
           <td>256MB DDR3</td>
@@ -713,6 +767,12 @@ python3 scripts/conwrt.py auto</div>
           <td class="vendor">COMFAST</td>
           <td class="model">CF-WR632AX WiFi 6 travel router (MT7981B Filogic 830, 2.5G WAN)<br><small class="id">comfast-cf-wr632ax</small></td>
           <td class="test-entries"><div class="test-entry tested"><code>stock_webui_openwrt_25_12_5</code> <span class="badge tested">tested</span> <span class="date">2026-10-25</span></div></td>
+        </tr>
+        <tr>
+          <td class="vendor">D-Link</td>
+          <td class="model">D-Link COVR-C1200<br><small class="id">dlink-covr-c1200-a1</small></td>
+          <td class="test-entries"><div class="test-entry tested"><code>recovery-http</code> <span class="badge tested">tested</span></div>
+<div class="test-entry defined"><code>sysupgrade</code> <span class="badge defined">defined</span></div></td>
         </tr>
         <tr>
           <td class="vendor">D-Link</td>
@@ -799,6 +859,14 @@ python3 scripts/conwrt.py auto</div>
         </tr>
         <tr>
           <td class="vendor">Zyxel</td>
+          <td class="model">LTE3316-M604 indoor LTE Cat-6 CPE (MT7620A + Quectel EP06, VoLTE-capable). STATUS: serial-gated after a first-flash kernel hang (2026-12-21). The no-serial recovery path is REAL but unreachable on this bootloader generation: the full RE (see recipes/zyxel/lte3316-m604/re/) decoded the zycast receiver, the RAS/zytrx image format (byte-exact reproduction), the write path, and the boot main — the automatic boot never runs the network on this MitraStar bootbase, so every network door is serial-menu-gated. The protocol work is validated and the corrected zycast sender + receiver simulation are in the recipe; serial recovery is prepared (recovery-kit/). A no-serial path for this species would need a bootloader with auto-listen (the NR7101 class) — pull requests for a no-serial approach (e.g. a serial-free unlock, an auto-listen bootloader swap, or a corrected-protocol flow on an auto-listen unit) are welcome.<br><small class="id">zyxel-lte3316-m604</small></td>
+          <td class="test-entries"><div class="test-entry"><span class="badge defined">info</span> <code>_comment</code> <span class="note">facts below validated on one unit (2026-12-20)</span></div>
+<div class="test-entry"><span class="badge defined">info</span> <code>firmware_observed</code> <span class="note">V2.00-era build, kernel 3.10.14 built 2021-05-28 (jeffary@OPAL-Server), BusyBox 1.22.1</span></div>
+<div class="test-entry"><span class="badge defined">info</span> <code>telnet_root</code> <span class="note">root/1234 (observed on ABMP-era firmware)</span></div>
+<div class="test-entry untested"><code>factory_eeprom_layout</code> <span class="badge untested">untested</span></div></td>
+        </tr>
+        <tr>
+          <td class="vendor">Zyxel</td>
           <td class="model">NR7101 — 5G/NR outdoor router, MediaTek MT7621<br><small class="id">zyxel-nr7101</small></td>
           <td class="test-entries"><div class="test-entry tested"><code>sysupgrade</code> <span class="badge tested">tested</span> <a href="https://github.com/amperstrand/conwrt/commit/5b45579" class="commit-link">@<code>5b45579</code></a> <span class="verified">sysupgrade -n 24.10.5→25.12.4, SSH key auth after ~60s boot</span> <span class="date">2026-05-19</span></div>
 <div class="test-entry tested"><code>zycast</code> <span class="badge tested">tested</span> <span class="verified">Go zycast binary on MIPS OpenWrt switch, NR7101 Telenor (MAC 78:c5:7d:xx:xx:xx — OUI kept, unit redacted #290), PoE power cycle, initramfs-recovery image</span> <span class="date">2026-05-26</span></div>
@@ -834,7 +902,7 @@ python3 scripts/conwrt.py auto</div>
         </tr>
         <tr>
           <td><code>ap-nostr-id</code></td>
-          <td>Write the AP's Nostr identity: an operator-supplied keypair, generated host-side. Writes npub as hostapd nas_identifier so RADIUS requests self-identify the AP, and saves nsec to /etc/tollgate/ap-nsec for future use. Never generates a key.</td>
+          <td>Write the AP's Nostr identity: an operator-supplied keypair, generated host-side. Writes npub as hostapd nas_identifier so RADIUS requests self-identify the AP, and saves nsec to /etc/tollgate/ap-nsec for future use. Never generates a key, never replaces one: if either key file on the unit holds another key, the script names it and changes nothing.</td>
           <td><span class="badge untested">untested</span></td>
           <td>ethernet</td>
           <td><small></small></td>
@@ -954,12 +1022,20 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><em class="note">requires configuration</em></td>
         </tr>
         <tr>
+          <td><code>mt3000-ssid-gate</code></td>
+          <td>MT3000 uplink failover + conditional SSID gate: probes Ethernet/USB/WiFi uplinks, fails over by route metric, hides the conditional SSID when no uplink is healthy, and keeps a WPA2 management SSID. Installs `mt3000-ssid-gate status`.</td>
+          <td><span class="badge tested">tested</span><br><small>GL.iNet MT3000, OpenWrt 25.12.7: live failover and conditional-SSID gate 2026-12-23 (USB blackhole -&gt; WiFi STA failover; offline -&gt; SSID hidden; recovery -&gt; restored)</small></td>
+          <td>wifi</td>
+          <td><small>curl</small></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-15">Show commands</button></td>
+        </tr>
+        <tr>
           <td><code>mwan3</code></td>
           <td>Multi-WAN failover or load balancing via mwan3</td>
           <td><span class="badge tested">tested</span><br><small>ops characterization + transport parity. Verified on OpenWrt 24.10.2 with iptables-nft compat in QEMU/KVM. mwan3 status shows &#x27;online and tracking is active&#x27;. See pbr use case for nftables-native alternative.</small></td>
           <td>none</td>
           <td><small>mwan3, iptables-nft, ip6tables-nft, iptables-mod-conntrack-extra</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-15">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-16">Show commands</button></td>
         </tr>
         <tr>
           <td><code>net-roles</code></td>
@@ -967,7 +1043,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge defined">experimental</span><br><small>renders validated (multi-mode sh -n); hardware run pending next TollGate build</small></td>
           <td>none</td>
           <td><small></small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-16">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-17">Show commands</button></td>
         </tr>
         <tr>
           <td><code>nodns</code></td>
@@ -975,7 +1051,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>Verified on OpenWrt 24.10.2 QEMU (SHC). dnsmasq config + DNS resolution.</small></td>
           <td>none</td>
           <td><small></small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-17">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-18">Show commands</button></td>
         </tr>
         <tr>
           <td><code>openclash</code></td>
@@ -983,7 +1059,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>ops characterization + transport parity</small></td>
           <td>none</td>
           <td><small>coreutils-nohup, bash, iptables, dnsmasq-full, curl +3 more</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-18">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-19">Show commands</button></td>
         </tr>
         <tr>
           <td><code>openperf_client</code></td>
@@ -991,7 +1067,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge untested">untested</span></td>
           <td>wifi</td>
           <td><small>python3, iperf3</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-19">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-20">Show commands</button></td>
         </tr>
         <tr>
           <td><code>openperf_server</code></td>
@@ -999,7 +1075,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge untested">untested</span></td>
           <td>wifi</td>
           <td><small>python3, iperf3</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-20">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-21">Show commands</button></td>
         </tr>
         <tr>
           <td><code>paid-ingress</code></td>
@@ -1015,7 +1091,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>nftables-native. Verified on OpenWrt 24.10.2 in QEMU/KVM. pbr creates fw4 include file at /usr/share/nftables.d/ruleset-post/30-pbr.nft. For multi-WAN load balancing, use mwan3 with iptables-nft until mwan4 ships.</small></td>
           <td>none</td>
           <td><small>pbr, luci-app-pbr</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-22">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-23">Show commands</button></td>
         </tr>
         <tr>
           <td><code>port-forward</code></td>
@@ -1039,7 +1115,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge untested">untested</span><br><small>Design born from the 2026-10-08 wedges; verify the grace period and reboot behavior on hardware before trusting it unattended.</small></td>
           <td>none</td>
           <td><small></small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-25">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-26">Show commands</button></td>
         </tr>
         <tr>
           <td><code>sqm</code></td>
@@ -1047,7 +1123,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>Verified on OpenWrt 24.10.2 QEMU (SHC). CAKE qdisc confirmed via tc.</small></td>
           <td>none</td>
           <td><small>sqm-scripts, luci-app-sqm</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-26">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-27">Show commands</button></td>
         </tr>
         <tr>
           <td><code>ssh-hardening</code></td>
@@ -1055,7 +1131,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>ops unit tests, UciSet validation</small></td>
           <td>none</td>
           <td><small></small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-27">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-28">Show commands</button></td>
         </tr>
         <tr>
           <td><code>ssl</code></td>
@@ -1063,7 +1139,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>Cert download + uhttpd config verified on COVR-X1860. Lancert/qip providers tested.</small></td>
           <td>none</td>
           <td><small>libustream-wolfssl, ca-bundle</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-28">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-29">Show commands</button></td>
         </tr>
         <tr>
           <td><code>tether</code></td>
@@ -1071,7 +1147,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>GL.iNet MT3000, Android RNDIS + CDC-NCM (Pixel 10)</small></td>
           <td>usb</td>
           <td><small>kmod-usb-net, kmod-usb-net-rndis, kmod-usb-net-cdc-ether, kmod-usb-net-cdc-ncm, kmod-usb2 +9 more</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-29">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-30">Show commands</button></td>
         </tr>
         <tr>
           <td><code>tether-android</code></td>
@@ -1079,15 +1155,15 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>GL.iNet MT3000</small></td>
           <td>usb</td>
           <td><small>kmod-usb-net, kmod-usb-net-rndis, kmod-usb-net-cdc-ether, kmod-usb-net-cdc-ncm, kmod-usb2 +1 more</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-30">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-31">Show commands</button></td>
         </tr>
         <tr>
           <td><code>tether-android-adb</code></td>
-          <td>USB WAN from Android phone with ADB auto-enable (legacy svc switch + Android 14+ UI-automation toggle). Confirm on phone, tethering activates automatically.</td>
+          <td>USB WAN from Android phone with ADB auto-enable (exact-row UI toggle with checked-state verification; no privileged svc call). Confirm on phone, tethering activates automatically.</td>
           <td><span class="badge tested">tested</span><br><small>GL.iNet MT3000, Pixel 10 (Android 15) via UI toggle</small></td>
           <td>usb</td>
           <td><small>kmod-usb-net, kmod-usb-net-rndis, kmod-usb-net-cdc-ether, kmod-usb-net-cdc-ncm, kmod-usb2 +2 more</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-31">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-32">Show commands</button></td>
         </tr>
         <tr>
           <td><code>tether-ios</code></td>
@@ -1095,7 +1171,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge defined">experimental</span><br><small>wiki-based; needs hardware validation</small></td>
           <td>usb</td>
           <td><small>kmod-usb-net, kmod-usb-net-ipheth, kmod-usb-net-cdc-ether, usbmuxd, libimobiledevice +2 more</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-32">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-33">Show commands</button></td>
         </tr>
         <tr>
           <td><code>tollgate</code></td>
@@ -1103,7 +1179,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>ops characterization + resolve tests + transport parity + physical router verification</small></td>
           <td>none</td>
           <td><small>nodogsplash, libustream-wolfssl, ca-bundle, ca-certificates</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-33">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-34">Show commands</button></td>
         </tr>
         <tr>
           <td><code>tollgate-cellular</code></td>
@@ -1111,7 +1187,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>provision end-to-end on bench NR7101 2026-10-24 (ECM+slot+APN+tooling); see conwrt-bench sessions/2026-10-23-nr7101-a6e4-sim-bringup</small></td>
           <td>none</td>
           <td><small>kmod-usb-net-cdc-ether</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-34">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-35">Show commands</button></td>
         </tr>
         <tr>
           <td><code>tollgate-security</code></td>
@@ -1119,7 +1195,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>ops unit tests, UciSet validation</small></td>
           <td>wifi</td>
           <td><small></small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-35">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-36">Show commands</button></td>
         </tr>
         <tr>
           <td><code>travelmate</code></td>
@@ -1127,7 +1203,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>Config generation verified. WiFi scanning needs physical hardware.</small></td>
           <td>wifi</td>
           <td><small>travelmate, luci-app-travelmate, ca-bundle, ca-certificates</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-36">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-37">Show commands</button></td>
         </tr>
         <tr>
           <td><code>usteer</code></td>
@@ -1135,7 +1211,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge defined">experimental</span><br><small>ops applied on two nodes (2026-12-08, OpenWrt 25.12.6: a D-Link COVR-X1860 mesh peer (MT7915) and a WS-AP3915i portal), the rendered script piped to sh over ssh: rc=0 in about a second on each, one usteer section committed, the daemon enabled and restarted, its own get_config echoed every written value (the -128 dBm floors included), local_info listed both gate BSS, 802.11k/v stayed enabled on both BSS and mesh peers and APs were unchanged through a 1-9 min soak. Rollback (stop, disable, apk del) proven on both: binary, init script, rc.d links and the ubus object gone. NOT exercised: steering itself - no station was associated with any gate BSS (single node, remote_hosts empty), so no transition request, beacon report or kick was observed; the exchange between APs, ssid_list and every roam/load option are unverified. The first attempt failed on a gate bug that is now fixed and pinned by a stub-ubus test: `ubus list -v` is not the verbose form (ubus takes -v before the command).</small></td>
           <td>wifi</td>
           <td><small>usteer</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-37">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-38">Show commands</button></td>
         </tr>
         <tr>
           <td><code>vpn-ivpn</code></td>
@@ -1167,7 +1243,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>Tested on hardware 2026-10-08 (D-Link COVR-X1860 A1, OpenWrt 25.12.5): config_file mode with 5GHz STA uplink, full-tunnel WireGuard to NordVPN DE exit verified from LAN client (handshake, NAT, DNS via tunnel, kill switch). Token mode + 2.4GHz VPN-exit AP tested same day after reflash.</small></td>
           <td>none</td>
           <td><small>wireguard-tools, luci-proto-wireguard</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-41">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-42">Show commands</button></td>
         </tr>
         <tr>
           <td><code>vpn-nordvpn-ikev2</code></td>
@@ -1175,7 +1251,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge untested">untested</span><br><small>IKE_SA proven manually 2026-10-08 (EAP-MSCHAPv2, AES-CBC-256/SHA256); CHILD_SA blocked by SAD EINVAL with eip93 loaded — hw_accel=false is the supported path pending the driver verdict.</small></td>
           <td>none</td>
           <td><small>strongswan, strongswan-charon, strongswan-swanctl, strongswan-mod-aes, strongswan-mod-sha1 +19 more</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-42">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-43">Show commands</button></td>
         </tr>
         <tr>
           <td><code>vpn-nordvpn-openvpn</code></td>
@@ -1183,7 +1259,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>Tested on hardware 2026-10-08 (COVR-X1860 A1, OpenWrt 25.12.5): OpenVPN UDP to a DE server with service credentials from the access token, exit verified.</small></td>
           <td>none</td>
           <td><small>openvpn-openssl</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-43">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-44">Show commands</button></td>
         </tr>
         <tr>
           <td><code>vpn-openvpn</code></td>
@@ -1207,7 +1283,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge untested">untested</span><br><small>Recipe validated manually on GL-MT3000 / OpenWrt 25.12.5 (recipes/glinet/mt3000/notes.md) — provider op-path not yet exercised on hardware</small></td>
           <td>none</td>
           <td><small>openvpn-openssl</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-46">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-47">Show commands</button></td>
         </tr>
         <tr>
           <td><code>vpn-surfshark</code></td>
@@ -1223,7 +1299,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>D-Link COVR-X1860 A1</small></td>
           <td>none</td>
           <td><small>kmod-wireguard, wireguard-tools, luci-proto-wireguard</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-48">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-49">Show commands</button></td>
         </tr>
         <tr>
           <td><code>wireguard-server</code></td>
@@ -1231,7 +1307,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
           <td><span class="badge tested">tested</span><br><small>ops characterization + transport parity</small></td>
           <td>none</td>
           <td><small>kmod-wireguard, wireguard-tools, luci-proto-wireguard, qrencode</small></td>
-          <td><button class="cmd-toggle" data-cmd-id="cmd-49">Show commands</button></td>
+          <td><button class="cmd-toggle" data-cmd-id="cmd-50">Show commands</button></td>
         </tr>
   </tbody>
 </table>
@@ -1255,7 +1331,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
 
 <footer>
   Generated from <a href="https://github.com/amperstrand/conwrt/tree/master/models">models/*.json</a> — the authoritative single source of truth.<br>
-  Last update: 2026-12-11 16:09 UTC · <a href="wizard.html">Deployment Wizard</a> · <a href="https://github.com/amperstrand/conwrt">GitHub</a>
+  Last update: 2026-12-23 14:04 UTC · <a href="wizard.html">Deployment Wizard</a> · <a href="https://github.com/amperstrand/conwrt">GitHub</a>
 </footer>
 
 <div class="cmd-source" id="cmd-0"># --- AdGuard Home ---
@@ -1619,7 +1695,431 @@ uci commit network
 uci commit firewall
 /etc/init.d/network reload
 /etc/init.d/firewall reload</div>
-<div class="cmd-source" id="cmd-15"># --- mwan3 multi-WAN ---
+<div class="cmd-source" id="cmd-15"># --- mt3000-ssid-gate (conditional SSID 5 gated by uplink health; management SSID mt3000-mgmt) ---
+mkdir -p /usr/bin /etc/init.d
+cat &gt; /usr/bin/mt3000-ssid-gate &lt;&lt; &#x27;GATE_EOF&#x27;
+#!/bin/sh
+# conwrt mt3000-ssid-gate: connectivity-aware uplink failover + conditional
+# SSID gate. Generated from config.toml — change the use-case parameters,
+# not this file.
+#
+# Uplink priority (name:base metric, order is priority): wan:10 usbwan:20 wwan:30
+# Every cycle each ready uplink is probed from its own device (ping, then
+# HTTP 204 fallback). Health is debounced (OK_NEED/FAIL_NEED). Unhealthy
+# uplinks get base+DOWN_METRIC_OFFSET so netifd/kernel fail over; healthy
+# ones are restored (failback). At least one healthy uplink keeps conditional
+# SSID &quot;5&quot; (section ssid5) visible; otherwise
+# it is hidden. Management SSID &quot;mt3000-mgmt&quot; (section mgmt)
+# stays available and WPA2/WPA3-protected. No secret is printed or logged.
+PATH=&quot;${PATH:-/usr/sbin:/usr/bin:/sbin:/bin}&quot;
+export PATH
+
+set -u
+
+MODE=&quot;${1:-daemon}&quot;
+INTERVAL=&quot;${GATE_INTERVAL:-5}&quot;
+OK_NEED=&quot;${GATE_OK_NEED:-2}&quot;
+FAIL_NEED=&quot;${GATE_FAIL_NEED:-2}&quot;
+DOWN_METRIC_OFFSET=&quot;${GATE_DOWN_METRIC_OFFSET:-1000}&quot;
+HEARTBEAT_CYCLES=&quot;${GATE_HEARTBEAT_CYCLES:-12}&quot;
+PROBE_HOSTS=&quot;${GATE_PROBE_HOSTS:-1.1.1.1 8.8.8.8}&quot;
+PROBE_URL=&quot;${GATE_PROBE_URL:-http://connectivitycheck.gstatic.com/generate_204}&quot;
+PROBE_TIMEOUT=&quot;${GATE_PROBE_TIMEOUT:-4}&quot;
+UPLINKS=&quot;${GATE_UPLINKS:-wan:10 usbwan:20 wwan:30}&quot;
+GATED_SECTION=&quot;${GATE_GATED_SECTION:-ssid5}&quot;
+GATED_RADIO=&quot;${GATE_GATED_RADIO:-radio1}&quot;
+CONDITIONAL_SSID=&quot;${GATE_CONDITIONAL_SSID:-5}&quot;
+MGMT_SECTION=&quot;${GATE_MGMT_SECTION:-mgmt}&quot;
+MGMT_SSID=&quot;${GATE_MGMT_SSID:-mt3000-mgmt}&quot;
+MGMT_RADIO=&quot;${GATE_MGMT_RADIO:-radio1}&quot;
+MGMT_NETWORK=&quot;${GATE_MGMT_NETWORK:-lan}&quot;
+MGMT_ENCRYPTION=&quot;${GATE_MGMT_ENCRYPTION:-psk2}&quot;
+MGMT_KEY_SOURCE=&quot;${GATE_MGMT_KEY_SOURCE:-default_radio1 ssid5}&quot;
+MGMT_KEY_FILE=&quot;${GATE_MGMT_KEY_FILE:-}&quot;
+MGMT_KEY=
+if [ -n &quot;${GATE_MGMT_KEY:-}&quot; ]; then MGMT_KEY=&quot;$GATE_MGMT_KEY&quot;; fi
+UPLINK_SECTION=&quot;${GATE_UPLINK_SECTION:-wwan_sta}&quot;
+UPLINK_SSID=&quot;${GATE_UPLINK_SSID:-2.4}&quot;
+LOG_TAG=&quot;${GATE_LOG_TAG:-mt3000-ssid-gate}&quot;
+STATE_DIR=&quot;${GATE_STATE_DIR:-/var/run/mt3000-ssid-gate}&quot;
+STATE_FILE=&quot;${STATE_DIR}/state&quot;
+LOCK_FILE=&quot;${STATE_DIR}/lock&quot;
+
+mkdir -p &quot;$STATE_DIR&quot; 2&gt;/dev/null || true
+
+log() {
+    logger -t &quot;$LOG_TAG&quot; &quot;$*&quot; 2&gt;/dev/null || true
+}
+
+reconf_radio_if_running() {
+    radio=&quot;$1&quot;
+    if ubus call &quot;network.interface.$MGMT_NETWORK&quot; status &gt;/dev/null 2&gt;&amp;1; then
+        wifi reconf &quot;$radio&quot; &gt;/dev/null 2&gt;&amp;1 || wifi reload &gt;/dev/null 2&gt;&amp;1 || true
+    fi
+}
+
+# Keep the management SSID present and enabled. Reuse existing UCI key
+# material at runtime; never echo the key.
+ensure_mgmt() {
+    case &quot;$MGMT_ENCRYPTION&quot; in
+        psk2|psk3|sae) ;;
+        *) log &quot;error: mgmt_encryption must be psk2, psk3, or sae&quot;; return 1 ;;
+    esac
+    credential=&quot;&quot;
+    if [ -n &quot;$MGMT_KEY&quot; ]; then
+        credential=&quot;$MGMT_KEY&quot;
+    elif [ -n &quot;$MGMT_KEY_FILE&quot; ] &amp;&amp; [ -r &quot;$MGMT_KEY_FILE&quot; ]; then
+        credential=&quot;$(cat &quot;$MGMT_KEY_FILE&quot; 2&gt;/dev/null || true)&quot;
+    fi
+    if [ -z &quot;$credential&quot; ]; then
+        for src in $MGMT_KEY_SOURCE; do
+            credential=&quot;$(uci -q get &quot;wireless.$src.key&quot; 2&gt;/dev/null || true)&quot;
+            [ -n &quot;$credential&quot; ] &amp;&amp; break
+        done
+    fi
+    exists=0
+    uci -q get &quot;wireless.$MGMT_SECTION&quot; &gt;/dev/null 2&gt;&amp;1 &amp;&amp; exists=1
+    if [ &quot;$exists&quot; = &quot;1&quot; ]; then
+        existing=&quot;$(uci -q get &quot;wireless.$MGMT_SECTION.key&quot; 2&gt;/dev/null || true)&quot;
+        [ -n &quot;$existing&quot; ] &amp;&amp; credential=&quot;$existing&quot;
+    fi
+    if [ -z &quot;$credential&quot; ]; then
+        log &quot;error: no management key; set mgmt_key, mgmt_key_file, or an existing wireless key source&quot;
+        return 1
+    fi
+    # Idempotent: poll_once calls this every cycle. Commit and reconf only
+    # when a value actually differs, so a healthy AP is not reconfigured
+    # every interval.
+    if [ &quot;$exists&quot; = &quot;1&quot; ]; then
+        current=1
+        [ &quot;$(uci -q get &quot;wireless.$MGMT_SECTION.device&quot; 2&gt;/dev/null)&quot; = &quot;$MGMT_RADIO&quot; ] || current=0
+        [ &quot;$(uci -q get &quot;wireless.$MGMT_SECTION.network&quot; 2&gt;/dev/null)&quot; = &quot;$MGMT_NETWORK&quot; ] || current=0
+        [ &quot;$(uci -q get &quot;wireless.$MGMT_SECTION.mode&quot; 2&gt;/dev/null)&quot; = &quot;ap&quot; ] || current=0
+        [ &quot;$(uci -q get &quot;wireless.$MGMT_SECTION.ssid&quot; 2&gt;/dev/null)&quot; = &quot;$MGMT_SSID&quot; ] || current=0
+        [ &quot;$(uci -q get &quot;wireless.$MGMT_SECTION.encryption&quot; 2&gt;/dev/null)&quot; = &quot;$MGMT_ENCRYPTION&quot; ] || current=0
+        [ &quot;$(uci -q get &quot;wireless.$MGMT_SECTION.key&quot; 2&gt;/dev/null)&quot; = &quot;$credential&quot; ] || current=0
+        [ &quot;$(uci -q get &quot;wireless.$MGMT_SECTION.disabled&quot; 2&gt;/dev/null)&quot; = &quot;0&quot; ] || current=0
+        if [ &quot;$current&quot; = &quot;1&quot; ]; then
+            return 0
+        fi
+    fi
+    uci set &quot;wireless.$MGMT_SECTION=wifi-iface&quot;
+    uci set &quot;wireless.$MGMT_SECTION.device=$MGMT_RADIO&quot;
+    uci set &quot;wireless.$MGMT_SECTION.network=$MGMT_NETWORK&quot;
+    uci set &quot;wireless.$MGMT_SECTION.mode=ap&quot;
+    uci set &quot;wireless.$MGMT_SECTION.ssid=$MGMT_SSID&quot;
+    uci set &quot;wireless.$MGMT_SECTION.encryption=$MGMT_ENCRYPTION&quot;
+    uci set &quot;wireless.$MGMT_SECTION.key=$credential&quot;
+    uci set &quot;wireless.$MGMT_SECTION.disabled=0&quot;
+    uci commit wireless
+    reconf_radio_if_running &quot;$MGMT_RADIO&quot;
+    log &quot;management SSID $MGMT_SSID ensured on $MGMT_RADIO ($MGMT_ENCRYPTION)&quot;
+    return 0
+}
+
+boot_safe() {
+    ensure_mgmt || true
+    if uci -q get &quot;wireless.$GATED_SECTION&quot; &gt;/dev/null 2&gt;&amp;1; then
+        if [ &quot;$(uci -q get &quot;wireless.$GATED_SECTION.disabled&quot; 2&gt;/dev/null || true)&quot; != &quot;1&quot; ]; then
+            uci set &quot;wireless.$GATED_SECTION.disabled=1&quot;
+            uci commit wireless
+            log &quot;boot-safe: conditional SSID $CONDITIONAL_SSID hidden until internet is verified&quot;
+        fi
+        actual=&quot;$(uci -q get &quot;wireless.$GATED_SECTION.ssid&quot; 2&gt;/dev/null || true)&quot;
+        if [ -n &quot;$actual&quot; ] &amp;&amp; [ &quot;$actual&quot; != &quot;$CONDITIONAL_SSID&quot; ]; then
+            log &quot;warning: wireless.$GATED_SECTION.ssid is &#x27;$actual&#x27;, conditional_ssid is &#x27;$CONDITIONAL_SSID&#x27;&quot;
+        fi
+    else
+        log &quot;warning: wireless.$GATED_SECTION section missing; cannot gate SSID $CONDITIONAL_SSID&quot;
+    fi
+}
+
+set_gated_visible() {
+    visible=&quot;$1&quot;
+    if ! uci -q get &quot;wireless.$GATED_SECTION&quot; &gt;/dev/null 2&gt;&amp;1; then
+        log &quot;warning: wireless.$GATED_SECTION section missing; cannot gate SSID $CONDITIONAL_SSID&quot;
+        return 0
+    fi
+    if [ &quot;$visible&quot; = &quot;1&quot; ]; then desired=&quot;0&quot;; else desired=&quot;1&quot;; fi
+    current=&quot;$(uci -q get &quot;wireless.$GATED_SECTION.disabled&quot; 2&gt;/dev/null || echo 0)&quot;
+    if [ &quot;$current&quot; != &quot;$desired&quot; ]; then
+        uci set &quot;wireless.$GATED_SECTION.disabled=$desired&quot;
+        uci commit wireless
+        # Targeted radio reconf: hostapd.uc reconciles the BSS list and
+        # leaves unchanged BSSs and the other radio alone.
+        wifi reconf &quot;$GATED_RADIO&quot; &gt;/dev/null 2&gt;&amp;1 || wifi reload &gt;/dev/null 2&gt;&amp;1 || true
+        if [ &quot;$visible&quot; = &quot;1&quot; ]; then
+            log &quot;event: conditional SSID $CONDITIONAL_SSID visible (verified uplink available)&quot;
+        else
+            log &quot;event: conditional SSID $CONDITIONAL_SSID hidden (no verified uplink)&quot;
+        fi
+    fi
+}
+
+# Print gateway/dev/up for one logical interface as three lines.
+iface_status() {
+    name=&quot;$1&quot;
+    st=&quot;$(ubus call &quot;network.interface.$name&quot; status 2&gt;/dev/null || true)&quot;
+    if [ -z &quot;$st&quot; ]; then
+        printf &#x27;\n\n\n&#x27;
+        return 0
+    fi
+    up=&quot;$(printf &#x27;%s&#x27; &quot;$st&quot; | jsonfilter -e &#x27;@.up&#x27; 2&gt;/dev/null || true)&quot;
+    dev=&quot;$(printf &#x27;%s&#x27; &quot;$st&quot; | jsonfilter -e &#x27;@.l3_device&#x27; 2&gt;/dev/null || true)&quot;
+    gw=&quot;$(printf &#x27;%s&#x27; &quot;$st&quot; | jsonfilter -e &#x27;@.route[0].nexthop&#x27; 2&gt;/dev/null || true)&quot;
+    # netifd&#x27;s ubus status omits the route metric; read the live route so a
+    # config whose base metric differs from the real one still demotes the
+    # route netifd actually installed (and restores that same metric).
+    metric=&quot;&quot;
+    if [ -n &quot;$gw&quot; ]; then
+        metric=&quot;$(ip -4 route show default via &quot;$gw&quot; dev &quot;$dev&quot; 2&gt;/dev/null \
+            | sed -n &#x27;s/.*metric \([0-9][0-9]*\).*/\1/p&#x27; | head -n 1)&quot;
+    fi
+    [ -n &quot;$metric&quot; ] || metric=0
+    printf &#x27;%s\n%s\n%s\n%s\n&#x27; &quot;$up&quot; &quot;$dev&quot; &quot;$gw&quot; &quot;$metric&quot;
+}
+
+probe_dev() {
+    dev=&quot;$1&quot;
+    [ -n &quot;$dev&quot; ] || return 1
+    for host in $PROBE_HOSTS; do
+        if ping -4 -I &quot;$dev&quot; -c 1 -W 1 &quot;$host&quot; &gt;/dev/null 2&gt;&amp;1; then
+            return 0
+        fi
+    done
+    code=&quot;$(curl -4 --interface &quot;$dev&quot; --noproxy &#x27;*&#x27; --max-time &quot;$PROBE_TIMEOUT&quot; \
+        --silent --output /dev/null --write-out &#x27;%{http_code}&#x27; \
+        &quot;$PROBE_URL&quot; 2&gt;/dev/null || true)&quot;
+    [ &quot;$code&quot; = &quot;204&quot; ]
+}
+
+apply_uplink_metric() {
+    dev=&quot;$1&quot;
+    gw=&quot;$2&quot;
+    base=&quot;$3&quot;
+    health=&quot;$4&quot;
+    [ -n &quot;$dev&quot; ] &amp;&amp; [ -n &quot;$gw&quot; ] || return 0
+    down=&quot;$((base + DOWN_METRIC_OFFSET))&quot;
+    case &quot;$health&quot; in
+        up)
+            ip -4 route replace default via &quot;$gw&quot; dev &quot;$dev&quot; metric &quot;$base&quot; 2&gt;/dev/null || true
+            ip -4 route del default via &quot;$gw&quot; dev &quot;$dev&quot; metric &quot;$down&quot; 2&gt;/dev/null || true
+            ;;
+        down)
+            ip -4 route replace default via &quot;$gw&quot; dev &quot;$dev&quot; metric &quot;$down&quot; 2&gt;/dev/null || true
+            ip -4 route del default via &quot;$gw&quot; dev &quot;$dev&quot; metric &quot;$base&quot; 2&gt;/dev/null || true
+            ;;
+    esac
+}
+
+init_state() {
+    for spec in $UPLINKS; do
+        name=&quot;${spec%%:*}&quot;
+        eval &quot;h_${name}=unknown&quot;
+        eval &quot;ok_${name}=0&quot;
+        eval &quot;fail_${name}=0&quot;
+        eval &quot;lastgood_${name}=never&quot;
+        eval &quot;rm_${name}=unknown&quot;
+    done
+    cycle=0
+}
+
+write_state() {
+    visible=&quot;$1&quot;
+    healthy_list=&quot;$2&quot;
+    active=&quot;$(ip -4 route show default 2&gt;/dev/null | head -n 1 | sed &#x27;s/[[:space:]]\+/ /g&#x27;)&quot;
+    tmp=&quot;${STATE_FILE}.tmp&quot;
+    {
+        printf &#x27;checked_at=%s\n&#x27; &quot;$(date -u +%FT%TZ)&quot;
+        printf &#x27;cycle=%s\n&#x27; &quot;$cycle&quot;
+        for spec in $UPLINKS; do
+            name=&quot;${spec%%:*}&quot;
+            base=&quot;${spec##*:}&quot;
+            eval &quot;h=\$h_${name}; ok=\$ok_${name}; fail=\$fail_${name}; lg=\$lastgood_${name}; rm=\$rm_${name}&quot;
+            printf &#x27;uplink_%s=%s base_metric=%s route_metric=%s ok_streak=%s fail_streak=%s last_ok=%s\n&#x27; \
+                &quot;$name&quot; &quot;$h&quot; &quot;$base&quot; &quot;$rm&quot; &quot;$ok&quot; &quot;$fail&quot; &quot;$lg&quot;
+        done
+        printf &#x27;healthy_uplinks=%s\n&#x27; &quot;${healthy_list:-none}&quot;
+        printf &#x27;active_default=%s\n&#x27; &quot;${active:-none}&quot;
+        printf &#x27;conditional_ssid=%s\n&#x27; &quot;$CONDITIONAL_SSID&quot;
+        printf &#x27;conditional_section=%s\n&#x27; &quot;$GATED_SECTION&quot;
+        printf &#x27;conditional_visible=%s\n&#x27; &quot;$visible&quot;
+        printf &#x27;mgmt_ssid=%s\n&#x27; &quot;$MGMT_SSID&quot;
+        printf &#x27;mgmt_section=%s\n&#x27; &quot;$MGMT_SECTION&quot;
+        printf &#x27;mgmt_encryption=%s\n&#x27; &quot;$MGMT_ENCRYPTION&quot;
+        printf &#x27;uplink_ssid_configured=%s\n&#x27; &quot;$UPLINK_SSID&quot;
+        printf &#x27;uplink_ssid_actual=%s\n&#x27; &quot;$(uci -q get &quot;wireless.$UPLINK_SECTION.ssid&quot; 2&gt;/dev/null || echo unknown)&quot;
+    } &gt; &quot;$tmp&quot;
+    mv &quot;$tmp&quot; &quot;$STATE_FILE&quot;
+}
+
+poll_once() {
+    cycle=$((cycle + 1))
+    healthy_list=&quot;&quot;
+    any_healthy=0
+    now_utc=&quot;$(date -u +%FT%TZ)&quot;
+
+    for spec in $UPLINKS; do
+        name=&quot;${spec%%:*}&quot;
+        base=&quot;${spec##*:}&quot;
+        eval &quot;h=\$h_${name}; ok=\$ok_${name}; fail=\$fail_${name}; lastgood=\$lastgood_${name}&quot;
+
+        st=&quot;$(iface_status &quot;$name&quot;)&quot;
+        up=&quot;$(printf &#x27;%s\n&#x27; &quot;$st&quot; | sed -n &#x27;1p&#x27;)&quot;
+        dev=&quot;$(printf &#x27;%s\n&#x27; &quot;$st&quot; | sed -n &#x27;2p&#x27;)&quot;
+        gw=&quot;$(printf &#x27;%s\n&#x27; &quot;$st&quot; | sed -n &#x27;3p&#x27;)&quot;
+        route_metric=&quot;$(printf &#x27;%s\n&#x27; &quot;$st&quot; | sed -n &#x27;4p&#x27;)&quot;
+        # Apply the demotion to the route netifd actually installed; the
+        # configured base is only a fallback before the route exists.
+        [ -n &quot;$route_metric&quot; ] &amp;&amp; base=&quot;$route_metric&quot;
+
+        good=0
+        if [ &quot;$up&quot; = &quot;true&quot; ] &amp;&amp; [ -n &quot;$dev&quot; ] &amp;&amp; [ -n &quot;$gw&quot; ]; then
+            if probe_dev &quot;$dev&quot;; then
+                good=1
+            fi
+        fi
+
+        if [ &quot;$good&quot; = &quot;1&quot; ]; then
+            ok=$((ok + 1))
+            fail=0
+            lastgood=&quot;$now_utc&quot;
+            if [ &quot;$h&quot; != &quot;up&quot; ] &amp;&amp; [ &quot;$ok&quot; -ge &quot;$OK_NEED&quot; ]; then
+                h=&quot;up&quot;
+                log &quot;event: uplink $name healthy (dev=$dev gw=$gw)&quot;
+            fi
+        else
+            fail=$((fail + 1))
+            ok=0
+            if [ &quot;$h&quot; != &quot;down&quot; ] &amp;&amp; [ &quot;$fail&quot; -ge &quot;$FAIL_NEED&quot; ]; then
+                h=&quot;down&quot;
+                if [ &quot;$up&quot; = &quot;true&quot; ] &amp;&amp; [ -n &quot;$dev&quot; ]; then
+                    log &quot;event: uplink $name unhealthy after $fail probes (dev=$dev gw=$gw)&quot;
+                else
+                    log &quot;event: uplink $name down (link/dhcp unavailable)&quot;
+                fi
+            fi
+        fi
+
+        eval &quot;h_${name}=$h; ok_${name}=$ok; fail_${name}=$fail; lastgood_${name}=$lastgood; rm_${name}=${route_metric:-unknown}&quot;
+        apply_uplink_metric &quot;$dev&quot; &quot;$gw&quot; &quot;$base&quot; &quot;$h&quot;
+
+        if [ &quot;$h&quot; = &quot;up&quot; ]; then
+            any_healthy=1
+            if [ -n &quot;$healthy_list&quot; ]; then healthy_list=&quot;$healthy_list,$name&quot;; else healthy_list=&quot;$name&quot;; fi
+        fi
+    done
+
+    if [ &quot;$any_healthy&quot; = &quot;1&quot; ]; then visible=&quot;1&quot;; else visible=&quot;0&quot;; fi
+    set_gated_visible &quot;$visible&quot;
+    ensure_mgmt || true
+    write_state &quot;$visible&quot; &quot;$healthy_list&quot;
+
+    if [ &quot;$HEARTBEAT_CYCLES&quot; -gt 0 ] &amp;&amp; [ $((cycle % HEARTBEAT_CYCLES)) -eq 0 ]; then
+        active=&quot;$(ip -4 route show default 2&gt;/dev/null | head -n 1 | sed &#x27;s/[[:space:]]\+/ /g&#x27;)&quot;
+        log &quot;heartbeat cycle=$cycle checked_at=$now_utc healthy=${healthy_list:-none} conditional_visible=$visible active_default=${active:-none}&quot;
+    fi
+}
+
+acquire_lock() {
+    exec 9&gt;&quot;$LOCK_FILE&quot;
+    if ! flock -n 9; then
+        echo &quot;$LOG_TAG: another instance is running ($LOCK_FILE)&quot; &gt;&amp;2
+        exit 1
+    fi
+}
+
+show_status() {
+    echo &quot;mt3000-ssid-gate status&quot;
+    if [ -f &quot;$STATE_FILE&quot; ]; then
+        cat &quot;$STATE_FILE&quot;
+    else
+        echo &quot;state=none yet ($STATE_FILE)&quot;
+    fi
+    echo &quot;--- service ---&quot;
+    if [ -x /etc/init.d/mt3000-ssid-gate ] &amp;&amp; /etc/init.d/mt3000-ssid-gate enabled &gt;/dev/null 2&gt;&amp;1; then
+        echo &quot;service_enabled=1&quot;
+    else
+        echo &quot;service_enabled=0&quot;
+    fi
+    running=&quot;$(ubus call service list &#x27;{&quot;name&quot;:&quot;mt3000-ssid-gate&quot;}&#x27; 2&gt;/dev/null \
+        | jsonfilter -e &#x27;@[&quot;mt3000-ssid-gate&quot;].instances[*].running&#x27; 2&gt;/dev/null | head -n 1 || true)&quot;
+    if [ &quot;$running&quot; = &quot;true&quot; ]; then echo &quot;service_running=1&quot;; else echo &quot;service_running=0&quot;; fi
+    echo &quot;--- default routes ---&quot;
+    ip -4 route show default 2&gt;/dev/null || true
+    echo &quot;--- flags ---&quot;
+    echo &quot;conditional_ssid=$CONDITIONAL_SSID section=$GATED_SECTION disabled=$(uci -q get &quot;wireless.$GATED_SECTION.disabled&quot; 2&gt;/dev/null || echo &#x27;?&#x27;)&quot;
+    echo &quot;mgmt_ssid=$MGMT_SSID section=$MGMT_SECTION disabled=$(uci -q get &quot;wireless.$MGMT_SECTION.disabled&quot; 2&gt;/dev/null || echo &#x27;?&#x27;) encryption=$MGMT_ENCRYPTION&quot;
+    echo &quot;uplink_ssid_configured=$UPLINK_SSID actual=$(uci -q get &quot;wireless.$UPLINK_SECTION.ssid&quot; 2&gt;/dev/null || echo &#x27;?&#x27;)&quot;
+    echo &quot;--- recent log ---&quot;
+    if command -v logread &gt;/dev/null 2&gt;&amp;1; then
+        logread 2&gt;/dev/null | grep -F &quot;$LOG_TAG&quot; | tail -n 10 || true
+    else
+        echo &quot;logread unavailable&quot;
+    fi
+}
+
+case &quot;$MODE&quot; in
+    boot-safe)
+        boot_safe
+        ;;
+    once)
+        acquire_lock
+        init_state
+        poll_once
+        ;;
+    status)
+        show_status
+        ;;
+    daemon)
+        acquire_lock
+        init_state
+        log &quot;daemon started interval=${INTERVAL}s ok_need=${OK_NEED} fail_need=${FAIL_NEED}&quot;
+        trap &#x27;log &quot;daemon stopping&quot;; exit 0&#x27; TERM INT
+        while :; do
+            poll_once
+            sleep &quot;$INTERVAL&quot;
+        done
+        ;;
+    *)
+        echo &quot;usage: $0 {boot-safe|daemon|once|status}&quot; &gt;&amp;2
+        exit 2
+        ;;
+esac
+GATE_EOF
+chmod 755 /usr/bin/mt3000-ssid-gate
+cat &gt; /etc/init.d/mt3000-ssid-gate &lt;&lt; &#x27;INIT_EOF&#x27;
+#!/bin/sh /etc/rc.common
+# conwrt mt3000-ssid-gate: procd service. START=18 runs before the network
+# comes up, so the boot-safe state (conditional SSID hidden, management SSID
+# enabled) is committed before netifd brings WiFi up.
+
+START=18
+STOP=90
+USE_PROCD=1
+
+start_service() {
+    /usr/bin/mt3000-ssid-gate boot-safe 2&gt;/dev/null || \
+        logger -t mt3000-ssid-gate &quot;error: boot-safe step failed&quot;
+
+    procd_open_instance
+    procd_set_param command /usr/bin/mt3000-ssid-gate daemon
+    procd_set_param respawn 3600 5 0
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+INIT_EOF
+chmod 755 /etc/init.d/mt3000-ssid-gate
+cat &gt; /usr/bin/mt3000-ssid-gate-status &lt;&lt; &#x27;STATUS_EOF&#x27;
+#!/bin/sh
+# Show the gate&#x27;s state without printing any credential.
+exec /usr/bin/mt3000-ssid-gate status
+STATUS_EOF
+chmod 755 /usr/bin/mt3000-ssid-gate-status
+/etc/init.d/mt3000-ssid-gate enable
+/etc/init.d/mt3000-ssid-gate restart</div>
+<div class="cmd-source" id="cmd-16"># --- mwan3 multi-WAN ---
 uci -q delete mwan3 &gt;/dev/null 2&gt;&amp;1 || true
 
 uci set mwan3.wan=interface
@@ -1677,14 +2177,14 @@ uci set mwan3.https_rule.use_policy=&#x27;wan_policy&#x27;
 uci commit mwan3
 /etc/init.d/mwan3 restart
 echo &quot;mwan3 configured: wan (primary) + usbwan (failover)&quot;</div>
-<div class="cmd-source" id="cmd-16"># --- net-roles: uplinks=none serve_eth=True serve_wifi=True mgmt_vlan=off ---
+<div class="cmd-source" id="cmd-17"># --- net-roles: uplinks=none serve_eth=True serve_wifi=True mgmt_vlan=off ---
 # --- net-roles: readbacks (gate the commits — staged values are visible to uci get) ---
 uci commit network
 uci commit firewall
 
 /etc/init.d/network reload
 echo &quot;net-roles applied: uplinks=0 serve_eth=True serve_wifi=True mgmt=lan&quot;</div>
-<div class="cmd-source" id="cmd-17"># --- nodns DNS bridge: local zone cache via dnsmasq ---
+<div class="cmd-source" id="cmd-18"># --- nodns DNS bridge: local zone cache via dnsmasq ---
 mkdir -p /etc/dnsmasq.d
 touch /etc/dnsmasq.d/nodns.hosts
 
@@ -1759,7 +2259,7 @@ uci commit dhcp
 /etc/init.d/nodns-bridge enable
 /etc/init.d/nodns-bridge start
 echo &quot;nodns bridge configured: zone=nodns.shop interval=300s url=https://nodns.shop&quot;</div>
-<div class="cmd-source" id="cmd-18"># --- OpenClash transparent proxy ---
+<div class="cmd-source" id="cmd-19"># --- OpenClash transparent proxy ---
 if [ -n &quot;$(opkg list-installed luci-app-openclash 2&gt;/dev/null)&quot; ]; then echo &#x27;openclash: luci-app-openclash already installed&#x27;; elif [ -n &quot;$(opkg list luci-app-openclash 2&gt;/dev/null)&quot; ]; then opkg update &gt;/dev/null 2&gt;&amp;1; opkg install luci-app-openclash; else echo &#x27;PRECONDITION-FAIL (#59): luci-app-openclash ships from the third-party vernesong feed (github.com/vernesong/OpenClash), not the official OpenWrt package feeds - bake it into the image (packages_via=image) or configure the feed first; refusing before any configuration is touched&#x27;; exit 1; fi
 mkdir -p /etc/openclash/config
 uci -q revert openclash 2&gt;/dev/null || true
@@ -1774,7 +2274,7 @@ uci commit openclash
 /etc/init.d/openclash enable
 echo &quot;OpenClash configured: Meta core, ss proxy&quot;
 echo &quot;Post-flash: import your subscription config via the LuCI web UI&quot;</div>
-<div class="cmd-source" id="cmd-19"># --- openperf-client: WiFi Performance Test Client ---
+<div class="cmd-source" id="cmd-20"># --- openperf-client: WiFi Performance Test Client ---
 
 # Create directories
 mkdir -p /root/openperf/init.d
@@ -1820,7 +2320,7 @@ uci commit wireless
 
 # NOTE: Python files must be pushed to /root/openperf/ via install-openperf.sh.
 # The autostart loop will wait for AP discovery via default gateway.</div>
-<div class="cmd-source" id="cmd-20"># --- openperf-server: Open WiFi Performance Testing ---
+<div class="cmd-source" id="cmd-21"># --- openperf-server: Open WiFi Performance Testing ---
 
 # Create directories
 mkdir -p /root/openperf/init.d
@@ -1866,7 +2366,7 @@ uci commit wireless
 # NOTE: Python files (server.py, protocol.py, radio_hal.py, radio_hal_iw.py)
 # must be pushed to /root/openperf/ via install-openperf.sh or SCP.
 # The service will fail to start until files are present, but procd will respawn.</div>
-<div class="cmd-source" id="cmd-22"># --- pbr (nftables-native policy routing) ---
+<div class="cmd-source" id="cmd-23"># --- pbr (nftables-native policy routing) ---
 uci set pbr.config=pbr
 uci set pbr.config.enabled=&#x27;1&#x27;
 uci set pbr.config.verbosity=&#x27;2&#x27;
@@ -1882,7 +2382,7 @@ uci commit pbr
 /etc/init.d/pbr restart
 echo &quot;pbr configured. Verify with: nft list table inet pbr 2&gt;/dev/null&quot;
 echo &quot;Check status: /etc/init.d/pbr status&quot;</div>
-<div class="cmd-source" id="cmd-25"># --- rescue-watchdog (watch target 192.168.1.254, 3x1min trigger) ---
+<div class="cmd-source" id="cmd-26"># --- rescue-watchdog (watch target 192.168.1.254, 3x1min trigger) ---
 cat &gt; /etc/init.d/rescue-watchdog &lt;&lt; &#x27;WD_EOF&#x27;
 #!/bin/sh /etc/rc.common
 
@@ -1927,7 +2427,7 @@ chmod +x /usr/bin/rescue-watchdog-loop
 
 /etc/init.d/rescue-watchdog enable
 /etc/init.d/rescue-watchdog restart</div>
-<div class="cmd-source" id="cmd-26"># --- SQM Smart Queue Management ---
+<div class="cmd-source" id="cmd-27"># --- SQM Smart Queue Management ---
 for _s in $(uci -q show sqm 2&gt;/dev/null | grep &#x27;=queue&#x27; | cut -d. -f2 | cut -d= -f1); do uci -q delete sqm.$_s; done; true
 
 _sqm_dev=$(uci get network.wan.device 2&gt;/dev/null); if [ -z &quot;$_sqm_dev&quot; ] || ! ip addr show &quot;$_sqm_dev&quot; 2&gt;/dev/null | grep -q &quot;inet &quot;; then _sqm_dev=$(ip route show default 0.0.0.0/0 2&gt;/dev/null | awk &#x27;{print $5}&#x27; | head -1); fi; if [ -z &quot;$_sqm_dev&quot; ]; then _sqm_dev=wan; fi
@@ -1948,7 +2448,7 @@ uci commit sqm
 /etc/init.d/sqm enable
 /etc/init.d/sqm restart
 echo &quot;SQM configured: 10000/5000 kbit/s (cake) on $_sqm_dev&quot;</div>
-<div class="cmd-source" id="cmd-27"># --- SSH hardening ---
+<div class="cmd-source" id="cmd-28"># --- SSH hardening ---
 uci set dropbear.@dropbear[0].PasswordAuth=&#x27;off&#x27;
 uci set dropbear.@dropbear[0].RootPasswordAuth=&#x27;off&#x27;
 uci set dropbear.@dropbear[0].Port=&#x27;22&#x27;
@@ -1958,12 +2458,12 @@ uci set dropbear.@dropbear[0].GatewayPorts=&#x27;no&#x27;
 uci commit dropbear
 /etc/init.d/dropbear restart
 echo &quot;SSH hardened: password_auth=off idle=300s max_tries=3 port=22&quot;</div>
-<div class="cmd-source" id="cmd-28"># --- SSL: trusted HTTPS via lancert ---
+<div class="cmd-source" id="cmd-29"># --- SSL: trusted HTTPS via lancert ---
 # -- uhttpd HTTPS (admin interface) --
 if [ -f /etc/tollgate/ssl/server.crt ] &amp;&amp; [ -f /etc/tollgate/ssl/server.key ]; then (uci -q revert uhttpd 2&gt;/dev/null || true) &amp;&amp; uci set uhttpd.main.cert=&#x27;/etc/tollgate/ssl/server.crt&#x27; &amp;&amp; uci set uhttpd.main.key=&#x27;/etc/tollgate/ssl/server.key&#x27; &amp;&amp; (uci -q delete uhttpd.main.listen_https || true) &amp;&amp; uci add_list uhttpd.main.listen_https=&#x27;0.0.0.0:443&#x27; &amp;&amp; uci add_list uhttpd.main.listen_https=&#x27;[::]:443&#x27; &amp;&amp; uci commit uhttpd &amp;&amp; uci -q get uhttpd.main.listen_https | grep -q &#x27;0.0.0.0:443&#x27; &amp;&amp; /etc/init.d/uhttpd restart &amp;&amp; echo &#x27;ssl: uhttpd HTTPS wired on :443&#x27;; else echo &#x27;ssl: /etc/tollgate/ssl certs not present yet — skipping uhttpd HTTPS wiring (deploy certs, then re-run)&#x27; &gt;&amp;2; fi
 # -- Allow port 443 through nodogsplash --
 if uci -q show nodogsplash &gt;/dev/null 2&gt;&amp;1; then (uci -q revert nodogsplash 2&gt;/dev/null || true) &amp;&amp; (uci -q del_list nodogsplash.@nodogsplash[0].users_to_router=&#x27;allow tcp port 443&#x27; || true) &amp;&amp; uci add_list nodogsplash.@nodogsplash[0].users_to_router=&#x27;allow tcp port 443&#x27; &amp;&amp; uci commit nodogsplash &amp;&amp; uci -q get nodogsplash.@nodogsplash[0].users_to_router | grep -q &#x27;allow tcp port 443&#x27; &amp;&amp; /etc/init.d/nodogsplash restart &amp;&amp; echo &#x27;ssl: nodogsplash allows tcp/443 to the router&#x27;; fi</div>
-<div class="cmd-source" id="cmd-29"># --- USB tethering (auto-detect) ---
+<div class="cmd-source" id="cmd-30"># --- USB tethering (auto-detect) ---
 /usr/sbin/usbmuxd -v -U -f &gt;/dev/null 2&gt;&amp;1 &amp;
 USB_DEV=&quot;&quot;
 for _ in $(seq 1 45); do
@@ -2004,50 +2504,216 @@ echo &quot;USB tethering enabled on $USB_DEV -&gt; usbwan&quot;
 else
 echo &quot;USB tethering: no USB network device found, skipping&quot; &gt;&amp;2
 fi
-\
-mkdir -p /etc/hotplug.d/usb
+mkdir -p /etc/hotplug.d/usb /usr/lib
+cat &gt; /usr/lib/usb-tether-ui.awk &lt;&lt; &#x27;UI_AWK_EOF&#x27;
+# Parse a fresh uiautomator dump for the USB tethering switch.
+# Prints: ALREADY usb=true | TAP &lt;x&gt; &lt;y&gt; usb=false
+# Exits non-zero when the page, title row, or matching switch is missing/ambiguous.
+function clear_attr(   k) {
+for (k in attr) delete attr[k]
+}
+function parse_attrs(tag,   tok, eq, name, val) {
+clear_attr()
+while (match(tag, /[A-Za-z0-9_:-]+=&quot;[^&quot;]*&quot;/)) {
+tok = substr(tag, RSTART, RLENGTH)
+tag = substr(tag, 1, RSTART - 1) substr(tag, RSTART + RLENGTH)
+eq = index(tok, &quot;=&quot;)
+name = substr(tok, 1, eq - 1)
+val = substr(tok, eq + 2)
+val = substr(val, 1, length(val) - 1)
+attr[name] = val
+}
+}
+function parse_bounds(b,   nf, v, i) {
+gsub(/\[/, &quot; &quot;, b)
+gsub(/\]/, &quot; &quot;, b)
+gsub(/,/, &quot; &quot;, b)
+nf = split(b, v, &quot; &quot;)
+if (nf != 4) return 0
+for (i = 1; i &lt;= 4; i++) {
+if (v[i] !~ /^-?[0-9]+$/) return 0
+bb[i] = v[i] + 0
+}
+if (bb[3] &lt;= bb[1] || bb[4] &lt;= bb[2]) return 0
+return 1
+}
+function is_switch(rid, cls,   r) {
+r = tolower(rid)
+if (index(r, &quot;switch&quot;) &gt; 0) return 1
+if (cls ~ /Switch$/) return 1
+if (cls ~ /SwitchCompat$/) return 1
+if (cls ~ /ToggleButton$/) return 1
+return 0
+}
+function is_usb_title(s) {
+s = tolower(s)
+gsub(/[ \t\r\n]+/, &quot; &quot;, s)
+sub(/^ /, &quot;&quot;, s)
+sub(/ $/, &quot;&quot;, s)
+return (s == &quot;usb tethering&quot;)
+}
+{
+buf = buf $0 &quot;\n&quot;
+}
+END {
+if (buf !~ /&lt;hierarchy/ || buf !~ /&lt;\/hierarchy&gt;/) {
+print &quot;no hierarchy in UI dump&quot; &gt; &quot;/dev/stderr&quot;
+exit 2
+}
+nt = 0
+ns = 0
+while (match(buf, /&lt;node[ \t\r\n][^&gt;]*&gt;/)) {
+tag = substr(buf, RSTART, RLENGTH)
+buf = substr(buf, RSTART + RLENGTH)
+parse_attrs(tag)
+if (!parse_bounds(attr[&quot;bounds&quot;])) continue
+sw = is_switch(attr[&quot;resource-id&quot;], attr[&quot;class&quot;])
+if (sw) {
+ns++
+sx1[ns] = bb[1]
+sy1[ns] = bb[2]
+sx2[ns] = bb[3]
+sy2[ns] = bb[4]
+schecked[ns] = attr[&quot;checked&quot;]
+} else if (is_usb_title(attr[&quot;text&quot;]) || is_usb_title(attr[&quot;content-desc&quot;])) {
+nt++
+tx1[nt] = bb[1]
+ty1[nt] = bb[2]
+tx2[nt] = bb[3]
+ty2[nt] = bb[4]
+}
+}
+matched = 0
+last = 0
+for (i = 1; i &lt;= nt; i++) {
+tcy = int((ty1[i] + ty2[i]) / 2)
+th = ty2[i] - ty1[i]
+tol = th &gt; 60 ? th : 60
+for (j = 1; j &lt;= ns; j++) {
+scy = int((sy1[j] + sy2[j]) / 2)
+diff = scy - tcy
+if (diff &lt; 0) diff = -diff
+if (diff &lt;= tol &amp;&amp; sx1[j] &gt;= tx1[i] &amp;&amp; !seen[j]) {
+seen[j] = 1
+matched++
+last = j
+}
+}
+}
+if (matched == 0) {
+print &quot;usb-tethering: title or matching switch not found&quot; &gt; &quot;/dev/stderr&quot;
+exit 3
+}
+if (matched &gt; 1) {
+print &quot;usb-tethering: expected 1 matching switch, found &quot; matched &gt; &quot;/dev/stderr&quot;
+exit 3
+}
+checked = schecked[last]
+if (checked != &quot;true&quot; &amp;&amp; checked != &quot;false&quot;) {
+print &quot;usb-tethering: switch has no checked state&quot; &gt; &quot;/dev/stderr&quot;
+exit 3
+}
+cx = int((sx1[last] + sx2[last]) / 2)
+cy = int((sy1[last] + sy2[last]) / 2)
+if (checked == &quot;true&quot;) {
+print &quot;ALREADY usb=true&quot;
+} else {
+print &quot;TAP &quot; cx &quot; &quot; cy &quot; usb=false&quot;
+}
+}
+UI_AWK_EOF
 cat &gt; /etc/hotplug.d/usb/99-usb-tether-adb &lt;&lt; &#x27;HOTPLUG_EOF&#x27;
 [ &quot;$ACTION&quot; = &quot;bind&quot; ] || exit 0
 [ &quot;$PRODUCT&quot; ] || exit 0
+command -v adb &gt;/dev/null 2&gt;&amp;1 || exit 0
+command -v flock &gt;/dev/null 2&gt;&amp;1 || exit 0
+exec 9&gt;/tmp/usb-tether-adb.lock
+flock -n 9 || exit 0
 (
 HOME=/root
 export HOME
-command -v adb &gt;/dev/null 2&gt;&amp;1 || exit 0
+UI_AWK=/usr/lib/usb-tether-ui.awk
+[ -r &quot;$UI_AWK&quot; ] || exit 0
+tether_active() {
+ip addr show usb0 2&gt;/dev/null | grep -q &quot;inet &quot;
+}
+adb_ready() {
+ADB_LIST=$(adb devices 2&gt;/dev/null) || return 1
+printf &#x27;%s\n&#x27; &quot;$ADB_LIST&quot; | awk &#x27;NR &gt; 1 &amp;&amp; $1 != &quot;*&quot; &amp;&amp; $1 != &quot;List&quot; &amp;&amp; NF &gt;= 2 { if ($2 == &quot;device&quot;) dev++; else other++ } END { if (dev == 1 &amp;&amp; other == 0) exit 0; exit 1 }&#x27;
+}
+open_tether_settings() {
+adb -d shell input keyevent KEYCODE_BACK &gt;/dev/null 2&gt;&amp;1 || true
+adb -d shell input keyevent KEYCODE_WAKEUP &gt;/dev/null 2&gt;&amp;1 || true
+sleep 1
+if adb -d shell am start -a android.settings.TETHER_SETTINGS &gt;/dev/null 2&gt;&amp;1; then
+sleep 2
+return 0
+fi
+if adb -d shell am start -n com.android.settings/.TetherSettings &gt;/dev/null 2&gt;&amp;1; then
+sleep 2
+return 0
+fi
+return 1
+}
+dump_ui() {
+adb -d shell rm -f /sdcard/mt3000_ui.xml &gt;/dev/null 2&gt;&amp;1 || true
+adb -d shell uiautomator dump /sdcard/mt3000_ui.xml &gt;/dev/null 2&gt;&amp;1 || return 1
+UI_XML=$(adb -d shell cat /sdcard/mt3000_ui.xml 2&gt;/dev/null) || return 1
+case &quot;$UI_XML&quot; in
+*&quot;&lt;hierarchy&quot;*&quot;&lt;/hierarchy&gt;&quot;*) printf &#x27;%s\n&#x27; &quot;$UI_XML&quot;; return 0 ;;
+esac
+return 1
+}
 DELAY=1
 attempt=0
 while [ $attempt -lt 7 ]; do
 attempt=$((attempt + 1))
 sleep $DELAY
-if ip addr show usb0 2&gt;/dev/null | grep -q &quot;inet &quot;; then
+if tether_active; then
 exit 0
 fi
-STATE=$(adb get-state 2&gt;/dev/null)
-if [ &quot;$STATE&quot; = &quot;device&quot; ]; then
-adb shell svc usb setFunctions rndis 2&gt;/dev/null
-sleep 3
-if ip addr show usb0 2&gt;/dev/null | grep -q &quot;inet &quot;; then
-logger -t usb-tether &quot;ADB svc enabled tethering (attempt $attempt)&quot;
-exit 0
+if adb_ready; then
+open_tether_settings || true
+UI_XML=&quot;&quot;
+tries=0
+while [ $tries -lt 3 ]; do
+tries=$((tries + 1))
+if UI_XML=$(dump_ui); then
+break
 fi
-adb shell input keyevent KEYCODE_WAKEUP 2&gt;/dev/null
+UI_XML=&quot;&quot;
 sleep 1
-adb shell am start -a android.settings.TETHER_SETTINGS 2&gt;/dev/null
+done
+if [ -n &quot;$UI_XML&quot; ]; then
+RESULT=$(printf &#x27;%s\n&#x27; &quot;$UI_XML&quot; | awk -f &quot;$UI_AWK&quot; 2&gt;/dev/null)
+PARSE_RC=$?
+if [ $PARSE_RC -eq 0 ]; then
+case &quot;$RESULT&quot; in
+ALREADY\ usb=true)
 sleep 3
-adb shell uiautomator dump /sdcard/ui.xml 2&gt;/dev/null
-UI=$(adb shell cat /sdcard/ui.xml 2&gt;/dev/null)
-USB_ROW=$(echo &quot;$UI&quot; | grep -oE &#x27;USB.tethering[^&gt;]*bounds=&quot;\[[0-9]+,[0-9]+&#x27; | grep -oE &#x27;[0-9]+,[0-9]+&#x27; | head -1)
-USB_Y=$(echo &quot;$USB_ROW&quot; | cut -d, -f2)
-if [ -n &quot;$USB_Y&quot; ]; then
-USB_Y_CENTER=$((USB_Y + 28))
-SWITCH=$(echo &quot;$UI&quot; | grep -oE &quot;Switch[^&gt;]*bounds=\&quot;\[[0-9]+,${USB_Y_CENTER}&quot; | grep -oE &#x27;\[[0-9]+,&#x27; | grep -oE &#x27;[0-9]+&#x27; | head -1)
-if [ -n &quot;$SWITCH&quot; ]; then
-SWITCH_CENTER=$((SWITCH + 65))
-adb shell input tap $SWITCH_CENTER $USB_Y_CENTER 2&gt;/dev/null
+if tether_active; then
+logger -t usb-tether &quot;USB tethering already enabled (attempt $attempt)&quot;
+exit 0
+fi
+;;
+TAP\ *)
+set -- $RESULT
+TAP_X=${2:-}
+TAP_Y=${3:-}
+case &quot;$TAP_X&quot; in &#x27;&#x27;|*[!0-9]*) TAP_X=&quot;&quot; ;; esac
+case &quot;$TAP_Y&quot; in &#x27;&#x27;|*[!0-9]*) TAP_Y=&quot;&quot; ;; esac
+if [ -n &quot;$TAP_X&quot; ] &amp;&amp; [ -n &quot;$TAP_Y&quot; ]; then
+adb -d shell input tap &quot;$TAP_X&quot; &quot;$TAP_Y&quot; &gt;/dev/null 2&gt;&amp;1 || true
 sleep 3
-if ip addr show usb0 2&gt;/dev/null | grep -q &quot;inet &quot;; then
+if tether_active; then
 logger -t usb-tether &quot;ADB UI toggle enabled tethering (attempt $attempt)&quot;
 exit 0
 fi
+fi
+;;
+esac
+else
+logger -t usb-tether &quot;UI parse failed (rc=$PARSE_RC, attempt $attempt); phone locked or tethering page not ready&quot;
 fi
 fi
 fi
@@ -2056,7 +2722,7 @@ done
 logger -t usb-tether &quot;ADB tethering gave up after $attempt attempts&quot;
 ) &amp;
 HOTPLUG_EOF</div>
-<div class="cmd-source" id="cmd-30"># --- Android USB tethering (manual) ---
+<div class="cmd-source" id="cmd-31"># --- Android USB tethering (manual) ---
 USB_DEV=&quot;&quot;
 for _ in $(seq 1 45); do
 for dev in /sys/class/net/*; do
@@ -2091,7 +2757,7 @@ echo &quot;USB tethering enabled on $USB_DEV -&gt; usbwan&quot;
 else
 echo &quot;USB tethering: no USB network device found, skipping&quot; &gt;&amp;2
 fi</div>
-<div class="cmd-source" id="cmd-31"># --- Android USB tethering (ADB auto-enable) ---
+<div class="cmd-source" id="cmd-32"># --- Android USB tethering (ADB auto-enable) ---
 USB_DEV=&quot;&quot;
 for _ in $(seq 1 45); do
 for dev in /sys/class/net/*; do
@@ -2126,50 +2792,216 @@ echo &quot;USB tethering enabled on $USB_DEV -&gt; usbwan&quot;
 else
 echo &quot;USB tethering: no USB network device found, skipping&quot; &gt;&amp;2
 fi
-\
-mkdir -p /etc/hotplug.d/usb
+mkdir -p /etc/hotplug.d/usb /usr/lib
+cat &gt; /usr/lib/usb-tether-ui.awk &lt;&lt; &#x27;UI_AWK_EOF&#x27;
+# Parse a fresh uiautomator dump for the USB tethering switch.
+# Prints: ALREADY usb=true | TAP &lt;x&gt; &lt;y&gt; usb=false
+# Exits non-zero when the page, title row, or matching switch is missing/ambiguous.
+function clear_attr(   k) {
+for (k in attr) delete attr[k]
+}
+function parse_attrs(tag,   tok, eq, name, val) {
+clear_attr()
+while (match(tag, /[A-Za-z0-9_:-]+=&quot;[^&quot;]*&quot;/)) {
+tok = substr(tag, RSTART, RLENGTH)
+tag = substr(tag, 1, RSTART - 1) substr(tag, RSTART + RLENGTH)
+eq = index(tok, &quot;=&quot;)
+name = substr(tok, 1, eq - 1)
+val = substr(tok, eq + 2)
+val = substr(val, 1, length(val) - 1)
+attr[name] = val
+}
+}
+function parse_bounds(b,   nf, v, i) {
+gsub(/\[/, &quot; &quot;, b)
+gsub(/\]/, &quot; &quot;, b)
+gsub(/,/, &quot; &quot;, b)
+nf = split(b, v, &quot; &quot;)
+if (nf != 4) return 0
+for (i = 1; i &lt;= 4; i++) {
+if (v[i] !~ /^-?[0-9]+$/) return 0
+bb[i] = v[i] + 0
+}
+if (bb[3] &lt;= bb[1] || bb[4] &lt;= bb[2]) return 0
+return 1
+}
+function is_switch(rid, cls,   r) {
+r = tolower(rid)
+if (index(r, &quot;switch&quot;) &gt; 0) return 1
+if (cls ~ /Switch$/) return 1
+if (cls ~ /SwitchCompat$/) return 1
+if (cls ~ /ToggleButton$/) return 1
+return 0
+}
+function is_usb_title(s) {
+s = tolower(s)
+gsub(/[ \t\r\n]+/, &quot; &quot;, s)
+sub(/^ /, &quot;&quot;, s)
+sub(/ $/, &quot;&quot;, s)
+return (s == &quot;usb tethering&quot;)
+}
+{
+buf = buf $0 &quot;\n&quot;
+}
+END {
+if (buf !~ /&lt;hierarchy/ || buf !~ /&lt;\/hierarchy&gt;/) {
+print &quot;no hierarchy in UI dump&quot; &gt; &quot;/dev/stderr&quot;
+exit 2
+}
+nt = 0
+ns = 0
+while (match(buf, /&lt;node[ \t\r\n][^&gt;]*&gt;/)) {
+tag = substr(buf, RSTART, RLENGTH)
+buf = substr(buf, RSTART + RLENGTH)
+parse_attrs(tag)
+if (!parse_bounds(attr[&quot;bounds&quot;])) continue
+sw = is_switch(attr[&quot;resource-id&quot;], attr[&quot;class&quot;])
+if (sw) {
+ns++
+sx1[ns] = bb[1]
+sy1[ns] = bb[2]
+sx2[ns] = bb[3]
+sy2[ns] = bb[4]
+schecked[ns] = attr[&quot;checked&quot;]
+} else if (is_usb_title(attr[&quot;text&quot;]) || is_usb_title(attr[&quot;content-desc&quot;])) {
+nt++
+tx1[nt] = bb[1]
+ty1[nt] = bb[2]
+tx2[nt] = bb[3]
+ty2[nt] = bb[4]
+}
+}
+matched = 0
+last = 0
+for (i = 1; i &lt;= nt; i++) {
+tcy = int((ty1[i] + ty2[i]) / 2)
+th = ty2[i] - ty1[i]
+tol = th &gt; 60 ? th : 60
+for (j = 1; j &lt;= ns; j++) {
+scy = int((sy1[j] + sy2[j]) / 2)
+diff = scy - tcy
+if (diff &lt; 0) diff = -diff
+if (diff &lt;= tol &amp;&amp; sx1[j] &gt;= tx1[i] &amp;&amp; !seen[j]) {
+seen[j] = 1
+matched++
+last = j
+}
+}
+}
+if (matched == 0) {
+print &quot;usb-tethering: title or matching switch not found&quot; &gt; &quot;/dev/stderr&quot;
+exit 3
+}
+if (matched &gt; 1) {
+print &quot;usb-tethering: expected 1 matching switch, found &quot; matched &gt; &quot;/dev/stderr&quot;
+exit 3
+}
+checked = schecked[last]
+if (checked != &quot;true&quot; &amp;&amp; checked != &quot;false&quot;) {
+print &quot;usb-tethering: switch has no checked state&quot; &gt; &quot;/dev/stderr&quot;
+exit 3
+}
+cx = int((sx1[last] + sx2[last]) / 2)
+cy = int((sy1[last] + sy2[last]) / 2)
+if (checked == &quot;true&quot;) {
+print &quot;ALREADY usb=true&quot;
+} else {
+print &quot;TAP &quot; cx &quot; &quot; cy &quot; usb=false&quot;
+}
+}
+UI_AWK_EOF
 cat &gt; /etc/hotplug.d/usb/99-usb-tether-adb &lt;&lt; &#x27;HOTPLUG_EOF&#x27;
 [ &quot;$ACTION&quot; = &quot;bind&quot; ] || exit 0
 [ &quot;$PRODUCT&quot; ] || exit 0
+command -v adb &gt;/dev/null 2&gt;&amp;1 || exit 0
+command -v flock &gt;/dev/null 2&gt;&amp;1 || exit 0
+exec 9&gt;/tmp/usb-tether-adb.lock
+flock -n 9 || exit 0
 (
 HOME=/root
 export HOME
-command -v adb &gt;/dev/null 2&gt;&amp;1 || exit 0
+UI_AWK=/usr/lib/usb-tether-ui.awk
+[ -r &quot;$UI_AWK&quot; ] || exit 0
+tether_active() {
+ip addr show usb0 2&gt;/dev/null | grep -q &quot;inet &quot;
+}
+adb_ready() {
+ADB_LIST=$(adb devices 2&gt;/dev/null) || return 1
+printf &#x27;%s\n&#x27; &quot;$ADB_LIST&quot; | awk &#x27;NR &gt; 1 &amp;&amp; $1 != &quot;*&quot; &amp;&amp; $1 != &quot;List&quot; &amp;&amp; NF &gt;= 2 { if ($2 == &quot;device&quot;) dev++; else other++ } END { if (dev == 1 &amp;&amp; other == 0) exit 0; exit 1 }&#x27;
+}
+open_tether_settings() {
+adb -d shell input keyevent KEYCODE_BACK &gt;/dev/null 2&gt;&amp;1 || true
+adb -d shell input keyevent KEYCODE_WAKEUP &gt;/dev/null 2&gt;&amp;1 || true
+sleep 1
+if adb -d shell am start -a android.settings.TETHER_SETTINGS &gt;/dev/null 2&gt;&amp;1; then
+sleep 2
+return 0
+fi
+if adb -d shell am start -n com.android.settings/.TetherSettings &gt;/dev/null 2&gt;&amp;1; then
+sleep 2
+return 0
+fi
+return 1
+}
+dump_ui() {
+adb -d shell rm -f /sdcard/mt3000_ui.xml &gt;/dev/null 2&gt;&amp;1 || true
+adb -d shell uiautomator dump /sdcard/mt3000_ui.xml &gt;/dev/null 2&gt;&amp;1 || return 1
+UI_XML=$(adb -d shell cat /sdcard/mt3000_ui.xml 2&gt;/dev/null) || return 1
+case &quot;$UI_XML&quot; in
+*&quot;&lt;hierarchy&quot;*&quot;&lt;/hierarchy&gt;&quot;*) printf &#x27;%s\n&#x27; &quot;$UI_XML&quot;; return 0 ;;
+esac
+return 1
+}
 DELAY=1
 attempt=0
 while [ $attempt -lt 7 ]; do
 attempt=$((attempt + 1))
 sleep $DELAY
-if ip addr show usb0 2&gt;/dev/null | grep -q &quot;inet &quot;; then
+if tether_active; then
 exit 0
 fi
-STATE=$(adb get-state 2&gt;/dev/null)
-if [ &quot;$STATE&quot; = &quot;device&quot; ]; then
-adb shell svc usb setFunctions rndis 2&gt;/dev/null
-sleep 3
-if ip addr show usb0 2&gt;/dev/null | grep -q &quot;inet &quot;; then
-logger -t usb-tether &quot;ADB svc enabled tethering (attempt $attempt)&quot;
-exit 0
+if adb_ready; then
+open_tether_settings || true
+UI_XML=&quot;&quot;
+tries=0
+while [ $tries -lt 3 ]; do
+tries=$((tries + 1))
+if UI_XML=$(dump_ui); then
+break
 fi
-adb shell input keyevent KEYCODE_WAKEUP 2&gt;/dev/null
+UI_XML=&quot;&quot;
 sleep 1
-adb shell am start -a android.settings.TETHER_SETTINGS 2&gt;/dev/null
+done
+if [ -n &quot;$UI_XML&quot; ]; then
+RESULT=$(printf &#x27;%s\n&#x27; &quot;$UI_XML&quot; | awk -f &quot;$UI_AWK&quot; 2&gt;/dev/null)
+PARSE_RC=$?
+if [ $PARSE_RC -eq 0 ]; then
+case &quot;$RESULT&quot; in
+ALREADY\ usb=true)
 sleep 3
-adb shell uiautomator dump /sdcard/ui.xml 2&gt;/dev/null
-UI=$(adb shell cat /sdcard/ui.xml 2&gt;/dev/null)
-USB_ROW=$(echo &quot;$UI&quot; | grep -oE &#x27;USB.tethering[^&gt;]*bounds=&quot;\[[0-9]+,[0-9]+&#x27; | grep -oE &#x27;[0-9]+,[0-9]+&#x27; | head -1)
-USB_Y=$(echo &quot;$USB_ROW&quot; | cut -d, -f2)
-if [ -n &quot;$USB_Y&quot; ]; then
-USB_Y_CENTER=$((USB_Y + 28))
-SWITCH=$(echo &quot;$UI&quot; | grep -oE &quot;Switch[^&gt;]*bounds=\&quot;\[[0-9]+,${USB_Y_CENTER}&quot; | grep -oE &#x27;\[[0-9]+,&#x27; | grep -oE &#x27;[0-9]+&#x27; | head -1)
-if [ -n &quot;$SWITCH&quot; ]; then
-SWITCH_CENTER=$((SWITCH + 65))
-adb shell input tap $SWITCH_CENTER $USB_Y_CENTER 2&gt;/dev/null
+if tether_active; then
+logger -t usb-tether &quot;USB tethering already enabled (attempt $attempt)&quot;
+exit 0
+fi
+;;
+TAP\ *)
+set -- $RESULT
+TAP_X=${2:-}
+TAP_Y=${3:-}
+case &quot;$TAP_X&quot; in &#x27;&#x27;|*[!0-9]*) TAP_X=&quot;&quot; ;; esac
+case &quot;$TAP_Y&quot; in &#x27;&#x27;|*[!0-9]*) TAP_Y=&quot;&quot; ;; esac
+if [ -n &quot;$TAP_X&quot; ] &amp;&amp; [ -n &quot;$TAP_Y&quot; ]; then
+adb -d shell input tap &quot;$TAP_X&quot; &quot;$TAP_Y&quot; &gt;/dev/null 2&gt;&amp;1 || true
 sleep 3
-if ip addr show usb0 2&gt;/dev/null | grep -q &quot;inet &quot;; then
+if tether_active; then
 logger -t usb-tether &quot;ADB UI toggle enabled tethering (attempt $attempt)&quot;
 exit 0
 fi
+fi
+;;
+esac
+else
+logger -t usb-tether &quot;UI parse failed (rc=$PARSE_RC, attempt $attempt); phone locked or tethering page not ready&quot;
 fi
 fi
 fi
@@ -2178,7 +3010,7 @@ done
 logger -t usb-tether &quot;ADB tethering gave up after $attempt attempts&quot;
 ) &amp;
 HOTPLUG_EOF</div>
-<div class="cmd-source" id="cmd-32"># --- iPhone USB tethering ---
+<div class="cmd-source" id="cmd-33"># --- iPhone USB tethering ---
 /usr/sbin/usbmuxd -v -U -f &gt;/dev/null 2&gt;&amp;1 &amp;
 USB_DEV=&quot;&quot;
 for _ in $(seq 1 45); do
@@ -2219,7 +3051,7 @@ echo &quot;USB tethering enabled on $USB_DEV -&gt; usbwan&quot;
 else
 echo &quot;USB tethering: no USB network device found, skipping&quot; &gt;&amp;2
 fi</div>
-<div class="cmd-source" id="cmd-33"># --- TollGate: nodogsplash captive portal ---
+<div class="cmd-source" id="cmd-34"># --- TollGate: nodogsplash captive portal ---
 uci set nodogsplash.@nodogsplash[0].enabled=&#x27;1&#x27;
 uci set nodogsplash.@nodogsplash[0].clientid=&#x27;mac&#x27;
 uci -q del_list nodogsplash.@nodogsplash[0].users_to_router=&#x27;allow tcp port 2121&#x27; 2&gt;/dev/null || true
@@ -2239,7 +3071,7 @@ logger -t tollgate-hotplug &quot;wwan up \u2014 restarting tollgate&quot;
 &#x27; &gt; /etc/hotplug.d/iface/95-tollgate-restart &amp;&amp; chmod +x /etc/hotplug.d/iface/95-tollgate-restart
 
 # --- TollGate: ipk installed separately via deploy_tollgate_post_flash() ---</div>
-<div class="cmd-source" id="cmd-34"># --- cellular: WAN (wan) = modem ECM interface (dhcp from modem) ---
+<div class="cmd-source" id="cmd-35"># --- cellular: WAN (wan) = modem ECM interface (dhcp from modem) ---
 uci -q revert network.wan || true
 uci set network.wan.proto=&#x27;dhcp&#x27;
 uci set network.wan.device=&#x27;usb0&#x27;
@@ -2310,7 +3142,7 @@ mkdir -p /etc/hotplug.d/iface &amp;&amp; printf &#x27;%s&#x27; &#x27;#!/bin/sh
 ifup wan 2&gt;/dev/null
 &#x27; &gt; /etc/hotplug.d/iface/96-cellular-up &amp;&amp; chmod +x /etc/hotplug.d/iface/96-cellular-up
 /etc/init.d/network reload</div>
-<div class="cmd-source" id="cmd-35"># --- TollGate Security: RFC 1918 isolation ---
+<div class="cmd-source" id="cmd-36"># --- TollGate Security: RFC 1918 isolation ---
 uci set firewall.Block_LAN_To_RFC1918_10=rule
 uci set firewall.Block_LAN_To_RFC1918_10.name=&#x27;Block-LAN-To-RFC1918-10&#x27;
 uci set firewall.Block_LAN_To_RFC1918_10.src=&#x27;lan&#x27;
@@ -2353,7 +3185,7 @@ uci commit firewall
 for _s in $(uci show wireless 2&gt;/dev/null | grep &#x27;=wifi-iface&#x27; | cut -d. -f2 | cut -d= -f1); do uci set wireless.$_s.isolate=&#x27;1&#x27;; done; true
 uci commit wireless
 wifi reload</div>
-<div class="cmd-source" id="cmd-36"># --- Travelmate travel router ---
+<div class="cmd-source" id="cmd-37"># --- Travelmate travel router ---
 uci set travelmate.global.trm_enabled=&#x27;1&#x27;
 uci set travelmate.global.trm_automatic=&#x27;1&#x27;
 uci set travelmate.global.trm_captive=&#x27;1&#x27;
@@ -2364,7 +3196,7 @@ uci commit travelmate
 /etc/init.d/travelmate enable
 /etc/init.d/travelmate restart
 echo &quot;Travelmate configured: auto-connect on radio0&quot;</div>
-<div class="cmd-source" id="cmd-37"># --- usteer: 802.11k/v steering on lan ---
+<div class="cmd-source" id="cmd-38"># --- usteer: 802.11k/v steering on lan ---
 command -v usteerd &gt;/dev/null 2&gt;&amp;1 || { echo &#x27;usteer: package not installed - aborting before any config changes&#x27; &gt;&amp;2; exit 1; }
 _ok=0; for _o in $(ubus list &#x27;hostapd.*&#x27; 2&gt;/dev/null); do _v=$(ubus -v list &quot;$_o&quot; 2&gt;/dev/null); case &quot;$_v&quot; in *rrm_nr_get_own*:*bss_transition_request*) _ok=1;; esac; done; if [ &quot;$_ok&quot; -ne 1 ]; then echo &#x27;usteer: no AP with 802.11k/v support found (no hostapd.* object on ubus lists both rrm_nr_get_own and bss_transition_request) - a full wpad and a running AP with 802.11k/v are required; aborting before any config changes&#x27; &gt;&amp;2; exit 1; fi
 _bad=&quot;&quot;; for _n in lan; do ifstatus &quot;$_n&quot; &gt;/dev/null 2&gt;&amp;1 || _bad=&quot;$_bad $_n&quot;; done; if [ -n &quot;$_bad&quot; ]; then echo &quot;usteer: unknown network$_bad - aborting before any config changes&quot; &gt;&amp;2; exit 1; fi
@@ -2384,11 +3216,11 @@ uci commit usteer
 /etc/init.d/usteer restart
 _i=0; while [ $_i -lt 15 ]; do ubus call usteer local_info &gt;/dev/null 2&gt;&amp;1 &amp;&amp; break; sleep 1; _i=$((_i+1)); done; ubus call usteer local_info &gt;/dev/null 2&gt;&amp;1 || { echo &#x27;usteer: daemon not answering on ubus after 15s - config committed, service enabled; see logread | grep usteer&#x27; &gt;&amp;2; exit 1; }; _d=$(ifstatus lan 2&gt;/dev/null | sed -n &#x27;s/.*&quot;l3_device&quot;: *&quot;\([^&quot;]*\)&quot;.*/\1/p&#x27;); [ -n &quot;$_d&quot; ] &amp;&amp; ubus call usteer get_config 2&gt;/dev/null | grep -q &quot;$_d&quot; || { echo &quot;usteer: running config does not list $_d - see ubus call usteer get_config&quot; &gt;&amp;2; exit 1; }
 echo &quot;usteer configured: networks=&#x27;lan&#x27; ssids=all ipv6=0 local_mode=0 load_kick=0&quot;</div>
-<div class="cmd-source" id="cmd-41"># vpn-nordvpn: NOT CONFIGURED — set [use_cases.vpn-nordvpn] config_file (path to a WireGuard .conf) or access_token in config.toml</div>
-<div class="cmd-source" id="cmd-42"># vpn-nordvpn-ikev2: NOT CONFIGURED — set access_token in config.toml [use_cases.vpn-nordvpn-ikev2] (EAP credentials are derived from it at build time), or pass resolved statics (username + password + station)</div>
-<div class="cmd-source" id="cmd-43"># vpn-nordvpn: openvpn technologies require access_token (service credentials are fetched from it at build time)</div>
-<div class="cmd-source" id="cmd-46"># vpn-pia-openvpn: NOT CONFIGURED — set username (p-number) and password in config.toml [use_cases.vpn-pia-openvpn]</div>
-<div class="cmd-source" id="cmd-48"># --- WireGuard VPN client ---
+<div class="cmd-source" id="cmd-42"># vpn-nordvpn: NOT CONFIGURED — set [use_cases.vpn-nordvpn] config_file (path to a WireGuard .conf) or access_token in config.toml</div>
+<div class="cmd-source" id="cmd-43"># vpn-nordvpn-ikev2: NOT CONFIGURED — set access_token in config.toml [use_cases.vpn-nordvpn-ikev2] (EAP credentials are derived from it at build time), or pass resolved statics (username + password + station)</div>
+<div class="cmd-source" id="cmd-44"># vpn-nordvpn: openvpn technologies require access_token (service credentials are fetched from it at build time)</div>
+<div class="cmd-source" id="cmd-47"># vpn-pia-openvpn: NOT CONFIGURED — set username (p-number) and password in config.toml [use_cases.vpn-pia-openvpn]</div>
+<div class="cmd-source" id="cmd-49"># --- WireGuard VPN client ---
 uci set network.wg0=interface
 uci set network.wg0.proto=&#x27;wireguard&#x27;
 uci set network.wg0.private_key=&#x27;generate&#x27;
@@ -2432,7 +3264,7 @@ uci commit firewall
 /etc/init.d/network restart
 echo &#x27;WireGuard client configured: :51820&#x27;
 i=0; while [ $i -lt 30 ]; do if wg show wg0 2&gt;/dev/null | grep -q &#x27;latest handshake&#x27;; then echo &#x27;WG kill-switch: tunnel verified&#x27;; exit 0; fi; sleep 1; i=$((i+1)); done; echo &#x27;WG kill-switch: tunnel failed — removing kill switch to restore WAN&#x27;; uci delete firewall.wg_client_killswitch; uci commit firewall; fw4 restart</div>
-<div class="cmd-source" id="cmd-49"># --- WireGuard VPN server ---
+<div class="cmd-source" id="cmd-50"># --- WireGuard VPN server ---
 uci set network.wg0=interface
 uci set network.wg0.proto=&#x27;wireguard&#x27;
 uci set network.wg0.private_key=&#x27;generate&#x27;
