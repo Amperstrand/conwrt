@@ -101,6 +101,11 @@
       "date": "2026-05-16",
       "notes": "Sysupgrade from existing OpenWrt. ~98s total including reboot."
     },
+    "openwrt_25_12_7": {
+      "tested": true,
+      "date": "2026-12-22",
+      "notes": "Unit on OpenWrt 25.12.7, configured with conwrt; mt3000-ssid-gate live-tested 2026-12-23 (USB blackhole failover, conditional SSID hide/restore, status readback)."
+    },
     "usb_tether_android": {
       "tested": true,
       "date": "2026-05-16",
