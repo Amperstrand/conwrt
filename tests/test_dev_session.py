@@ -758,6 +758,39 @@ def test_stop_refuses_on_non_empty_lane_credentials_file(lab):
     assert "c" in lab.sessions()
 
 
+def test_stop_refuses_on_lane_local_config_and_evidence(lab):
+    """config.toml, data/cutover, data/bench and data/fingerprints are
+    gitignored lane-local state too. `git worktree remove` deleted them
+    silently: a merged lane's worktree held the only copy of its config.toml
+    and cutover evidence (2026-12-23). An empty directory is not lane data."""
+    lab.start("d")
+    lane = lab.lane("d")
+    lab.commit(lane, "work")
+    lab.land("d")
+    (lane / "config.toml").write_text("[password]\nmode = 'placeholder-do-not-echo'\n")
+    (lane / "data" / "cutover").mkdir(parents=True)
+    (lane / "data" / "cutover" / "PLAN.md").write_text("evidence\n")
+    (lane / "data" / "bench").mkdir(parents=True)   # empty: not lane data
+
+    r = lab.run("stop", "d")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "lane-local credential/inventory" in r.stderr
+    assert str((lane / "config.toml").resolve()) in r.stderr
+    assert str((lane / "data" / "cutover").resolve()) in r.stderr
+    assert "1 file(s), directory" in r.stderr
+    assert str((lane / "data" / "bench").resolve()) not in r.stderr
+    assert "placeholder-do-not-echo" not in r.stdout + r.stderr
+    assert lane.exists()
+    assert (lane / "data" / "cutover" / "PLAN.md").read_text() == "evidence\n"
+    assert "d" in lab.sessions()
+
+    # once preserved (here: removed), the directories are empty and stop proceeds
+    (lane / "config.toml").unlink()
+    (lane / "data" / "cutover" / "PLAN.md").unlink()
+    r = lab.run("stop", "d")
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
 def test_stop_refuses_on_lane_inventory_and_proceeds_once_removed_or_empty(lab):
     """Both data/inventory.jsonl and scripts/data/inventory.jsonl are gitignored
     lane-local sinks (#1030). A single line without a trailing newline still

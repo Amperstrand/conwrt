@@ -227,6 +227,13 @@ lane_data_files() { # worktree
         "$wt/data/inventory.jsonl"
         "$wt/scripts/data/device-credentials.jsonl"
         "$wt/scripts/data/inventory.jsonl"
+        # Lane-local operator state and evidence, all gitignored. A merged
+        # lane's worktree held the only copy of its config.toml and cutover
+        # evidence (2026-12-23); these must be preserved, not deleted.
+        "$wt/config.toml"
+        "$wt/data/cutover"
+        "$wt/data/bench"
+        "$wt/data/fingerprints"
     )
     if [ -n "${CONWRT_CREDENTIALS_FILE:-}" ]; then
         case "$CONWRT_CREDENTIALS_FILE" in
@@ -237,7 +244,11 @@ lane_data_files() { # worktree
     local -a seen=()
     local cand real prev dup
     for cand in "${cands[@]}"; do
-        if ! [ -f "$cand" ] || ! [ -s "$cand" ]; then
+        if [ -f "$cand" ]; then
+            [ -s "$cand" ] || continue
+        elif [ -d "$cand" ]; then
+            [ -n "$(ls -A "$cand" 2>/dev/null)" ] || continue
+        else
             continue
         fi
         real="$(canon_path "$cand")"
@@ -538,11 +549,15 @@ EOF
     lane_data="$(lane_data_files "$worktree")"
     if [ -n "$lane_data" ]; then
         {
-            echo "WARNING: lane-local credential/inventory file(s) in $worktree — refusing to remove:"
+            echo "WARNING: lane-local credential/inventory/config/evidence in $worktree — refusing to remove:"
             while IFS= read -r f; do
                 [ -n "$f" ] || continue
-                lines="$({ awk 'END{print NR}' < "$f"; } 2>/dev/null || echo "?")"
-                echo "  $f ($lines line(s))"
+                if [ -d "$f" ]; then
+                    echo "  $f ($(find "$f" -type f 2>/dev/null | wc -l | tr -d ' ') file(s), directory)"
+                else
+                    lines="$({ awk 'END{print NR}' < "$f"; } 2>/dev/null || echo "?")"
+                    echo "  $f ($lines line(s))"
+                fi
             done <<< "$lane_data"
             echo "These files are gitignored and would be deleted with the worktree."
             echo "Preserve them in $REPO_ROOT/data/ (keep mode 0600 on device-credentials.jsonl),"
