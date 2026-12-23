@@ -5,7 +5,7 @@ is RECOVERED and healthy; the MODEM is not. This file is the warm start.
 
 ## State at close (all verified live)
 
-**Router (device 1, MAC c8:ea:f8:c1:7e:c5)** — FULLY RECOVERED:
+**Router (device 1, MAC <specimen: see private registry>)** — FULLY RECOVERED:
 - OpenWrt 25.12.6, hostname `mf286d`, LAN 192.168.34.1/24 (CIDR — see
   AGENTS "Recovery Management Plane" for why), DHCP+RA quieted, ai-legion
   key installed, direct SSH from ai-legion (key: `~/.ssh/google_compute_engine`).
@@ -16,7 +16,7 @@ is RECOVERED and healthy; the MODEM is not. This file is the warm start.
   write → readback verify → alive probe → reboot). Zero gate failures;
   the dry-run caught a partition-grep bug BEFORE any write.
 - The v6 door that reached it when everything else was blind:
-  `dbclient -y -y root@fe80::caea:f8ff:fec1:7ec5%switch.1007` from the
+  `dbclient -y -y root@fe80::<EUI-64 of the specimen MAC>%switch.<VLAN>` from the
   bench switch (192.168.12.2). This works through PHY wedge, IP changes,
   and host route conflicts. v6-FIRST from now on (AGENTS has the ladder).
 

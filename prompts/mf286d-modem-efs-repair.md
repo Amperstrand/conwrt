@@ -106,7 +106,7 @@ the trigger, lpa_support is the enabler.
   signature question definitively.
 
 ### P2: QMI DMS restore-factory-defaults (reachable, UNBOUNDED risk)
-- DMS is alive (IMEI reads: 866754044602964). qmicli has
+- DMS is alive (IMEI reads back the unit’s own (recorded in the private registry)). qmicli has
   `--dms-restore-factory-defaults=[SPC]`. Handler: ds_qmi_dms.c:6487
   (Qshrink DB). SPC likely 000000.
 - RISK: if it wipes EFS calibration → UNRECOVERABLE (constraint 1: no
