@@ -186,8 +186,18 @@ leg_egress_is_own() {
 		# (`unreachable default metric …`), which is not a route OUT of
 		# anything. The `dev` match is by field, not by a trailing space: a
 		# route with no proto/metric prints `… dev <name>` as its last field.
+		#
+		# A MULTIPATH default (two or more `nexthop` groups) never counts as
+		# own: the table sends marked traffic out of EVERY named device, so a
+		# probe out of this one is not evidence about a path this leg owns
+		# (#1329 item 6 — `default nexthop … dev A … nexthop … dev B`
+		# satisfied the dev match for A; not reachable on this unit today,
+		# but the predicate must not accept it).
 		printf '%s\n' "$_tbl" | awk -v d="$_dev" '
 			$1 == "default" {
+				nh = 0
+				for (i = 2; i <= NF; i++) if ($i == "nexthop") nh++
+				if (nh > 1) next
 				for (i = 2; i < NF; i++)
 					if ($i == "dev" && $(i + 1) == d) ok = 1
 			}
