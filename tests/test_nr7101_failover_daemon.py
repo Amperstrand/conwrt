@@ -1321,3 +1321,49 @@ def test_a_link_selection_is_held_across_ticks_instead_of_degrading_to_unknown(t
         "the held LINK selection degraded to unknown on the next tick"
     )
     assert h["calls"]() == ["reload"], "a held selection must not reload pbr every tick"
+
+
+def test_a_multipath_default_is_not_the_legs_own_egress(tmp_path):
+    """#1329 item 6: `default nexthop ... dev A ... nexthop ... dev B`
+    satisfies the dev match for A, but the table sends marked traffic out of
+    EVERY named device — a probe out of A is not evidence about a path this
+    leg owns, so the leg must not report egress=own (and healthy stays no
+    even with a passing probe)."""
+    h = _harness(tmp_path)
+    h["set"]("nr7101_failover.main.leg", "wwan")
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True)
+    # The multipath default names this leg's device as ONE of the two
+    # nexthop devices.
+    (h["stub"] / "table.pbr_wwan").write_text(
+        "default nexthop via 10.0.0.1 dev phy0-sta0 weight 1 "
+        "nexthop via 10.0.1.1 dev wwand0 weight 1\n"
+    )
+
+    res = _run(h, "--status")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    line = [l for l in res.stdout.splitlines() if l.startswith("leg=wwan ")][0]
+    assert "egress=own" not in line, (
+        "a multipath default shares the egress with another device: " + line
+    )
+    assert "healthy=no" in line, (
+        "a probe out of a shared egress is not this leg's own health: " + line
+    )
+
+
+def test_a_single_nexthop_default_still_counts_as_own(tmp_path):
+    """The tightening must not over-fire: a one-nexthop default out of the
+    leg's own device is the ordinary `via` case with different spelling."""
+    h = _harness(tmp_path)
+    h["set"]("nr7101_failover.main.leg", "wwan")
+    _leg(h, "wwan", up=True, dev="phy0-sta0", probe_ok=True)
+    (h["stub"] / "table.pbr_wwan").write_text(
+        "default scope link nexthop dev phy0-sta0\n"
+    )
+
+    res = _run(h, "--status")
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    line = [l for l in res.stdout.splitlines() if l.startswith("leg=wwan ")][0]
+    assert "egress=own" in line, line
+    assert "healthy=yes" in line, line
