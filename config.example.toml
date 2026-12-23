@@ -75,15 +75,24 @@ wan_ssh = false
 # key = "passphrase"
 
 # --- WiFi AP (access point mode) ---
-# Router broadcasts its own network.
+# Router broadcasts its own network(s).
 # Uncomment to customize. When commented out, OpenWrt stock defaults apply.
+# Repeat [[network.ap]] for one AP per radio/band (the radio is auto-detected
+# from the band). The legacy single [network.ap] table is still accepted.
 #
-# [network.ap]
+# [[network.ap]]
 # band = "2.4ghz"
 # ssid = "MyOpenWrt"
 # encryption = "psk2"
 # key = "passphrase"
 # channel = "auto"           # auto, 1-13 (2.4GHz), 36-165 (5GHz)
+#
+# [[network.ap]]
+# band = "5ghz"
+# ssid = "MyOpenWrt"
+# encryption = "psk2"
+# key = "passphrase"
+# channel = "auto"
 
 # --- Use case presets ---
 # Enable pre-configured use cases. Each adds packages + first-boot config.
@@ -96,6 +105,39 @@ wan_ssh = false
 # [use_cases.tether]
 # interface = "usbwan"
 # enable_adb = true
+#
+# [use_cases.mt3000-ssid-gate]
+# # MT3000 uplink failover + conditional 5GHz SSID gate (an automatic
+# # upstream detector: probes Ethernet/USB/WiFi uplinks, fails over by
+# # route metric, and shows the conditional SSID only while one is healthy).
+# # Installs `mt3000-ssid-gate status` and the
+# # `mt3000-ssid-gate-status` wrapper.
+# uplinks = "wan:10 usbwan:20 wwan:30"  # name:base_metric, priority order
+# interval = 5                    # seconds between probe cycles
+# ok_need = 2                     # consecutive good probes -> healthy
+# fail_need = 2                   # consecutive bad probes -> unhealthy
+# down_metric_offset = 1000       # route-metric penalty for an unhealthy uplink
+# heartbeat_cycles = 12           # log a heartbeat every N cycles (0 = off)
+# probe_hosts = "1.1.1.1 8.8.8.8"
+# probe_url = "http://connectivitycheck.gstatic.com/generate_204"
+# probe_timeout = 4               # curl --max-time for the HTTP fallback
+# conditional_ssid = "5"          # shown only while an uplink is healthy
+# gated_section = "ssid5"         # existing wireless section to toggle
+# gated_radio = "radio1"
+# mgmt_ssid = "mt3000-mgmt"       # always available, WPA2/WPA3-protected
+# mgmt_section = "mgmt"
+# mgmt_radio = "radio1"
+# mgmt_network = "lan"
+# mgmt_encryption = "psk2"        # psk2, psk3, or sae — never open
+# mgmt_key_source = "default_radio1 ssid5"  # reuse an existing UCI key at runtime
+# # mgmt_key_file = "/etc/conwrt/ssid-gate/mgmt.key"  # optional root-only PSK file
+# # mgmt_key = "..."              # optional explicit PSK — never commit it; the
+# #                               # default reuses mgmt_key_source and embeds nothing
+# uplink_ssid = "2.4"            # reported by status (the STA itself is configured elsewhere)
+# uplink_section = "wwan_sta"
+# boot_safe = true                # hide the conditional SSID before network-up
+# log_tag = "mt3000-ssid-gate"
+# state_dir = "/var/run/mt3000-ssid-gate"
 #
 # [use_cases.ssh-hardening]
 # disable_password_auth = true   # key-only auth (requires SSH key in [ssh])

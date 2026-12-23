@@ -1965,71 +1965,16 @@ pub(super) fn tether_start_usbmuxd() -> &'static str {
     "/usr/sbin/usbmuxd -v -U -f >/dev/null 2>&1 &\n"
 }
 
-/// 1.x `_adb_hotplug_script` (raw string, byte-for-byte). Two enablement
-/// methods per USB bind with exponential backoff: `svc usb setFunctions
-/// rndis` (Android ≤ 12) and UI automation — Android 14+ rejects
-/// privileged tethering APIs from plain adb shell, but uiautomator dump +
-/// `input tap` simulate a user toggling the switch (Pixel 10 / Android
-/// 15, field-verified 2026-10-01). Installed as a hotplug hook; the
-/// heredoc body reassembles because consecutive `Shell` ops render as
-/// adjacent lines.
+/// 1.x `_adb_hotplug_script` (stripped lines, parity with the Python
+/// `_shell_lines_to_ops` rendering). Installs a BusyBox-safe awk parser
+/// for the Android Tethering UI XML and a locked hotplug hook that waits
+/// for one authorized ADB device, opens Settings > Hotspot & tethering,
+/// verifies the exact "USB tethering" row and switch checked state from a
+/// fresh uiautomator dump, and taps only the center of the real switch
+/// bounds when unchecked. No `svc usb setFunctions` call and no guessed
+/// layout offsets; failures retry with backoff and never tap blindly.
 pub(super) fn tether_adb_hotplug_script() -> &'static str {
-    // The 1.x source is a Python RAW string whose first line is a lone
-    // `\` — 1.x renders it as its own script line (a shell line
-    // continuation, harmless), and byte parity keeps it.
-    "\\\n\
-mkdir -p /etc/hotplug.d/usb
-cat > /etc/hotplug.d/usb/99-usb-tether-adb << 'HOTPLUG_EOF'
-[ \"$ACTION\" = \"bind\" ] || exit 0
-[ \"$PRODUCT\" ] || exit 0
-(
-HOME=/root
-export HOME
-command -v adb >/dev/null 2>&1 || exit 0
-DELAY=1
-attempt=0
-while [ $attempt -lt 7 ]; do
-    attempt=$((attempt + 1))
-    sleep $DELAY
-    if ip addr show usb0 2>/dev/null | grep -q \"inet \"; then
-        exit 0
-    fi
-    STATE=$(adb get-state 2>/dev/null)
-    if [ \"$STATE\" = \"device\" ]; then
-        adb shell svc usb setFunctions rndis 2>/dev/null
-        sleep 3
-        if ip addr show usb0 2>/dev/null | grep -q \"inet \"; then
-            logger -t usb-tether \"ADB svc enabled tethering (attempt $attempt)\"
-            exit 0
-        fi
-        adb shell input keyevent KEYCODE_WAKEUP 2>/dev/null
-        sleep 1
-        adb shell am start -a android.settings.TETHER_SETTINGS 2>/dev/null
-        sleep 3
-        adb shell uiautomator dump /sdcard/ui.xml 2>/dev/null
-        UI=$(adb shell cat /sdcard/ui.xml 2>/dev/null)
-        USB_ROW=$(echo \"$UI\" | grep -oE 'USB.tethering[^>]*bounds=\"\\[[0-9]+,[0-9]+' | grep -oE '[0-9]+,[0-9]+' | head -1)
-        USB_Y=$(echo \"$USB_ROW\" | cut -d, -f2)
-        if [ -n \"$USB_Y\" ]; then
-            USB_Y_CENTER=$((USB_Y + 28))
-            SWITCH=$(echo \"$UI\" | grep -oE \"Switch[^>]*bounds=\\\"\\[[0-9]+,${USB_Y_CENTER}\" | grep -oE '\\[[0-9]+,' | grep -oE '[0-9]+' | head -1)
-            if [ -n \"$SWITCH\" ]; then
-                SWITCH_CENTER=$((SWITCH + 65))
-                adb shell input tap $SWITCH_CENTER $USB_Y_CENTER 2>/dev/null
-                sleep 3
-                if ip addr show usb0 2>/dev/null | grep -q \"inet \"; then
-                    logger -t usb-tether \"ADB UI toggle enabled tethering (attempt $attempt)\"
-                    exit 0
-                fi
-            fi
-        fi
-    fi
-    DELAY=$((DELAY * 2))
-done
-logger -t usb-tether \"ADB tethering gave up after $attempt attempts\"
-) &
-HOTPLUG_EOF
-"
+    "mkdir -p /etc/hotplug.d/usb /usr/lib\ncat > /usr/lib/usb-tether-ui.awk << 'UI_AWK_EOF'\n# Parse a fresh uiautomator dump for the USB tethering switch.\n# Prints: ALREADY usb=true | TAP <x> <y> usb=false\n# Exits non-zero when the page, title row, or matching switch is missing/ambiguous.\nfunction clear_attr(   k) {\nfor (k in attr) delete attr[k]\n}\nfunction parse_attrs(tag,   tok, eq, name, val) {\nclear_attr()\nwhile (match(tag, /[A-Za-z0-9_:-]+=\"[^\"]*\"/)) {\ntok = substr(tag, RSTART, RLENGTH)\ntag = substr(tag, 1, RSTART - 1) substr(tag, RSTART + RLENGTH)\neq = index(tok, \"=\")\nname = substr(tok, 1, eq - 1)\nval = substr(tok, eq + 2)\nval = substr(val, 1, length(val) - 1)\nattr[name] = val\n}\n}\nfunction parse_bounds(b,   nf, v, i) {\ngsub(/\\[/, \" \", b)\ngsub(/\\]/, \" \", b)\ngsub(/,/, \" \", b)\nnf = split(b, v, \" \")\nif (nf != 4) return 0\nfor (i = 1; i <= 4; i++) {\nif (v[i] !~ /^-?[0-9]+$/) return 0\nbb[i] = v[i] + 0\n}\nif (bb[3] <= bb[1] || bb[4] <= bb[2]) return 0\nreturn 1\n}\nfunction is_switch(rid, cls,   r) {\nr = tolower(rid)\nif (index(r, \"switch\") > 0) return 1\nif (cls ~ /Switch$/) return 1\nif (cls ~ /SwitchCompat$/) return 1\nif (cls ~ /ToggleButton$/) return 1\nreturn 0\n}\nfunction is_usb_title(s) {\ns = tolower(s)\ngsub(/[ \\t\\r\\n]+/, \" \", s)\nsub(/^ /, \"\", s)\nsub(/ $/, \"\", s)\nreturn (s == \"usb tethering\")\n}\n{\nbuf = buf $0 \"\\n\"\n}\nEND {\nif (buf !~ /<hierarchy/ || buf !~ /<\\/hierarchy>/) {\nprint \"no hierarchy in UI dump\" > \"/dev/stderr\"\nexit 2\n}\nnt = 0\nns = 0\nwhile (match(buf, /<node[ \\t\\r\\n][^>]*>/)) {\ntag = substr(buf, RSTART, RLENGTH)\nbuf = substr(buf, RSTART + RLENGTH)\nparse_attrs(tag)\nif (!parse_bounds(attr[\"bounds\"])) continue\nsw = is_switch(attr[\"resource-id\"], attr[\"class\"])\nif (sw) {\nns++\nsx1[ns] = bb[1]\nsy1[ns] = bb[2]\nsx2[ns] = bb[3]\nsy2[ns] = bb[4]\nschecked[ns] = attr[\"checked\"]\n} else if (is_usb_title(attr[\"text\"]) || is_usb_title(attr[\"content-desc\"])) {\nnt++\ntx1[nt] = bb[1]\nty1[nt] = bb[2]\ntx2[nt] = bb[3]\nty2[nt] = bb[4]\n}\n}\nmatched = 0\nlast = 0\nfor (i = 1; i <= nt; i++) {\ntcy = int((ty1[i] + ty2[i]) / 2)\nth = ty2[i] - ty1[i]\ntol = th > 60 ? th : 60\nfor (j = 1; j <= ns; j++) {\nscy = int((sy1[j] + sy2[j]) / 2)\ndiff = scy - tcy\nif (diff < 0) diff = -diff\nif (diff <= tol && sx1[j] >= tx1[i] && !seen[j]) {\nseen[j] = 1\nmatched++\nlast = j\n}\n}\n}\nif (matched == 0) {\nprint \"usb-tethering: title or matching switch not found\" > \"/dev/stderr\"\nexit 3\n}\nif (matched > 1) {\nprint \"usb-tethering: expected 1 matching switch, found \" matched > \"/dev/stderr\"\nexit 3\n}\nchecked = schecked[last]\nif (checked != \"true\" && checked != \"false\") {\nprint \"usb-tethering: switch has no checked state\" > \"/dev/stderr\"\nexit 3\n}\ncx = int((sx1[last] + sx2[last]) / 2)\ncy = int((sy1[last] + sy2[last]) / 2)\nif (checked == \"true\") {\nprint \"ALREADY usb=true\"\n} else {\nprint \"TAP \" cx \" \" cy \" usb=false\"\n}\n}\nUI_AWK_EOF\ncat > /etc/hotplug.d/usb/99-usb-tether-adb << 'HOTPLUG_EOF'\n[ \"$ACTION\" = \"bind\" ] || exit 0\n[ \"$PRODUCT\" ] || exit 0\ncommand -v adb >/dev/null 2>&1 || exit 0\ncommand -v flock >/dev/null 2>&1 || exit 0\nexec 9>/tmp/usb-tether-adb.lock\nflock -n 9 || exit 0\n(\nHOME=/root\nexport HOME\nUI_AWK=/usr/lib/usb-tether-ui.awk\n[ -r \"$UI_AWK\" ] || exit 0\ntether_active() {\nip addr show usb0 2>/dev/null | grep -q \"inet \"\n}\nadb_ready() {\nADB_LIST=$(adb devices 2>/dev/null) || return 1\nprintf '%s\\n' \"$ADB_LIST\" | awk 'NR > 1 && $1 != \"*\" && $1 != \"List\" && NF >= 2 { if ($2 == \"device\") dev++; else other++ } END { if (dev == 1 && other == 0) exit 0; exit 1 }'\n}\nopen_tether_settings() {\nadb -d shell input keyevent KEYCODE_BACK >/dev/null 2>&1 || true\nadb -d shell input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true\nsleep 1\nif adb -d shell am start -a android.settings.TETHER_SETTINGS >/dev/null 2>&1; then\nsleep 2\nreturn 0\nfi\nif adb -d shell am start -n com.android.settings/.TetherSettings >/dev/null 2>&1; then\nsleep 2\nreturn 0\nfi\nreturn 1\n}\ndump_ui() {\nadb -d shell rm -f /sdcard/mt3000_ui.xml >/dev/null 2>&1 || true\nadb -d shell uiautomator dump /sdcard/mt3000_ui.xml >/dev/null 2>&1 || return 1\nUI_XML=$(adb -d shell cat /sdcard/mt3000_ui.xml 2>/dev/null) || return 1\ncase \"$UI_XML\" in\n*\"<hierarchy\"*\"</hierarchy>\"*) printf '%s\\n' \"$UI_XML\"; return 0 ;;\nesac\nreturn 1\n}\nDELAY=1\nattempt=0\nwhile [ $attempt -lt 7 ]; do\nattempt=$((attempt + 1))\nsleep $DELAY\nif tether_active; then\nexit 0\nfi\nif adb_ready; then\nopen_tether_settings || true\nUI_XML=\"\"\ntries=0\nwhile [ $tries -lt 3 ]; do\ntries=$((tries + 1))\nif UI_XML=$(dump_ui); then\nbreak\nfi\nUI_XML=\"\"\nsleep 1\ndone\nif [ -n \"$UI_XML\" ]; then\nRESULT=$(printf '%s\\n' \"$UI_XML\" | awk -f \"$UI_AWK\" 2>/dev/null)\nPARSE_RC=$?\nif [ $PARSE_RC -eq 0 ]; then\ncase \"$RESULT\" in\nALREADY\\ usb=true)\nsleep 3\nif tether_active; then\nlogger -t usb-tether \"USB tethering already enabled (attempt $attempt)\"\nexit 0\nfi\n;;\nTAP\\ *)\nset -- $RESULT\nTAP_X=${2:-}\nTAP_Y=${3:-}\ncase \"$TAP_X\" in ''|*[!0-9]*) TAP_X=\"\" ;; esac\ncase \"$TAP_Y\" in ''|*[!0-9]*) TAP_Y=\"\" ;; esac\nif [ -n \"$TAP_X\" ] && [ -n \"$TAP_Y\" ]; then\nadb -d shell input tap \"$TAP_X\" \"$TAP_Y\" >/dev/null 2>&1 || true\nsleep 3\nif tether_active; then\nlogger -t usb-tether \"ADB UI toggle enabled tethering (attempt $attempt)\"\nexit 0\nfi\nfi\n;;\nesac\nelse\nlogger -t usb-tether \"UI parse failed (rc=$PARSE_RC, attempt $attempt); phone locked or tethering page not ready\"\nfi\nfi\nfi\nDELAY=$((DELAY * 2))\ndone\nlogger -t usb-tether \"ADB tethering gave up after $attempt attempts\"\n) &\nHOTPLUG_EOF\n"
 }
 
 /// 1.x `_shell_lines_to_ops` shape: strip each line, drop empties
@@ -3533,6 +3478,91 @@ pub(super) fn plan_rescue_watchdog(
     }];
     Ok(Plan {
         profile_id: "rescue-watchdog".into(),
+        model_id: model.id.clone(),
+        ops,
+        verification,
+        warnings: Vec::new(),
+    })
+}
+
+/// `mt3000-ssid-gate` — the 1.x install payload is ONE shell command
+/// (daemon + procd init + status wrapper heredocs). The body is the
+/// generated `ssid_gate_bodies::INSTALL_TEMPLATE`; this fills the same
+/// placeholders as `scripts/use_cases/mt3000_ssid_gate.py`, so the
+/// Python and Rust renders are byte-identical. No secret is printed by
+/// the status command; the optional explicit key is written only when
+/// the operator supplied it (previews redact it).
+pub(super) fn plan_ssid_gate(
+    model: &DeviceModel,
+    gate: &SsidGateProfile,
+) -> Result<Plan, Unsupported> {
+    gate.validate()?;
+    let mgmt_key_assignment = if gate.mgmt_key.is_empty() {
+        "MGMT_KEY=".to_string()
+    } else {
+        format!("MGMT_KEY={}", shell_quote(&gate.mgmt_key))
+    };
+    let boot_safe_block = if gate.boot_safe {
+        super::ssid_gate_bodies::BOOT_SAFE_BLOCK.replace("@@LOG_TAG@@", &gate.log_tag)
+    } else {
+        String::new()
+    };
+    let gate_mode = if gate.mgmt_key.is_empty() {
+        "755"
+    } else {
+        "700"
+    };
+    let mut script = super::ssid_gate_bodies::INSTALL_TEMPLATE.to_string();
+    for (key, value) in [
+        ("INTERVAL", gate.interval.to_string()),
+        ("OK_NEED", gate.ok_need.to_string()),
+        ("FAIL_NEED", gate.fail_need.to_string()),
+        ("DOWN_METRIC_OFFSET", gate.down_metric_offset.to_string()),
+        ("HEARTBEAT_CYCLES", gate.heartbeat_cycles.to_string()),
+        ("PROBE_HOSTS", gate.probe_hosts.clone()),
+        ("PROBE_URL", gate.probe_url.clone()),
+        ("PROBE_TIMEOUT", gate.probe_timeout.to_string()),
+        ("UPLINKS", gate.uplinks.clone()),
+        ("GATED_SECTION", gate.gated_section.clone()),
+        ("GATED_RADIO", gate.gated_radio.clone()),
+        ("CONDITIONAL_SSID", gate.conditional_ssid.clone()),
+        ("MGMT_SECTION", gate.mgmt_section.clone()),
+        ("MGMT_SSID", gate.mgmt_ssid.clone()),
+        ("MGMT_RADIO", gate.mgmt_radio.clone()),
+        ("MGMT_NETWORK", gate.mgmt_network.clone()),
+        ("MGMT_ENCRYPTION", gate.mgmt_encryption.clone()),
+        ("MGMT_KEY_SOURCE", gate.mgmt_key_source.clone()),
+        ("MGMT_KEY_FILE", gate.mgmt_key_file.clone()),
+        ("MGMT_KEY_ASSIGNMENT", mgmt_key_assignment),
+        ("UPLINK_SECTION", gate.uplink_section.clone()),
+        ("UPLINK_SSID", gate.uplink_ssid.clone()),
+        ("LOG_TAG", gate.log_tag.clone()),
+        ("STATE_DIR", gate.state_dir.clone()),
+        ("BOOT_SAFE_BLOCK", boot_safe_block),
+        ("GATE_MODE", gate_mode.to_string()),
+    ] {
+        script = script.replace(&format!("@@{key}@@"), &value);
+    }
+    if script.contains("@@") {
+        return Err(Unsupported::InvalidParams(
+            "mt3000-ssid-gate: unresolved template placeholder".into(),
+        ));
+    }
+    let ops = vec![PlanOp::Shell { command: script }];
+    let verification = vec![
+        VerificationCheck {
+            description: "gate daemon and status command installed".into(),
+            command: "test -x /usr/bin/mt3000-ssid-gate-status && echo yes".into(),
+            expect_contains: "yes".into(),
+        },
+        VerificationCheck {
+            description: "gate service enabled".into(),
+            command: "/etc/init.d/mt3000-ssid-gate enabled && echo yes".into(),
+            expect_contains: "yes".into(),
+        },
+    ];
+    Ok(Plan {
+        profile_id: "mt3000-ssid-gate".into(),
         model_id: model.id.clone(),
         ops,
         verification,

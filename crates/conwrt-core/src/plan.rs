@@ -24,6 +24,7 @@ mod plan_cellular_bodies;
 mod planners;
 mod profiles;
 mod render;
+mod ssid_gate_bodies;
 mod types;
 
 // Re-exports: every historical `crate::plan::X` path keeps working.
@@ -111,6 +112,7 @@ pub fn plan_profile(
         Profile::Adguard(ag) => plan_adguard(model, ag),
         Profile::Mesh11sd(mesh) => plan_mesh11sd(model, mesh),
         Profile::RescueWatchdog(wd) => plan_rescue_watchdog(model, wd),
+        Profile::SsidGate(gate) => plan_ssid_gate(model, gate),
         Profile::Mwan3(mw) => plan_mwan3(model, mw),
         Profile::Pbr(pbr) => plan_pbr(model, pbr),
         Profile::Nodns(nd) => plan_nodns(model, nd),

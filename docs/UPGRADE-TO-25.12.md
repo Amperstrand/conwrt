@@ -1,7 +1,8 @@
 # Moving to OpenWrt 25.12: what it takes
 
-Written 2026-12-11 for the 17 species then pinned to 24.x; one has moved
-since (`dlink-covr-x1860-a1`, see "Moved off 24.x" below), which leaves 16.
+Written 2026-12-11 for the 17 species then pinned to 24.x; the current
+census is 15 (see `docs/DEPRECATION-24.10.md`). `glinet-mt3000` moved on
+2026-12-23 — see "Moved off 24.x" below.
 Scope: what has to be true before a unit, or a whole species, moves from
 24.10.x to 25.12.x, in which order, and what has already caught us. No
 upgrade was performed for this page and no version pin was changed by it: a
@@ -14,7 +15,7 @@ species pin moves in its own per-model PR, after a real 25.x flash and apply
   stable line, 25.12.6 as of 2026-12-11. The planner warns on every 24.x
   model. Its only refusals today are profile floors, such as MPTCP bonding,
   which needs 25.12 (#606, #607).
-- All 16 species still pinned to 24.x have images in the official 25.12.6
+- All 15 species still pinned to 24.x have images in the official 25.12.6
   tree (table below). None is waiting for an image. What is missing is a
   verified 25.x flash and apply, per species.
 - Two moves get confused. The **species pin** is `openwrt.version` in
@@ -75,7 +76,6 @@ flash and apply on real hardware, then the pin PR.
 | `glinet-gl-ar300m-lite` | ath79/generic | U-Boot HTTP recovery (pepe2k), sysupgrade | sysupgrade | Nothing recorded |
 | `glinet-gl-ar300m-nand` | ath79/nand | U-Boot HTTP recovery, sysupgrade, NOR recovery partition | factory, sysupgrade | Nothing recorded. Keep the boot arguments generic: the NAND-only default panics a NOR kernel |
 | `glinet-gl-ar300m-nor` | ath79/nand | U-Boot HTTP recovery, sysupgrade | sysupgrade (no factory image in 25.12.6) | Nothing recorded. Confirm which file the recovery step takes |
-| `glinet-mt3000` | mediatek/filogic | U-Boot HTTP recovery, sysupgrade | sysupgrade | Nothing recorded |
 | `glinet-mt6000` | mediatek/filogic | U-Boot HTTP recovery, sysupgrade | factory, sysupgrade | Nothing recorded |
 | `linksys-mx4200-v1` | qualcommax/ipq807x | sysupgrade; JNAP upload or `alt_kernel` | factory, sysupgrade | Two boot partitions: check both after the move (`docs/device-recovery-status.md`) |
 | `linksys-whw03-v1`, `-v2` | ipq40xx/generic | sysupgrade from OpenWrt | factory, sysupgrade | Nothing recorded |
@@ -90,6 +90,7 @@ flash and apply on real hardware, then the pin PR.
 | Species | Now | Evidence on file |
 |---|---|---|
 | `dlink-covr-x1860-a1` | `openwrt.version` `25`, `openwrt.release` pinned to `25.12.6` | Its model file: a 25.12.5 recovery flash with the configuration applied (2026-10-08) and a 25.12.6 recovery flash (2026-12-07). On 2026-12-11 a unit was sysupgraded to 25.12.6 through `conwrt flash` and came back as a mesh peer (#1139), and an ASU bake at 25.12.6 passed the first-boot run of `docs/FAST-TEST-IMAGES.md` (section 8) |
+| `glinet-mt3000` | `openwrt.version` `25`, `openwrt.release` pinned to `25.12.7` | A unit was flashed and configured on 25.12.7 (2026-12-22); the `mt3000-ssid-gate` preset was then run live on that image (2026-12-23) with USB-blackhole failover, conditional-SSID hide/restore, and status readback recorded in `docs/MT3000-SSID-GATE.md` |
 
 ## Procedure for one unit
 
@@ -136,7 +137,7 @@ flash and apply on real hardware, then the pin PR.
    oracle already boots 25.12.5). `dlink-covr-x1860-a1` was the other and
    has moved.
 2. **Units already on OpenWrt, sysupgrade path, no bootloader step**: the
-   GL.iNet, Linksys WHW03 and Zyxel EX5700 species.
+   remaining GL.iNet and Linksys WHW03 species.
 3. **Paths that touch the bootloader or carry an open question**: AP3915i
    (flash-boot on 25.12), MX4200 (two partitions), WX5600 (`-ubootmod`),
    EdgeRouter X starting from stock firmware (no 25.12 factory image).
@@ -157,8 +158,8 @@ flash and apply on real hardware, then the pin PR.
   `docs/version-testing-strategy.md` (release table, use-case matrix)
 - `docs/postmortem-2026-10-12-x1860-sysupgrade.md`
 - #606 (OpenWrt floors, 24.x deprecation warning), #607 (deprecation plan)
-- `models/*.json` for the species above: the 16 still on 24.x, and the
-  one that moved
+- `models/*.json` for the species above: the 15 still on 24.x, and the
+  two that moved
 - Image types: the `profiles.json` of each target under
   `https://downloads.openwrt.org/releases/25.12.6/targets/`, read on
   2026-12-11

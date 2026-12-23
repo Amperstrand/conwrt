@@ -55,22 +55,28 @@ class TestUsbTetherAndroidNcm:
         script = _detect_usb_net_device(match_android=True, match_ios=False)
         assert "cdc_ncm" in script
 
-    def test_adb_hotplug_has_ui_toggle_fallback(self):
+    def test_adb_hotplug_has_safe_ui_toggle_pipeline(self):
         from use_cases.usb_tether import _adb_hotplug_script
 
         script = _adb_hotplug_script()
         for marker in (
-            "svc usb setFunctions rndis",          # legacy path (Android <= 12)
             "android.settings.TETHER_SETTINGS",    # UI automation (Android 14+)
             "uiautomator dump",
-            "input tap",                            # the toggle tap
-            "ADB UI toggle enabled tethering",      # success log distinguishes methods
+            "usb-tether-ui.awk",                    # exact-row parser installed
+            "ALREADY usb=true",                     # checked-state gate
+            "TAP\\ *)",                             # unchecked -> tap real bounds
+            "input tap \"$TAP_X\" \"$TAP_Y\"",
+            "flock -n 9",                           # one hotplug loop at a time
+            "ADB UI toggle enabled tethering",
         ):
             assert marker in script, f"missing UI-toggle marker: {marker}"
+        assert "svc usb setFunctions" not in script
+        assert "+ 28" not in script and "+ 65" not in script
 
     def test_adb_hotplug_ui_markers_reach_rendered_config(self):
         # The use case registration path must carry the new hotplug script
         # into the generated configure script, not just the builder.
         rendered = registry()["tether-android-adb"].build_configure({})
         assert "android.settings.TETHER_SETTINGS" in rendered
-        assert "svc usb setFunctions rndis" in rendered
+        assert "usb-tether-ui.awk" in rendered
+        assert "svc usb setFunctions rndis" not in rendered

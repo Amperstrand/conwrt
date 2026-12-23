@@ -4,6 +4,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::fmt;
 /// Smart Queue Management (CAKE/fq_codel) — port of the tested 1.x `sqm`
 /// use case (`scripts/use_cases/sqm.py`, verified on OpenWrt 24.10.2 QEMU).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1004,6 +1005,309 @@ impl Default for RescueWatchdogProfile {
             target: "192.168.1.254".into(),
         }
     }
+}
+
+/// MT3000 uplink failover + conditional SSID gate — port of the tested
+/// 1.x `mt3000-ssid-gate` preset
+/// (`scripts/use_cases/mt3000_ssid_gate.py`; live on OpenWrt 25.12.7
+/// 2026-12-23). One shell payload installs a procd daemon that probes
+/// each uplink from its own device (ping, then HTTP 204), debounces
+/// health, raises an unhealthy uplink's default-route metric by
+/// `down_metric_offset` (and restores it on failback), and keeps the
+/// conditional SSID visible only while at least one uplink is healthy.
+/// A WPA2/WPA3 management SSID is always present; its key is reused
+/// from existing UCI material at runtime unless the operator supplies
+/// one. `mt3000-ssid-gate status` reports state without printing keys.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SsidGateProfile {
+    /// Uplinks as `name:base_metric`, highest priority first.
+    pub uplinks: String,
+    /// Seconds between probe cycles (2–300).
+    pub interval: u32,
+    /// Consecutive good probes before an uplink is healthy (1–20).
+    pub ok_need: u32,
+    /// Consecutive bad probes before an uplink is unhealthy (1–20).
+    pub fail_need: u32,
+    /// Metric penalty added to an unhealthy uplink (1–9000).
+    pub down_metric_offset: u32,
+    /// Heartbeat every N cycles; 0 disables (0–1000).
+    pub heartbeat_cycles: u32,
+    /// Space-separated IPv4 hosts pinged per uplink.
+    pub probe_hosts: String,
+    /// HTTP 204 fallback probed with `curl --interface`.
+    pub probe_url: String,
+    /// `curl --max-time` for the HTTP fallback (1–30 s).
+    pub probe_timeout: u32,
+    /// SSID shown only while an uplink is healthy.
+    pub conditional_ssid: String,
+    /// `wireless` wifi-iface section for the conditional SSID.
+    pub gated_section: String,
+    /// Radio reconfigured when the conditional SSID toggles.
+    pub gated_radio: String,
+    /// Always-available management SSID.
+    pub mgmt_ssid: String,
+    /// `wireless` wifi-iface section for the management SSID.
+    pub mgmt_section: String,
+    /// Radio carrying the management SSID.
+    pub mgmt_radio: String,
+    /// Network attached to the management SSID.
+    pub mgmt_network: String,
+    /// Management SSID encryption: `psk2`, `psk3`, or `sae` — never open.
+    pub mgmt_encryption: String,
+    /// Existing wireless sections whose key is reused at runtime.
+    pub mgmt_key_source: String,
+    /// Optional root-only file holding the management PSK.
+    pub mgmt_key_file: String,
+    /// Optional explicit management PSK (8–63 printable ASCII).
+    pub mgmt_key: String,
+    /// Upstream STA SSID reported by status (not configured here).
+    pub uplink_ssid: String,
+    /// `wireless` STA section reported by status.
+    pub uplink_section: String,
+    /// Hide the conditional SSID before the network comes up.
+    pub boot_safe: bool,
+    /// syslog tag for daemon events.
+    pub log_tag: String,
+    /// Runtime state directory.
+    pub state_dir: String,
+}
+
+impl Default for SsidGateProfile {
+    fn default() -> Self {
+        Self {
+            uplinks: "wan:10 usbwan:20 wwan:30".into(),
+            interval: 5,
+            ok_need: 2,
+            fail_need: 2,
+            down_metric_offset: 1000,
+            heartbeat_cycles: 12,
+            probe_hosts: "1.1.1.1 8.8.8.8".into(),
+            probe_url: "http://connectivitycheck.gstatic.com/generate_204".into(),
+            probe_timeout: 4,
+            conditional_ssid: "5".into(),
+            gated_section: "ssid5".into(),
+            gated_radio: "radio1".into(),
+            mgmt_ssid: "mt3000-mgmt".into(),
+            mgmt_section: "mgmt".into(),
+            mgmt_radio: "radio1".into(),
+            mgmt_network: "lan".into(),
+            mgmt_encryption: "psk2".into(),
+            mgmt_key_source: "default_radio1 ssid5".into(),
+            mgmt_key_file: String::new(),
+            mgmt_key: String::new(),
+            uplink_ssid: "2.4".into(),
+            uplink_section: "wwan_sta".into(),
+            boot_safe: true,
+            log_tag: "mt3000-ssid-gate".into(),
+            state_dir: "/var/run/mt3000-ssid-gate".into(),
+        }
+    }
+}
+
+impl fmt::Debug for SsidGateProfile {
+    /// `Debug` without the explicit PSK: the profile is printed by plan
+    /// diagnostics, and a key must never reach a log.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SsidGateProfile")
+            .field("uplinks", &self.uplinks)
+            .field("interval", &self.interval)
+            .field("ok_need", &self.ok_need)
+            .field("fail_need", &self.fail_need)
+            .field("down_metric_offset", &self.down_metric_offset)
+            .field("heartbeat_cycles", &self.heartbeat_cycles)
+            .field("probe_hosts", &self.probe_hosts)
+            .field("probe_url", &self.probe_url)
+            .field("probe_timeout", &self.probe_timeout)
+            .field("conditional_ssid", &self.conditional_ssid)
+            .field("gated_section", &self.gated_section)
+            .field("gated_radio", &self.gated_radio)
+            .field("mgmt_ssid", &self.mgmt_ssid)
+            .field("mgmt_section", &self.mgmt_section)
+            .field("mgmt_radio", &self.mgmt_radio)
+            .field("mgmt_network", &self.mgmt_network)
+            .field("mgmt_encryption", &self.mgmt_encryption)
+            .field("mgmt_key_source", &self.mgmt_key_source)
+            .field("mgmt_key_file", &self.mgmt_key_file)
+            .field("mgmt_key", &"<redacted>")
+            .field("uplink_ssid", &self.uplink_ssid)
+            .field("uplink_section", &self.uplink_section)
+            .field("boot_safe", &self.boot_safe)
+            .field("log_tag", &self.log_tag)
+            .field("state_dir", &self.state_dir)
+            .finish()
+    }
+}
+
+impl SsidGateProfile {
+    /// Parameter bounds mirrored from the 1.x validators in
+    /// `scripts/use_cases/mt3000_ssid_gate.py`.
+    pub fn validate(&self) -> Result<(), Unsupported> {
+        let bad = |what: &str| Unsupported::InvalidParams(format!("mt3000-ssid-gate: {what}"));
+        for value in [
+            &self.uplinks,
+            &self.probe_hosts,
+            &self.probe_url,
+            &self.conditional_ssid,
+            &self.gated_section,
+            &self.gated_radio,
+            &self.mgmt_ssid,
+            &self.mgmt_section,
+            &self.mgmt_radio,
+            &self.mgmt_network,
+            &self.mgmt_encryption,
+            &self.mgmt_key_source,
+            &self.mgmt_key_file,
+            &self.mgmt_key,
+            &self.uplink_ssid,
+            &self.uplink_section,
+            &self.log_tag,
+            &self.state_dir,
+        ] {
+            if value.contains("@@") || value.contains('\n') || value.contains('\r') {
+                return Err(bad(
+                    "control characters and @@ placeholders are not allowed",
+                ));
+            }
+        }
+        if self.interval < 2 || self.interval > 300 {
+            return Err(bad("interval must be 2-300"));
+        }
+        if self.ok_need == 0 || self.ok_need > 20 {
+            return Err(bad("ok_need must be 1-20"));
+        }
+        if self.fail_need == 0 || self.fail_need > 20 {
+            return Err(bad("fail_need must be 1-20"));
+        }
+        if self.down_metric_offset == 0 || self.down_metric_offset > 9000 {
+            return Err(bad("down_metric_offset must be 1-9000"));
+        }
+        if self.heartbeat_cycles > 1000 {
+            return Err(bad("heartbeat_cycles must be 0-1000"));
+        }
+        if self.probe_timeout == 0 || self.probe_timeout > 30 {
+            return Err(bad("probe_timeout must be 1-30"));
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for item in self.uplinks.split_whitespace() {
+            let (name, metric) = item
+                .split_once(':')
+                .ok_or_else(|| bad("uplinks must be name:metric"))?;
+            let name_ok = !name.is_empty()
+                && name.len() <= 32
+                && name.as_bytes()[0].is_ascii_alphabetic()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            let metric_ok = !metric.is_empty()
+                && metric.len() <= 4
+                && !metric.starts_with('0')
+                && metric.bytes().all(|b| b.is_ascii_digit());
+            if !name_ok || !metric_ok {
+                return Err(bad("invalid uplink item; expected name:metric"));
+            }
+            if names.contains(&name) {
+                return Err(bad("duplicate uplink name"));
+            }
+            names.push(name);
+        }
+        if names.is_empty() {
+            return Err(bad("uplinks must not be empty"));
+        }
+        let hosts = self.probe_hosts.split_whitespace().collect::<Vec<_>>();
+        if hosts.is_empty() || !hosts.iter().all(|h| is_ipv4(h)) {
+            return Err(bad("probe_hosts must be IPv4 addresses"));
+        }
+        let scheme_len = if self.probe_url.starts_with("https://") {
+            8
+        } else if self.probe_url.starts_with("http://") {
+            7
+        } else {
+            return Err(bad("probe_url must be an http(s) URL"));
+        };
+        if self.probe_url.len() <= scheme_len
+            || self.probe_url.len() > scheme_len + 512
+            || !self
+                .probe_url
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._~:/?#@!&()*+,;=%-".contains(&b))
+        {
+            return Err(bad("probe_url must be an http(s) URL"));
+        }
+        for (what, value) in [
+            ("conditional_ssid", &self.conditional_ssid),
+            ("mgmt_ssid", &self.mgmt_ssid),
+            ("uplink_ssid", &self.uplink_ssid),
+        ] {
+            if !is_ssid(value) {
+                return Err(bad(&format!("{what} must be 1-32 ASCII SSID characters")));
+            }
+        }
+        for (what, value) in [
+            ("gated_section", &self.gated_section),
+            ("gated_radio", &self.gated_radio),
+            ("mgmt_section", &self.mgmt_section),
+            ("mgmt_radio", &self.mgmt_radio),
+            ("mgmt_network", &self.mgmt_network),
+            ("uplink_section", &self.uplink_section),
+            ("log_tag", &self.log_tag),
+        ] {
+            if !is_section(value) {
+                return Err(bad(&format!("{what} must be 1-32 [A-Za-z0-9_-]")));
+            }
+        }
+        let sources = self.mgmt_key_source.split_whitespace().collect::<Vec<_>>();
+        if sources.is_empty() || !sources.iter().all(|s| is_section(s)) {
+            return Err(bad("mgmt_key_source must name existing wireless sections"));
+        }
+        if !self.mgmt_key_file.is_empty() && !is_abs_path(&self.mgmt_key_file) {
+            return Err(bad("mgmt_key_file must be an absolute path"));
+        }
+        if !is_abs_path(&self.state_dir) {
+            return Err(bad("state_dir must be an absolute path"));
+        }
+        if !self.mgmt_key.is_empty()
+            && (self.mgmt_key.len() < 8
+                || self.mgmt_key.len() > 63
+                || !self
+                    .mgmt_key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._!@#$%^&*()+=,;:/?~ -".contains(&b)))
+        {
+            return Err(bad("mgmt_key must be 8-63 printable ASCII"));
+        }
+        if !matches!(self.mgmt_encryption.as_str(), "psk2" | "psk3" | "sae") {
+            return Err(bad("mgmt_encryption must be psk2, psk3, or sae"));
+        }
+        if self.mgmt_section == self.gated_section {
+            return Err(bad(
+                "mgmt_section and gated_section must differ: the management SSID must not be hidden",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn is_ssid(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b' ' | b'-'))
+}
+
+fn is_section(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_abs_path(value: &str) -> bool {
+    value.starts_with('/')
+        && value.len() >= 2
+        && value.len() <= 257
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
 }
 
 /// Multi-WAN failover / load balancing — port of the tested 1.x

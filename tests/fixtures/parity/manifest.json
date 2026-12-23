@@ -157,6 +157,14 @@
       "use_case": "rescue-watchdog",
       "expect": "EQUAL"
     },
+    "mt3000_ssid_gate_default": {
+      "use_case": "mt3000-ssid-gate",
+      "expect": "EQUAL"
+    },
+    "mt3000_ssid_gate_custom": {
+      "use_case": "mt3000-ssid-gate",
+      "expect": "EQUAL"
+    },
     "tether_default": {
       "use_case": "tether",
       "expect": "EQUAL"

@@ -2,18 +2,16 @@
 
 Runs the exact inner loop shipped in use_cases/usb_tether.py against a
 fully stubbed environment — adb, ip, logger and sleep are fakes on PATH
-— so the whole method-ordered retry cycle (svc -> UI automation ->
-backoff) executes in milliseconds without a phone, a router, or real
-delays. The loop body is extracted verbatim from the generated hotplug
-script; only the installer preamble and the backgrounding `( ... ) &`
-wrapper are dropped (they write to /etc and detach — neither belongs in
-a test).
+— so the UI-automation retry cycle executes in milliseconds without a
+phone, a router, or real delays. The loop body and the awk UI parser are
+extracted verbatim from the generated hotplug script; only the installer
+preamble, the backgrounding `( ... ) &` wrapper, and the parser file path
+(for the test's temp dir) are substituted.
 """
 import os
 import stat
 import subprocess
 import tempfile
-import time
 from pathlib import Path
 
 from use_cases.usb_tether import _adb_hotplug_script
@@ -22,46 +20,51 @@ FIXTURES = Path(__file__).parent / "fixtures"
 
 ADB_STUB = r"""#!/bin/sh
 echo "adb: $*" >> "$FAKE_ADB_DIR/calls.log"
-# Fake adb driven by $FAKE_ADB_DIR state files:
-#   mode        "legacy" (svc enables tethering) | "ui" (only the tap does) | "dead"
-#   ui.xml      the dump served for `uiautomator dump` / `cat`
-#   taps.log    every `input tap X Y` (appended)
 STATE="$FAKE_ADB_DIR"
 MODE=$(cat "$STATE/mode" 2>/dev/null || echo ui)
 
-if [ "$1" = "get-state" ]; then
-    [ "$MODE" = "dead" ] && exit 1
-    echo device
-    exit 0
-fi
-
-if [ "$1" = "shell" ]; then
-    CMD="$2 $3"
-    case "$CMD" in
-        svc*)
-            # Acknowledge like a real phone; on Android 14+ it is a no-op.
-            if [ "$MODE" = "legacy" ]; then
-                echo enabled > "$STATE/tethered"
-            fi
-            echo "setCurrentFunctions opId:1"
+if [ "$1" = "devices" ]; then
+    case "$MODE" in
+        dead) exit 1 ;;
+        unauthorized)
+            printf 'List of devices attached\nFAKESERIAL0001\tunauthorized\n'
+            exit 0
             ;;
-        uiautomator*)
-            echo "UI hierarchy dumped to: /sdcard/ui.xml"
-            ;;
-        cat\ *)
-            cat "$STATE/ui.xml"
-            ;;
-        am\ *|*keyevent*)
-            ;;
-        "input tap"*)
-            echo "$4 $5" >> "$STATE/taps.log"
-            # The toggle lives at the coordinates the pipeline computes.
-            if [ "$4 $5" = "1005 678" ]; then
-                echo enabled > "$STATE/tethered"
-            fi
+        *)
+            printf '* daemon not running; starting now at tcp:5037\n'
+            printf '* daemon started successfully\n'
+            printf 'List of devices attached\nFAKESERIAL0001\tdevice\n'
+            exit 0
             ;;
     esac
-    exit 0
+fi
+
+if [ "$1" = "-d" ] && [ "$2" = "shell" ]; then
+    shift 2
+    case "$1" in
+        rm) exit 0 ;;
+        am) exit 0 ;;
+        input)
+            if [ "$2" = "tap" ]; then
+                echo "$3 $4" >> "$STATE/taps.log"
+                if [ "$MODE" = "ui" ]; then
+                    echo enabled > "$STATE/tethered"
+                fi
+            fi
+            exit 0
+            ;;
+        uiautomator)
+            echo "UI hierarchy dumped to: /sdcard/mt3000_ui.xml"
+            exit 0
+            ;;
+        cat)
+            cat "$STATE/ui.xml"
+            if [ "$MODE" = "checked" ]; then
+                echo enabled > "$STATE/tethered"
+            fi
+            exit 0
+            ;;
+    esac
 fi
 exit 0
 """
@@ -91,7 +94,15 @@ def _write_stub(dirpath: Path, name: str, content: str) -> None:
     p.chmod(p.stat().st_mode | stat.S_IEXEC)
 
 
-def _hotplug_loop_body() -> str:
+def _shipped_awk() -> str:
+    src = _adb_hotplug_script()
+    opener = "cat > /usr/lib/usb-tether-ui.awk << 'UI_AWK_EOF'\n"
+    start = src.index(opener) + len(opener)
+    end = src.index("\nUI_AWK_EOF", start)
+    return src[start:end] + "\n"
+
+
+def _hotplug_loop_body(awk_path: Path) -> str:
     src = _adb_hotplug_script()
     inner = src.split("<< 'HOTPLUG_EOF'\n", 1)[1].split("\nHOTPLUG_EOF", 1)[0]
     lines = inner.splitlines()
@@ -99,8 +110,11 @@ def _hotplug_loop_body() -> str:
     end = next(i for i, ln in enumerate(lines) if ln.strip() == ") &")
     # Drop the `(` / `) &` wrapper: run the body in the foreground.
     body = "\n".join(lines[start + 1 : end])
-    assert "svc usb setFunctions" in body
-    assert "uiautomator dump" in body
+    # Point the loop at the shipped parser extracted into this test's temp dir.
+    assert body.count("UI_AWK=/usr/lib/usb-tether-ui.awk") == 1
+    body = body.replace(
+        "UI_AWK=/usr/lib/usb-tether-ui.awk", f"UI_AWK={awk_path}"
+    )
     return body + "\n"
 
 
@@ -115,11 +129,19 @@ def _run_hotplug(mode: str, timeout_s: float = 10.0) -> dict:
     _write_stub(stubs, "logger", LOGGER_STUB)
     _write_stub(stubs, "sleep", SLEEP_STUB)
     (state / "mode").write_text(mode)
-    (state / "ui.xml").write_text(
-        (FIXTURES / "ui_dump_tether_settings.xml").read_text()
-    )
+    ui = (FIXTURES / "ui_dump_tether_settings.xml").read_text()
+    if mode == "norow":
+        ui = ui.replace('text="USB tethering"', 'text="USB charging"')
+    elif mode == "checked":
+        ui = ui.replace(
+            'checked="false" bounds="[940,678][1020,726]"',
+            'checked="true" bounds="[940,678][1020,726]"',
+        )
+    (state / "ui.xml").write_text(ui)
+    awk_file = tmp / "usb-tether-ui.awk"
+    awk_file.write_text(_shipped_awk())
     loop = tmp / "loop.sh"
-    loop.write_text(_hotplug_loop_body())
+    loop.write_text(_hotplug_loop_body(awk_file))
 
     env = dict(os.environ)
     env["PATH"] = f"{stubs}:{env['PATH']}"
@@ -147,59 +169,78 @@ def _run_hotplug(mode: str, timeout_s: float = 10.0) -> dict:
 
 class TestHotplugLoop:
     def test_android15_ui_toggle_path(self):
-        # svc is a no-op (Android 14+); the UI-automation tap enables usb0.
+        # Unchecked switch -> parser returns the real switch center (980 702);
+        # the tap enables usb0.
         r = _run_hotplug("ui")
         assert r["rc"] == 0, r["stderr"]
         assert r["tethered"] == "enabled"
-        assert r["taps"] == "1005 678", r["taps"]
+        assert r["taps"] == "980 702", r["taps"]
         assert "ADB UI toggle enabled tethering (attempt 1)" in r["log"]
         assert "gave up" not in r["log"]
+        assert "svc usb setFunctions" not in r["calls"]
+        assert "adb: -d shell uiautomator dump /sdcard/mt3000_ui.xml" in r["calls"]
 
-    def test_legacy_android_svc_path(self):
-        # svc works (Android <= 12): no tap, no UI automation needed.
-        r = _run_hotplug("legacy")
+    def test_checked_switch_is_not_tapped(self):
+        # Switch already checked=true -> ALREADY, no tap; usb0 comes up and
+        # the loop exits cleanly.
+        r = _run_hotplug("checked")
         assert r["rc"] == 0, r["stderr"]
         assert r["tethered"] == "enabled"
         assert r["taps"] == ""
-        assert "ADB svc enabled tethering (attempt 1)" in r["log"]
-        assert "ADB UI toggle" not in r["log"]
+        assert "USB tethering already enabled (attempt 1)" in r["log"]
+        assert "gave up" not in r["log"]
 
-    def test_gives_up_after_seven_attempts_when_device_dead(self):
-        r = _run_hotplug("dead")
+    def test_missing_row_never_taps_and_gives_up(self):
+        r = _run_hotplug("norow")
         assert r["rc"] == 0, r["stderr"]
         assert r["tethered"] == ""
         assert r["taps"] == ""
         assert "gave up after 7 attempts" in r["log"]
-        # Retry ordering proven from the recorded stub-call sequence,
-        # not just the final log line: exactly 7 state probes, a backoff
-        # sleep between every consecutive pair, nothing after give-up.
+        assert "UI parse failed" in r["log"]
         calls = [l for l in r["calls"].splitlines() if l]
-        probes = [i for i, c in enumerate(calls) if c == "adb: get-state"]
-        assert len(probes) == 7, f"expected 7 probes, calls: {calls}"
-        # Leading settle/backoff sleeps before the first probe are fine;
-        # between consecutive probes ONLY sleeps may appear.
-        for i in range(len(probes) - 1):
-            a, b = probes[i], probes[i + 1]
-            gap = calls[a + 1 : b]
-            assert gap and all(c.startswith("sleep:") for c in gap), (
-                f"non-sleep activity between probes {a} and {b}: {calls}"
-            )
-        assert not [c for c in calls[probes[-1] + 1 :] if c.startswith("adb:")], (
-            f"adb called after the final probe: {calls}"
-        )
+        assert not [c for c in calls if "input tap" in c], calls
+        assert len([c for c in calls if "uiautomator dump" in c]) == 7, calls
+
+    def test_dead_or_unauthorized_adb_never_taps_and_gives_up(self):
+        for mode in ("dead", "unauthorized"):
+            r = _run_hotplug(mode)
+            assert r["rc"] == 0, (mode, r["stderr"])
+            assert r["taps"] == "", mode
+            assert "gave up after 7 attempts" in r["log"], mode
+            calls = [l for l in r["calls"].splitlines() if l]
+            probes = [i for i, c in enumerate(calls) if c == "adb: devices"]
+            assert len(probes) == 7, (mode, calls)
+            assert not [c for c in calls if "shell" in c], (mode, calls)
+            # Between consecutive probes only sleeps may appear.
+            for i in range(len(probes) - 1):
+                gap = calls[probes[i] + 1 : probes[i + 1]]
+                assert gap and all(c.startswith("sleep:") for c in gap), (
+                    mode, i, calls
+                )
 
     def test_extraction_is_the_complete_shipped_pipeline(self):
         # Lockstep on the COMPLETE structure (not fragments): the body
-        # under test must carry every stage of the production loop —
-        # attempt counter, both enable paths, the interface check, and
-        # the give-up message — or structural drift fails loudly.
-        body = _hotplug_loop_body()
+        # under test must carry every stage of the production loop.
+        tmp = Path(tempfile.mkdtemp(prefix="adb-struct-"))
+        body = _hotplug_loop_body(tmp / "parser.awk")
         for marker in [
             "attempt=$((attempt + 1))",
-            "svc usb setFunctions",
+            "adb devices",
+            "open_tether_settings",
             "uiautomator dump",
-            "input tap",
+            'awk -f "$UI_AWK"',
+            "input tap \"$TAP_X\" \"$TAP_Y\"",
             "ip addr show usb0",
             'gave up after $attempt attempts',
         ]:
             assert marker in body, f"shipped pipeline lost {marker!r}"
+        assert "svc usb setFunctions" not in body
+        assert "+ 28" not in body and "+ 65" not in body
+
+    def test_full_script_is_locked_and_installs_the_parser(self):
+        src = _adb_hotplug_script()
+        assert "exec 9>/tmp/usb-tether-adb.lock" in src
+        assert "flock -n 9 || exit 0" in src
+        assert "cat > /usr/lib/usb-tether-ui.awk << 'UI_AWK_EOF'" in src
+        assert "cat > /etc/hotplug.d/usb/99-usb-tether-adb << 'HOTPLUG_EOF'" in src
+        assert "svc usb setFunctions" not in src

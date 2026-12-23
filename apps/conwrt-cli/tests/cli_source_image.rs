@@ -200,16 +200,16 @@ fn unpinned_model_follows_the_repo_default_without_a_warning() {
 
 #[test]
 fn deprecated_model_pin_downloads_with_a_warning_on_stderr() {
-    // glinet-mt3000 pins `openwrt.release` 24.10.2 — the pin that keeps an
+    // glinet-gl-ar150 pins `openwrt.release` 24.10.2 — the pin that keeps an
     // un-requalified species from flipping with the default
     // (docs/DEPRECATION-24.10.md). No --release is passed: the pin decides,
     // the image still downloads, and the warning is on stderr.
     let server = MockServer::start();
-    let (_sums, _image) = mock_downloads(&server, "glinet-mt3000", "24.10.2");
+    let (_sums, _image) = mock_downloads(&server, "glinet-gl-ar150", "24.10.2");
     let root = tempfile::tempdir().expect("images root");
     let out = run(
         &server,
-        "glinet-mt3000",
+        "glinet-gl-ar150",
         &[root.path().to_str().expect("path")],
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -220,7 +220,7 @@ fn deprecated_model_pin_downloads_with_a_warning_on_stderr() {
     );
     assert!(
         root.path()
-            .join(expected_filename("glinet-mt3000", "24.10.2"))
+            .join(expected_filename("glinet-gl-ar150", "24.10.2"))
             .exists()
     );
     assert!(
