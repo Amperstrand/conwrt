@@ -189,7 +189,7 @@ Everything above, as commands.
 | `make esim-dp-reach DP=x` | Prove the SM-DP+ answers from your host | free |
 | `make esim-bogus-proof HOST=x` | Full pre-download protocol with a fake code; expects "Refused" | free |
 | `make esim-relay HOST=x ARGS='…'` | Run lpac on the router through the host relay | depends on ARGS |
-| `make esim-preflight HOST=x` | Free reachability + transport preflight | free |
+| `make esim-preflight HOST=x` | The full download verdict (host-side; re-powers the card unless `COLLECT_COLD_RESET=0`) | free |
 | `make esim-tests` | The hardware-free test suites | free |
 | `make ecm-check` | Prove the ECM playbook parses | free |
 | `make ecm-wan HOST=x` | Configure the ECM WAN, assert traffic | free |

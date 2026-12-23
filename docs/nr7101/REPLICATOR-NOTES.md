@@ -102,12 +102,15 @@ real code would be wasted.
 
 ## 3. The gates, and how to tell a real pass from a meaningless one
 
-`scripts/esim-preflight.py` runs the gate set. The traps below each produced a
-*false* verdict for me on this image, in both directions.
+The gate set runs behind the kept gates script's `preflight` subcommand (the
+one pre-flight surface, conwrt#1355 — the stand-alone `scripts/esim-preflight.py`
+this page used to name never merged; the fold landed its successor here). The
+traps below each produced a *false* verdict for me on this image, in both
+directions.
 
 ```sh
-python3 scripts/esim-preflight.py --host <unit> --lpac-root /usr/lib/lpac \
-  --dp <smdp-host> --gates tools/nadanada/nr7101-esim-gates.sh \
+sh tools/nadanada/nr7101-esim-gates.sh preflight --host <unit> \
+  --lpac-root /usr/lib/lpac --dp <smdp-host> \
   --relay-path "$PWD/tools/nadanada/esim-http-relay/relay.py" \
   --collect-cold-reset
 ```
