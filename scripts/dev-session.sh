@@ -10,7 +10,7 @@
 #   scripts/dev-session.sh start <name> [base-ref]   # default base: origin/master;
 #                                                     # writes worktree-local
 #                                                     # .cargo/config.toml
-#   scripts/dev-session.sh start <name> --issue <n> [base-ref]
+#   scripts/dev-session.sh start <name> [base-ref] [--issue <n>]
 #                                                     # record the issue this lane
 #                                                     # is on in its ledger row, so
 #                                                     # `claims` can answer "is
@@ -18,9 +18,11 @@
 #                                                     # warns when another live row
 #                                                     # already names the issue
 #   scripts/dev-session.sh claims <n>                # list the live lanes and the
-#                                                     # open PRs that claim issue
+#                                                     # open PRs that name issue
 #                                                     # <n> — the pre-flight check
-#                                                     # before starting work on it
+#                                                     # before starting work on it;
+#                                                     # "unclaimed" only when both
+#                                                     # could be read, and were empty
 #   scripts/dev-session.sh stop <name>                # reap target/, remove worktree,
 #                                                     # drop merged branch, prune,
 #                                                     # delete merged [gone]-remote
@@ -83,13 +85,45 @@ ledger_lock() { echo "$(dirname "$LEDGER")/.sessions.lock"; }
 
 # All ledger rewrites run under an flock so a concurrent `start` append
 # can never be lost to a filter-rewrite (lost-update race, review finding).
-ledger_add() { # name worktree ports
+ledger_add() { # name worktree ports [issue]
+    # Appends the row under the lock. For a claim (--issue) the question of
+    # who else holds it is asked under the same lock: asked outside it, two
+    # lanes starting together were each told the other was not there (#1346).
+    # What was found is left in other_claims (rows: claim_lines reads them)
+    # and other_claims_note.
     mkdir -p "$(dirname "$LEDGER")"
-    (
+    local issue="" rc=0
+    other_claims="" other_claims_note=""
+    [ -n "${4:-}" ] && issue=",\"issue\":\"$4\""
+    {
       flock 9
-      printf '{"session":"%s","worktree":"%s","ports":"%s","started":"%s"}\n' \
-          "$1" "$2" "${3:-}" "$(date -u +%FT%TZ)" >> "$LEDGER"
-    ) 9>"$(ledger_lock)"
+      # A last line without its newline — a power loss, a zero-filled tail —
+      # would take the new row glued onto it, where no tool reads a row.
+      if [ -s "$LEDGER" ] && [ "$(tail -c 1 "$LEDGER" | od -An -tx1 | tr -d ' \n')" != "0a" ]; then
+        printf '\n' >> "$LEDGER"
+      fi
+      # This lane's row from an earlier start, whose worktree went without a
+      # stop: replaced, not doubled. Doubled, the lane could no longer be
+      # noted or stopped (two rows, one expected). That is by the path, and
+      # by the name for a row made by hand at another path (#999): a lane
+      # made under this name at a path that is still there stops `start`
+      # before this, at git.
+      if [ -e "$LEDGER" ]; then
+        python3 "$HERE/dev_session_ledger.py" dropgone "$LEDGER" "$1" >/dev/null 2>&1 || true
+        python3 "$HERE/dev_session_ledger.py" drop "$LEDGER" worktree "$2" >/dev/null 2>&1 || true
+      fi
+      if [ -n "${4:-}" ]; then
+        other_claims="$(python3 "$HERE/dev_session_ledger.py" find "$LEDGER" issue "$4")" || rc=$?
+        case "$rc" in
+          0) ;;
+          3) other_claims="" ;;
+          4) other_claims_note="some lines of the ledger are not rows: another lane's claim in them would not be seen" ;;
+          *) other_claims="" other_claims_note="the ledger could not be read: whether another lane holds the issue is not known" ;;
+        esac
+      fi
+      printf '{"session":"%s","worktree":"%s","ports":"%s","started":"%s"%s}\n' \
+          "$1" "$2" "${3:-}" "$(date -u +%FT%TZ)" "$issue" >> "$LEDGER"
+    } 9>"$(ledger_lock)"
     echo "ledger: $LEDGER"
 }
 
@@ -99,7 +133,7 @@ ledger_add() { # name worktree ports
 # was never dropped, and the next lane read a session that no longer existed.
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ledger_rewrite() { # arguments for dev_session_ledger.py
-    [ -f "$LEDGER" ] || [ "$1" = note ] || return 0 # no ledger: nothing to drop
+    [ -e "$LEDGER" ] || [ "$1" = note ] || return 0 # no ledger: nothing to drop
     mkdir -p "$(dirname "$LEDGER")"
     (
       flock 9
@@ -225,23 +259,171 @@ lane_data_files() { # worktree
     done
 }
 
+# A lane name is a branch, a directory and a ledger row: a letter or a digit
+# first, then letters, digits, '.', '_' and '-'. Anything else broke the row
+# it was written into, and with it note, stop and claims.
+lane_name_ok() { # name
+    local LC_ALL=C
+    case "$1" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+    return 0
+}
+
+# An issue number as the ledger stores it: digits, with or without a leading
+# #, one to ten of them, and not zero. Anything else is a usage error, and
+# nothing was written. The C locale is the range [0-9]: in a UTF-8 one, bash's
+# case lets a fullwidth digit through the not-a-digit branch.
+issue_number() { # text
+    local LC_ALL=C n="${1#\#}"
+    case "$n" in
+      ''|*[!0-9]*|??????????*) echo "ERROR: an issue number is digits (a leading # is fine), not '$1'" >&2; return 2 ;;
+    esac
+    n="$((10#$n))"
+    [ "$n" -ge 1 ] || { echo "ERROR: there is no issue 0" >&2; return 2; }
+    echo "$n"
+}
+
+# The rows of the lanes that claim an issue, one JSON object per line, in
+# claim_rows_out (#1346). Status 0 says the ledger was read — with rows or
+# without; 1 that it could not be, which is not the same thing. Lines that are
+# not rows are said in claim_rows_note: a claim in them would not be seen.
+# A read takes no lock: a lock that cannot be taken is no reason to call a
+# readable ledger unreadable.
+claim_rows() { # issue
+    local rc=0
+    claim_rows_out="" claim_rows_note=""
+    [ -e "$LEDGER" ] || return 0
+    claim_rows_out="$(python3 "$HERE/dev_session_ledger.py" find "$LEDGER" issue "$1")" || rc=$?
+    case "$rc" in
+      0|3) return 0 ;;
+      4) claim_rows_note="some lines of the ledger are not rows: a claim in them would not be seen"; return 0 ;;
+      *) echo "dev-session.sh: the ledger could not be read for issue $1" >&2; claim_rows_out=""; return 1 ;;
+    esac
+}
+
+# The claim rows on stdin, one lane per line, with where to find the lane.
+# The session named first is left out: a lane that resumes its own claim is
+# not warned about itself. A row is printed as one line whatever it holds.
+claim_lines() { # [session]; rows on stdin
+    python3 -c '
+import json, os, sys
+
+
+def one(text):
+    """One line of it: no control character, no override, no fold."""
+    return " ".join("".join(c if c.isprintable() else " " for c in str(text)).split())
+
+
+skip = sys.argv[1] if len(sys.argv) > 1 else None
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    row = json.loads(line)
+    session = row.get("session")
+    if skip is not None and session == skip:
+        continue
+    session = "?" if session is None else one(session)
+    wt = row.get("worktree")
+    wt = "?" if wt is None else one(wt)
+    gone = " [worktree gone: a stale claim?]" if wt != "?" and not os.path.isdir(wt) else ""
+    pr = row.get("pr")
+    pr = "" if pr is None else ", pr " + ("#" + str(pr) if str(pr).isdigit() else one(pr))
+    started = row.get("started")
+    started = "?" if started is None else one(started)
+    print("  lane {} (worktree {}, started {}{}){}".format(session, wt, started, pr, gone))
+' "$@"
+}
+
+# The open PRs that name an issue, from `gh pr list --json number,title,
+# headRefName,author,body` on stdin, one per line, with where each names it.
+# `#5`, `GH-5` and the `issues/5` path of this repository name it; a number
+# without the # is a count, a port, a version, and another repository's #5 is
+# another issue: none of them does. The lane's branch often carries the
+# number (claims-1346/feat): a weaker sign, said as such. Whatever a title,
+# a branch or an author login holds, one PR is one line of output. Status 4
+# says the list came back as long as the limit it was asked for, so there may
+# be more that were not looked at; 2 that what came back is not the list.
+pr_references() { # issue limit
+    python3 -c '
+import json, re, sys
+sys.stdout.reconfigure(errors="replace")
+n, limit = sys.argv[1], int(sys.argv[2])
+
+
+def one(text):
+    """One line of it: no control character, no override, no fold."""
+    return " ".join("".join(c if c.isprintable() else " " for c in text).split())
+
+
+after = r"(?![0-9A-Za-z_])"  # as GitHub links it: the number ends at a word
+names = re.compile("|".join([
+    r"(?<![0-9A-Za-z&#])#" + n + after,
+    r"(?:(?<![A-Za-z0-9_-])Amperstrand/conwrt|(?<![A-Za-z0-9_./-])conwrt)#" + n + after,
+    r"(?<![0-9A-Za-z])GH-" + n + after,
+    r"(?:(?<![A-Za-z0-9_-])Amperstrand/conwrt|(?<![A-Za-z0-9_./-])conwrt)/issues/" + n + after,
+    r"(?<![A-Za-z0-9_./-])issues/" + n + after]), re.I)
+branch = re.compile(r"(?<![0-9A-Za-z])" + n + r"(?![0-9A-Za-z])", re.I)
+try:
+    prs = json.load(sys.stdin)
+except ValueError:
+    sys.exit(2)
+if not isinstance(prs, list):
+    sys.exit(2)
+for pr in prs:
+    if not isinstance(pr, dict):
+        sys.exit(2)
+    where = []
+    for part in ("title", "body"):
+        text = pr.get(part)
+        if text is None:
+            continue
+        if not isinstance(text, str):
+            sys.exit(2)
+        if names.search(text):
+            where.append(part)
+    head = pr.get("headRefName")
+    if head is not None and not isinstance(head, str):
+        sys.exit(2)
+    number = pr.get("number")
+    if not isinstance(number, int) or isinstance(number, bool):
+        sys.exit(2)
+    if not where and head and branch.search(head):
+        where.append("branch")
+    if not where:
+        continue
+    author = pr.get("author")
+    login = author.get("login") if isinstance(author, dict) else None
+    who = one(login) if isinstance(login, str) and login else "?"
+    title = one(pr.get("title") or "")
+    print("  PR #{} {} [{}] ({}; in {})".format(number, title, one(head) if head else "?", who, " and ".join(where)))
+sys.exit(4 if len(prs) >= limit else 0)
+' "$@"
+}
+
 case "$cmd" in
   start)
-    name="${1:?usage: dev-session.sh start <name> [--issue <n>] [base-ref]}"
+    name="${1:?usage: dev-session.sh start <name> [base-ref] [--issue <n>]}"
     shift
-    issue=""
-    base="origin/master"
-    base_set=0
+    issue="" base="" base_set=0
     while [ $# -gt 0 ]; do
       case "$1" in
         --issue)
-          [ $# -ge 2 ] || { echo "ERROR: --issue needs an issue number" >&2; exit 2; }
+          [ -z "$issue" ] || { echo "ERROR: one --issue per lane; usage: dev-session.sh start <name> [base-ref] [--issue <n>]" >&2; exit 2; }
+          { [ $# -ge 2 ] && [ -n "${2:-}" ]; } || { echo "ERROR: --issue needs an issue number" >&2; exit 2; }
           issue="$2"; shift 2 ;;
+        -*) echo "ERROR: unknown option: $1 (usage: dev-session.sh start <name> [base-ref] [--issue <n>])" >&2; exit 2 ;;
         *)
-          [ "$base_set" = 1 ] && { echo "ERROR: one base-ref only (already have '$base', got '$1')" >&2; exit 2; }
+          [ "$base_set" = 0 ] || { echo "ERROR: one base-ref only (already have '$base', got '$1')" >&2; exit 2; }
           base="$1"; base_set=1; shift ;;
       esac
     done
+    base="${base:-origin/master}"
+    if ! lane_name_ok "$name"; then
+      echo "ERROR: a lane name starts with a letter or digit and goes on with letters, digits, '.', '_' and '-' — it is a branch, a directory and a ledger row: not '$name'" >&2
+      exit 2
+    fi
+    if [ -n "$issue" ]; then
+      issue="$(issue_number "$issue")" || exit $?
+    fi
     worktree="$(dirname "$REPO_ROOT")/conwrt-$name"
     [ -e "$worktree" ] && { echo "ERROR: $worktree already exists" >&2; exit 1; }
     # </dev/null on every call that can reach the network: from an agent shell
@@ -256,30 +438,26 @@ case "$cmd" in
     fi
     ensure_cargo_isolation "$worktree"
     mkdir -p "$(pid_dir "$name")"
-    ledger_add "$name" "$worktree" ""
+    ledger_add "$name" "$worktree" "" "$issue"
     # #1346: an issue carried no claim — the only trace that a lane was on it
     # was its PR, and only once the PR existed. `start --issue <n>` records
     # the claim in the lane's row so `claims <n>` can answer "is anyone on
-    # it?", and warns when another live row already names the same issue.
+    # it?". A lane that already holds it is said here, once this lane exists:
+    # a warning, never a refusal — which lane backs off is not the tool's to
+    # decide. The other lanes were read under the lock this row was written in.
     if [ -n "$issue" ]; then
-        ledger_rewrite note "$LEDGER" "$name" "issue=$issue" >/dev/null
-        dupes="$(python3 - "$LEDGER" "$issue" "$name" <<'PY'
-import json, sys
-path, issue, mine = sys.argv[1], sys.argv[2], sys.argv[3]
-try:
-    rows = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
-except OSError:
-    sys.exit(0)
-for row in rows:
-    if str(row.get("issue", "")) == issue and row.get("session") != mine:
-        print(row.get("session", "?"))
-PY
-)"
-        if [ -n "$dupes" ]; then
+        taken="$(printf '%s\n' "$other_claims" | claim_lines "$name")"
+        if [ -n "$taken" ]; then
             echo "WARNING: issue #$issue is also claimed by live lane(s):" >&2
-            printf '  %s\n' $dupes >&2
+            printf '%s\n' "$taken" >&2
             echo "  coordinate before starting work on it (AGENTS.md rule 4)." >&2
         fi
+        if [ -n "$other_claims_note" ]; then
+            echo "WARNING: $other_claims_note" >&2
+        fi
+        issue_note="issue:    #$issue — in the ledger row; scripts/dev-session.sh claims $issue says who else holds it"
+    else
+        issue_note="issue:    none claimed — work that answers an issue claims it: start <name> --issue <n>"
     fi
     if [ -n "${CONWRT_CREDENTIALS_FILE:-}" ]; then
         case "$CONWRT_CREDENTIALS_FILE" in
@@ -304,6 +482,7 @@ cargo:    worktree-local target/ (isolated from any host-global pin)
 pid dir:  $(pid_dir "$name")   — write PIDs here; kill ONLY these
 stash:    one stack for every worktree of this repository — do NOT git stash
           here; commit work in progress to the lane branch (AGENTS.md rule 6)
+$issue_note
 creds:    $creds_note
 next:
   cd $worktree
@@ -324,7 +503,7 @@ EOF
     case "$claimed_rc:$claimed" in
       0:?*) worktree="$claimed" ;;
       0:|3:) ;;
-      *) echo "ERROR: session '$name' not stopped: the ledger does not say where its lane is (one row expected)" >&2
+      *) echo "ERROR: session '$name' not stopped: the ledger does not say where its lane is (one row expected, and a ledger that can be read; see any line above)" >&2
          exit 1 ;;
     esac
     # Run from inside the lane it stops (the invocation AGENTS.md documents):
@@ -436,7 +615,7 @@ EOF
     echo "session '$name' stopped"
     ;;
   list)
-    [ -f "$LEDGER" ] && cat "$LEDGER" || echo "(no active sessions)"
+    if [ ! -e "$LEDGER" ]; then echo "(no active sessions)"; else cat "$LEDGER"; fi
     ;;
   note)
     # The one way to change a lane's row. A hand edit is how the rows left
@@ -444,67 +623,77 @@ EOF
     name="${1:?usage: dev-session.sh note <name> key=value [key=value ...]}"
     shift
     [ $# -gt 0 ] || { echo "usage: dev-session.sh note <name> key=value [key=value ...]" >&2; exit 2; }
-    ledger_rewrite note "$LEDGER" "$name" "$@"
+    args=()
+    for arg in "$@"; do
+      case "$arg" in
+        issue=?*) value="$(issue_number "${arg#issue=}")" || exit $?; arg="issue=$value" ;;
+      esac
+      args+=("$arg")
+    done
+    ledger_rewrite note "$LEDGER" "$name" "${args[@]}"
     ;;
   claims)
     # #1346: the pre-flight answer to "is anyone on this issue?". One command
     # reads both places a claim can live: the session ledger (rows written by
-    # `start --issue`, live until `stop` drops them) and the open PRs whose
-    # title or body references the issue.
-    issue="${1:?usage: dev-session.sh claims <issue-number>}"
-    shift
-    [ $# -eq 0 ] || { echo "usage: dev-session.sh claims <issue-number>" >&2; exit 2; }
-    found=0
-    if [ -f "$LEDGER" ]; then
-        lanes="$(python3 - "$LEDGER" "$issue" <<'PY'
-import json, sys
-path, issue = sys.argv[1], sys.argv[2]
-try:
-    rows = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
-except OSError:
-    sys.exit(0)
-for row in rows:
-    if str(row.get("issue", "")) == issue:
-        print(f"  lane {row.get('session', '?')} (worktree {row.get('worktree', '?')}, started {row.get('started', '?')})")
-PY
-)"
-        if [ -n "$lanes" ]; then
-            found=1
-            echo "issue #$issue is claimed by live lane(s):"
-            printf '%s\n' "$lanes"
+    # `start --issue`, live until `stop` drops them) and the open PRs that
+    # name the issue. Each half says what it found, what it did not find, or
+    # that it could not look: a lookup that failed is not an answer of none,
+    # and "unclaimed" is said only when both halves were read and were empty.
+    [ $# -eq 1 ] || { echo "usage: dev-session.sh claims <issue-number>" >&2; exit 2; }
+    issue="$(issue_number "$1")" || exit $?
+    lanes="" lanes_note="" pr_lines="" prs_note=""
+    if claim_rows "$issue"; then
+        lanes="$(printf '%s\n' "$claim_rows_out" | claim_lines)"
+        n_lanes="$(printf '%s\n' "$lanes" | grep -c '[^[:space:]]' || true)"
+        if [ -n "$claim_rows_note" ]; then
+            lanes_note="  (live lanes may be missing: $claim_rows_note)"
         fi
+    else
+        n_lanes=unknown
+        lanes_note="  (live lanes unknown: the ledger could not be read)"
     fi
-    prs=""
+    limit=200 pr_rc=0
     if command -v gh >/dev/null 2>&1; then
-        tmp="$(mktemp)"
-        if gh pr list --state open --limit 100 --json number,title,headRefName,body \
-            </dev/null >"$tmp" 2>/dev/null && [ -s "$tmp" ]; then
-            prs="$(python3 - "$tmp" "$issue" <<'PY'
-import json, re, sys
-path, issue = sys.argv[1], sys.argv[2]
-try:
-    prs = json.load(open(path, encoding="utf-8"))
-except (OSError, ValueError):
-    sys.exit(0)
-pat = re.compile(r"#%s(?![0-9])" % re.escape(issue))
-for pr in prs:
-    if pat.search(pr.get("title", "")) or pat.search(pr.get("body", "") or ""):
-        print(f"  PR #{pr.get('number', '?')} {pr.get('title', '')} [{pr.get('headRefName', '?')}]")
-PY
-)"
+        prs="$(gh pr list -R Amperstrand/conwrt --state open --limit $limit </dev/null \
+            --json number,title,headRefName,author,body 2>/dev/null)" || prs=""
+        if [ -n "$prs" ]; then
+            pr_lines="$(printf '%s' "$prs" | pr_references "$issue" "$limit")" || pr_rc=$?
+        else
+            pr_rc=1
         fi
-        rm -f "$tmp"
+    else
+        pr_rc=3
     fi
-    if [ -n "$prs" ]; then
-        found=1
+    case "$pr_rc" in
+      0|4)
+        n_prs="$(printf '%s\n' "$pr_lines" | grep -c '[^[:space:]]' || true)"
+        if [ "$pr_rc" = 4 ]; then
+            prs_note="  (open PRs may be missing: the list came back at the limit of $limit)"
+        fi ;;
+      3)
+        n_prs=unknown
+        echo "(gh unavailable: the open-PR half of the check was skipped)" >&2 ;;
+      *)
+        n_prs=unknown
+        prs_note="  (open PRs unknown: gh pr list did not answer — look by hand)" ;;
+    esac
+    if [ "$n_lanes" != unknown ] && [ "$n_lanes" != 0 ]; then
+        echo "issue #$issue is claimed by live lane(s):"
+        printf '%s\n' "$lanes"
+    fi
+    if [ -n "$lanes_note" ]; then
+        printf '%s\n' "$lanes_note"
+    fi
+    if [ "$n_prs" != unknown ] && [ "$n_prs" != 0 ]; then
         echo "issue #$issue is referenced by open PR(s):"
-        printf '%s\n' "$prs"
+        printf '%s\n' "$pr_lines"
     fi
-    if [ "$found" = 0 ]; then
+    if [ -n "$prs_note" ]; then
+        printf '%s\n' "$prs_note"
+    fi
+    if [ "$n_lanes" = 0 ] && [ "$n_prs" = 0 ] && [ -z "$lanes_note" ] && [ -z "$prs_note" ]; then
         echo "issue #$issue is unclaimed: no live ledger row, no open PR references it"
-    fi
-    if [ -z "$prs" ] && ! command -v gh >/dev/null 2>&1; then
-        echo "(gh unavailable: the open-PR half of the check was skipped)" >&2
+        echo "claim it: scripts/dev-session.sh start <name> --issue $issue"
     fi
     ;;
   sweep)

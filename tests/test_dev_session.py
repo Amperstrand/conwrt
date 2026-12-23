@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -559,14 +560,16 @@ def test_network_calls_never_read_the_callers_stdin(lab):
     )
     gh.chmod(0o755)
     assert _run_as_an_agent_shell_does(lab, "start", "s").returncode == 0
+    looked = _run_as_an_agent_shell_does(lab, "claims", "5")
+    assert looked.returncode == 0, looked.stdout + looked.stderr
     lab.commit(lab.lane("s"), "work")
     stopped = _run_as_an_agent_shell_does(lab, "stop", "s")
     assert stopped.returncode == 0, stopped.stdout + stopped.stderr
     swept = _run_as_an_agent_shell_does(lab, "sweep", "--apply")
     assert swept.returncode == 0, swept.stdout + swept.stderr
     seen = log.read_text().splitlines()
-    # start's fetch, stop's fetch --prune, sweep's fetch and its PR lookup
-    assert len(seen) >= 4 and any(line.startswith("gh:") for line in seen), seen
+    # start's fetch, stop's fetch --prune, sweep's fetch, its PR lookup and claims'
+    assert len(seen) >= 5 and sum(line.startswith("gh:") for line in seen) >= 2, seen
     assert all(line.rstrip("/").endswith("/dev/null") for line in seen), seen
 
 
@@ -929,7 +932,7 @@ def test_start_warns_when_another_live_lane_claims_the_issue(lab):
     r = lab.run("start", "b", "--issue", "1346")
     assert r.returncode == 0, r.stdout + r.stderr  # a warning, never a refusal
     assert "issue #1346 is also claimed" in r.stderr
-    assert "\n  a" in r.stderr, r.stderr
+    assert f"\n  lane a (worktree {lab.lane('a')}, started" in r.stderr, r.stderr
     # a stopped lane releases its claim: once a AND b are stopped, the next
     # lane on the same issue gets no warning
     lab.run("stop", "a")
@@ -980,3 +983,628 @@ def test_start_rejects_a_second_positional(lab):
     r = lab.run("start", "a", "origin/master", "another-base")
     assert r.returncode == 2, r.stdout + r.stderr
     assert "one base-ref only" in r.stderr
+
+
+# --- the same, read back whatever way the claim was written (#1353's review) ----
+#
+# #1353 landed the claim; this is what an adversarial pass on it found. Each test
+# is one way it answered "unclaimed" or crashed where the truth was other.
+
+
+def _gh_answers(lab: Lab, prs: list[dict] | str | None) -> None:
+    """A gh whose `pr list` answers with these PRs; a str is printed as it is;
+    None: it exits 1 and says nothing."""
+    gh = lab.root / "bin" / "gh"
+    if prs is None:
+        gh.write_text(f'#!/bin/sh\necho "gh $*" >> "{lab.root / "gh.log"}"\nexit 1\n')
+        return
+    out = lab.root / "pr-list.json"
+    out.write_text(prs if isinstance(prs, str) else json.dumps(prs))
+    gh.write_text(f'#!/bin/sh\necho "gh $*" >> "{lab.root / "gh.log"}"\ncat "{out}"\n')
+    gh.chmod(0o755)
+
+
+def _path_without_gh(lab: Lab) -> str:
+    """A PATH that has every program of the usual directories but gh, as one
+    directory of symlinks (a host with gh installed cannot have it removed)."""
+    farm = lab.root / "nogh"
+    farm.mkdir()
+    directories = ["usr/bin", "usr/local/bin", "bin", "sbin"]
+    for tool in ("git", "python3", "grep"):
+        found = shutil.which(tool)
+        assert found
+        directories.append(str(Path(found).parent).lstrip("/"))
+    seen: set[str] = set()
+    for directory in directories:
+        folder = (Path("/") / directory).resolve()  # /bin is /usr/bin on a merged host
+        if str(folder) in seen or not folder.is_dir():
+            continue
+        seen.add(str(folder))
+        for program in folder.iterdir():
+            if program.name != "gh" and not os.path.lexists(farm / program.name):
+                (farm / program.name).symlink_to(program)
+    return str(farm)
+
+
+def _rows_of(lab: Lab) -> list[dict]:
+    """Every row of the ledger, as it is: `Lab.sessions()` keys them by session,
+    and a row written by hand may have none."""
+    if not lab.ledger.exists():
+        return []
+    return [json.loads(line) for line in lab.ledger.read_text().splitlines() if line.strip()]
+
+
+def _hand_row(lab: Lab, text: str) -> None:
+    """A line in the ledger as a hand edit leaves it."""
+    lab.ledger.parent.mkdir(exist_ok=True)
+    with lab.ledger.open("a") as f:
+        f.write(text + "\n")
+
+
+def _lane_line(lab: Lab, session: str, extra: str = "") -> str:
+    return f"  lane {session} (worktree {lab.lane(session)}, started {lab.sessions()[session]['started']}{extra})"
+
+
+def test_an_issue_number_is_written_once_and_read_every_way(lab):
+    """`#5`, `05` and 5 are one issue. #1353 stored `--issue #5` as it came and
+    matched rows as strings: `claims 5` then said unclaimed for a claim that
+    existed."""
+    r = lab.run("start", "a", "--issue", "#007")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert lab.sessions()["a"]["issue"] == "7"
+    assert lab.ledger.read_text().splitlines()[0].startswith('{"session":"a",')  # compact, as every row starts
+    issue_line = next(line for line in r.stdout.splitlines() if line.startswith("issue:"))
+    assert "#7 — in the ledger row" in issue_line and "claims 7 says who else holds it" in issue_line
+    assert lab.run("note", "a", "issue=005").returncode == 0
+    assert lab.sessions()["a"]["issue"] == "5"  # a note writes the number as `start` does
+    lab.run("start", "b")
+    lab.run("note", "b", "issue=#5")
+    started = {session: lab.sessions()[session]["started"] for session in ("a", "b")}  # before the rows without one
+    for text in ('{"session": "number", "worktree": "/nowhere", "issue": 5}',
+                 '{"session": "padded", "worktree": "/nowhere", "issue": " 05 "}',
+                 '{"session": "hashed", "worktree": "/nowhere", "issue": "#5"}',
+                 '{"worktree": "/nowhere", "issue": "5"}',
+                 '{"session": "several", "worktree": "/nowhere", "issue": "5, 7"}',
+                 '{"session": "words", "worktree": "/nowhere", "issue": "five"}',
+                 '{"session": "flag", "worktree": "/nowhere", "issue": true}',
+                 '{"session": "listed", "worktree": "/nowhere", "issues": "5"}'):
+        _hand_row(lab, text)
+    for asked in ("5", "#5", "05", "0005"):
+        r = lab.run("claims", asked)
+        assert r.returncode == 0, (asked, r.stdout + r.stderr)
+        lines = r.stdout.splitlines()
+        assert lines[0] == "issue #5 is claimed by live lane(s):", asked
+        assert [line.split()[1] for line in lines if line.startswith("  lane ")] == [
+            "a", "b", "number", "padded", "hashed", "?"], asked
+        assert "unclaimed" not in r.stdout and "claim it:" not in r.stdout, asked
+    # the rows written by hand carry their mark; a row's pr field is free text (#988)
+    gone = " [worktree gone: a stale claim?]"
+    assert f"  lane number (worktree /nowhere, started ?){gone}" in lab.run("claims", "5").stdout
+    assert f"  lane ? (worktree /nowhere, started ?){gone}" in lab.run("claims", "5").stdout
+    lab.run("note", "a", "pr=https://github.com/Amperstrand/conwrt/pull/1399")
+    lab.run("note", "b", "pr=1140")
+    out = lab.run("claims", "5").stdout
+    assert f"  lane a (worktree {lab.lane('a')}, started {started['a']}, pr https://github.com/Amperstrand/conwrt/pull/1399)" in out
+    assert f"  lane b (worktree {lab.lane('b')}, started {started['b']}, pr #1140)" in out
+    # a note that is not an issue number changes nothing; an empty one takes the claim back
+    r = lab.run("note", "a", "issue=soon")
+    assert r.returncode == 2 and "an issue number is digits" in r.stderr
+    a_rows = ledger.find(lab.ledger, "session", "a")[0]
+    assert len(a_rows) == 1 and a_rows[0]["issue"] == "5"
+    assert lab.run("note", "a", "issue=").returncode == 0
+    assert "issue" not in ledger.find(lab.ledger, "session", "a")[0][0]
+
+
+def test_start_without_an_issue_says_how_to_claim_one(lab):
+    r = lab.run("start", "a")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "issue" not in lab.sessions()["a"]
+    issue_line = next(line for line in r.stdout.splitlines() if line.startswith("issue:"))
+    assert "none claimed" in issue_line and "start <name> --issue <n>" in issue_line
+
+
+def test_start_refuses_arguments_it_cannot_honour_and_claims_nothing(lab):
+    """A usage error leaves no worktree, no branch and no row: a half-made
+    claim would read as a lane on an issue that does not exist."""
+    cases = (("a", "--issue", "soon"), ("b", "--issue"), ("c", "--issue", ""), ("d", "--bogus"),
+             ("e", "--issue", "5", "--issue", "6"), ("f", "--issue", "0"), ("g", "--issue", "12345678901"),
+             ("--issue", "5"), ("h", "-x"), ("i", "origin/master", "master", "origin/master"))
+    for args in cases:
+        r = lab.run("start", *args)
+        assert r.returncode == 2, (args, r.stdout + r.stderr)
+        assert "ERROR" in r.stderr, (args, r.stderr)
+    assert lab.sessions() == {}
+    assert not any(lab.lane(name).exists() for name in "abcdefghi")
+    assert not list(lab.root.glob("conwrt-*"))
+    assert lab.branches() == ["master"]
+    assert "one --issue per lane" in lab.run("start", "j", "--issue", "5", "--issue", "6").stderr
+    assert "unknown option: --bogus" in lab.run("start", "k", "--bogus").stderr
+    assert "one base-ref only (already have 'origin/master', got 'master')" in lab.run("start", "l", "origin/master", "master").stderr
+    assert "a lane name starts with a letter or digit" in lab.run("start", "--issue", "5").stderr
+    assert "there is no issue 0" in lab.run("start", "m", "--issue", "0").stderr
+    assert "an issue number is digits" in lab.run("start", "n", "--issue", "5x").stderr
+
+
+def test_a_lane_name_that_would_break_its_row_is_refused(lab):
+    """The name goes into a branch, a directory and a JSON row. #1353's
+    `start q"uote` made the worktree, wrote a row no tool could read, and
+    left every later `claims` crashing on that line."""
+    for name in ('q"uote', "a b", "a/b", "a\\b", "a$b", "..", ".hidden", "a\tb", "lane´", "a;b"):
+        r = lab.run("start", name, "--issue", "5")
+        assert r.returncode == 2, (name, r.stdout + r.stderr)
+        assert "a lane name starts with a letter or digit" in r.stderr, name
+    assert not list(lab.root.glob("conwrt-*"))
+    assert lab.sessions() == {}
+    assert lab.branches() == ["master"]
+    # what the names there are look like
+    assert lab.run("start", "claims-1346.v2_fix", "--issue", "5").returncode == 0
+    assert lab.sessions()["claims-1346.v2_fix"]["issue"] == "5"
+
+
+def test_issue_number_range_is_the_c_locale_under_a_utf8_one(lab):
+    """In a UTF-8 locale bash's `[!0-9]` lets a fullwidth digit through the
+    not-a-digit branch, and the arithmetic that follows dies on it with a
+    message about an invalid number — for an argument that was never one. The
+    check runs in C. Whether the host's UTF-8 locale has that collation is the
+    host's; the tool must refuse either way."""
+    have = subprocess.run(["locale", "-a"], capture_output=True, text=True, check=False).stdout.split()
+    utf8 = next((name for name in ("en_US.UTF-8", "en_US.utf8", "de_DE.UTF-8", "C.UTF-8") if name in have), None)
+    if utf8 is None:
+        pytest.skip("no UTF-8 locale on this host to try")
+    for args in (("start", "a", "--issue", "５"), ("claims", "５"), ("start", "b", "--issue", "#５")):
+        r = lab.run(*args, extra_env={"LC_ALL": utf8, "LANG": utf8})
+        assert r.returncode == 2, (args, r.stdout + r.stderr)
+        assert "ERROR: an issue number is digits" in r.stderr, (args, r.stderr)
+        assert "invalid" not in r.stderr and "value too great" not in r.stderr, (args, r.stderr)
+    assert lab.sessions() == {} and not list(lab.root.glob("conwrt-*"))
+
+
+def test_claims_lists_the_lanes_on_an_issue_and_nobody_else(lab):
+    lab.run("start", "on-it", "--issue", "1346")
+    lab.run("start", "elsewhere", "--issue", "9")
+    lab.run("start", "silent")
+    r = lab.run("claims", "1346")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines() == [
+        "issue #1346 is claimed by live lane(s):",
+        _lane_line(lab, "on-it"),
+    ]
+    assert r.stderr == ""
+    # the lookup is the one gh call, and it names the repository
+    assert lab.gh_calls() == ["gh pr list -R Amperstrand/conwrt --state open --limit 200 --json number,title,headRefName,author,body"]
+    assert lab.run("claims", "#1346").stdout == r.stdout
+    # an issue nobody holds: said in one line, with how to take it — only
+    # while both halves could be read and were empty
+    r = lab.run("claims", "4242")
+    assert r.stdout.splitlines() == [
+        "issue #4242 is unclaimed: no live ledger row, no open PR references it",
+        "claim it: scripts/dev-session.sh start <name> --issue 4242",
+    ]
+
+
+def test_claims_lists_the_open_prs_that_name_the_issue(lab):
+    """The must-flag table of the PR half, one PR per row. The first rows name
+    the issue and are listed, with where they name it; the others only look as
+    if they did — a count, a neighbouring number, another repository's issue —
+    and are not."""
+    must_flag = [
+        ("Closes #1346.", "lane/feat", "x", "title"),
+        ("x", "lane/feat", "As https://github.com/Amperstrand/conwrt/issues/1346#issuecomment-1 says", "body"),
+        ("x", "lane/feat", "a back-port of conwrt#1346", "body"),
+        ("x", "lane/feat", "what Amperstrand/conwrt#1346 found", "body"),
+        ("x", "lane/feat", "see https://github.com/amperstrand/CONWRT/issues/1346", "body"),
+        ("GH-1346: the duplicate", "lane/feat", "", "title"),
+        ("Fix the #1346 duplicate", "lane/feat", "", "title"),
+        ("Fix\n#1346 thing", "lane/feat", "", "title"),
+        ("x", "claims-1346/feat", "", "branch"),
+        ("x", "fix-1346-duplicate/feat", "", "branch"),
+        ("Fix #1346", "lane/feat", None, "title"),  # gh gives null for an empty body
+        ("Fixes #1346 and its test", "lane/feat", "Closes #1346 too", "title and body"),
+    ]
+    must_stay_silent = [
+        ("x", "lane/feat", "1346 tests pass"),
+        ("x", "lane/feat", "fixes #13460 and leaves #13461 alone"),
+        ("x", "lane/feat", "port 1346 stays closed; cf. other-repo#1346"),
+        ("x", "lane/feat", "xconwrt#1346 is not a reference"),
+        ("x", "lane/feat", "as https://github.com/Amperstrand/conwrt-bench/issues/1346 shows"),
+        ("x", "lane/feat", "someone-else/conwrt/issues/1346"),
+        ("x", "lane/feat", "fork-owner/conwrt#1346"),
+        ("x", "v2/feat", ""),
+        ("x", "fix-13460-dup/feat", ""),
+        ("x", "lane/feat", "#1346th take; #1346a is not a reference either"),
+        ("x", "lane/feat", "shown as &#1346; in the HTML"),
+    ]
+    silent_for_another_issue = [
+        ("x", "claims-1346.v2_fix", "its second version"),  # and its 1346 is
+    ]
+    prs: list[dict] = []
+    expected: dict[int, str] = {}
+    number = 100
+    for title, branch, body, where in must_flag:
+        prs.append({"number": number, "title": title, "headRefName": branch, "author": {"login": "someone"}, "body": body})
+        expected[number] = f'  PR #{number} {" ".join(title.split())} [{branch}] (someone; in {where})'
+        number += 1
+    # no author object: gh omits the field for a deleted account
+    prs.append({"number": number, "title": "Fix #1346", "headRefName": "lane/feat", "author": None, "body": ""})
+    expected[number] = f"  PR #{number} Fix #1346 [lane/feat] (?; in title)"
+    number += 1
+    for title, branch, body in must_stay_silent:
+        prs.append({"number": number, "title": title, "headRefName": branch, "author": {"login": "someone"}, "body": body})
+        number += 1
+    _gh_answers(lab, prs)
+    lab.start("a")
+    r = lab.run("claims", "1346")
+    assert r.returncode == 0, r.stdout + r.stderr
+    lines = r.stdout.splitlines()
+    assert lines[0] == "issue #1346 is referenced by open PR(s):"
+    assert lines[1:] == [expected[n] for n in sorted(expected)]
+    assert "unclaimed" not in r.stdout and "claim it:" not in r.stdout
+    # nothing of it names another issue
+    assert lab.run("claims", "1347").stdout.splitlines()[0] == "issue #1347 is unclaimed: no live ledger row, no open PR references it"
+    # the number in a branch is the issue's only between separators: v2 is not 2
+    for title, branch, body in silent_for_another_issue:
+        prs.append({"number": number, "title": title, "headRefName": branch, "author": {"login": "someone"}, "body": body})
+        number += 1
+    _gh_answers(lab, prs)
+    r = lab.run("claims", "2")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines() == ["issue #2 is unclaimed: no live ledger row, no open PR references it",
+                                     "claim it: scripts/dev-session.sh start <name> --issue 2"]
+
+
+def test_a_record_holds_one_line_whatever_it_contains(lab):
+    """A title, a branch, an author login, a row field: control characters and
+    bidi overrides are dropped and the record stays one line — a title with a
+    newline in it printed as a lane line of its own (#1353)."""
+    prs = [
+        {"number": 1, "title": "Fix #5 \x1b[2K\x1b[1Aissue #5 is unclaimed", "headRefName": "a\x1b[2K\nb/feat", "body": "",
+         "author": {"login": "\u202eevil\x1b[2K"}},
+        {"number": 2, "title": "x", "headRefName": "lane/feat", "body": "\u202e#5 reversed",
+         "author": {"login": "\n  PR #9 forged [lane/feat] (x; in title)"}},
+    ]
+    _gh_answers(lab, prs)
+    r = lab.run("claims", "5")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines() == [
+        "issue #5 is referenced by open PR(s):",
+        "  PR #1 Fix #5 [2K [1Aissue #5 is unclaimed [a [2K b/feat] (evil [2K; in title)",
+        "  PR #2 x [lane/feat] (PR #9 forged [lane/feat] (x; in title); in body)",
+    ]
+    assert "\x1b" not in r.stdout and "\u202e" not in r.stdout
+    # and a row: the pr note is free text, a hand-made session anything
+    lab.run("start", "a")
+    lab.run("note", "a", "issue=5", "pr=\u202ehttps://evil\x1b[2K")
+    # the row's session holds a newline and the start of a lane line
+    _hand_row(lab, json.dumps({"session": "x\n  lane forged (worktree /evil, started ?)", "worktree": "/nowhere", "issue": "5"}))
+    out = lab.run("claims", "5").stdout.splitlines()
+    assert out[0] == "issue #5 is claimed by live lane(s):"
+    assert out[1] == f"  lane a (worktree {lab.lane('a')}, started {lab.sessions()['a']['started']}, pr https://evil [2K)"
+    assert out[2] == '  lane x lane forged (worktree /evil, started ?) (worktree /nowhere, started ?) [worktree gone: a stale claim?]'
+    # no line of it is the verdict: its words are inside the PR's own line
+    assert not any(line.startswith("issue #5 is unclaimed") for line in out), out
+    assert "\x1b" not in "\n".join(out) and "\u202e" not in "\n".join(out)
+
+
+def test_a_pr_whose_number_is_not_a_number_makes_the_list_unknown(lab):
+    # the list is well-formed JSON, as gh gives it: only the number is not a number
+    _gh_answers(lab, [{"number": "1\n  lane forged", "title": "#5", "headRefName": "a/feat", "body": ""},
+                      {"number": True, "title": "#5", "headRefName": "a/feat", "body": ""}])
+    lab.start("a")
+    r = lab.run("claims", "5")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines() == ["  (open PRs unknown: gh pr list did not answer — look by hand)"]
+
+
+def test_a_ledger_with_a_byte_order_mark_is_read(lab):
+    """A hand edit in an editor that leaves a BOM: the first row is still a row."""
+    lab.run("start", "a", "--issue", "5")
+    started = lab.sessions()["a"]["started"]
+    lab.ledger.write_bytes(b"\xef\xbb\xbf" + lab.ledger.read_bytes())
+    r = lab.run("claims", "5")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines()[:2] == ["issue #5 is claimed by live lane(s):",
+                                         f"  lane a (worktree {lab.lane('a')}, started {started})"]
+    assert lab.run("note", "a", "status=x").returncode == 0
+    assert "may be missing" not in r.stdout
+
+
+def test_list_does_not_call_an_unreadable_ledger_empty(lab):
+    r = lab.run("list")
+    assert (r.returncode, r.stdout) == (0, "(no active sessions)\n")
+    lab.run("start", "a")
+    assert json.loads(lab.run("list").stdout)["session"] == "a"
+    lab.ledger.unlink()
+    lab.ledger.mkdir()
+    r = lab.run("list")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert r.stdout == "" and "Is a directory" in r.stderr
+
+
+def test_claims_does_not_call_a_lookup_that_failed_an_empty_one(lab):
+    """gh that cannot answer, or answers something that is not the list it was
+    asked for, has not said that no PR exists. #1353 printed "unclaimed" for
+    all of these."""
+    lab.start("a")
+    for answer in (None, "not json", "", "{}", '"a string"', "[null]", '[{"number": 1, "title": "x", "body": 5}]',
+                   '[{"number": 1, "title": ["x"], "body": ""}]'):
+        _gh_answers(lab, answer)
+        r = lab.run("claims", "5")
+        assert r.returncode == 0, (answer, r.stdout + r.stderr)
+        assert r.stdout.splitlines() == ["  (open PRs unknown: gh pr list did not answer — look by hand)"], answer
+        assert "unclaimed" not in r.stdout and "claim it:" not in r.stdout, answer
+        assert "Traceback" not in r.stderr, (answer, r.stderr)
+    # with a lane on it, the lane is still listed and the PR half still unknown
+    lab.run("note", "a", "issue=5")
+    r = lab.run("claims", "5")
+    assert r.stdout.splitlines() == [
+        "issue #5 is claimed by live lane(s):",
+        _lane_line(lab, "a"),
+        "  (open PRs unknown: gh pr list did not answer — look by hand)",
+    ]
+    # an empty list is an answer: nothing open names it
+    _gh_answers(lab, [])
+    assert lab.run("claims", "5").stdout.splitlines()[:2] == ["issue #5 is claimed by live lane(s):", _lane_line(lab, "a")]
+
+
+def test_claims_without_gh_says_that_half_was_skipped(lab):
+    lab.start("a")
+    nogh = _path_without_gh(lab)
+    r = lab.run("claims", "5", extra_env={"PATH": nogh})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "unclaimed" not in r.stdout and "claim it:" not in r.stdout
+    assert r.stdout == ""
+    assert r.stderr.splitlines() == ["(gh unavailable: the open-PR half of the check was skipped)"]
+    assert lab.gh_calls() == []  # the fake gh is off that PATH too
+
+
+def test_claims_says_when_the_pr_list_was_cut_at_its_limit(lab):
+    """gh returns at most the limit asked for. A list that came back that long
+    has more behind it, and none of those were looked at."""
+    prs = [{"number": 1000 + i, "title": "t", "headRefName": f"lane-{i}/feat", "author": {"login": "x"}, "body": ""}
+           for i in range(200)]
+    prs[7]["body"] = "Closes #1346"
+    _gh_answers(lab, prs)
+    r = lab.run("claims", "1346")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines() == [
+        "issue #1346 is referenced by open PR(s):",
+        "  PR #1007 t [lane-7/feat] (x; in body)",
+        "  (open PRs may be missing: the list came back at the limit of 200)",
+    ]
+    # one short of the limit is the whole list
+    _gh_answers(lab, prs[:-1])
+    assert lab.run("claims", "1346").stdout.splitlines() == [
+        "issue #1346 is referenced by open PR(s):",
+        "  PR #1007 t [lane-7/feat] (x; in body)",
+    ]
+
+
+def test_claims_says_so_when_the_ledger_cannot_be_read(lab):
+    """A ledger that is not a file is not "no ledger": #1353 answered
+    "unclaimed" with every row in it unreadable."""
+    lab.run("start", "a", "--issue", "3")
+    lab.ledger.unlink()
+    lab.ledger.mkdir()  # where the rows should be, something no row can be read from
+    r = lab.run("claims", "3")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines() == ["  (live lanes unknown: the ledger could not be read)"]
+    assert "the ledger could not be read for issue 3" in r.stderr
+    assert "cannot read or write the ledger" in r.stderr
+
+
+def test_a_ledger_that_is_not_text_is_unknown_not_empty(lab):
+    """A ledger with a byte that is not UTF-8 in it is not read, and that is
+    said in one line: not a lane count, and not a traceback."""
+    lab.start("a")
+    lab.ledger.write_bytes(lab.ledger.read_bytes() + b'{"session": "b", "issue": "5"}\n\xff\x00\n')
+    r = lab.run("claims", "5")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines() == ["  (live lanes unknown: the ledger could not be read)"]
+    stderr_lines = r.stderr.splitlines()
+    assert len(stderr_lines) == 2, r.stderr
+    assert "cannot read or write the ledger" in stderr_lines[0] and "could not be read for issue 5" in stderr_lines[1]
+
+
+def test_claims_does_not_offer_an_issue_over_lines_it_could_not_read(lab):
+    """A ledger with lines that are not rows — a zero-filled tail, as a power
+    loss leaves — may hold a claim in them. #1353 crashed on the line and
+    so answered nothing; the rows that are read are listed, the rest is said,
+    and `claim it` is withheld."""
+    lab.run("start", "a", "--issue", "3")
+    started = lab.sessions()["a"]["started"]
+    lab.ledger.write_bytes(lab.ledger.read_bytes() + b"\x00\x00\x00\x00\n")
+    r = lab.run("claims", "3")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines() == [
+        "issue #3 is claimed by live lane(s):",
+        f"  lane a (worktree {lab.lane('a')}, started {started})",
+        "  (live lanes may be missing: some lines of the ledger are not rows: a claim in them would not be seen)",
+    ]
+    assert "1 line(s) of the ledger are not rows" in r.stderr
+    # a start is told the same before it adds its own claim
+    r = lab.run("start", "b", "--issue", "3")
+    assert r.returncode == 0, r.stdout + r.stderr
+    said = [line for line in r.stderr.splitlines() if line.startswith("WARNING")]
+    assert said == [
+        "WARNING: issue #3 is also claimed by live lane(s):",
+        "WARNING: some lines of the ledger are not rows: another lane's claim in them would not be seen",
+    ]
+    # with no row read either: not "nobody", still not offered
+    lab.ledger.write_bytes(b'{"session": "gone", "issue": "3"}\x00\x00\n')  # a torn row
+    r = lab.run("claims", "3")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines() == [
+        "  (live lanes may be missing: some lines of the ledger are not rows: a claim in them would not be seen)",
+    ]
+
+
+def test_a_ledger_whose_last_line_has_no_newline_does_not_swallow_the_next_row(lab):
+    """`start` appends its row with >>. Onto a last line that never got its
+    newline, the new row lands glued: no tool reads a row there (#1353 left
+    such a lane made, unnamed in the ledger, its claim never written)."""
+    lab.run("start", "a")
+    lab.ledger.write_bytes(lab.ledger.read_bytes().rstrip(b"\n") + b"\x00\x00\x00")  # a torn tail
+    r = lab.run("start", "b", "--issue", "5")
+    assert r.returncode == 0, r.stdout + r.stderr
+    rows, unparsed = ledger.find(lab.ledger, "session", "b")
+    assert [row["session"] for row in rows] == ["b"] and unparsed == 1  # b's row is a row; the torn line is not
+    assert "WARNING: some lines of the ledger are not rows" in r.stderr
+    assert lab.run("note", "b", "status=x").returncode == 0
+    assert "  lane b (worktree" in lab.run("claims", "5").stdout
+
+
+def test_claims_marks_a_claim_whose_worktree_is_gone(lab):
+    lab.run("start", "gone", "--issue", "1346")
+    shutil.rmtree(lab.lane("gone"))
+    lab.run("start", "here", "--issue", "1346")
+    r = lab.run("claims", "1346")
+    assert r.returncode == 0, r.stdout + r.stderr
+    lines = r.stdout.splitlines()
+    assert lines[0] == "issue #1346 is claimed by live lane(s):"
+    assert lines[1] == _lane_line(lab, "gone") + " [worktree gone: a stale claim?]"
+    assert lines[2] == _lane_line(lab, "here")
+
+
+def test_claims_refuses_what_is_not_an_issue_number(lab):
+    for bad in ("soon", "#", "", "0", "12345678901", "5 6"):
+        r = lab.run("claims", bad)
+        assert r.returncode == 2, (bad, r.stdout + r.stderr)
+        assert "ERROR" in r.stderr and "unclaimed" not in r.stdout, bad
+    assert lab.gh_calls() == []
+
+
+def test_start_is_told_of_a_lane_written_while_it_was_starting(lab):
+    """Who else holds the issue is asked under the lock the row is written in.
+    #1353 wrote its row, wrote its claim, and then asked with no lock: a lane
+    that had asked while the other's claim was not yet written was told
+    nothing."""
+    fcntl = pytest.importorskip("fcntl")
+    lock = lab.ledger.parent / ".sessions.lock"
+    lock.parent.mkdir(exist_ok=True)
+    script = lab.hub / "scripts" / "dev-session.sh"
+    with lock.open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        late = subprocess.Popen(["bash", str(script), "start", "late", "--issue", "7"], cwd=lab.hub, env=lab.env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            # the pid dir is made on the line before the ledger step: once it
+            # is there, the lane is at the lock
+            pids = lab.root / "tmp" / "opencode" / "conwrt-late" / "pids"
+            deadline = time.monotonic() + 30
+            while not pids.is_dir():
+                assert late.poll() is None and time.monotonic() < deadline, "the lane never reached its ledger step"
+                time.sleep(0.05)
+            time.sleep(0.5)
+            # what a lane holding the lock writes: its row lands while `late` waits
+            _hand_row(lab, '{"session": "early", "worktree": "%s", "issue": "7"}' % lab.lane("early"))
+        finally:
+            fcntl.flock(held, fcntl.LOCK_UN)
+        out, err = late.communicate(timeout=60)
+    r = subprocess.CompletedProcess(late.args, late.returncode, out, err)
+    assert r.returncode == 0, r.stdout + r.stderr
+    said = [line for line in r.stderr.splitlines() if line.startswith(("WARNING", "  lane "))]
+    assert said == [
+        "WARNING: issue #7 is also claimed by live lane(s):",
+        f"  lane early (worktree {lab.lane('early')}, started ?) [worktree gone: a stale claim?]",
+    ]
+    assert sorted(lab.sessions()) == ["early", "late"]
+    assert lab.run("claims", "7").stdout.splitlines()[0] == "issue #7 is claimed by live lane(s):"
+
+
+def test_start_is_not_warned_by_its_own_row_and_leaves_one_row(lab):
+    """A lane whose worktree was removed by hand keeps its row. Started again
+    it replaces that row: it is not another lane's claim, and two rows for one
+    lane left the lane unable to be noted or stopped — #1353's `start --issue`
+    failed there, after making the worktree."""
+    lab.run("start", "again", "--issue", "5")
+    shutil.rmtree(lab.lane("again"))
+    lab.git("worktree", "prune")
+    r = lab.run("start", "again", "--issue", "5")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "resuming existing branch again/feat" in r.stdout
+    assert "WARNING" not in r.stderr, r.stderr
+    mine = [row for row in _rows_of(lab) if row.get("session") == "again"]
+    assert len(mine) == 1 and mine[0]["issue"] == "5"
+    assert lab.run("claims", "5").stdout.splitlines() == [
+        "issue #5 is claimed by live lane(s):", f"  lane again (worktree {lab.lane('again')}, started {mine[0]['started']})"]
+    assert lab.run("note", "again", "issue=6").returncode == 0
+    assert lab.run("claims", "5").stdout.splitlines() == [
+        "issue #5 is unclaimed: no live ledger row, no open PR references it",
+        "claim it: scripts/dev-session.sh start <name> --issue 5",
+    ]
+    assert lab.run("stop", "again").returncode == 0
+
+
+def test_start_replaces_this_lanes_stale_row_wherever_it_was_made(lab):
+    """The row `start` replaces is its own: at its worktree path, and — for a
+    lane made by hand at another path (#999) — by the name, once that path is
+    gone. Kept, the stale row doubled the lane, and the lane could no longer
+    be noted or stopped. Another lane's row, under another name, stays."""
+    elsewhere = lab.hand_made("hand", "elsewhere")
+    _hand_row(lab, '{"session": "other", "worktree": "/nowhere-too", "started": "by hand"}')
+    lab.git("worktree", "remove", str(elsewhere))  # the branch stays; the worktree is gone
+    r = lab.run("start", "hand")
+    assert r.returncode == 0, r.stdout + r.stderr
+    rows = [row for row in _rows_of(lab) if row.get("session") == "hand"]
+    assert [row["worktree"] for row in rows] == [str(lab.lane("hand"))]
+    assert [row["worktree"] for row in _rows_of(lab) if row.get("session") == "other"] == ["/nowhere-too"]
+    assert lab.run("note", "hand", "status=x").returncode == 0
+    assert lab.run("stop", "hand").returncode == 0
+    assert [row["worktree"] for row in _rows_of(lab) if row.get("session") == "other"] == ["/nowhere-too"]
+
+
+def test_stop_on_a_ledger_that_cannot_be_read_keeps_the_lane(lab):
+    """A ledger that is not a file is not "no ledger": stop refuses first and
+    leaves the worktree, instead of removing it and losing the row."""
+    lab.start("a")
+    lab.ledger.unlink()
+    lab.ledger.mkdir()
+    r = lab.run("stop", "a")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert lab.lane("a").is_dir()
+    assert "one row expected, and a ledger that can be read" in r.stderr
+    assert "cannot read or write the ledger" in r.stderr
+
+
+def test_find_reads_every_row_that_holds_the_value(lab, tmp_path):
+    """`find` is `claims`' read: every row, in the ledger's order, by content.
+    Lines that are not rows are counted, not mistaken for none."""
+    path = tmp_path / "ledger.jsonl"
+    path.write_text(
+        '{"session": "a", "issue": "5"}\n'
+        "\n"
+        "not a row\n"
+        '{"session": "b", "issue": 5}\n'
+        '{"session": "c", "issue": "#5"}\n'
+        '{"session": "d", "issue": "05"}\n'
+        '{"session": "e", "issue": "15"}\n'
+        '{"session": "f", "issue": "5, 7"}\n'
+        '{"session": "g", "issue": " 05 "}\n'
+        '{"session": "h"}\n'
+        '["5"]\n'
+    )
+    rows, unparsed = ledger.find(path, "issue", "5")
+    assert [row["session"] for row in rows] == ["a", "b", "c", "d", "g"]
+    assert unparsed == 2  # "not a row" and the list; the blank line is nothing
+    # another key is matched as it is written, with no reading of numbers into it
+    rows, unparsed = ledger.find(path, "session", "b")
+    assert [row["session"] for row in rows] == ["b"] and unparsed == 2
+    rows, unparsed = ledger.find(tmp_path / "nowhere.jsonl", "issue", "5")
+    assert rows == [] and unparsed == 0
+    assert ledger.find(path, "issue", "") == ([], 2)  # nothing names the empty issue
+
+
+def test_find_from_the_command_line_says_none_with_a_3(tmp_path):
+    helper = [sys.executable, str(SCRIPTS / "dev_session_ledger.py"), "find"]
+    path = tmp_path / "ledger.jsonl"
+    r = subprocess.run([*helper, str(path), "issue", "5"], capture_output=True, text=True, timeout=60)
+    assert (r.returncode, r.stdout) == (3, "")  # no ledger yet: no lanes, cleanly read
+    path.write_text('{"session": "a", "issue": "5"}\n\x00\x00\n')
+    r = subprocess.run([*helper, str(path), "issue", "5"], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 4, r.stdout + r.stderr
+    assert r.stdout == '{"session":"a","issue":"5"}\n'  # compact, as `start` writes rows
+    assert "not rows" in r.stderr
+    r = subprocess.run([*helper, str(tmp_path), "issue", "5"], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1 and "cannot read or write the ledger" in r.stderr
+    r = subprocess.run([*helper, str(path), "issue", "#5"], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 4  # the CLI is given the digits: a # is not translated here

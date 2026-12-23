@@ -10,17 +10,27 @@ other line of the file is left exactly as it is.
 
 usage: dev_session_ledger.py drop LEDGER key value
            removes every row whose key holds the value; prints how many went
+       dev_session_ledger.py dropgone LEDGER session
+           removes that session's rows whose worktree directory is not there
+           (a lane restarted after its worktree went without a stop);
+           prints how many went
        dev_session_ledger.py note LEDGER session key=value [key=value ...]
            rewrites the one row of that session, compact; an empty value
            removes the key; prints the row
-       dev_session_ledger.py get LEDGER key value field
-           prints the field of the one row whose key holds the value: exit 0,
-           3 when no row does, 2 when more than one does, 1 when the ledger
-           cannot be read
+        dev_session_ledger.py find LEDGER key value
+            prints every row whose key holds the value, compact, one per
+            line: exit 0 for at least one, 3 for none, 4 when some lines of
+            the ledger are not rows (they are said on stderr; the rows found
+            are still printed), 1 when the ledger cannot be read
+        dev_session_ledger.py get LEDGER key value field
+            prints the field of the one row whose key holds the value: exit 0,
+            3 when no row does, 2 when more than one does, 1 when the ledger
+            cannot be read
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from datetime import datetime, timezone
@@ -40,7 +50,8 @@ class UsageError(Exception):
 def _lines(path: Path) -> list[tuple[str, dict | None]]:
     """Each line with the row it holds, or None where the line is not a JSON object."""
     out: list[tuple[str, dict | None]] = []
-    for line in path.read_text().splitlines():
+    # utf-8-sig: a byte-order mark a hand edit left is not part of the first row.
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         try:
             row = json.loads(line)
         except ValueError:
@@ -51,7 +62,7 @@ def _lines(path: Path) -> list[tuple[str, dict | None]]:
 
 def _write(path: Path, lines: list[str]) -> None:
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text("".join(line + "\n" for line in lines))
+    tmp.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
     tmp.replace(path)
 
 
@@ -63,6 +74,25 @@ def drop(path: Path, key: str, value: str) -> int:
         return 0
     lines = _lines(path)
     kept = [line for line, row in lines if not (row is not None and row.get(key) == value)]
+    if len(kept) != len(lines):
+        _write(path, kept)
+    return len(lines) - len(kept)
+
+
+def drop_gone(path: Path, session: str) -> int:
+    """Removes the session's rows whose worktree directory is not there.
+    Returns how many rows went. A missing ledger has nothing to drop."""
+    if not path.exists():
+        return 0
+    lines = _lines(path)
+
+    def stale(row: dict | None) -> bool:
+        if row is None or row.get("session") != session:
+            return False
+        worktree = row.get("worktree")
+        return not isinstance(worktree, str) or not os.path.isdir(worktree)
+
+    kept = [line for line, row in lines if not stale(row)]
     if len(kept) != len(lines):
         _write(path, kept)
     return len(lines) - len(kept)
@@ -83,6 +113,37 @@ def get(path: Path, key: str, value: str, field: str) -> tuple[int, str]:
         raise LedgerError(f"{len(rows)} ledger rows for {key} '{value}': expected one")
     found = rows[0].get(field)
     return 0, "" if found is None else str(found)
+
+
+def _names_issue(have: object, want: str) -> bool:
+    """Whether a row's `issue` names the issue number `want` (digits, as the
+    shell writes them). `5`, `#5` and `05` are one issue, as text or — after a
+    hand edit — as a number. Anything else does not name an issue."""
+    if isinstance(have, bool) or not isinstance(have, (str, int)):
+        return False
+    text = str(have).strip().lstrip("#")
+    return text.isdigit() and (text.lstrip("0") or "0") == want
+
+
+def find(path: Path, key: str, value: str) -> tuple[list[dict], int]:
+    """Every row whose key holds the value, in the order of the ledger, and how
+    many non-blank lines of the ledger are not rows.
+
+    `get` wants the one row and refuses to choose between several; `claims`
+    wants all of them (#1346). A claim in a line that is not a row — a torn
+    write, a zero-filled tail after a power loss — would not be seen, so those
+    are counted and the caller is told. A missing ledger has no rows."""
+    if not path.exists():
+        return [], 0
+    rows: list[dict] = []
+    unparsed = 0
+    for line, row in _lines(path):
+        if row is None:
+            if line.strip():
+                unparsed += 1
+        elif row.get(key) == value or (key == "issue" and _names_issue(row.get(key), value)):
+            rows.append(row)
+    return rows, unparsed
 
 
 def note(path: Path, session: str, changes: list[tuple[str, str]]) -> dict:
@@ -109,6 +170,17 @@ def main(argv: list[str]) -> int:
     if len(argv) == 4 and argv[0] == "drop":
         print(drop(Path(argv[1]), argv[2], argv[3]))
         return 0
+    if len(argv) == 3 and argv[0] == "dropgone":
+        print(drop_gone(Path(argv[1]), argv[2]))
+        return 0
+    if len(argv) == 4 and argv[0] == "find":
+        rows, unparsed = find(Path(argv[1]), argv[2], argv[3])
+        for row in rows:
+            print(json.dumps(row, ensure_ascii=False, separators=(",", ":")))
+        if unparsed:
+            print(f"dev_session_ledger: {unparsed} line(s) of the ledger are not rows; they were not read", file=sys.stderr)
+            return 4
+        return 0 if rows else 3
     if len(argv) == 5 and argv[0] == "get":
         try:
             code, text = get(Path(argv[1]), argv[2], argv[3], argv[4])
@@ -140,4 +212,8 @@ if __name__ == "__main__":
         sys.exit(2)
     except LedgerError as e:
         print(f"dev_session_ledger: {e}", file=sys.stderr)
+        sys.exit(1)
+    except (OSError, ValueError) as e:
+        # ValueError is also UnicodeDecodeError: bytes that are not text.
+        print(f"dev_session_ledger: cannot read or write the ledger: {e}", file=sys.stderr)
         sys.exit(1)
