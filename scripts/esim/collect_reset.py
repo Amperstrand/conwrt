@@ -50,6 +50,11 @@ DEFAULT_RECORD = "/tmp/g3-evidence.json"
 READY_FLAT = '"card_application_state":"ready"'
 
 
+def dest(host: str) -> str:
+    """root@host unless the host already names a user (root@x or user@x)."""
+    return host if "@" in host else f"root@{host}"
+
+
 def ssh(host: str, command: str, timeout: int = 40) -> tuple[int, str]:
     """Run one command on the router. Returns the REAL status and its stdout.
 
@@ -59,7 +64,7 @@ def ssh(host: str, command: str, timeout: int = 40) -> tuple[int, str]:
     try:
         proc = subprocess.run(
             ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-             f"root@{host}", command],
+             dest(host), command],
             capture_output=True, text=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired:
@@ -82,7 +87,7 @@ def qmi_owners(host: str, gates: str, timeout: int = 60) -> str:
         with Path(gates).open("rb") as script:
             proc = subprocess.run(
                 ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-                 f"root@{host}", "sh -s -- qmi_owners"],
+                 dest(host), "sh -s -- qmi_owners"],
                 stdin=script, capture_output=True, text=True, timeout=timeout,
             )
     except subprocess.TimeoutExpired:

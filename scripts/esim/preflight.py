@@ -55,6 +55,11 @@ DEFAULT_GATES = str(REPO_ROOT / "tools" / "nadanada" / "nr7101-esim-gates.sh")
 DEFAULT_DP = "rsp-3104.idemia.io"
 
 
+def dest(host: str) -> str:
+    """root@host unless the host already names a user (root@x or user@x)."""
+    return host if "@" in host else f"root@{host}"
+
+
 def ssh(host: str, script: str, timeout: int = 120) -> tuple[int, str]:
     """Run a shell snippet on the device. Returns (rc, combined output)."""
     proc = subprocess.run(
@@ -65,7 +70,7 @@ def ssh(host: str, script: str, timeout: int = 120) -> tuple[int, str]:
             "BatchMode=yes",
             "-o",
             "ConnectTimeout=10",
-            f"root@{host}",
+            dest(host),
             script,
         ],
         capture_output=True,
