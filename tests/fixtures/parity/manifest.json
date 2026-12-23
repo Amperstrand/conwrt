@@ -165,6 +165,10 @@
       "use_case": "mt3000-ssid-gate",
       "expect": "EQUAL"
     },
+    "mt3000_ssid_gate_keyfile": {
+      "use_case": "mt3000-ssid-gate",
+      "expect": "EQUAL"
+    },
     "tether_default": {
       "use_case": "tether",
       "expect": "EQUAL"

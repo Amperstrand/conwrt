@@ -1,0 +1,1 @@
+{"use_case": "mt3000-ssid-gate", "params": {"mgmt_key": "test-only-mgmt-key", "mgmt_key_file": "/etc/conwrt/ssid-gate/mgmt.key"}}

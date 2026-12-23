@@ -553,7 +553,7 @@ Each model JSON contains vendor info, OpenWrt target/device/arch, hardware specs
 
 conwrt doesn't just install OpenWrt — it installs OpenWrt **pre-configured for a specific use case**. Instead of flashing a stock image and then reading wiki docs to manually configure your router, you declare what you want in `config.toml` and the firmware arrives ready to go.
 
-**Status: 14/15 use cases tested on OpenWrt 24.10.2** (QEMU/SHC). See [test results](https://tests.tollgate.me/) (conwrt tab). Use cases requiring WiFi (guest-wifi, travelmate, ap-nostr-id) need physical hardware. MPTCP bonding requires OpenWrt 25.12+ or SNAPSHOT.
+**Status:** test status is declared per preset (`test_status` in `scripts/use_cases/*.py`) and summarized in the generated block below; per-device evidence is in the [support matrix](docs/index.html), with live runs at [tests.tollgate.me](https://tests.tollgate.me/) (conwrt tab). Use cases requiring WiFi (guest-wifi, travelmate, ap-nostr-id) need physical hardware. MPTCP bonding requires OpenWrt 25.12+ or SNAPSHOT.
 
 <!-- BEGIN generated:test-status -->
 **Test status (generated — do not edit; sources: `tests/integration/_pins.py`, `docs/roadmap/parity-matrix.md`, `DEFAULT_RELEASE` (Python and Rust), the use-case registry; refresh: `make gen-status`):**

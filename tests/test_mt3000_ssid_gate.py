@@ -31,6 +31,13 @@ def _heredoc(script: str, opener: str, marker: str) -> str:
     return script[start:end] + "\n"
 
 
+def _key_block(script: str) -> str:
+    """The installer's key-file block, exactly as shipped."""
+    start = script.index("MGMT_KEY='")
+    end = script.index("unset MGMT_KEY\n", start) + len("unset MGMT_KEY\n")
+    return script[start:end]
+
+
 def _daemon(script: str) -> str:
     return _heredoc(script, "<< 'GATE_EOF'\n", "GATE_EOF")
 
@@ -65,7 +72,8 @@ class TestRendering:
             'MGMT_NETWORK="${GATE_MGMT_NETWORK:-lan}"',
             'MGMT_ENCRYPTION="${GATE_MGMT_ENCRYPTION:-psk2}"',
             'MGMT_KEY_SOURCE="${GATE_MGMT_KEY_SOURCE:-default_radio1 ssid5}"',
-            'MGMT_KEY=',
+            'MGMT_KEY_FILE="${GATE_MGMT_KEY_FILE:-}"',
+            "chmod 755 /usr/bin/mt3000-ssid-gate",
             'UPLINK_SSID="${GATE_UPLINK_SSID:-2.4}"',
             'LOG_TAG="${GATE_LOG_TAG:-mt3000-ssid-gate}"',
             'STATE_DIR="${GATE_STATE_DIR:-/var/run/mt3000-ssid-gate}"',
@@ -81,8 +89,9 @@ class TestRendering:
 
     def test_default_never_embeds_a_management_key(self):
         s = _script()
-        assert "MGMT_KEY=''" not in s
-        assert "MGMT_KEY=" in s
+        assert "MGMT_KEY='" not in s
+        assert "umask 077" not in s
+        assert 'MGMT_KEY_FILE="${GATE_MGMT_KEY_FILE:-}"' in s
         assert not names_a_secret(s)
 
     def test_custom_params_reach_the_payload(self):
@@ -146,15 +155,71 @@ class TestRendering:
         rendered = render_shell(_build_ops(params))
         assert rendered == _script(params)
 
-    def test_explicit_key_is_embedded_for_apply_but_redacted_for_display(self):
+    def test_explicit_key_goes_to_a_0600_file_not_the_daemon(self):
         secret = "correct-horse-battery"
         s = _script({"mgmt_key": secret})
         assert f"MGMT_KEY='{secret}'" in s
-        assert "chmod 700 /usr/bin/mt3000-ssid-gate" in s
+        assert "mkdir -p '/etc/conwrt/ssid-gate'\n(umask 077; printf" in s
+        assert "> '/etc/conwrt/ssid-gate/mgmt.key') \\\n    && chmod 600 '/etc/conwrt/ssid-gate/mgmt.key'" in s
+        assert '>&2; exit 1; }' in s
+        assert secret not in _daemon(s), "the daemon script must not carry the key"
+        assert 'MGMT_KEY_FILE="${GATE_MGMT_KEY_FILE:-/etc/conwrt/ssid-gate/mgmt.key}"' in _daemon(s)
+        # Display: the named assignment is what the preview redactor hides.
         assert names_a_secret(s)
         shown = without_secrets(s)
         assert secret not in shown
         assert "<redacted>" in shown
+
+    def test_explicit_key_honours_a_custom_key_file(self):
+        secret = "correct-horse-battery"
+        s = _script({"mgmt_key": secret, "mgmt_key_file": "/etc/keys/mg.key"})
+        assert "mkdir -p '/etc/keys'\n(umask 077; printf" in s
+        assert "> '/etc/keys/mg.key')" in s
+        assert secret not in _daemon(s)
+        assert 'MGMT_KEY_FILE="${GATE_MGMT_KEY_FILE:-/etc/keys/mg.key}"' in _daemon(s)
+
+
+class TestInstallerKeyBlock:
+    """The block that writes an explicit key: executed, not just inspected."""
+
+    def test_writes_a_0600_file_under_a_normal_umask_directory(self, tmp_path):
+        key_file = tmp_path / "keys" / "mg.key"
+        block = _key_block(_script({"mgmt_key": "correct-horse-battery",
+                                    "mgmt_key_file": str(key_file)}))
+        proc = subprocess.run(["/bin/sh", "-c", block], capture_output=True, text=True, timeout=10)
+        assert proc.returncode == 0, proc.stderr
+        assert key_file.read_text() == "correct-horse-battery\n"
+        assert (key_file.stat().st_mode & 0o777) == 0o600
+        # the parent directory is created under the caller's umask, not 0700
+        mask = os.umask(0)
+        os.umask(mask)
+        assert (key_file.parent.stat().st_mode & 0o777) == (0o777 & ~mask)
+
+    def test_a_pre_existing_world_readable_file_is_tightened(self, tmp_path):
+        key_file = tmp_path / "mg.key"
+        key_file.write_text("old\n")
+        key_file.chmod(0o644)
+        block = _key_block(_script({"mgmt_key": "correct-horse-battery",
+                                    "mgmt_key_file": str(key_file)}))
+        subprocess.run(["/bin/sh", "-c", block], check=True, timeout=10)
+        assert key_file.read_text() == "correct-horse-battery\n"
+        assert (key_file.stat().st_mode & 0o777) == 0o600
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+    def test_a_failed_write_stops_the_script_instead_of_installing_a_keyless_daemon(self, tmp_path):
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        locked.chmod(0o500)
+        try:
+            block = _key_block(_script({"mgmt_key": "correct-horse-battery",
+                                        "mgmt_key_file": str(locked / "mg.key")}))
+            proc = subprocess.run(["/bin/sh", "-c", block + "echo continued\n"],
+                                  capture_output=True, text=True, timeout=10)
+            assert proc.returncode == 1, proc.stderr
+            assert "could not write the management key file" in proc.stderr
+            assert "continued" not in proc.stdout
+        finally:
+            locked.chmod(0o700)
 
 
 class TestValidation:
@@ -235,7 +300,9 @@ class TestStatusCommand:
         env = dict(os.environ)
         env["PATH"] = f"{stubs}:{env['PATH']}"
         env["GATE_STATE_DIR"] = str(state)
-        env["GATE_MGMT_KEY"] = "supersecret-do-not-print"
+        key_file = tmp_path / "mgmt.key"
+        key_file.write_text("supersecret-do-not-print\n")
+        env["GATE_MGMT_KEY_FILE"] = str(key_file)
         proc = subprocess.run(
             ["/bin/sh", str(daemon), "status"],
             env=env, capture_output=True, text=True, timeout=10,

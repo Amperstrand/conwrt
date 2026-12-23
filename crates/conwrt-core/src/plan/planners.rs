@@ -3485,6 +3485,10 @@ pub(super) fn plan_rescue_watchdog(
     })
 }
 
+/// Where an explicit `mgmt_key` is written when `mgmt_key_file` is unset
+/// (1.x `DEFAULT_MGMT_KEY_FILE`).
+pub(super) const DEFAULT_MGMT_KEY_FILE: &str = "/etc/conwrt/ssid-gate/mgmt.key";
+
 /// `mt3000-ssid-gate` — the 1.x install payload is ONE shell command
 /// (daemon + procd init + status wrapper heredocs). The body is the
 /// generated `ssid_gate_bodies::INSTALL_TEMPLATE`; this fills the same
@@ -3497,20 +3501,36 @@ pub(super) fn plan_ssid_gate(
     gate: &SsidGateProfile,
 ) -> Result<Plan, Unsupported> {
     gate.validate()?;
-    let mgmt_key_assignment = if gate.mgmt_key.is_empty() {
-        "MGMT_KEY=".to_string()
+    // An explicit key is written once by the installer to a 0600 file (under
+    // umask 077) and read by the daemon from MGMT_KEY_FILE. It never becomes
+    // part of the daemon script; the named assignment is what the Python
+    // preview redactor hides.
+    let (key_file, key_write_block) = if gate.mgmt_key.is_empty() {
+        (gate.mgmt_key_file.clone(), String::new())
     } else {
-        format!("MGMT_KEY={}", shell_quote(&gate.mgmt_key))
+        let target = if gate.mgmt_key_file.is_empty() {
+            DEFAULT_MGMT_KEY_FILE.to_string()
+        } else {
+            gate.mgmt_key_file.clone()
+        };
+        let dir = target
+            .rsplit_once('/')
+            .map_or("/", |(d, _)| if d.is_empty() { "/" } else { d });
+        let q_file = shell_quote(&target);
+        let block = format!(
+            "MGMT_KEY={}\nmkdir -p {}\n(umask 077; printf '%s\\n' \"$MGMT_KEY\" > {}) \\\n    && chmod 600 {} \\\n    && [ -s {} ] \\\n    || {{ echo \"mt3000-ssid-gate: could not write the management key file\" >&2; exit 1; }}\nunset MGMT_KEY\n",
+            shell_quote(&gate.mgmt_key),
+            shell_quote(dir),
+            q_file,
+            q_file,
+            q_file
+        );
+        (target, block)
     };
     let boot_safe_block = if gate.boot_safe {
         super::ssid_gate_bodies::BOOT_SAFE_BLOCK.replace("@@LOG_TAG@@", &gate.log_tag)
     } else {
         String::new()
-    };
-    let gate_mode = if gate.mgmt_key.is_empty() {
-        "755"
-    } else {
-        "700"
     };
     let mut script = super::ssid_gate_bodies::INSTALL_TEMPLATE.to_string();
     for (key, value) in [
@@ -3532,14 +3552,13 @@ pub(super) fn plan_ssid_gate(
         ("MGMT_NETWORK", gate.mgmt_network.clone()),
         ("MGMT_ENCRYPTION", gate.mgmt_encryption.clone()),
         ("MGMT_KEY_SOURCE", gate.mgmt_key_source.clone()),
-        ("MGMT_KEY_FILE", gate.mgmt_key_file.clone()),
-        ("MGMT_KEY_ASSIGNMENT", mgmt_key_assignment),
+        ("MGMT_KEY_FILE", key_file),
+        ("MGMT_KEY_WRITE_BLOCK", key_write_block),
         ("UPLINK_SECTION", gate.uplink_section.clone()),
         ("UPLINK_SSID", gate.uplink_ssid.clone()),
         ("LOG_TAG", gate.log_tag.clone()),
         ("STATE_DIR", gate.state_dir.clone()),
         ("BOOT_SAFE_BLOCK", boot_safe_block),
-        ("GATE_MODE", gate_mode.to_string()),
     ] {
         script = script.replace(&format!("@@{key}@@"), &value);
     }

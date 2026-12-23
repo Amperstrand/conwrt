@@ -264,6 +264,7 @@ def plan_render_bin() -> Path:
             cwd=REPO,
             capture_output=True,
             text=True,
+            timeout=600,
         )
         if build.returncode != 0:
             # check=True used to raise CalledProcessError with the reason
@@ -288,6 +289,24 @@ def _current_head(repo: Path) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+# Uncommitted changes under these roots make a same-HEAD binary stale. The
+# --stamp only records the commit, so a dirty worktree with an older binary
+# tested the OLD Rust renderer (2026-12-23: two false parity GAPs until the
+# binary was rebuilt by hand).
+# tests/fixtures/parity is in: conwrt-image include_str!s the deprecation
+# golden from there, so it is a Rust build input too.
+_RUST_SOURCE_PATHS = ("crates", "apps", "providers", "Cargo.toml", "Cargo.lock",
+                      "tests/fixtures/parity")
+
+
+def _rust_sources_dirty() -> bool:
+    cmd = ["git", "status", "--porcelain", "--"]
+    cmd.extend(_RUST_SOURCE_PATHS)
+    proc = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=30)
+    # a failed `git status` cannot vouch for the tree: rebuild
+    return proc.returncode != 0 or bool(proc.stdout.strip())
+
+
 def _rebuild_if_stale(cargo: str, bin_path: Path) -> None:
     import subprocess as sp
     stamp_proc = sp.run([str(bin_path), "--stamp"], capture_output=True, text=True, timeout=60)
@@ -303,6 +322,8 @@ def _rebuild_if_stale(cargo: str, bin_path: Path) -> None:
         print("parity render bin predates --stamp (unverifiable) — rebuilding")
     elif stamp != head:
         print(f"parity render bin is stale (built {stamp[:12]}, HEAD {head[:12]}) — rebuilding")
+    elif _rust_sources_dirty():
+        print("parity render bin predates uncommitted Rust source changes — rebuilding")
     else:
         return
     # cargo does not rerun build scripts when only HEAD moved (it caches on
@@ -615,8 +636,24 @@ class TestRenderBinStampGuard:
         boom = tmp_path / "cargo"
         self._shim(boom, "#!/bin/sh\necho 'cargo must not run' >&2\nexit 9\n")
         monkeypatch.setattr("shutil.which", lambda n: str(boom))
-        # must not raise and must not invoke cargo
+        # a clean Rust tree: must not raise and must not invoke cargo
+        monkeypatch.setattr("test_parity_rust_plan._rust_sources_dirty", lambda: False)
         _rebuild_if_stale(str(boom), bin_shim)
+
+    def test_matching_stamp_with_dirty_rust_sources_rebuilds(self, tmp_path, monkeypatch):
+        """The stamp only records HEAD: uncommitted Rust changes need a rebuild
+        even when the stamp matches (2026-12-23 false-GAP class)."""
+        from test_parity_rust_plan import _rebuild_if_stale, _current_head
+        head = _current_head(REPO)
+        assert head
+        bin_shim = tmp_path / "render-bin"
+        self._shim(bin_shim, f"#!/bin/sh\necho {head}\n")
+        ran = tmp_path / "cargo-ran"
+        cargo = tmp_path / "cargo"
+        self._shim(cargo, f"#!/bin/sh\ntouch {ran}\nexit 0\n")
+        monkeypatch.setattr("test_parity_rust_plan._rust_sources_dirty", lambda: True)
+        _rebuild_if_stale(str(cargo), bin_shim)
+        assert ran.exists(), "cargo was not invoked for a dirty Rust tree"
 
     def test_unknown_stamp_skips_rebuild(self, tmp_path, monkeypatch):
         from test_parity_rust_plan import _rebuild_if_stale
@@ -646,3 +683,17 @@ class TestRenderBinStampGuard:
         # the rebuild actually flipped the shim's stamp
         now = sp.run([str(bin_shim)], capture_output=True, text=True).stdout.strip()
         assert now == head
+
+
+def test_ssid_gate_key_block_is_byte_identical(plan_render_bin):
+    """The key block is the one place a secret is written. Token normalisation
+    could hide a quoting difference between the twins, so compare bytes."""
+    fixture = FIXTURE_DIR / "mt3000_ssid_gate_keyfile.json"
+
+    def block(script: str) -> str:
+        start = script.index("MGMT_KEY='")
+        return script[start:script.index("unset MGMT_KEY\n", start)]
+
+    py_block = block(_python_render(json.loads(fixture.read_text())))
+    assert py_block == block(_rust_render(plan_render_bin, fixture))
+    assert "chmod 600 '/etc/conwrt/ssid-gate/mgmt.key'" in py_block
