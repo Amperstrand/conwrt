@@ -1,7 +1,9 @@
 //! The serving store: minimal HTTP/1.1 over `std::net`, one thread per
 //! connection. Serves **ciphertext only** — no device key, no fleet
 //! seed, nothing secret is needed or held here (envelopes are built
-//! where the keys live). The ack ledger records what devices report.
+//! where the keys live). The ack ledger records what devices report and,
+//! what only this side can know, where each ack was posted from and when
+//! it arrived (#1359).
 //!
 //! Two routes, both validated against a strict mac12 shape (no path
 //! traversal, no directory listing):
@@ -19,6 +21,34 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use crate::agent::Ack;
+use serde::{Deserialize, Serialize};
+
+/// One device's ack as the server records it: what the device posted —
+/// `Ack`, unchanged on the wire — and the two things only the server can
+/// know, where the POST came from and when it arrived (#1359).
+///
+/// provision.v1 names a device by its `mac12`, so an operator rarely needs
+/// its address — until the SSH oracle does (`conwrt profile check` on its
+/// own channel), and after a reboot a unit can come back on another lease.
+/// The ack is unauthenticated telemetry by design, so the server is the only
+/// party that knows where it came from.
+///
+/// On disk the ack's own fields sit at the top level with `received_unix`
+/// and `source` beside them. Both take a default, so a ledger written before
+/// this still reads; a reader that predates them ignores the two.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AckRecord {
+    /// The ack, exactly as the device posted it.
+    #[serde(flatten)]
+    pub ack: Ack,
+    /// When the server received the ack, unix seconds.
+    #[serde(default)]
+    pub received_unix: u64,
+    /// The IP address the ack was posted from; `None` when the peer
+    /// address was not available.
+    #[serde(default)]
+    pub source: Option<String>,
+}
 
 /// The store layout: `envelopes/<mac12>.json` and `acks/<mac12>.json`.
 #[derive(Debug, Clone)]
@@ -52,9 +82,34 @@ impl Store {
         fs::read(self.root.join("envelopes").join(format!("{mac12}.json"))).ok()
     }
 
-    /// Record the latest ack for a device.
+    /// Record the latest ack for a device, exactly as posted — no server
+    /// fields. The ledger a server writes goes through
+    /// [`Self::record_ack`]; this is for seeding one where no server ran.
     pub fn put_ack(&self, mac12: &str, ack: &Ack) -> std::io::Result<()> {
         let bytes = serde_json::to_vec_pretty(ack).expect("ack serializes");
+        write_atomically(
+            &self.root.join("acks").join(format!("{mac12}.json")),
+            &bytes,
+        )
+    }
+
+    /// Record the latest ack for a device as it arrived: the ack beside
+    /// the address it was posted from and the time the server received
+    /// it (#1359). `source` is `None` when the peer address was not
+    /// available — recorded as such, never guessed.
+    pub fn record_ack(
+        &self,
+        mac12: &str,
+        ack: &Ack,
+        source: Option<&str>,
+        received_unix: u64,
+    ) -> std::io::Result<()> {
+        let record = AckRecord {
+            ack: ack.clone(),
+            received_unix,
+            source: source.map(str::to_owned),
+        };
+        let bytes = serde_json::to_vec_pretty(&record).expect("ack record serializes");
         write_atomically(
             &self.root.join("acks").join(format!("{mac12}.json")),
             &bytes,
@@ -78,6 +133,14 @@ impl Store {
 
     /// Read a device's latest ack.
     pub fn get_ack(&self, mac12: &str) -> Option<Ack> {
+        let bytes = fs::read(self.root.join("acks").join(format!("{mac12}.json"))).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// The latest ack for a device with what the server added beside it
+    /// (#1359). A ledger written before the server recorded those reads
+    /// with `received_unix` 0 and `source` `None`.
+    pub fn get_ack_record(&self, mac12: &str) -> Option<AckRecord> {
         let bytes = fs::read(self.root.join("acks").join(format!("{mac12}.json"))).ok()?;
         serde_json::from_slice(&bytes).ok()
     }
@@ -203,6 +266,10 @@ fn handle(store: Store, mut stream: TcpStream) -> std::io::Result<()> {
         raw.extend_from_slice(&chunk[..read]);
     }
     let text = String::from_utf8_lossy(&raw);
+    // #1359: only the server knows where an ack was posted from — the IP of
+    // the peer that made this connection. None when the socket will not
+    // say: recorded as unknown, never guessed from the device's claim.
+    let source = stream.peer_addr().ok().map(|addr| addr.ip().to_string());
     let mut lines = text.lines();
     let request_line = lines.next().unwrap_or_default().to_string();
     let mut parts = request_line.split_whitespace();
@@ -226,16 +293,21 @@ fn handle(store: Store, mut stream: TcpStream) -> std::io::Result<()> {
         },
         ("POST", "ack", Some(mac12)) if crate::keys::mac_is_valid(mac12) => {
             match post_body(&raw).and_then(|body| serde_json::from_slice::<Ack>(&body).ok()) {
-                Some(ack) if ack.device == mac12 => match store.put_ack(mac12, &ack) {
-                    Ok(()) => reply(204, "text/plain", b""),
-                    // the ledger was NOT updated: tell the device so it
-                    // keeps the ack pending and retries — a 204 here
-                    // would silently lose the only record of progress
-                    Err(e) => {
-                        eprintln!("ack store write failed for {mac12}: {e}");
-                        reply(500, "text/plain", b"ack not recorded\n")
+                Some(ack) if ack.device == mac12 => {
+                    // the ack beside where it came from and when it arrived
+                    // — the two things only this side can know (#1359)
+                    match store.record_ack(mac12, &ack, source.as_deref(), crate::agent::now_unix())
+                    {
+                        Ok(()) => reply(204, "text/plain", b""),
+                        // the ledger was NOT updated: tell the device so it
+                        // keeps the ack pending and retries — a 204 here
+                        // would silently lose the only record of progress
+                        Err(e) => {
+                            eprintln!("ack store write failed for {mac12}: {e}");
+                            reply(500, "text/plain", b"ack not recorded\n")
+                        }
                     }
-                },
+                }
                 _ => reply(400, "text/plain", b"malformed ack\n"),
             }
         }

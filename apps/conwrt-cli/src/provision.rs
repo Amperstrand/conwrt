@@ -391,8 +391,9 @@ fn acks(dir: PathBuf) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     for device in devices {
-        match store.get_ack(&device) {
-            Some(ack) => {
+        match store.get_ack_record(&device) {
+            Some(record) => {
+                let ack = &record.ack;
                 let pass = ack.checks.iter().filter(|c| c.pass).count();
                 // `deadman_cancelled` is false only when the payload armed
                 // recovery and the cancel was never confirmed — a payload
@@ -411,6 +412,27 @@ fn acks(dir: PathBuf) -> ExitCode {
                     ack.epoch,
                     pass,
                     ack.checks.len()
+                );
+                // #1359: where it answered from and when it arrived. The
+                // device is named by its mac12 and pulls on its own, so
+                // this is the only place its address is written down —
+                // and the SSH oracle (`conwrt profile check`) needs one.
+                let from = match record.source.as_deref() {
+                    Some(ip) => format!("from {ip}"),
+                    None => "from an address the ledger did not record".to_string(),
+                };
+                let at = if record.received_unix == 0 {
+                    "at a time the ledger did not record".to_string()
+                } else {
+                    format!(
+                        "at {} UTC (unix {})",
+                        conwrt_image::timestamp::format_epoch_secs(record.received_unix),
+                        record.received_unix
+                    )
+                };
+                println!(
+                    "  {from}, {at}; the device says it sent at unix {}",
+                    ack.sent_unix
                 );
                 for check in &ack.checks {
                     if !check.pass {
