@@ -464,7 +464,7 @@ def test_cold_repower_passes_when_the_card_disappears_and_returns(gate_env):
     """{} is the measured no-card answer; then ready. Both ends proven."""
     env, set_out, _ = gate_env
     set_out("open.out", '{"channel_id": 1, "sw1": 144, "sw2": 0}\n')
-    set_out("state.seq", "0|{}\n0|{}\n" + ("0|" + READY + "\n") * 40)
+    set_out("state.seq", ("0|" + READY + "\n") + "0|{}\n0|{}\n" + ("0|" + READY + "\n") * 40)
     r = run_gate(env, "gate_cold_repower", timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "card confirmed absent" in r.stdout
@@ -500,7 +500,7 @@ def test_cold_repower_names_the_manual_command_when_power_on_is_refused(gate_env
     """The eUICC is left powered off: the gate must say so and say the fix."""
     env, set_out, _ = gate_env
     set_out("open.out", '{"channel_id": 1, "sw1": 144, "sw2": 0}\n')
-    set_out("state.seq", "0|{}\n0|{}\n")
+    set_out("state.seq", ("0|" + READY + "\n") + "0|{}\n0|{}\n")
     set_out("poweron.rc", "1")
     r = run_gate(env, "gate_cold_repower", timeout=60)
     assert r.returncode != 0
@@ -564,6 +564,86 @@ def test_slot_identity_closes_its_channel_before_it_fails(gate_env):
     assert "did not answer the ISD-R AID" in r.stdout
     calls = stub_file("uqmi.calls").read_text()
     assert "--uim-channel-close" in calls and "--uim-channel-id=2" in calls, calls
+
+
+READY_STATE = '{"card_slot": 1, "card_application_state": "ready"}\n'
+
+
+def test_slot_identity_names_a_powered_off_card_for_what_it_is(gate_env):
+    """#1137: a powered-off card answered the channel-open with 'Invalid
+    arguments given', and the verdict pointed at the slot number — the
+    gate's stated purpose is catching a WRONG slot, and this was not that.
+    The measured off-answer of --uim-get-sim-state is {} (rc 0)."""
+    env, set_out, _ = gate_env
+    set_out("state.out", "{}\n")
+    set_out("open.out", "Invalid arguments given\n")  # never reached
+    r = run_gate(env, "gate_slot_identity")
+    assert r.returncode != 0
+    assert "powered off" in r.stdout
+    # the wrong-slot verdict must not appear for a powered-off card
+    assert "did not answer the ISD-R AID" not in r.stdout
+
+
+def test_slot_identity_distinguishes_a_rejected_call_from_a_card_answer(gate_env):
+    """#1137 ask 3: 'Invalid arguments given' from the channel-open is uqmi
+    refusing the call, never 'the card did not answer' — the verdict must
+    not point at the slot for it either."""
+    env, set_out, _ = gate_env
+    set_out("state.out", READY_STATE)  # the card is on
+    set_out("open.out", "Invalid arguments given\n")
+    r = run_gate(env, "gate_slot_identity")
+    assert r.returncode != 0
+    assert "was not made" in r.stdout
+    assert "did not answer the ISD-R AID" not in r.stdout
+
+
+def test_slot_identity_reads_the_state_before_opening_a_channel(gate_env):
+    """#1137 ask 1: the state read precedes the channel-open (an operator
+    reading the call log sees the power question asked before anything
+    touches the card)."""
+    env, set_out, stub_file = gate_env
+    set_out("state.out", READY_STATE)
+    set_out("open.out", ISDR_9000)
+    r = run_gate(env, "gate_slot_identity")
+    assert r.returncode == 0, r.stdout
+    calls = stub_file("uqmi.calls").read_text()
+    state_at = calls.index("--uim-get-sim-state")
+    open_at = calls.index("--uim-channel-open")
+    assert state_at < open_at, calls
+
+
+def test_slot_identity_sends_only_the_forms_that_have_run_on_a_unit(gate_env):
+    """#1137 ask 2 is deliberately NOT done here. The new state read is the
+    exact measured form (no --uim-slot on it, as in the issue's measurement
+    and the cold-repower probes), and the channel-open keeps the order that
+    read 9000 on a real unit — the slot AFTER the verb, as in every other
+    slot-carrying verb in the file. Whether the slot should come first is an
+    unverified hypothesis about this uqmi build; changing a command sent to
+    the modem on a guess is a new probe. A reorder needs a card-on unit."""
+    env, set_out, stub_file = gate_env
+    set_out("state.out", READY_STATE)
+    set_out("open.out", ISDR_9000)
+    r = run_gate(env, "gate_slot_identity")
+    assert r.returncode == 0, r.stdout
+    lines = stub_file("uqmi.calls").read_text().splitlines()
+    state_lines = [ln for ln in lines if "--uim-get-sim-state" in ln]
+    open_lines = [ln for ln in lines if "--uim-channel-open" in ln]
+    assert len(state_lines) == 1 and len(open_lines) == 1, lines
+    assert "--uim-slot" not in state_lines[0], state_lines[0]
+    # the proven order: the open verb first, the slot after it
+    assert open_lines[0].index("--uim-channel-open") < open_lines[0].index("--uim-slot"), open_lines[0]
+
+
+def test_a_failed_state_read_does_not_read_as_powered_off(gate_env):
+    """The #986 rule applies to the precheck too: a failed probe whose reply
+    says {} is not a measurement. The gate proceeds to the channel-open,
+    which is the proof."""
+    env, set_out, _ = gate_env
+    set_out("state.seq", "255|{}\n" * 4)  # failing reads, {} replies
+    set_out("open.out", ISDR_9000)
+    r = run_gate(env, "gate_slot_identity")
+    assert r.returncode == 0, r.stdout
+    assert "is the eUICC" in r.stdout
 
 
 
@@ -757,7 +837,7 @@ def test_cold_repower_is_refused_before_anything_is_powered_off(gate_env):
     env, set_out, _ = gate_env
     _hold_qmi(gate_env)
     set_out("open.out", '{"channel_id": 1, "sw1": 144, "sw2": 0}\n')
-    set_out("state.seq", "0|{}\n0|{}\n" + ("0|" + READY + "\n") * 40)
+    set_out("state.seq", ("0|" + READY + "\n") + "0|{}\n0|{}\n" + ("0|" + READY + "\n") * 40)
     r = run_gate(env, "gate_cold_repower", timeout=60)
     assert r.returncode != 0
     assert "held by another reader" in r.stdout
@@ -1825,8 +1905,10 @@ ISDR_9000 = '{"channel_id": 1, "sw1": 144, "sw2": 0}\n'
 
 
 def _perfect_cycle():
-    """The stub takes the whole cycle perfectly: {} on both gone-probes, then ready forever."""
-    return "0|{}\n0|{}\n" + ("0|" + READY + "\n") * 40
+    """The stub takes the whole cycle perfectly: the card is PRESENT at the
+    slot-identity state read, {} on the gone-probe, one {} retry on the
+    ready-poll, then ready forever."""
+    return ("0|" + READY + "\n") + "0|{}\n0|{}\n" + ("0|" + READY + "\n") * 40
 
 
 @pytest.mark.parametrize("rc", [1, 255], ids=["rc-1", "rc-255-the-ssh-failure-status"])
@@ -1893,7 +1975,12 @@ def test_a_refused_power_off_ends_the_cycle_with_no_further_claim(gate_env):
     assert "power-off refused" in r.stdout
     assert "card confirmed absent" not in r.stdout and "card ready again" not in r.stdout
     calls = stub_file("uqmi.calls").read_text()
-    assert "--uim-get-sim-state" not in calls and "--uim-power-on" not in calls
+    # The failed step is not stepped over: no probe AFTER the refused
+    # power-off. The slot-identity state read legitimately precedes it
+    # (#1137) — order is the invariant, not the whole log.
+    poweroff_at = calls.index("--uim-power-off")
+    after = calls[poweroff_at:]
+    assert "--uim-get-sim-state" not in after and "--uim-power-on" not in after, calls
 
 
 def test_a_refused_power_on_is_not_read_as_the_card_back(gate_env):
@@ -1920,7 +2007,7 @@ def test_a_failed_read_after_power_on_is_not_the_card_back(gate_env, tail):
     """The same rule on the other end of the cycle: only a measured ready is the card back."""
     env, set_out, _ = gate_env
     set_out("open.out", ISDR_9000)
-    set_out("state.seq", "0|{}\n0|{}\n" + tail)
+    set_out("state.seq", ("0|" + READY + "\n") + "0|{}\n0|{}\n" + tail)
     r = run_gate(env, "gate_cold_repower", timeout=60)
     assert r.returncode != 0
     assert "did not return to ready" in r.stdout
