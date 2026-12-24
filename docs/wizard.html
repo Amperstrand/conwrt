@@ -138,6 +138,19 @@ function populateVersions() {
   }
 }
 
+// <version-option>
+// The option a model starts on: the one that renders its own track's release.
+// The bake decides it (docs/wizard-bundle.json, `version_option`) — this page
+// has no network and cannot resolve a track — and "24" and "24.10" are one
+// option while they are one release. A bundle without the field, or a model
+// without an option (snapshot): the first.
+function versionForModel(m) {
+  const want = m && m.version_option;
+  const vsel = document.getElementById("version");
+  return (want && [...vsel.options].some(o => o.value === want)) ? want : BUNDLE.versions[0];
+}
+// </version-option>
+
 function renderAddons() {
   const box = document.getElementById("addons");
   box.innerHTML = "";
@@ -283,7 +296,7 @@ function applyUrlState() {
   const setVersionFromModel = (mid) => {
     const m = BUNDLE.models.find(x=>x.id===mid);
     const vsel = document.getElementById("version");
-    const want = p.get("version") || (m && m.version) || BUNDLE.versions[0];
+    const want = p.get("version") || versionForModel(m);
     if ([...vsel.options].some(o=>o.value===want)) vsel.value = want;
     state.version = vsel.value;
   };
@@ -294,7 +307,7 @@ function applyUrlState() {
     document.getElementById("model-search").value = `${m.description} (${m.id})`;
     setVersionFromModel(mid);
   } else {
-    state.model = ""; state.version = BUNDLE.versions[0];
+    state.model = ""; state.version = versionForModel(null);
     document.getElementById("version").value = state.version;
   }
   // pre-fill param values from URL after inputs are rendered
@@ -343,8 +356,7 @@ function wireEvents() {
     search.value = m ? `${m.description} (${m.id})` : id;
     list.style.display = "none";
     const vsel = document.getElementById("version");
-    const want = (m && m.version && [...vsel.options].some(o=>o.value===m.version)) ? m.version : BUNDLE.versions[0];
-    vsel.value = want; state.version = want;
+    vsel.value = versionForModel(m); state.version = vsel.value;
     update();
   }
   window.selectModel = selectModel;

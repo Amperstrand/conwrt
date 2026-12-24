@@ -332,9 +332,9 @@ def render(p: dict[str, Any]) -> str:
     w(f"ASU build request (POST {p['endpoint']}):")
     w(f"  distro:         {req['distro']}")
     note = {
-        "pinned-fallback": f'  <- branch "{p["requested_version"]}", pinned table; the live path asks ASU latest.json and may get a newer patch',
+        "pinned-fallback": f'  <- branch "{p["requested_version"]}", the release docs/wizard-bundle.json recorded; the live path asks ASU latest.json and may get a newer patch',
         "asu-latest": f'  <- branch "{p["requested_version"]}", ASU latest.json',
-        "unresolved": f'  !! a branch track ASU REJECTS ("{p["requested_version"]}"): no pinned or live release matches',
+        "unresolved": f'  !! a branch track ASU REJECTS ("{p["requested_version"]}"): the wizard bundle records no release of it, and neither would ASU',
         "alias": "  <- the SNAPSHOT alias",
         "explicit": "",
     }[p["version_source"]]

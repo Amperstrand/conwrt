@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 fm = importlib.import_module("firmware-manager")
+import profile.target as target
 
 
 class TestComputeCacheKey:
@@ -148,10 +149,17 @@ class TestResolveAsuVersion:
         assert fm.resolve_asu_version("24.10") == "24.10.8"
         assert fm.resolve_asu_version("25.12") == "25.12.5"
 
-    def test_unknown_track_uses_pinned_fallback(self, monkeypatch):
+    def test_unknown_track_uses_the_bundles_release(self, monkeypatch):
+        """latest.json unreachable: the track resolves to what the committed
+        wizard bundle was baked with — the project's record of the latest
+        stable releases, never a table of its own (it went stale with
+        25.12.7 and nothing said so)."""
         self._set_latest(monkeypatch, [])
-        assert fm.resolve_asu_version("25") == "25.12.6"
-        assert fm.resolve_asu_version("24") == "24.10.8"
+        recorded = target.bundle_releases()
+        assert fm.resolve_asu_version("25") == target.newest_release(recorded, "25")
+        assert fm.resolve_asu_version("24") == target.newest_release(recorded, "24")
+        assert fm.resolve_asu_version("24.10") == target.newest_release(recorded, "24.10")
+        assert target.newest_release(recorded, "25"), "the bundle records no 25.x release"
 
     def test_unknown_track_no_fallback_passthrough(self, monkeypatch):
         self._set_latest(monkeypatch, ["25.12.5"])

@@ -26,7 +26,7 @@ os.environ.setdefault("CONWRT_RUST_MIGRATION_DELAY", "0")
 # ---------------------------------------------------------------------------
 
 import importlib
-import re
+import json
 import shutil
 import stat
 import sys
@@ -163,59 +163,14 @@ def _config_inline_key_under_tmp():
 # and every PR red with it (#1258).
 #
 # Same tier, same switch as the ssh stub above: unless a tier wants the real
-# network, the resolver is frozen to the versions the committed bundle was
-# baked with. #589 froze it inside the bundle freshness check alone.
+# network, downloads.openwrt.org's release listing is frozen to the releases
+# the committed bundle was baked with. The rule that turns a listing into a
+# version stays real — only the source is replaced — so a bake, a render and
+# the ASU fallback all run the code that ships. #589 froze the resolver
+# inside the bundle freshness check alone.
 # ---------------------------------------------------------------------------
 
 WIZARD_BUNDLE = Path(__file__).resolve().parent.parent / "docs" / "wizard-bundle.json"
-_VERSION_IN_HEADER = re.compile(r"^# OpenWrt (\d+\.\d+(?:\.\d+)*) · ", re.MULTILINE)
-_wizard_bundle_state: tuple[tuple[int, int], tuple[set[int], dict[int, str]]] | None = None
-
-
-class TrackPin:
-    """A frozen resolver: the latest of track N is what the bundle was baked
-    with. `asked` lists the tracks the code under test has looked up; a pin
-    that is given a `seen` set also notes there which tests asked.
-    """
-
-    def __init__(self, tracks: set[int], recorded: dict[int, str], seen: set[str] | None = None):
-        self.tracks = tracks
-        self.recorded = recorded
-        self.seen = seen
-        self.asked: list[int] = []
-
-    def __call__(self, major: int) -> str:
-        self.asked.append(major)
-        if self.seen is not None:
-            self.seen.add(os.environ.get("PYTEST_CURRENT_TEST", "").split(" (")[0])
-        return self.recorded.get(major, "")
-
-
-def _wizard_bundle_tracks() -> tuple[set[int], dict[int, str]]:
-    """The bundle's tracks and the version each was baked with, read once
-    per state of the file. A track's version is read from the renders filed
-    under that track's own key, never from the first header met anywhere:
-    the bundle also lists "24.10", and the renders under that key carry
-    "24.10" itself.
-    """
-    global _wizard_bundle_state
-    st = WIZARD_BUNDLE.stat()
-    stamp = (st.st_mtime_ns, st.st_size)
-    if _wizard_bundle_state is not None and _wizard_bundle_state[0] == stamp:
-        return _wizard_bundle_state[1]
-    import json
-
-    bundle = json.loads(WIZARD_BUNDLE.read_text())
-    tracks = {int(v) for v in bundle["versions"] if v.isdigit()}
-    recorded: dict[int, str] = {}
-    for flows in bundle["rendered"].values():
-        for versions in flows.values():
-            for version, rend in versions.items():
-                found = _VERSION_IN_HEADER.search(rend["shell"]) if version.isdigit() else None
-                if found:
-                    recorded[int(version)] = found.group(1)
-    _wizard_bundle_state = (stamp, (tracks, recorded))
-    return tracks, recorded
 
 
 def _track_resolver():
@@ -225,29 +180,64 @@ def _track_resolver():
     return importlib.import_module("profile.target")
 
 
+def _here() -> str:
+    return os.environ.get("PYTEST_CURRENT_TEST", "").split(" (")[0]
+
+
+class TrackPin:
+    """A frozen resolver over the frozen listing: the latest of a track is
+    the newest release the bundle records under it. `tracks` is what the
+    bundle offers, `recorded` the release each resolves to, and `asked`
+    lists the tracks the code under test has looked up.
+    """
+
+    def __init__(self, releases: list[str], tracks: list[str]):
+        rule = _track_resolver().newest_release
+        self.tracks = set(tracks)
+        self.releases = releases
+        self.recorded = {track: rule(releases, track) for track in tracks}
+        self.asked: list[str] = []
+
+    def __call__(self, track) -> str:
+        self.asked.append(str(track))
+        return _track_resolver().newest_release(self.releases, str(track))
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _frozen_release_tracks():
     seen: set[str] = set()
     if os.environ.get("CONWRT_REAL_NETWORK") == "1":
         yield seen
         return
-    tracks, recorded = _wizard_bundle_tracks()
     target = _track_resolver()
-    live = target.latest_openwrt_version
-    target.latest_openwrt_version = TrackPin(tracks, recorded, seen)
+    releases = target.bundle_releases(WIZARD_BUNDLE)
+    live_listing, live_resolver = target.openwrt_releases, target.latest_openwrt_version
+
+    def frozen_listing() -> list[str]:
+        seen.add(_here())
+        return releases
+
+    # Resolved without the real resolver's cache: a test that replaces the
+    # listing (the lookup-failure test) must not be answered from it.
+    def frozen_resolver(track) -> str:
+        return target.newest_release(target.openwrt_releases(), str(track))
+
+    target.openwrt_releases = frozen_listing
+    target.latest_openwrt_version = frozen_resolver
     try:
         yield seen
     finally:
-        target.latest_openwrt_version = live
+        target.openwrt_releases = live_listing
+        target.latest_openwrt_version = live_resolver
         if seen:
             _session_notes.append(
-                f"[conwrt] the frozen track resolver answered {len(seen)} test(s) that render an OpenWrt track:")
+                f"[conwrt] the frozen release listing answered {len(seen)} test(s) that resolve an OpenWrt track:")
             _session_notes.extend(f"[conwrt]   {nodeid}" for nodeid in sorted(seen))
 
 
 @pytest.fixture
 def frozen_wizard_versions(request, monkeypatch) -> Iterator[TrackPin]:
-    """A pin of the test's own over the session's: the same frozen versions,
+    """A pin of the test's own over the session's: the same frozen releases,
     with `asked` counting from this test. For a test that compares renders
     with the bundle — in any tier — and it ends with
     `assert pin.tracks <= set(pin.asked)`: a render path that stops
@@ -259,16 +249,17 @@ def frozen_wizard_versions(request, monkeypatch) -> Iterator[TrackPin]:
     argument order, so the freeze goes on top.
     """
     seen = request.getfixturevalue("_frozen_release_tracks")
-    tracks, recorded = _wizard_bundle_tracks()
-    missing = sorted(tracks - recorded.keys())
+    target = _track_resolver()
+    tracks = list(json.loads(WIZARD_BUNDLE.read_text())["versions"])
+    pin = TrackPin(target.bundle_releases(WIZARD_BUNDLE), tracks)
+    missing = [track for track in tracks if not pin.recorded[track]]
     if missing:
         pytest.fail(
-            f"{WIZARD_BUNDLE.name} records no version for track "
-            f"{', '.join(map(str, missing))}: no render under it carries a "
-            "`# OpenWrt <version> ·` header"
+            f"{WIZARD_BUNDLE.name} records no release for track "
+            f"{', '.join(missing)}: no render under it carries a "
+            "`# OpenWrt <N.M.K> ·` header"
         )
-    pin = TrackPin(tracks, recorded)
-    monkeypatch.setattr(_track_resolver(), "latest_openwrt_version", pin)
+    monkeypatch.setattr(target, "latest_openwrt_version", pin)
     yield pin
     if pin.asked:
         seen.add(request.node.nodeid)

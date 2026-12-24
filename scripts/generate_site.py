@@ -7,16 +7,35 @@ SPA (``docs/wizard.html``) substitutes user-filled params client-side, so
 Python remains the sole renderer and the published site can never drift from
 the CLI — the same flow renders the live run, the script, the Markdown, and
 the web page.
+
+The one thing the bundle cannot carry is time: a track ("24", "25") is
+whatever the latest stable OpenWrt release is when this runs. So the bundle
+is a record with a date — regenerate it when upstream publishes.
+
+Two gates stand before a bundle is written (main): a track that names no
+release stops the bake (profile.target.UnresolvedTrack — it used to be
+rendered as itself, ``releases/26/``), and a render that does not name one
+full stable release — in its header, its firmware URL and its flash hint —
+is refused (unreleased_renders). The GitHub Pages deploy (device-matrix.yml)
+bakes live and runs no test: a bake that cannot reach the listing used to
+publish every track as itself.
 """
 from __future__ import annotations
 
 import datetime
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+
+import profile.target as target  # noqa: E402
+
+DEFAULT_OUT = ROOT / "docs" / "wizard-bundle.json"
 
 
 def _typename(t: type) -> str:
@@ -40,8 +59,44 @@ def _placeholder_params(flow) -> dict[str, str]:
     return {name: "{{" + name + "}}" for name in flow.params}
 
 
+def offered_tracks(tracks: list[str], resolve) -> list[str]:
+    """The tracks the wizard's version select offers: one option per outcome.
+
+    Two tracks that mean the same release today are one choice — "24" and
+    "24.10" while 24.10 is the only 24.x line — named by the first of them
+    with the tracks sorted, which is the broader spelling ("24" sorts before
+    "24.10"). A track that resolves to nothing is kept: there is nothing to
+    compare it with.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for track in sorted(tracks):
+        release = resolve(track)
+        if release:
+            if release in seen:
+                continue
+            seen.add(release)
+        out.append(track)
+    return out
+
+
+def version_option(track: str, options: list[str], resolve) -> str:
+    """The option a model on *track* starts on: the one that renders its
+    release.
+
+    The track itself when it is an option; else the first option that
+    resolves to the same release ("24" for a model on "24.10"); "" when
+    there is none. The page cannot decide this — it has no network, so it
+    cannot resolve a track — and used to fall back to the first option,
+    which is another release for a model on "25.12" (latent: no model is).
+    """
+    wanted = resolve(track)
+    return next((o for o in options if o == track or (wanted and resolve(o) == wanted)), "")
+
+
 def build_bundle() -> dict[str, Any]:
     sys.path.insert(0, str(ROOT / "scripts"))
+    import profile.target as target
     from flows import registry as flow_registry
     from flows.render import (render_flow_markdown, render_flow_shell,
                               with_default_password_step)
@@ -63,7 +118,14 @@ def build_bundle() -> dict[str, Any]:
         "params": _serialize_params(f.params),
     } for f in flow_registry().values()]
 
-    versions = sorted({m["version"] for m in models if m["version"] and m["version"] != "snapshot"})
+    tracks = sorted({m["version"] for m in models if m["version"] and m["version"] != "snapshot"})
+    resolve = target.latest_openwrt_version
+    versions = offered_tracks(tracks, resolve)
+    for m in models:
+        # what the page preselects: the option that renders the model's own
+        # track ("" for a snapshot model — it has no option; the page takes
+        # the first)
+        m["version_option"] = "" if m["version"] == "snapshot" else version_option(m["version"], versions, resolve)
 
     rendered: dict[str, dict[str, dict[str, dict[str, str]]]] = {}
     for flow in flow_registry().values():
@@ -117,10 +179,83 @@ def _addons_bundle(sample_model: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
+# Where a render names its release — render_flow_shell, render_flow_markdown —
+# and what the named thing is: a version, or a firmware URL. The flash hint
+# exists only in a flow with a flash step.
+_NAMED = (
+    (True, "shell", re.compile(r"^# OpenWrt (\S+) · ", re.M), "header", False),
+    (True, "shell", re.compile(r"^# firmware: (\S+)\s*$", re.M), "firmware URL", True),
+    (False, "shell", re.compile(r"--image <(\S+) image>"), "flash hint", False),
+    (True, "markdown", re.compile(r"^> OpenWrt \*\*(\S+)\*\* · ", re.M), "header", False),
+    (True, "markdown", re.compile(r"^> Firmware: `(\S+)`", re.M), "firmware URL", True),
+)
+
+
+def _render_problem(render: dict) -> str:
+    """"" when *render* names one full stable release everywhere it names a
+    release; else what is wrong with it."""
+    versions: dict[str, str] = {}
+    urls: list[tuple[str, str]] = []
+    for required, kind, pattern, what, is_url in _NAMED:
+        found = pattern.findall(render.get(kind) or "")
+        if not found:
+            if required:
+                return f"{kind} {what} missing"
+            continue
+        for text in found:
+            if is_url:
+                urls.append((f"{kind} {what}", text))
+            else:
+                versions[f"{kind} {what}"] = text
+    for key, text in versions.items():
+        if not target.is_stable_release(text):
+            return f'{key} says "{text}"'
+    release = next(iter(versions.values()))
+    for key, text in versions.items():
+        if text != release:
+            return f"{key} says {text}, not {release}"
+    for key, url in urls:
+        if (not url.startswith(f"{target.RELEASES_URL}{release}/targets/")
+                or "/../" in url
+                or not url.rsplit("/", 1)[-1].startswith(f"openwrt-{release}-")):
+            return f"{key} does not name {release}: {url}"
+    return ""
+
+
+def unreleased_renders(bundle: dict) -> list[str]:
+    """Every render in *bundle* that does not name one full stable release.
+
+    One row per render that does not — "model · flow · option: what" — so
+    the bake (main) refuses to write it and a test can name them. This is
+    the offline half of "a track is always a release": a release where a
+    release must be. Whether upstream still publishes the FILE the URL
+    names is the network half, and not checked here.
+    """
+    rows = []
+    for model_id, flows in bundle.get("rendered", {}).items():
+        for flow, options in flows.items():
+            for option, render in options.items():
+                problem = _render_problem(render)
+                if problem:
+                    rows.append(f"{model_id} · {flow} · {option}: {problem}")
+    return rows
+
+
 def main() -> None:
-    bundle = build_bundle()
+    try:
+        bundle = build_bundle()
+    except target.UnresolvedTrack as e:
+        raise SystemExit(str(e)) from None
+    out = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT_OUT
+    offenders = unreleased_renders(bundle)
+    if offenders:
+        print(f"{out} not written — {len(offenders)} render(s) name no release:", file=sys.stderr)
+        for row in offenders[:20]:
+            print(f"  {row}", file=sys.stderr)
+        if len(offenders) > 20:
+            print(f"  … and {len(offenders) - 20} more", file=sys.stderr)
+        raise SystemExit(1)
     bundle["generated_at"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    out = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "docs" / "wizard-bundle.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(bundle, indent=2))
     count = len(bundle["models"]) * len(bundle["flows"])

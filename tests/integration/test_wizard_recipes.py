@@ -112,13 +112,13 @@ class TestBundleFreshness:
         committed = _load_bundle()
 
         # Freeze upstream version resolution (#589, #1258): build_bundle
-        # resolves short version keys ("24"/"25") against LIVE
-        # downloads.openwrt.org via latest_openwrt_version(), so an upstream
-        # point release makes any committed bundle stale with zero code
-        # drift — and an offline run resolves differently than an online
-        # one. The fixture pins the resolution to the full versions the
-        # committed bundle already recorded, so this check asserts CODE
-        # freshness (recipes, models, renderers) only.
+        # resolves the tracks ("24"/"25") against LIVE downloads.openwrt.org
+        # via latest_openwrt_version(), so an upstream point release makes
+        # any committed bundle stale with zero code drift — and an offline
+        # run resolves differently than an online one. The fixture freezes
+        # the release listing to the releases the committed bundle already
+        # records, so this check asserts CODE freshness (recipes, models,
+        # renderers, which tracks are offered) only.
         regenerated = build_bundle()
         committed.pop("generated_at", None)
         regenerated.pop("generated_at", None)

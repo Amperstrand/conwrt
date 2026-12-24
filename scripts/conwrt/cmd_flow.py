@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from flows import registry as flow_registry
 from flows.render import render_flow_markdown, render_flow_shell, with_default_password_step
 from model_loader import load_model
+from profile.target import UnresolvedTrack
 
 
 def _parse_overrides(items: list[str]) -> dict[str, str]:
@@ -85,19 +86,21 @@ def cmd_flow(args: SimpleNamespace) -> int:
 
     model = load_model(args.model_id)
 
-    if flow_command == "script":
-        sys.stdout.write(render_flow_shell(flow, model, params, version=args.version))
-        return 0
-
-    if flow_command == "instructions":
-        sys.stdout.write(render_flow_markdown(flow, model, params, version=args.version))
-        return 0
-
-    if flow_command == "run":
-        script = render_flow_shell(flow, model, params, version=args.version)
-        env = {**os.environ, "IP": args.ip}
-        sys.stderr.write(f"[flow] running {flow.name} on {args.model_id} at {args.ip}\n")
-        sys.stderr.write("[flow] (assumes the router is already flashed and reachable)\n")
-        return subprocess.run(["sh", "-c", script], env=env).returncode
-
-    raise SystemExit(f"Unknown flow command: {flow_command!r}")
+    try:
+        if flow_command == "script":
+            sys.stdout.write(render_flow_shell(flow, model, params, version=args.version))
+        elif flow_command == "instructions":
+            sys.stdout.write(render_flow_markdown(flow, model, params, version=args.version))
+        elif flow_command == "run":
+            script = render_flow_shell(flow, model, params, version=args.version)
+            env = {**os.environ, "IP": args.ip}
+            sys.stderr.write(f"[flow] running {flow.name} on {args.model_id} at {args.ip}\n")
+            sys.stderr.write("[flow] (assumes the router is already flashed and reachable)\n")
+            return subprocess.run(["sh", "-c", script], env=env).returncode
+        else:
+            raise SystemExit(f"Unknown flow command: {flow_command!r}")
+    except UnresolvedTrack as e:
+        # a track that names no release is not rendered as itself
+        # (releases/26/ is a 404): one line, nothing on stdout, exit 1
+        raise SystemExit(str(e)) from None
+    return 0

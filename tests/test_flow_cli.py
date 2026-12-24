@@ -211,10 +211,10 @@ def moved_release(monkeypatch):
     answers a version nobody has baked with. Yields what asked it."""
     import profile.target as target
 
-    asked: list[int] = []
+    asked: list[str] = []
 
-    def moved(major: int) -> str:
-        asked.append(major)
+    def moved(track) -> str:
+        asked.append(str(track))
         return "99.99.9"
 
     monkeypatch.setattr(target, "latest_openwrt_version", moved)
@@ -230,19 +230,19 @@ def test_a_track_render_is_a_live_lookup(moved_release, capsys):
                         version="25", overrides=_net4sats_placeholders()))
     assert rc == 0
     assert "# OpenWrt 99.99.9 · " in capsys.readouterr().out
-    assert moved_release == [25]
+    assert moved_release == ["25"]
 
 
 def test_the_freeze_holds_against_a_release_that_moved(moved_release, frozen_wizard_versions, capsys):
     """The release moves first, the freeze goes on top (fixtures are set up
     in argument order), and the render asks the freeze alone."""
-    recorded = frozen_wizard_versions.recorded[25]
+    recorded = frozen_wizard_versions.recorded["25"]
     rc = cmd_flow(_args(flow_command="script", flow="net4sats", model_id="dlink-covr-x1860-a1",
                         version="25", overrides=_net4sats_placeholders()))
     assert rc == 0
     assert f"# OpenWrt {recorded} · " in capsys.readouterr().out
     assert moved_release == [], "the render asked the network, not the freeze"
-    assert frozen_wizard_versions.asked == [25]
+    assert frozen_wizard_versions.asked == ["25"]
 
 
 def test_the_tier_keeps_a_track_render_off_the_network(monkeypatch, capsys):
@@ -257,16 +257,73 @@ def test_the_tier_keeps_a_track_render_off_the_network(monkeypatch, capsys):
     real_run = subprocess.run
 
     def recording_run(cmd, *args, **kwargs):
-        started.append(cmd[0])
+        if cmd[0] == "curl":
+            # The lookup, refused: this test must be able to go red without
+            # putting the unit tier on the network to get there.
+            started.append(cmd[0])
+            raise OSError("the unit tier has no network")
         return real_run(cmd, *args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", recording_run)
     rc = cmd_flow(_args(flow_command="script", flow="net4sats", model_id="dlink-covr-x1860-a1",
                         version="25", overrides=_net4sats_placeholders()))
+    assert "curl" not in started, "the render ran a lookup"
     assert rc == 0
     out = capsys.readouterr().out
     assert re.search(r"^# OpenWrt \d+\.\d+\.\d+ · ", out, re.MULTILINE), out.splitlines()[2]
-    assert "curl" not in started, "the render ran a lookup"
+
+
+def test_a_track_that_names_no_release_is_refused_before_anything_is_printed(monkeypatch, capsys):
+    """`--version 26` used to render `releases/26/` and exit 0: a URL that
+    does not exist, at the top of a script that starts with a download. No
+    source names the track, so every flow command prints one line — what
+    was asked, why, the way out — and fails; nothing on stdout, nothing run."""
+    import profile.target as target
+
+    monkeypatch.setattr(target, "latest_openwrt_version", lambda track: "")
+    monkeypatch.setattr(target, "openwrt_releases", lambda: ["24.10.8", "25.12.7"])
+    for command in ("script", "instructions", "run"):
+        with pytest.raises(SystemExit) as stopped:
+            cmd_flow(_args(flow_command=command, flow="net4sats", model_id="dlink-covr-x1860-a1",
+                           version="26", overrides=_net4sats_placeholders()))
+        assert stopped.value.code == (
+            'track "26" names no release — https://downloads.openwrt.org/releases/ lists no 26.x stable '
+            'release (2 listed). Pass a full release (--version N.M.K).'), command
+        assert capsys.readouterr() == ("", ""), command
+
+
+def _target_as_it_ships():
+    """profile.target in a copy of its own: the lookup chain as it ships
+    (the tier's freeze replaces it in the module every render calls)."""
+    import importlib.util
+
+    import profile.target as target
+    spec = importlib.util.spec_from_file_location("profile.target", target.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_an_unreadable_listing_renders_the_release_the_bundle_recorded(monkeypatch, capsys):
+    """Offline, a track is still a release — the one docs/wizard-bundle.json
+    recorded when it was baked — and stderr says so. It used to be the
+    track as given, and not a word: `releases/25/`, the #1390 404 under
+    another trigger."""
+    import profile.target as target
+    live = _target_as_it_ships()
+    monkeypatch.setattr(target, "latest_openwrt_version", live.latest_openwrt_version)
+    monkeypatch.setattr(live, "openwrt_releases", lambda: [])
+    recorded = target.newest_release(target.bundle_releases(), "25")
+    assert recorded, "the committed bundle records no 25.x release"
+    rc = cmd_flow(_args(flow_command="script", flow="net4sats", model_id="dlink-covr-x1860-a1",
+                        version="25", overrides=_net4sats_placeholders()))
+    assert rc == 0
+    out, err = capsys.readouterr()
+    assert f"# OpenWrt {recorded} · " in out
+    assert f"/releases/{recorded}/" in out
+    assert err == (
+        "conwrt: https://downloads.openwrt.org/releases/ could not be read — "
+        f"track 25 is {recorded}, the release wizard-bundle.json recorded when it was last baked\n")
 
 
 def test_the_wizard_publishes_the_script_the_cli_runs(capsys, frozen_wizard_versions):
