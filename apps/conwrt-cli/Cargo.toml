@@ -42,6 +42,10 @@ serde_json = { workspace = true }
 xz2 = { version = "0.1", features = ["static"] }
 [dev-dependencies]
 httpmock = "0.7"
+# the SSH fixture the executor crate's tests host a unit with (its module is
+# shared by path); the same version conwrt-local-std builds against
+russh = "0.65.4"
+rand = "0.10"
 conwrt-provision = { path = "../../crates/conwrt-provision" }
 serde_json = { workspace = true }
 tempfile = "3"

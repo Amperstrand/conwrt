@@ -2298,7 +2298,7 @@ fn cmd_fingerprint(
         }
     };
     println!("host key:   {}", session.presented_key.fingerprint);
-    persist_new_host_key(
+    say_new_host_key(
         &kh_path,
         &target.addr,
         &session.presented_key,
@@ -2424,7 +2424,7 @@ fn cmd_apply(
         }
     };
     println!("host key:   {}", session.presented_key.fingerprint);
-    persist_new_host_key(
+    say_new_host_key(
         &kh_path,
         &target.addr,
         &session.presented_key,
@@ -4085,28 +4085,47 @@ fn cmd_agent(command: AgentCommand) -> ExitCode {
 /// After a successful connection, persist a first-use host key so the
 /// trust ladder's changed-key refusal protects *later* invocations
 /// (TOFU with a throwaway store accepts any spoofed endpoint once).
+/// Remember a first-use host key in the persistent store.
+///
+/// Returns the line to show when one was recorded — the CALLER says where
+/// it goes: `profile check --json` keeps stdout to the object alone
+/// (#1410: this line used to be printed here, ahead of the object, and a
+/// caller parsing stdout as JSON found nothing to parse). `Err` when the
+/// store refused: an unpersisted pin would make every later run a silent
+/// first-use (Codex P1 on #207), so the caller must abort, not go on.
 pub(crate) fn persist_new_host_key(
     kh_path: &Path,
     addr: &str,
     key: &HostKeyView,
     known_before: &[HostKeyView],
-) {
+) -> Result<Option<String>, String> {
     if known_before.iter().any(|k| k == key) {
-        return; // already pinned in the persistent store
+        return Ok(None); // already pinned in the persistent store
     }
     use conwrt_core::ssh::TrustStore;
     let mut store = FileTrustStore::new(kh_path.to_path_buf());
     if let Err(e) = store.remember(addr, key) {
-        // An unpersisted pin would make every later run a silent
-        // first-use (Codex P1 on #207) — abort instead.
-        eprintln!("error: {e}");
-        std::process::exit(2);
+        return Err(e.to_string());
     }
-    println!(
+    Ok(Some(format!(
         "host key:   {} (first use; recorded in {})",
         key.fingerprint,
         kh_path.display()
-    );
+    )))
+}
+
+/// [`persist_new_host_key`] for the commands whose report is prose on
+/// stdout, as it always was: the line is printed, and a store that refuses
+/// ends the run.
+fn say_new_host_key(kh_path: &Path, addr: &str, key: &HostKeyView, known_before: &[HostKeyView]) {
+    match persist_new_host_key(kh_path, addr, key, known_before) {
+        Ok(Some(line)) => println!("{line}"),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

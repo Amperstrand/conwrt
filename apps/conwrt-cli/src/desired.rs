@@ -567,12 +567,21 @@ pub(crate) fn cmd_profile(args: ProfileFileArgs) -> ExitCode {
     say(format!("host key:   {}", session.presented_key.fingerprint));
     say(format!("target:     {ip}:{}", args.port));
     if args.learn_host_key {
-        persist_new_host_key(
+        match persist_new_host_key(
             &known_hosts,
             &target.addr,
             &session.presented_key,
             &known_before,
-        );
+        ) {
+            // under --json stdout holds the object alone (#1410): the
+            // first-use line is for the operator, so it goes to stderr
+            Ok(Some(line)) if json => eprintln!("{line}"),
+            Ok(Some(line)) => println!("{line}"),
+            Ok(None) => {}
+            Err(e) => {
+                return stopped_before_contact(json, "host_key_store", format!("error: {e}"));
+            }
+        }
     }
 
     let secrets = conwrt_profiles::HostSecretStore;
