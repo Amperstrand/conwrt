@@ -257,7 +257,7 @@ def test_ipv6_only_config_renders_v6_rules():
     covered at the model/render level; the runtime scenario list records the
     fixture limitation in BENCHMARKS.md.
     """
-    from multiwan.model import MultiWANConfig, Member, Policy, Uplink
+    from multiwan.model import Member, MultiWANConfig, Policy
 
     cfg = MultiWANConfig(
         backend="mwan3",
