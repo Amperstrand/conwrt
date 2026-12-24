@@ -408,6 +408,47 @@ also prints (`already-installed` contains `installed`). The playbook sets
 stdout — a carriage return broke the both-directions gate on a unit that was
 eligible and would have passed `ifdown "wwan\r"`.
 
+### The run says which mode it proved, and what it did not (conwrt#1232)
+
+A green gate is not the same claim on every bench. On this unit the fallback is
+the spent cellular line: steerable, forwarding, and dropped at the carrier. The
+gate can therefore pass while internet moved in ONE direction only — the
+selection, the live policy and the fallback forward counter all move, and
+nothing proves the fallback reached the internet. A `PLAY RECAP` reading `ok`
+then says more than was measured, which is the substitution this lane exists to
+prevent.
+
+Since #1232 the gate probes the fallback itself while it is selected:
+
+```
+other=<fallback leg>
+dev="$(ubus call network.interface.$other status | jsonfilter -e '@.l3_device')"
+ping -c 3 -W 2 -I "$dev" 1.1.1.1
+```
+
+The probe is a **measurement, not an assertion** (`failed_when: false`): a dead
+fallback is the expected answer on this bench, and the packet-counter proof
+still has to run after it. The result decides the mode, and the mode decides the
+claim:
+
+- `mode=full` — the fallback answered a packet while it was selected **and** the
+  restored leg answers again. Internet moved both ways.
+- `mode=degraded` — anything else, whatever the daemon's per-leg health said.
+  The run prints `internet-moved-both-ways=no` and a line naming the direction
+  that was not proven.
+
+Both end in one machine-readable line a report can quote verbatim:
+
+```
+failover-evidence: mode=degraded internet-moved-both-ways=no trusted=wwan fallback=wwan0 fallback-probe=fallback-internet=no
+```
+
+The mode is derived from the probe, never from `healthy=yes`: two legs reporting
+health is a claim about a leg, not a packet through it. A unit where **no** leg
+carries internet (`net=0`) is refused before the `ifdown` — faulting there moves
+a selection between two dead ends and then cannot prove the restore direction
+either, which is a red for a reason that is not a defect.
+
 ## Defects this work pinned
 
 | Defect | Evidence | Pinned by |
