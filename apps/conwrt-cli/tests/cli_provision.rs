@@ -580,8 +580,14 @@ fn an_artifact_is_content_addressed_and_rides_the_envelope() {
         "the digest is verified before install"
     );
     assert!(
-        payload.script.contains("install -m 755"),
-        "the mode rides the install"
+        payload.script.contains("chmod 755 '/usr/bin/backend'"),
+        "the mode rides the chmod (busybox has no install)"
+    );
+    assert!(
+        payload
+            .script
+            .contains("mv '/tmp/conwrt-provision.backend' '/usr/bin/backend'"),
+        "the verified file moves into place"
     );
     let check = payload
         .checks

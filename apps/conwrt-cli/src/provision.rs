@@ -256,12 +256,17 @@ fn build(args: EnvelopeArgs) -> ExitCode {
     // the artifacts ride the SAME guarded script (still under `set -e`
     // and the deadman trap): fetch from the provisioning server — the
     // script's CONWRT_PROVISION_SERVER is the transport's base URL —
-    // verify the fleet-signed digest, install, prove by digest
+    // verify the fleet-signed digest, install, prove by digest. The
+    // steps splice in BEFORE the service block: the plan's service ops
+    // reference the very files the artifacts place (a service enable
+    // for an init the artifact has not installed yet would die under
+    // set -e — the ordering bug the VM e2e found).
+    let mut artifact_block = String::new();
     let mut artifacts = Vec::new();
     for spec in &args.artifacts {
         match artifact_steps(spec) {
             Ok((name, steps, check)) => {
-                script.push_str(&steps);
+                artifact_block.push_str(&steps);
                 checks.push(check);
                 artifacts.push(name);
             }
@@ -270,6 +275,13 @@ fn build(args: EnvelopeArgs) -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    }
+    if !artifact_block.is_empty() {
+        let at = script
+            .find("\n# service ")
+            .map(|i| i + 1)
+            .unwrap_or(script.len());
+        script.insert_str(at, &artifact_block);
     }
     let payload = Payload {
         profile_id: compiled.profile_id.clone(),
@@ -486,10 +498,18 @@ fn artifact_steps(
     }
     let temp = format!("/tmp/conwrt-provision.{name}");
     let target = format!("{dest}/{name}");
+    // BusyBox has no `install` applet on OpenWrt: mv + chmod (the
+    // digest was already verified in place, so the move cannot smuggle
+    // different bytes)
     let steps = format!(
-        "\n# --- artifact {name}: fleet-signed digest {sha} ---\n         mkdir -p '{dest}'\n         uclient-fetch -q -O '{temp}' \"$CONWRT_PROVISION_SERVER/artifact/{sha}\" 2>/dev/null \\\n\
-          || wget -q -O '{temp}' \"$CONWRT_PROVISION_SERVER/artifact/{sha}\" \\\n\
-          || curl -fsS -o '{temp}' \"$CONWRT_PROVISION_SERVER/artifact/{sha}\"\n         echo '{sha}  {temp}' | sha256sum -c -\n         install -m {mode:o} '{temp}' '{target}'\n         rm -f '{temp}'\n"
+        "\n# --- artifact {name}: fleet-signed digest {sha} ---\n\
+         \x20mkdir -p '{dest}'\n\
+         \x20uclient-fetch -q -O '{temp}' \"$CONWRT_PROVISION_SERVER/artifact/{sha}\" 2>/dev/null \\\n\
+         \x20 || wget -q -O '{temp}' \"$CONWRT_PROVISION_SERVER/artifact/{sha}\" \\\n\
+         \x20 || curl -fsS -o '{temp}' \"$CONWRT_PROVISION_SERVER/artifact/{sha}\"\n\
+         \x20echo '{sha}  {temp}' | sha256sum -c -\n\
+         \x20mv '{temp}' '{target}'\n\
+         \x20chmod {mode:o} '{target}'\n"
     );
     let check = conwrt_provision::envelope::PayloadCheck {
         description: format!("{target} is the fleet-signed artifact"),
