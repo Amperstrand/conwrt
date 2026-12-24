@@ -211,6 +211,39 @@ fn render_reports_the_declared_bssids_and_never_says_ok() {
 }
 
 #[test]
+fn render_prints_each_plan_warning_once() {
+    // #1373: `print_plan` printed the plan's warnings and so did its
+    // caller — every WARNING came out twice, and a warning seen twice
+    // reads as two problems. The exact lines, in order: one per warning.
+    let positional = PROFILE.replace(
+        "[uci_absent]",
+        "[uci.\"dhcp.@dnsmasq[0]\"]\ninterface = [\"lan\"]\n\n\
+         [uci.\"system.@system[0]\"]\nhostname = \"ap\"\n\n[uci_absent]",
+    );
+    let file = profile(&positional);
+    let case = run(&["render", "--profile", &file, "--model-id", MODEL]);
+    assert_eq!(case.code, 0, "{}{}", case.stdout, case.stderr);
+    let why = "is matched by position: this plan does not create it, and applies wherever that \
+               position is on the device — compare against a live state (check) before applying";
+    let warnings: Vec<&str> = case
+        .stderr
+        .lines()
+        .filter(|line| line.starts_with("WARNING: "))
+        .collect();
+    assert_eq!(
+        warnings,
+        vec![
+            format!("WARNING: dhcp.@dnsmasq[0] {why}"),
+            format!("WARNING: system.@system[0] {why}"),
+        ],
+        "stderr: {}",
+        case.stderr
+    );
+    // and the plan itself still prints
+    assert!(case.stdout.contains("plan:       "), "{}", case.stdout);
+}
+
+#[test]
 fn two_ap_interfaces_on_one_address_are_a_finding_even_offline() {
     // the exit code does not move: the radios are not drift
     let twice = PROFILE.replace(

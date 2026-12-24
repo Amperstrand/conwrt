@@ -190,10 +190,16 @@ fn reconnect_as(
     }
 }
 
-fn print_plan(plan: &Plan) {
+/// The plan's warnings, on stderr, once. The callers print them, not
+/// `print_plan`: `check` has warnings to print when there is no
+/// operation to show, and printed them twice when both did it (#1373).
+fn show_warnings(plan: &Plan) {
     for warning in &plan.warnings {
         eprintln!("WARNING: {warning}");
     }
+}
+
+fn print_plan(plan: &Plan) {
     // one operation can print several lines (a section and its options)
     let lines: usize = plan
         .ops
@@ -221,9 +227,7 @@ fn show_inspection(look: &ProfileInspection) -> bool {
         identity.hostname.as_deref().unwrap_or("?")
     );
     let compiled = &look.compiled;
-    for warning in &compiled.plan.warnings {
-        eprintln!("WARNING: {warning}");
-    }
+    show_warnings(&compiled.plan);
     for reference in &compiled.unresolved {
         eprintln!("UNRESOLVED: {reference}");
     }
@@ -532,9 +536,7 @@ fn render(profile: &DesiredProfile, model: &DeviceModel) -> ExitCode {
                 "model:      {} — assumes a confirmed OpenWrt unit of it",
                 model.id
             );
-            for warning in &compiled.plan.warnings {
-                eprintln!("WARNING: {warning}");
-            }
+            show_warnings(&compiled.plan);
             print_plan(&compiled.plan);
             // the declared half works offline; the rest is said to be
             // not checked rather than left unsaid
