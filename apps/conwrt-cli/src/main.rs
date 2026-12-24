@@ -45,6 +45,7 @@ mod analyze;
 mod blankdl;
 mod desired;
 mod hdr2;
+mod profile_json;
 mod provision;
 #[cfg(target_os = "linux")]
 mod recovery_flash;
@@ -2002,6 +2003,7 @@ fn main() -> ExitCode {
                 learn_host_key: target.learn_host_key,
                 relearn_host_key: target.relearn_host_key,
                 neighbors: target.neighbors,
+                json: target.json,
                 dir: target.dir,
             })
         }

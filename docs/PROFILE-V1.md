@@ -32,6 +32,51 @@ Exit codes: **0** in the declared state (or converged after `--execute`),
 **1** drift, a refusal, or an apply that did not converge, **2** could
 not run (bad file, unknown model, connect failure, collector failure).
 
+## `--json`: the same verdict for a caller (#1357)
+
+`conwrt profile check … --json` (and `apply` as a dry run) prints one
+object on stdout instead of the prose. The exit codes do not change and
+the object repeats the code in `exit`; stderr still carries the
+warnings. Without the flag the text is as it was.
+
+```json
+{
+  "schema": "conwrt.profile-check.v1",
+  "verdict": "declared | differs | refused | error",
+  "refusal": {"kind": "…", "message": "…"} | null,
+  "drift": [{"target": "…", "kind": "…", "detail": "…"}] | null,
+  "host_key": {"fingerprint": "SHA256:…", "trust": "pinned|learned|stored"} | null,
+  "staged": [{"config": "…", "lines": 2, "would_commit": true}] | null,
+  "would_arm_deadman": true | false | null,
+  "bssid": {"status": "ok|finding|not_checked", "findings": [], "not_checked": []} | null,
+  "exit": 0
+}
+```
+
+- `verdict` follows the exit code: `declared` is 0, `differs` is 1 with
+  no refusal, `refused` is 1 with one, `error` is 2.
+- `refusal.kind` names the gate — `staged`, `board_mismatch`,
+  `not_openwrt`, `model_mismatch`, `release_disagreement`,
+  `unresolved`, `placeholders`, `compile`; for a run that could not
+  complete, `transport`, `collector`, or what stopped it before a
+  connection (`usage`, `profile_file`, `model`, `model_mismatch`,
+  `auth`, `host_key_store`, `runtime`).
+- A value is `null` when the run could not know it, never absent and
+  never empty: a refusal before the device was read leaves `drift`
+  null, because "not compared" and "compared, nothing differs" are
+  different answers. `staged` is empty when the device was read and
+  `uci changes` holds nothing.
+- Nothing in the object can hold a secret value. A drift entry carries
+  the compiler's redacted `detail` line — not separate declared and
+  live values, which the compiler does not carry today. A staged change
+  is named by config with a line count.
+- `staged` is reported where the text does not show it: `check` never
+  refused on staged changes, so the object knows more than the prose
+  there. `would_commit` says an apply would write them (`uci commit
+  <config>` writes the whole staging delta of that config).
+- `bssid` is `null` when the profile declares no AP interface;
+  `not_checked` is never read as `ok` (the rule of the section below).
+
 ## The file
 
 ```toml
