@@ -17,6 +17,10 @@
 //!   [`Plan`](conwrt_core::plan::Plan) and a drift report. An in-sync
 //!   device yields a plan with no ops and no checks; every op a delta
 //!   does carry is paired with the check that proves it.
+//! - [`bssid`] — whether the AP interfaces a profile declares beacon on
+//!   addresses nobody else beacons on (#1278): the declared `macaddr`s,
+//!   the device's live addresses, and a scan the operator passes in.
+//!   Whatever could not be read is "not checked", never "ok".
 //! - [`parse`] (feature `toml`) — the file format.
 //!
 //! Tier-A crate (ADR-0002): `no_std` + `alloc`; the `std` feature adds the
@@ -26,6 +30,7 @@
 
 extern crate alloc;
 
+pub mod bssid;
 pub mod compile;
 pub mod desired;
 pub mod live;
@@ -33,6 +38,7 @@ pub mod live;
 pub mod parse;
 pub mod secrets;
 
+pub use bssid::{BssidCheck, BssidFinding, DeclaredAp, Neighbours, Scan, ScanBss, ScanError};
 pub use compile::{
     CompileError, Compiled, DIGEST_PLACEHOLDER, DriftItem, DriftKind, carries_placeholders,
     compile, staged_the_apply_would_commit,
@@ -41,7 +47,10 @@ pub use desired::{
     DesiredProfile, Hooks, Module, ProfileError, ProfileHeader, ProfileValue, SCHEMA_VERSION,
     ServiceState, StateBlock, UciAbsent, UciSection,
 };
-pub use live::{LiveConfig, LiveSection, LiveService, LiveState, LiveValue, render_collect_script};
+pub use live::{
+    InterfaceRead, LiveConfig, LiveInterface, LiveSection, LiveService, LiveState, LiveValue,
+    render_collect_script,
+};
 #[cfg(feature = "toml")]
 pub use parse::parse_profile;
 #[cfg(feature = "std")]

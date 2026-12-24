@@ -4,10 +4,16 @@
 //! [`render_collect_script`] builds the script; it only reads: the
 //! installed package list, which init scripts exist and their
 //! enabled/running state, `uci export` of every config the profile touches,
-//! SHA-256 digests of the secret-valued options, and the staged-change
-//! list. [`LiveState::parse`] turns the output into the model the compiler
-//! diffs against. Values that look like secrets are collected as digests
-//! only, and every `Debug` impl here prints sizes, never values.
+//! SHA-256 digests of the secret-valued options, the staged-change list,
+//! and — when the profile touches `wireless` — the wireless interfaces
+//! as `iw dev <if> info` reports them. [`LiveState::parse`] turns the
+//! output into the model the compiler diffs against. Values that look
+//! like secrets are collected as digests only, and every `Debug` impl
+//! here prints sizes, never values.
+//!
+//! The interface read is advisory: nothing is planned against it (the
+//! BSSID check in [`crate::bssid`] reads it), so a failed read lands in
+//! [`LiveState::interfaces_read`], never in [`LiveState::parse_errors`].
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -81,6 +87,50 @@ pub struct LiveService {
     pub running: bool,
 }
 
+/// One wireless interface, as `iw dev <if> info` reports it.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct LiveInterface {
+    /// Interface name (`phy0-ap0`).
+    pub ifname: String,
+    /// The `iw` type (`AP`, `managed`, `mesh`, …).
+    pub kind: String,
+    /// The address (`addr`), empty when none was read.
+    pub addr: String,
+    /// The SSID (`ssid`), empty when none was read.
+    pub ssid: String,
+    /// `4addr: on` — the station side of a WDS link, which beacons
+    /// nothing under its own address.
+    pub four_addr: bool,
+}
+
+impl fmt::Debug for LiveInterface {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveInterface")
+            .field("ifname", &self.ifname)
+            .field("kind", &self.kind)
+            .field("addr", &self.addr.len())
+            .field("ssid", &self.ssid.len())
+            .field("four_addr", &self.four_addr)
+            .finish()
+    }
+}
+
+/// How the collector's interface read went. Advisory: it never stops a
+/// compile, it only leaves the BSSID check with less to compare.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum InterfaceRead {
+    /// The collector reported no interfaces: the profile touches no
+    /// `wireless` config.
+    #[default]
+    NotReported,
+    /// Every interface was read.
+    Read,
+    /// `iw` is not installed on the device.
+    NoIw,
+    /// Part of the read failed; why. Whatever was read before is kept.
+    Unreadable(String),
+}
+
 /// Everything one collector run learned about the device.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct LiveState {
@@ -101,6 +151,10 @@ pub struct LiveState {
     /// The release the device reports (`DISTRIB_RELEASE`), or `None`
     /// when `/etc/openwrt_release` is absent or unreadable.
     pub release: Option<String>,
+    /// The wireless interfaces, when the profile touches `wireless`.
+    pub interfaces: Vec<LiveInterface>,
+    /// How the interface read went.
+    pub interfaces_read: InterfaceRead,
     /// Anything in the collector output that could not be understood. A
     /// non-empty list means the state is incomplete and must not be
     /// planned against.
@@ -129,10 +183,63 @@ impl fmt::Debug for LiveState {
             .field("digests", &self.digests.len())
             .field("staged_changes", &self.staged_changes.len())
             .field("release", &self.release)
+            .field("interfaces", &self.interfaces.len())
+            .field("interfaces_read", &self.interfaces_read)
             .field("parse_errors", &self.parse_errors)
             .finish()
     }
 }
+
+impl LiveState {
+    /// Note that the interface read is not whole. The first reason is
+    /// kept; the read is advisory, so this never reaches `parse_errors`.
+    fn interfaces_unreadable(&mut self, why: String) {
+        if !matches!(self.interfaces_read, InterfaceRead::Unreadable(_)) {
+            self.interfaces_read = InterfaceRead::Unreadable(why);
+        }
+    }
+
+    /// The block ended without a failure: the read is whole, unless an
+    /// earlier line already left it incomplete.
+    fn interfaces_read_complete(&mut self) {
+        if !matches!(self.interfaces_read, InterfaceRead::Unreadable(_)) {
+            self.interfaces_read = InterfaceRead::Read;
+        }
+    }
+}
+
+/// The interface read of the collector: every interface `iw dev` lists,
+/// one `@if-name` record per interface. Read-only: `iw dev <if> info`
+/// is a netlink query, it triggers no scan and changes nothing.
+///
+/// A multi-link device (Wi-Fi 7 MLO) keeps one address per link, printed
+/// as `link addr` lines; one address would not be the whole of its
+/// BSSIDs, so such an interface is reported as `@if-links` — not read.
+const INTERFACES: &str = "if command -v iw >/dev/null 2>&1; then\n\
+     \x20for i in $(iw dev 2>/dev/null | awk '$1==\"Interface\" {print $2}'); do\n\
+     \x20 if info=$(iw dev \"$i\" info 2>/dev/null); then\n\
+     \x20  echo \"@if-name $i\"\n\
+     \x20  printf '%s\\n' \"$info\" | awk -v ifname=\"$i\" '\n\
+     \x20   $1 == \"addr\"   { a = $2 }\n\
+     \x20   $1 == \"ssid\"   { sub(/^[ \\t]*ssid[ \\t]+/, \"\"); s = $0 }\n\
+     \x20   $1 == \"type\"   { t = $2 }\n\
+     \x20   $1 == \"4addr:\" { f = $2 }\n\
+     \x20   $1 == \"link\" && $2 == \"addr\" { links = 1 }\n\
+     \x20   END {\n\
+     \x20    if (links) { printf \"@if-links %s\\n\", ifname; exit }\n\
+     \x20    printf \"@if-type %s\\n\", t\n\
+     \x20    printf \"@if-addr %s\\n\", a\n\
+     \x20    printf \"@if-ssid %s\\n\", s\n\
+     \x20    printf \"@if-4addr %s\\n\", (f == \"on\" ? \"on\" : \"off\")\n\
+     \x20   }'\n\
+     \x20 else\n\
+     \x20  echo \"@if-failed $i\"\n\
+     \x20 fi\n\
+     \x20done\n\
+     \x20echo '@if-end read'\n\
+     else\n\
+     \x20echo '@if-end no-iw'\n\
+     fi\n";
 
 /// Build the read-only collector script for one profile.
 #[must_use]
@@ -141,7 +248,8 @@ pub fn render_collect_script(profile: &DesiredProfile) -> String {
     script.push_str(
         "# conwrt profile collector: READ-ONLY. Package and service state, `uci export`\n\
          \x20# of the configs the profile touches, SHA-256 digests of its secret-valued options,\n\
-         \x20# and the staged-change list. Nothing here writes.\n",
+         \x20# the staged-change list, and (for a profile that touches wireless) what `iw dev`\n\
+         \x20# reports of the interfaces. Nothing here writes and nothing is asked of the radios.\n",
     );
     script.push_str(&format!("echo '{BEGIN}'\n"));
 
@@ -204,6 +312,16 @@ pub fn render_collect_script(profile: &DesiredProfile) -> String {
     }
 
     script.push_str("echo '@changes'\nuci -q changes 2>/dev/null\n");
+    // the interfaces only when the profile touches wireless: a plan for
+    // a device without it asks `iw` for nothing
+    if profile
+        .touched_configs()
+        .iter()
+        .any(|config| config == "wireless")
+    {
+        script.push_str("echo '@if'\n");
+        script.push_str(INTERFACES);
+    }
     script.push_str(&format!("echo '{END}'\n"));
     script
 }
@@ -217,6 +335,7 @@ enum Part {
     Uci,
     Digests,
     Changes,
+    Interfaces,
 }
 
 impl LiveState {
@@ -289,6 +408,57 @@ impl LiveState {
                         ));
                         state.uci.entry(argument.to_string()).or_default();
                         Part::Uci
+                    }
+                    // the interface read is advisory: a malformed line
+                    // leaves it incomplete, and never refuses the plan
+                    "if" => Part::Interfaces,
+                    "if-name" => {
+                        if argument.is_empty() {
+                            state.interfaces_unreadable("@if-name without a name".into());
+                        } else {
+                            state.interfaces.push(LiveInterface {
+                                ifname: argument.to_string(),
+                                ..LiveInterface::default()
+                            });
+                        }
+                        Part::Interfaces
+                    }
+                    "if-type" | "if-addr" | "if-ssid" | "if-4addr" => {
+                        match state.interfaces.last_mut() {
+                            Some(iface) => match kind {
+                                "if-type" => iface.kind = argument.to_string(),
+                                "if-addr" => iface.addr = argument.to_string(),
+                                "if-ssid" => iface.ssid = argument.to_string(),
+                                _ => iface.four_addr = argument == "on",
+                            },
+                            None => {
+                                state.interfaces_unreadable(format!("@{kind} outside an interface"))
+                            }
+                        }
+                        Part::Interfaces
+                    }
+                    "if-failed" => {
+                        state.interfaces_unreadable(format!("iw dev {argument} info failed"));
+                        Part::Interfaces
+                    }
+                    // a multi-link device keeps one BSSID per link: the
+                    // one address in this record is not the whole of them
+                    "if-links" => {
+                        state.interfaces_unreadable(format!(
+                            "iw dev {argument} lists per-link addresses (a multi-link device): \
+                             they are not read"
+                        ));
+                        Part::Interfaces
+                    }
+                    "if-end" => {
+                        match argument {
+                            "read" => state.interfaces_read_complete(),
+                            "no-iw" => state.interfaces_read = InterfaceRead::NoIw,
+                            _ => state
+                                .parse_errors
+                                .push(format!("unknown collector marker {line:?}")),
+                        }
+                        Part::None
                     }
                     _ => {
                         state
@@ -371,6 +541,15 @@ impl LiveState {
                 Part::Changes => {
                     if !text.is_empty() {
                         state.staged_changes.push(text.to_string());
+                    }
+                }
+                // anything else in the block was not written by the
+                // collector; an empty line says nothing and is skipped
+                Part::Interfaces => {
+                    if !text.is_empty() {
+                        state.interfaces_unreadable(format!(
+                            "unexpected output in the interface block: {line:?}"
+                        ));
                     }
                 }
             }
@@ -676,6 +855,197 @@ mod tests {
         assert!(live.staged_changes.is_empty());
         // the release the device reports, not the one a model claims
         assert_eq!(live.release.as_deref(), Some("25.12.6"));
+        // no interface block in this output: nothing was reported, and
+        // that is not an error
+        assert_eq!(live.interfaces_read, InterfaceRead::NotReported);
+        assert!(live.interfaces.is_empty());
+    }
+
+    const IFACES: &str = "@if\n\
+                          @if-name phy0-ap0\n\
+                          @if-type AP\n\
+                          @if-addr 02:00:00:00:00:02\n\
+                          @if-ssid home\n\
+                          @if-4addr off\n\
+                          @if-name phy1-ap0.sta0\n\
+                          @if-type AP\n\
+                          @if-addr 02:00:00:00:00:04\n\
+                          @if-ssid home\n\
+                          @if-4addr on\n\
+                          @if-name phy0-sta0\n\
+                          @if-type managed\n\
+                          @if-addr 02:00:00:00:00:03\n\
+                          @if-end read\n";
+
+    fn with_ifaces(block: &str) -> LiveState {
+        let output = collect_output().replace("@conwrt end\n", &format!("{block}@conwrt end\n"));
+        let live = LiveState::parse(&output);
+        assert!(live.parse_errors.is_empty(), "{:?}", live.parse_errors);
+        live
+    }
+
+    #[test]
+    fn the_interface_block_parses_into_interface_records() {
+        let live = with_ifaces(IFACES);
+        assert_eq!(live.interfaces_read, InterfaceRead::Read);
+        let shown: Vec<(&str, &str, bool)> = live
+            .interfaces
+            .iter()
+            .map(|iface| (iface.ifname.as_str(), iface.kind.as_str(), iface.four_addr))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("phy0-ap0", "AP", false),
+                ("phy1-ap0.sta0", "AP", true),
+                ("phy0-sta0", "managed", false),
+            ]
+        );
+        assert_eq!(live.interfaces[0].addr, "02:00:00:00:00:02");
+        assert_eq!(live.interfaces[0].ssid, "home");
+        // an interface that reports no SSID (down, or not beaconing)
+        // has none: empty, not an error
+        assert_eq!(live.interfaces[2].ssid, "");
+        // and the rest of the state is untouched
+        assert_eq!(
+            live.section("network", "lan").expect("lan").section_type,
+            "interface"
+        );
+        assert!(live.staged_changes.is_empty());
+        // Debug prints names and sizes, never values
+        let debug = format!("{:?}", live.interfaces[0]);
+        assert!(debug.contains("ifname: \"phy0-ap0\""), "{debug}");
+        assert!(!debug.contains("02:00"), "{debug}");
+        assert!(!debug.contains("home"), "{debug}");
+    }
+
+    #[test]
+    fn a_broken_interface_read_is_incomplete_and_never_refuses_a_plan() {
+        // the read is advisory: nothing here may land in parse_errors,
+        // which would stop `profile check` over a line the plan does
+        // not need. The first reason stays; what was read is kept.
+        let live = with_ifaces(
+            "@if\n\
+             @if-type AP\n\
+             @if-name phy0-ap0\n\
+             @if-type AP\n\
+             stray output from iw\n\
+             @if-name \n\
+             @if-name phy1-ap0\n\
+             @if-addr 02:00:00:00:00:05\n\
+             @if-failed phy2-ap0\n\
+             @if-end read\n",
+        );
+        assert_eq!(
+            live.interfaces_read,
+            InterfaceRead::Unreadable("@if-type outside an interface".into())
+        );
+        let names: Vec<&str> = live
+            .interfaces
+            .iter()
+            .map(|iface| iface.ifname.as_str())
+            .collect();
+        assert_eq!(names, vec!["phy0-ap0", "phy1-ap0"]);
+        assert_eq!(live.interfaces[1].addr, "02:00:00:00:00:05");
+        // the same block with a second reason keeps the first
+        let later =
+            with_ifaces("@if\n@if-name phy0-ap0\n@if-addr x\n@if-failed phy1-ap0\n@if-end read\n");
+        assert_eq!(
+            later.interfaces_read,
+            InterfaceRead::Unreadable("iw dev phy1-ap0 info failed".into())
+        );
+        // no iw on the device: said, not guessed
+        let no_iw = with_ifaces("@if\n@if-end no-iw\n");
+        assert_eq!(no_iw.interfaces_read, InterfaceRead::NoIw);
+        // a multi-link interface: its one address is not its BSSIDs
+        let mld = with_ifaces(
+            "@if\n@if-name phy2-ap0\n@if-type AP\n@if-addr 02:00:00:00:00:07\n\
+             @if-links phy2-ap0\n@if-end read\n",
+        );
+        assert_eq!(
+            mld.interfaces_read,
+            InterfaceRead::Unreadable(
+                "iw dev phy2-ap0 lists per-link addresses (a multi-link device): they are not \
+                 read"
+                    .into()
+            )
+        );
+        assert_eq!(mld.interfaces[0].ifname, "phy2-ap0");
+        // an empty line in the block says nothing: the read is whole
+        let quiet = with_ifaces("@if\n\n@if-name phy0-ap0\n@if-type AP\n@if-end read\n\n");
+        assert_eq!(quiet.interfaces_read, InterfaceRead::Read);
+        assert!(quiet.parse_errors.is_empty(), "{:?}", quiet.parse_errors);
+        // an end marker this parser does not know is a collector bug:
+        // that one IS a parse error
+        let unknown = LiveState::parse(
+            &collect_output().replace("@conwrt end\n", "@if\n@if-end perhaps\n@conwrt end\n"),
+        );
+        assert_eq!(
+            unknown.parse_errors,
+            vec!["unknown collector marker \"@if-end perhaps\"".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_collector_reads_interfaces_only_for_a_profile_that_touches_wireless() {
+        use crate::desired::{
+            DesiredProfile, ProfileHeader, SCHEMA_VERSION, StateBlock, UciSection,
+        };
+        let header = || ProfileHeader {
+            schema_version: SCHEMA_VERSION.into(),
+            id: "test".into(),
+            ..ProfileHeader::default()
+        };
+        let section = |config: &str| UciSection {
+            config: config.into(),
+            section: "x".into(),
+            section_type: None,
+            options: Vec::new(),
+        };
+        let of = |config: &str| {
+            let profile = DesiredProfile::resolve(
+                header(),
+                StateBlock {
+                    uci: vec![section(config)],
+                    ..StateBlock::default()
+                },
+                Vec::new(),
+            )
+            .expect("resolves");
+            render_collect_script(&profile)
+        };
+        let script = of("wireless");
+        assert!(script.contains("echo '@if'\n"), "{script}");
+        // the interface read queries netlink only: no scan is triggered
+        // (a scan on a live AP is a disruption, and it is the operator's
+        // to run and pass in with --neighbors)
+        for needle in [
+            "command -v iw",
+            "$(iw dev 2>/dev/null | awk '$1==\"Interface\" {print $2}')",
+            "if info=$(iw dev \"$i\" info 2>/dev/null); then",
+            "echo \"@if-failed $i\"",
+            "echo '@if-end read'",
+            "echo '@if-end no-iw'",
+        ] {
+            assert!(script.contains(needle), "missing {needle:?} in:\n{script}");
+        }
+        assert!(
+            !script.contains(" scan"),
+            "the collector must not scan:\n{script}"
+        );
+        // the block sits before the end marker, so a truncated output
+        // is still caught by it
+        let at = script.find("echo '@if'").expect("the block");
+        assert!(script[at..].contains("echo '@conwrt end'"));
+        // and a profile with no wireless asks `iw` for nothing (outside
+        // the header comment, which names the block for every profile)
+        let plain: String = of("dhcp")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!plain.contains("@if"), "{plain}");
+        assert!(!plain.contains("iw"), "{plain}");
     }
 
     #[test]
