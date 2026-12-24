@@ -34,6 +34,10 @@ section_type = "wifi-iface"
 device = "radio1"
 mode = "ap"
 ssid = "home-backhaul"
+# locally administered; the last byte must differ on every unit (#1278:
+# one BSSID under two SSIDs — this AP's addresses must not meet the
+# repeater's)
+macaddr = "02:00:00:00:00:06"
 encryption = "sae"
 key = "secret://file/etc/conwrt/backhaul.psk"
 wds = "1"

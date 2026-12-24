@@ -21,6 +21,10 @@
 #     6 GHz allows ONLY SAE (or OWE) — psk2 is not permitted on that band.
 #   - w2/w5 rebroadcast the house SSIDs with the same keys, on channels
 #     offset from the main AP (roaming clients, less co-channel noise).
+#   - w2/w5 pin a `macaddr` each (#1278): each unit derives its interface
+#     addresses from its base address, and two units' derivations can
+#     meet — one BSSID under two SSIDs. The last byte must differ on
+#     every unit. Not re-run on the pair this shape was proven on.
 #   - `uci_absent.options` removes network.lan.ipaddr/ip6assign (the
 #     default static remnants) and any radio-level `disabled`.
 #
@@ -91,6 +95,8 @@ section_type = "wifi-iface"
 device = "radio0"
 mode = "ap"
 ssid = "home-2"
+# locally administered; the last byte must differ on every unit (#1278)
+macaddr = "02:00:00:00:00:02"
 encryption = "psk2"
 key = "secret://file/etc/conwrt/home.psk"
 network = "lan"
@@ -100,6 +106,7 @@ section_type = "wifi-iface"
 device = "radio2"
 mode = "ap"
 ssid = "home-5"
+macaddr = "02:00:00:00:00:05"
 encryption = "psk2"
 key = "secret://file/etc/conwrt/home.psk"
 network = "lan"

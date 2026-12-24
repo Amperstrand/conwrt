@@ -121,6 +121,39 @@ check passed. The apply is convergent — a second run finds nothing to
 do — so a lost connection mid-apply is answered by `check`, never by a
 blind retry.
 
+## BSSID uniqueness
+
+Every AP interface must beacon an address no other AP on the segment
+beacons. Each unit derives its interface addresses from its own base
+address, and two units' derivations can meet: found 2026-12-20 as a
+repeater whose 2.4 GHz AP beaconed the address the other AP's 5 GHz
+interface uses — one BSSID under two SSIDs, on two bands, in one
+broadcast domain (#1278). A client keys its scan cache by BSSID, so it
+cannot tell the two apart (roaming, band steering and any BSSID-based
+inventory all misread it).
+
+`check` (and `apply` without `--execute`) ends with a `bssid:` line for
+a profile that declares an AP interface, and so does `render`. It
+compares what the profile declares (two AP interfaces with one
+`macaddr` is a finding), the device's own AP addresses — read live with
+`iw dev <if> info`, never derived; the collector scans nothing — and,
+with `--neighbors`, the other APs on the segment: one scan taken from
+any unit of it, one interface per radio, concatenated. (A multi-link
+interface — Wi-Fi 7 MLO, one BSSID per link — is reported as not
+read.) Without the scan the line reads `not checked`, never `ok`. A
+finding is printed and repeated on stderr as a `WARNING`; it changes
+no exit code, because the radios are not drift.
+
+```
+iw dev phy0-ap0 scan  >  scan.txt     # one interface per radio; a scan
+iw dev phy2-ap0 scan  >> scan.txt     # takes the radio off its channel briefly
+conwrt profile check --profile ap.toml --model-id <id> --ip <ip> --neighbors scan.txt
+```
+
+The fix is in the profile: a locally administered `macaddr` on every AP
+interface, different on every unit (`examples/profile.v1/wds-repeater.toml`
+and `wds-backhaul-ap.toml` carry one each — make the last byte yours).
+
 ## Recovery
 
 Nothing a profile does is hidden: the dry run prints the exact script.
