@@ -14,9 +14,11 @@
 //! plain difference are all 1).
 //!
 //! Nothing here can carry a secret value: a drift entry carries the
-//! compiler's redacted `detail` line, a staged change is named by config
-//! with a line count (a staged value is device data and may be a
-//! credential), and the plan is the redacted one.
+//! compiler's redacted `detail` line and — for an option — the declared and
+//! the live value under the compiler's own rule ([`Shown`]: a value only
+//! for an option that is not secret-like; never a digest), a staged change
+//! is named by config with a line count (a staged value is device data and
+//! may be a credential), and the plan is the redacted one.
 //!
 //! A test pins the keys ([`KEYS`] and the nested ones): a removed key
 //! fails it by name, and an added one has to be added there on purpose.
@@ -25,7 +27,7 @@ use std::collections::BTreeMap;
 
 use conwrt_core::plan::{Plan, PlanOp};
 use conwrt_local_std::profile::{ProfileInspection, ProfileRunError};
-use conwrt_profiles::{DriftItem, LiveState, bssid::BssidCheck};
+use conwrt_profiles::{DriftItem, LiveState, Shown, bssid::BssidCheck};
 use serde_json::{Value, json};
 
 /// The name of this shape, in every object, so a reader can tell what it
@@ -68,6 +70,13 @@ pub(crate) struct DriftEntry {
     /// The compiler's one line for humans. The live value of a
     /// secret-like option is not in it.
     pub detail: String,
+    /// For an option: what the profile declares, and what the device has —
+    /// each under the compiler's rule, the one `detail` is written by.
+    /// `None` for an item that is not an option (a package, a service, a
+    /// section); `null` in the object (#1405).
+    pub declared: Option<Shown>,
+    /// See [`Self::declared`].
+    pub live: Option<Shown>,
 }
 
 impl From<&DriftItem> for DriftEntry {
@@ -76,7 +85,24 @@ impl From<&DriftItem> for DriftEntry {
             target: item.target.clone(),
             kind: item.kind.to_string(),
             detail: item.detail.clone(),
+            declared: item.declared.clone(),
+            live: item.live.clone(),
         }
+    }
+}
+
+/// One declared or live value as a caller reads it (#1405). `state` says
+/// whether there is anything to read: only `value` and `list` carry one;
+/// `hidden`, `secret`, `absent` and `unknown` never do — so a caller that
+/// switches on `state` can never be handed a credential.
+pub(crate) fn shown(value: &Shown) -> Value {
+    match value {
+        Shown::Absent => json!({ "state": "absent" }),
+        Shown::Hidden => json!({ "state": "hidden" }),
+        Shown::Secret => json!({ "state": "secret" }),
+        Shown::Unknown => json!({ "state": "unknown" }),
+        Shown::Value(text) => json!({ "state": "value", "value": text }),
+        Shown::List(items) => json!({ "state": "list", "value": items }),
     }
 }
 
@@ -139,7 +165,13 @@ impl Report {
                 items
                     .iter()
                     .map(|item| {
-                        json!({ "target": item.target, "kind": item.kind, "detail": item.detail })
+                        json!({
+                            "target": item.target,
+                            "kind": item.kind,
+                            "detail": item.detail,
+                            "declared": item.declared.as_ref().map(shown),
+                            "live": item.live.as_ref().map(shown),
+                        })
                     })
                     .collect::<Vec<_>>()
             }),
@@ -399,11 +431,7 @@ wifi = true
     /// planned, so the device differs.
     fn inspection_with(live: LiveState) -> ProfileInspection {
         ProfileInspection {
-            identity: conwrt_local_std::profile::DeviceIdentity {
-                release: Some("25.12.6".into()),
-                board_name: Some("dlink,covr-x1860-a1".into()),
-                hostname: Some("ap".into()),
-            },
+            identity: identity(),
             live,
             compiled: compile(
                 &profile(),
@@ -413,6 +441,84 @@ wifi = true
                 None,
             )
             .expect("compiles"),
+        }
+    }
+
+    /// A look at a device whose state WAS read: the delta is the comparison.
+    fn inspection_of(
+        profile: &conwrt_profiles::DesiredProfile,
+        live: LiveState,
+        secrets: Option<&dyn conwrt_profiles::SecretStore>,
+    ) -> ProfileInspection {
+        let compiled = compile(
+            profile,
+            Some(&live),
+            &conwrt_core::DeviceState::OpenWrt,
+            &model(),
+            secrets,
+        )
+        .expect("compiles");
+        ProfileInspection {
+            identity: identity(),
+            live,
+            compiled,
+        }
+    }
+
+    fn identity() -> conwrt_local_std::profile::DeviceIdentity {
+        conwrt_local_std::profile::DeviceIdentity {
+            release: Some("25.12.6".into()),
+            board_name: Some("dlink,covr-x1860-a1".into()),
+            hostname: Some("ap".into()),
+        }
+    }
+
+    /// The fixture profile with a secret-like option beside the plain one.
+    /// `key` is in the compiler's secret-like list, so its value is never
+    /// carried whichever way it is declared.
+    fn profile_with_a_secret_like_option(declared_as: &str) -> conwrt_profiles::DesiredProfile {
+        conwrt_profiles::parse_profile(&format!(
+            r#"
+schema_version = "profile.v1"
+id = "json-report"
+description = "the report's fixture"
+model = "{MODEL_ID}"
+packages = ["ip-bridge"]
+
+[uci."wireless.ap"]
+section_type = "wifi-iface"
+ssid = "home"
+key = "{declared_as}"
+
+[hooks]
+wifi = true
+"#
+        ))
+        .expect("a profile")
+    }
+
+    /// What the collector reads off a unit with another SSID and another key.
+    const DEVICE_WITH_ANOTHER_SSID_AND_KEY: &str = "@conwrt begin\n@uci\n@config wireless\npackage wireless\n\nconfig wifi-iface 'ap'\n\x20option ssid 'elsewhere'\n\x20option key 'device-psk'\n\n@changes\n@conwrt end\n";
+
+    /// The drift entry for one target, out of the object.
+    fn entry<'a>(object: &'a Value, target: &str) -> &'a Value {
+        object["drift"]
+            .as_array()
+            .expect("drift is a list")
+            .iter()
+            .find(|item| item["target"] == target)
+            .unwrap_or_else(|| panic!("no drift entry for {target} in {object}"))
+    }
+
+    /// A store holding exactly one secret.
+    struct OneSecret(&'static str);
+
+    impl conwrt_profiles::SecretStore for OneSecret {
+        fn resolve(
+            &self,
+            _reference: &conwrt_profiles::SecretRef,
+        ) -> Result<conwrt_profiles::Secret, conwrt_profiles::SecretError> {
+            conwrt_profiles::Secret::new(self.0.into())
         }
     }
 
@@ -476,8 +582,18 @@ wifi = true
         assert_eq!(keys_of(&least["refusal"]), sorted(&["kind", "message"]));
         assert_eq!(
             keys_of(&most["drift"][0]),
-            sorted(&["target", "kind", "detail"])
+            // `declared` and `live` were added on purpose (#1405): an option
+            // carries its two values, and anything else carries null for both
+            sorted(&["target", "kind", "detail", "declared", "live"])
         );
+        // that entry is a section, not an option: there is no value to carry
+        for key in ["declared", "live"] {
+            assert!(
+                most["drift"][0][key].is_null(),
+                "{key} in {}",
+                most["drift"][0]
+            );
+        }
         assert_eq!(
             keys_of(&most["host_key"]),
             sorted(&["fingerprint", "trust"])
@@ -489,6 +605,139 @@ wifi = true
         assert_eq!(
             keys_of(&most["bssid"]),
             sorted(&["status", "findings", "not_checked"])
+        );
+    }
+
+    // ---- the two values of an option (#1405) ----------------------------
+
+    #[test]
+    fn a_value_is_only_ever_carried_for_a_plain_option() {
+        // the four states a caller must never find a value in
+        for (value, state) in [
+            (Shown::Absent, "absent"),
+            (Shown::Hidden, "hidden"),
+            (Shown::Secret, "secret"),
+            (Shown::Unknown, "unknown"),
+        ] {
+            assert_eq!(shown(&value), json!({ "state": state }), "{value:?}");
+        }
+        // the two that carry one, each saying which shape it has
+        assert_eq!(
+            shown(&Shown::Value("home".into())),
+            json!({ "state": "value", "value": "home" })
+        );
+        assert_eq!(
+            shown(&Shown::List(vec!["a".to_string(), "b".to_string()])),
+            json!({ "state": "list", "value": ["a", "b"] })
+        );
+    }
+
+    #[test]
+    fn an_option_carries_its_two_values_and_a_secret_like_one_carries_neither() {
+        let object = for_inspection(
+            &inspection_of(
+                &profile_with_a_secret_like_option("profile-psk"),
+                LiveState::parse(DEVICE_WITH_ANOTHER_SSID_AND_KEY),
+                None,
+            ),
+            host(),
+            None,
+            1,
+        )
+        .to_json();
+
+        // a plain option: both values — and the human line says the same
+        assert_eq!(
+            *entry(&object, "wireless.ap.ssid"),
+            json!({
+                "target": "wireless.ap.ssid",
+                "kind": "different",
+                "detail": "live `elsewhere`; declared `home`",
+                "declared": { "state": "value", "value": "home" },
+                "live": { "state": "value", "value": "elsewhere" },
+            })
+        );
+        // an option whose NAME is secret-like: said to be there, never shown
+        assert_eq!(
+            *entry(&object, "wireless.ap.key"),
+            json!({
+                "target": "wireless.ap.key",
+                "kind": "different",
+                "detail": "live <hidden>; declared <hidden>",
+                "declared": { "state": "hidden" },
+                "live": { "state": "hidden" },
+            })
+        );
+        let text = object.to_string();
+        for value in ["device-psk", "profile-psk"] {
+            assert!(!text.contains(value), "{value} is in the object: {text}");
+        }
+    }
+
+    #[test]
+    fn a_secret_reference_is_never_a_value_not_even_as_a_digest() {
+        // compared by digest: this is what the collector reports for a
+        // secret-like option — so a digest of each side exists in the run
+        let mut live = LiveState::parse(DEVICE_WITH_ANOTHER_SSID_AND_KEY);
+        live.digests.insert(
+            "wireless.ap.key".into(),
+            Some(conwrt_profiles::sha256_hex(b"device-psk")),
+        );
+        let store = OneSecret("the-profile-secret");
+        let object = for_inspection(
+            &inspection_of(
+                &profile_with_a_secret_like_option("secret://env/PSK"),
+                live,
+                Some(&store),
+            ),
+            host(),
+            None,
+            1,
+        )
+        .to_json();
+
+        let key = entry(&object, "wireless.ap.key");
+        assert_eq!(key["detail"], "digest differs from the secret's");
+        assert_eq!(key["declared"], json!({ "state": "secret" }));
+        assert_eq!(key["live"], json!({ "state": "hidden" }));
+        // neither value — and neither digest: a digest of a passphrase can
+        // be checked offline, so `detail` only alludes to it
+        let text = object.to_string();
+        for value in [
+            "device-psk".to_string(),
+            "the-profile-secret".to_string(),
+            conwrt_profiles::sha256_hex(b"device-psk"),
+            conwrt_profiles::sha256_hex(b"the-profile-secret"),
+        ] {
+            assert!(!text.contains(&value), "{value} is in the object: {text}");
+        }
+    }
+
+    #[test]
+    fn a_secret_reference_nobody_could_resolve_is_said_to_be_not_compared() {
+        // no secret store: the declared side is still a secret, and the
+        // device's value was not read — `unknown`, never a guess
+        let object = for_inspection(
+            &inspection_of(
+                &profile_with_a_secret_like_option("secret://env/PSK"),
+                LiveState::parse(DEVICE_WITH_ANOTHER_SSID_AND_KEY),
+                None,
+            ),
+            host(),
+            None,
+            1,
+        )
+        .to_json();
+
+        let key = entry(&object, "wireless.ap.key");
+        assert_eq!(key["kind"], "unverified");
+        assert_eq!(key["detail"], "not compared (no secret store)");
+        assert_eq!(key["declared"], json!({ "state": "secret" }));
+        assert_eq!(key["live"], json!({ "state": "unknown" }));
+        let text = object.to_string();
+        assert!(
+            !text.contains("device-psk"),
+            "device-psk is in the object: {text}"
         );
     }
 

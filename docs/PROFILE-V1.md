@@ -44,7 +44,9 @@ warnings. Without the flag the text is as it was.
   "schema": "conwrt.profile-check.v1",
   "verdict": "declared | differs | refused | error",
   "refusal": {"kind": "…", "message": "…"} | null,
-  "drift": [{"target": "…", "kind": "…", "detail": "…"}] | null,
+  "drift": [{"target": "…", "kind": "…", "detail": "…",
+             "declared": {"state": "value", "value": "…"} | null,
+             "live": {"state": "…"} | null}] | null,
   "host_key": {"fingerprint": "SHA256:…", "trust": "pinned|learned|stored"} | null,
   "staged": [{"config": "…", "lines": 2, "would_commit": true}] | null,
   "would_arm_deadman": true | false | null,
@@ -67,9 +69,20 @@ warnings. Without the flag the text is as it was.
   different answers. `staged` is empty when the device was read and
   `uci changes` holds nothing.
 - Nothing in the object can hold a secret value. A drift entry carries
-  the compiler's redacted `detail` line — not separate declared and
-  live values, which the compiler does not carry today. A staged change
-  is named by config with a line count.
+  the compiler's redacted `detail` line and — for an option — `declared`
+  and `live`, under the rule that line is written by (#1405). A value is
+  carried only as `{"state": "value", "value": "…"}` (a scalar) or
+  `{"state": "list", "value": ["…"]}` (a list). Every other state carries
+  nothing to read: `absent` (not there), `hidden` (there, and the option's
+  name is secret-like), `secret` (declared as a secret reference),
+  `unknown` (not compared). Those never hold a value, and never a digest
+  either. An entry that is not an option (a package, a service, a section)
+  is `null` for both.
+- The one place a device value does appear is `live` — and `detail` — of a
+  declared option that is not secret-like. That includes a value that is
+  only *staged*: `uci export` carries it, so the comparison sees it. Treat
+  `live` as device data. A staged change as such is named by config with a
+  line count.
 - `staged` is reported where the text does not show it: `check` never
   refused on staged changes, so the object knows more than the prose
   there. `would_commit` says an apply would write them (`uci commit

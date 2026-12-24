@@ -116,6 +116,12 @@ pub struct DriftItem {
     pub kind: DriftKind,
     /// One line for humans; live values of secret-like options are hidden.
     pub detail: String,
+    /// What the profile declares for this option. `None` for an item that
+    /// is not an option (a package, a service, a section); carried under
+    /// the rule of [`Shown`] — the one `detail` is written by (#1405).
+    pub declared: Option<Shown>,
+    /// What the device has for the same option, on the same terms.
+    pub live: Option<Shown>,
 }
 
 impl fmt::Display for DriftItem {
@@ -392,31 +398,65 @@ fn hidden(option: &str) -> bool {
     SECRET_LIKE.iter().any(|word| option.contains(word))
 }
 
-fn live_brief(value: Option<&LiveValue>, secret_like: bool) -> String {
-    match (value, secret_like) {
-        (None, _) => "absent".into(),
-        (Some(_), true) => "<hidden>".into(),
-        (Some(LiveValue::Scalar(text)), false) => format!("`{text}`"),
-        (Some(LiveValue::List(items)), false) => format!("list [`{}`]", items.join(" ")),
+/// A declared or live value as it may be carried out of the compiler.
+///
+/// This is the redaction rule `detail` has always applied, made into
+/// something a caller can read (#1405): a value is carried only when its
+/// option is not secret-like, a secret reference is never a value, and
+/// "not there" and "not read" are states of their own — never strings a
+/// caller could mistake for a value. The option items of [`DriftItem`]
+/// render their `detail` FROM these, so the line a human reads and the two
+/// a caller reads cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shown {
+    /// The option is not there.
+    Absent,
+    /// There, and not shown: the option's name is secret-like. Never the
+    /// value — and never a digest of it either, since a digest of a
+    /// passphrase can be checked offline.
+    Hidden,
+    /// Declared as a reference to a secret: never a value, by construction.
+    Secret,
+    /// There, and not read: nothing compared it.
+    Unknown,
+    /// There, as this scalar.
+    Value(String),
+    /// There, as this list.
+    List(Vec<String>),
+}
+
+impl fmt::Display for Shown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Absent => f.write_str("absent"),
+            Self::Hidden => f.write_str("<hidden>"),
+            Self::Secret => f.write_str("a secret"),
+            Self::Unknown => f.write_str("not compared"),
+            Self::Value(text) => write!(f, "`{text}`"),
+            Self::List(items) => write!(f, "list [`{}`]", items.join(" ")),
+        }
     }
 }
 
-fn declared_brief(value: &ProfileValue, secret_like: bool) -> String {
-    match value {
-        ProfileValue::Secret(_) => "a secret".into(),
-        _ if secret_like => "<hidden>".into(),
-        ProfileValue::Scalar(text) => format!("`{text}`"),
-        ProfileValue::List(items) => format!("list [`{}`]", items.join(" ")),
+impl Shown {
+    /// What the device has for an option, on the rule above.
+    fn of_live(value: Option<&LiveValue>, secret_like: bool) -> Self {
+        match (value, secret_like) {
+            (None, _) => Self::Absent,
+            (Some(_), true) => Self::Hidden,
+            (Some(LiveValue::Scalar(text)), false) => Self::Value(text.clone()),
+            (Some(LiveValue::List(items)), false) => Self::List(items.clone()),
+        }
     }
-}
 
-/// A declared option that is not what the device has: absent, or there
-/// with another value.
-fn value_kind(live_value: Option<&LiveValue>) -> DriftKind {
-    if live_value.is_some() {
-        DriftKind::Different
-    } else {
-        DriftKind::Missing
+    /// What the profile declares for an option, on the rule above.
+    fn of_declared(value: &ProfileValue, secret_like: bool) -> Self {
+        match value {
+            ProfileValue::Secret(_) => Self::Secret,
+            _ if secret_like => Self::Hidden,
+            ProfileValue::Scalar(text) => Self::Value(text.clone()),
+            ProfileValue::List(items) => Self::List(items.clone()),
+        }
     }
 }
 
@@ -561,6 +601,8 @@ impl Builder {
             target,
             kind,
             detail: detail.into(),
+            declared: None,
+            live: None,
         });
     }
 
@@ -576,9 +618,60 @@ impl Builder {
             target,
             kind,
             detail,
+            declared: None,
+            live: None,
         });
         self.ops.extend(ops);
         self.checks.extend(checks);
+    }
+
+    /// A declared option that is not what the device has. `detail` is
+    /// rendered FROM the two values, so the line a human reads and the two
+    /// a caller reads cannot disagree. Absent on the device is `missing`;
+    /// anything else is `different`.
+    fn option(
+        &mut self,
+        target: String,
+        live: Shown,
+        declared: Shown,
+        ops: Vec<PlanOp>,
+        checks: Vec<VerificationCheck>,
+    ) {
+        let kind = if live == Shown::Absent {
+            DriftKind::Missing
+        } else {
+            DriftKind::Different
+        };
+        self.change(
+            target,
+            kind,
+            format!("live {live}; declared {declared}"),
+            ops,
+            checks,
+        );
+        if let Some(item) = self.drift.last_mut() {
+            item.declared = Some(declared);
+            item.live = Some(live);
+        }
+    }
+
+    /// An option declared as a secret reference: compared by digest, and
+    /// nothing of either value is carried — `declared` is [`Shown::Secret`],
+    /// and what the device has is only said to be there or not.
+    fn option_secret(
+        &mut self,
+        target: String,
+        kind: DriftKind,
+        live: Shown,
+        detail: &str,
+        ops: Vec<PlanOp>,
+        checks: Vec<VerificationCheck>,
+    ) {
+        self.change(target, kind, detail.into(), ops, checks);
+        if let Some(item) = self.drift.last_mut() {
+            item.declared = Some(Shown::Secret);
+            item.live = Some(live);
+        }
     }
 
     fn touch(&mut self, config: &str) {
@@ -652,14 +745,10 @@ fn compile_option(
                 ops.push(delete_option(section, option));
             }
             ops.push(set_option(section, option, UciValue::Literal(text.clone())));
-            out.change(
+            out.option(
                 key.clone(),
-                value_kind(live_value),
-                format!(
-                    "live {}; declared {}",
-                    live_brief(live_value, secret_like),
-                    declared_brief(value, secret_like)
-                ),
+                Shown::of_live(live_value, secret_like),
+                Shown::of_declared(value, secret_like),
                 ops,
                 vec![uci_check(&key, text)],
             );
@@ -673,14 +762,10 @@ fn compile_option(
                 ops.push(delete_option(section, option));
             }
             ops.extend(list_ops(section, option, items));
-            out.change(
+            out.option(
                 key.clone(),
-                value_kind(live_value),
-                format!(
-                    "live {}; declared {}",
-                    live_brief(live_value, secret_like),
-                    declared_brief(value, secret_like)
-                ),
+                Shown::of_live(live_value, secret_like),
+                Shown::of_declared(value, secret_like),
                 ops,
                 vec![uci_check(&key, &items.join(" "))],
             );
@@ -690,10 +775,11 @@ fn compile_option(
                 // no store to ask: plan the set, report it unresolved
                 out.unresolved
                     .push(format!("{key}: {reference} (no secret store was given)"));
-                out.change(
+                out.option_secret(
                     key.clone(),
                     DriftKind::Unverified,
-                    "not compared (no secret store)".into(),
+                    Shown::Unknown,
+                    "not compared (no secret store)",
                     vec![set_option(
                         section,
                         option,
@@ -716,15 +802,24 @@ fn compile_option(
             if have.as_deref() == Some(digest.as_str()) {
                 return;
             }
-            let (kind, detail) = match &have {
-                None => (DriftKind::Missing, "option absent; declared a secret"),
-                Some(_) => (DriftKind::Different, "digest differs from the secret's"),
+            let (kind, live, detail) = match &have {
+                None => (
+                    DriftKind::Missing,
+                    Shown::Absent,
+                    "option absent; declared a secret",
+                ),
+                Some(_) => (
+                    DriftKind::Different,
+                    Shown::Hidden,
+                    "digest differs from the secret's",
+                ),
             };
             let proof = secret_check(&key, reference);
-            out.change(
+            out.option_secret(
                 key,
                 kind,
-                detail.into(),
+                live,
+                detail,
                 vec![set_option(
                     section,
                     option,
