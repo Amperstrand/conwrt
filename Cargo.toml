@@ -15,6 +15,7 @@ members = [
     "crates/conwrt-zycast",
     "crates/conwrt-provision",
     "crates/conwrt-blankdl",
+    "crates/conwrt-uplink",
     "providers/conwrt-local-std",
     "apps/conwrt-cli",
     "apps/conwrt-agent",

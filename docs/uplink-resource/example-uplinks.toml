@@ -1,0 +1,102 @@
+# Uplink resource management — example configuration
+#
+# The illustrative config from the mission brief, adapted to the
+# schema in DESCRIPTOR.md. This is the three-uplink household:
+# slow-unlimited fibre, finite phone tether, finite starlink.
+
+schema_version = 1
+
+[uplink_policy]
+mode = "economy"
+allow_unknown_cost = false
+allow_paid_overage = false
+
+[[uplink_pool]]
+id = "phone-monthly"
+total_bytes = 10000000000          # 10 GB (decimal SI)
+remaining_bytes = 7420000000        # operator-declared remaining
+renewal = "monthly"
+renewal_day = 1
+rollover = false
+on_exhaustion = "disable"
+
+[[uplink_pool]]
+id = "starlink-monthly"
+total_bytes = 50000000000           # 50 GB
+remaining_bytes = 41200000000
+renewal = "monthly"
+on_exhaustion = "require_approval"
+
+[[uplink]]
+id = "cable"
+interface = "wan"
+bearer = "ethernet"
+label = "House fibre"
+pool = ""
+
+[uplink.capacity]
+download_bps = 10000000             # 10 Mbps
+upload_bps = 2000000                # 2 Mbps
+expected_download_bps = 9500000
+
+[uplink.cost]
+metered = false
+
+[uplink.allowance]
+kind = "unlimited"
+
+[uplink.policy]
+priority = 10
+automatic_use = true
+customer_use = true
+management_use = true
+
+[[uplink]]
+id = "phone"
+interface = "usbwan"
+bearer = "usb_tether"
+label = "Phone USB tether"
+pool = "phone-monthly"
+
+[uplink.capacity]
+download_bps = 300000000            # 300 Mbps (4G LTE)
+upload_bps = 50000000
+expected_download_bps = 150000000
+
+[uplink.cost]
+metered = false                     # the plan is finite, not per-byte
+overage_cost_per_byte = 0
+
+[uplink.allowance]
+kind = "finite"
+# total/remaining live on the pool (phone-monthly); the per-interface
+# fields are ignored when pool is set.
+reserve_bytes = 1000000000          # 1 GB held back from token issuance
+
+[uplink.policy]
+priority = 20
+automatic_use = true
+customer_use = true
+
+[[uplink]]
+id = "starlink"
+interface = "wwan"
+bearer = "wifi"
+label = "Starlink via wifi bridge"
+pool = "starlink-monthly"
+
+[uplink.capacity]
+download_bps = 150000000
+upload_bps = 20000000
+
+[uplink.cost]
+metered = false
+
+[uplink.allowance]
+kind = "finite"
+on_exhaustion = "require_approval"  # matches the pool
+
+[uplink.policy]
+priority = 30
+automatic_use = false               # only when cable AND phone are down
+customer_use = true
