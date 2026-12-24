@@ -71,7 +71,7 @@ conwrt scans for routers in recovery mode (and running OpenWrt), identifies the 
 | `conwrt asu-preview --model-id ID` | Offline: the ASU build `--request-image` would request — POST body, defaults script, cache key, first-boot steps; no network (docs/FAST-TEST-IMAGES.md) |
 | `conwrt profile render|check|apply --profile FILE --model-id ID` | A declared-state file (`profile.v1`) against one device: the plan offline, the difference on the wire, apply and read again (docs/PROFILE-V1.md) |
 | `conwrt provision envelope|serve|acks|keygen` | The encrypted delivery layer for a profile: seal per-device, serve ciphertext, read the ack ledger (docs/PROVISION-V1.md) |
-| `conwrt multiwan validate|render|apply|policy|status|rollback` | Backend-neutral multi-WAN policy over mwan3 / dl12345-mwan3 / mwan4: one logical config → UCI, idempotent apply with backups, runtime policy switch, health JSON (docs/multiwan/README.md) |
+| `conwrt multiwan validate|render|apply|policy|status|rollback` | Backend-neutral multi-WAN policy over mwan3 / dl12345-mwan3 / mwan4: one logical config → UCI, idempotent apply with backups, runtime policy switch, health JSON; bonding, SQM autotune, bench (docs/multiwan/, test status in docs/multiwan/TESTED.md) |
 
 Dark or just-flashed unit (the detection-and-recovery first moves, in order — see docs/DETECTION-RECOVERY-TOOLING.md):
 

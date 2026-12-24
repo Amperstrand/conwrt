@@ -67,7 +67,7 @@ def _mwan3_ops(cfg: MultiWANConfig, config: str) -> tuple[list[Op], list[str]]:
             "timeout": str(uplink.timeout),
             "interval": str(uplink.interval),
             "down": str(uplink.down),
-            "up": str(uplink.up),
+            "up": str(uplink.effective_up()),
             "track_method": uplink.track_method,
         }))
         if uplink.check_quality:
@@ -157,7 +157,7 @@ def _mwan4_ops(cfg: MultiWANConfig, config: str) -> tuple[list[Op], list[str]]:
             "timeout": str(uplink.timeout),
             "interval": str(uplink.interval),
             "down": str(uplink.down),
-            "up": str(uplink.up),
+            "up": str(uplink.effective_up()),
             "track_method": uplink.track_method,
         }))
         if uplink.check_quality:

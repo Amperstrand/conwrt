@@ -250,6 +250,27 @@ Active user rules:
     assert len(parsed["rules"]["ipv4"]) == 1
 
 
+def test_failback_hold_raises_up_threshold():
+    """failback_hold_seconds raises the tracker `up` count (hold/interval)."""
+    cfg = preset_dual_uplink()
+    data = json.loads(render_config_json(cfg))
+    data["uplinks"][1]["failback_hold_seconds"] = 60
+    held = parse_config(data)
+    assert held.uplinks[1].up == 8
+    assert held.uplinks[1].effective_up() == 12  # ceil(60/5), preset interval=5
+    script = render_apply_script(held)
+    assert "uci set mwan3.wanb.up='12'" in script
+    assert "uci set mwan3.wan.up='8'" in script
+    # hold below the user `up` is a no-op
+    data["uplinks"][1]["failback_hold_seconds"] = 10
+    small = parse_config(data)
+    assert small.uplinks[1].effective_up() == 8
+    # validation
+    data["uplinks"][1]["failback_hold_seconds"] = 0
+    with pytest.raises(ValidationError, match="failback_hold_seconds"):
+        parse_config(data)
+
+
 def test_ipv6_only_config_renders_v6_rules():
     """IPv6-only uplink + enable_ipv6 must render a v6 default rule (v4 none).
 

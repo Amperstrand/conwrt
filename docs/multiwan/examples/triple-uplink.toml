@@ -1,4 +1,6 @@
 # Three uplinks: wire (unmetered), cellular (metered), wifi-STA (metered).
+# Verified (QEMU): dynamic 3rd-uplink discovery without reboot on mwan3 +
+# dl12345 — see docs/multiwan/TESTED.md.
 # Demonstrates dynamic third-uplink addition without reboot.
 backend = "mwan3"
 active_policy = "failover"
