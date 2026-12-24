@@ -334,6 +334,87 @@ fn the_server_answers_routes_the_agent_relies_on() {
     assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 404"));
 }
 
+fn one_ack(epoch: u64, sent_unix: u64) -> Ack {
+    Ack {
+        device: MAC.into(),
+        epoch,
+        checks: Vec::new(),
+        applied: true,
+        deadman_cancelled: true,
+        sent_unix,
+    }
+}
+
+/// #1359: the ledger says where an ack was posted from and when it
+/// arrived — the two things only the server can know. The device's
+/// `sent_unix` is its own claim; the source address is not in the ack at
+/// all, and provision.v1 names a device by its mac12, so without this a
+/// unit that came back on another lease had a ledger that kept answering
+/// at an address nobody could find.
+#[test]
+fn an_ack_is_recorded_with_where_it_came_from_and_when_it_arrived() {
+    let fixture = Fixture::new("ack-source");
+    let mut transport = HttpTransport::new(fixture.bound);
+    let before = conwrt_provision::agent::now_unix();
+    let ack = one_ack(7, before.saturating_sub(60));
+    transport.send_ack(MAC, &ack).expect("the ack is taken");
+    let after = conwrt_provision::agent::now_unix();
+
+    let record = fixture.store.get_ack_record(MAC).expect("recorded");
+    assert_eq!(record.ack, ack);
+    // the peer of a connection made to the loopback listener
+    let loopback = fixture.bound.ip().to_string();
+    assert_eq!(record.source.as_deref(), Some(loopback.as_str()));
+    assert!(
+        record.received_unix >= before && record.received_unix <= after,
+        "received {} outside {before}..{after}",
+        record.received_unix
+    );
+    // the arrival time is the server's, not the device's claim
+    assert_eq!(record.ack.sent_unix, before - 60);
+
+    // on disk: the ack's own fields at the top level, the two beside them
+    let path = fixture.root.join("acks").join(format!("{MAC}.json"));
+    let value: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("ledger file")).unwrap();
+    assert_eq!(value["device"], MAC);
+    assert_eq!(value["epoch"], 7);
+    assert_eq!(value["source"], loopback.as_str());
+    assert!(value["received_unix"].is_u64());
+
+    // and a reader that predates the two fields still gets the ack
+    assert_eq!(fixture.store.get_ack(MAC).as_ref(), Some(&ack));
+}
+
+/// A ledger written before the server recorded the two fields still
+/// reads: both take a default.
+#[test]
+fn a_ledger_written_before_the_source_was_recorded_still_reads() {
+    let fixture = Fixture::new("ack-old-ledger");
+    let ack = one_ack(1, 5);
+    fixture.store.put_ack(MAC, &ack).expect("the old shape");
+    let text = fs::read_to_string(fixture.root.join("acks").join(format!("{MAC}.json"))).unwrap();
+    assert!(!text.contains("source") && !text.contains("received_unix"));
+
+    let record = fixture.store.get_ack_record(MAC).expect("reads");
+    assert_eq!(record.ack, ack);
+    assert_eq!(record.received_unix, 0);
+    assert_eq!(record.source, None);
+}
+
+#[test]
+fn an_unavailable_peer_address_is_recorded_as_unknown_never_guessed() {
+    let fixture = Fixture::new("ack-no-peer");
+    let ack = one_ack(2, 9);
+    fixture
+        .store
+        .record_ack(MAC, &ack, None, 42)
+        .expect("recorded");
+    let record = fixture.store.get_ack_record(MAC).expect("reads");
+    assert_eq!(record.ack, ack);
+    assert_eq!((record.received_unix, record.source.as_deref()), (42, None));
+}
+
 /// A transport whose ack POST fails once: the applied epoch is recorded
 /// with a PENDING ack, and the NEXT cycle delivers it without re-running
 /// the payload (the eventual-consistency of the ledger).

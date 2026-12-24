@@ -457,6 +457,16 @@ fn the_ledger_names_a_pending_revert_and_never_prints_it_as_complete() {
     store
         .put_ack("112233445588", &ack("112233445588", false, true, false))
         .unwrap();
+    // #1359: one recorded as it arrived — with the address it was posted
+    // from and the time the server received it
+    store
+        .record_ack(
+            "112233445599",
+            &ack("112233445599", true, true, true),
+            Some("10.0.0.7"),
+            1_735_123_456,
+        )
+        .unwrap();
 
     let output = conwrt()
         .args(["provision", "acks"])
@@ -473,6 +483,33 @@ fn the_ledger_names_a_pending_revert_and_never_prints_it_as_complete() {
             .unwrap_or_else(|| panic!("no row for {mac12}:\n{stdout}"))
             .to_string()
     };
+    // #1359: every row is followed by where the ack came from and when it
+    // arrived — the door for the SSH oracle, which a mac12 does not give
+    let from_line = |mac12: &str| {
+        let lines: Vec<&str> = stdout.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with(mac12))
+            .unwrap_or_else(|| panic!("no row for {mac12}:\n{stdout}"));
+        lines[start + 1..]
+            .iter()
+            .find(|line| line.trim_start().starts_with("from "))
+            .unwrap_or_else(|| panic!("no source line for {mac12}:\n{stdout}"))
+            .trim()
+            .to_string()
+    };
+    assert_eq!(
+        from_line("112233445599"),
+        "from 10.0.0.7, at 2024-12-25T10:44:16 UTC (unix 1735123456); \
+         the device says it sent at unix 42"
+    );
+    // a ledger written before the server recorded the two says so, per row
+    assert_eq!(
+        from_line("112233445566"),
+        "from an address the ledger did not record, at a time the ledger did not record; \
+         the device says it sent at unix 42"
+    );
+    assert!(row("112233445599").contains("complete"));
     let pending = row("aabbccddeeff");
     assert!(
         pending.contains("1/1 checks pass") && pending.contains("RECOVERY PENDING"),

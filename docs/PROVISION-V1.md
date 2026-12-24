@@ -98,6 +98,19 @@ instead of staying wedged. `--deadman-window` on the builder (default
   a stalling server is a transport error the poll loop recovers from.
 - **Server truthfulness**: an ack that cannot be recorded (store
   failure) gets HTTP 500, not 204 — the device keeps it pending.
+- **The ledger names the door** (#1359): beside each device's latest
+  ack the server records `source`, the IP address the ack was posted
+  from, and `received_unix`, the time it arrived. A device is named by
+  its `mac12` and pulls on its own, so this is the only place its
+  address is written down — and the SSH oracle (`conwrt profile check`)
+  needs one; a unit that came back on another lease would otherwise
+  keep answering at an address nobody could find. `conwrt provision
+  acks` prints `from <address> at <time>`. The ack is unauthenticated
+  telemetry, so the source is the server's observation of the
+  connection, never a field the device supplies. Both fields take a
+  default: a ledger written before them still reads, and says so per
+  row ("did not record"). The ledger keeps only the latest ack per
+  device, so "when did it last answer" has one data point.
 
 ## Artifacts (the backend-delivery channel)
 
