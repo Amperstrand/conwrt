@@ -57,6 +57,9 @@ class Uplink:
     down: int = 3
     up: int = 8
     track_method: str = "ping"
+    # Optional: delay this uplink's return-to-service after recovery by
+    # raising its tracker `up` threshold (failback hold, seconds).
+    failback_hold_seconds: int | None = None
     metered: bool = False
     flush_conntrack: tuple[str, ...] = ()
     # Optional quality thresholds (mwan3/mwan4 check_quality).
@@ -65,6 +68,14 @@ class Uplink:
     recovery_latency: int = 500
     failure_loss: int = 40
     recovery_loss: int = 10
+
+    def effective_up(self) -> int:
+        """Tracker `up` threshold after applying the optional failback hold."""
+        if self.failback_hold_seconds is None:
+            return self.up
+        import math
+        held = math.ceil(self.failback_hold_seconds / self.interval)
+        return max(self.up, held)
 
     def validate(self, backend: str) -> None:
         interface_name(self.name, "uplink name")
@@ -95,6 +106,11 @@ class Uplink:
             value = getattr(self, field_name)
             if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
                 raise ValidationError(f"uplink {self.name!r}: {field_name} must be an integer >= {minimum}")
+        hold = self.failback_hold_seconds
+        if hold is not None and (isinstance(hold, bool) or not isinstance(hold, int) or hold < 1):
+            raise ValidationError(
+                f"uplink {self.name!r}: failback_hold_seconds must be an integer >= 1"
+            )
         if self.track_method not in _TRACK_METHODS:
             raise ValidationError(
                 f"uplink {self.name!r}: track_method must be one of: {', '.join(_TRACK_METHODS)}"
