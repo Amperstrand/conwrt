@@ -250,6 +250,29 @@ Active user rules:
     assert len(parsed["rules"]["ipv4"]) == 1
 
 
+def test_ipv6_only_config_renders_v6_rules():
+    """IPv6-only uplink + enable_ipv6 must render a v6 default rule (v4 none).
+
+    The QEMU fixture has no IPv6 uplink, so the IPv6-only failure path is
+    covered at the model/render level; the runtime scenario list records the
+    fixture limitation in BENCHMARKS.md.
+    """
+    from multiwan.model import MultiWANConfig, Member, Policy, Uplink
+
+    cfg = MultiWANConfig(
+        backend="mwan3",
+        uplinks=(Uplink(name="wan6", family="ipv6", track_ips=("2001:4860:4860::8888", "2606:4700:4700::1111")),),
+        policies=(Policy(name="failover", members=(Member(uplink="wan6", metric=1, weight=1),)),),
+        active_policy="failover",
+        enable_ipv6=True,
+    )
+    cfg.validate()
+    script = render_apply_script(cfg)
+    assert "uci set mwan3.cw_default_v6=rule" in script
+    assert "uci set mwan3.cw_default_v6.dest_ip='::/0'" in script
+    assert "uci set mwan3.cw_default_v4=rule" not in script
+
+
 
 def test_diagnose_healthy_and_warnings():
     raw = """###SERVICE###
