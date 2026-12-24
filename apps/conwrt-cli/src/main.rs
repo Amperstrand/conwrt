@@ -43,6 +43,7 @@ use provision::ProvisionAction;
 
 mod analyze;
 mod blankdl;
+mod uplink;
 mod desired;
 mod hdr2;
 mod profile_json;
@@ -337,6 +338,12 @@ enum Command {
     Blankdl {
         #[command(subcommand)]
         command: BlankdlCommand,
+    },
+    /// Uplink resource management: list, status, usage, policy,
+    /// selection, allowance (the connectivity-resource mission).
+    Uplink {
+        #[command(flatten)]
+        args: uplink::UplinkArgs,
     },
     /// Manage the firmware images cache (1.x `conwrt.py cache` parity).
     Cache {
@@ -1743,6 +1750,7 @@ fn main() -> ExitCode {
         Command::RecoveryFlash { recovery_flash } => recovery_flash::run(recovery_flash),
         Command::Agent { command } => cmd_agent(command),
         Command::Maas { command } => cmd_maas(command),
+        Command::Uplink { args } => uplink::run(args),
         Command::Blankdl { command } => match command {
             BlankdlCommand::Fence {
                 image,

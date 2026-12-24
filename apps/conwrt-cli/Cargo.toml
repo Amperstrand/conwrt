@@ -40,6 +40,9 @@ tokio = { workspace = true }
 serde_json = { workspace = true }
 
 xz2 = { version = "0.1", features = ["static"] }
+conwrt-uplink = { path = "../../crates/conwrt-uplink" }
+toml = "0.8"
+
 [dev-dependencies]
 httpmock = "0.7"
 # the SSH fixture the executor crate's tests host a unit with (its module is
