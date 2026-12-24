@@ -458,6 +458,128 @@ fn a_device_that_cannot_be_reached_exits_two_and_writes_no_known_hosts() {
     );
 }
 
+// ---- #1357: `check --json` --------------------------------------------
+
+/// A port that was open a moment ago and is closed now.
+fn closed_port() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.local_addr().expect("addr").port().to_string()
+}
+
+fn one_object(case: &Case) -> serde_json::Value {
+    serde_json::from_str(&case.stdout).expect("stdout is one JSON object")
+}
+
+#[test]
+fn check_json_without_an_ip_is_one_object_that_names_the_usage_error() {
+    // the exit code and the stderr text are as without the flag; stdout,
+    // which held nothing, now holds the verdict in stable keys
+    let file = profile(PROFILE);
+    let case = run(&["check", "--profile", &file, "--model-id", MODEL, "--json"]);
+    assert_eq!(case.code, 2, "{}{}", case.stdout, case.stderr);
+    assert!(
+        case.stderr
+            .contains("--ip is required for `check` and `apply`"),
+        "{}",
+        case.stderr
+    );
+    let object = one_object(&case);
+    assert_eq!(object["schema"], "conwrt.profile-check.v1");
+    assert_eq!(object["verdict"], "error");
+    assert_eq!(object["exit"], 2);
+    assert_eq!(object["refusal"]["kind"], "usage");
+    assert!(
+        object["refusal"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("--ip is required"),
+        "{object}"
+    );
+    // nothing about the device is known, and each is said to be unknown
+    for key in ["drift", "host_key", "staged", "would_arm_deadman", "bssid"] {
+        assert!(object[key].is_null(), "{key}: {object}");
+    }
+}
+
+#[test]
+fn check_json_on_an_unreachable_device_names_the_transport_failure() {
+    let file = profile(PROFILE);
+    let case = run(&[
+        "check",
+        "--profile",
+        &file,
+        "--model-id",
+        MODEL,
+        "--ip",
+        "127.0.0.1",
+        "--port",
+        &closed_port(),
+        // credentials come first: without any, nothing is even dialled
+        "--password",
+        "not-used-the-port-is-closed",
+        "--json",
+    ]);
+    assert_eq!(case.code, 2, "{}{}", case.stdout, case.stderr);
+    assert!(case.stderr.contains("connect failed"), "{}", case.stderr);
+    let object = one_object(&case);
+    assert_eq!(object["verdict"], "error");
+    assert_eq!(object["exit"], 2);
+    assert_eq!(object["refusal"]["kind"], "transport");
+    assert!(
+        object["refusal"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("connect failed"),
+        "{object}"
+    );
+    // nothing was presented that was trusted
+    assert!(object["host_key"].is_null(), "{object}");
+    assert!(!known_hosts().exists(), "no known-hosts file");
+}
+
+#[test]
+fn apply_with_execute_refuses_json_and_says_why() {
+    let file = profile(PROFILE);
+    let case = run(&[
+        "apply",
+        "--profile",
+        &file,
+        "--model-id",
+        MODEL,
+        "--ip",
+        "127.0.0.1",
+        "--password",
+        "not-dialled",
+        "--execute",
+        "--json",
+    ]);
+    assert_eq!(case.code, 2, "{}{}", case.stdout, case.stderr);
+    assert!(
+        case.stderr.contains("--json is for `check`"),
+        "{}",
+        case.stderr
+    );
+    assert_eq!(one_object(&case)["refusal"]["kind"], "usage");
+    // refused before anything was dialled
+    assert!(!case.stderr.contains("connect failed"), "{}", case.stderr);
+}
+
+#[test]
+fn without_the_flag_stdout_holds_no_object() {
+    // the text is what it was: a usage error prints nothing on stdout
+    let file = profile(PROFILE);
+    let case = run(&["check", "--profile", &file, "--model-id", MODEL]);
+    assert_eq!(case.code, 2);
+    assert!(case.stdout.is_empty(), "{}", case.stdout);
+}
+
+#[test]
+fn help_names_the_flag() {
+    let case = run(&["check", "--help"]);
+    assert!(case.code == 0, "{}", case.stderr);
+    assert!(case.stdout.contains("--json"), "{}", case.stdout);
+}
+
 #[test]
 fn help_names_the_three_actions_and_the_gates() {
     let Output { stdout, .. } = conwrt()

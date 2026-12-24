@@ -23,6 +23,11 @@
 //! the neighbours. A finding is a WARNING and never changes the exit
 //! code: the radios are not drift. Whatever could not be compared is
 //! printed as `not checked`, never as `ok`.
+//!
+//! `--json` (`check`, and `apply` without `--execute`) prints the same
+//! verdict as one object in stable keys instead of the prose, with the
+//! exit codes unchanged (#1357; `crate::profile_json`). Without the flag
+//! the text is as it was.
 
 use std::future::Future;
 use std::net::IpAddr;
@@ -133,6 +138,12 @@ pub(crate) struct ProfileTarget {
     /// Not read by `render`, nor by `apply` when it sends the plan.
     #[arg(long)]
     pub(crate) neighbors: Option<PathBuf>,
+    /// `check` (and `apply` as a dry run): one JSON object instead of
+    /// prose — the same verdict, in stable keys, for a caller that acts
+    /// on it (#1357). Not read by `render`; an `apply` that sends the
+    /// plan prints its own report instead.
+    #[arg(long)]
+    pub(crate) json: bool,
     /// Directory containing `*.json` model files.
     #[arg(long, default_value = "models")]
     pub(crate) dir: PathBuf,
@@ -165,6 +176,8 @@ pub(crate) struct ProfileFileArgs {
     pub relearn_host_key: bool,
     /// A scan of the neighbours to compare BSSIDs against.
     pub neighbors: Option<PathBuf>,
+    /// `check`: one JSON object instead of prose (#1357).
+    pub json: bool,
     /// `apply` only: send the plan.
     pub execute: bool,
     /// Directory containing `*.json` model files.
@@ -218,6 +231,13 @@ fn print_plan(plan: &Plan) {
     println!("--- end of script ---");
 }
 
+/// Whether the device is in its declared state as far as this look can
+/// tell: nothing differs and nothing is unresolved. The text path exits
+/// 0 on this and the object says `declared` — one rule for both.
+fn in_sync(look: &ProfileInspection) -> bool {
+    look.compiled.drift.is_empty() && look.compiled.unresolved.is_empty()
+}
+
 fn show_inspection(look: &ProfileInspection) -> bool {
     let identity = &look.identity;
     println!(
@@ -231,7 +251,7 @@ fn show_inspection(look: &ProfileInspection) -> bool {
     for reference in &compiled.unresolved {
         eprintln!("UNRESOLVED: {reference}");
     }
-    if compiled.drift.is_empty() && compiled.unresolved.is_empty() {
+    if in_sync(look) {
         println!(
             "in sync:    the device matches the profile ({} item(s) declared)",
             compiled.declared
@@ -331,10 +351,16 @@ fn show_applied(result: &ProfileApply) {
 
 /// 0 in the declared state, 1 refused or differing, 2 could not run.
 fn exit_for(error: &ProfileRunError) -> ExitCode {
+    ExitCode::from(exit_code(error))
+}
+
+/// The exit code as a number: 1 for a refusal (nothing was sent), 2 when
+/// the run could not complete. `--json` repeats it in the object.
+fn exit_code(error: &ProfileRunError) -> u8 {
     match error {
         ProfileRunError::Transport(_)
         | ProfileRunError::Collector(_)
-        | ProfileRunError::ReleaseDisagreement { .. } => ExitCode::from(2),
+        | ProfileRunError::ReleaseDisagreement { .. } => 2,
         ProfileRunError::NotOpenWrt { .. }
         | ProfileRunError::BoardMismatch { .. }
         | ProfileRunError::ModelMismatch { .. }
@@ -342,7 +368,7 @@ fn exit_for(error: &ProfileRunError) -> ExitCode {
         | ProfileRunError::Unresolved { .. }
         | ProfileRunError::Staged { .. }
         | ProfileRunError::Placeholders(_)
-        | ProfileRunError::Apply(_) => ExitCode::from(1),
+        | ProfileRunError::Apply(_) => 1,
     }
 }
 
@@ -350,20 +376,47 @@ fn is_transport(error: &ProfileRunError) -> bool {
     matches!(error, ProfileRunError::Transport(_))
 }
 
+/// A run that stopped before the device was compared: said on stderr as
+/// it always was, and under `--json` also as the object — the text path
+/// and the object name the same failure.
+fn stopped_before_contact(json: bool, kind: &'static str, message: String) -> ExitCode {
+    eprintln!("{message}");
+    if json {
+        print_report(&crate::profile_json::not_compared(None, kind, message, 2));
+    }
+    ExitCode::from(2)
+}
+
+/// The object, alone on stdout.
+fn print_report(report: &crate::profile_json::Report) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report.to_json())
+            .expect("a report of strings and numbers serializes")
+    );
+}
+
 /// `conwrt profile <action> …`
 pub(crate) fn cmd_profile(args: ProfileFileArgs) -> ExitCode {
+    let json = args.json;
     let text = match std::fs::read_to_string(&args.file) {
         Ok(text) => text,
         Err(e) => {
-            eprintln!("cannot read {}: {e}", args.file.display());
-            return ExitCode::from(2);
+            return stopped_before_contact(
+                json,
+                "profile_file",
+                format!("cannot read {}: {e}", args.file.display()),
+            );
         }
     };
     let profile = match parse_profile(&text) {
         Ok(profile) => profile,
         Err(e) => {
-            eprintln!("{}: {e}", args.file.display());
-            return ExitCode::from(2);
+            return stopped_before_contact(
+                json,
+                "profile_file",
+                format!("{}: {e}", args.file.display()),
+            );
         }
     };
     let (registry, _) = load_registry(&args.dir);
@@ -372,25 +425,34 @@ pub(crate) fn cmd_profile(args: ProfileFileArgs) -> ExitCode {
         .iter()
         .find(|model| model.id == args.model_id)
     else {
-        eprintln!(
-            "unknown model {:?} in {} — `conwrt models` lists them",
-            args.model_id,
-            args.dir.display()
+        return stopped_before_contact(
+            json,
+            "model",
+            format!(
+                "unknown model {:?} in {} — `conwrt models` lists them",
+                args.model_id,
+                args.dir.display()
+            ),
         );
-        return ExitCode::from(2);
     };
     if let Some(declared) = profile.model.as_deref() {
         if declared != model.id {
-            eprintln!(
-                "refused: the profile is written for model {declared:?}, not {:?}",
-                model.id
+            return stopped_before_contact(
+                json,
+                "model_mismatch",
+                format!(
+                    "refused: the profile is written for model {declared:?}, not {:?}",
+                    model.id
+                ),
             );
-            return ExitCode::from(2);
         }
     }
     if args.trust_host_key.is_some() && args.learn_host_key {
-        eprintln!("--trust-host-key and --learn-host-key are alternatives: pass one of them");
-        return ExitCode::from(2);
+        return stopped_before_contact(
+            json,
+            "usage",
+            "--trust-host-key and --learn-host-key are alternatives: pass one of them".into(),
+        );
     }
     if args.action == ProfileVerb::Render {
         if args.ip.is_some() {
@@ -399,20 +461,31 @@ pub(crate) fn cmd_profile(args: ProfileFileArgs) -> ExitCode {
         if args.neighbors.is_some() {
             eprintln!("# --neighbors is not read by `render`: nothing is compared offline");
         }
+        if json {
+            eprintln!("# --json is not read by `render`: the plan is printed as text");
+        }
         return render(&profile, model);
     }
     let Some(ip) = args.ip else {
-        eprintln!("--ip is required for `check` and `apply` (only `render` works offline)");
-        return ExitCode::from(2);
+        return stopped_before_contact(
+            json,
+            "usage",
+            "--ip is required for `check` and `apply` (only `render` works offline)".into(),
+        );
     };
     let execute = args.action == ProfileVerb::Apply && args.execute;
+    if execute && json {
+        return stopped_before_contact(
+            json,
+            "usage",
+            "--json is for `check` (and `apply` without --execute): `apply --execute` prints its              own report"
+                .into(),
+        );
+    }
 
     let auth = match resolve_auth(args.key.as_deref(), args.password.as_deref()) {
         Ok(auth) => auth,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::from(2);
-        }
+        Err(msg) => return stopped_before_contact(json, "auth", msg),
     };
     let target = SshTarget {
         addr: format!("{ip}:{}", args.port),
@@ -429,8 +502,11 @@ pub(crate) fn cmd_profile(args: ProfileFileArgs) -> ExitCode {
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("cannot start async runtime: {e}");
-            return ExitCode::from(2);
+            return stopped_before_contact(
+                json,
+                "runtime",
+                format!("cannot start async runtime: {e}"),
+            );
         }
     };
     let known_hosts = FileTrustStore::default_path();
@@ -439,6 +515,14 @@ pub(crate) fn cmd_profile(args: ProfileFileArgs) -> ExitCode {
     // corrupt known-hosts store must abort, never degrade to first-use.
     let known_before = store.entries(&target.addr).unwrap_or_else(|e| {
         eprintln!("error: {e}");
+        if json {
+            print_report(&crate::profile_json::not_compared(
+                None,
+                "host_key_store",
+                format!("error: {e}"),
+                2,
+            ));
+        }
         std::process::exit(2);
     });
     // Strict unless first-use was asked for: an unattended run must not
@@ -455,12 +539,33 @@ pub(crate) fn cmd_profile(args: ProfileFileArgs) -> ExitCode {
     let session = match runtime.block_on(connect(&target, &mut store, &options)) {
         Ok(session) => session,
         Err(e) => {
-            eprintln!("connect failed: {e}");
-            return ExitCode::from(2);
+            return stopped_before_contact(json, "transport", format!("connect failed: {e}"));
         }
     };
-    println!("host key:   {}", session.presented_key.fingerprint);
-    println!("target:     {ip}:{}", args.port);
+    // what the device presented, and on what basis it was trusted: for
+    // the object under --json. `learned` only when nothing was stored
+    // before this connection.
+    let host_key = crate::profile_json::HostKey {
+        fingerprint: session.presented_key.fingerprint.clone(),
+        trust: if args.trust_host_key.is_some() {
+            "pinned"
+        } else if args.learn_host_key && known_before.is_empty() {
+            "learned"
+        } else {
+            "stored"
+        },
+    };
+    // under --json stdout holds the object alone; these two are for the
+    // operator and go to stderr there
+    let say = |line: String| {
+        if json {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    };
+    say(format!("host key:   {}", session.presented_key.fingerprint));
+    say(format!("target:     {ip}:{}", args.port));
     if args.learn_host_key {
         persist_new_host_key(
             &known_hosts,
@@ -474,6 +579,27 @@ pub(crate) fn cmd_profile(args: ProfileFileArgs) -> ExitCode {
     if !execute {
         return match runtime.block_on(profile::inspect(&session, &profile, model, &secrets)) {
             Ok(look) => {
+                if json {
+                    let code = u8::from(!in_sync(&look));
+                    let neighbors = load_neighbors(args.neighbors.as_deref());
+                    let bssid_report =
+                        bssid::check(&profile, Some(&look.live), neighbours(&neighbors));
+                    // for the operator, off the object's stream
+                    show_warnings(&look.compiled.plan);
+                    for reference in &look.compiled.unresolved {
+                        eprintln!("UNRESOLVED: {reference}");
+                    }
+                    for warning in bssid_report.warnings() {
+                        eprintln!("{warning}");
+                    }
+                    print_report(&crate::profile_json::for_inspection(
+                        &look,
+                        host_key,
+                        crate::profile_json::bssid_summary(&bssid_report),
+                        code,
+                    ));
+                    return ExitCode::from(code);
+                }
                 let in_sync = show_inspection(&look);
                 let neighbors = load_neighbors(args.neighbors.as_deref());
                 show_bssid(&profile, Some(&look.live), neighbours(&neighbors));
@@ -486,8 +612,12 @@ pub(crate) fn cmd_profile(args: ProfileFileArgs) -> ExitCode {
                 ExitCode::from(u8::from(!in_sync))
             }
             Err(e) => {
+                let code = exit_code(&e);
                 eprintln!("{e}");
-                exit_for(&e)
+                if json {
+                    print_report(&crate::profile_json::for_error(&e, Some(host_key), code));
+                }
+                ExitCode::from(code)
             }
         };
     }
