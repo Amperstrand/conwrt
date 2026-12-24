@@ -14,6 +14,7 @@ use conwrt_provision::agent::{
     Ack, AgentState, CycleError, HttpTransport, Outcome, Transport, TransportError, load_agent,
     load_state, run_cycle,
 };
+use conwrt_provision::artifact::Artifact;
 use conwrt_provision::envelope::{Envelope, EnvelopeError, Payload, PayloadCheck};
 use conwrt_provision::keys::{device_key, fleet_signing_key};
 use conwrt_provision::server::{Store, serve_background};
@@ -613,11 +614,68 @@ fn a_malformed_state_file_refuses_instead_of_resetting() {
     assert_eq!(fresh.applied_epoch, 0);
 }
 
+/// The payload the envelope builder seals for `ssid` plus one artifact:
+/// the artifact's OWN steps first, the plan's marker op behind them, put
+/// together by the renderer the builder calls. (Until #1382 this test
+/// ran a hand copy of the steps — which passed on a host whose coreutils
+/// has `install` while a stock OpenWrt has none.)
+fn artifact_payload(epoch: u64, ssid: &str, uci: &str, artifact: &Artifact) -> Payload {
+    let plan = conwrt_core::plan::Plan {
+        profile_id: "profile.v1:e2e".into(),
+        model_id: "test-model".into(),
+        ops: vec![conwrt_core::plan::PlanOp::Shell {
+            command: format!("{uci} set wireless.ap.ssid='{ssid}'; {uci} commit wireless"),
+        }],
+        verification: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let mut payload = payload(epoch, ssid, uci);
+    payload.script =
+        conwrt_core::plan::render_apply_script_windowed_with(&plan, 300, &artifact.steps());
+    payload.checks.push(artifact.check());
+    payload
+}
+
+/// An artifact name for a test that runs the device-side script on THIS
+/// host. The script's fetched copy (`Artifact::temp`) is then a file on
+/// the host's own `/tmp`, which every lane's test run shares: a name
+/// that carries this process's id keeps two concurrent runs off one
+/// file (the name charset is `[A-Za-z0-9._-]`).
+fn host_name(base: &str) -> String {
+    format!("{base}-p{}", std::process::id())
+}
+
+fn host_artifact(base: &str, digest: &str, dest: &Path) -> Artifact {
+    Artifact::parse(&format!(
+        "{digest}:{}:{}:755",
+        host_name(base),
+        dest.display()
+    ))
+    .expect("a well-formed spec")
+}
+
+/// What the device-side script leaves in the host's `/tmp` when it stops
+/// before its own `rm -f`: the fetched copy, if the fetcher made one at
+/// all. On a 404 GNU `wget -O` leaves an empty file behind, while curl
+/// and BusyBox `wget` leave nothing (read on the build host). A test run
+/// must leave nothing behind whichever fetcher the host has — asserted,
+/// so a broken cleanup is a red test and not a file nobody notices.
+fn remove_fetched_copy(artifact: &Artifact) {
+    let temp = PathBuf::from(artifact.temp());
+    let _ = fs::remove_file(&temp);
+    assert!(
+        !temp.exists(),
+        "a test run must leave nothing in the host's /tmp: {}",
+        temp.display()
+    );
+}
+
 /// The artifact channel end-to-end: a content-addressed file in the
 /// store, served by the same server as the envelope, fetched by the
-/// PAYLOAD's own spliced steps (the uclient-fetch/wget/curl chain —
-/// the host's curl or wget plays the device's fetcher), digest-verified
-/// on-device, installed with the mode, and proved by a check.
+/// PAYLOAD's own steps — the crate's, through the builder's renderer (the
+/// uclient-fetch/wget/curl chain; the host's curl or wget plays the
+/// device's fetcher) — digest-verified on-device, placed with the mode,
+/// and proved by a check.
 #[test]
 fn an_artifact_rides_the_envelope_and_is_proved_by_digest() {
     let fixture = Fixture::new("artifact");
@@ -643,32 +701,12 @@ fn an_artifact_rides_the_envelope_and_is_proved_by_digest() {
         .put_artifact(&digest, &artifact_bytes)
         .unwrap();
 
-    // the payload: the marker plus the artifact steps, exactly as the
-    // builder splices them
+    // the payload: the artifact's own steps — the crate's, not a copy —
+    // first, the plan's marker behind them, as the envelope builder
+    // seals them
     let dest = device.join("usr-bin");
-    let mut payload = payload(1, "artifact-1", uci);
-    payload
-        .script
-        .push_str(&format!(
-            "\n# --- artifact backend: fleet-signed digest {digest} ---\n\
-             mkdir -p '{dest}'\n\
-             uclient-fetch -q -O '/tmp/conwrt-provision.backend' \"$CONWRT_PROVISION_SERVER/artifact/{digest}\" 2>/dev/null \\\n\
-              || wget -q -O '/tmp/conwrt-provision.backend' \"$CONWRT_PROVISION_SERVER/artifact/{digest}\" \\\n\
-              || curl -fsS -o '/tmp/conwrt-provision.backend' \"$CONWRT_PROVISION_SERVER/artifact/{digest}\"\n\
-             echo '{digest}  /tmp/conwrt-provision.backend' | sha256sum -c -\n\
-             install -m 755 '/tmp/conwrt-provision.backend' '{dest}/backend'\n\
-             rm -f '/tmp/conwrt-provision.backend'\n",
-            dest = dest.display()
-        ));
-    payload
-        .checks
-        .push(conwrt_provision::envelope::PayloadCheck {
-            description: "the backend artifact is in place".into(),
-            command: format!(
-                "test \"$(sha256sum '{dest}/backend' | cut -d' ' -f1)\" = '{digest}'",
-                dest = dest.display()
-            ),
-        });
+    let artifact = host_artifact("backend", &digest, &dest);
+    let payload = artifact_payload(1, "artifact-1", uci, &artifact);
     seal_to_store(&fixture.store, &payload);
 
     let mut transport = HttpTransport::new(fixture.bound);
@@ -680,7 +718,7 @@ fn an_artifact_rides_the_envelope_and_is_proved_by_digest() {
         }
     );
     // the artifact landed, byte-identical, with the mode
-    let placed = dest.join("backend");
+    let placed = dest.join(artifact.name());
     assert_eq!(fs::read(&placed).unwrap(), artifact_bytes);
     #[cfg(unix)]
     {
@@ -693,6 +731,167 @@ fn an_artifact_rides_the_envelope_and_is_proved_by_digest() {
     assert_eq!(
         fixture.store.get_artifact(&digest).as_deref(),
         Some(artifact_bytes.as_slice())
+    );
+}
+
+/// An envelope for an artifact the store does not have fails the cycle
+/// before anything is touched (#1382): the steps run first, so the plan
+/// behind them never starts, the epoch does not advance, and the ack
+/// names the artifact among the failures. The builder now refuses to
+/// seal such an envelope (`apps/conwrt-cli/tests/cli_provision.rs`); this
+/// is what the device does if one reaches it anyway.
+#[test]
+fn an_artifact_the_store_lacks_fails_before_the_plan_touches_anything() {
+    let fixture = Fixture::new("artifact-absent");
+    let device = fixture.device_root();
+    let uci_state = device.join("uci-state");
+    fs::write(&uci_state, b"").unwrap();
+    let stub = write_stub_uci(&device, &uci_state);
+    let uci = stub.to_str().expect("utf8");
+    pin_agent(&device);
+    let agent = load_agent(MAC, &device.join("device.key"), &device.join("fleet.pub"))
+        .expect("agent config");
+    let state_path = device.join("provision.json");
+
+    // a well-formed digest that names nothing the store was given
+    let digest = "5".repeat(64);
+    let dest = device.join("usr-bin");
+    let artifact = host_artifact("absent", &digest, &dest);
+    seal_to_store(
+        &fixture.store,
+        &artifact_payload(1, "absent-1", uci, &artifact),
+    );
+
+    let mut transport = HttpTransport::new(fixture.bound);
+    let outcome = run_cycle(&agent, &state_path, &mut transport).unwrap();
+    remove_fetched_copy(&artifact);
+    assert_eq!(
+        outcome,
+        Outcome::CheckFailures {
+            epoch: 1,
+            failed: vec![
+                "wireless.ap.ssid is set".to_string(),
+                format!(
+                    "{}/{} is the fleet-signed artifact",
+                    dest.display(),
+                    artifact.name()
+                ),
+            ],
+        }
+    );
+    // nothing placed, nothing half-placed — not even the dest directory:
+    // the fetch fails before the first write outside /tmp — and the
+    // plan's step never ran
+    assert!(
+        !dest.exists(),
+        "a failed fetch must leave no mark outside /tmp: {}",
+        dest.display()
+    );
+    assert_eq!(fs::read_to_string(&uci_state).unwrap(), "");
+    assert_eq!(load_state(&state_path).unwrap().applied_epoch, 0);
+}
+
+/// A redeploy over a running service (#1382): the old program is still
+/// running when the new one lands; the new bytes arrive whole, with the
+/// mode, and leave no half-placed file behind. The placement is a
+/// rename — the syscall BusyBox `mv` makes within one directory. The
+/// host's `mv` stands in for the applet here; the applet's own run
+/// (BusyBox 1.36.1 with a BusyBox-only PATH) was a hand-run, not this
+/// test, and a real unit is still owed.
+///
+/// The old program MUST be a real executable. A first draft ran a shell
+/// script here and passed with the rename removed: an interpreter only
+/// reads its script, so a copy onto it does not fail — the bytes change
+/// under the reader instead, which no liveness reading can see. A mapped
+/// executable is the case the kernel protects (`ETXTBSY`).
+#[cfg(unix)]
+#[test]
+fn an_artifact_replaces_a_running_binary_whole() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::time::Duration;
+
+    let fixture = Fixture::new("artifact-running");
+    let device = fixture.device_root();
+    let uci_state = device.join("uci-state");
+    fs::write(&uci_state, b"").unwrap();
+    let stub = write_stub_uci(&device, &uci_state);
+    let uci = stub.to_str().expect("utf8");
+    pin_agent(&device);
+    let agent = load_agent(MAC, &device.join("device.key"), &device.join("fleet.pub"))
+        .expect("agent config");
+    let state_path = device.join("provision.json");
+
+    // the NEW backend, named first: the old one takes the same target
+    let artifact_bytes = b"#!/bin/sh\necho i-am-the-NEW-backend\n".to_vec();
+    let digest = {
+        use sha2::Digest as _;
+        let d: [u8; 32] = sha2::Sha256::digest(&artifact_bytes).into();
+        conwrt_provision::keys::hex(&d)
+    };
+    let dest = device.join("usr-bin");
+    let artifact = host_artifact("running", &digest, &dest);
+
+    // the OLD backend: a copy of the host's `sleep`, a mapped
+    // executable, running while it is replaced (it ends by itself, so a
+    // failed run leaks nothing)
+    fs::create_dir_all(&dest).unwrap();
+    let sleep = Command::new("sh")
+        .args(["-c", "command -v sleep"])
+        .output()
+        .expect("find sleep");
+    let sleep = String::from_utf8_lossy(&sleep.stdout).trim().to_string();
+    assert!(!sleep.is_empty(), "this test copies the host's `sleep`");
+    let target = dest.join(artifact.name());
+    fs::copy(&sleep, &target).expect("copy sleep to the target");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut old = Command::new(&target)
+        .arg("60")
+        .spawn()
+        .expect("start the old backend");
+    // the control for the liveness reading below: it IS running
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        old.try_wait().unwrap().is_none(),
+        "the old backend must be running before the replace"
+    );
+
+    fixture
+        .store
+        .put_artifact(&digest, &artifact_bytes)
+        .unwrap();
+    seal_to_store(
+        &fixture.store,
+        &artifact_payload(1, "running-1", uci, &artifact),
+    );
+
+    let mut transport = HttpTransport::new(fixture.bound);
+    let outcome = run_cycle(&agent, &state_path, &mut transport).unwrap();
+    // read liveness, then reap, BEFORE any assertion can abandon it
+    let old_alive = old.try_wait().unwrap().is_none();
+    let _ = old.kill();
+    let _ = old.wait();
+    remove_fetched_copy(&artifact);
+
+    assert_eq!(
+        outcome,
+        Outcome::Applied {
+            epoch: 1,
+            checks_passed: 2
+        }
+    );
+    assert!(
+        old_alive,
+        "a rename must not touch the process running the old file"
+    );
+    assert_eq!(fs::read(&target).unwrap(), artifact_bytes);
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(
+        !dest.join(format!("{}.new", artifact.name())).exists(),
+        "nothing half-placed is left behind"
     );
 }
 

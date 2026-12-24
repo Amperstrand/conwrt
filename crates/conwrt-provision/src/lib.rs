@@ -18,6 +18,7 @@
 //! after apply, in the device's uci (the profile.v1 model).
 
 pub mod agent;
+pub mod artifact;
 pub mod envelope;
 pub mod keys;
 pub mod server;

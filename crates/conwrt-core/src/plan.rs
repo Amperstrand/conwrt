@@ -32,7 +32,7 @@ mod types;
 pub use deadman::deadman_window_secs;
 pub use deadman::{
     DEADMAN_DIR, DEADMAN_WINDOW_ENV, RECOVERY_POLL_ENV, deadman_cancel_cmd,
-    deadman_complete_probe_cmd, render_apply_script_windowed,
+    deadman_complete_probe_cmd, render_apply_script_windowed, render_apply_script_windowed_with,
 };
 use planners::*;
 pub use profiles::*;

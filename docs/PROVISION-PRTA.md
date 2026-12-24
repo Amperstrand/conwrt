@@ -34,7 +34,11 @@ What the tiers gain:
   each DUT ran, and when.
 - **Safety**: a network-touching deploy rides the deadman (snapshot +
   revert window), and a failed check leaves the epoch unadvanced —
-  the next poll retries or the operator reseals.
+  the next poll retries or the operator reseals. The artifact is
+  fetched, verified and placed BEFORE the plan's first step, so a deploy
+  that cannot get its backend touches nothing. The revert restores
+  config, not the artifact: the previous build goes back as a new
+  epoch's artifact.
 
 ## The pieces
 

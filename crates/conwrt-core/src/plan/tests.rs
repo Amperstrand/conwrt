@@ -3861,6 +3861,96 @@ fn a_network_restart_with_nothing_committed_arms_no_deadman() {
 }
 
 #[test]
+fn the_first_steps_run_right_after_set_e_ahead_of_the_preamble() {
+    // `first` is for a step that must leave no mark when it fails: an
+    // envelope's artifact fetch (#1382). It goes after `set -e` and
+    // ahead of the staged-uci revert, the deadman arm and the plan's
+    // first step — in an armed script, a committed-but-unarmed one and a
+    // bare one alike. The same failure after the arm would leave a
+    // deadman the agent never cancels (it cancels only a verified
+    // success), so the device would revert at an expiry that changed
+    // nothing but the clock.
+    let first = "# ZQX-FIRST-BLOCK-SENTINEL\nzqx-first-block-sentinel-step\n";
+    let cases: [(&str, Plan); 3] = [
+        (
+            "armed",
+            ops_plan(vec![
+                PlanOp::CommitUci {
+                    config: "network".into(),
+                },
+                PlanOp::Service {
+                    name: "network".into(),
+                    action: ServiceAction::Restart,
+                },
+                PlanOp::EnsurePackage {
+                    name: "ip-bridge".into(),
+                },
+            ]),
+        ),
+        (
+            "committed, not armed",
+            ops_plan(vec![
+                PlanOp::CommitUci {
+                    config: "system".into(),
+                },
+                PlanOp::EnsurePackage {
+                    name: "ip-bridge".into(),
+                },
+            ]),
+        ),
+        (
+            "bare",
+            ops_plan(vec![PlanOp::EnsurePackage {
+                name: "ip-bridge".into(),
+            }]),
+        ),
+    ];
+    for (label, plan) in cases {
+        let script = render_apply_script_windowed_with(&plan, 300, first);
+        let at = |needle: &str| script.find(needle);
+        let step = at("zqx-first-block-sentinel-step\n")
+            .unwrap_or_else(|| panic!("{label}: no first step"));
+        assert!(at("set -e\n").expect(label) < step, "{label}\n{script}");
+        let plan_step = at("# install package ip-bridge").expect(label);
+        assert!(step < plan_step, "{label}\n{script}");
+        // what the preamble holds, in the order it must hold it
+        let (revert, arm): (Option<&str>, Option<&str>) = match label {
+            "armed" => (Some("revert staged uci baselines"), Some("DM_ROOT=")),
+            "committed, not armed" => (Some("revert staged uci baselines"), None),
+            _ => (None, None),
+        };
+        let mut last = step;
+        for marker in [revert, arm].into_iter().flatten() {
+            let found =
+                at(marker).unwrap_or_else(|| panic!("{label}: {marker:?} is not in\n{script}"));
+            assert!(
+                last < found,
+                "{label}: {marker:?} came at {found}, before {last}\n{script}"
+            );
+            last = found;
+        }
+        for marker in ["revert staged uci baselines", "DM_ROOT="] {
+            assert_eq!(
+                at(marker).is_some(),
+                [revert, arm].contains(&Some(marker)),
+                "{label}: {marker:?}\n{script}"
+            );
+        }
+        assert!(last < plan_step, "{label}\n{script}");
+        // no `first`: the plain script every other caller gets
+        assert_eq!(
+            render_apply_script_windowed_with(&plan, 300, ""),
+            render_apply_script_windowed(&plan, 300),
+            "{label}"
+        );
+        assert!(
+            !render_apply_script_windowed(&plan, 300).contains("ZQX-FIRST-BLOCK-SENTINEL"),
+            "{label}"
+        );
+    }
+}
+
+#[test]
 fn rollback_limits_dedupe_configs_and_list_enable_start() {
     let plan = ops_plan(vec![
         PlanOp::CommitUci {

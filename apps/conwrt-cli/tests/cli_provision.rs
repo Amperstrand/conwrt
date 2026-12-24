@@ -579,22 +579,137 @@ fn an_artifact_is_content_addressed_and_rides_the_envelope() {
         payload.script.contains("sha256sum -c -"),
         "the digest is verified before install"
     );
+    // #1382: the steps run FIRST — right after `set -e`, before the
+    // plan's first step — and place the file by rename, with applets a
+    // stock OpenWrt has (`install` is not one of them)
+    let script = &payload.script;
+    let set_e = script.find("set -e\n").expect("set -e");
+    let fetch = script
+        .find(&format!("/artifact/{digest}"))
+        .expect("the fetch");
+    let plan_step = script
+        .find("# install package ip-bridge")
+        .expect("the plan's first step");
+    assert!(set_e < fetch && fetch < plan_step, "{script}");
     assert!(
-        payload.script.contains("chmod 755 '/usr/bin/backend'"),
-        "the mode rides the chmod (busybox has no install)"
+        script.contains("cp '/tmp/conwrt-provision.backend' '/usr/bin/backend.new'\n"),
+        "{script}"
     );
     assert!(
-        payload
-            .script
-            .contains("mv '/tmp/conwrt-provision.backend' '/usr/bin/backend'"),
-        "the verified file moves into place"
+        script.contains("chmod 755 '/usr/bin/backend.new'\n"),
+        "{script}"
     );
+    assert!(
+        script.contains("mv -f '/usr/bin/backend.new' '/usr/bin/backend'\n"),
+        "{script}"
+    );
+    assert!(!script.contains("install -"), "{script}");
     let check = payload
         .checks
         .iter()
         .find(|c| c.description.contains("fleet-signed artifact"))
         .expect("the artifact digest check");
     assert!(check.command.contains(&digest));
+}
+
+#[test]
+fn an_envelope_is_refused_for_an_artifact_the_store_does_not_have() {
+    // #1382: the builder used to seal an envelope for any well-formed
+    // spec. On the device that envelope ran the plan and then died at
+    // the fetch — every cycle, because the epoch never completed. The
+    // store is read back before anything is sealed.
+    let dir = scratch("artifact-not-stored");
+    let backend = dir.join("backend");
+    std::fs::write(&backend, b"#!/bin/sh\necho tollgate\n").unwrap();
+    let digest = {
+        use sha2::Digest as _;
+        let d: [u8; 32] = sha2::Sha256::digest(b"#!/bin/sh\necho tollgate\n").into();
+        conwrt_provision::keys::hex(&d)
+    };
+    let (salt, seed) = fleet_files(&dir);
+    let spec = format!("{digest}:backend:/usr/bin:755");
+    let put = |out: &Path| {
+        let output = conwrt()
+            .args(["provision", "artifact"])
+            .arg("--file")
+            .arg(&backend)
+            .arg("--out")
+            .arg(out)
+            .output()
+            .expect("run conwrt provision artifact");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let build = |out: &Path| {
+        conwrt()
+            .args(["provision", "envelope"])
+            .arg("--profile")
+            .arg(profile(&dir))
+            .args(["--model-id", MODEL])
+            .args(["--mac", MAC])
+            .args(["--epoch", "1"])
+            .arg("--fleet-salt-file")
+            .arg(&salt)
+            .arg("--signing-key-file")
+            .arg(&seed)
+            .arg("--out")
+            .arg(out)
+            .arg("--artifact")
+            .arg(&spec)
+            .args(["--dir", &repo_models()])
+            .output()
+            .expect("run")
+    };
+    let sealed = |out: &Path| -> usize {
+        std::fs::read_dir(out.join("envelopes"))
+            .map(|entries| entries.filter_map(Result::ok).count())
+            .unwrap_or(0)
+    };
+
+    // the control: the same command succeeds against a store that holds it
+    let held = dir.join("store-held");
+    put(&held);
+    let output = build(&held);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(sealed(&held), 1);
+
+    // never placed: refused by name, and nothing is sealed
+    let absent = dir.join("store-absent");
+    let output = build(&absent);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "an absent artifact must be refused"
+    );
+    assert!(stderr.contains("--artifact"), "{stderr}");
+    assert!(stderr.contains("is not in"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("{}/artifacts/{digest}", absent.display())),
+        "{stderr}"
+    );
+    assert_eq!(sealed(&absent), 0, "a refused artifact must seal nothing");
+
+    // placed, then changed under its name: refused as corrupt — a
+    // different message, because the repair is different
+    let corrupt = dir.join("store-corrupt");
+    put(&corrupt);
+    std::fs::write(corrupt.join("artifacts").join(&digest), b"other bytes").unwrap();
+    let output = build(&corrupt);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "a corrupt artifact must be refused"
+    );
+    assert!(stderr.contains("is in the store but hashes to"), "{stderr}");
+    assert!(!stderr.contains("is not in"), "{stderr}");
+    assert_eq!(sealed(&corrupt), 0);
 }
 
 #[test]
@@ -609,6 +724,8 @@ fn malformed_artifact_specs_are_refused_not_quoted() {
         format!("{zeros}:backend:usr/bin:755"),   // relative dest
         format!("{zeros}:backend:/usr/bin:9999"), // bad mode
         format!("{zeros}:backend:/usr/bin"),      // 3 parts
+        format!("{zeros}:.:/usr/bin:755"),        // `.` names a directory
+        format!("{zeros}:..:/usr/bin:755"),       // so does `..`
     ] {
         let output = conwrt()
             .args(["provision", "envelope"])
