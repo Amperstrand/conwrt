@@ -651,6 +651,55 @@ def test_sweep_retiring_a_merged_lane_keeps_the_row_of_one_that_started_again(la
     assert "ledger row kept — the lane started again while sweeping" in line, line
 
 
+def test_sweep_protects_a_fresh_lane_after_master_moved_on(lab):
+    """A lane with no commit of its own is NO-COMMITS while origin/master
+    stands where the lane was cut — and stays so when master moves on. Its
+    tip is an ancestor of origin/master then, which read as MERGED, and the
+    next sweep by anyone retired a lane a live session was working in:
+    worktree, branch and ledger row (#1376)."""
+    lab.start("fresh")
+    lab.start("other")
+    lab.commit(lab.lane("other"), "work")
+    lab.land("other")  # master moves on
+    r = lab.run("sweep", "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    line = next(l for l in r.stdout.splitlines() if l.startswith("conwrt-fresh "))
+    assert "NO-COMMITS" in line and "PROTECTED" in line, line
+    assert "MERGED" not in line, line
+    assert lab.lane("fresh").is_dir()
+    assert lab.sessions()["fresh"]["worktree"] == str(lab.lane("fresh"))
+    assert lab.git("rev-parse", "--verify", "--quiet", "fresh/feat")  # the branch is still there
+    # the merged lane next to it is retired as before
+    line = next(l for l in r.stdout.splitlines() if l.startswith("conwrt-other "))
+    assert "MERGED" in line and "RETIRED" in line, line
+    assert not lab.lane("other").exists()
+    assert "other" not in lab.sessions()
+
+
+def test_sweep_reports_a_lane_that_landed_by_fast_forward_instead_of_retiring_it(lab):
+    """The rule that protects a fresh lane is where its tip is: on a commit
+    of origin/master's own line. A lane whose commits were fast-forwarded
+    onto master are on that line too, and nothing in the repository tells
+    the two apart — so it is reported, not retired, and `stop` retires it
+    (#1376). This repository merges with merge commits, and a lane merged
+    by one is off that line: it is the merge's second parent."""
+    lab.start("ff")
+    lab.commit(lab.lane("ff"), "work")
+    lab.git("push", "-q", "origin", "ff/feat:master", cwd=lab.lane("ff"))
+    lab.git("fetch", "-q", "origin")
+    assert lab.git("rev-parse", "ff/feat") == lab.git("rev-parse", "origin/master")
+    r = lab.run("sweep", "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    line = next(l for l in r.stdout.splitlines() if l.startswith("conwrt-ff "))
+    assert "NO-COMMITS" in line and "PROTECTED" in line, line
+    assert lab.lane("ff").is_dir()
+    assert lab.git("rev-parse", "--verify", "--quiet", "ff/feat")
+    r = lab.run("stop", "ff")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not lab.lane("ff").exists()
+    assert "ff" not in lab.sessions()
+
+
 def test_note_rewrites_the_row_of_one_session(lab):
     """The one way to change a row: a hand edit is how the rows left the form
     the tool used to match (#988)."""
