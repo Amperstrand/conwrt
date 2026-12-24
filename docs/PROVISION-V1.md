@@ -124,6 +124,15 @@ conwrt provision envelope … \
 - Names are `[A-Za-z0-9._-]`, dests are absolute quote-free paths,
   modes are octal: anything else is REFUSED at build time rather than
   quoted into a device-side script (no shell-injection surface).
+- The steps splice in BEFORE the plan's service block — the service
+  ops reference the very files the artifacts place (found live on the
+  VM e2e: a service enable for a not-yet-installed init dies under
+  `set -e`).
+- BusyBox reality (found live): OpenWrt has no `install` applet — the
+  verified file moves with `mv` + `chmod`. A directory a backend
+  expects (e.g. `/etc/tollgate`) is created by placing a marker
+  artifact inside it (the `mkdir -p` in the steps); the ipk's
+  installer would have made it, the artifact channel must too.
 
 This is the PRTA integration surface (docs/PROVISION-PRTA.md): a
 TollGate backend build becomes an artifact, the DUT's desired state
