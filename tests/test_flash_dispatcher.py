@@ -1860,6 +1860,61 @@ class TestRunStateMachine(TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(ctx.profile.openwrt_ip, "192.168.1.1")
 
+    @patch("conwrt.flash_dispatcher._restore_port_isolation")
+    @patch("conwrt.flash_dispatcher._record_inventory")
+    @patch("conwrt.flash_dispatcher._deploy_tollgate_post_flash")
+    @patch("conwrt.flash_dispatcher._register_wireguard_post_flash")
+    @patch("conwrt.flash_dispatcher._apply_sticker_credentials_post_flash")
+    @patch("conwrt.flash_dispatcher._apply_profile_post_flash")
+    @patch("conwrt.flash_dispatcher._load_config")
+    @patch("conwrt.flash_dispatcher._print_timeline")
+    def test_keep_config_passes_the_keep_shape_to_the_profile(self, mock_timeline,
+                                                              mock_config, mock_apply,
+                                                              mock_sticker, mock_wg,
+                                                              mock_tollgate, mock_inv,
+                                                              mock_restore):
+        """#1132: --keep-config means keep. The post-flash profile application
+        gets lan_ip_mode="keep" (no network.lan rewrite, no address move) and
+        disable_dhcp=False (a kept configuration is already managed — the
+        rogue-DHCP suppression exists for the fresh default an -n flash boots
+        with, not for a unit that kept its config)."""
+        mock_config.return_value = MagicMock()
+        mock_apply.return_value = "192.168.1.1"
+        ctx = _make_ctx(state=State.COMPLETE)
+        ctx.keep_config = True
+        eq = queue.Queue()
+        result = self.runner(ctx, eq, None, None)
+        self.assertEqual(result, 0)
+        kwargs = mock_apply.call_args.kwargs
+        self.assertEqual(kwargs.get("lan_ip_mode"), "keep")
+        self.assertFalse(kwargs.get("disable_dhcp"))
+
+    @patch("conwrt.flash_dispatcher._restore_port_isolation")
+    @patch("conwrt.flash_dispatcher._record_inventory")
+    @patch("conwrt.flash_dispatcher._deploy_tollgate_post_flash")
+    @patch("conwrt.flash_dispatcher._register_wireguard_post_flash")
+    @patch("conwrt.flash_dispatcher._apply_sticker_credentials_post_flash")
+    @patch("conwrt.flash_dispatcher._apply_profile_post_flash")
+    @patch("conwrt.flash_dispatcher._load_config")
+    @patch("conwrt.flash_dispatcher._print_timeline")
+    def test_reset_flash_passes_the_default_shape_to_the_profile(self, mock_timeline,
+                                                                 mock_config, mock_apply,
+                                                                 mock_sticker, mock_wg,
+                                                                 mock_tollgate, mock_inv,
+                                                                 mock_restore):
+        """The default (-n) shape is unchanged by #1132: no forced keep mode,
+        DHCP suppression left to the config's own default."""
+        mock_config.return_value = MagicMock()
+        mock_apply.return_value = "192.168.1.1"
+        ctx = _make_ctx(state=State.COMPLETE)
+        ctx.keep_config = False
+        eq = queue.Queue()
+        result = self.runner(ctx, eq, None, None)
+        self.assertEqual(result, 0)
+        kwargs = mock_apply.call_args.kwargs
+        self.assertEqual(kwargs.get("lan_ip_mode"), "")
+        self.assertIsNone(kwargs.get("disable_dhcp"))
+
     # --- the root-password rung: how the chain ends since 2026-12-06 ---
 
     def test_postflash_chain_hardens_the_root_password(self):

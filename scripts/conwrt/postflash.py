@@ -50,8 +50,17 @@ def _apply_profile_post_flash(
     transport: str = "ssh",
     ubus_user: str = "root",
     ubus_password: str = "",
+    disable_dhcp: Optional[bool] = None,
 ) -> str:
-    """Apply config.toml profile via unified plan (WiFi, use cases, LAN IP)."""
+    """Apply config.toml profile via unified plan (WiFi, use cases, LAN IP).
+
+    ``lan_ip_mode="keep"`` (with ``disable_dhcp=False``) is the --keep-config
+    shape (#1132): the plan adds no LAN-address step and no rogue-DHCP
+    suppression — a unit whose configuration is kept already carries its own
+    (managed) identity, and rewriting it is not "keep". Callers that flash
+    with ``-n`` keep the defaults, where the identity overlay only suppresses
+    the fresh-default DHCP server.
+    """
     from config import ConwrtConfig
     if not isinstance(cfg, ConwrtConfig):
         return ip
@@ -77,8 +86,11 @@ def _apply_profile_post_flash(
         lan_ip_mode=lan_ip_mode,
         hostname_pattern=hostname_pattern,
         model_id=model_id,
-        disable_dhcp=cfg.disable_lan_dhcp,
+        disable_dhcp=(cfg.disable_lan_dhcp if disable_dhcp is None else disable_dhcp),
     )
+    # Mirrors builder.build_plan's effective-mode resolution: an explicit
+    # mode beats the config's; "keep" is exactly the no-address-move shape.
+    keep_lan = (lan_ip_mode or getattr(cfg, "lan_ip_mode", "") or "") == "keep"
     if not dry_run:
         log(f"Applying profile via {transport}...")
     if transport == "ubus":
@@ -100,7 +112,11 @@ def _apply_profile_post_flash(
                 log(f"  Hostname resolved: {resolved_hostname}")
 
     # --- Post-apply: static LAN IP (SSH only) ---
-    if transport == "ssh" and not dry_run and cfg.lan_ip and interface:
+    # #1132: "keep" must not move the address either — the same mode that
+    # kept build_plan from emitting LAN steps keeps the post-apply mover
+    # from running. A kept configuration already owns its address.
+    if (transport == "ssh" and not dry_run and cfg.lan_ip and interface
+            and not keep_lan):
         new_ip = _apply_lan_ip_post_flash(
             ip, ssh_key=ssh_key, cfg=cfg,
             interface=interface, old_client_ip=old_client_ip,
