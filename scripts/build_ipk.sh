@@ -139,7 +139,7 @@ if [ -d "$SCRIPT_DIR/conwrt" ]; then
 fi
 
 # Sub-packages
-for pkg in flash profile use_cases lib; do
+for pkg in flash profile use_cases lib multiwan; do
     if [ -d "$SCRIPT_DIR/$pkg" ]; then
         mkdir -p "$DATA_DIR/usr/share/conwrt/$pkg"
         for f in "$SCRIPT_DIR/$pkg"/*.py; do

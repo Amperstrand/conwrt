@@ -1,0 +1,53 @@
+# Three uplinks: wire (unmetered), cellular (metered), wifi-STA (metered).
+# Demonstrates dynamic third-uplink addition without reboot.
+backend = "mwan3"
+active_policy = "failover"
+mmx_mask = "0x3F00"
+
+[[uplinks]]
+name = "wan"
+family = "ipv4"
+track_ips = ["1.1.1.1", "8.8.8.8"]
+metered = false
+
+[[uplinks]]
+name = "wanb"
+family = "ipv4"
+track_ips = ["1.1.1.1", "8.8.8.8"]
+metered = true
+
+[[uplinks]]
+name = "wanc"
+family = "ipv4"
+track_ips = ["1.1.1.1", "8.8.8.8"]
+metered = true
+
+[[policies]]
+name = "failover"
+  [[policies.members]]
+  uplink = "wan"
+  metric = 1
+  [[policies.members]]
+  uplink = "wanb"
+  metric = 2
+  [[policies.members]]
+  uplink = "wanc"
+  metric = 3
+
+[[policies]]
+name = "unmetered_first"
+  [[policies.members]]
+  uplink = "wan"
+  metric = 1
+  [[policies.members]]
+  uplink = "wanb"
+  metric = 2
+  [[policies.members]]
+  uplink = "wanc"
+  metric = 3
+
+[[policies]]
+name = "wan_only"
+  [[policies.members]]
+  uplink = "wan"
+  metric = 1
