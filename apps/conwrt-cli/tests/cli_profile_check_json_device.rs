@@ -56,11 +56,16 @@ struct Bench {
 
 impl Bench {
     fn new(tag: &str) -> Self {
+        Self::with_profile(tag, PROFILE)
+    }
+
+    /// The run's files, for a profile of the case's own.
+    fn with_profile(tag: &str, profile: &str) -> Self {
         let root =
             std::env::temp_dir().join(format!("conwrt-check-json-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("models")).expect("scratch dir");
-        std::fs::write(root.join("profile.toml"), PROFILE).expect("profile");
+        std::fs::write(root.join("profile.toml"), profile).expect("profile");
         std::fs::write(root.join("models").join("test-model.json"), MODEL_JSON).expect("model");
         Self { root }
     }
@@ -112,15 +117,28 @@ impl Bench {
     }
 }
 
-/// The unit: what it is, and what its collector says.
+/// The unit: what it is, and what its collector says, for the fixture's
+/// profile with nothing held beyond what it declares.
 fn unit(fixture: &common::Fixture, board: &str, ssid: &str) -> String {
+    unit_answering(fixture, board, ssid, PROFILE, "")
+}
+
+/// [`unit`] for any profile, with `extra` appended to the `ap` section's
+/// export: the lines a case wants the device to hold beyond the SSID.
+fn unit_answering(
+    fixture: &common::Fixture,
+    board: &str,
+    ssid: &str,
+    profile: &str,
+    extra: &str,
+) -> String {
     fixture.put_file(
         "/etc/openwrt_release",
         "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.6'\nDISTRIB_TARGET='x/y'\n",
     );
     fixture.put_file("/tmp/sysinfo/board_name", &format!("{board}\n"));
     fixture.put_file("/proc/sys/kernel/hostname", "OpenWrt\n");
-    let profile = conwrt_profiles::parse_profile(PROFILE).expect("the profile parses");
+    let profile = conwrt_profiles::parse_profile(profile).expect("the profile parses");
     let collector = conwrt_profiles::render_collect_script(&profile);
     fixture.set_exec_response(
         &collector,
@@ -142,12 +160,23 @@ fn unit(fixture: &common::Fixture, board: &str, ssid: &str) -> String {
              \x20option device 'radio0'\n\
              \x20option network 'lan'\n\
              \x20option ssid '{ssid}'\n\
+             {extra}\
              \n\
              @changes\n\
              @conwrt end\n"
         ),
     );
     collector
+}
+
+/// The drift entry for one target, out of the object.
+fn entry<'a>(object: &'a Value, target: &str) -> &'a Value {
+    object["drift"]
+        .as_array()
+        .expect("drift is a list")
+        .iter()
+        .find(|item| item["target"] == target)
+        .unwrap_or_else(|| panic!("no drift entry for {target} in {object}"))
 }
 
 /// The whole of stdout is one object — the contract.
@@ -231,6 +260,18 @@ async fn a_unit_that_differs_is_differs_with_the_item_and_the_class() {
             .any(|item| item["target"] == "wireless.ap.ssid" && item["kind"] == "different"),
         "{drift:?}"
     );
+    // the two values a caller can act on (#1405) — and the human line,
+    // which is written from them, says the same
+    let item = entry(&object, "wireless.ap.ssid");
+    assert_eq!(
+        item["declared"],
+        serde_json::json!({"state": "value", "value": "home"})
+    );
+    assert_eq!(
+        item["live"],
+        serde_json::json!({"state": "value", "value": "somewhere-else"})
+    );
+    assert_eq!(item["detail"], "live `somewhere-else`; declared `home`");
     // the plan would commit wireless and reload wifi: it would arm (#1356)
     assert_eq!(object["would_arm_deadman"], true);
     // #1278: no scan was given, so the BSSID report is never "ok"
@@ -319,6 +360,18 @@ async fn a_staged_change_is_counted_by_config_and_its_live_value_shown_as_any_ot
     // value in `detail` too). The live value of a NON-secret option is shown
     // in `detail`, as it is in the text output: the compiler's rule, not a
     // leak of this object.
+    // what the comparison saw as live IS the staged value (uci export
+    // carries it): a declared, non-secret option's value is carried, and
+    // that makes it device data
+    let item = entry(&object, "wireless.ap.ssid");
+    assert_eq!(
+        item["live"],
+        serde_json::json!({"state": "value", "value": "staged-value"})
+    );
+    assert_eq!(
+        item["declared"],
+        serde_json::json!({"state": "value", "value": "home"})
+    );
     assert_eq!(
         object["staged"],
         serde_json::json!([{"config": "wireless", "lines": 1, "would_commit": true}])
@@ -328,4 +381,55 @@ async fn a_staged_change_is_counted_by_config_and_its_live_value_shown_as_any_ot
         stderr.contains("staged uci change(s) are pending"),
         "{stderr}"
     );
+}
+
+#[tokio::test]
+async fn a_secret_like_option_is_said_to_differ_and_neither_value_leaves_the_binary() {
+    // #1405's rule, end to end through the real binary: `key` is in the
+    // compiler's secret-like list, so neither the declared nor the live
+    // value is carried — not in the two values, not in the detail line,
+    // not anywhere on either stream.
+    const WITH_A_KEY: &str = "
+schema_version = \"profile.v1\"
+id = \"json-on-a-device\"
+description = \"the profile check --json end-to-end fixture\"
+model = \"test-model\"
+
+[uci.\"wireless.ap\"]
+section_type = \"wifi-iface\"
+network = \"lan\"
+ssid = \"home\"
+key = \"profile-psk\"
+
+[hooks]
+wifi = true
+";
+    let fixture = common::Fixture::start().await;
+    unit_answering(
+        &fixture,
+        "t,d",
+        "home",
+        WITH_A_KEY,
+        "\x20option key 'device-psk'\n",
+    );
+    let bench = Bench::with_profile("secret-like", WITH_A_KEY);
+
+    let out = bench.check(&fixture.addr, &["--learn-host-key"]).await;
+    assert_eq!(out.status.code(), Some(1));
+    let object = the_object(&out);
+    // the SSID is as declared: the key is the one thing that differs
+    let drift = object["drift"].as_array().expect("drift is a list");
+    assert_eq!(drift.len(), 1, "{drift:?}");
+    let item = entry(&object, "wireless.ap.key");
+    assert_eq!(item["kind"], "different");
+    assert_eq!(item["declared"], serde_json::json!({"state": "hidden"}));
+    assert_eq!(item["live"], serde_json::json!({"state": "hidden"}));
+    assert_eq!(item["detail"], "live <hidden>; declared <hidden>");
+    // and neither value is anywhere the binary printed
+    for stream in [&out.stdout, &out.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        for value in ["device-psk", "profile-psk"] {
+            assert!(!text.contains(value), "{value} on a stream: {text}");
+        }
+    }
 }

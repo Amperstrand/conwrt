@@ -2153,6 +2153,10 @@ description = "d"
             target: "wireless.radio1".into(),
             kind: DriftKind::Unverified,
             detail: "0 declared option(s), not compared".into(),
+            // a section is not an option: there is no declared value and no
+            // live one to carry (#1405) — null in the object, not a guess
+            declared: None,
+            live: None,
         }]
     );
 
