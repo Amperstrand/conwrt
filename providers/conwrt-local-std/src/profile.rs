@@ -63,7 +63,8 @@ pub struct AppliedSummary {
     pub stderr: String,
     /// Per-check verification results.
     pub verification: Vec<VerifyResult>,
-    /// A device-side deadman was armed (network-restarting plan).
+    /// A device-side deadman was armed (a plan that restarts networking
+    /// or reloads wifi and commits a uci config — #555, #1356).
     pub deadman_armed: bool,
     /// The apply channel died before an exit status came back.
     pub channel_lost: bool,

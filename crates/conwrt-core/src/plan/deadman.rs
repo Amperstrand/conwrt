@@ -1,5 +1,6 @@
 //! The device-side deadman: snapshot-revert-restart protection for
-//! plans that restart networking (executor #555, Codex #597).
+//! plans that restart networking or wireless (executor #555, Codex
+//! #597; the wireless class: #1356).
 //!
 //! Device-side SCRIPT generation, so it lives beside
 //! [`crate::plan::render::render_shell`] — every renderer of an apply
@@ -124,7 +125,7 @@ fn render_deadman_arm(configs: &[String], window_secs: u64) -> String {
         ));
     }
     format!(
-        r#"# --- deadman: this plan restarts networking (executor, #555) ---
+        r#"# --- deadman: this plan restarts networking/wireless (executor, #555; #1356) ---
 # A mid-script /etc/init.d/network restart can sever the SSH channel with
 # the plan half-applied and the executor blind. The snapshots below are
 # the pre-apply uci state of every config this plan commits; if the
@@ -252,20 +253,35 @@ trap 'rc=$?; [ "$rc" -eq 0 ] && echo done > "$DM_DIR/complete"' EXIT
 
 impl Plan {
     /// Whether applying this plan arms the device-side deadman: the plan
-    /// restarts networking AND commits at least one uci config. A revert
-    /// restores snapshotted configs, so a plan with nothing to snapshot
-    /// arms nothing and has nothing to cancel afterwards. Every caller
-    /// that asks — the renderers, the executor's recovery, the envelope
-    /// builder's `deadman` flag, the rollback report — gets the same
-    /// answer here, and it is the answer the rendered script acts on.
-    /// (Asked of [`Plan::restarts_network`] alone, a network-restarting
-    /// plan that commits nothing reads as armed: the SSH executor then
-    /// waits for a cancel that cannot come, and the provisioning agent,
-    /// told the payload armed a deadman, never records the epoch and
-    /// re-applies the script every cycle.)
+    /// restarts networking **or wireless** AND commits at least one uci
+    /// config. A revert restores snapshotted configs, so a plan with
+    /// nothing to snapshot arms nothing and has nothing to cancel
+    /// afterwards. Every caller that asks — the renderers, the
+    /// executor's recovery, the envelope builder's `deadman` flag, the
+    /// rollback report — gets the same answer here, and it is the answer
+    /// the rendered script acts on.
+    ///
+    /// The wireless class (#1356): a plan that only reloads wifi on a node
+    /// managed over one of its own radios (a repeater over its backhaul,
+    /// the common case) severs the channel just like a network restart
+    /// cuts a wired one — `wifi` reloads restart every radio, and a
+    /// wireless-only epoch that does not come up leaves the unit in the
+    /// configuration that cut it off, unrecoverable over that path
+    /// (`#1113`'s incident: interface UP/NO-CARRIER, no association
+    /// attempt, nothing on the device reverts). Arming costs nothing
+    /// when the path returns: the cancel handshake follows as today.
+    /// Every renderer of the armed script has a cancel deliverer (the
+    /// SSH executor, the provisioning agent's poll cycle); no image or
+    /// first-boot path renders one.
+    ///
+    /// (Asked of the restart predicates alone, a restarting plan that
+    /// commits nothing reads as armed: the SSH executor then waits for a
+    /// cancel that cannot come, and the provisioning agent, told the
+    /// payload armed a deadman, never records the epoch and re-applies
+    /// the script every cycle.)
     #[must_use]
     pub fn arms_deadman(&self) -> bool {
-        self.restarts_network() && !committed_configs(self).is_empty()
+        (self.restarts_network() || self.restarts_wireless()) && !committed_configs(self).is_empty()
     }
 }
 
@@ -306,7 +322,8 @@ pub(super) fn committed_configs(plan: &Plan) -> Vec<String> {
 /// `set -e` (every config the plan commits gets `uci -q revert` BEFORE
 /// the first mutation, so staging debris an aborted earlier session left
 /// in `/tmp/.uci` can never merge into this run's commits — the AGENTS
-/// revert rule, #427), plus — when the plan restarts networking AND
+/// revert rule, #427), plus — when the plan restarts networking OR
+/// wireless (#1356) AND
 /// commits a config ([`Plan::arms_deadman`]) — the deadman arm block.
 /// Nothing committed, nothing armed: a plan that restarts networking
 /// without a uci commit gets the bare script. Plan-level `RevertUci`

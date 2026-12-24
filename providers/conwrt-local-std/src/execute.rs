@@ -6,7 +6,8 @@
 //! the device's OpenWrt identity (fingerprint) before applying — the CLI
 //! layer enforces that gate.
 //!
-//! Deadman/recovery window (#555): a plan that restarts networking can
+//! Deadman/recovery window (#555): a plan that restarts networking —
+//! or wireless, on a unit managed over one of its radios (#1356) — can
 //! sever the SSH channel mid-script (`/etc/init.d/network restart` inside
 //! the single `sh -s` exec), leaving the plan half-applied and the
 //! executor with no feedback path. For those plans the executor arms a
@@ -62,7 +63,8 @@ pub struct ApplyOutcome {
     pub stderr: String,
     /// Per-check verification results (empty when apply failed).
     pub verification: Vec<VerifyResult>,
-    /// Whether the deadman window was armed (network-restarting plan).
+    /// Whether the deadman window was armed (a plan that restarts
+    /// networking or reloads wifi and commits a uci config — #555, #1356).
     pub deadman_armed: bool,
     /// The apply channel died before an exit status was collected — the
     /// script's fate was unknown at transport level.

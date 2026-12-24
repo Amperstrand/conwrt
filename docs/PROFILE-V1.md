@@ -159,6 +159,11 @@ and `wds-backhaul-ap.toml` carry one each — make the last byte yours).
 Nothing a profile does is hidden: the dry run prints the exact script.
 To undo, change the profile (or point at the previous one) and apply
 again; `uci_absent` removes what an earlier revision created. A plan
-that restarts networking arms a deadman on the device
-(`CONWRT_DEADMAN_WINDOW`, default 300 s) — `wireless`-only plans do not
-touch the management path at all.
+that restarts networking **or wireless** arms a deadman on the device
+(`CONWRT_DEADMAN_WINDOW`, default 300 s). The wireless class is
+load-bearing for a node managed over one of its own radios — a
+repeater over its backhaul loses its management path to a `wifi`
+reload exactly like a wired unit loses its path to a network restart
+(#1356): a `wireless`-only epoch that does not come up is reverted from
+the device after the window, instead of stranding the unit in the
+configuration that cut it off.
