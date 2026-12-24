@@ -2001,6 +2001,7 @@ fn main() -> ExitCode {
                 trust_host_key: target.trust_host_key,
                 learn_host_key: target.learn_host_key,
                 relearn_host_key: target.relearn_host_key,
+                neighbors: target.neighbors,
                 dir: target.dir,
             })
         }

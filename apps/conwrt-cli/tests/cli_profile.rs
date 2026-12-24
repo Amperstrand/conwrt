@@ -191,6 +191,92 @@ fn render_says_nothing_was_contacted_even_with_an_ip() {
 }
 
 #[test]
+fn render_reports_the_declared_bssids_and_never_says_ok() {
+    // #1278: the declared half works offline — and the line says what was
+    // NOT compared. Without a scan, on a device or off it, never "ok".
+    let file = profile(PROFILE);
+    let case = run(&["render", "--profile", &file, "--model-id", MODEL]);
+    assert_eq!(case.code, 0, "{}{}", case.stdout, case.stderr);
+    let line = case
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("bssid:"))
+        .expect("a bssid line");
+    assert_eq!(
+        line,
+        "bssid:      not checked — offline render: nothing was read"
+    );
+    assert!(!case.stdout.contains("bssid:      ok"), "{}", case.stdout);
+    assert!(!case.stderr.contains("WARNING: bssid:"), "{}", case.stderr);
+}
+
+#[test]
+fn two_ap_interfaces_on_one_address_are_a_finding_even_offline() {
+    // the exit code does not move: the radios are not drift
+    let twice = PROFILE.replace(
+        "network = \"lan\"",
+        "network = \"lan\"\nmacaddr = \"02:00:00:00:00:02\"",
+    ) + r#"
+[uci."wireless.other"]
+section_type = "wifi-iface"
+ssid = "guest"
+key = "secret://env/CONWRT_PROFILE_TEST_PSK"
+network = "lan"
+macaddr = "02:00:00:00:00:02"
+"#;
+    let file = profile(&twice);
+    let case = run(&["render", "--profile", &file, "--model-id", MODEL]);
+    assert_eq!(case.code, 0, "{}{}", case.stdout, case.stderr);
+    let finding = "wireless.ap and wireless.other declare the same macaddr 02:00:00:00:00:02 — \
+                   two AP interfaces on one address";
+    assert!(
+        case.stdout.contains(&format!(
+            "bssid:      1 finding(s)\n  {finding}\n  not checked: offline render: nothing \
+             was read\n"
+        )),
+        "{}",
+        case.stdout
+    );
+    assert!(
+        case.stderr.contains(&format!("WARNING: bssid: {finding}")),
+        "{}",
+        case.stderr
+    );
+}
+
+#[test]
+fn a_scan_file_is_for_check_not_for_render() {
+    let file = profile(PROFILE);
+    let scan = scratch().join("scan.txt");
+    std::fs::write(&scan, "BSS 02:00:00:00:00:05\n\tfreq: 2437\n\tSSID: home\n")
+        .expect("write the scan");
+    let shown = scan.to_str().expect("utf-8 path");
+    let case = run(&[
+        "render",
+        "--profile",
+        &file,
+        "--model-id",
+        MODEL,
+        "--neighbors",
+        shown,
+    ]);
+    assert_eq!(case.code, 0, "{}{}", case.stdout, case.stderr);
+    assert!(
+        case.stderr
+            .contains("--neighbors is not read by `render`: nothing is compared offline"),
+        "{}",
+        case.stderr
+    );
+    // render contacted nothing, so the scan was not compared either
+    assert!(
+        case.stdout
+            .contains("bssid:      not checked — offline render: nothing was read"),
+        "{}",
+        case.stdout
+    );
+}
+
+#[test]
 fn a_floor_the_model_does_not_meet_refuses_the_render() {
     let file = profile(&PROFILE.replace("packages = [", "min_openwrt = \"99.1\"\npackages = ["));
     let case = run(&["render", "--profile", &file, "--model-id", MODEL]);
@@ -372,6 +458,7 @@ fn help_names_the_three_actions_and_the_gates() {
         "--trust-host-key",
         "--learn-host-key",
         "--relearn-host-key",
+        "--neighbors",
         "--execute",
     ] {
         assert!(stdout.contains(needle), "missing {needle:?} in:\n{stdout}");
