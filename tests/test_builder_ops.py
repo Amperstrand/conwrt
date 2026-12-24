@@ -97,6 +97,18 @@ class TestBuilderInlineOps:
         assert isinstance(step.ops[0], UciSet)
         assert step.ops[0].values["ipaddr"] == "192.168.50.1"
 
+    def test_keep_mode_adds_no_lan_ip_step_of_either_kind(self):
+        """#1132: "keep" emits NO address step — not static, not mac-hash —
+        even when a static lan_ip is configured. The flash dispatcher's
+        --keep-config path relies on this: a unit whose configuration is
+        kept owns its address already."""
+        cfg = ConwrtConfig(lan_ip="192.168.50.1", lan_ip_mode="keep")
+        plan = build_plan(cfg, mode="post_install", model_id="asus-lyra-map-ac2200")
+        kinds = [s.kind for s in plan.steps]
+        assert StepKind.LAN_IP not in kinds
+        assert StepKind.LAN_IP_MAC_HASH not in kinds
+
+
     def test_mac_hash_ip_step_has_ops(self):
         cfg = ConwrtConfig(lan_ip_mode="mac-hash")
         plan = build_plan(cfg, mode="post_install", model_id="asus-lyra-map-ac2200")

@@ -883,6 +883,76 @@ class TestApplyProfilePostFlash:
         assert result == "10.0.0.1"
 
 
+class TestApplyProfilePostFlashKeepConfig:
+    """#1132: --keep-config means keep — no LAN rewrite, no DHCP suppression,
+    no address move, in the one function the flash dispatcher's post-flash
+    chain calls."""
+
+    @patch("conwrt.postflash.apply_plan", return_value="192.168.1.1")
+    @patch("conwrt.postflash.build_plan")
+    @patch("conwrt.postflash.load_model", return_value={"capabilities": []})
+    def test_keep_shape_reaches_build_plan(self, mock_model, mock_build, mock_apply):
+        from conwrt.postflash import _apply_profile_post_flash
+        from profile.plan import ProfilePlan
+        mock_build.return_value = ProfilePlan(mode="post_install", steps=[])
+        # Config WANTS the identity steps (dhcp suppression on, mac-hash
+        # mode, a static lan_ip): the caller's keep shape must win.
+        cfg = ConwrtConfig(lan_ip="10.0.0.1", lan_ip_mode="mac-hash",
+                           disable_lan_dhcp=True)
+        _apply_profile_post_flash(
+            "192.168.1.1", ssh_key="key", cfg=cfg,
+            lan_ip_mode="keep", disable_dhcp=False, transport="ssh")
+        kwargs = mock_build.call_args.kwargs
+        assert kwargs["lan_ip_mode"] == "keep"
+        assert kwargs["disable_dhcp"] is False
+
+    @patch("conwrt.postflash.apply_plan", return_value="192.168.1.1")
+    @patch("conwrt.postflash.build_plan")
+    @patch("conwrt.postflash.load_model", return_value={"capabilities": []})
+    def test_dhcp_default_derives_from_config_when_not_forced(self, mock_model, mock_build, mock_apply):
+        from conwrt.postflash import _apply_profile_post_flash
+        from profile.plan import ProfilePlan
+        mock_build.return_value = ProfilePlan(mode="post_install", steps=[])
+        cfg = ConwrtConfig(disable_lan_dhcp=True)
+        _apply_profile_post_flash("192.168.1.1", ssh_key="key", cfg=cfg, transport="ssh")
+        assert mock_build.call_args.kwargs["disable_dhcp"] is True
+
+    @patch("conwrt.postflash._apply_lan_ip_post_flash", return_value="10.0.0.1")
+    @patch("conwrt.postflash.apply_plan", return_value="192.168.1.1")
+    @patch("conwrt.postflash.build_plan")
+    @patch("conwrt.postflash.load_model", return_value={"capabilities": []})
+    def test_explicit_keep_skips_the_static_lan_ip_mover(self, mock_model, mock_build,
+                                                         mock_apply, mock_lan):
+        from conwrt.postflash import _apply_profile_post_flash
+        from profile.plan import ProfilePlan
+        mock_build.return_value = ProfilePlan(mode="post_install", steps=[])
+        cfg = ConwrtConfig(lan_ip="10.0.0.1", lan_ip_mode="static")
+        result = _apply_profile_post_flash(
+            "192.168.1.1", ssh_key="key", cfg=cfg, lan_ip_mode="keep",
+            interface="en0", old_client_ip="192.168.1.254", transport="ssh")
+        # The address the device already answers at is the address kept.
+        mock_lan.assert_not_called()
+        assert result == "192.168.1.1"
+
+    @patch("conwrt.postflash._apply_lan_ip_post_flash", return_value="10.0.0.1")
+    @patch("conwrt.postflash.apply_plan", return_value="192.168.1.1")
+    @patch("conwrt.postflash.build_plan")
+    @patch("conwrt.postflash.load_model", return_value={"capabilities": []})
+    def test_config_level_keep_mode_also_skips_the_mover(self, mock_model, mock_build,
+                                                         mock_apply, mock_lan):
+        from conwrt.postflash import _apply_profile_post_flash
+        from profile.plan import ProfilePlan
+        mock_build.return_value = ProfilePlan(mode="post_install", steps=[])
+        # No explicit mode from the caller: the config's own "keep" is
+        # honoured the same way build_plan honours it (no LAN step emitted).
+        cfg = ConwrtConfig(lan_ip="10.0.0.1", lan_ip_mode="keep")
+        _apply_profile_post_flash(
+            "192.168.1.1", ssh_key="key", cfg=cfg,
+            interface="en0", old_client_ip="192.168.1.254", transport="ssh")
+        mock_lan.assert_not_called()
+
+
+
 # ---------------------------------------------------------------------------
 # _record_configure_inventory
 # ---------------------------------------------------------------------------

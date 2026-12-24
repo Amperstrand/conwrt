@@ -345,6 +345,14 @@ def _run_state_machine(
             return 0
         cfg = _load_config()
         device_ip = getattr(ctx.profile, "post_flash_ip", "") or ctx.profile.openwrt_ip or ctx.profile.recovery_ip
+        # #1132: --keep-config means keep. The unit's own configuration is
+        # its identity — no LAN-address rewrite (neither the static nor the
+        # mac-hash shape), no rogue-DHCP suppression (the kept config is
+        # already managed, not the fresh default an -n flash boots with), no
+        # address move. The additive rungs below (credentials, wireguard,
+        # tollgate, the blank-password guard) still run: they add, they do
+        # not rewrite.
+        keep = bool(getattr(ctx, "keep_config", False))
         openwrt_ip = _apply_profile_post_flash(
             device_ip,
             ssh_key=ctx.ssh_key_path,
@@ -352,6 +360,8 @@ def _run_state_machine(
             model_id=ctx.profile.name,
             interface=ctx.interface,
             old_client_ip=ctx.profile.openwrt_client_ip or ctx.profile.client_ip,
+            lan_ip_mode="keep" if keep else "",
+            disable_dhcp=False if keep else None,
         )
         if not openwrt_ip:
             log("  ⚠ Post-flash profile application failed (no IP). Aborting post-flash chain.")
