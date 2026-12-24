@@ -112,6 +112,40 @@ moves. Therefore:
   <scan.txt>` reads the live BSSIDs and a scan of the segment and names
   any address seen twice (`docs/PROFILE-V1.md`, "BSSID uniqueness").
 
+### The 6 GHz backhaul sweep, species facts (2026-12-21, 62 points, #1287)
+
+A WDS/4addr pair sweeping every 6 GHz block at 20/40/80/160 MHz plus one
+5 GHz channel (both units same image, country NO). Method: all changes
+staged, never committed, one `wifi up <radio>` per hop; an on-unit lease
+watchdog reverts staged wireless changes if the runner stops renewing —
+the safe way to sweep a link you are not managed over. Facts not already
+above:
+
+- **6 GHz PHY, country NO**: 24 enabled 20 MHz channels (1..93 step 4,
+  5945–6425 MHz), 23 dBm, no DFS/CAC on 6 GHz. HE160 supported, HE320
+  NOT (`he_oper_chwidth` 0/1 only; no 320 in the phy caps). 5 GHz:
+  36–48 @ 23 dBm, 52–64 and 100–140 DFS, 149–173 @ 13 dBm.
+- **Where a 4addr peer's counters live**: `iw station dump` on the AP
+  must be run on `phy1-ap0.sta` — the per-peer interface hostapd creates;
+  `phy1-ap0` itself lists no station.
+- **`tx retries` equals `tx failed` in `iw station dump` (mt76)** — do
+  not read it as a retry count. Station counters reset at every
+  re-association; only a pre/post pair inside one association is a
+  delta.
+- **Idle asymmetry worth a driver look**: in one idle minute the AP sent
+  153 frames to the 4addr STA and 25 were never acknowledged (16 %);
+  the STA sent 20 and lost none. Under load 3–9 % both ways. The lost
+  share is AP→STA and not load-induced. Unproven hypothesis: frames the
+  4addr STA does not ACK.
+- **Thermal**: AP 59→65 °C over an hour of hopping at 23 dBm, repeater
+  47→49 °C; no step or throttle seen.
+- **Across the house at −77/−78 dBm (HE160, night)**: 186–228 / 201–226
+  Mbit/s TCP up/down; 0 retransmits in 23 of 29 points; UDP at 60 Mbit/s
+  lost 1 packet in 29 points; idle RTT 0.7–1.1 ms; loaded RTT max
+  20–64 ms (median 37); `tx failed`/`tx packets` 6–18 % and failed ==
+  retries (the marker above). A single iperf3 stream: 160 Mbit/s at
+  40 MHz, 80–120 at 20 MHz.
+
 ## The first contact order (bench-proven)
 
 1. Flash/prepare the repeater, cabled to the host (its `lan1`).

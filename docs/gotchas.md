@@ -703,3 +703,52 @@ an explicit service restart and a process check — and its result is read
 unpiped. Species facts for the model JSON (the ath10k-CT 802.11s-with-SAE
 pairing, the DFS-scan limit) are recorded in
 `models/dlink-covr-c1200-a1.json`.
+
+## mesh11sd 7.3.1 log noise (25.12.6, both understood, neither a fault)
+
+Two daemon-generated log patterns look like faults and are not. Both were
+characterised read-only on the three-node 802.11s bench mesh in 2026-12-07/08
+(analysis and raw evidence: conwrt-bench `data/bench/ap3915i-8474/mesh-20261207/`
+and `data/bench/radiolab-20261207/`, private).
+
+### odhcpd `rfc9096: br-lan: changed` churn — bookkeeping, not motion (#1034)
+
+The mesh portal logs its br-lan ULA "changing" back and forth every 20–40 s:
+
+```
+odhcpd: rfc9096: br-lan: changed fd01:…::1/64 -> fd01:…:<eui-64>/64
+odhcpd: rfc9096: br-lan: changed fd01:…:<eui-64>/64 -> fd01:…::1/64
+odhcpd: rfc9096: br-lan: piofile updated
+```
+
+The two "changed" lines cancel out; the addresses do NOT move (`ip -6 addr`
+minutes apart: identical) and the RA on the wire does not change. Cause:
+br-lan legitimately holds two addresses in one /64 (netifd's EUI-64 from
+`ip6assign` + mesh11sd's portal `::1`), and odhcpd's prefix record compares
+the first 64 bits to find the entry but all 128 bits to decide "changed"
+(`odhcpd-ipv6only 2026.06.29~5d7be43f`, `src/router.c`). An SDK-built
+odhcpd with the 128-bit compare narrowed to the prefix length silenced the
+line with zero RA-shape change (A/B'd on the portal, stock→baseline→patched→
+stock, 2026-12-08) — an upstream-report candidate, not something a conwrt
+profile should pin around.
+
+**Rule:** read the churn as cosmetic. Do not "fix" the portal's addresses;
+both addresses are meant to be there.
+
+### `Failed to add ULA address` with a leading-zero group (#1032)
+
+When the mesh ULA base contains a leading-zero group (`fd01:3d3f:0fa8:…`),
+every node logs `daemon.err mesh11sd: Failed to add ULA address …/64 to
+br-lan` once per daemon loop (~15 s on the portal, ~54–66 s on peers), for
+days. Harmless: the kernel prints addresses canonically (`…:fa8:…`) while
+mesh11sd's presence check greps for the configured spelling (`…:0fa8:…`),
+never "finds" it, and the subsequent `ip addr add` fails with "File exists"
+because the address is there and stable. Mesh traffic is unaffected
+(iperf3 ran across it for hours during the worst logging). The same
+text-vs-canonical mismatch sits at `/usr/sbin/mesh11sd` lines ~1875/1883
+(portal ULA) and ~1932–1943 (EUI-64 ULA) in 7.3.1-r1; our first
+leading-zero fix landed as `daemon_ula_fix` (#1026), this is the second
+miss — both are upstream mesh11sd 7.3.1 issues.
+
+**Rule:** a remote-syslog mesh node with this line is healthy; the volume
+(portal ~12 lines/min) is a log-budget fact, not a health fact.
