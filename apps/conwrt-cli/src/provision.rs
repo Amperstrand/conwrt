@@ -17,9 +17,10 @@ use conwrt_profiles::{carries_placeholders, compile, parse_profile};
 use conwrt_provision::agent::now_unix;
 use conwrt_provision::envelope::{Envelope, Payload};
 use conwrt_provision::keys::{
-    clean_mac, device_key, fleet_public_hex, mac_is_valid, parse_key32, random32,
+    clean_mac, device_key, fleet_public_hex, hex, mac_is_valid, parse_key32, random32,
 };
 use conwrt_provision::server::Store;
+use sha2::Digest as _;
 
 use crate::load_registry;
 
@@ -47,6 +48,20 @@ pub enum ProvisionAction {
         /// The store directory.
         #[arg(long)]
         dir: PathBuf,
+    },
+    /// Place a content-addressed artifact into the store: computes its
+    /// sha256, stores it as `artifacts/<sha256>`, and prints the
+    /// `--artifact` reference for the envelope builder. The bytes are
+    /// public CI output; their integrity rides the fleet-signed digest
+    /// inside the envelope.
+    Artifact {
+        /// The artifact file (a binary, an image, any public build
+        /// output).
+        #[arg(long)]
+        file: PathBuf,
+        /// The store directory.
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Generate a fresh fleet signing seed (a 0600 file; keep it
     /// SOPS-encrypted in the private store, never in this repo).
@@ -91,6 +106,15 @@ pub struct EnvelopeArgs {
     /// CONWRT_DEADMAN_WINDOW env, else 300).
     #[arg(long)]
     deadman_window: Option<u64>,
+    /// A content-addressed artifact to deliver with the payload:
+    /// `<sha256>:<name>:<dest>:<mode>` (repeatable). The artifact must
+    /// already be in the store (`conwrt provision artifact`); the
+    /// device-side script fetches it from the provisioning server,
+    /// verifies the digest, and installs it at `<dest>/<name>` with
+    /// `<mode>` (octal) — the digest check is a payload verification
+    /// check, so convergence proves the artifact too.
+    #[arg(long = "artifact")]
+    artifacts: Vec<String>,
 }
 
 /// Dispatch one action.
@@ -99,6 +123,7 @@ pub(crate) fn cmd_provision(action: ProvisionAction) -> ExitCode {
         ProvisionAction::Envelope { args } => build(args),
         ProvisionAction::Serve { dir, bind } => serve(dir, bind),
         ProvisionAction::Acks { dir } => acks(dir),
+        ProvisionAction::Artifact { file, out } => artifact(file, out),
         ProvisionAction::Keygen { out } => keygen(out),
     }
 }
@@ -219,20 +244,40 @@ fn build(args: EnvelopeArgs) -> ExitCode {
     // nothing to restore), and a payload that claimed otherwise would
     // wait for a cancel that never comes
     let deadman = plan.arms_deadman();
+    let mut script = render_apply_script_windowed(&plan, window);
+    let mut checks: Vec<conwrt_provision::envelope::PayloadCheck> = plan
+        .verification
+        .iter()
+        .map(|check| conwrt_provision::envelope::PayloadCheck {
+            description: check.description.clone(),
+            command: check.command.clone(),
+        })
+        .collect();
+    // the artifacts ride the SAME guarded script (still under `set -e`
+    // and the deadman trap): fetch from the provisioning server — the
+    // script's CONWRT_PROVISION_SERVER is the transport's base URL —
+    // verify the fleet-signed digest, install, prove by digest
+    let mut artifacts = Vec::new();
+    for spec in &args.artifacts {
+        match artifact_steps(spec) {
+            Ok((name, steps, check)) => {
+                script.push_str(&steps);
+                checks.push(check);
+                artifacts.push(name);
+            }
+            Err(message) => {
+                eprintln!("--artifact {spec:?}: {message}");
+                return ExitCode::from(2);
+            }
+        }
+    }
     let payload = Payload {
         profile_id: compiled.profile_id.clone(),
         model_id: model.id.clone(),
         epoch,
-        script: render_apply_script_windowed(&plan, window),
+        script,
         deadman,
-        checks: plan
-            .verification
-            .iter()
-            .map(|check| conwrt_provision::envelope::PayloadCheck {
-                description: check.description.clone(),
-                command: check.command.clone(),
-            })
-            .collect(),
+        checks,
     };
     let envelope = Envelope::seal(&payload, &mac12, &key, &seed, now_unix());
     let bytes = match serde_json::to_vec_pretty(&envelope) {
@@ -248,7 +293,7 @@ fn build(args: EnvelopeArgs) -> ExitCode {
     }
     let pub_hex = fleet_public_hex(&seed);
     println!(
-        "sealed epoch {epoch} for {mac12} into {} ({} checks{}) — fleet pub {pub_hex}",
+        "sealed epoch {epoch} for {mac12} into {} ({} checks{}, {} artifact(s)) — fleet pub {pub_hex}",
         args.out
             .join("envelopes")
             .join(format!("{mac12}.json"))
@@ -258,7 +303,8 @@ fn build(args: EnvelopeArgs) -> ExitCode {
             format!(", deadman armed: {window}s revert window")
         } else {
             String::new()
-        }
+        },
+        artifacts.len()
     );
     ExitCode::SUCCESS
 }
@@ -371,6 +417,85 @@ fn acks(dir: PathBuf) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+/// `conwrt provision artifact`: content-address a file into the store.
+fn artifact(file: PathBuf, out: PathBuf) -> ExitCode {
+    let bytes = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("--file {}: {e}", file.display());
+            return ExitCode::from(2);
+        }
+    };
+    let store = match Store::new(&out) {
+        Ok(store) => store,
+        Err(e) => {
+            eprintln!("--out {}: {e}", out.display());
+            return ExitCode::from(2);
+        }
+    };
+    let digest = hex(&sha2::Sha256::digest(&bytes));
+    if let Err(e) = store.put_artifact(&digest, &bytes) {
+        eprintln!("store: {e}");
+        return ExitCode::from(2);
+    }
+    println!(
+        "artifact {} ({}) stored — reference it with:",
+        digest,
+        file.display()
+    );
+    println!("  --artifact {digest}:<name>:<dest>:<mode>");
+    ExitCode::SUCCESS
+}
+
+/// One `sha256:name:dest:mode` spec → (name, script steps, check).
+///
+/// The name must be a plain token (`[A-Za-z0-9._-]`) and the dest an
+/// absolute path without quotes — anything else is refused rather
+/// than quoted into a device-side script (fail-closed, no shell
+/// injection surface at all).
+fn artifact_steps(
+    spec: &str,
+) -> Result<(String, String, conwrt_provision::envelope::PayloadCheck), String> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() != 4 {
+        return Err(format!(
+            "expected sha256:name:dest:mode ({} parts)",
+            parts.len()
+        ));
+    }
+    let [sha, name, dest, mode] = [parts[0], parts[1], parts[2], parts[3]];
+    if sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("the digest must be 64 hex characters".into());
+    }
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err("the name must be [A-Za-z0-9._-]".into());
+    }
+    if !dest.starts_with('/') || dest.contains('\'') || dest.contains(' ') {
+        return Err("the dest must be an absolute path without quotes or spaces".into());
+    }
+    let mode: u32 = u32::from_str_radix(mode, 8)
+        .map_err(|_| format!("the mode must be octal digits, got {mode:?}"))?;
+    if mode > 0o777 {
+        return Err("the mode must be <= 0o777".into());
+    }
+    let temp = format!("/tmp/conwrt-provision.{name}");
+    let target = format!("{dest}/{name}");
+    let steps = format!(
+        "\n# --- artifact {name}: fleet-signed digest {sha} ---\n         mkdir -p '{dest}'\n         uclient-fetch -q -O '{temp}' \"$CONWRT_PROVISION_SERVER/artifact/{sha}\" 2>/dev/null \\\n\
+          || wget -q -O '{temp}' \"$CONWRT_PROVISION_SERVER/artifact/{sha}\" \\\n\
+          || curl -fsS -o '{temp}' \"$CONWRT_PROVISION_SERVER/artifact/{sha}\"\n         echo '{sha}  {temp}' | sha256sum -c -\n         install -m {mode:o} '{temp}' '{target}'\n         rm -f '{temp}'\n"
+    );
+    let check = conwrt_provision::envelope::PayloadCheck {
+        description: format!("{target} is the fleet-signed artifact"),
+        command: format!("test \"$(sha256sum '{target}' | cut -d' ' -f1)\" = '{sha}'"),
+    };
+    Ok((name.to_string(), steps, check))
 }
 
 fn keygen(out: PathBuf) -> ExitCode {

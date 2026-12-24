@@ -31,6 +31,7 @@ impl Store {
     pub fn new(root: &Path) -> std::io::Result<Self> {
         fs::create_dir_all(root.join("envelopes"))?;
         fs::create_dir_all(root.join("acks"))?;
+        fs::create_dir_all(root.join("artifacts"))?;
         Ok(Self {
             root: root.to_path_buf(),
         })
@@ -58,6 +59,21 @@ impl Store {
             &self.root.join("acks").join(format!("{mac12}.json")),
             &bytes,
         )
+    }
+
+    /// Place a content-addressed artifact into the store. The name is
+    /// its sha256 — the envelope references it by that digest, and the
+    /// device-side script verifies the same digest after fetching, so
+    /// the artifact's integrity flows from the fleet signature over
+    /// the envelope (the bytes themselves are public CI output).
+    pub fn put_artifact(&self, sha256: &str, bytes: &[u8]) -> std::io::Result<()> {
+        fs::create_dir_all(self.root.join("artifacts"))?;
+        fs::write(self.root.join("artifacts").join(sha256), bytes)
+    }
+
+    /// Read an artifact by digest (the serve route's backing).
+    pub fn get_artifact(&self, sha256: &str) -> Option<Vec<u8>> {
+        fs::read(self.root.join("artifacts").join(sha256)).ok()
     }
 
     /// Read a device's latest ack.
@@ -192,7 +208,7 @@ fn handle(store: Store, mut stream: TcpStream) -> std::io::Result<()> {
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let path = parts.next().unwrap_or_default();
-    let mac = device_of(path);
+    let mac = device_of(path).or_else(|| artifact_of(path));
     let route = route_of(path);
     let answer = match (method, route, mac.as_deref()) {
         ("GET", "envelope", Some(mac12)) if crate::keys::mac_is_valid(mac12) => {
@@ -201,6 +217,13 @@ fn handle(store: Store, mut stream: TcpStream) -> std::io::Result<()> {
                 None => reply(404, "text/plain", b"no envelope for this device\n"),
             }
         }
+        // content-addressed artifacts (public CI output; integrity flows
+        // from the fleet-signed digest inside the envelope, not from
+        // confidentiality here)
+        ("GET", "artifact", Some(sha)) if is_sha256(sha) => match store.get_artifact(sha) {
+            Some(bytes) => reply(200, "application/octet-stream", &bytes),
+            None => reply(404, "text/plain", b"no such artifact\n"),
+        },
         ("POST", "ack", Some(mac12)) if crate::keys::mac_is_valid(mac12) => {
             match post_body(&raw).and_then(|body| serde_json::from_slice::<Ack>(&body).ok()) {
                 Some(ack) if ack.device == mac12 => match store.put_ack(mac12, &ack) {
@@ -239,9 +262,25 @@ fn body_needed(raw: &[u8]) -> Option<usize> {
     Some(split + length)
 }
 
-/// `envelope` or `ack` from `/device/<mac12>/<route>`.
+/// `envelope` or `ack` from `/device/<mac12>/<route>`; `artifact` from
+/// `/artifact/<sha256>` (where the LAST segment is the digest itself).
 fn route_of(path: &str) -> &str {
+    if path.starts_with("/artifact/") {
+        return "artifact";
+    }
     path.rsplit('/').next().unwrap_or_default()
+}
+
+/// The artifact path argument (a 64-hex sha256 — path-traversal safe by
+/// construction).
+fn artifact_of(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/artifact/")?;
+    Some(rest.to_string())
+}
+
+/// Strict sha256 shape.
+fn is_sha256(text: &str) -> bool {
+    text.len() == 64 && text.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// `<mac12>` from `/device/<mac12>/<route>`, path-traversal safe.

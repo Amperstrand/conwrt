@@ -273,12 +273,19 @@ pub fn accept(
 /// stdin — the SAME invocation shape the SSH executor uses, which the
 /// deadman's revert script verifies before killing a runaway apply
 /// (`^sh -s`, Codex #597's process-ownership guard). No file is staged:
-/// the plaintext never touches disk.
-pub fn apply_payload(_agent: &Agent, payload: &Payload) -> (bool, Vec<AckCheck>) {
+/// the plaintext never touches disk. The payload's artifact fetches
+/// reference `CONWRT_PROVISION_SERVER` (the transport's base URL), so
+/// they resolve to the SAME server that delivered the envelope.
+pub fn apply_payload(
+    _agent: &Agent,
+    payload: &Payload,
+    server_base: &str,
+) -> (bool, Vec<AckCheck>) {
     use std::io::Write as _;
     let script_ok = (|| -> Option<bool> {
         let mut child = Command::new("sh")
             .arg("-s")
+            .env("CONWRT_PROVISION_SERVER", server_base)
             .stdin(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| eprintln!("conwrt-provision: cannot run the script: {e}"))
@@ -423,7 +430,8 @@ pub fn run_cycle(
     }
 
     // 4. apply + checks
-    let (applied, checks) = apply_payload(agent, &payload);
+    let server_base = transport.base_url();
+    let (applied, checks) = apply_payload(agent, &payload, &server_base);
     let all_passed = checks.iter().all(|check| check.pass);
 
     // 5. the deadman cancel — ONLY after the management path is proven
@@ -538,9 +546,17 @@ pub trait Transport {
     fn fetch_envelope(&mut self, mac12: &str) -> Result<Vec<u8>, TransportError>;
     /// Post the ack.
     fn send_ack(&mut self, mac12: &str, ack: &Ack) -> Result<(), TransportError>;
+    /// The server's base URL (`scheme://host:port` — HTTP today). The
+    /// apply script uses it to fetch the payload's artifacts from the
+    /// SAME server that delivered the envelope.
+    fn base_url(&self) -> String;
 }
 
 impl Transport for HttpTransport {
+    fn base_url(&self) -> String {
+        format!("http://{}", self.server)
+    }
+
     fn fetch_envelope(&mut self, mac12: &str) -> Result<Vec<u8>, TransportError> {
         let path = format!("/device/{mac12}/envelope");
         let response = self.round_trip("GET", &path, None)?;
