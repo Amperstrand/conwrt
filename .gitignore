@@ -62,6 +62,7 @@ tests/integration/.openwrt-flash-session.qcow2
 tests/integration/.openwrt-flash-vm.pid
 tests/integration/.openwrt-flash-serial.log
 tests/integration/.flash-test-config.toml
+tests/integration/.flash-home/
 tests/integration/.venv-cashu/
 tests/integration/.tollgate/
 tests/integration/.openwrt.img
