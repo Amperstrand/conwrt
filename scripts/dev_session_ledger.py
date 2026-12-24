@@ -9,11 +9,16 @@ that no longer existed. Rows are matched by their content here, and every
 other line of the file is left exactly as it is.
 
 usage: dev_session_ledger.py drop LEDGER key value
-           removes every row whose key holds the value; prints how many went
-       dev_session_ledger.py dropgone LEDGER session
-           removes that session's rows whose worktree directory is not there
-           (a lane restarted after its worktree went without a stop);
-           prints how many went
+            removes every row whose key holds the value; prints how many went
+        dev_session_ledger.py dropgone LEDGER session
+            removes that session's rows whose worktree directory is not there
+            (a lane restarted after its worktree went without a stop);
+            prints how many went
+        dev_session_ledger.py dropabsent LEDGER directory value [value ...]
+            removes every row whose `worktree` holds one of the values, only
+            while the directory is not there (a sweep drops rows after it
+            listed the worktrees; a lane started again in between keeps its
+            row); prints how many went
        dev_session_ledger.py note LEDGER session key=value [key=value ...]
            rewrites the one row of that session, compact; an empty value
            removes the key; prints the row
@@ -98,6 +103,34 @@ def drop_gone(path: Path, session: str) -> int:
     return len(lines) - len(kept)
 
 
+def drop_absent(path: Path, directory: str, values: list[str]) -> int:
+    """Removes every row whose `worktree` holds one of the values — only
+    while `directory` is not there. Returns how many rows went.
+
+    The sweep lists the worktrees before it drops their rows. A lane that
+    starts again under the same name in between has its directory back and
+    its fresh row written by then, and that row is not the stale one
+    (#1372). The caller holds the lock the fresh row is written under, so
+    the look and the drop cannot interleave with that write. A missing
+    ledger has nothing to drop."""
+    if not path.exists():
+        return 0
+    if os.path.isdir(directory):
+        return 0
+    lines = _lines(path)
+    # a tuple, not a set: a value that came back from a hand edit as a list
+    # compares false with `==`, and cannot be hashed
+    wanted = tuple(values)
+    kept = [
+        line
+        for line, row in lines
+        if not (row is not None and row.get("worktree") in wanted)
+    ]
+    if len(kept) != len(lines):
+        _write(path, kept)
+    return len(lines) - len(kept)
+
+
 def get(path: Path, key: str, value: str, field: str) -> tuple[int, str]:
     """One field of the one row whose key holds the value: (exit, text).
 
@@ -172,6 +205,9 @@ def main(argv: list[str]) -> int:
         return 0
     if len(argv) == 3 and argv[0] == "dropgone":
         print(drop_gone(Path(argv[1]), argv[2]))
+        return 0
+    if len(argv) >= 4 and argv[0] == "dropabsent":
+        print(drop_absent(Path(argv[1]), argv[2], argv[3:]))
         return 0
     if len(argv) == 4 and argv[0] == "find":
         rows, unparsed = find(Path(argv[1]), argv[2], argv[3])

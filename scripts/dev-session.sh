@@ -170,14 +170,22 @@ in_master() { # branch -> ancestor | content | nothing
     return 0
 }
 
-ledger_drop_worktree() {
-    # The canonical form and the pre-#213 legacy form
-    # ($REPO_ROOT/../conwrt-<name>) recorded by older `start` runs.
-    local legacy
+# The ledger row of a worktree that is gone: the canonical form and the
+# pre-#213 legacy form ($REPO_ROOT/../conwrt-<name>) recorded by older
+# `start` runs. Only while the directory is still gone — sweep lists the
+# worktrees before it drops rows, and a lane that starts again under that
+# name in between has its directory back and its fresh row written by then
+# (#1372). The helper looks at the directory under the ledger lock, where
+# that fresh row is written. Prints how many rows went.
+ledger_drop_worktree() { # worktree
+    local legacy went rc=0
     legacy="$REPO_ROOT/../$(basename "$1")"
-    ledger_rewrite drop "$LEDGER" worktree "$1" >/dev/null \
-        && ledger_rewrite drop "$LEDGER" worktree "$legacy" >/dev/null \
-        || echo "WARNING: the ledger row for $1 was not dropped (is python3 there?)" >&2
+    went="$(ledger_rewrite dropabsent "$LEDGER" "$1" "$1" "$legacy")" || rc=$?
+    if [ "$rc" != 0 ]; then
+        echo "WARNING: the ledger row for $1 was not dropped (is python3 there?)" >&2
+        return "$rc"
+    fi
+    printf '%s\n' "${went:-0}"
 }
 
 # Structural target isolation (AGENTS.md multi-agent rules): a host-global
@@ -767,7 +775,10 @@ for pr in json.load(sys.stdin):
             state=PRUNABLE; action="prune registration, drop the ledger row"
             if [ "$apply" = 1 ]; then
                 git -C "$REPO_ROOT" worktree prune
-                ledger_drop_worktree "$wt"
+                rows_gone="$(ledger_drop_worktree "$wt")" || true
+                if [ "${rows_gone:-0}" = "0" ] && [ -d "$wt" ]; then
+                    action="registration pruned; ledger row kept — the lane started again while sweeping"
+                fi
             fi
         elif [ -z "$branch" ]; then
             state=DETACHED; action="report only"
@@ -821,7 +832,10 @@ for pr in json.load(sys.stdin):
                     action="skip (current worktree)"
                 fi
                 if [ "$retired" = 1 ]; then
-                    ledger_drop_worktree "$wt"
+                    rows_gone="$(ledger_drop_worktree "$wt")" || true
+                    if [ "${rows_gone:-0}" = "0" ] && [ -d "$wt" ]; then
+                        action="$action; ledger row kept — the lane started again while sweeping"
+                    fi
                 fi
             fi
         elif ! printf '%s\n' "$remote_branches" | grep -qxF "origin/$branch"; then

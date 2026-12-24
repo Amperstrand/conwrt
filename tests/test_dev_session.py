@@ -583,6 +583,74 @@ def test_sweep_drops_the_row_of_a_worktree_that_was_deleted_by_hand(lab):
     assert "p" not in lab.sessions()
 
 
+def _git_that_starts_again(lab: Lab, name: str, step: str) -> Path:
+    """A `git` first on PATH that does git's job — and once, right after the
+    first call whose arguments end with `step` succeeded, starts lane `name`
+    again. Sweep is between that step and its ledger drop at exactly then.
+    The start's exit status lands in `<marker>.rc`."""
+    marker = lab.root / f"{name}-started-again"
+    script = lab.hub / "scripts" / "dev-session.sh"
+    real_git = shutil.which("git")
+    shim = lab.root / "bin" / "git"
+    shim.write_text("\n".join([
+        "#!/bin/sh",
+        f'if [ "$3 $4" = "{step}" ] && [ ! -e "{marker}" ]; then',
+        f'    touch "{marker}"',
+        f'    "{real_git}" "$@"',
+        "    rc=$?",
+        '    if [ "$rc" = 0 ]; then',
+        f'        bash "{script}" start {name} </dev/null >/dev/null 2>&1',
+        f'        echo $? > "{marker}.rc"',
+        "    fi",
+        '    exit "$rc"',
+        "fi",
+        f'exec "{real_git}" "$@"',
+        "",
+    ]))
+    shim.chmod(0o755)
+    return marker
+
+
+def test_sweep_keeps_the_row_of_a_lane_that_started_again_while_it_swept(lab):
+    """Sweep lists the worktrees, prunes the stale registrations, then drops
+    the rows of the ones that are gone. A lane that starts again under that
+    name after the prune has its row written by then — and #1372 dropped
+    that one by its worktree path: the lane was live, and unclaimed as far
+    as every `claims` could see. (Before the prune, git itself refuses the
+    start: a missing but registered worktree.)"""
+    lab.start("p")
+    shutil.rmtree(lab.lane("p"))
+    marker = _git_that_starts_again(lab, "p", "worktree prune")
+    r = lab.run("sweep", "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert marker.exists() and marker.with_suffix(".rc").read_text().strip() == "0", "the lane never started again"
+    assert lab.lane("p").is_dir()
+    rows = lab.sessions()
+    assert "p" in rows, f"the live lane's row is gone: {rows}"
+    assert rows["p"]["worktree"] == str(lab.lane("p"))
+    line = next(l for l in r.stdout.splitlines() if l.startswith("conwrt-p "))
+    assert "PRUNABLE" in line, line
+    assert "ledger row kept — the lane started again while sweeping" in line, line
+
+
+def test_sweep_retiring_a_merged_lane_keeps_the_row_of_one_that_started_again(lab):
+    """The other drop in sweep, after a merged lane's worktree was removed:
+    a lane that starts again under that name before the row is dropped
+    keeps its fresh row."""
+    lab.start("m")
+    lab.commit(lab.lane("m"), "work")
+    lab.land("m")
+    marker = _git_that_starts_again(lab, "m", "worktree remove")
+    r = lab.run("sweep", "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert marker.exists() and marker.with_suffix(".rc").read_text().strip() == "0", "the lane never started again"
+    assert lab.lane("m").is_dir()
+    assert lab.sessions()["m"]["worktree"] == str(lab.lane("m"))
+    line = next(l for l in r.stdout.splitlines() if l.startswith("conwrt-m "))
+    assert "MERGED" in line, line
+    assert "ledger row kept — the lane started again while sweeping" in line, line
+
+
 def test_note_rewrites_the_row_of_one_session(lab):
     """The one way to change a row: a hand edit is how the rows left the form
     the tool used to match (#988)."""
@@ -675,6 +743,26 @@ def test_the_ledger_is_matched_by_content_and_other_lines_are_left_alone(tmp_pat
     assert ledger.drop(path, "session", "nobody") == 0
     assert path.read_text() == "\n".join([compact, "not json", ""]) + "\n"  # the blank line too
     assert ledger.drop(tmp_path / "no-such-ledger", "session", "a") == 0
+
+
+def test_drop_absent_drops_only_while_the_directory_is_gone(tmp_path):
+    """Sweep's drop: by worktree path, in both recorded forms — and never
+    while the directory is back, which is a lane that started again
+    (#1372)."""
+    path = tmp_path / "active-sessions.jsonl"
+    lane = tmp_path / "conwrt-a"
+    gone = json.dumps({"session": "a", "worktree": str(lane), "ports": ""}, separators=(",", ":"))
+    legacy = '{"session":"old","worktree":"/hub/../conwrt-a"}'
+    other = "not json"
+    path.write_text("\n".join([gone, legacy, other, ""]) + "\n")
+    both = [str(lane), "/hub/../conwrt-a"]
+    assert ledger.drop_absent(tmp_path / "no-such-ledger", str(lane), both) == 0
+    lane.mkdir()
+    assert ledger.drop_absent(path, str(lane), both) == 0
+    assert path.read_text() == "\n".join([gone, legacy, other, ""]) + "\n"  # the directory is back
+    shutil.rmtree(lane)
+    assert ledger.drop_absent(path, str(lane), both) == 2
+    assert path.read_text() == "\n".join([other, ""]) + "\n"  # the blank line too
 
 
 def test_note_leaves_a_line_that_is_not_json_where_it_is(tmp_path):
