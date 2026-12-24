@@ -585,6 +585,37 @@ gate_slot_identity() {
   # which starts here, must stop before anything is powered off.
   qmi_check FAIL || return 1
 
+  # Pre-flight 0 — the card's power state, BEFORE anything is asked of the
+  # eUICC (#1137). A powered-off card makes the channel-open below answer
+  # 'Invalid arguments given', which the verdict used to misread as a wrong
+  # slot number — the gate's stated purpose. uqmi's --uim-get-sim-state
+  # answers '{}' for a card that is off (measured 2026-12-11, bench DUT,
+  # uqmi-2025.07.30~7914da43-r2); a card that is on carries state keys.
+  #
+  # The EXACT form that was measured — no --uim-slot on it, and the same
+  # shape as the cold-repower probes below. Every slot-carrying verb in
+  # this file that has been run on a unit carries the slot AFTER the verb;
+  # a state read WITH a slot has not been run on one, and an unproven
+  # option on a modem interface is a new probe (decode before probe).
+  #
+  # Advisory by design: ONLY a MEASURED '{}' (rc 0 — the #986 class: a
+  # failed probe whose reply says {} is not a measurement) changes the
+  # verdict. A state read that fails or answers anything else proceeds to
+  # the channel-open — the open remains the proof, and environments where
+  # state reads fail while the card answers (the cold-repower probe class)
+  # are not this gate's business.
+  state_out="$(uqmi -t 8000 -d "$WDM_DEV" --uim-get-sim-state 2>&1)"
+  state_rc=$?
+  state_flat="$(printf '%s' "$state_out" | tr -d ' \t\r\n')"
+  if [ "$state_rc" -eq 0 ]; then
+    case "$state_flat" in
+      '{}')
+        fail "the SIM state read answered {} — the measured answer for a card that is powered off (2026-12-11). Power the card on before proving slot $SIM_SLOT's identity; the slot number is not in question"
+        return 1
+        ;;
+    esac
+  fi
+
   # Pre-flight: confirm that logical slot SIM_SLOT really answers as an eUICC
   # BEFORE powering anything, so a wrong slot number is caught without mutation.
   #
@@ -594,6 +625,13 @@ gate_slot_identity() {
   # state; closing one changes nothing on the eUICC.
   uqmi -t 8000 -d "$WDM_DEV" --uim-channel-close --uim-slot="$SIM_SLOT" \
         --uim-channel-id=1 >/dev/null 2>&1 || true
+  # The order here is the one that has been RUN on a unit: the slot after
+  # the verb, as in the header above and as in every other slot-carrying
+  # verb in this file (close, power-off, power-on). #1137 asks whether the
+  # slot should come first, on the hypothesis that this uqmi build applies
+  # options in order; that is unverified, and the proven forms all sit the
+  # other way round — so the command is left as run until a card-on unit
+  # can check the reordered form (#1137 ask 2, open).
   out="$(uqmi -t 10000 -d "$WDM_DEV" --uim-channel-open "$ISDR_AID" \
         --uim-slot="$SIM_SLOT" 2>&1)"
   # The answer with every space, tab, CR and newline removed. uqmi prints JSON in
@@ -618,6 +656,15 @@ gate_slot_identity() {
   # own output: it printed `"sw1": 144, "sw2": 0` (which IS 9000) and then
   # reported "did not answer the ISD-R AID with 9000" in the same breath. Strip
   # ALL whitespace, including newlines and CRs, before matching.
+  # uqmi rejecting the call is not a card answer (#1137 ask 3): the verdict
+  # must never point at the slot number for it. Matched on the RAW output —
+  # $flat strips whitespace and the message carries spaces.
+  case "$out" in
+    *'Invalid arguments given'*)
+      fail "the slot-identity call was not made — uqmi rejected it: $out"
+      return 1
+      ;;
+  esac
   case "$flat" in
     *'"sw1":144,"sw2":0'*) : ;;
     *) fail "logical slot $SIM_SLOT did not answer the ISD-R AID with 9000: $out"; return 1 ;;
