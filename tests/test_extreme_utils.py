@@ -355,39 +355,38 @@ class TestEnsureExtremeBackupDir(TestCase):
         result = _ensure_extreme_backup_dir(ctx, {"serial": "XYZ"})
         self.assertEqual(str(result), cached)
 
+    # The three below send the dumps to a directory of the test's own by
+    # patching the module's backup root (conwrt #1406). They used to mock
+    # `conwrt.extreme.Path` to intercept the path the function built inline
+    # from `Path(__file__)`; with the root a constant, they can say what
+    # they meant to check — the directory is derived from it.
+
+    def _backup_dir_for(self, preflight) -> Path:
+        """Run the function with the backup root under this test's dir."""
+        ctx = _make_ctx()
+        ctx._extreme_backup_dir = ""
+        with patch("conwrt.extreme._BACKUP_DIR", Path(self._tmpdir)):
+            result = _ensure_extreme_backup_dir(ctx, preflight)
+        self.ctx = ctx
+        return result
+
     def test_uses_serial_from_preflight_data(self):
         """Verify device_id comes from serial when present."""
-        ctx = _make_ctx()
-        ctx._extreme_backup_dir = ""
-        with patch("conwrt.extreme.Path") as mock_path_cls:
-            fake_backup_dir = Path(self._tmpdir) / "serial-test"
-            MagicMock()
-            # Path(__file__).resolve().parent.parent / "data" / "backups" / ctx.profile.name / device_id
-            chain = mock_path_cls.return_value.resolve.return_value.parent.parent
-            chain.__truediv__.return_value.__truediv__.return_value.__truediv__.return_value.__truediv__.return_value = fake_backup_dir
-            _ensure_extreme_backup_dir(ctx, {"serial": "SN12345"})
-            # Check that _extreme_device_id was set to sanitized serial
-            self.assertEqual(ctx._extreme_device_id, "SN12345")
+        result = self._backup_dir_for({"serial": "SN12345"})
+        # Check that _extreme_device_id was set to sanitized serial
+        self.assertEqual(self.ctx._extreme_device_id, "SN12345")
+        self.assertEqual(result.parent, Path(self._tmpdir) / self.ctx.profile.name / "SN12345")
+        self.assertTrue(result.is_dir(), result)
 
     def test_falls_back_to_hostname(self):
-        ctx = _make_ctx()
-        ctx._extreme_backup_dir = ""
-        with patch("conwrt.extreme.Path") as mock_path_cls:
-            fake_backup_dir = Path(self._tmpdir) / "hostname-test"
-            chain = mock_path_cls.return_value.resolve.return_value.parent.parent
-            chain.__truediv__.return_value.__truediv__.return_value.__truediv__.return_value.__truediv__.return_value = fake_backup_dir
-            _ensure_extreme_backup_dir(ctx, {"serial": "", "hostname": "my-ap"})
-            self.assertEqual(ctx._extreme_device_id, "my-ap")
+        result = self._backup_dir_for({"serial": "", "hostname": "my-ap"})
+        self.assertEqual(self.ctx._extreme_device_id, "my-ap")
+        self.assertEqual(result.parent, Path(self._tmpdir) / self.ctx.profile.name / "my-ap")
 
     def test_falls_back_to_unknown_device(self):
-        ctx = _make_ctx()
-        ctx._extreme_backup_dir = ""
-        with patch("conwrt.extreme.Path") as mock_path_cls:
-            fake_backup_dir = Path(self._tmpdir) / "unknown-test"
-            chain = mock_path_cls.return_value.resolve.return_value.parent.parent
-            chain.__truediv__.return_value.__truediv__.return_value.__truediv__.return_value.__truediv__.return_value = fake_backup_dir
-            _ensure_extreme_backup_dir(ctx, None)
-            self.assertEqual(ctx._extreme_device_id, "unknown-device")
+        result = self._backup_dir_for(None)
+        self.assertEqual(self.ctx._extreme_device_id, "unknown-device")
+        self.assertEqual(result.parent, Path(self._tmpdir) / self.ctx.profile.name / "unknown-device")
 
 
 # ===========================================================================

@@ -827,7 +827,11 @@ class TestCliEnvelopeGate:
         assert rc == 2
 
     def test_envelope_without_recovery_image_fails(self, tmp_path: Path,
+                                                   monkeypatch: pytest.MonkeyPatch,
                                                    capsys) -> None:
+        # the evidence directory is <REPO_ROOT>/data/bench/<place>/<ts>
+        # (#1406): under the repository, unless the test says otherwise
+        monkeypatch.setattr(ba, "REPO_ROOT", tmp_path)
         rc = ba.main(["--place", "ap-lan9", "--places", str(self._reg(tmp_path)),
                       "--images", str(tmp_path / "no-images.json"),
                       "--stages", "envelope"])

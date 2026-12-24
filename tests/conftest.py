@@ -118,6 +118,40 @@ def _no_probe_retry_wait():
         device_credentials._PROBE_RETRY_DELAY = saved
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _config_inline_key_under_tmp():
+    """Same tier, same switch: `load_config` materialises an inline SSH key
+    into a file under the checkout's `data/` (conwrt #1406) — right for a
+    real run, and under a test hit from a dozen modules that load configs
+    with inline keys. (The leak guard below sees the first of them create
+    the file; the rest overwrite it in place, which a watch on entries
+    cannot see — so this one is redirected for the whole tier.) The
+    production default is untouched: this lasts the session.
+    """
+    if os.environ.get("CONWRT_REAL_NETWORK") == "1":
+        yield
+        return
+    scripts = _CHECKOUT / "scripts"
+    if str(scripts) not in sys.path:
+        sys.path.insert(0, str(scripts))
+    module = sys.modules.get("config")
+    if module is None:
+        import importlib
+
+        module = importlib.import_module("config")
+    held = Path(getattr(module, "__file__", "") or "").resolve()
+    if held != (scripts / "config.py").resolve() or not hasattr(module, "_DATA_DIR"):
+        pytest.exit(f"conftest: `config` is {held}, not scripts/config.py — cannot redirect its inline-key file", returncode=2)
+    own = Path(tempfile.mkdtemp(prefix="conwrt-inline-key-"))
+    saved = module._DATA_DIR
+    module._DATA_DIR = own
+    try:
+        yield
+    finally:
+        module._DATA_DIR = saved
+        shutil.rmtree(own, ignore_errors=True)
+
+
 # ---------------------------------------------------------------------------
 # "The latest OpenWrt of track N" is a network answer. `conwrt flow` resolves
 # a track ("24", "25") by asking downloads.openwrt.org, and so did twelve
@@ -238,3 +272,165 @@ def frozen_wizard_versions(request, monkeypatch) -> Iterator[TrackPin]:
     yield pin
     if pin.asked:
         seen.add(request.node.nodeid)
+
+
+# ---------------------------------------------------------------------------
+# The unit tier leaves nothing in the checkout (conwrt #1406). One `make ci`
+# in a fresh lane, 2026-12-24, left four kinds of file under the checkout's
+# own directories: `data/.inline-ssh-key.pub` (config.py materialises an
+# inline key there when a config is loaded), `data/bench/<place>/…` (the
+# bench_probe and bench_adopt CLIs' evidence root), `runs/<stamp>-fieldlab/`
+# (fieldlab's run records) and `scripts/data/backups/<serial>/…` (partition
+# dumps). Those scripts resolve their output from the repository root, and
+# the tests that drive them never redirected it. Two costs: a lane's `data/`
+# is where real, gitignored, operator-private material lives (device
+# credentials, inventory cache, probe evidence), so test stubs landing there
+# make "is this real?" a question at every stop; and `scripts/dev-session.sh
+# stop` refuses to remove a lane whose `data/` holds anything but
+# `.gitkeep`, so every lane that ran the tests had to hand-inspect and
+# hand-delete before it could retire.
+#
+# The production defaults are right for a real run — the isolation belongs
+# to the tests. This guard makes a leak fail the test that caused it, by
+# name, with the path. It watches entries, not contents: a file that is
+# overwritten in place is not seen. And it does not blame a test under an
+# xdist worker — a parallel worker's leak would land on whichever test
+# happened to run next — only the session-end backstop.
+#
+# Same tier, same switch as the ssh stub above: a tier that wants the real
+# network (the live and bench tiers) may write its evidence where it
+# always has.
+# ---------------------------------------------------------------------------
+
+_CHECKOUT = Path(__file__).resolve().parent.parent
+_LOCAL_ROOTS = ("data", "runs", "scripts/data")
+
+
+def _under(root: Path) -> Iterator[str]:
+    """Every directory and file under `root`, relative to it."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        here = Path(dirpath).relative_to(root)
+        if str(here) != ".":
+            yield str(here)
+        for name in dirnames:
+            yield str(here / name) if str(here) != "." else name
+        for name in filenames:
+            yield str(here / name) if str(here) != "." else name
+
+
+class _CheckoutWatch:
+    """What a checkout held when the session started, and what has been
+    added under its local-data roots since. Paths are relative to the
+    checkout (`base`, the repository by default)."""
+
+    def __init__(self, base: Path = _CHECKOUT) -> None:
+        self.base = base
+        self.known: set[str] = set()
+        self._refresh()
+
+    def _now(self) -> set[str]:
+        """Every root that exists, and everything under it."""
+        now: set[str] = set()
+        for name in _LOCAL_ROOTS:
+            if (self.base / name).exists():
+                now.add(name)
+                now.update(self._under_root(name))
+        return now
+
+    def _refresh(self) -> None:
+        self.known = self._now()
+        self.stamps: dict[str, int] = {}
+        for rel in self.known:
+            path = self.base / rel
+            if path.is_dir():
+                self.stamps[rel] = path.stat().st_mtime_ns
+
+    def _under_root(self, name: str) -> set[str]:
+        if not (self.base / name).exists():
+            return set()
+        return {f"{name}/{entry}" for entry in _under(self.base / name)}
+
+    def _touched(self) -> bool:
+        """Has anything been added or removed under a root since the last
+        look? A directory's mtime changes when an entry in it is created or
+        removed, so a handful of stats answer it; a root that appears or
+        disappears counts too."""
+        for rel, stamp in self.stamps.items():
+            path = self.base / rel
+            try:
+                if path.stat().st_mtime_ns != stamp:
+                    return True
+            except OSError:
+                return True
+        return any(
+            (self.base / name).exists() != (name in self.known) for name in _LOCAL_ROOTS
+        )
+
+    def left_behind(self) -> list[str]:
+        """Paths added under the roots since the last call that found any —
+        each reported once."""
+        if not self._touched():
+            return []
+        new = sorted(self._now() - self.known)
+        if new:
+            self._refresh()
+        return new
+
+
+_checkout_watch = _CheckoutWatch()
+
+
+def _watches_the_checkout() -> bool:
+    return os.environ.get("CONWRT_REAL_NETWORK") != "1" and not os.environ.get(
+        "PYTEST_XDIST_WORKER"
+    )
+
+
+_LEFT_BEHIND = (
+    "left behind in the checkout (conwrt #1406): {paths} — a test's output belongs under "
+    "tmp_path, not under the repository"
+)
+
+
+def _nothing_left_behind_or_fail() -> None:
+    """The per-test verdict, for the test that just finished."""
+    left = _checkout_watch.left_behind()
+    if left:
+        pytest.fail(_LEFT_BEHIND.format(paths=", ".join(left)), pytrace=False)
+
+
+def _note_what_the_session_left(session) -> None:
+    """The backstop: what no single test was blamed for — left by a session
+    fixture, between tests, or by a parallel worker (which the per-test
+    check does not blame). It makes the run fail, and says what and how
+    much."""
+    left = _checkout_watch.left_behind()
+    if not left:
+        return
+    _session_notes.append(
+        f"[conwrt] the session left {len(left)} path(s) in the checkout "
+        "(conwrt #1406; no single test was blamed — a session fixture, or a parallel worker):"
+    )
+    _session_notes.extend(f"[conwrt]   {path}" for path in left)
+    session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+@pytest.fixture(autouse=True)
+def _leaves_nothing_in_the_checkout():
+    """After the test and its own fixtures are finished, nothing new may be
+    under the checkout's local-data roots. Autouse fixtures are torn down
+    last, so what is still there is a leftover, not a cleanup in progress."""
+    if not _watches_the_checkout():
+        yield
+        return
+    yield
+    _nothing_left_behind_or_fail()
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session, exitstatus):
+    """Last, so session fixtures have been torn down first: a path they
+    clean up is not a leftover."""
+    if os.environ.get("CONWRT_REAL_NETWORK") == "1" or os.environ.get("PYTEST_XDIST_WORKER"):
+        return
+    _note_what_the_session_left(session)

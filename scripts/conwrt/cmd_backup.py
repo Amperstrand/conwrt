@@ -8,6 +8,12 @@ from model_loader import load_model
 from flash.context import log
 from conwrt.extreme_helpers import _ssh_with_password, _scp_with_password, _generate_zyxel_password
 
+# Where the dumps go when the caller names no directory:
+# `scripts/data/backups/<device id>` (gitignored — a dump holds a unit's
+# whole configuration, keys included). A module constant, of the value it
+# always had, so that a test can send its dumps somewhere else (#1406).
+_DEFAULT_BACKUP_DIR = Path(__file__).resolve().parent.parent / "data" / "backups"
+
 
 def cmd_backup(args: argparse.Namespace) -> int:
     if not args.model_id:
@@ -78,7 +84,7 @@ def cmd_backup(args: argparse.Namespace) -> int:
 
     output_dir = args.output_dir
     if not output_dir:
-        base_dir = Path(__file__).resolve().parent.parent / "data" / "backups"
+        base_dir = _DEFAULT_BACKUP_DIR
         device_id = serial or model.get("id", "unknown")
         output_dir = str(base_dir / device_id)
 

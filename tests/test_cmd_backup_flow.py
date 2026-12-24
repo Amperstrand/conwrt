@@ -97,13 +97,18 @@ class TestValidation:
         monkeypatch.setattr(cb, "_generate_zyxel_password", lambda s: "")
         assert cb.cmd_backup(_args(password="", serial="S123")) == 1
 
-    def test_serial_generates_password(self, monkeypatch, model, ssh, capsys):
+    def test_serial_generates_password(self, monkeypatch, model, ssh, tmp_path, capsys):
         monkeypatch.setattr(cb, "_generate_zyxel_password",
                             lambda s: "GENPW" if s == "S123" else "")
+        # no output directory named: the dumps go under the default, which
+        # is the repository's own unless a test says otherwise (#1406)
+        monkeypatch.setattr(cb, "_DEFAULT_BACKUP_DIR", tmp_path)
         rc = cb.cmd_backup(_args(password="", serial="S123"))
         assert rc == 0
         # the generated password was used on the wire stubs implicitly;
         # success means the flow accepted the generated credential path
+        # — and the default directory is named after the serial
+        assert (tmp_path / "S123").is_dir()
 
 
 class TestMtdParsing:

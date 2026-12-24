@@ -209,9 +209,11 @@ class TestControlsDirect:
 
 
 class TestExitCode:
-    def test_unprobed_is_not_success(self, monkeypatch, capsys) -> None:
+    def test_unprobed_is_not_success(self, monkeypatch, tmp_path, capsys) -> None:
         fake_switch(monkeypatch, {"ip neigh show": NEIGH_PRESENT}, default="")
         monkeypatch.setattr(bp, "load_place", lambda name: PLACE)
+        # the CLI writes its probe record under <REPO_ROOT>/data/bench (#1406)
+        monkeypatch.setattr(bp, "REPO_ROOT", tmp_path)
         monkeypatch.setattr(bp.sys, "argv",
                             ["bench_probe.py", "--place", PLACE["name"]])
         rc = bp.main()
