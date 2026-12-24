@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 fm = importlib.import_module("firmware-manager")
 from conwrt import asu_preview, firmware  # noqa: E402
+import profile.target as target
 from conwrt import asu_preview as ap  # noqa: E402
 
 IMG_BYTES = b"IMAGEDATA-0123456789"
@@ -39,6 +40,22 @@ IMG_NAME = "openwrt-25.12.6-abc-ramips-mt7621-zyxel_nr7101-squashfs-sysupgrade.b
 MODEL = "zyxel-nr7101"            # registry id (what --model-id takes)
 PROFILE = "zyxel_nr7101"          # the ASU ImageBuilder profile
 KEY_TEXT = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIUnitTestUnitTestUnitTestUnitTestUnitTestUni test\n"
+
+# What ASU lists in these tests is what the committed wizard bundle was
+# baked with — the project's record of the latest stable releases — read
+# from it and never written here. The literals this replaced were a pin of
+# upstream's release clock: they said 25.12.6 through the 25.12.7 release.
+RECORDED = target.bundle_releases()
+
+
+def _recorded(track: str) -> str:
+    """The release the committed bundle records for *track*. Asked for inside
+    the test that needs it: a bundle that records none fails THAT test, by
+    name. (An assert at import failed the collection of the whole file, and
+    pytest ran nothing else in the run.)"""
+    release = target.newest_release(RECORDED, track)
+    assert release, f"the wizard bundle records no {track}.x release"
+    return release
 
 
 class _FakeResp:
@@ -96,7 +113,7 @@ def _stub_network(monkeypatch, images_dir: Path, *, poll=None):
     monkeypatch.setattr(fm, "IMAGES_DIR", images_dir)
     monkeypatch.setattr(firmware, "IMAGES_DIR", images_dir)
     monkeypatch.setattr(fm.time, "sleep", lambda s: None)
-    monkeypatch.setattr(fm, "_latest_versions_cache", ["25.12.6", "24.10.8"])
+    monkeypatch.setattr(fm, "_latest_versions_cache", [_recorded("25"), _recorded("24")])
     return posts, gets
 
 
@@ -133,7 +150,7 @@ class TestOffline:
 
         assert attempts == [] and calls == []
         assert p["offline"] is True
-        assert p["request"]["version"] == "25.12.6"
+        assert p["request"]["version"] == _recorded("25")
         assert p["version_source"] == "pinned-fallback"
 
     def test_guard_itself_refuses_a_real_urlopen(self, monkeypatch):
@@ -157,16 +174,24 @@ class TestOffline:
         assert attempts == []
         assert len(rows) == len(list(__import__("model_loader").list_models()))
         by_model = {r["model"]: r for r in rows}
-        assert by_model[MODEL]["asu_version"] == "25.12.6"
+        # What a track means offline is what the committed wizard bundle was
+        # baked with — read from it, never a literal here: the literal this
+        # replaced said 25.12.6 through the 25.12.7 release and nothing
+        # disagreed.
+        recorded = target.bundle_releases()
+        latest_25 = target.newest_release(recorded, "25")
+        latest_2410 = target.newest_release(recorded, "24.10")
+        assert latest_25 and latest_2410, "the bundle records no 25.x / 24.10.x release"
+        assert by_model[MODEL]["asu_version"] == latest_25
         # The ASU path reads openwrt.version and never the vanilla-image pin
         # (openwrt.release). The COVR-X1860 A1 is qualified on 25 and bakes
-        # 25.12.6, the release its pin names; the two fields used to
+        # the latest 25.x, the release its pin names; the two fields used to
         # disagree (#1139). zyxel-gs1900-24e is qualified on 25 but pinned to
-        # 24.10.2 for its image, and bakes 25.12.6 all the same.
-        assert by_model["dlink-covr-x1860-a1"]["asu_version"] == "25.12.6"
-        assert by_model["zyxel-gs1900-24e"]["asu_version"] == "25.12.6"
+        # 24.10.2 for its image, and bakes the latest 25.x all the same.
+        assert by_model["dlink-covr-x1860-a1"]["asu_version"] == latest_25
+        assert by_model["zyxel-gs1900-24e"]["asu_version"] == latest_25
         # The Pi carries a minor track, not a major one.
-        assert by_model["raspberrypi-4b"]["asu_version"] == "24.10.8"
+        assert by_model["raspberrypi-4b"]["asu_version"] == latest_2410
         assert by_model["zyxel-gs1920-24"]["asu_version"] == "SNAPSHOT"
         assert {r["version_source"] for r in rows} == {"pinned-fallback", "alias"}
 
@@ -177,12 +202,14 @@ class TestResolveAsuVersionOffline:
             raise AssertionError("network")
         monkeypatch.setattr(fm, "_http_get_json", _boom)
         monkeypatch.setattr(fm, "_latest_versions_cache", None)
-        assert fm.resolve_asu_version("25", offline=True) == "25.12.6"
-        assert fm.resolve_asu_version("24", offline=True) == "24.10.8"
-        assert fm.resolve_asu_version("24.10", offline=True) == "24.10.8"
+        recorded = target.bundle_releases()
+        assert fm.resolve_asu_version("25", offline=True) == target.newest_release(recorded, "25")
+        assert fm.resolve_asu_version("24", offline=True) == target.newest_release(recorded, "24")
+        assert fm.resolve_asu_version("24.10", offline=True) == target.newest_release(recorded, "24.10")
         assert fm.resolve_asu_version("snapshot", offline=True) == "SNAPSHOT"
         assert fm.resolve_asu_version("25.12.6", offline=True) == "25.12.6"
         assert fm.resolve_asu_version("23", offline=True) == "23"
+        assert fm.version_source("25", fm.resolve_asu_version("25", offline=True), offline=True) == "pinned-fallback"
 
     def test_version_source_labels(self, monkeypatch):
         monkeypatch.setattr(fm, "_latest_versions_cache", ["25.12.6", "24.10.8"])
@@ -190,11 +217,29 @@ class TestResolveAsuVersionOffline:
         assert src("25", "25.12.6", offline=True) == "pinned-fallback"
         assert src("25", "25.12.6") == "asu-latest"
         assert src("25.12.6", "25.12.6") == "explicit"
+        assert src(" 25.12.6 ", "25.12.6") == "explicit"
         assert src("snapshot", "SNAPSHOT") == "alias"
         assert src("23", "23") == "unresolved"
-        # Live path, latest.json unreachable -> pinned table, and it says so.
+        assert src("24.10", "24.10") == "unresolved"
+        # Live path, latest.json unreachable -> the wizard bundle's release, and it says so.
         monkeypatch.setattr(fm, "_latest_versions_cache", [])
         assert src("25", "25.12.6") == "pinned-fallback"
+
+    def test_the_fallback_warning_names_the_real_reason(self, monkeypatch, caplog):
+        """A list that was read and has no such track is not an unreachable
+        one; the log used to say "unreachable" for both."""
+        import logging
+        recorded = target.newest_release(target.bundle_releases(), "24")
+        assert recorded, "the committed bundle records no 24.x release"
+        with caplog.at_level(logging.WARNING, logger=fm.logger.name):
+            monkeypatch.setattr(fm, "_latest_versions_cache", ["25.12.7"])
+            assert fm.resolve_asu_version("24") == recorded
+            monkeypatch.setattr(fm, "_latest_versions_cache", [])
+            assert fm.resolve_asu_version("24") == recorded
+        assert [record.getMessage() for record in caplog.records] == [
+            f"{fm.LATEST_VERSIONS_URL} lists no 24.x stable release (1 listed) — using the wizard bundle's 24 -> {recorded}",
+            f"{fm.LATEST_VERSIONS_URL} unreachable — using the wizard bundle's 24 -> {recorded}",
+        ]
 
     def test_offline_without_dry_run_refuses_before_any_request(self, tmp_path, monkeypatch):
         posts, gets = _stub_network(monkeypatch, tmp_path / "images")
@@ -223,7 +268,7 @@ class TestFlashSeam:
         assert len(posts) == 1
         body = posts[0]
         assert body["distro"] == "openwrt"
-        assert body["version"] == "25.12.6"          # model openwrt.version "25"
+        assert body["version"] == _recorded("25")          # model openwrt.version "25"
         assert body["target"] == "ramips/mt7621"
         assert body["profile"] == PROFILE
         assert "packages" not in body                # nothing to add -> key omitted
@@ -231,7 +276,7 @@ class TestFlashSeam:
         assert "/etc/dropbear/authorized_keys" in body["defaults"]
         assert KEY_TEXT.split()[1] in body["defaults"]
         assert meta["cache_key"] == fm._compute_cache_key(
-            "openwrt", "25.12.6", "ramips/mt7621", PROFILE, None, body["defaults"])
+            "openwrt", _recorded("25"), "ramips/mt7621", PROFILE, None, body["defaults"])
         assert meta["images"][0]["verified"] is True
 
     def test_preview_request_equals_the_posted_body(self, tmp_path, monkeypatch):
@@ -413,7 +458,7 @@ class TestRedaction:
         p = ap.build_preview(MODEL, ssh_key_path=_key(tmp_path), no_password=True,
                              flash_method="sysupgrade")
         assert p["cache_key"] == fm._compute_cache_key(
-            "openwrt", "25.12.6", "ramips/mt7621", PROFILE, None, p["request"]["defaults"])
+            "openwrt", _recorded("25"), "ramips/mt7621", PROFILE, None, p["request"]["defaults"])
         assert p["password"] == "none — key-only" and "passwd root" not in p["request"]["defaults"]
 
     def test_a_use_case_secret_is_not_shown_and_hides_the_cache_key(self, tmp_path, monkeypatch):
@@ -637,7 +682,7 @@ class TestVersionOverrideParity:
             MODEL, key, None, False, "sysupgrade", lambda m: None, version=VERSION)
 
         assert len(posts) == 2
-        assert posts[0]["version"] == "25.12.6" and posts[1]["version"] == VERSION
+        assert posts[0]["version"] == _recorded("25") and posts[1]["version"] == VERSION
 
         def without_version(body: dict) -> dict:
             return {k: v for k, v in body.items() if k != "version"}

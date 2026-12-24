@@ -28,6 +28,7 @@ from config import load_config as _load_config
 from flash.context import sha256_file
 from profile.builder import build_plan
 from profile.render import names_a_secret, print_plan, without_secrets
+from profile.target import bundle_releases, newest_release, track_parts
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -45,14 +46,14 @@ ASU_BUILD_URL = f"{ASU_BASE}/api/v1/build"
 ASU_STORE_URL = f"{ASU_BASE}/store"
 LATEST_VERSIONS_URL = f"{ASU_BASE}/json/v1/latest.json"
 
-# ASU rejects bare branch tracks ("Unsupported branch: 24") — resolve via
-# latest.json; this table is the offline mirror of it (latest.json served
-# ["25.12.6", "24.10.8"] on 2026-12-11). NOT a version policy: models/*.json
-# openwrt.version stays the single source (docs/version-pins-ssot.md).
-_BRANCH_FALLBACK: dict[str, str] = {
-    "24": "24.10.8",
-    "25": "25.12.6",
-}
+# ASU rejects bare branch tracks ("Unsupported branch: 24") — a track is
+# resolved to a release by ONE rule (profile.target.newest_release). Live,
+# the releases are ASU's latest.json: ASU builds only what it lists. Without
+# a network they are what the committed wizard bundle was baked with
+# (profile.target.bundle_releases) — the project's record of the latest
+# stable releases, renewed by `python3 scripts/generate_site.py`. NOT a
+# version policy: models/*.json openwrt.version stays the single source
+# (docs/version-pins-ssot.md).
 
 # Upstream ASU caps `defaults` at 20480 bytes (asu/config.py
 # max_defaults_length; self-hosted may differ). Warn only: the server decides.
@@ -187,9 +188,12 @@ def _fetch_latest_versions() -> list[str]:
 def resolve_asu_version(version: str, *, offline: bool = False) -> str:
     """Resolve a version alias to a concrete ASU-accepted version string.
 
-    Branch tracks ("25", "24.10") map to the newest concrete release in
-    ASU's latest.json; concrete versions pass through. *offline* never
-    touches the network: a track resolves from _BRANCH_FALLBACK instead.
+    A track ("25", "24.10") is the newest release that carries its numbers
+    (profile.target.newest_release): from ASU's latest.json live, from the
+    committed wizard bundle when *offline*, or live when latest.json could
+    not be read or lists no release of the track — with a warning that says
+    which. A track neither names is returned as given ("unresolved": ASU
+    rejects it). Concrete versions pass through.
     """
     v = version.strip()
     if not v:
@@ -197,28 +201,30 @@ def resolve_asu_version(version: str, *, offline: bool = False) -> str:
     if v.upper() == "SNAPSHOT":
         return "SNAPSHOT"
     base = v.split("-")[0]
-    if "-" in v or len(base.split(".")) >= 3:
+    if "-" in v or track_parts(base) is None:
         return v
     if offline:
-        # Same prefix rule as the live lookup ("24.10" resolves like "24").
-        wanted = base.split(".")
-        for fallback in dict.fromkeys(_BRANCH_FALLBACK.values()):
-            if fallback.split("-")[0].split(".")[: len(wanted)] == wanted:
-                logger.warning(
-                    "%s not consulted (offline) — using pinned fallback %s -> %s",
-                    LATEST_VERSIONS_URL, v, fallback,
-                )
-                return fallback
+        fallback = newest_release(bundle_releases(), base)
+        if fallback:
+            logger.warning(
+                "%s not consulted (offline) — using the wizard bundle's %s -> %s",
+                LATEST_VERSIONS_URL, v, fallback,
+            )
+            return fallback
         return v
-    for candidate in _fetch_latest_versions():
-        candidate_base = candidate.split("-")[0]
-        if candidate_base.split(".")[: len(base.split("."))] == base.split("."):
-            return candidate
-    fallback = _BRANCH_FALLBACK.get(v)
+    latest = _fetch_latest_versions()
+    resolved = newest_release(latest, base)
+    if resolved:
+        return resolved
+    fallback = newest_release(bundle_releases(), base)
     if fallback:
+        # Which of the two it was, in the log: a list that was read and has
+        # no such track is not an unreachable one.
         logger.warning(
-            "%s unreachable — using pinned fallback %s -> %s",
-            LATEST_VERSIONS_URL, v, fallback,
+            "%s %s — using the wizard bundle's %s -> %s",
+            LATEST_VERSIONS_URL,
+            f"lists no {v}.x stable release ({len(latest)} listed)" if latest else "unreachable",
+            v, fallback,
         )
         return fallback
     return v
@@ -226,14 +232,13 @@ def resolve_asu_version(version: str, *, offline: bool = False) -> str:
 
 def version_source(requested: str, resolved: str, *, offline: bool = False) -> str:
     """Where *resolved* came from: explicit | alias (SNAPSHOT) | asu-latest
-    | pinned-fallback (track resolved offline, or latest.json unreachable
-    live) | unresolved (a bare track ASU rejects)."""
+    | pinned-fallback (a track resolved from the wizard bundle: offline, or
+    latest.json unreachable live) | unresolved (a bare track ASU rejects)."""
     req = requested.strip()
     if req.upper() == "SNAPSHOT":
         return "alias"
-    if resolved == requested:
-        base = req.split("-")[0]
-        if req and "-" not in req and len(base.split(".")) < 3:
+    if resolved == req:
+        if req and "-" not in req and track_parts(req.split("-")[0]) is not None:
             return "unresolved"
         return "explicit"
     if offline:

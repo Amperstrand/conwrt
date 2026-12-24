@@ -12,6 +12,7 @@ Anything else reading a version must derive from its layer, not re-pin.
 | **Specimen reality** | "What is ACTUALLY flashed on THIS physical unit right now?" | `conwrt-bench/registry/inventory.jsonl` (+ `registry/devices/*.yaml`) | bench sessions, labgrid places, hardware lanes |
 | **Harness test image** | "What image does the QEMU/VM oracle boot?" | conwrt: `tests/integration/_pins.py` · prta: `configs/test-matrix.yaml` (one definition per repo — enforced, not duplicated) | integration suites, ring-2 apply tests |
 | **Policy floors** | "What is refused / warned at plan time?" | `conwrt/crates/conwrt-core/src/plan.rs` (`min_openwrt`, kernel 6.12.113 check, 24.x warning) | `conwrt plan` / `conwrt apply` |
+| **Latest stable release, per track** (2026-12-24, #1390) | "A model on the `24`, `24.10` or `25` *track* means which release — today?" | Upstream's `releases/` index on downloads.openwrt.org, read through ONE rule: `newest_release()` in `scripts/profile/target.py` (the newest stable `N.M.K` that carries the track's numbers; never an `-rc` or a SNAPSHOT). The repo's dated record of what the index said: `docs/wizard-bundle.json` — the `# OpenWrt <N.M.K> ·` header of every render — renewed by `python3 scripts/generate_site.py` | `conwrt flow` and the wizard bake (live index; index unreadable: the committed bundle, with a note on stderr; a track no source names: refused — `UnresolvedTrack`, never rendered as itself); `conwrt asu preview` (live: ASU's own `latest.json`, because ASU builds only what it lists; offline, or `latest.json` without the track: the committed bundle) |
 
 ## Enforcement
 
@@ -26,6 +27,27 @@ Anything else reading a version must derive from its layer, not re-pin.
    species pin `openwrt.release` instead of inheriting the default.
 3. **Cross-repo visibility** (informational, skips if not checked out):
    prta's bench image family and the conwrt-bench specimen inventory.
+
+The latest-release layer is enforced by the unit tier, not by the checker:
+
+4. **A bundle publishes a release, never a track** — two gates:
+   `generate_site.main()` refuses to write a bundle with a render that
+   does not name one full `N.M.K` in its header, its firmware URL and its
+   flash hint (`unreleased_renders`). The Pages deploy
+   (`.github/workflows/device-matrix.yml`) bakes live and runs no test, so
+   that gate is the one that stands between a broken render and the site.
+   `tests/test_profile_target.py::test_the_committed_bundle_names_a_release_in_every_render`
+   holds the committed bundle to the same check; what the check must catch
+   is the table in `tests/test_generate_site.py`. `releases/24.10/` is a
+   404 (#1390), and so is a header that says `24.10`. Whether the FILE the
+   URL names is still published upstream is the network half: #1391.
+5. **The bundle matches the code** —
+   `tests/integration/test_wizard_recipes.py::TestBundleFreshness`.
+   The unit tier freezes the release index to what the committed bundle
+   records (`tests/conftest.py`, `_frozen_release_tracks`), so this check
+   is red on code drift alone, never on upstream's release clock (#589,
+   #1258). Whether the bundle is *behind* the index is a different
+   question: it needs the network, and #1391 tracks the job that asks it.
 
 ## Audit findings (2026-10-31, first run)
 
@@ -50,3 +72,10 @@ Anything else reading a version must derive from its layer, not re-pin.
 - Cross-repo "they must agree" is a human/CI-review concern via the
   checker output, not a runtime dependency — no repo fetches another
   at test time.
+- An upstream point release is one `python3 scripts/generate_site.py` run
+  and a commit of `docs/wizard-bundle.json`. Never a hand-written table of
+  latest releases next to the rule: `scripts/firmware-manager.py` carried
+  one (`_BRANCH_FALLBACK`) that still said 25.12.6 through the 25.12.7
+  release — removed 2026-12-24 (#1390). A test asserts against the
+  releases the committed bundle records (`profile.target.bundle_releases()`),
+  never against a literal of its own.
