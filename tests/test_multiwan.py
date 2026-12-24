@@ -356,3 +356,19 @@ def test_cli_validate_render_dry_run(tmp_path):
     )
     assert r.returncode == 0, r.stderr
     assert "AGPL-3.0-or-later" in r.stdout
+
+
+def test_sqm_rates_and_parsing():
+    """sqm-autotune math + ping parsing (no hardware needed)."""
+    from multiwan.sqm import _parse_ping_values, _stats, sqm_rates
+
+    rates = sqm_rates(80.0, 27.5, fraction=0.8)
+    assert rates == {"download": 64000, "upload": 22000}
+    floors = sqm_rates(None, None, fraction=0.8, min_down_kbit=20000, min_up_kbit=2000)
+    assert floors == {"download": 20000, "upload": 2000}
+    low = sqm_rates(5.0, 1.0, fraction=0.8, min_down_kbit=20000, min_up_kbit=2000)
+    assert low == {"download": 20000, "upload": 2000}
+    assert _parse_ping_values("45.671\ntimeout\n136.465\n") == [45.671, 136.465]
+    st = _stats([45.6, 136.5, 64.5], timeouts=1)
+    assert st["samples"] == 3 and st["timeouts"] == 1 and st["max_ms"] == 136.5
+    assert _stats([]) == {"samples": 0, "timeouts": 0}
