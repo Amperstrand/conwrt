@@ -61,6 +61,18 @@ MARKER=/etc/cellular-modem.done
   # APN on cid 1 (matches the modem auto-dial in ECM mode).
   at 'AT+CGDCONT=1,"IPV4V6","{APN}"' || { logger -t cellular-setup "apn set failed"; FAIL=1; }
   # Reset applies mode+slot; USB re-enumerates (~40s); registration <=135s.
+  #
+  # HAZARD (conwrt#574: observed 2026-10-26 on one bench RG502Q-EA; the
+  # research found no public record of it): after AT+CFUN=1,1 that
+  # modem's MBIM control plane stayed dead — AT ports alive, MBIM
+  # answering "device is closed" — and nothing recovered it but a COLD
+  # power cycle (ifdown, a link bounce and a second CFUN did not).
+  # Fine HERE: this bring-up is ECM, the host never touches MBIM. But
+  # never add an MBIM-dependent step after this line (a tool, a probe,
+  # a future lpac driver) without a cold power cycle between them — a
+  # modem-only reset is NOT a host power cycle. The A/B plan for
+  # replacing this reset (QPOWD / no-reset / router-reboot arms) is on
+  # #574; it runs when the unit is back on the bench.
   at 'AT+CFUN=1,1' || { logger -t cellular-setup "cfun reset failed"; FAIL=1; }
   sleep 45
   ifup {WANIFACE} 2>/dev/null
