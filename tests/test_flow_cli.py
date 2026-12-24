@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -198,7 +199,77 @@ def test_flow_unknown_addon_exits(capsys):
         ))
 
 
-def test_the_wizard_publishes_the_script_the_cli_runs(capsys):
+def _net4sats_placeholders() -> list[str]:
+    from flows import registry
+
+    return [name + "={{" + name + "}}" for name in registry()["net4sats"].params]
+
+
+@pytest.fixture
+def moved_release(monkeypatch):
+    """An upstream release that moved under the bundle: the track resolver
+    answers a version nobody has baked with. Yields what asked it."""
+    import profile.target as target
+
+    asked: list[int] = []
+
+    def moved(major: int) -> str:
+        asked.append(major)
+        return "99.99.9"
+
+    monkeypatch.setattr(target, "latest_openwrt_version", moved)
+    return asked
+
+
+def test_a_track_render_is_a_live_lookup(moved_release, capsys):
+    """The hazard itself, pinned: `conwrt flow` renders the track "25" as
+    whatever the network says the latest 25.x is. On 2026-12-20 that made
+    master red on its own (#1258). This is also what shows the fixture
+    above has an effect, which the next test depends on."""
+    rc = cmd_flow(_args(flow_command="script", flow="net4sats", model_id="dlink-covr-x1860-a1",
+                        version="25", overrides=_net4sats_placeholders()))
+    assert rc == 0
+    assert "# OpenWrt 99.99.9 · " in capsys.readouterr().out
+    assert moved_release == [25]
+
+
+def test_the_freeze_holds_against_a_release_that_moved(moved_release, frozen_wizard_versions, capsys):
+    """The release moves first, the freeze goes on top (fixtures are set up
+    in argument order), and the render asks the freeze alone."""
+    recorded = frozen_wizard_versions.recorded[25]
+    rc = cmd_flow(_args(flow_command="script", flow="net4sats", model_id="dlink-covr-x1860-a1",
+                        version="25", overrides=_net4sats_placeholders()))
+    assert rc == 0
+    assert f"# OpenWrt {recorded} · " in capsys.readouterr().out
+    assert moved_release == [], "the render asked the network, not the freeze"
+    assert frozen_wizard_versions.asked == [25]
+
+
+def test_the_tier_keeps_a_track_render_off_the_network(monkeypatch, capsys):
+    """No fixture of this test's own: the tier's freeze
+    (tests/conftest.py, `_frozen_release_tracks`) is what a track render
+    asks in the unit tier. Removed, the tests that hold no pin of their own
+    go back to the lookup and every one of them stays green — this is the
+    one that turns red."""
+    if os.environ.get("CONWRT_REAL_NETWORK") == "1":
+        pytest.skip("this tier wants the real network")
+    started: list[str] = []
+    real_run = subprocess.run
+
+    def recording_run(cmd, *args, **kwargs):
+        started.append(cmd[0])
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", recording_run)
+    rc = cmd_flow(_args(flow_command="script", flow="net4sats", model_id="dlink-covr-x1860-a1",
+                        version="25", overrides=_net4sats_placeholders()))
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert re.search(r"^# OpenWrt \d+\.\d+\.\d+ · ", out, re.MULTILINE), out.splitlines()[2]
+    assert "curl" not in started, "the render ran a lookup"
+
+
+def test_the_wizard_publishes_the_script_the_cli_runs(capsys, frozen_wizard_versions):
     """docs/wizard.html promises "the exact shell script ... conwrt would
     run — no drift". The default password step used to be inserted by the
     CLI alone, so every published script had none of it."""
@@ -218,6 +289,9 @@ def test_the_wizard_publishes_the_script_the_cli_runs(capsys):
                 assert capsys.readouterr().out == published[key], (flow["name"], version, key)
             checked += 1
     assert checked
+    # every track above was rendered from the version the bundle was baked
+    # with: the freeze is what the renders asked
+    assert frozen_wizard_versions.tracks <= set(frozen_wizard_versions.asked)
     first = bundle["rendered"][model_id]["net4sats"][bundle["versions"][0]]["shell"]
     assert ENSURE in first, "the published script carries the default password step"
 
@@ -235,7 +309,7 @@ def _wizard_page_code() -> str:
 
 
 @pytest.mark.parametrize("addon", ["random-password", "set-password"])
-def test_wizard_password_add_on_takes_the_place_of_the_default_step(capsys, addon):
+def test_wizard_password_add_on_takes_the_place_of_the_default_step(capsys, addon, frozen_wizard_versions):
     """On the CLI `--addon random-password` takes the place of the flow's
     default step (two password steps overwrite each other's password). The
     wizard builds its script from the same bundle — in the page's own code,
@@ -267,6 +341,7 @@ def test_wizard_password_add_on_takes_the_place_of_the_default_step(capsys, addo
             assert rc == 0
             # (the page leaves one blank line more between a flow and an add-on)
             assert blank_runs(page) == blank_runs(capsys.readouterr().out), (version, kind)
+    assert frozen_wizard_versions.tracks <= set(frozen_wizard_versions.asked)
 
 
 def test_add_on_records_name_the_selected_model_not_the_sample_one():

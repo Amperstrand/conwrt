@@ -187,6 +187,11 @@ class TestAsuProfileFromRegistry:
             raise urllib.error.HTTPError(url, 400, "stopped-by-test", None, None)
 
         monkeypatch.setattr(fm, "_http_post_json", fake_post)
+        # The request path READS the network as well: the track "24" resolves
+        # through ASU's latest.json, and an unreachable ASU drops to the
+        # pinned table without a word. Answer it here — with a version only
+        # this stub names, so the last line tells which path was taken.
+        monkeypatch.setattr(fm, "_latest_versions_cache", ["25.12.7", "24.10.9"])
         monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
         monkeypatch.setenv("CONWRT_CONFIG", str(tmp_path / "no-such-config.toml"))
 
@@ -197,6 +202,7 @@ class TestAsuProfileFromRegistry:
         )
         rc = fm.cmd_request(ns)
         assert rc == 1, "the stubbed 400 must stop the request path"
+        assert captured["version"] == "24.10.9", "the track resolved through the stubbed latest.json"
         return captured
 
     def test_mangled_underscore_spelling_gets_registry_profile(self, monkeypatch, tmp_path):
