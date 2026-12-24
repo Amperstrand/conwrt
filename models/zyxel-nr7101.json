@@ -360,7 +360,7 @@
     "sim": {
       "slots": 2,
       "single_active": true,
-      "select": "AT+QUIMSLOT=n; then power-cycle the router (PoE). A modem-only reset (CFUN) is not a host power cycle and can wedge the wwand bring-up.",
+      "select": "AT+QUIMSLOT=n; then power-cycle the router (PoE). A modem-only reset (CFUN) is not a host power cycle and can wedge the wwand bring-up. The CFUN wedge taxonomy (MBIM control plane dead until cold power; AT stays alive) is recorded in #574, with the A/B plan for replacing the bring-up reset.",
       "verify": "AT+QCCID / AT+CPIN? for the local slot; the remote-SAP card is visible on AT only",
       "remote_sap": "QMI UIM stays bound to the modem's local slot; use AT for the phone card's PIN/ICCID/IMSI"
     },
