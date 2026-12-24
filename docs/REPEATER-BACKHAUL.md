@@ -102,6 +102,15 @@ moves. Therefore:
   radar-scan silence after every boot — same as any DFS AP.
 - The repeater needs no extra packages; the `iperf3` used for the
   evidence is optional and leaves no service behind.
+- **One BSSID under two SSIDs across the pair (#1278).** Found
+  2026-12-20: the repeater's 2.4 GHz AP beaconed the address the other
+  AP's 5 GHz interface uses. Each unit derives its interface addresses
+  from its own base address and nothing compared the two — no interface
+  carried a `macaddr`. Both examples now pin a locally administered
+  `macaddr` on each AP interface (different on every unit); **that pin
+  has not been run on the pair yet.** `conwrt profile check --neighbors
+  <scan.txt>` reads the live BSSIDs and a scan of the segment and names
+  any address seen twice (`docs/PROFILE-V1.md`, "BSSID uniqueness").
 
 ## The first contact order (bench-proven)
 
@@ -118,7 +127,9 @@ moves. Therefore:
 3. Apply the AP-side fragment to the main AP.
 4. Verify the pair (`iw dev` on both: STA connected, `4addr: on`, the
    dynamic `phy?-ap0.sta?` interface in `br-lan`), then verify L3 (the
-   repeater's DHCP lease, ping the gateway, resolve a name).
+   repeater's DHCP lease, ping the gateway, resolve a name), and that no
+   address is beaconed twice on the segment (`conwrt profile check
+   --neighbors`, with a scan taken from the other unit).
 5. Only then enable/move clients — a rebroadcast BSSID with no backhaul
    is a black hole clients will roam into.
 6. Reboot the repeater once before walking away: the lease, the

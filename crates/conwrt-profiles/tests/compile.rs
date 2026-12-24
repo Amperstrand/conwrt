@@ -1657,6 +1657,10 @@ fn the_collector_script_only_reads() {
         "| sha256sum | cut -d' ' -f1",
         "echo '@changes'",
         "uci -q changes 2>/dev/null",
+        // the interface read (#1278): netlink queries only
+        "echo '@if'",
+        "command -v iw",
+        "iw dev \"$i\" info 2>/dev/null",
         "echo '@conwrt end'",
     ] {
         assert!(script.contains(needle), "missing {needle:?} in:\n{script}");
@@ -1702,6 +1706,119 @@ fn the_collector_release_line_works_under_a_real_shell() {
     assert_eq!(run(release.path().to_str().unwrap()), "@release 25.12.6\n");
     // absent file (stock firmware): the marker is still printed, empty
     assert_eq!(run("/nonexistent/openwrt_release"), "@release \n");
+}
+
+/// A stand-in for `iw` that prints what the real one prints, in the shapes
+/// it prints them (addresses synthetic, locally administered), and records
+/// anything else it is asked for in `$IW_ASKED`.
+const IW_STUB: &str = r#"#!/bin/sh
+case "$*" in
+  dev) printf 'phy#0\n\tUnnamed/non-netdev interface\n\t\twdev 0x1\n\t\taddr 02:00:00:00:00:01\n\t\ttype P2P-device\n\tInterface phy0-ap0\n\t\tifindex 5\n\t\taddr 02:00:00:00:00:02\n\t\ttype AP\n\tInterface phy0-sta0\n\t\tifindex 6\n\t\taddr 02:00:00:00:00:03\n\t\ttype managed\n\tInterface phy1-ap0.sta0\n\t\tifindex 7\n\t\taddr 02:00:00:00:00:04\n\t\ttype AP\n\tInterface phy2-ap0\n\t\tifindex 8\n\t\taddr 02:00:00:00:00:06\n\t\ttype AP\n' ;;
+  "dev phy0-ap0 info") printf 'Interface phy0-ap0\n\tifindex 5\n\twdev 0x2\n\taddr 02:00:00:00:00:02\n\tssid home\n\ttype AP\n\tchannel 11 (2437 MHz), width: 20 MHz, center1: 2437 MHz\n\ttxpower 20.00 dBm\n' ;;
+  "dev phy1-ap0.sta0 info") printf 'Interface phy1-ap0.sta0\n\tifindex 7\n\twdev 0x3\n\taddr 02:00:00:00:00:04\n\tssid home\n\ttype AP\n\t4addr: on\n' ;;
+  "dev phy2-ap0 info") printf 'Interface phy2-ap0\n\tifindex 8\n\twdev 0x4\n\taddr 02:00:00:00:00:06\n\tssid home\n\ttype AP\n\tMLD with links:\n\t\t - link\n\t\t ID  0\n\t\t link addr 02:00:00:00:00:06\n\t\t - link\n\t\t ID  1\n\t\t link addr 02:00:00:00:00:07\n' ;;
+  "dev phy0-sta0 info") echo "command failed: No such device (-19)" >&2; exit 255 ;;
+  *) : > "$IW_ASKED"; exit 1 ;;
+esac
+"#;
+
+#[test]
+fn the_collector_interface_block_works_under_a_real_shell() {
+    // 2026-12-23 (#1278): `profile check` reads the device's own BSSIDs
+    // from this block, and the block is awk over `iw`. Checked here with a
+    // stub `iw` under the host's sh and awk — a scripted collector output
+    // cannot see a broken pipeline, a shell can. The stub records anything
+    // else it is asked for: the block must ask for `dev` and `dev <if>
+    // info` and nothing else — a scan is the operator's to run.
+    let script = render_collect_script(&parse(PROFILE));
+    let block: String = script
+        .lines()
+        .skip_while(|line| *line != "echo '@if'")
+        .take_while(|line| *line != "echo '@conwrt end'")
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(block.contains("command -v iw"), "{block}");
+
+    let stub = tempfile::tempdir().expect("temp dir");
+    let bin = stub.path().join("bin");
+    std::fs::create_dir(&bin).expect("bin dir");
+    let iw = bin.join("iw");
+    std::fs::write(&iw, IW_STUB).expect("write the iw stub");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&iw, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stub executable");
+    }
+    let asked = stub.path().join("asked");
+    // by absolute path: a child PATH is also where `sh` itself is looked up
+    let host = |tool: &str| {
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("command -v {tool}"))
+            .output()
+            .expect("the host has a POSIX sh");
+        assert!(output.status.success(), "the host has {tool}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    let (sh, awk) = (host("sh"), host("awk"));
+    let run = |path: String| {
+        let output = std::process::Command::new(&sh)
+            .arg("-c")
+            .arg(&block)
+            .env("PATH", path)
+            .env("IW_ASKED", &asked)
+            .output()
+            .expect("the host has a POSIX sh");
+        assert!(output.status.success(), "{:?}", output.stderr);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let host_path = std::env::var("PATH").expect("PATH");
+
+    let output = run(format!("{}:{host_path}", bin.display()));
+    assert_eq!(
+        output,
+        "@if\n\
+         @if-name phy0-ap0\n\
+         @if-type AP\n\
+         @if-addr 02:00:00:00:00:02\n\
+         @if-ssid home\n\
+         @if-4addr off\n\
+         @if-failed phy0-sta0\n\
+         @if-name phy1-ap0.sta0\n\
+         @if-type AP\n\
+         @if-addr 02:00:00:00:00:04\n\
+         @if-ssid home\n\
+         @if-4addr on\n\
+         @if-name phy2-ap0\n\
+         @if-links phy2-ap0\n\
+         @if-end read\n"
+    );
+    assert!(!asked.exists(), "the block asked `iw` for more than it may");
+    // and the parser reads what the shell wrote
+    let live = LiveState::parse(&format!("@conwrt begin\n{output}@conwrt end\n"));
+    assert!(live.parse_errors.is_empty(), "{:?}", live.parse_errors);
+    // the one failed interface makes the read incomplete — said, with the
+    // command that failed, and nothing lands in parse_errors
+    assert_eq!(
+        live.interfaces_read,
+        conwrt_profiles::InterfaceRead::Unreadable("iw dev phy0-sta0 info failed".into())
+    );
+    let names: Vec<&str> = live
+        .interfaces
+        .iter()
+        .map(|iface| iface.ifname.as_str())
+        .collect();
+    assert_eq!(names, vec!["phy0-ap0", "phy1-ap0.sta0", "phy2-ap0"]);
+    assert_eq!(live.interfaces[0].addr, "02:00:00:00:00:02");
+
+    // a device without `iw` says so: PATH holds awk and nothing else
+    // (this host may well have a real `iw` — it must not be found)
+    let only_awk = stub.path().join("only-awk");
+    std::fs::create_dir(&only_awk).expect("only-awk dir");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&awk, only_awk.join("awk")).expect("link awk");
+    assert_eq!(run(only_awk.display().to_string()), "@if\n@if-end no-iw\n");
 }
 
 #[test]

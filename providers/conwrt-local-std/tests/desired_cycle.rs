@@ -20,8 +20,8 @@ use conwrt_local_std::execute::render_apply_script;
 use conwrt_local_std::profile::{ProfileApply, ProfileInspection, ProfileRunError, apply, inspect};
 use conwrt_local_std::ssh::{SshAuth, SshError, SshOptions, SshSession, SshTarget, connect};
 use conwrt_profiles::{
-    DesiredProfile, DriftKind, LiveState, Secret, SecretError, SecretRef, SecretStore, compile,
-    parse_profile, sha256_hex,
+    DesiredProfile, DriftKind, InterfaceRead, LiveState, Secret, SecretError, SecretRef,
+    SecretStore, compile, parse_profile, sha256_hex,
 };
 use conwrt_types::DeviceModel;
 
@@ -322,6 +322,62 @@ async fn an_in_sync_device_is_left_alone() {
     assert!(
         !journal.iter().any(|entry| entry.contains("uci set")),
         "{journal:?}"
+    );
+    assert_eq!(fixture.pending_sequence(), 0);
+}
+
+#[tokio::test]
+async fn the_interface_read_reaches_the_report_and_never_stops_a_plan() {
+    // #1278: the collector's interface block is advisory. Read whole, it
+    // is the device's own BSSIDs; incomplete, the reason is kept and the
+    // plan is judged exactly as before — nothing lands in parse_errors.
+    let fixture = Fixture::start().await;
+    openwrt_unit(&fixture);
+    let store = MapStore(BTreeMap::from([(PSK_REF.to_string(), PSK.to_string())]));
+    let block = "@if\n\
+                 @if-name phy0-ap0\n\
+                 @if-type AP\n\
+                 @if-addr 02:00:00:00:00:02\n\
+                 @if-ssid home\n\
+                 @if-4addr off\n\
+                 @if-failed phy1-ap0\n\
+                 @if-end read\n";
+    let with_block = after().replace("@conwrt end\n", &format!("{block}@conwrt end\n"));
+    assert!(with_block.contains("@if-name"), "the marker survived");
+    fixture.set_exec_responses_in_order(&[(collector_script().as_str(), 0, with_block.as_str())]);
+
+    let session = connect_to(&fixture.addr).await.expect("connect");
+    let look: ProfileInspection = inspect(&session, &profile(), &model(), &store)
+        .await
+        .expect("inspects");
+    assert!(
+        look.live.parse_errors.is_empty(),
+        "{:?}",
+        look.live.parse_errors
+    );
+    assert_eq!(
+        look.live.interfaces_read,
+        InterfaceRead::Unreadable("iw dev phy1-ap0 info failed".into())
+    );
+    let shown: Vec<(&str, &str, &str)> = look
+        .live
+        .interfaces
+        .iter()
+        .map(|iface| {
+            (
+                iface.ifname.as_str(),
+                iface.kind.as_str(),
+                iface.addr.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(shown, vec![("phy0-ap0", "AP", "02:00:00:00:00:02")]);
+    // and the device is in sync all the same: nothing to do
+    assert!(look.compiled.drift.is_empty(), "{:?}", look.compiled.drift);
+    assert!(
+        look.compiled.plan.ops.is_empty(),
+        "{:?}",
+        look.compiled.plan.ops
     );
     assert_eq!(fixture.pending_sequence(), 0);
 }

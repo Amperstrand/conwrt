@@ -15,10 +15,18 @@
 //!
 //! Exit codes: 0 in the declared state (or converged), 1 drift / refused
 //! / did not converge, 2 could not run.
+//!
+//! `check` (and `apply` without `--execute`) also reports whether the AP
+//! interfaces the profile declares beacon on addresses nobody else
+//! beacons on (#1278): the declared `macaddr`s, the device's own
+//! addresses (read by the collector), and — with `--neighbors <scan>` —
+//! the neighbours. A finding is a WARNING and never changes the exit
+//! code: the radios are not drift. Whatever could not be compared is
+//! printed as `not checked`, never as `ok`.
 
 use std::future::Future;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
 
@@ -30,7 +38,7 @@ use conwrt_local_std::execute::render_apply_script;
 use conwrt_local_std::profile::{self, ProfileApply, ProfileInspection, ProfileRunError};
 use conwrt_local_std::ssh::{SshError, SshOptions, SshSession, SshTarget, connect, resolve_auth};
 use conwrt_local_std::trust::FileTrustStore;
-use conwrt_profiles::{DesiredProfile, compile, parse_profile};
+use conwrt_profiles::{DesiredProfile, LiveState, Neighbours, Scan, bssid, compile, parse_profile};
 use conwrt_types::DeviceModel;
 
 use crate::{load_registry, persist_new_host_key, store_forget};
@@ -120,6 +128,11 @@ pub(crate) struct ProfileTarget {
     /// reflash/reimage escape hatch). Logged, never silent.
     #[arg(long)]
     pub(crate) relearn_host_key: bool,
+    /// A scan of the neighbours, to compare the device's BSSIDs against:
+    /// `iw dev <if> scan` for each radio, concatenated into one file.
+    /// Not read by `render`, nor by `apply` when it sends the plan.
+    #[arg(long)]
+    pub(crate) neighbors: Option<PathBuf>,
     /// Directory containing `*.json` model files.
     #[arg(long, default_value = "models")]
     pub(crate) dir: PathBuf,
@@ -150,6 +163,8 @@ pub(crate) struct ProfileFileArgs {
     pub learn_host_key: bool,
     /// Forget the stored host key for this device before connecting.
     pub relearn_host_key: bool,
+    /// A scan of the neighbours to compare BSSIDs against.
+    pub neighbors: Option<PathBuf>,
     /// `apply` only: send the plan.
     pub execute: bool,
     /// Directory containing `*.json` model files.
@@ -227,6 +242,53 @@ fn show_inspection(look: &ProfileInspection) -> bool {
         print_plan(&compiled.plan);
     }
     false
+}
+
+/// What `--neighbors` holds once the file was read.
+#[derive(Debug)]
+enum NeighborsFile {
+    /// No flag.
+    None,
+    /// A scan that parsed.
+    Parsed(Scan),
+    /// Given, and not usable: why. Said in the report — never read as
+    /// "no neighbours".
+    Unusable(String),
+}
+
+fn load_neighbors(path: Option<&Path>) -> NeighborsFile {
+    let Some(path) = path else {
+        return NeighborsFile::None;
+    };
+    let shown = path.display();
+    match std::fs::read_to_string(path) {
+        Err(e) => NeighborsFile::Unusable(format!("--neighbors {shown} cannot be read: {e}")),
+        Ok(text) => match Scan::parse(&text) {
+            Ok(scan) => NeighborsFile::Parsed(scan),
+            Err(e) => NeighborsFile::Unusable(format!("--neighbors {shown} cannot be used: {e}")),
+        },
+    }
+}
+
+fn neighbours(loaded: &NeighborsFile) -> Neighbours<'_> {
+    match loaded {
+        NeighborsFile::None => Neighbours::NotGiven,
+        NeighborsFile::Parsed(scan) => Neighbours::Scan(scan),
+        NeighborsFile::Unusable(why) => Neighbours::Unusable(why),
+    }
+}
+
+/// The BSSID report (#1278): stdout gets the line(s), stderr the findings
+/// again as warnings. Nothing is printed for a profile that declares no
+/// AP interface, and nothing here touches the exit code.
+fn show_bssid(profile: &DesiredProfile, live: Option<&LiveState>, neighbours: Neighbours<'_>) {
+    let report = bssid::check(profile, live, neighbours);
+    for line in report.lines() {
+        println!("{line}");
+    }
+    for warning in report.warnings() {
+        eprintln!("{warning}");
+    }
 }
 
 fn show_applied(result: &ProfileApply) {
@@ -330,6 +392,9 @@ pub(crate) fn cmd_profile(args: ProfileFileArgs) -> ExitCode {
         if args.ip.is_some() {
             eprintln!("# --ip is not read by `render`: the plan is offline");
         }
+        if args.neighbors.is_some() {
+            eprintln!("# --neighbors is not read by `render`: nothing is compared offline");
+        }
         return render(&profile, model);
     }
     let Some(ip) = args.ip else {
@@ -406,6 +471,8 @@ pub(crate) fn cmd_profile(args: ProfileFileArgs) -> ExitCode {
         return match runtime.block_on(profile::inspect(&session, &profile, model, &secrets)) {
             Ok(look) => {
                 let in_sync = show_inspection(&look);
+                let neighbors = load_neighbors(args.neighbors.as_deref());
+                show_bssid(&profile, Some(&look.live), neighbours(&neighbors));
                 if args.action == ProfileVerb::Apply {
                     println!();
                     println!(
@@ -419,6 +486,12 @@ pub(crate) fn cmd_profile(args: ProfileFileArgs) -> ExitCode {
                 exit_for(&e)
             }
         };
+    }
+    if args.neighbors.is_some() {
+        eprintln!(
+            "# --neighbors is not read by `apply --execute`: `conwrt profile check --neighbors …` \
+             compares BSSIDs"
+        );
     }
 
     let reconnect = reconnect_as(target.clone(), options, known_hosts.clone());
@@ -463,6 +536,13 @@ fn render(profile: &DesiredProfile, model: &DeviceModel) -> ExitCode {
                 eprintln!("WARNING: {warning}");
             }
             print_plan(&compiled.plan);
+            // the declared half works offline; the rest is said to be
+            // not checked rather than left unsaid
+            show_bssid(
+                profile,
+                None,
+                Neighbours::NotRead("offline render: nothing was read"),
+            );
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -573,5 +653,45 @@ mod tests {
             // in any of them to print
             assert!(error.to_string().len() < 400, "{error}");
         }
+    }
+
+    #[test]
+    fn a_scan_file_that_cannot_be_used_is_said_so_never_read_as_no_neighbours() {
+        // #1278: an unreadable file, a file that is not a scan — each is
+        // a reason in the report; only no flag at all is "not given"
+        let dir = std::env::temp_dir().join(format!("conwrt-neighbors-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let missing = dir.join("missing.txt");
+        let NeighborsFile::Unusable(why) = load_neighbors(Some(&missing)) else {
+            panic!("an absent file is unusable");
+        };
+        assert!(
+            why.starts_with("--neighbors ") && why.contains("cannot be read: "),
+            "{why}"
+        );
+        let not_a_scan = dir.join("iwinfo.txt");
+        std::fs::write(&not_a_scan, "Cell 01 - Address: 02:00:00:00:00:05\n").expect("write");
+        let NeighborsFile::Unusable(why) = load_neighbors(Some(&not_a_scan)) else {
+            panic!("iwinfo output is not a scan");
+        };
+        assert!(
+            why.ends_with(
+                "cannot be used: no BSS line in it (expected the output of `iw dev <if> scan`)"
+            ),
+            "{why}"
+        );
+        let scan = dir.join("scan.txt");
+        std::fs::write(&scan, "BSS 02:00:00:00:00:05\n\tSSID: home\n").expect("write");
+        let parsed = load_neighbors(Some(&scan));
+        let NeighborsFile::Parsed(loaded) = &parsed else {
+            panic!("a scan that parses is a scan: {parsed:?}");
+        };
+        assert_eq!(loaded.bsses.len(), 1);
+        assert_eq!(neighbours(&parsed), Neighbours::Scan(loaded));
+        assert!(matches!(
+            neighbours(&load_neighbors(None)),
+            Neighbours::NotGiven
+        ));
+        std::fs::remove_dir_all(&dir).expect("clean up");
     }
 }
