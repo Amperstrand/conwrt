@@ -1,0 +1,87 @@
+# Conwrt multi-WAN example: dual uplink, failover default, balanced optional.
+# Backend-neutral: render with `conwrt multiwan render --config <file>`.
+backend = "mwan3"                 # mwan3 | mwan3-nft | mwan4
+active_policy = "failover"
+mmx_mask = "0x3F00"
+enable_ipv6 = false
+https_sticky = true
+
+[[uplinks]]
+name = "wan"
+family = "ipv4"
+track_ips = ["1.0.0.1", "1.1.1.1", "8.8.8.8", "8.8.4.4"]
+reliability = 1
+count = 1
+timeout = 2
+interval = 5
+down = 3
+up = 8
+track_method = "ping"
+metered = false
+flush_conntrack = ["ifdown"]
+
+[[uplinks]]
+name = "wanb"
+family = "ipv4"
+track_ips = ["1.0.0.1", "1.1.1.1", "8.8.8.8", "8.8.4.4"]
+reliability = 1
+count = 1
+timeout = 2
+interval = 5
+down = 3
+up = 8
+track_method = "ping"
+metered = true
+flush_conntrack = ["ifdown"]
+
+[[policies]]
+name = "failover"
+last_resort = "default"
+  [[policies.members]]
+  uplink = "wan"
+  metric = 1
+  weight = 1
+  [[policies.members]]
+  uplink = "wanb"
+  metric = 2
+  weight = 1
+
+[[policies]]
+name = "balanced"
+last_resort = "default"
+  [[policies.members]]
+  uplink = "wan"
+  metric = 1
+  weight = 3
+  [[policies.members]]
+  uplink = "wanb"
+  metric = 1
+  weight = 1
+
+[[policies]]
+name = "unmetered_first"
+last_resort = "default"
+  [[policies.members]]
+  uplink = "wan"
+  metric = 1
+  weight = 1
+  [[policies.members]]
+  uplink = "wanb"
+  metric = 2
+  weight = 1
+
+[[policies]]
+name = "wan_only"
+last_resort = "default"
+  [[policies.members]]
+  uplink = "wan"
+  metric = 1
+  weight = 1
+
+[[policies]]
+name = "wanb_only"
+last_resort = "default"
+  [[policies.members]]
+  uplink = "wanb"
+  metric = 1
+  weight = 1

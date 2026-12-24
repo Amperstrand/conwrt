@@ -515,6 +515,10 @@ def _build_parser() -> argparse.ArgumentParser:
                                 help="also print the scp+sysupgrade lines to paste")
     overlay_parser.set_defaults(func=overlay_mod.cmd_overlay)
 
+    # Backend-neutral multi-WAN integration (host-side and router-side).
+    from multiwan.cli import add_parser as add_multiwan_parser
+    add_multiwan_parser(subparsers)
+
     # Host-only module, stripped from the router ipk (scripts/build_ipk.sh):
     # the parser must still build where it is absent.
     try:
