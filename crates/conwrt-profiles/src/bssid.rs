@@ -159,28 +159,27 @@ impl Scan {
     /// Parse `iw dev <if> scan` output: one `BSS <address>(on <if>)` line
     /// per network, its `freq:` and `SSID:` lines indented under it.
     ///
+    /// The element dump under a network has lines that begin with `BSS `
+    /// as well (`BSS Average Access Delay`); only a line whose next
+    /// bytes are an address is a network.
+    ///
     /// # Errors
     ///
-    /// [`ScanError::NoBss`] when the text holds no `BSS` line at all,
-    /// [`ScanError::UnreadableBss`] for an address that is not one.
+    /// [`ScanError::NoBss`] when the text holds no `BSS` line that is a
+    /// network, [`ScanError::UnreadableBss`] for a header whose address
+    /// is not one.
     pub fn parse(text: &str) -> Result<Self, ScanError> {
         let mut bsses: Vec<ScanBss> = Vec::new();
         for line in text.lines() {
             let detail = line.trim_start();
-            if let Some(rest) = detail.strip_prefix("BSS ") {
+            if let Some(address) = detail.strip_prefix("BSS ").and_then(header_address) {
                 // `BSS 02:00:00:00:00:02(on phy0-ap0) -- associated`
-                let address = rest
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or_default()
-                    .split('(')
-                    .next()
-                    .unwrap_or_default();
                 let bssid = MacAddress::parse(address)
                     .map_err(|_| ScanError::UnreadableBss(detail.to_string()))?;
-                let on = rest
-                    .find("(on ")
-                    .and_then(|at| rest[at + 4..].split(')').next())
+                let on = detail[4 + address.len()..]
+                    .trim_start()
+                    .strip_prefix("(on ")
+                    .and_then(|on| on.split(')').next())
                     .map(str::to_string);
                 bsses.push(ScanBss {
                     bssid,
@@ -201,6 +200,20 @@ impl Scan {
         }
         Ok(Self { bsses })
     }
+}
+
+/// The address of a network header — the text after `BSS ` up to `(on …)`
+/// or a space — when the line is one. `iw` prints an address as pairs of
+/// hex digits, so that is what the first bytes of one look like; a line
+/// of the element dump (`BSS Average Access Delay`) does not.
+fn header_address(rest: &str) -> Option<&str> {
+    let address = rest.split(['(', ' ']).next().unwrap_or_default();
+    let bytes = address.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_hexdigit()
+        && bytes[1].is_ascii_hexdigit()
+        && matches!(bytes[2], b':' | b'-'))
+    .then_some(address)
 }
 
 /// What the scan file holds, for the verb at hand.
@@ -732,14 +745,41 @@ mod tests {
         assert_eq!(forms.bsses[1].on.as_deref(), Some("phy0-ap0"));
         assert_eq!(forms.bsses[2].bssid.to_string(), "02:00:00:00:00:3a");
         assert_eq!(forms.bsses[2].on, None);
-        // a `BSS` that is not an address is refused, not skipped
-        let unreadable = Scan::parse("BSS not-an-address(on phy0-ap0)\n\tSSID: x\n");
+        // a header whose address is cut short is refused, not skipped
+        let cut = Scan::parse("BSS 02:00:00:00:00\n\tSSID: x\n");
         assert_eq!(
-            unreadable,
-            Err(ScanError::UnreadableBss(
-                "BSS not-an-address(on phy0-ap0)".into()
-            ))
+            cut,
+            Err(ScanError::UnreadableBss("BSS 02:00:00:00:00".into()))
         );
+        // a `BSS` line that is no network leaves no network: refused too
+        let none = Scan::parse("BSS not-an-address(on phy0-ap0)\n\tSSID: x\n");
+        assert_eq!(none, Err(ScanError::NoBss));
+    }
+
+    #[test]
+    fn element_dump_lines_that_begin_with_bss_are_not_networks() {
+        // `iw`'s own binary carries these strings, three tabs in: under a
+        // network of the scan, its element dump prints `BSS Load` and
+        // `BSS Average Access Delay`. Taken for headers they would make
+        // every scan of such a segment unusable — or worse.
+        let scan = parsed(
+            "BSS 02:00:00:00:00:30\n\
+             \tfreq: 2437\n\
+             \tcapability: ESS (0x0411)\n\
+             \tInformation elements from Probe Response response [0411]:\n\
+             \tBSS Load:\n\
+             \t\t station count: 3\n\
+             \t\t channel utilisation: 20/255\n\
+             \t\t\tBSS Average Access Delay: 254 usec\n\
+             \t\t\tBSS Available Admission Capacity: 0 usec\n\
+             \tWMM:\t\t * param version 1\n\
+             \t\t\t * BE: CW 15-1023, AIFSN 3\n\
+             \tSSID: someone-else\n",
+        );
+        assert_eq!(scan.bsses.len(), 1, "{:?}", scan.bsses);
+        assert_eq!(scan.bsses[0].bssid, MacAddress::parse(OTHER).unwrap());
+        assert_eq!(scan.bsses[0].ssid.as_deref(), Some("someone-else"));
+        assert_eq!(scan.bsses[0].freq, Some(2437));
     }
 
     #[test]
