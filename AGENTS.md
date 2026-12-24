@@ -934,6 +934,10 @@ way; PRs #67/#81/#36 were later audited to clean it up).
   on id, state and body length —
   `gh api repos/Amperstrand/conwrt/pulls/<n>/reviews --jq '.[] | [.id, .state, .submitted_at, (.body | length)] | @tsv'`
   — and never retry on the CLI's text alone (#965).
+- `gh issue view` on this host (gh 2.45.0) fails the way `gh pr edit` does: exit 1
+  on a GraphQL query for Projects (classic), and nothing on stdout (#1362).
+  Read an issue with
+  `gh api repos/Amperstrand/conwrt/issues/<n> --jq '{title, state, body}'`.
 
 ### Pre-merge gate: EVERY automated-review finding gets an explicit response (2026-10-20)
 

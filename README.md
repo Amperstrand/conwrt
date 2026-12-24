@@ -109,6 +109,8 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e '.[dev]'
+# touching ansible/? its *-check targets need the playbooks too:
+python -m pip install -e '.[dev,ansible]'
 make ci
 ```
 
