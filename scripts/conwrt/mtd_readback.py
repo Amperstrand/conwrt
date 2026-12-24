@@ -21,6 +21,7 @@ shift between stock and OpenWrt is a documented wrong-partition trap
 """
 from __future__ import annotations
 
+import re
 from enum import Enum
 
 
@@ -69,10 +70,18 @@ def verify_script_lines(mtd_name: str, image_remote: str) -> list[str]:
     Emits ``RB_SHA=<sha>`` and ``RB_NONFF=<count>`` over exactly the
     span the image file occupies. ``image_remote`` is the on-device
     path of the written image (used for both size and expected sha).
+
+    The partition is matched by its WHOLE name. The AP3915i has
+    ``CFG1``, ``CFG2``, ``WINGCFG1`` and ``WINGCFG2``, and ``WINGCFG2``
+    is listed before ``CFG2``: a substring match for ``CFG2`` answered
+    ``WINGCFG2`` (#1426). An MTD is a character device, so the guard
+    takes one (a block device — ``mtdblock`` — too).
     """
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", mtd_name):
+        raise ValueError(f"not a partition name: {mtd_name!r}")
     return [
-        f'_mtd_dev=/dev/$(grep -m1 "{mtd_name}" /proc/mtd | cut -d: -f1)',
-        f'[ -n "$_mtd_dev" ] && [ -b "$_mtd_dev" ] || {{ echo "MTD-NAME-FAIL: {mtd_name}"; exit 1; }}',
+        f"_mtd_dev=/dev/$(grep -m1 '\"{mtd_name}\"' /proc/mtd | cut -d: -f1)",
+        f'{{ [ -c "$_mtd_dev" ] || [ -b "$_mtd_dev" ]; }} || {{ echo "MTD-NAME-FAIL: {mtd_name}"; exit 1; }}',
         f'_span=$(wc -c < "{image_remote}" | tr -d " ")',
         f'RB_SHA=$(head -c "$_span" "$_mtd_dev" | sha256sum | cut -d" " -f1)',
         f'RB_NONFF=$(head -c "$_span" "$_mtd_dev" | tr -d "\\377" | wc -c)',
