@@ -2337,3 +2337,166 @@ def test_roadmap_cites_a_test_that_exists():
         assert re.search(rf"(?m)^def {name}\(", read(pathlib.Path(__file__))), (
             f"the roadmap cites {name}, which is not defined in this suite"
         )
+
+# ---------------------------------------------------------------------------
+# The gate's evidence line: which mode ran, and which direction it did NOT
+# prove (conwrt#1232).
+#
+# The both-directions gate can pass on this bench while internet moved in only
+# ONE direction: the fallback is the cellular line, it is steerable and it
+# forwards, and its carrier drops the packets because the bundle is spent. The
+# gate is right to pass that — the selection and the packets did move — but a
+# PLAY RECAP saying "ok" then reads as "internet failed over both ways", which
+# is the substitution this whole lane exists to prevent. #1232 asked for the
+# run to state its mode; these tests pin that the statement is derived from a
+# MEASUREMENT of the fallback, not from the daemon's own `healthy=yes`.
+# ---------------------------------------------------------------------------
+
+
+def _verify_tasks() -> list[dict]:
+    """Every task in verify.yml, including those nested in block/always/rescue."""
+    import yaml
+
+    tasks: list[dict] = []
+
+    def walk(items):
+        for task in items or []:
+            if not isinstance(task, dict):
+                continue
+            tasks.append(task)
+            for key in ("block", "rescue", "always"):
+                if key in task:
+                    walk(task[key])
+
+    walk(yaml.safe_load(read(VERIFY)))
+    return tasks
+
+
+def _task_named(fragment: str) -> dict:
+    hits = [t for t in _verify_tasks() if fragment.lower() in str(t.get("name", "")).lower()]
+    assert len(hits) == 1, f"expected exactly one task named like {fragment!r}, got {len(hits)}"
+    return hits[0]
+
+
+def _task_index(fragment: str) -> int:
+    names = [str(t.get("name", "")).lower() for t in _verify_tasks()]
+    for i, name in enumerate(names):
+        if fragment.lower() in name:
+            return i
+    raise AssertionError(f"no task named like {fragment!r} in verify.yml")
+
+
+def test_the_gate_probes_the_fallback_while_it_is_selected():
+    """A fallback whose internet was never probed can only be described by the
+    daemon's `healthy=yes` — a claim about a leg, not a packet through it. The
+    probe must run inside the fault window (after the move, before the
+    restore), and it must not abort the block: a spent line is the expected
+    answer here, and the packet-counter proof still has to run after it."""
+    probe = _task_named("measure whether the fallback")
+    raw = str(probe.get("ansible.builtin.raw", "")) or str(probe.get("raw", ""))
+    assert "ping -c 3" in raw, "the fallback is never probed with real packets"
+    assert '-I "$dev"' in raw, "the probe must pin its source device"
+    assert probe.get("failed_when") is False, (
+        "the fallback probe must record a measurement, not abort the fault "
+        "sequence — a dead fallback is exactly the case this run must report"
+    )
+    assert _task_index("measure whether the fallback") < _task_index("restore the original leg"), (
+        "the fallback probe ran after the restore, so it measured the restored "
+        "leg and says nothing about the fallback"
+    )
+
+
+def test_the_fallback_probe_uses_the_legs_l3_device_not_its_name():
+    """`wwan` is an interface name; `phy0-sta0`/`wwand0` is a device. `ping -I`
+    needs the device, and asking netifd for it is the only honest resolution."""
+    raw = str(_task_named("measure whether the fallback").get("ansible.builtin.raw", ""))
+    assert "ubus call network.interface.$other status" in raw
+    assert "jsonfilter -e '@.l3_device'" in raw.replace('"', "'")
+    assert '-I "$dev"' in raw, (
+        "the probe must ping out of the resolved device; `-I $other` names an "
+        "interface, and ping would accept it while measuring nothing"
+    )
+    assert not re.search(r"-I \{\{", raw), "the probe's source must not be a play variable"
+
+
+def test_the_evidence_mode_is_derived_from_the_probe_not_from_the_health_claim():
+    """Two legs reporting `healthy=yes` is not internet having moved to the
+    fallback. The mode is `full` only when the fallback answered a packet."""
+    import yaml
+
+    facts = {}
+    for task in _verify_tasks():
+        block = task.get("ansible.builtin.set_fact") or task.get("set_fact")
+        if isinstance(block, dict):
+            facts.update({k: str(v) for k, v in block.items()})
+    assert "fo_mode" in facts, "the gate derives no mode, so a report cannot say which one ran"
+    expr = facts["fo_mode"]
+    assert "fallback-internet=yes" in expr, (
+        "the mode is not derived from the fallback probe, so a green run can "
+        "mean 'the selection moved' while a reader hears 'internet moved'"
+    )
+    assert "fo_counts" not in expr and "healthy=yes" not in expr, (
+        "the mode is derived from the daemon's own health claim instead of a "
+        "measured probe"
+    )
+
+
+def test_the_evidence_line_says_which_direction_was_not_proven():
+    facts = {}
+    for task in _verify_tasks():
+        block = task.get("ansible.builtin.set_fact") or task.get("set_fact")
+        if isinstance(block, dict):
+            facts.update({k: str(v) for k, v in block.items()})
+    evidence = facts.get("fo_evidence", "")
+    assert "failover-evidence: mode=" in evidence, (
+        "no machine-readable evidence line; a run report has to guess the mode"
+    )
+    assert "internet-moved-both-ways=" in evidence
+    assert re.search(r"fo_mode == 'full'", evidence), (
+        "the both-ways field is not tied to the measured mode"
+    )
+    assert re.search(r"else 'no'", evidence), (
+        "a degraded run must say 'no', not 'unknown' or nothing"
+    )
+    assert "not proven" in read(VERIFY).lower(), (
+        "the debug output never names the direction that was not proven"
+    )
+
+
+def test_the_gate_refuses_to_fault_a_unit_where_no_leg_carries_internet():
+    """Faulting the only internet-carrying leg on a unit with no other live
+    line moves a selection between two dead ends and then cannot prove the
+    restore direction either. Refuse before the ifdown, with a reason."""
+    refusal = _task_named("no leg carries internet")
+    that = refusal.get("ansible.builtin.assert", {}).get("that") or refusal.get("assert", {}).get("that")
+    that_text = " ".join(that) if isinstance(that, list) else str(that)
+    assert re.search(r"net=\[1-9\]", that_text), (
+        "the refusal does not read the internet-capable count"
+    )
+    fail_msg = str(
+        (refusal.get("ansible.builtin.assert") or refusal.get("assert") or {}).get("fail_msg", "")
+    )
+    assert "no leg" in fail_msg.lower() or "no internet" in fail_msg.lower()
+    assert _task_index("no leg carries internet") < _task_index("take the trusted leg out of service"), (
+        "the refusal runs after the fault, so the unit was already disturbed"
+    )
+
+
+def test_the_evidence_line_is_one_line_a_report_can_quote():
+    body = read(VERIFY)
+    assert re.search(r"(?m)^\s*fo_evidence: >-", body), (
+        "the evidence fact must be a folded scalar; a literal block emits "
+        "newlines and a report quoting it mangles the fields"
+    )
+
+def test_the_doc_names_the_mode_the_gate_prints():
+    """The line is only usable if the doc says what its words mean. A mode name
+    that appears in the task and nowhere else gets re-interpreted by every
+    reader — 'degraded' here means the internet half was NOT closed."""
+    for path in (REPO / "docs/nr7101/FAILOVER-PBR.md", README):
+        body = read(path)
+        assert "failover-evidence: mode=" in body, f"{path.name} never shows the evidence line"
+        assert "internet-moved-both-ways=no" in body, (
+            f"{path.name} does not say what a degraded run prints"
+        )
+        assert "degraded" in body

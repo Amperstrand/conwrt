@@ -91,6 +91,23 @@
       One steerable leg proves nothing about failover. `reach=no` on a p2p leg
       is expected and is not the reason this fails; `egress=other` is.
 
+- name: Refuse to fault a unit where no leg carries internet at all
+  # conwrt#1232. Faulting the only internet-carrying leg on a unit whose other
+  # line has no internet moves a selection between two dead ends: the A->B
+  # direction can still be counted, but the restore direction can never be
+  # proven, so the run would end red for a reason that is not a defect. Refuse
+  # before the ifdown and name what was measured.
+  ansible.builtin.assert:
+    that:
+      - fo_counts.stdout is search('(?m)^net=[1-9][0-9]*\r?$')
+    fail_msg: |
+      No leg carries internet: `net=` counts `healthy=yes` on the daemon's own
+      probe, and it is 0. Faulting here would move LAN traffic to a line that
+      cannot answer, then fail the restore direction because there is no
+      internet to restore. Measured:
+      {{ fo_before.stdout }}
+      {{ fo_counts.stdout }}
+
 - name: Refuse to spend a metered line without the explicit N3 decision
   ansible.builtin.assert:
     that:
@@ -186,6 +203,27 @@
     register: fo_level
     changed_when: false
     failed_when: fo_level.rc != 0
+
+  - name: Measure whether the fallback leg carries internet while it is selected
+    # conwrt#1232. The selection is a claim; `ping -I <the fallback's own
+    # l3_device>` is the measurement. This task does NOT assert: on this unit
+    # the fallback is the spent cellular line — steerable, forwarding, dropped
+    # at the carrier — and the packet-counter proof below still has to run. Its
+    # job is to leave a measured yes/no behind so the evidence line can say
+    # which mode this run closed instead of letting a green PLAY RECAP imply
+    # that internet moved both ways.
+    ansible.builtin.raw: |
+      other="$(echo '{{ fo_legs.stdout | replace('\r', '') }}' | sed -n 's/^other=//p')"
+      dev="$(ubus call network.interface.$other status 2>/dev/null | jsonfilter -e '@.l3_device')"
+      [ -n "$dev" ] || { echo "fallback-internet=no other=$other reason=no-l3-device"; exit 0; }
+      if ping -c 3 -W 2 -I "$dev" {{ nr7101_failover_probe_target }} >/dev/null 2>&1; then
+        echo "fallback-internet=yes other=$other dev=$dev"
+      else
+        echo "fallback-internet=no other=$other dev=$dev"
+      fi
+    register: fo_fallback_internet
+    changed_when: false
+    failed_when: false
 
   - name: Assert the live policy and the marked route use the fallback device
     # The selection is uci. This is the ruleset plus the route a marked packet
@@ -363,6 +401,50 @@
     register: fo_internet
     changed_when: false
     failed_when: fo_internet.rc != 0
+
+  - name: Derive the mode this run proved from the measured fallback probe
+    # conwrt#1232. `full` means internet was MEASURED on both sides: the
+    # fallback answered a packet while it was selected, and the trusted leg
+    # answered again after the restore. Everything else is `degraded`, whatever
+    # the daemon's per-leg health said — the mode must not be a restatement of
+    # a claim that uci moved.
+    ansible.builtin.set_fact:
+      fo_fallback_internet_line: "{{ fo_fallback_internet.stdout | default('') | trim }}"
+      fo_mode: >-
+        {{ 'full' if ('fallback-internet=yes' in (fo_fallback_internet.stdout | default('')))
+                    and ('internet-restored-via=' in (fo_internet.stdout | default('')))
+           else 'degraded' }}
+
+  - name: Assemble the evidence line
+    ansible.builtin.set_fact:
+      fo_evidence: >-
+        failover-evidence: mode={{ fo_mode }}
+        internet-moved-both-ways={{ 'yes' if fo_mode == 'full' else 'no' }}
+        trusted={{ fo_legs.stdout | replace('\r', '') | regex_search('(?m)^selected=(\S+)', '\1') | first }}
+        fallback={{ fo_legs.stdout | replace('\r', '') | regex_search('(?m)^other=(\S+)', '\1') | first }}
+        fallback-probe={{ fo_fallback_internet_line | replace(' ', '_') }}
+        restore={{ fo_back.stdout | replace('\r', '') | trim | replace(' ', '_') }}
+        internet={{ fo_internet.stdout | replace('\r', '') | trim | replace(' ', '_') }}
+
+  - name: Require the evidence to say which mode ran and which direction it closed
+    ansible.builtin.assert:
+      that:
+        - fo_evidence is search('(?m)^\s*failover-evidence: mode=(full|degraded) ')
+        - fo_evidence is search('internet-moved-both-ways=(yes|no)\r?$')
+        - fo_mode == 'full' or fo_evidence is search('internet-moved-both-ways=no')
+      fail_msg: "the evidence line does not state a mode and a both-ways verdict: {{ fo_evidence | trim }}"
+
+  - name: State the mode this run proved, and what it did not prove
+    ansible.builtin.debug:
+      msg:
+        - "{{ fo_evidence | trim }}"
+        - >-
+          {{ 'both directions closed: the fallback answered a packet while it
+          was selected, and the restored leg answers again'
+          if fo_mode == 'full' else
+          'NOT proven: internet did NOT move to the fallback in this run. The
+          selection, the live policy and the fallback forward counter moved,
+          and that is all this run measured: ' ~ fo_fallback_internet_line }}
 
   - name: Record the two-direction evidence
     ansible.builtin.debug:

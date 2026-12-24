@@ -235,8 +235,21 @@ nothing about failover.
 
 **Structural limit on this unit:** because the cellular leg is p2p, its `reach`
 is undefined and the gate's internet half can only be closed in one direction
-until the paid line has a data plan again. The gate reports internet separately
-rather than averaging the two legs into a green.
+until the paid line has a data plan again. Since conwrt#1232 the gate stops
+guessing which half it closed: while the fallback is selected it pings through
+that leg's **own l3_device**, and that measured answer — not the daemon's
+`healthy=yes` — decides the mode. `mode=full` means internet answered on the
+fallback *and* again on the restored leg; `mode=degraded` means the selection,
+the live policy and the forward counter moved and nothing more, and the run says
+`internet-moved-both-ways=no`. Both end in one line a report can quote:
+
+```
+failover-evidence: mode=degraded internet-moved-both-ways=no trusted=<leg> fallback=<leg> fallback-probe=...
+```
+
+A unit where `net=0` — no leg carries internet at all — is refused before the
+`ifdown`: faulting there moves a selection between two dead ends and cannot
+prove the restore direction either.
 
 ## Never `wifi`
 
