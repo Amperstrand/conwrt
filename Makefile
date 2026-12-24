@@ -547,7 +547,7 @@ bootstrap: ## NR7101: from scratch, ONE command — prove toolchain + unit (read
 	@test -n "$(HOST)" || { echo "Usage: make bootstrap HOST=<unit-ip>"; echo "Refusing to guess a default: a default address is a default unit."; exit 1; }
 	@echo "== 1/6 toolchain"
 	@command -v python3 >/dev/null || { echo "FAIL: python3 missing"; exit 1; }
-	@command -v ansible-playbook >/dev/null || { echo "FAIL: ansible-playbook missing (pip install ansible-core)"; exit 1; }
+	@command -v ansible-playbook >/dev/null || { echo "FAIL: ansible-playbook missing (pip install -e '.[dev,ansible]' inside the checkout)"; exit 1; }
 	@command -v ssh >/dev/null || { echo "FAIL: ssh missing"; exit 1; }
 	@command -v curl >/dev/null || { echo "OK: python3, ansible-playbook, ssh, curl"; }
 	@echo "== 2/6 playbooks parse"
