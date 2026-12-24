@@ -559,9 +559,10 @@ impl fmt::Display for RollbackLimits {
         } else {
             write!(
                 f,
-                "deadman NOT armed (the plan does not restart `network`): uci \
-                 commits ({configs}) stay committed whatever happens after the \
-                 script — undo by changing the profile and re-applying"
+                "deadman NOT armed (the plan restarts neither `network` nor \
+                 `wifi`): uci commits ({configs}) stay committed whatever \
+                 happens after the script — undo by changing the profile and \
+                 re-applying"
             )?;
         }
         if self.not_reverted.is_empty() {
@@ -602,6 +603,33 @@ impl Plan {
                 command.contains("/etc/init.d/network restart")
                     || command.contains("/etc/init.d/network reload")
             }
+            _ => false,
+        })
+    }
+
+    /// Does this plan restart wireless (the channel-severing class for a
+    /// node managed over one of its own radios)?
+    ///
+    /// `wifi`, `wifi reload`, `wifi up` and `wifi down` all restart radios
+    /// — on OpenWrt 25.12 `wifi reload <radio>` ignores its argument and
+    /// reloads every radio anyway, and `wifi up <radio>` is the scoped form
+    /// that still restarts the named radio (`docs/REPEATER-BACKHAUL.md`).
+    /// A repeater managed over its own backhaul loses its management path
+    /// to any of them exactly like a wired unit loses its path to
+    /// `/etc/init.d/network restart` (#1356, #1113's incident class).
+    ///
+    /// One definition, same shape as [`Plan::restarts_network`]: `wifi` as
+    /// a **command word** — the first word of the command or of any
+    /// subcommand behind a separator (`;`, `&&`, `||`, `|`, newline), so
+    /// the verb is what runs. Prose that merely mentions wifi (`echo wifi
+    /// reload`, `iwinfo …`) is not the verb.
+    #[must_use]
+    pub fn restarts_wireless(&self) -> bool {
+        self.ops.iter().any(|op| match op {
+            PlanOp::Shell { command } => command
+                .split([';', '|', '\n', '&'])
+                .filter_map(|sub| sub.split_whitespace().next())
+                .any(|first| first == "wifi"),
             _ => false,
         })
     }

@@ -14,6 +14,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use common::{FIXTURE_PASSWORD, Fixture, ScriptedReply};
+use conwrt_core::plan::deadman_cancel_cmd;
 use conwrt_core::ssh::{MemoryTrustStore, TrustMode};
 use conwrt_core::{DeviceState, plan::Plan};
 use conwrt_local_std::execute::render_apply_script;
@@ -153,6 +154,17 @@ fn reconnect_to(fixture: &Fixture) -> impl FnMut() -> Fresh + Clone {
     }
 }
 
+/// An armed apply leaves `armed` on the device, and a unit confirms the
+/// cancel with exit 0. This profile commits `wireless` and reloads wifi, so
+/// its plans arm the deadman — the wireless class (#1356): a node managed
+/// over one of its own radios loses its channel to `wifi` no less than to a
+/// network restart. Without this reply the fixture answers the cancel with
+/// its fall-through, the cancel stays unconfirmed, and a verified apply is
+/// (rightly) not a success.
+fn unit_confirms_the_cancel(fixture: &Fixture) {
+    fixture.set_exec_response(&deadman_cancel_cmd(), 0, "deadman-cancelled\n");
+}
+
 /// An OpenWrt unit of the modeled board.
 fn openwrt_unit(fixture: &Fixture) {
     fixture.put_file(
@@ -200,6 +212,13 @@ async fn apply_converges_and_reads_the_device_again() {
         script.contains(PSK),
         "the instantiated script carries the value"
     );
+    // #1356: a wireless commit and a `wifi reload` arm the deadman, with the
+    // pre-apply wireless config snapshotted in the script
+    assert!(plan.restarts_wireless() && !plan.restarts_network());
+    assert!(plan.arms_deadman());
+    assert!(script.contains("# --- deadman"), "{script}");
+    assert!(script.contains("/snapshots/wireless.uci"), "{script}");
+    unit_confirms_the_cancel(&fixture);
 
     let mut ordered = vec![
         (collector_script(), 0, before()),
@@ -244,6 +263,9 @@ async fn apply_converges_and_reads_the_device_again() {
     );
     let applied = result.applied.as_ref().expect("something was applied");
     assert!(applied.applied && applied.fully_verified());
+    // armed for the wireless class, and cancelled once the checks passed:
+    // the path returned, so arming cost one request
+    assert!(applied.deadman_armed && applied.deadman_cancelled);
     assert!(result.rechecked_on_fresh_session);
     // nothing the runner returns can carry the value
     assert!(!format!("{result:?}").contains(PSK));
@@ -270,15 +292,26 @@ async fn apply_converges_and_reads_the_device_again() {
         .iter()
         .rposition(|entry| plan.verification.iter().any(|c| &c.command == entry))
         .expect("checks ran");
+    let cancel_at = journal
+        .iter()
+        .position(|entry| entry == &deadman_cancel_cmd())
+        .expect("the deadman was cancelled");
     let second_collector = journal
         .iter()
         .rposition(|entry| entry.starts_with(COLLECTOR_HEAD))
         .expect("read again");
-    // fingerprint, collect, apply, each check in plan order, fingerprint, collect
+    // fingerprint, collect, apply, each check in plan order, the deadman
+    // cancel, fingerprint, collect
     let checks = plan.verification.len();
     assert_eq!(
-        (apply_at, first_check, last_check, second_collector),
-        (4, 5, 4 + checks, 8 + checks),
+        (
+            apply_at,
+            first_check,
+            last_check,
+            cancel_at,
+            second_collector
+        ),
+        (4, 5, 4 + checks, 5 + checks, 9 + checks),
         "{journal:?}"
     );
     assert_eq!(count_starting(&journal, COLLECTOR_HEAD), 2);
@@ -509,6 +542,7 @@ async fn a_write_that_did_not_land_is_not_a_success() {
     openwrt_unit(&fixture);
     let store = MapStore(BTreeMap::from([(PSK_REF.to_string(), PSK.to_string())]));
     let plan = plan_for(&before(), &store);
+    unit_confirms_the_cancel(&fixture);
     let script = render_apply_script(&plan);
     let mut replies = vec![
         (collector_script(), 0, before()),

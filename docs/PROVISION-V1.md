@@ -68,7 +68,9 @@ The device side is `conwrt-provision-agent` (apps/conwrt-provision-agent)
 
 The payload's script is the SAME guarded lifecycle the SSH executor
 runs (`conwrt profile apply --execute`): staged-uci revert before the
-first mutation, and — when the plan restarts networking AND commits a
+first mutation, and — when the plan restarts networking **or wireless**
+(`wifi` in any form reloads radios; on a node managed over one of its
+own radios that severs the channel, #1356) AND commits a
 uci config (`Plan::arms_deadman`, the one predicate the renderer, the
 SSH executor, this builder and the rollback report all ask) — the deadman
 (snapshot + detached revert script + cancel window,
@@ -278,7 +280,7 @@ not an agent-time one.
 
 The agent is one more client of the same convergent machinery: apply is
 idempotent, `conwrt profile check` is the oracle, and a plan that
-restarts networking arms the same deadman as a direct apply
+restarts networking or wireless arms the same deadman as a direct apply
 (`CONWRT_DEADMAN_WINDOW`) — by the same rule: only with a committed
 config to restore. Agent state is plain JSON; the envelope
 store is a directory of files. Nothing about the delivery layer

@@ -3712,6 +3712,9 @@ fn service_stop_and_disable_render_init_script_verbs() {
 
 #[test]
 fn rollback_limits_commit_only_plan_is_not_covered() {
+    // The deadman arms only for the path-severing restart classes: a
+    // plan that commits and never restarts network or wifi leaves its
+    // commits committed whatever happens after the script.
     let plan = ops_plan(vec![
         PlanOp::EnsurePackage {
             name: "ip-bridge".into(),
@@ -3728,13 +3731,8 @@ fn rollback_limits_commit_only_plan_is_not_covered() {
             name: "odhcpd".into(),
             action: ServiceAction::Disable,
         },
-        PlanOp::Shell {
-            command: "wifi reload".into(),
-        },
     ]);
     let limits = plan.rollback_limits();
-    // The deadman arms only for the network-restart class: a commit-only
-    // plan leaves its commits committed whatever happens after the script.
     assert!(!limits.deadman_armed);
     assert_eq!(limits.committed_configs, vec!["wireless".to_string()]);
     assert_eq!(
@@ -3747,17 +3745,55 @@ fn rollback_limits_commit_only_plan_is_not_covered() {
                 name: "odhcpd".into(),
                 action: ServiceAction::Disable
             },
-            NotReverted::Shell {
-                command: "wifi reload".into()
-            },
         ]
     );
     let said = limits.to_string();
     assert!(said.starts_with("deadman NOT armed"));
     assert!(said.contains("uci commits (wireless) stay committed"));
-    assert!(said.contains(
-        "never reverted: package install ip-bridge, service odhcpd disable, shell `wifi reload`"
-    ));
+    assert!(said.contains("never reverted: package install ip-bridge, service odhcpd disable"));
+}
+
+#[test]
+fn rollback_limits_wireless_commit_with_wifi_reload_arms_the_deadman() {
+    // #1356: a wireless-only change on a node managed over one of its own
+    // radios cuts the management path exactly like a network restart cuts
+    // a wired one. `wifi` in any of its forms restarts radios, so a plan
+    // that commits wireless and reloads wifi arms — PROFILE-V1's old
+    // "`wireless`-only plans do not touch the management path at all" was
+    // the sentence this replaces. The incident class is #1113: after a
+    // wireless reload the interface stayed UP/NO-CARRIER with no
+    // association attempt, and nothing on the device reverted.
+    let plan = ops_plan(vec![
+        PlanOp::SetUciOptions {
+            config: "wireless".into(),
+            section: "radio0".into(),
+            options: vec![("channel".into(), UciValue::Literal("11".into()))],
+        },
+        PlanOp::CommitUci {
+            config: "wireless".into(),
+        },
+        PlanOp::Shell {
+            // the planners' real emission shape, redirections and all
+            command: "wifi reload >/dev/null 2>&1 || true".into(),
+        },
+    ]);
+    let limits = plan.rollback_limits();
+    assert!(limits.deadman_armed);
+    assert_eq!(limits.committed_configs, vec!["wireless".to_string()]);
+    // the shell action is still never reverted by anything — the deadman
+    // reverts the uci snapshot, not the command that restarted the radios
+    assert_eq!(
+        limits.not_reverted,
+        vec![NotReverted::Shell {
+            command: "wifi reload >/dev/null 2>&1 || true".into()
+        }]
+    );
+    let said = limits.to_string();
+    assert!(said.starts_with("deadman armed"));
+    assert!(said.contains("the device reverts its pre-apply uci (wireless)"));
+    // and the rendered script carries the arm block
+    let script = render_apply_script_windowed(&plan, 300);
+    assert!(script.contains("DM_ROOT="), "{script}");
 }
 
 #[test]
@@ -3807,6 +3843,67 @@ fn rollback_limits_network_restart_arms_the_deadman() {
         }])
         .restarts_network()
     );
+}
+
+#[test]
+fn restarts_wireless_matches_every_wifi_verb_form() {
+    // #1356: `wifi`, `wifi reload`, `wifi up <radio>` and `wifi down`
+    // all restart radios — the bare verb as a command word covers each
+    // (it is the first word of all four). On 25.12 `wifi reload <radio>`
+    // ignores its argument; `wifi up <radio>` is the scoped form that
+    // still restarts the named radio.
+    for command in [
+        "wifi",
+        "wifi reload",
+        "wifi up radio0",
+        "wifi down",
+        // the planners' real emission shape, redirections and all
+        "wifi reload >/dev/null 2>&1 || true",
+        // mid-compound, after the commits (newline and && separators)
+        "uci commit wireless\nwifi reload",
+        "uci commit wireless && wifi reload",
+    ] {
+        let plan = ops_plan(vec![PlanOp::Shell {
+            command: command.into(),
+        }]);
+        assert!(plan.restarts_wireless(), "{command:?}");
+    }
+
+    // not the wireless class: prose that mentions wifi without running it,
+    // and the wired network restart
+    for command in [
+        "iwinfo phy0-sta0 scan",
+        "echo wifi reload planned",
+        "/etc/init.d/network restart",
+        "ubus call network reload",
+    ] {
+        let plan = ops_plan(vec![PlanOp::Shell {
+            command: command.into(),
+        }]);
+        assert!(!plan.restarts_wireless(), "{command:?}");
+    }
+
+    // and nothing else looks like wireless
+    assert!(
+        !ops_plan(vec![PlanOp::Service {
+            name: "network".into(),
+            action: ServiceAction::Restart,
+        }])
+        .restarts_wireless()
+    );
+}
+
+#[test]
+fn a_wireless_reload_with_nothing_committed_arms_no_deadman() {
+    // Same discipline as the network class: a wifi reload that commits
+    // nothing has nothing to snapshot or restore — no arm, no cancel to
+    // wait for, no re-apply loop for the provisioning agent.
+    let bare = ops_plan(vec![PlanOp::Shell {
+        command: "wifi reload".into(),
+    }]);
+    assert!(bare.restarts_wireless());
+    assert!(!bare.arms_deadman());
+    assert!(!bare.rollback_limits().deadman_armed);
 }
 
 #[test]
@@ -3993,7 +4090,7 @@ fn rollback_limits_dedupe_configs_and_list_enable_start() {
     assert!(empty.not_reverted.is_empty());
     assert_eq!(
         empty.to_string(),
-        "deadman NOT armed (the plan does not restart `network`): uci commits (none) \
+        "deadman NOT armed (the plan restarts neither `network` nor `wifi`): uci commits (none) \
          stay committed whatever happens after the script — undo by changing the \
          profile and re-applying; nothing else is changed"
     );
