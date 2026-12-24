@@ -121,18 +121,45 @@ conwrt provision envelope … \
   agent exports its own transport's base URL, so artifacts come from
   the SAME server that delivered the envelope (uclient-fetch → wget →
   curl fallback chain, matching what OpenWrt images carry).
-- Names are `[A-Za-z0-9._-]`, dests are absolute quote-free paths,
-  modes are octal: anything else is REFUSED at build time rather than
-  quoted into a device-side script (no shell-injection surface).
-- The steps splice in BEFORE the plan's service block — the service
-  ops reference the very files the artifacts place (found live on the
-  VM e2e: a service enable for a not-yet-installed init dies under
-  `set -e`).
-- BusyBox reality (found live): OpenWrt has no `install` applet — the
-  verified file moves with `mv` + `chmod`. A directory a backend
-  expects (e.g. `/etc/tollgate`) is created by placing a marker
-  artifact inside it (the `mkdir -p` in the steps); the ipk's
-  installer would have made it, the artifact channel must too.
+- Names are `[A-Za-z0-9._-]` and never `.` or `..`, dests are absolute
+  quote-free paths, modes are octal: anything else is REFUSED at build
+  time rather than quoted into a device-side script (no
+  shell-injection surface).
+- The builder reads every artifact back from the store BEFORE it seals:
+  a digest the store does not hold — or holds with other bytes — is
+  refused at build time. An envelope for a missing artifact would
+  otherwise reach the device and die at the fetch, on every cycle,
+  because the epoch never completes.
+- The steps run FIRST in the apply script: right after `set -e`, before
+  the staged-uci revert, the deadman arm and the plan's first step —
+  the plan's service ops reference the very files the artifacts place
+  (found live on the VM e2e: a service enable for a not-yet-installed
+  init dies under `set -e`). A fetch that fails there has touched
+  nothing outside `/tmp` and armed nothing.
+- The file is placed by RENAME: the verified bytes are copied and
+  mode-set as `<target>.new`, then moved over `<target>`. A service
+  running the old file keeps running it, and no reader ever sees half a
+  file. Nothing is written outside `/tmp` until the digest has checked
+  out. Every command the steps run is in OpenWrt's DEFAULT BusyBox
+  (`mkdir`, `sha256sum`, `cp`, `chmod`, `mv`, `rm`) — `install` is not:
+  the applet is `n` in OpenWrt's own busybox config, on 24.10, 25.12
+  and main. `crates/conwrt-provision/src/artifact.rs` pins that by test.
+- A directory a backend expects (e.g. `/etc/tollgate`) is created by
+  placing a marker artifact inside it: the steps run `mkdir -p` on the
+  dest once the digest has checked out. The ipk's installer would have
+  made it, the artifact channel must too (found live on the VM e2e).
+- Run on a real OpenWrt userspace, not yet on a physical unit: the QEMU
+  e2e (`tests/integration/test_provision_vm.py`) carries a backend and
+  its init through these steps on OpenWrt 25.12.5 — BusyBox 1.37.0,
+  `uclient-fetch` (which is what `wget` is there), `/tmp` on tmpfs and
+  the target on the root filesystem — and the agent's own log reads
+  `/tmp/conwrt-provision.<name>: OK`, then `applied epoch 1`. The steps
+  also ran by hand under BusyBox 1.36.1 with nothing but BusyBox applets
+  on the PATH. Still owed: a physical unit, and a squashfs image (the
+  e2e image is plain ext4, so no overlay filesystem has seen the rename).
+- What a revert does NOT undo: the deadman restores uci config, not
+  artifacts. A rolled-back epoch leaves a placed file in place; to go
+  back to the previous build, place it as the next epoch's artifact.
 
 This is the PRTA integration surface (docs/PROVISION-PRTA.md): a
 TollGate backend build becomes an artifact, the DUT's desired state

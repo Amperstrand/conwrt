@@ -318,22 +318,36 @@ pub(super) fn committed_configs(plan: &Plan) -> Vec<String> {
 /// SAME number (one window, both sides).
 #[must_use]
 pub fn render_apply_script_windowed(plan: &Plan, window_secs: u64) -> String {
+    render_apply_script_windowed_with(plan, window_secs, "")
+}
+
+/// [`render_apply_script_windowed`], with `first` run right after
+/// `set -e`: AHEAD of the staged-uci revert and the deadman arm, and of
+/// the plan's first step (#1382).
+///
+/// For a step that must leave no mark when it fails — an envelope's
+/// artifact fetch. A failure here has reverted nothing, armed nothing
+/// and mutated nothing. The same failure after the arm would leave a
+/// deadman the agent never cancels (it cancels only a verified success),
+/// so the device would revert at a window expiry that changed nothing.
+/// Empty `first` is the plain script.
+#[must_use]
+pub fn render_apply_script_windowed_with(plan: &Plan, window_secs: u64, first: &str) -> String {
     let mut script = render_shell(plan);
     let configs = committed_configs(plan);
-    if configs.is_empty() {
-        return script;
+    let mut preamble = String::new();
+    if !configs.is_empty() {
+        preamble.push_str("# revert staged uci baselines before mutating (executor, #427)\n");
+        for config in &configs {
+            preamble.push_str(&format!("uci -q revert {config} 2>/dev/null || true\n"));
+        }
+        if plan.arms_deadman() {
+            preamble.push_str(&render_deadman_arm(&configs, window_secs));
+        }
     }
-    let armed = plan.arms_deadman();
-    let mut preamble =
-        String::from("# revert staged uci baselines before mutating (executor, #427)\n");
-    for config in &configs {
-        preamble.push_str(&format!("uci -q revert {config} 2>/dev/null || true\n"));
-    }
-    if armed {
-        preamble.push_str(&render_deadman_arm(&configs, window_secs));
-    }
-    if let Some(at) = script.find("set -e\n").map(|i| i + "set -e\n".len()) {
-        script.insert_str(at, &preamble);
-    }
+    // both go after `set -e`, `first` in front; a script without that
+    // line gets both at the top
+    let at = script.find("set -e\n").map_or(0, |i| i + "set -e\n".len());
+    script.insert_str(at, &format!("{first}{preamble}"));
     script
 }

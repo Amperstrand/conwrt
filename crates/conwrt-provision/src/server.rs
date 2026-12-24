@@ -263,7 +263,9 @@ fn body_needed(raw: &[u8]) -> Option<usize> {
 }
 
 /// `envelope` or `ack` from `/device/<mac12>/<route>`; `artifact` from
-/// `/artifact/<sha256>` (where the LAST segment is the digest itself).
+/// `/artifact/<sha256>` (everything after the prefix is the digest —
+/// one segment, and nothing may follow it: [`is_sha256`] gates the whole
+/// remainder).
 fn route_of(path: &str) -> &str {
     if path.starts_with("/artifact/") {
         return "artifact";
