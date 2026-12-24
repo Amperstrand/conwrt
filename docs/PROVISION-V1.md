@@ -148,11 +148,15 @@ conwrt provision envelope … \
   placing a marker artifact inside it: the steps run `mkdir -p` on the
   dest once the digest has checked out. The ipk's installer would have
   made it, the artifact channel must too (found live on the VM e2e).
-- NOT yet run on a real unit: the steps are proven on the build host —
-  end to end through the agent, and under BusyBox 1.36.1 with nothing
-  but BusyBox applets on the PATH (the version OpenWrt 24.10 ships).
-  `uclient-fetch`, the overlay filesystem and 25.12's BusyBox 1.37 are
-  owed that run.
+- Run on a real OpenWrt userspace, not yet on a physical unit: the QEMU
+  e2e (`tests/integration/test_provision_vm.py`) carries a backend and
+  its init through these steps on OpenWrt 25.12.5 — BusyBox 1.37.0,
+  `uclient-fetch` (which is what `wget` is there), `/tmp` on tmpfs and
+  the target on the root filesystem — and the agent's own log reads
+  `/tmp/conwrt-provision.<name>: OK`, then `applied epoch 1`. The steps
+  also ran by hand under BusyBox 1.36.1 with nothing but BusyBox applets
+  on the PATH. Still owed: a physical unit, and a squashfs image (the
+  e2e image is plain ext4, so no overlay filesystem has seen the rename).
 - What a revert does NOT undo: the deadman restores uci config, not
   artifacts. A rolled-back epoch leaves a placed file in place; to go
   back to the previous build, place it as the next epoch's artifact.

@@ -797,7 +797,10 @@ fn an_artifact_the_store_lacks_fails_before_the_plan_touches_anything() {
 /// rename — the syscall BusyBox `mv` makes within one directory. The
 /// host's `mv` stands in for the applet here; the applet's own run
 /// (BusyBox 1.36.1 with a BusyBox-only PATH) was a hand-run, not this
-/// test, and a real unit is still owed.
+/// test. The steps' run on a real OpenWrt userspace (25.12.5, BusyBox
+/// 1.37.0, `uclient-fetch`) is the VM e2e,
+/// `tests/integration/test_provision_vm.py`; a physical unit is still
+/// owed.
 ///
 /// The old program MUST be a real executable. A first draft ran a shell
 /// script here and passed with the rename removed: an interpreter only
@@ -832,21 +835,32 @@ fn an_artifact_replaces_a_running_binary_whole() {
     let dest = device.join("usr-bin");
     let artifact = host_artifact("running", &digest, &dest);
 
-    // the OLD backend: a copy of the host's `sleep`, a mapped
-    // executable, running while it is replaced (it ends by itself, so a
-    // failed run leaks nothing)
+    // the OLD backend: a copy of the host's `sh`, a mapped executable,
+    // running while it is replaced. It waits on its own stdin: the test
+    // closes that pipe at the end, and so does a failed run, when the
+    // handle drops.
+    //
+    // Not `sleep`, which this copied first: on newer distributions it is
+    // a symlink into the coreutils multi-call binary, which goes by the
+    // name it was started under — the copy answered `coreutils: unknown
+    // program '<artifact>'` and exited, and only the control below saw
+    // it (the CI runners' ubuntu-26.04 image; 24.04, where it was
+    // written, still has the program of its own). `sh` is one everywhere
+    // the tests run.
     fs::create_dir_all(&dest).unwrap();
-    let sleep = Command::new("sh")
-        .args(["-c", "command -v sleep"])
+    let sh = Command::new("sh")
+        .args(["-c", "command -v sh"])
         .output()
-        .expect("find sleep");
-    let sleep = String::from_utf8_lossy(&sleep.stdout).trim().to_string();
-    assert!(!sleep.is_empty(), "this test copies the host's `sleep`");
+        .expect("find sh");
+    let sh = String::from_utf8_lossy(&sh.stdout).trim().to_string();
+    assert!(!sh.is_empty(), "this test copies the host's `sh`");
     let target = dest.join(artifact.name());
-    fs::copy(&sleep, &target).expect("copy sleep to the target");
+    fs::copy(&sh, &target).expect("copy sh to the target");
     fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+    use std::process::Stdio;
     let mut old = Command::new(&target)
-        .arg("60")
+        .args(["-c", "read x"])
+        .stdin(Stdio::piped())
         .spawn()
         .expect("start the old backend");
     // the control for the liveness reading below: it IS running
@@ -867,9 +881,9 @@ fn an_artifact_replaces_a_running_binary_whole() {
 
     let mut transport = HttpTransport::new(fixture.bound);
     let outcome = run_cycle(&agent, &state_path, &mut transport).unwrap();
-    // read liveness, then reap, BEFORE any assertion can abandon it
+    // read liveness, then end it, BEFORE any assertion can abandon it
     let old_alive = old.try_wait().unwrap().is_none();
-    let _ = old.kill();
+    drop(old.stdin.take());
     let _ = old.wait();
     remove_fetched_copy(&artifact);
 

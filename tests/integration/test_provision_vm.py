@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -23,12 +24,20 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import conftest  # noqa: E402
+from vm_port import port_from_env, require_free  # noqa: E402
 
 SSH_HOST, SSH_KEY, SSH_PORT, _ssh = (
     conftest.SSH_HOST, conftest.SSH_KEY, conftest.SSH_PORT, conftest._ssh
 )
-CONWRT = REPO_ROOT / "target" / "release" / "conwrt"
-AGENT = REPO_ROOT / "target" / "x86_64-unknown-linux-musl" / "release" / "conwrt-provision-agent"
+TARGET_DIR = Path(os.environ.get("CARGO_TARGET_DIR", str(REPO_ROOT / "target")))
+CONWRT = TARGET_DIR / "release" / "conwrt"
+AGENT = TARGET_DIR / "x86_64-unknown-linux-musl" / "release" / "conwrt-provision-agent"
+
+# The provisioning serve's host port. Claimed, not assumed: on a shared
+# build host a fixed port is somebody else's listener, so it comes from the
+# environment like the VM fixture's own port and fails naming the holder.
+SERVE_HOST = "127.0.0.1"
+SERVE_PORT = port_from_env("CONWRT_VM_PROVISION_PORT", 18080)
 
 pytestmark = pytest.mark.integration
 
@@ -36,6 +45,8 @@ pytestmark = pytest.mark.integration
 @pytest.fixture(scope="module")
 def provision_kit(tmp_path_factory):
     """TEST fleet keys + the store + the serving host process."""
+    if not CONWRT.exists():
+        pytest.skip("release CLI not built — `cargo build --release -p conwrt-cli --bin conwrt`")
     kit = tmp_path_factory.mktemp("provision-kit")
     (kit / "models").mkdir()
     import shutil
@@ -85,17 +96,24 @@ def adopted_vm(openwrt_vm, provision_kit):
         pytest.skip("musl agent not built — `cargo build --release -p conwrt-provision-agent --target x86_64-unknown-linux-musl`")
 
     mac12 = _mac12()
-    # the serve: any bind — the guest reaches the host as 10.0.2.2
-    serve_port = 18080
+    # The serve listens on loopback only: the guest reaches the host as
+    # 10.0.2.2, and on a shared build host every other address is somebody's.
+    require_free(
+        SERVE_PORT, SERVE_HOST, "CONWRT_VM_PROVISION_PORT",
+        "provisioning serve (provision VM e2e)",
+    )
+    serve_port = SERVE_PORT
     serve = subprocess.Popen(
         [str(CONWRT), "provision", "serve",
          "--dir", str(provision_kit / "store"),
-         "--bind", f"0.0.0.0:{serve_port}"],
+         "--bind", f"{SERVE_HOST}:{serve_port}"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     try:
         time.sleep(1)
-        assert serve.poll() is None, "the serve died on startup"
+        if serve.poll() is not None:
+            out, _ = serve.communicate()
+            pytest.fail(f"the serve died on startup (rc {serve.returncode}):\n{out}")
 
         # adopt: agent + init + keys (files through the fixture's ssh)
         (provision_kit / "device.key").write_text(_device_key(mac12, provision_kit / "fleet-salt") + "\n")
@@ -172,7 +190,11 @@ def _seal(kit: Path, mac12: str, profile: Path, artifacts: list[str], epoch: str
         cmd += ["--artifact", spec]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     assert r.returncode == 0, r.stderr
-    return int(next(t for t in r.stdout.split() if t.isdigit()))
+    # the epoch is read off the CLI's own "sealed epoch N" line, never
+    # off whichever token of its output happens to be digits first
+    sealed = re.search(r"\bsealed epoch (\d+) ", r.stdout)
+    assert sealed, f"no 'sealed epoch N' in the CLI's output:\n{r.stdout}"
+    return int(sealed.group(1))
 
 
 def _wait_ack(kit: Path, mac12: str, epoch: int, timeout: int = 90) -> dict:
@@ -278,7 +300,12 @@ def test_backend_artifacts_delivered_converged_and_proved(openwrt_vm, provision_
     assert r.returncode != 0, "the backend should have stopped"
 
 
-TMBG_IPK = Path.home() / "src" / "tollgate-module-basic-go" / "packaging" / "tollgate-wrt_v0.6.0-rc6_x86_64.ipk"
+# An environment variable names the ipk, so the test runs wherever the
+# backend is built and no one checkout's path is the only way in.
+TMBG_IPK = Path(os.environ.get(
+    "CONWRT_TEST_TMBG_IPK",
+    str(Path.home() / "src" / "tollgate-module-basic-go" / "packaging" / "tollgate-wrt_v0.6.0-rc6_x86_64.ipk"),
+))
 TMBG_PROFILE = """
 schema_version = "profile.v1"
 id = "tollgate-backend-vm"
@@ -296,7 +323,10 @@ ignore = "1"
 """
 
 
-@pytest.mark.skipif(not TMBG_IPK.exists(), reason="the tmbg x86_64 build is not checked out")
+@pytest.mark.skipif(
+    not TMBG_IPK.exists(),
+    reason="no tmbg x86_64 ipk at CONWRT_TEST_TMBG_IPK (or the default path)",
+)
 def test_the_real_tmbg_backend_rides_the_envelope(openwrt_vm, provision_kit, adopted_vm, tmp_path):
     """The PRTA use case, live: the Go backend + its init + its lib,
     extracted from the real CI ipk and delivered as fleet-signed
