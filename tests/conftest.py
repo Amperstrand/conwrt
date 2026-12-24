@@ -38,11 +38,19 @@ import pytest
 
 # ---------------------------------------------------------------------------
 # A session's notes are written by the terminal reporter. A `print()` from a
-# session fixture's teardown is captured and never shown (measured
-# 2026-12-24: visible only under `-s`).
+# session fixture's teardown is captured and never shown: the ssh stub's
+# "intercepted N escaped network call(s)" line appeared only under `-s`, and
+# it pointed at a log the stub deleted two lines later (both measured
+# 2026-12-24) — so a run never said what had tried to leave.
 # ---------------------------------------------------------------------------
 
 _session_notes: list[str] = []
+
+# What the ssh stub intercepted, one line per call, each naming its test.
+# Next to the integration run logs: ignored by git, one file per checkout
+# (a session empties it when it starts), still there when the note at the
+# end of the run points at it.
+SSH_STUB_CALLS = Path(__file__).resolve().parent.parent / "test-results" / "ssh-stub-calls.log"
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus):
@@ -56,12 +64,14 @@ def _ssh_egress_stub():
         yield
         return
     stub_dir = Path(tempfile.mkdtemp(prefix="conwrt-ssh-stub-"))
-    log_path = stub_dir / "calls.log"
+    log_path = SSH_STUB_CALLS
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("")
     for tool in ("ssh", "scp", "sftp"):
         stub = stub_dir / tool
         stub.write_text(
             "#!/bin/sh\n"
-            f'echo "{tool} $*" >> "{log_path}"\n'
+            f'printf "%s\\t{tool}\\t%s\\n" "${{PYTEST_CURRENT_TEST:-<no test>}}" "$*" >> "{log_path}"\n'
             'echo "conwrt-test-stub: network egress blocked '
             f'({tool})" >&2\n'
             "exit 255\n"
@@ -74,11 +84,15 @@ def _ssh_egress_stub():
         yield
     finally:
         os.environ["PATH"] = old_path
-        if log_path.exists():
-            n = sum(1 for line in log_path.open())
-            if n:
-                print(f"\n[conwrt] ssh stub intercepted {n} escaped network call(s); see {log_path}")
         shutil.rmtree(stub_dir, ignore_errors=True)
+        if log_path.exists():
+            calls = log_path.read_text().splitlines()
+            tests = sorted({line.split("\t", 1)[0].split(" (")[0] for line in calls})
+            if calls:
+                _session_notes.append(
+                    f"[conwrt] ssh stub intercepted {len(calls)} escaped network call(s) from "
+                    f"{len(tests)} test(s); {log_path.parent.name}/{log_path.name} names each call:")
+                _session_notes.extend(f"[conwrt]   {nodeid}" for nodeid in tests)
 
 
 @pytest.fixture(scope="session", autouse=True)
