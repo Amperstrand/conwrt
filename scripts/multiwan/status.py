@@ -199,7 +199,10 @@ def diagnose(backend: str, raw: str) -> dict[str, Any]:
     seen_names = {i["name"] for i in parsed["interfaces"].values()}
     missing = [name for name in configured if name not in seen_names]
     if configured and missing:
-        warnings.append(f"configured uplink(s) missing from status: {', '.join(missing)}")
+        warnings.append(
+            "configured uplink(s) missing from status: "
+            + ", ".join(str(name) for name in missing)
+        )
 
     return {
         "backend": backend,

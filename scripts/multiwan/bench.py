@@ -316,7 +316,11 @@ def _bench(args: argparse.Namespace) -> int:
         name, iface = spec.split("=", 1)
         uplinks[name] = iface
         srcs[name] = _detect_src_ip(args, iface) or ""
-    marks_raw = dict(x.split("=") for x in (args.marks or "").split(",") if x)
+    marks_raw: dict[str, str] = {}
+    for chunk in (args.marks or "").split(","):
+        if "=" in chunk:
+            k, v = chunk.split("=", 1)
+            marks_raw[k.strip()] = v.strip()
     marks = {k: int(v, 0) for k, v in marks_raw.items()}
     bytes_caps = parse_bytes_spec(getattr(args, "bytes", None))
     rules: list[str] | None = None
@@ -388,8 +392,11 @@ def _bench(args: argparse.Namespace) -> int:
         if secondary is None and policy.endswith("_only") and policy != f"{primary}_only":
             continue
         _set_policy(args, policy, cfg=cfg, rules=rules)
-        time.sleep(6)
-        entry = {"active_policy": policy}
+        t_wait0 = time.monotonic()
+        online = _wait_online(args, uplinks=list(uplinks), timeout=90)
+        entry = {"active_policy": policy,
+                 "uplinks_online": online,
+                 "online_wait_s": round(time.monotonic() - t_wait0, 1)}
         if args.matrix_requests:
             entry["burst"] = _burst(args, url=url, requests=args.matrix_requests, marks=marks)
         matrix[policy] = entry
@@ -399,7 +406,7 @@ def _bench(args: argparse.Namespace) -> int:
     failover_policies = args.failover_policies if args.failover_policies is not None else ["hot_standby", "balanced"]
     for policy in failover_policies:
         _set_policy(args, policy, cfg=cfg, rules=rules)
-        time.sleep(6)
+        _wait_online(args, uplinks=list(uplinks), timeout=90)
         probe_log = "/tmp/mw-bench-probe.log"
         _sh(args, f"rm -f {probe_log}; (while true; do "
                   f"read up rest < /proc/uptime; "
@@ -438,7 +445,7 @@ def _bench(args: argparse.Namespace) -> int:
 
     # -- balanced aggregation ------------------------------------------------
     _set_policy(args, "balanced", cfg=cfg, rules=rules)
-    time.sleep(6)
+    _wait_online(args, uplinks=list(uplinks), timeout=90)
     agg = _burst(args, url=url, requests=args.matrix_requests or 40, marks=marks)
     bulk = "http://%s:%d/bulk?bytes=%d" % (remote, args.http_port, args.bulk_bytes)
     b0 = _mark_counts(args, marks)
