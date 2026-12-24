@@ -176,4 +176,6 @@ touched the file.
   parser, collision validation).
 * Black-box comparative harness + results:
   `conwrt-bench/tools/multiwan/` and `docs/multiwan/BENCHMARKS.md`.
-* Physical HIL plan: `docs/multiwan/PHYSICAL-TEST-PLAN.md`.
+* Physical HIL plan: `docs/multiwan/PHYSICAL-TEST-PLAN.md`; the executable
+  physical runner is `conwrt multiwan bench` + `bench-endpoint`
+  (`docs/multiwan/BENCH.md`).

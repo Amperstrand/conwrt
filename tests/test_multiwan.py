@@ -273,6 +273,24 @@ def test_ipv6_only_config_renders_v6_rules():
     assert "uci set mwan3.cw_default_v4=rule" not in script
 
 
+def test_bench_bytes_spec_and_stats():
+    from multiwan.bench import _pct, _parse_curl_lines, _stats, parse_bytes_spec
+
+    caps = parse_bytes_spec("wan=up:100M+down:100M,wanb=up:8M+down:8M")
+    assert caps == {
+        "wan": {"up": "100M", "down": "100M"},
+        "wanb": {"up": "8M", "down": "8M"},
+    }
+    assert parse_bytes_spec(None) == {}
+    assert parse_bytes_spec("junk") == {}
+    assert _pct([1, 2, 3, 4], 0.5) == 2.5
+    stats = _stats([0.001, 0.002, 0.003])
+    assert stats["count"] == 3 and stats["p50"] == 0.002
+    lines = _parse_curl_lines("200 0.012\nWALL 1.500\n500 0.100\n")
+    assert [code for _l, code, _t in lines] == ["200", "500"]
+    assert [t for _l, _c, t in lines] == [0.012, 0.1]
+
+
 
 def test_diagnose_healthy_and_warnings():
     raw = """###SERVICE###

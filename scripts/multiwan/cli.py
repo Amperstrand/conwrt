@@ -123,6 +123,9 @@ def add_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParse
     pkg.add_argument("--backend", choices=BACKENDS, default=None)
     pkg.add_argument("--json", action="store_true", dest="json_output")
     pkg.set_defaults(func=cmd_package_info)
+
+    from .bench import add_parser as add_bench_parser
+    add_bench_parser(sub)
     return parser
 
 
