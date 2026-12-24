@@ -346,7 +346,7 @@ def test_the_real_tmbg_backend_rides_the_envelope(openwrt_vm, provision_kit, ado
     # but expects the DIRECTORY to exist (the ipk's installer creates
     # it) — a marker artifact's `mkdir -p` provides it, and records the
     # provision adoption inside the backend's own config dir
-    def put(name: str, data: bytes, dest: str, mode: str) -> tuple[str, str, str, str]:
+    def put(name: str, data: bytes, dest: str, mode: str) -> str:
         f = tmp_path / name
         f.write_bytes(data)
         r = subprocess.run(
