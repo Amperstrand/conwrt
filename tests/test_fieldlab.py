@@ -17,6 +17,17 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 
+@pytest.fixture(autouse=True)
+def _run_records_under_tmp(monkeypatch, tmp_path):
+    """A fieldlab command records its run under `runs/` of the repository
+    (docs/process.md). Under a test that is the checkout: one `make ci` left
+    two `runs/<stamp>-fieldlab/` directories behind (conwrt #1406). Each
+    test's records go under its own tmp_path instead."""
+    from fieldlab import rundir
+
+    monkeypatch.setattr(rundir, "RUNS_DIR", tmp_path)
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

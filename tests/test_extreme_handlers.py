@@ -459,7 +459,11 @@ class TestEnsureExtremeBackupDir(TestCase):
             _extreme_backup_dir="",
         )
         preflight = {"serial": "SN12345", "hostname": "", "primary_mac": ""}
-        result = _ensure_extreme_backup_dir(ctx, preflight)
-        self.assertEqual(ctx._extreme_device_id, "SN12345")
-        self.assertIn("test-model", str(result))
-        shutil.rmtree(str(result), ignore_errors=True)
+        # the dumps go under scripts/data/backups unless a test says
+        # otherwise (#1406): a directory of this test's own
+        with tempfile.TemporaryDirectory() as own, \
+                patch("conwrt.extreme._BACKUP_DIR", Path(own)):
+            result = _ensure_extreme_backup_dir(ctx, preflight)
+            self.assertEqual(ctx._extreme_device_id, "SN12345")
+            self.assertIn("test-model", str(result))
+            self.assertTrue(str(result).startswith(own), result)

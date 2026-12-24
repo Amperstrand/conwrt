@@ -55,6 +55,12 @@ def _resolve_extreme_uboot_value(profile: SimpleNamespace, value: str) -> str:
     return value
 
 
+# The Extreme handlers' partition dumps: `scripts/data/backups/<model>/<device>`
+# (gitignored, for what a dump holds). A module constant, of the value it
+# always had, so that a test can send its dumps somewhere else (#1406).
+_BACKUP_DIR = Path(__file__).resolve().parent.parent / "data" / "backups"
+
+
 def _ensure_extreme_backup_dir(ctx: RecoveryContext, preflight_data: Optional[dict] = None) -> Path:
     existing = getattr(ctx, "_extreme_backup_dir", "")
     if existing:
@@ -72,7 +78,7 @@ def _ensure_extreme_backup_dir(ctx: RecoveryContext, preflight_data: Optional[di
             if candidate:
                 device_id = _sanitize_filename_part(candidate)
                 break
-    base = Path(__file__).resolve().parent.parent / "data" / "backups" / ctx.profile.name / device_id
+    base = _BACKUP_DIR / ctx.profile.name / device_id
     timestamp = time.strftime("%Y%m%d-%H%M%S")
     backup_dir = base / timestamp
     backup_dir.mkdir(parents=True, exist_ok=True)
