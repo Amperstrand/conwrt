@@ -170,6 +170,24 @@ in_master() { # branch -> ancestor | content | nothing
     return 0
 }
 
+# Is the branch on origin/master's own line — on its tip, or on a commit
+# that was its tip? The lane added nothing, however far master moved on
+# since it was cut (#1376): tip equality alone read such a lane as MERGED
+# the moment master moved, and the next sweep retired a lane a live session
+# was working in. A lane merged by a merge commit is off that line (it is
+# the merge's second parent), and is MERGED as before. A lane whose commits
+# were fast-forwarded onto master is on it too: nothing tells the two
+# apart, and it is reported, not retired.
+on_masters_line() { # branch -> 0 when it is
+    local tip line
+    tip="$(git -C "$REPO_ROOT" rev-parse --verify --quiet "$1^{commit}")" || return 1
+    git -C "$REPO_ROOT" merge-base --is-ancestor "$tip" origin/master 2>/dev/null || return 1
+    line="$(git -C "$REPO_ROOT" rev-list --first-parent origin/master)" || return 1
+    # no `grep -q` on a pipe: under pipefail its early exit is git's SIGPIPE
+    case $'\n'"$line"$'\n' in *$'\n'"$tip"$'\n'*) return 0 ;; esac
+    return 1
+}
+
 # The ledger row of a worktree that is gone: the canonical form and the
 # pre-#213 legacy form ($REPO_ROOT/../conwrt-<name>) recorded by older
 # `start` runs. Only while the directory is still gone — sweep lists the
@@ -788,8 +806,8 @@ for pr in json.load(sys.stdin):
             state=UNKNOWN; action="PROTECTED (git status failed)"
         elif [ -n "$status_out" ]; then
             state=DIRTY; action="PROTECTED (uncommitted work)"
-        elif [ "$branch" = "master" ] || [ "$(git -C "$REPO_ROOT" rev-parse "$branch" 2>/dev/null)" = "$(git -C "$REPO_ROOT" rev-parse origin/master 2>/dev/null)" ]; then
-            state=NO-COMMITS; action="PROTECTED (fresh lane, no unique commits)"
+        elif [ "$branch" = "master" ] || on_masters_line "$branch"; then
+            state=NO-COMMITS; action="PROTECTED (no commits of its own: on origin/master's own line, however far master moved on)"
         elif how="$(in_master "$branch")" && [ -n "$how" ]; then
             state=MERGED
             # The local tip may be merged while the remote branch moved on
