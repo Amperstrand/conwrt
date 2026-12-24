@@ -445,6 +445,52 @@ check_log() {
   return 0
 }
 
+# 9b. The kernel's view: USB disconnects this boot.
+#     wwand's own recovery counters never see the modem re-enumerating
+#     (the cycles happen beneath the daemon; its recovery does not fire,
+#     and a doctor that reads only wwandctl reports PASS while the modem
+#     re-enumerates every ~6-8 h — conwrt#1126, measured 2026-12-11: six
+#     cycles in a 48.5 h boot, gap 6.0-8.4 h, each `usb 2-1: USB
+#     disconnect` followed by the ttyUSB ports dropping and the netdev
+#     registering again). Each cycle also resets the modem's interface
+#     uptime, so N1's session-lifetime measurements must not read
+#     interface uptime as session lifetime: the count is a
+#     measurement-integrity fact as much as a health one.
+#     What is counted is every `USB disconnect` the kernel logged this
+#     boot, with the device's bus address — not an assertion that the
+#     modem is the unit's only USB device (not established). On the unit
+#     measured, every one of them was the modem's.
+check_usb_cycles() {
+  if ! command -v dmesg >/dev/null 2>&1; then
+    unk "usb: no dmesg on this unit — USB disconnects are not examined"
+    return 0
+  fi
+  dmesg_out="$(dmesg 2>/dev/null)"
+  if [ -z "$dmesg_out" ]; then
+    unk "usb: dmesg read nothing — USB disconnects are not examined"
+    return 0
+  fi
+  # BusyBox grep -c exits 1 on zero matches while printing the count: the
+  # documented safe form reads the number, never the status.
+  count="$(printf '%s\n' "$dmesg_out" | grep -c 'USB disconnect' || true)"
+  case "$count" in
+    ''|*[!0-9]*) unk "usb: the USB-disconnect count is not a number"; return 0 ;;
+  esac
+  if [ "$count" -eq 0 ]; then
+    ok "usb: no USB disconnect recorded this boot"
+    return 0
+  fi
+  # `<bus address>@<kernel seconds>` for each disconnect: what disconnected,
+  # and when. The first six, then how many more.
+  where="$(printf '%s\n' "$dmesg_out" \
+    | sed -n 's/^\[ *\([0-9.]*\)\] *\(usb [0-9a-zA-Z.-]*\): USB disconnect.*/\2@\1/p' \
+    | head -6 | tr '\n' ' ')"
+  where="${where% }"
+  if [ "$count" -gt 6 ]; then where="$where (+$((count - 6)) more)"; fi
+  warn "usb: $count USB disconnect(s) this boot (${where:-device and time unreadable}) — on the unit measured 2026-12-11 these were the modem re-enumerating, which the daemon's recovery counters never see (#1126): every cycle resets the modem's interface uptime, so interface uptime is not session lifetime"
+  return 0
+}
+
 # 10. The clock: at the host's time, and in UTC (the stamps at-session-verdict.py
 #     places replies by are UTC).
 check_clock() {
@@ -575,6 +621,7 @@ main() {
     unk "the daemon's status was not read: modem, line, address, route, counters and card are not examined"
   fi
   check_log
+  check_usb_cycles
   check_clock
   check_tooling
   [ "$PROBE" = 1 ] && check_probe

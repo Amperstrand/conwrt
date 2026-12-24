@@ -244,6 +244,12 @@ echo "logread" >> "$STUB_DIR/calls"
 cat "$STUB_DIR/log.txt" 2>/dev/null
 """
 
+DMESG = """\
+cat >/dev/null
+echo "dmesg" >> "$STUB_DIR/calls"
+cat "$STUB_DIR/dmesg.txt" 2>/dev/null
+"""
+
 IP = """\
 cat >/dev/null
 echo "ip $*" >> "$STUB_DIR/calls"
@@ -416,6 +422,24 @@ LOG_OK = "\n".join(
 ) + "\n"
 
 
+DMESG_OK = "\n".join(
+    [
+        "[    0.000000] Booting Linux on physical CPU 0x0000000000 [0x410fd034]",
+        "[    2.845120] usb 2-1: new high-speed USB device number 2 using xhci-hcd",
+        "[    2.998540] cdc_ether 2-1:1.0 usb0: register 'cdc_ether' at usb-0000:00:1c.4-1, CDC Ethernet Device, 3c:21:7a:bd:41:9e",
+    ]
+) + "\n"
+
+
+def dmesg_cycle(boot_secs: str) -> str:
+    """One USB cycle as the kernel prints it on this species: the disconnect,
+    then the modem enumerating again."""
+    return (
+        f"[{boot_secs}] usb 2-1: USB disconnect, device number 2\n"
+        f"[{boot_secs}] usb 2-1: new high-speed USB device number 3 using xhci-hcd\n"
+    )
+
+
 def taken_line(minute: int, second: int = 0, hexreply: str = "BF2802A0009000") -> str:
     return f"{stamp(minute, second)} daemon.debug wwand[{DAEMON}]: modem {MODEM}: urc[at]: +CSIM: 14,\"{hexreply}\""
 
@@ -471,6 +495,9 @@ class Unit:
 
     def set_log(self, text: str) -> None:
         self.stubs.joinpath("log.txt").write_text(text)
+
+    def set_dmesg(self, text: str) -> None:
+        self.stubs.joinpath("dmesg.txt").write_text(text)
 
     def set_kernel(
         self,
@@ -536,6 +563,7 @@ def unit(tmp_path):
     _write_stub(stubs, "jsonfilter", JSONFILTER_STUB)
     stubs.joinpath("jsonfilter.py").write_text(JSONFILTER)
     _write_stub(stubs, "logread", LOGREAD)
+    _write_stub(stubs, "dmesg", DMESG)
     _write_stub(stubs, "ip", IP)
     _write_stub(stubs, "ping", PING)
     _write_stub(stubs, "nslookup", NSLOOKUP)
@@ -559,6 +587,7 @@ def unit(tmp_path):
     u.set_netifd()
     u.set_kernel()
     u.set_log(LOG_OK)
+    u.set_dmesg(DMESG_OK)
     return u
 
 
@@ -617,6 +646,7 @@ READ_CALLS = {
     "ip -4 -o addr show dev wwand0",
     "ip -4 route show default",
     "logread",
+    "dmesg",
 }
 
 
@@ -897,13 +927,21 @@ def test_a_daemon_that_is_not_running_is_a_fail_with_the_way_back(unit):
         "Start it: /tmp/fake-etc-init.d/wwand start"
     )
     assert one_line(r, "NOTE", "free") == f"port {AT_DEV} is free (the daemon is not running)"
-    # The one PASS is the window: what needs the daemon's answer is not examined, and says so.
-    assert lines_of(r, "PASS") == ["no window open: the daemon was not stopped for a session, or the window was closed"]
+    # The PASSes are the window and the kernel's USB view: neither needs the
+    # daemon's answer, and what does need it is not examined, and says so.
+    assert lines_of(r, "PASS") == [
+        "no window open: the daemon was not stopped for a session, or the window was closed",
+        "usb: no USB disconnect recorded this boot",
+    ]
     assert one_line(r, "UNKNOWN", "not read") == (
         "the daemon's status was not read: modem, line, address, route, counters and card are not examined"
     )
-    # The one PASS is the window: what needs the daemon's answer is not examined, and says so.
-    assert lines_of(r, "PASS") == ["no window open: the daemon was not stopped for a session, or the window was closed"]
+    # The PASSes are the window and the kernel's USB view: neither needs the
+    # daemon's answer, and what does need it is not examined, and says so.
+    assert lines_of(r, "PASS") == [
+        "no window open: the daemon was not stopped for a session, or the window was closed",
+        "usb: no USB disconnect recorded this boot",
+    ]
 
 
 def test_a_daemon_up_and_not_serving_is_a_fail(unit):
@@ -1195,6 +1233,66 @@ def test_no_logread_is_unknown(unit):
 
 
 # --------------------------------------------------------------------------
+# 9b. the kernel's view of the modem: USB cycles (#1126)
+# --------------------------------------------------------------------------
+def test_a_modem_that_re_enumerated_is_a_warning_with_the_count_and_the_stamps(unit):
+    """The daemon's recovery counters stay 0 through a USB re-enumeration, so a
+    doctor that reads only wwandctl says PASS while the modem re-enumerates
+    every ~6-8 h (measured 2026-12-11: six cycles in a 48.5 h boot)."""
+    unit.set_status()  # nothing fired, as measured
+    unit.set_dmesg(DMESG_OK + dmesg_cycle("23413.123456") + dmesg_cycle("53734.000210") + dmesg_cycle("75378.5"))
+    r = unit.run()
+    assert r.returncode == 3, r.stdout
+    assert one_line(r, "PASS", "no protocol error") == (
+        f"modem {MODEM}: no protocol error and no recovery since the daemon started"
+    )
+    line = one_line(r, "WARN", "usb:")
+    assert line.startswith(
+        "usb: 3 USB disconnect(s) this boot (usb 2-1@23413.123456 usb 2-1@53734.000210 usb 2-1@75378.5)"
+    ), line
+    # what it says about the modem is what was measured, not a fact about the species
+    assert "on the unit measured 2026-12-11 these were the modem re-enumerating" in line
+    assert "#1126" in line and "interface uptime is not session lifetime" in line
+
+
+def test_the_warning_lists_six_disconnects_and_then_how_many_more(unit):
+    unit.set_dmesg(DMESG_OK + "".join(dmesg_cycle(f"{1000 * i}.5") for i in range(1, 8)))
+    r = unit.run()
+    line = one_line(r, "WARN", "usb:")
+    assert line.startswith(
+        "usb: 7 USB disconnect(s) this boot (usb 2-1@1000.5 usb 2-1@2000.5 usb 2-1@3000.5 "
+        "usb 2-1@4000.5 usb 2-1@5000.5 usb 2-1@6000.5 (+1 more))"
+    ), line
+    assert one_line(r, "VERDICT", "") == "healthy with 1 warning(s) (failed 0, unknown 0, warnings 1)"
+
+
+def test_no_disconnect_in_the_kernel_log_is_a_pass(unit):
+    r = unit.run()
+    assert r.returncode == 0, r.stdout
+    assert one_line(r, "PASS", "usb:") == "usb: no USB disconnect recorded this boot"
+
+
+def test_a_kernel_log_with_no_disconnect_word_at_all_is_a_pass_not_an_error(unit):
+    """BusyBox `grep -c` exits 1 when nothing matches: the count is read as a
+    number, never as a status (the footgun table's `grep -c … || true` row)."""
+    unit.set_dmesg("[    0.000000] Linux version 5.4\n")
+    r = unit.run()
+    assert r.returncode == 0, r.stdout
+    assert one_line(r, "PASS", "usb:") == "usb: no USB disconnect recorded this boot"
+
+
+def test_a_kernel_log_that_cannot_be_read_is_unknown_not_zero_cycles(unit):
+    """An unreadable ring buffer is not a boot without cycles."""
+    unit.stubs.joinpath("dmesg").unlink()
+    # what an unprivileged reader of a restricted ring buffer gets: nothing on
+    # stdout, the reason on stderr
+    _write_stub(unit.stubs, "dmesg", 'echo "dmesg: read kernel buffer failed: Operation not permitted" >&2\nexit 1\n')
+    r = unit.run()
+    assert r.returncode == 2, r.stdout
+    assert one_line(r, "UNKNOWN", "usb:") == "usb: dmesg read nothing — USB disconnects are not examined"
+
+
+# --------------------------------------------------------------------------
 # 10. the daemon's counters and its own config warnings
 # --------------------------------------------------------------------------
 def test_a_recovery_that_fired_and_the_daemons_config_warnings_are_warnings(unit):
@@ -1377,7 +1475,32 @@ def test_under_busybox_ash_what_does_not_read_an_applet_is_said_as_under_dash(un
             "no default route through wwand0: the context is up and nothing leaves the unit. /tmp/fake-etc-init.d/wwand restart sets it again",
         ]
         assert one_line(ash, "UNKNOWN", "log:") == "log: logread returns nothing"
-        assert one_line(ash, "VERDICT", "") == "not normal: 2 failed (failed 2, unknown 1, warnings 0)"
+        # The dmesg applet reads the HOST's ring buffer, not the stub (#1126's
+        # check). What it says is whatever that buffer holds — on a host
+        # where it cannot be read, the check says so as UNKNOWN; where it
+        # can, it reports the host's own USB disconnects. Either way the line
+        # is the host's, never the fake unit's, and is said, not skipped.
+        usb = [
+            line
+            for level in ("UNKNOWN", "PASS", "WARN")
+            for line in lines_of(ash, level)
+            if "usb:" in line
+        ]
+        assert len(usb) == 1, ash.stdout
+        host_dmesg = subprocess.run(
+            ["busybox", "sh", "-c", "dmesg 2>/dev/null"], capture_output=True, text=True, timeout=30
+        ).stdout
+        if host_dmesg.strip() == "":
+            assert usb == ["usb: dmesg read nothing — USB disconnects are not examined"], ash.stdout
+            unknowns, warnings = 2, 0
+        else:
+            n = host_dmesg.count("USB disconnect")
+            if n == 0:
+                assert usb == ["usb: no USB disconnect recorded this boot"], ash.stdout
+            else:
+                assert usb[0].startswith(f"usb: {n} USB disconnect(s) this boot"), ash.stdout
+            unknowns, warnings = 1, (1 if n else 0)
+        assert one_line(ash, "VERDICT", "") == f"not normal: 2 failed (failed 2, unknown {unknowns}, warnings {warnings})"
         assert ash.returncode == 1 and ash.stderr == "", ash.stderr
     else:
         # This build's ash reads the stubs as dash does: the unit is the fake one under both shells.
@@ -1388,7 +1511,7 @@ def test_under_busybox_ash_what_does_not_read_an_applet_is_said_as_under_dash(un
     def read_lines(result):
         kept = []
         for line in result.stdout.splitlines():
-            if any(word in line for word in ("IPv4", "default route", "log:", "VERDICT")):
+            if any(word in line for word in ("IPv4", "default route", "log:", "usb:", "VERDICT")):
                 continue
             kept.append(line)
         return kept
