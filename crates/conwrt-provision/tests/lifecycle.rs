@@ -344,6 +344,9 @@ fn a_failed_ack_is_retied_next_cycle_without_rerunning_the_payload() {
         acks: std::cell::RefCell<Vec<u64>>,
     }
     impl<T: Transport> Transport for FlakyAck<T> {
+        fn base_url(&self) -> String {
+            self.inner.base_url()
+        }
         fn fetch_envelope(&mut self, mac12: &str) -> Result<Vec<u8>, TransportError> {
             self.inner.fetch_envelope(mac12)
         }
@@ -446,6 +449,9 @@ fn the_deadman_protocol_end_to_end_fails_closed() {
         break_after: usize,
     }
     impl<T: Transport> Transport for ProbeBreak<T> {
+        fn base_url(&self) -> String {
+            self.inner.base_url()
+        }
         fn fetch_envelope(&mut self, mac12: &str) -> Result<Vec<u8>, TransportError> {
             let n = self.fetches.get();
             if n >= self.break_after {
@@ -605,4 +611,142 @@ fn a_malformed_state_file_refuses_instead_of_resetting() {
     // absent is fresh
     let fresh = load_state(&device.join("absent.json")).unwrap();
     assert_eq!(fresh.applied_epoch, 0);
+}
+
+/// The artifact channel end-to-end: a content-addressed file in the
+/// store, served by the same server as the envelope, fetched by the
+/// PAYLOAD's own spliced steps (the uclient-fetch/wget/curl chain —
+/// the host's curl or wget plays the device's fetcher), digest-verified
+/// on-device, installed with the mode, and proved by a check.
+#[test]
+fn an_artifact_rides_the_envelope_and_is_proved_by_digest() {
+    let fixture = Fixture::new("artifact");
+    let device = fixture.device_root();
+    let uci_state = device.join("uci-state");
+    fs::write(&uci_state, b"").unwrap();
+    let stub = write_stub_uci(&device, &uci_state);
+    let uci = stub.to_str().expect("utf8");
+    pin_agent(&device);
+    let agent = load_agent(MAC, &device.join("device.key"), &device.join("fleet.pub"))
+        .expect("agent config");
+    let state_path = device.join("provision.json");
+
+    // the artifact: a small "binary" with a known digest
+    let artifact_bytes = b"#!/bin/sh\necho i-am-the-tollgate-backend\n".to_vec();
+    let digest = {
+        use sha2::Digest as _;
+        let d: [u8; 32] = sha2::Sha256::digest(&artifact_bytes).into();
+        conwrt_provision::keys::hex(&d)
+    };
+    fixture
+        .store
+        .put_artifact(&digest, &artifact_bytes)
+        .unwrap();
+
+    // the payload: the marker plus the artifact steps, exactly as the
+    // builder splices them
+    let dest = device.join("usr-bin");
+    let mut payload = payload(1, "artifact-1", uci);
+    payload
+        .script
+        .push_str(&format!(
+            "\n# --- artifact backend: fleet-signed digest {digest} ---\n\
+             mkdir -p '{dest}'\n\
+             uclient-fetch -q -O '/tmp/conwrt-provision.backend' \"$CONWRT_PROVISION_SERVER/artifact/{digest}\" 2>/dev/null \\\n\
+              || wget -q -O '/tmp/conwrt-provision.backend' \"$CONWRT_PROVISION_SERVER/artifact/{digest}\" \\\n\
+              || curl -fsS -o '/tmp/conwrt-provision.backend' \"$CONWRT_PROVISION_SERVER/artifact/{digest}\"\n\
+             echo '{digest}  /tmp/conwrt-provision.backend' | sha256sum -c -\n\
+             install -m 755 '/tmp/conwrt-provision.backend' '{dest}/backend'\n\
+             rm -f '/tmp/conwrt-provision.backend'\n",
+            dest = dest.display()
+        ));
+    payload
+        .checks
+        .push(conwrt_provision::envelope::PayloadCheck {
+            description: "the backend artifact is in place".into(),
+            command: format!(
+                "test \"$(sha256sum '{dest}/backend' | cut -d' ' -f1)\" = '{digest}'",
+                dest = dest.display()
+            ),
+        });
+    seal_to_store(&fixture.store, &payload);
+
+    let mut transport = HttpTransport::new(fixture.bound);
+    assert_eq!(
+        run_cycle(&agent, &state_path, &mut transport).unwrap(),
+        Outcome::Applied {
+            epoch: 1,
+            checks_passed: 2
+        }
+    );
+    // the artifact landed, byte-identical, with the mode
+    let placed = dest.join("backend");
+    assert_eq!(fs::read(&placed).unwrap(), artifact_bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&placed).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+    // the server served it as the artifact route (and the digest was
+    // verified on the way in by the script's own sha256sum -c)
+    assert_eq!(
+        fixture.store.get_artifact(&digest).as_deref(),
+        Some(artifact_bytes.as_slice())
+    );
+}
+
+/// The artifact route answers with content-addressed bytes or 404 —
+/// and a traversal-shaped id is rejected by shape.
+#[test]
+fn the_artifact_route_is_content_addressed() {
+    let fixture = Fixture::new("artifact-route");
+    let bytes = b"artifact-bytes".to_vec();
+    let digest = {
+        use sha2::Digest as _;
+        let d: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+        conwrt_provision::keys::hex(&d)
+    };
+    fixture.store.put_artifact(&digest, &bytes).unwrap();
+    let mut raw = std::net::TcpStream::connect(fixture.bound).unwrap();
+    use std::io::Write as _;
+    raw.write_all(
+        format!("GET /artifact/{digest} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    raw.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    use std::io::Read as _;
+    let _ = raw.read_to_end(&mut response);
+    let text = String::from_utf8_lossy(&response);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.ends_with("artifact-bytes"));
+    // unknown digest
+    let mut raw = std::net::TcpStream::connect(fixture.bound).unwrap();
+    raw.write_all(
+        format!(
+            "GET /artifact/{} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            "0".repeat(64)
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    raw.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let _ = raw.read_to_end(&mut response);
+    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 404"));
+    // traversal-shaped id: rejected by the sha256 shape gate
+    let mut raw = std::net::TcpStream::connect(fixture.bound).unwrap();
+    raw.write_all(
+        b"GET /artifact/../../etc/passwd HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    )
+    .unwrap();
+    let mut response = Vec::new();
+    raw.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let _ = raw.read_to_end(&mut response);
+    assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 404"));
 }

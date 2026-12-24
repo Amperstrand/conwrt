@@ -97,6 +97,39 @@ instead of staying wedged. `--deadman-window` on the builder (default
 - **Server truthfulness**: an ack that cannot be recorded (store
   failure) gets HTTP 500, not 204 — the device keeps it pending.
 
+## Artifacts (the backend-delivery channel)
+
+A payload can carry ARTIFACTS — public build output (a backend binary,
+an image) delivered through the same channel and proven the same way:
+
+```
+conwrt provision artifact --file tollgate-wrt --out store
+# → artifact <sha256> stored — reference it with:
+#   --artifact <sha256>:<name>:<dest>:<mode>
+
+conwrt provision envelope … \
+    --artifact <sha256>:tollgate-wrt:/usr/bin:755
+```
+
+- The store holds them content-addressed (`artifacts/<sha256>`); the
+  server serves them at `GET /artifact/<sha256>` in the clear — the
+  bytes are public CI output, and their INTEGRITY rides the envelope:
+  the fleet signature covers the digest, the device-side script
+  verifies the same digest (`sha256sum -c`) before installing, and the
+  placed file is proved by a payload verification check.
+- The device-side fetch resolves `$CONWRT_PROVISION_SERVER` — the
+  agent exports its own transport's base URL, so artifacts come from
+  the SAME server that delivered the envelope (uclient-fetch → wget →
+  curl fallback chain, matching what OpenWrt images carry).
+- Names are `[A-Za-z0-9._-]`, dests are absolute quote-free paths,
+  modes are octal: anything else is REFUSED at build time rather than
+  quoted into a device-side script (no shell-injection surface).
+
+This is the PRTA integration surface (docs/PROVISION-PRTA.md): a
+TollGate backend build becomes an artifact, the DUT's desired state
+becomes a profile, and `conwrt profile check` is the deployment gate
+the test tiers wait behind.
+
 ## The envelope
 
 ```json

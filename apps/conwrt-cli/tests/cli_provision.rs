@@ -508,3 +508,124 @@ fn the_store_layout_is_envelopes_and_acks() {
     assert!(dir.join("acks").join(format!("{MAC12}.json")).exists());
     assert_eq!(store.get_ack(MAC12).as_ref(), Some(&ack));
 }
+
+#[test]
+fn an_artifact_is_content_addressed_and_rides_the_envelope() {
+    let dir = scratch("artifact");
+    // a "backend binary" with a known digest
+    let backend = dir.join("backend");
+    std::fs::write(&backend, b"#!/bin/sh\necho tollgate\n").unwrap();
+    let digest = {
+        use sha2::Digest as _;
+        let d: [u8; 32] = sha2::Sha256::digest(b"#!/bin/sh\necho tollgate\n").into();
+        conwrt_provision::keys::hex(&d)
+    };
+    let out = dir.join("store");
+    let output = conwrt()
+        .args(["provision", "artifact"])
+        .arg("--file")
+        .arg(&backend)
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .expect("run conwrt provision artifact");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains(&digest), "{stdout}");
+    assert!(std::fs::read(out.join("artifacts").join(&digest)).is_ok());
+
+    // and the envelope builder splices its steps + the digest check
+    let (salt, seed) = fleet_files(&dir);
+    let output = conwrt()
+        .args(["provision", "envelope"])
+        .arg("--profile")
+        .arg(profile(&dir))
+        .args(["--model-id", MODEL])
+        .args(["--mac", MAC])
+        .args(["--epoch", "1"])
+        .arg("--fleet-salt-file")
+        .arg(&salt)
+        .arg("--signing-key-file")
+        .arg(&seed)
+        .arg("--out")
+        .arg(&out)
+        .arg("--artifact")
+        .arg(format!("{digest}:backend:/usr/bin:755"))
+        .args(["--dir", &repo_models()])
+        .output()
+        .expect("run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("1 artifact(s)"), "{stdout}");
+
+    let payload = open_envelope(&dir);
+    assert!(
+        payload.script.contains(&format!("/artifact/{digest}")),
+        "the fetch targets the content-addressed route"
+    );
+    assert!(
+        payload.script.contains("CONWRT_PROVISION_SERVER"),
+        "the fetch resolves the server through the agent's env"
+    );
+    assert!(
+        payload.script.contains("sha256sum -c -"),
+        "the digest is verified before install"
+    );
+    assert!(
+        payload.script.contains("install -m 755"),
+        "the mode rides the install"
+    );
+    let check = payload
+        .checks
+        .iter()
+        .find(|c| c.description.contains("fleet-signed artifact"))
+        .expect("the artifact digest check");
+    assert!(check.command.contains(&digest));
+}
+
+#[test]
+fn malformed_artifact_specs_are_refused_not_quoted() {
+    let dir = scratch("artifact-refusals");
+    let (salt, seed) = fleet_files(&dir);
+    let out = dir.join("store");
+    let zeros = "0".repeat(64);
+    for bad in [
+        "not-a-sha:backend:/usr/bin:755".to_string(),
+        format!("{zeros}:back end:/usr/bin:755"), // space in name
+        format!("{zeros}:backend:usr/bin:755"),   // relative dest
+        format!("{zeros}:backend:/usr/bin:9999"), // bad mode
+        format!("{zeros}:backend:/usr/bin"),      // 3 parts
+    ] {
+        let output = conwrt()
+            .args(["provision", "envelope"])
+            .arg("--profile")
+            .arg(profile(&dir))
+            .args(["--model-id", MODEL])
+            .args(["--mac", MAC])
+            .args(["--epoch", "1"])
+            .arg("--fleet-salt-file")
+            .arg(&salt)
+            .arg("--signing-key-file")
+            .arg(&seed)
+            .arg("--out")
+            .arg(&out)
+            .arg("--artifact")
+            .arg(&bad)
+            .args(["--dir", &repo_models()])
+            .output()
+            .expect("run");
+        assert!(!output.status.success(), "the spec {bad:?} must be refused");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("--artifact"),
+            "the refusal names the argument"
+        );
+    }
+}
