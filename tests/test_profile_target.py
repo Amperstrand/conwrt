@@ -11,6 +11,14 @@ bundle. The flow render used to resolve digits only, so the one model on
 A track is never rendered as itself, whatever went wrong with the lookup:
 the listing unreadable is answered from the bundle, a track no source
 names is refused (profile.target.UnresolvedTrack).
+
+A firmware URL names a file, and which file is upstream's to decide (#1413):
+``.img.gz`` here, ``.tar`` there, a combined image on x86, a profile renamed
+between releases, a model with no image in the release at all. It is read
+from the release's own ``profiles.json`` through one rule
+(profile.target.candidate_images); the listing unreadable, from the ``#
+firmware:`` lines of the committed bundle; nothing able to say — the old
+rule's name, marked unchecked, which a bake refuses.
 """
 from __future__ import annotations
 
@@ -38,14 +46,19 @@ DOWNLOADS = "https://downloads.openwrt.org/releases/"
 LISTING = ["18.06.10", "23.05.5", "24.10.8", "24.11.0", "25.12.7", "25.12.10"]
 
 
-def _live_module():
+def _live_module(images: str = "frozen"):
     """The module as it ships, in a copy of its own with caches of its own.
     The unit tier's freeze replaces the module attributes (`target.*`); a
     test of the real lookup chain — the fallback, the refusal — patches the
-    listing on the copy."""
+    listing on the copy. The copy gets the tier's freeze of the image
+    listing ("unreadable") unless a test wants the shipped one
+    (`images="live"`): a render through the copy would otherwise read
+    profiles.json off the network."""
     spec = importlib.util.spec_from_file_location("profile.target", target.__file__)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    if images == "frozen":
+        module.release_images = lambda release, target_dir: None
     return module
 
 
@@ -313,6 +326,7 @@ def test_a_file_that_is_not_a_bundle_records_nothing(tmp_path, text):
     path = tmp_path / "wizard-bundle.json"
     path.write_text(text)
     assert target.bundle_releases(path) == []
+    assert target.bundle_images(path) == {}
 
 
 def test_the_committed_bundle_records_a_release_for_every_track_it_offers():
@@ -330,6 +344,325 @@ def test_the_committed_bundle_names_a_release_in_every_render():
     catch is test_generate_site.py's table."""
     from generate_site import unreleased_renders
     assert unreleased_renders(json.loads(BUNDLE.read_text())) == []
+
+
+# --- the image: which file a firmware URL names (#1413) --------------------
+
+def _image(name: str, kind: str = "sysupgrade") -> dict:
+    return {"name": name, "type": kind}
+
+
+@pytest.mark.parametrize("images, kind, expected", [
+    ([_image("a-rpi-4-ext4-sysupgrade.img.gz"), _image("a-rpi-4-squashfs-sysupgrade.img.gz")],
+     "sysupgrade", ["a-rpi-4-squashfs-sysupgrade.img.gz"]),
+    ([_image("a-generic-squashfs-combined.img.gz", "combined"),
+      _image("a-generic-squashfs-combined-efi.img.gz", "combined-efi"),
+      _image("a-generic-squashfs-rootfs.img.gz", "rootfs")],
+     "sysupgrade", ["a-generic-squashfs-combined-efi.img.gz"]),      # x86: no sysupgrade image, a combined one
+    ([_image("a-generic-ext4-combined.img.gz", "combined"),
+      _image("a-generic-ext4-combined-efi.img.gz", "combined-efi")],
+     "sysupgrade", ["a-generic-ext4-combined-efi.img.gz"]),
+    ([_image("a-ext4-sysupgrade.img.gz")], "sysupgrade", ["a-ext4-sysupgrade.img.gz"]),
+    ([_image("a-squashfs-sysupgrade.bin")], "factory", []),
+    ([_image("a-squashfs-factory.bin", "factory"), _image("a-squashfs-sysupgrade.bin")],
+     "factory", ["a-squashfs-factory.bin"]),
+    ([_image("a-squashfs-sysupgrade.bin"), _image("a-squashfs-sysupgrade.itb")],
+     "sysupgrade", ["a-squashfs-sysupgrade.bin", "a-squashfs-sysupgrade.itb"]),   # not the rule's to pick
+    ([{"type": "sysupgrade"}, {"name": "a-squashfs-sysupgrade.bin"}], "sysupgrade", []),
+    ([], "sysupgrade", []),
+], ids=["squashfs first", "x86", "x86 without squashfs", "no squashfs published", "no such kind",
+        "the kind only", "two", "an entry with no name or type", "no images"])
+def test_the_image_is_the_kind_s_squashfs_one_the_combined_efi_one_on_x86(images, kind, expected):
+    assert target.candidate_images(images, kind) == expected
+
+
+RPI = "openwrt-25.12.7-bcm27xx-bcm2711-rpi-4-squashfs-sysupgrade.img.gz"
+LISTED = {"rpi-4": [_image(RPI)], "rpi-3": []}
+PROFILES = json.dumps({"profiles": {"rpi-4": {"images": LISTED["rpi-4"]}, "rpi-3": {"images": []}}})
+PROFILES_URL = f"{DOWNLOADS}25.12.7/targets/bcm27xx/bcm2711/profiles.json"
+RPI_DIR = f"{DOWNLOADS}25.12.7/targets/bcm27xx/bcm2711/"
+
+
+def test_the_images_are_read_from_the_release_s_own_listing(monkeypatch):
+    calls = _answer_with(monkeypatch, lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout=PROFILES))
+    assert _live_module(images="live").release_images("25.12.7", "bcm27xx/bcm2711") == LISTED
+    assert calls == [["curl", "-s", "--max-time", "10", PROFILES_URL]]
+
+
+@pytest.mark.parametrize("shape, answer", [
+    ("curl could not run", OSError("no route")),
+    ("curl could not resolve the host", subprocess.CompletedProcess([], 6, stdout="")),
+    ("curl was cut short", subprocess.CompletedProcess([], 18, stdout=PROFILES[:60])),
+    ("a file that is not there", subprocess.CompletedProcess([], 0, stdout="<html>404 Not Found</html>")),
+    ("an answer that is not the listing", subprocess.CompletedProcess([], 0, stdout='{"profiles": 7}')),
+    ("a listing with no profiles", subprocess.CompletedProcess([], 0, stdout='{"profiles": {}}')),
+])
+def test_an_image_listing_that_cannot_be_read_is_none(monkeypatch, shape, answer):
+    """Every shape a failed read has. An empty listing is one of them: read
+    as an answer, it would say of every profile that the release publishes
+    no image for it."""
+
+    def run(cmd):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    calls = _answer_with(monkeypatch, run)
+    release_images = _live_module(images="live").release_images
+    assert release_images("25.12.7", "bcm27xx/bcm2711") is None
+    assert len(calls) == 1
+
+
+def test_the_image_listing_is_read_once_per_release_and_target_and_hour(monkeypatch):
+    calls = _answer_with(monkeypatch, lambda cmd: subprocess.CompletedProcess(cmd, 0, stdout=PROFILES))
+    live = _live_module(images="live")
+    assert live.release_images("25.12.7", "bcm27xx/bcm2711") == LISTED
+    assert live.release_images("25.12.7", "bcm27xx/bcm2711") == LISTED
+    assert len(calls) == 1, "one listing per release and target"
+    assert live.release_images("25.12.7", "x86/64") == LISTED
+    assert calls[-1] == ["curl", "-s", "--max-time", "10", f"{DOWNLOADS}25.12.7/targets/x86/64/profiles.json"]
+    key = ("25.12.7", "bcm27xx/bcm2711")
+    stamp, listed = live._images_cache[key]
+    live._images_cache[key] = (stamp - live._IMAGES_TTL - 1, listed)
+    live.release_images(*key)
+    assert len(calls) == 3, "an hour later it is read again"
+
+
+def test_a_read_that_failed_is_asked_again_soon_and_never_cached_for_the_hour(monkeypatch):
+    """A bake renders 87 lines and a render asks once each: unreadable on
+    every ask, an offline bake waits out a timeout per line. A failure kept
+    for the hour would hide the network coming back."""
+    answers = iter([subprocess.CompletedProcess([], 6, stdout=""),
+                    subprocess.CompletedProcess([], 0, stdout=PROFILES)])
+    calls = _answer_with(monkeypatch, lambda cmd: next(answers))
+    live = _live_module(images="live")
+    key = ("25.12.7", "bcm27xx/bcm2711")
+    assert live.release_images(*key) is None
+    assert live.release_images(*key) is None and len(calls) == 1, "asked again at once"
+    stamp, _ = live._images_cache[key]
+    live._images_cache[key] = (stamp - live._IMAGES_RETRY - 1, None)
+    assert live.release_images(*key) == LISTED, "and used once it can be read"
+    assert len(calls) == 2
+
+
+def _listing(live, monkeypatch, profiles: dict) -> None:
+    """The copy's image listing, readable, saying *profiles* for every target."""
+    monkeypatch.setattr(live, "release_images", lambda release, target_dir: profiles)
+
+
+def test_the_firmware_url_names_the_file_the_release_lists(monkeypatch):
+    """The #1413 instance: the URL used to be built, `…-rpi-4-squashfs-
+    sysupgrade.bin` for every model — a 404 for this one. The listing's
+    file, where the listing says other than the bundle's record: the record
+    stands in for an unreadable listing only, and says squashfs here."""
+    live = _live_module()
+    ext4 = _image("openwrt-25.12.7-bcm27xx-bcm2711-rpi-4-ext4-sysupgrade.img.gz")
+    _listing(live, monkeypatch, {"rpi-4": [ext4]})
+    assert live.firmware_image(load_model("raspberrypi-4b"), version="25.12.7") == (RPI_DIR + ext4["name"], True)
+    _listing(live, monkeypatch, LISTED)
+    assert live.firmware_image_url(load_model("raspberrypi-4b"), version="25.12.7") == RPI_DIR + RPI
+
+
+def test_the_tier_keeps_an_image_lookup_off_the_network(monkeypatch):
+    """No fixture of this test's own: the tier's freeze
+    (tests/conftest.py, `_frozen_release_tracks`) is what a render's image
+    lookup asks in the unit tier. Removed, the renders go back to the
+    listing and every one of them stays green — answered from the bundle's
+    record, or from the network — this is the one that turns red: a listing
+    nothing has cached, asked for through the module a render uses, must
+    not reach curl."""
+    if os.environ.get("CONWRT_REAL_NETWORK") == "1":
+        pytest.skip("this tier wants the real network")
+    started: list[str] = []
+    real_run = subprocess.run
+
+    def recording_run(cmd, *args, **kwargs):
+        if cmd[0] == "curl":
+            started.append(cmd[0])
+            raise OSError("the unit tier has no network")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", recording_run)
+    assert target.release_images("25.12.7", "a/target-no-render-names") is None
+    assert started == [], "the lookup reached curl"
+
+
+@pytest.mark.parametrize("profiles", [{"rpi-3": []}, {"rpi-4": []}, {"rpi-4": [_image("a-squashfs-factory.bin", "factory")]}],
+                         ids=["the profile is not listed", "no image of the kind", "another kind only"])
+def test_a_profile_the_release_publishes_no_such_image_for_has_none(monkeypatch, profiles):
+    live = _live_module()
+    _listing(live, monkeypatch, profiles)
+    assert live.firmware_image(load_model("raspberrypi-4b"), version="25.12.7") == ("", True)
+
+
+def test_an_unreadable_listing_is_answered_from_the_bundle_s_record(capsys):
+    """Offline, the file is the one the committed bundle recorded for the
+    model in that release — and nothing is announced: for a release, a
+    file once listed stays listed, so the record is as good as the listing."""
+    recorded = target.newest_release(target.bundle_releases(), "25")
+    published = target.bundle_images(BUNDLE)[("glinet-mt3000", recorded)]
+    assert published, "the committed bundle names no image for glinet-mt3000 on the 25.x release"
+    url, checked = _live_module().firmware_image(load_model("glinet-mt3000"), version=recorded)
+    assert (url, checked) == (f"{DOWNLOADS}{recorded}/targets/mediatek/filogic/{published}", True)
+    assert capsys.readouterr() == ("", "")
+
+
+def test_a_model_the_bundle_says_has_no_image_has_none_offline_too():
+    recorded = target.newest_release(target.bundle_releases(), "25")
+    assert ("zyxel-lte3316-m604", recorded) in target.bundle_images(BUNDLE)
+    assert _live_module().firmware_image(load_model("zyxel-lte3316-m604"), version=recorded) == ("", True)
+
+
+def test_offline_a_release_the_bundle_does_not_record_is_the_old_rule_s_url_marked_unchecked():
+    """What nothing could say: the name the old rule built, with `checked`
+    False — a render marks it (FIRMWARE_UNCHECKED) and a bake refuses it."""
+    assert "23.05.5" not in target.bundle_releases(), "the premise: a release the bundle does not record"
+    assert _live_module().firmware_image(load_model("raspberrypi-4b"), version="23.05.5") == (
+        "https://downloads.openwrt.org/releases/23.05.5/targets/bcm27xx/bcm2711/"
+        "openwrt-23.05.5-bcm27xx-bcm2711-rpi-4-squashfs-sysupgrade.bin", False)
+
+
+def test_a_readable_image_listing_decides_even_where_the_bundle_says_otherwise(monkeypatch):
+    """Only an unreadable listing is stood in for. Readable, it is the
+    answer — as for a release (above), for a file."""
+    live = _live_module()
+    recorded = target.newest_release(target.bundle_releases(), "25")
+    _listing(live, monkeypatch, {})
+    assert live.firmware_image(load_model("glinet-mt3000"), version=recorded) == ("", True)
+
+
+def test_two_images_the_rule_cannot_tell_apart_are_the_bundle_s_to_answer(monkeypatch):
+    live = _live_module()
+    recorded = target.newest_release(target.bundle_releases(), "25")
+    two = [_image(f"openwrt-{recorded}-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin"),
+           _image(f"openwrt-{recorded}-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.itb")]
+    _listing(live, monkeypatch, {"glinet_gl-mt3000": two})
+    published = target.bundle_images(BUNDLE)[("glinet-mt3000", recorded)]
+    model = load_model("glinet-mt3000")
+    assert live.firmware_image(model, version=recorded) == (f"{DOWNLOADS}{recorded}/targets/mediatek/filogic/{published}", True)
+    url, checked = live.firmware_image(model, version="23.05.5")
+    assert checked is False and url.endswith("openwrt-23.05.5-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin")
+
+
+def test_a_recorded_file_that_is_not_the_model_s_target_s_is_not_used(tmp_path, monkeypatch):
+    """The record is keyed by model and release; a model moved to another
+    target after the bake would be handed the old target's file in the new
+    target's directory."""
+    live = _live_module()
+    path = tmp_path / "wizard-bundle.json"
+    _write_firmware_bundle(path, {"25": ("25.12.7", f"{DOWNLOADS}25.12.7/targets/a/b/openwrt-25.12.7-a-b-p-squashfs-sysupgrade.bin")})
+    read = live.bundle_images
+    monkeypatch.setattr(live, "bundle_images", lambda: read(path))
+    a_model = {"id": "a-model", "openwrt": {"target": "a/b", "profile": "p", "version": "25.12.7"}}
+    assert live.firmware_image(a_model) == (f"{DOWNLOADS}25.12.7/targets/a/b/openwrt-25.12.7-a-b-p-squashfs-sysupgrade.bin", True)
+    moved = {**a_model, "openwrt": {**a_model["openwrt"], "target": "x/y"}}
+    assert live.firmware_image(moved) == (f"{DOWNLOADS}25.12.7/targets/x/y/openwrt-25.12.7-x-y-p-squashfs-sysupgrade.bin", False)
+
+
+def _write_firmware_bundle(path: Path, lines: dict[str, tuple[str, str]]) -> None:
+    """A bundle of one model and one flow: option → (the release its header
+    names, what its `# firmware:` line says)."""
+    path.write_text(json.dumps({"rendered": {"a-model": {"a-flow": {
+        option: {"shell": "#!/bin/sh\n# conwrt flow: a-flow on a-model\n"
+                           f"# OpenWrt {release} · a · m\n# firmware: {said}\nset -e\n",
+                 "markdown": ""}
+        for option, (release, said) in lines.items()}}}}))
+
+
+def test_the_bundle_records_the_firmware_file_of_each_model_and_release(tmp_path):
+    path = tmp_path / "wizard-bundle.json"
+    url = f"{DOWNLOADS}24.10.8/targets/a/b/openwrt-24.10.8-a-b-p-squashfs-sysupgrade.bin"
+    none = "none — downloads.openwrt.org publishes no 25.12.7 sysupgrade image for profile p on a/b"
+    _write_firmware_bundle(path, {"24": ("24.10.8", url), "25": ("25.12.7", none)})
+    assert target.bundle_images(path) == {
+        ("a-model", "24.10.8"): "openwrt-24.10.8-a-b-p-squashfs-sysupgrade.bin", ("a-model", "25.12.7"): ""}
+    _write_firmware_bundle(path, {"25": ("25.12.7", f"{url} {target.FIRMWARE_UNCHECKED}")})
+    stamp = path.stat()
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000))
+    assert target.bundle_images(path) == {}, "a URL no source named records nothing; a rebaked bundle is read again"
+    assert target.bundle_images(tmp_path / "missing.json") == {}
+
+
+def test_what_a_render_says_of_its_firmware_is_what_the_record_and_the_gate_read():
+    """One sentence, three readers. The renderer writes it from
+    FIRMWARE_NONE; the record (bundle_images) and the bake's gate
+    (generate_site._render_problem) parse it with the patterns beside it.
+    A template and a pattern that drift apart read "no image" as "unchecked"."""
+    said = target.FIRMWARE_NONE.format(release="25.12.7", kind="sysupgrade", profile="zyxel_lte3316-m604", target="ramips/mt7620")
+    assert target.FIRMWARE_NONE_IN_SHELL.search(f"#!/bin/sh\n# firmware: {said}\nset -e\n").group(1) == "25.12.7"
+    assert target.FIRMWARE_NONE_IN_MARKDOWN.search(f"> Firmware: {said}\n").group(1) == "25.12.7"
+    assert target.FIRMWARE_NONE_IN_SHELL.search(f"# firmware: {RPI_DIR + RPI} {target.FIRMWARE_UNCHECKED}\n") is None
+    url = RPI_DIR + RPI
+    assert target.FIRMWARE_UNCHECKED_IN_SHELL.search(f"# firmware: {url} {target.FIRMWARE_UNCHECKED}\n").group(1) == url
+    assert target.FIRMWARE_UNCHECKED_IN_MARKDOWN.search(f"> Firmware: `{url}` {target.FIRMWARE_UNCHECKED}\n").group(1) == url
+    assert target.FIRMWARE_UNCHECKED_IN_SHELL.search(f"# firmware: {said}\n") is None
+
+
+def test_the_committed_bundle_records_a_firmware_answer_for_every_model_and_release():
+    """docs/wizard-bundle.json is what the site publishes, and offline what
+    a render reads (the unit tier's freeze stands in no listing). Every
+    (model, release) it renders has an answer — a file, or "none" — and the
+    models without an image on the offered line are these, by name: a
+    species added to that list is a decision, not a count."""
+    bundle = json.loads(BUNDLE.read_text())
+    releases = target.bundle_releases(BUNDLE)
+    rendered = {(model_id, release) for model_id in bundle["rendered"] for release in releases}
+    recorded = target.bundle_images(BUNDLE)
+    assert set(recorded) == rendered
+    assert sorted(model_id for (model_id, _), name in recorded.items() if name == "") == [
+        "zyxel-gs1900-24e",       # its profile was renamed in 25.x (zyxel_gs1900-24e-a1)
+        "zyxel-gs1920-24",        # on snapshot: no stable release lists it
+        "zyxel-lte3316-m604",     # a custom build; the vanilla image does not boot usefully
+    ]
+
+
+@pytest.mark.parametrize("model_id, tail", [
+    ("raspberrypi-4b", "-rpi-4-squashfs-sysupgrade.img.gz"),
+    ("ubnt-edgerouter-6p", "-ubnt_edgerouter-6p-squashfs-sysupgrade.tar"),
+    ("virtual-x86-64", "-generic-squashfs-combined-efi.img.gz"),
+    ("zyxel-wx5600-t0", "-zyxel_wx5600-t0-ubootmod-squashfs-sysupgrade.itb"),
+])
+def test_the_committed_bundle_names_the_files_that_are_not_squashfs_sysupgrade_bin(model_id, tail):
+    """The four #1413 instances on the offered line that the old rule got
+    wrong while the model has an image: a file the release lists, named as
+    the release names it."""
+    release, = target.bundle_releases(BUNDLE)
+    assert target.bundle_images(BUNDLE)[(model_id, release)].endswith(tail)
+
+
+@pytest.mark.parametrize("model_id, profile, target_dir", [
+    ("zyxel-gs1900-24e", "zyxel_gs1900-24e", "realtek/rtl838x"),
+    ("zyxel-gs1920-24", "zyxel_gs1920-24hp-v1", "realtek/rtl839x"),
+    ("zyxel-lte3316-m604", "zyxel_lte3316-m604", "ramips/mt7620"),
+])
+def test_a_model_with_no_image_in_the_release_is_rendered_as_saying_so(model_id, profile, target_dir):
+    """Not a URL that answers 404 — the sentence, in both renders."""
+    bundle = json.loads(BUNDLE.read_text())
+    release, = target.bundle_releases(BUNDLE)
+    render = bundle["rendered"][model_id]["net4sats"][bundle["versions"][0]]
+    said = target.FIRMWARE_NONE.format(release=release, kind="sysupgrade", profile=profile, target=target_dir)
+    assert f"# firmware: {said}\n" in render["shell"]
+    assert f"> Firmware: {said}\n" in render["markdown"]
+
+
+def test_the_committed_bundle_names_files_their_releases_list():
+    """The network half of #1413, by hand (`CONWRT_REAL_NETWORK=1 pytest
+    tests/test_profile_target.py`): what the bundle recorded is what each
+    release's own listing says today. The unit tier cannot ask it — its
+    listing is the bundle's own record — and the weekly watch is #1391's."""
+    if os.environ.get("CONWRT_REAL_NETWORK") != "1":
+        pytest.skip("wants the real network: CONWRT_REAL_NETWORK=1")
+    from model_loader import list_models
+    recorded = target.bundle_images(BUNDLE)
+    wrong = []
+    for model in list_models():
+        for (_, release), name in recorded.items():
+            if _ != model["id"]:
+                continue
+            url, checked = target.firmware_image(model, version=release)
+            if not checked or (url.rsplit("/", 1)[-1] if url else "") != name:
+                wrong.append((model["id"], release, name, url, checked))
+    assert wrong == []
 
 
 # --- the ASU request: the same rule over another list ----------------------

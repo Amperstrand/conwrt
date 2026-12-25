@@ -326,6 +326,38 @@ def test_an_unreadable_listing_renders_the_release_the_bundle_recorded(monkeypat
         f"track 25 is {recorded}, the release wizard-bundle.json recorded when it was last baked\n")
 
 
+def test_a_model_with_no_image_in_the_release_reads_so_at_the_top_of_its_script(capsys):
+    """#1413. The header of every script named a firmware image built from
+    the model's target and profile — for a species whose profile the release
+    does not list, a URL that answers 404. It says what is the case, in
+    both renders: none is published — for which profile, on which target."""
+    import profile.target as target
+
+    recorded = target.newest_release(target.bundle_releases(), "25")
+    said = (f"none — downloads.openwrt.org publishes no {recorded} sysupgrade image "
+            "for profile zyxel_lte3316-m604 on ramips/mt7620")
+    for command, line in (("script", f"# firmware: {said}\n"), ("instructions", f"> Firmware: {said}\n")):
+        rc = cmd_flow(_args(flow_command=command, flow="net4sats", model_id="zyxel-lte3316-m604",
+                            version="25", overrides=_net4sats_placeholders()))
+        assert rc == 0, command
+        assert line in capsys.readouterr().out, command
+
+
+def test_offline_a_release_the_bundle_does_not_record_marks_its_firmware_url_unchecked(capsys):
+    """Nothing can say which file a release publishes for a model — no
+    listing, no record — and the old rule's URL is what there is: printed
+    as before, and marked, where it used to be printed as fact. A bake
+    refuses it (test_generate_site.py); `conwrt flow` still renders."""
+    import profile.target as target
+
+    url = ("https://downloads.openwrt.org/releases/23.05.5/targets/mediatek/filogic/"
+           "openwrt-23.05.5-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin")
+    rc = cmd_flow(_args(flow_command="script", flow="net4sats", model_id="glinet-mt3000",
+                        version="23.05.5", overrides=_net4sats_placeholders()))
+    assert rc == 0
+    assert f"# firmware: {url} {target.FIRMWARE_UNCHECKED}\n" in capsys.readouterr().out
+
+
 def test_the_wizard_publishes_the_script_the_cli_runs(capsys, frozen_wizard_versions):
     """docs/wizard.html promises "the exact shell script ... conwrt would
     run — no drift". The default password step used to be inserted by the
