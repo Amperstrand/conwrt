@@ -13,6 +13,10 @@ criterion. Adjust after every milestone retro.
 > [ucode-roadmap.md](ucode-roadmap.md) (U0–U7), decided by
 > [ADR-0017](../adr/ADR-0017-ucode-on-device-layer.md).
 
+> **Separate programme:** the router state fabric track lives at
+> [state-fabric-roadmap.md](state-fabric-roadmap.md) (S0–S5), decided by
+> [ADR-0018](../adr/ADR-0018-router-states-and-safe-base.md).
+
 ```
 M0 design ──► M1 foundation ──► M2 native CLI ──► M3 agent ──► M4 openwrt agent
                     │                                          └──────────► M5 mcu agents ──► M6 standalone mcu
