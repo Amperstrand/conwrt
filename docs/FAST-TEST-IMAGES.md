@@ -121,9 +121,12 @@ rather than reaching ASU. It is also the fast path to
 **The one value that can differ from the live flash:** a branch-track
 version. Offline it resolves from the release the committed wizard bundle
 recorded (`docs/wizard-bundle.json`, what `scripts/generate_site.py` baked
-against the downloads listing) and the output says
-`version_source: pinned-fallback`; live, ASU's `latest.json` may name a
-newer patch release of the same branch. There is no hand-written table of
+against the downloads listing — the 25.x track only since #1433) and the
+output says `version_source: pinned-fallback`; live, ASU's `latest.json`
+may name a newer patch release of the same branch. A track the bundle does
+not record, 24.x today, is left as asked offline and marked
+`version_source: unresolved` (`docs/DEPRECATION-24.10.md`, "The wizard
+offers 25.x only"). There is no hand-written table of
 tracks any more (`_BRANCH_FALLBACK`, removed 2026-12-24, #1390).
 
 ## 4. The one-command bench flash (OpenWrt 25.x)

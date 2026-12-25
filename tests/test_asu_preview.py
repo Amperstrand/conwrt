@@ -113,7 +113,7 @@ def _stub_network(monkeypatch, images_dir: Path, *, poll=None):
     monkeypatch.setattr(fm, "IMAGES_DIR", images_dir)
     monkeypatch.setattr(firmware, "IMAGES_DIR", images_dir)
     monkeypatch.setattr(fm.time, "sleep", lambda s: None)
-    monkeypatch.setattr(fm, "_latest_versions_cache", [_recorded("25"), _recorded("24")])
+    monkeypatch.setattr(fm, "_latest_versions_cache", [_recorded("25")])     # the 25.x line: all the bundle records
     return posts, gets
 
 
@@ -172,7 +172,8 @@ class TestOffline:
         attempts = _block_every_socket(monkeypatch)
         rows = ap.all_models()
         assert attempts == []
-        assert len(rows) == len(list(__import__("model_loader").list_models()))
+        models = __import__("model_loader").list_models()
+        assert len(rows) == len(models)
         by_model = {r["model"]: r for r in rows}
         # What a track means offline is what the committed wizard bundle was
         # baked with — read from it, never a literal here: the literal this
@@ -180,8 +181,7 @@ class TestOffline:
         # disagreed.
         recorded = target.bundle_releases()
         latest_25 = target.newest_release(recorded, "25")
-        latest_2410 = target.newest_release(recorded, "24.10")
-        assert latest_25 and latest_2410, "the bundle records no 25.x / 24.10.x release"
+        assert latest_25, "the bundle records no 25.x release"
         assert by_model[MODEL]["asu_version"] == latest_25
         # The ASU path reads openwrt.version and never the vanilla-image pin
         # (openwrt.release). The COVR-X1860 A1 is qualified on 25 and bakes
@@ -190,10 +190,22 @@ class TestOffline:
         # 24.10.2 for its image, and bakes the latest 25.x all the same.
         assert by_model["dlink-covr-x1860-a1"]["asu_version"] == latest_25
         assert by_model["zyxel-gs1900-24e"]["asu_version"] == latest_25
-        # The Pi carries a minor track, not a major one.
-        assert by_model["raspberrypi-4b"]["asu_version"] == latest_2410
+        # The bundle records the 25.x line only (#1433). Offline it resolves
+        # nothing for a species qualified on another line — the Pi carries a
+        # minor track, not a major one, and used to bake the 24.10.x the
+        # bundle recorded. The row is left as asked and marked unresolved:
+        # never a release guessed from elsewhere.
+        declared = {m["id"]: str(m.get("openwrt", {}).get("version", "")) for m in models}
+        off_line = sorted(mid for mid, v in declared.items() if v and v != "snapshot" and not v.startswith("25"))
+        on_line = sorted(mid for mid, v in declared.items() if v.startswith("25"))
+        assert off_line and on_line, "this file no longer reaches both kinds of row"
+        unresolved = {r["model"]: r for r in rows if r["version_source"] == "unresolved"}
+        assert sorted(unresolved) == off_line
+        for mid in off_line:
+            assert (unresolved[mid]["requested_version"], unresolved[mid]["asu_version"]) == (declared[mid], declared[mid]), mid
+        assert [by_model[mid]["asu_version"] for mid in on_line] == [latest_25] * len(on_line)
         assert by_model["zyxel-gs1920-24"]["asu_version"] == "SNAPSHOT"
-        assert {r["version_source"] for r in rows} == {"pinned-fallback", "alias"}
+        assert {r["version_source"] for r in rows} == {"pinned-fallback", "alias", "unresolved"}
 
 
 class TestResolveAsuVersionOffline:
@@ -204,12 +216,16 @@ class TestResolveAsuVersionOffline:
         monkeypatch.setattr(fm, "_latest_versions_cache", None)
         recorded = target.bundle_releases()
         assert fm.resolve_asu_version("25", offline=True) == target.newest_release(recorded, "25")
-        assert fm.resolve_asu_version("24", offline=True) == target.newest_release(recorded, "24")
-        assert fm.resolve_asu_version("24.10", offline=True) == target.newest_release(recorded, "24.10")
+        # The bundle records the 25.x line only (#1433): offline, that is all
+        # it can answer for. A 24.x track comes back as asked, as "23" does.
+        assert target.newest_release(recorded, "24.10") == ""
+        assert fm.resolve_asu_version("24", offline=True) == "24"
+        assert fm.resolve_asu_version("24.10", offline=True) == "24.10"
         assert fm.resolve_asu_version("snapshot", offline=True) == "SNAPSHOT"
         assert fm.resolve_asu_version("25.12.6", offline=True) == "25.12.6"
         assert fm.resolve_asu_version("23", offline=True) == "23"
         assert fm.version_source("25", fm.resolve_asu_version("25", offline=True), offline=True) == "pinned-fallback"
+        assert fm.version_source("24.10", fm.resolve_asu_version("24.10", offline=True), offline=True) == "unresolved"
 
     def test_version_source_labels(self, monkeypatch):
         monkeypatch.setattr(fm, "_latest_versions_cache", ["25.12.6", "24.10.8"])
@@ -229,16 +245,16 @@ class TestResolveAsuVersionOffline:
         """A list that was read and has no such track is not an unreachable
         one; the log used to say "unreachable" for both."""
         import logging
-        recorded = target.newest_release(target.bundle_releases(), "24")
-        assert recorded, "the committed bundle records no 24.x release"
+        recorded = target.newest_release(target.bundle_releases(), "25")
+        assert recorded, "the committed bundle records no 25.x release"
         with caplog.at_level(logging.WARNING, logger=fm.logger.name):
-            monkeypatch.setattr(fm, "_latest_versions_cache", ["25.12.7"])
-            assert fm.resolve_asu_version("24") == recorded
+            monkeypatch.setattr(fm, "_latest_versions_cache", ["24.10.8"])
+            assert fm.resolve_asu_version("25") == recorded
             monkeypatch.setattr(fm, "_latest_versions_cache", [])
-            assert fm.resolve_asu_version("24") == recorded
+            assert fm.resolve_asu_version("25") == recorded
         assert [record.getMessage() for record in caplog.records] == [
-            f"{fm.LATEST_VERSIONS_URL} lists no 24.x stable release (1 listed) — using the wizard bundle's 24 -> {recorded}",
-            f"{fm.LATEST_VERSIONS_URL} unreachable — using the wizard bundle's 24 -> {recorded}",
+            f"{fm.LATEST_VERSIONS_URL} lists no 25.x stable release (1 listed) — using the wizard bundle's 25 -> {recorded}",
+            f"{fm.LATEST_VERSIONS_URL} unreachable — using the wizard bundle's 25 -> {recorded}",
         ]
 
     def test_offline_without_dry_run_refuses_before_any_request(self, tmp_path, monkeypatch):
@@ -529,7 +545,7 @@ class TestCli:
         assert ap.cmd_asu_preview(ns) == 0
         out = capsys.readouterr().out
         assert attempts == []
-        assert "OFFLINE" in out and "ASU REJECTS" in out            # unresolved track is loud
+        assert "OFFLINE" in out and "!! a branch track left as asked" in out   # unresolved track is loud
         assert "10.62.54.1" in out                                   # mac-hash for --router-mac
         assert "--- defaults script" in out and "uci set dhcp.lan.ignore='1'" in out
 
@@ -539,6 +555,24 @@ class TestCli:
         assert doc["after_first_boot"] == {
             "lan_ip_mode": "mac-hash", "address": "10.<mac-hash>.<mac-hash>.1/24",
             "for_this_unit": "10.62.54.1", "lan_dhcp_disabled": True}
+
+    def test_a_species_off_the_offered_line_is_not_said_to_be_rejected_by_asu(self, tmp_path, monkeypatch, capsys):
+        """#1433: the wizard bundle records the 25.x line only, so offline it
+        resolves nothing for a species qualified on 24.10. ASU does build
+        24.10.x; the note used to say it rejects the track."""
+        _defaults(tmp_path, monkeypatch)
+        _stub_network(monkeypatch, tmp_path / "images")
+        attempts = _block_every_socket(monkeypatch)
+        ns = SimpleNamespace(all=False, model_id="extreme-networks-ws-ap3915i", ssh_key=_key(tmp_path), password=None,
+                             no_password=True, wan_ssh=False, flash_method=None, version=None,
+                             router_mac="00:11:22:33:44:55", json_out=False, script=True)
+        assert ap.cmd_asu_preview(ns) == 0
+        out = capsys.readouterr().out
+        assert attempts == []
+        assert ('!! a branch track left as asked ("24"): the wizard bundle records no release of it, '
+                "and ASU was not consulted (offline)") in out
+        assert "Pass a full release: --version N.M.K" in out
+        assert "ASU REJECTS" not in out and "neither would ASU" not in out
 
     def test_error_paths(self, tmp_path, monkeypatch, capsys):
         _defaults(tmp_path, monkeypatch)

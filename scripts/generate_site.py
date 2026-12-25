@@ -8,9 +8,13 @@ Python remains the sole renderer and the published site can never drift from
 the CLI — the same flow renders the live run, the script, the Markdown, and
 the web page.
 
-The one thing the bundle cannot carry is time: a track ("24", "25") is
-whatever the latest stable OpenWrt release is when this runs. So the bundle
-is a record with a date — regenerate it when upstream publishes.
+The one thing the bundle cannot carry is time: a track ("25") is whatever
+the latest stable OpenWrt release is when this runs. So the bundle is a
+record with a date — regenerate it when upstream publishes. The wizard
+offers the project's line only (``offered_line``): the line of the default
+release, ``25.12.x``. A model qualified on another line is still listed,
+marked as such (``version_option`` ""), and the page says that what it
+shows is rendered for the offered track.
 
 Two gates stand before a bundle is written (main): a track that names no
 release stops the bake (profile.target.UnresolvedTrack — it used to be
@@ -57,6 +61,22 @@ def _serialize_params(params: dict) -> dict[str, dict[str, Any]]:
 
 def _placeholder_params(flow) -> dict[str, str]:
     return {name: "{{" + name + "}}" for name in flow.params}
+
+
+def offered_line() -> str:
+    """The OpenWrt line the wizard offers: the line the project is on.
+
+    Read from the default vanilla release (``conwrt.image_source``), which
+    ``scripts/gen_status.py`` keeps equal to the Rust default. The owner's
+    direction (2026-12-24): the project is on 25.x; 24.10 leaves the wizard.
+    """
+    from conwrt.image_source import DEFAULT_RELEASE
+    return DEFAULT_RELEASE.split(".")[0]
+
+
+def on_line(track: str, line: str) -> bool:
+    """Whether *track* names a release of *line*: "25" and "25.12" are on "25"."""
+    return track == line or track.startswith(line + ".")
 
 
 def offered_tracks(tracks: list[str], resolve) -> list[str]:
@@ -118,13 +138,15 @@ def build_bundle() -> dict[str, Any]:
         "params": _serialize_params(f.params),
     } for f in flow_registry().values()]
 
-    tracks = sorted({m["version"] for m in models if m["version"] and m["version"] != "snapshot"})
+    line = offered_line()
+    tracks = sorted({m["version"] for m in models
+                     if m["version"] and m["version"] != "snapshot" and on_line(m["version"], line)})
     resolve = target.latest_openwrt_version
     versions = offered_tracks(tracks, resolve)
     for m in models:
         # what the page preselects: the option that renders the model's own
-        # track ("" for a snapshot model — it has no option; the page takes
-        # the first)
+        # track. "" when there is none — a snapshot model, or one qualified
+        # on a line the wizard does not offer — and the page says so.
         m["version_option"] = "" if m["version"] == "snapshot" else version_option(m["version"], versions, resolve)
 
     rendered: dict[str, dict[str, dict[str, dict[str, str]]]] = {}
@@ -158,8 +180,13 @@ def _addons_bundle(sample_model: dict[str, Any]) -> list[dict[str, Any]]:
         placeholders = {k: "{{" + k + "}}" for k in ao.params}
         step = ao.build_step(placeholders)
         flow = Flow(name="_addon_" + name, description="", steps=[step])
-        shell_full = render_flow_shell(flow, sample_model, {})
-        md_full = render_flow_markdown(flow, sample_model, {})
+        # The sample model only shapes the rendering, and its own track need
+        # not be on the offered line (the first model of the registry is
+        # qualified on 24.10): an add-on is baked for the offered line. None
+        # of them names a release (the output starts at `# ---`).
+        line = offered_line()
+        shell_full = render_flow_shell(flow, sample_model, {}, version=line)
+        md_full = render_flow_markdown(flow, sample_model, {}, version=line)
         # The sample model only shapes the rendering. Where an add-on writes
         # the model into its output (a credentials record), the wizard fills
         # in the model the user actually selected.

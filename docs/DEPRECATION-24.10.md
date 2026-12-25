@@ -1,9 +1,11 @@
 # OpenWrt 24.10 is deprecated
 
 OpenWrt 25.12 is conwrt's default line. OpenWrt 24.10 is deprecated: it still
-works and nothing is refused, and every path that sources a 24.10.x image says
-so. Written 2026-12-11. The staged plan behind this page is #607; what it
-takes to move a unit is `docs/UPGRADE-TO-25.12.md`.
+works, nothing is refused for being on 24.10, and every path that sources a
+24.10.x image says so. Written 2026-12-11. The web wizard is the one place
+that left the line outright: it offers 25.x only ("The wizard offers 25.x
+only", #1433). The staged plan behind this page is #607; what it takes to
+move a unit is `docs/UPGRADE-TO-25.12.md`.
 
 ## What changed
 
@@ -42,6 +44,51 @@ platform floors"). The QEMU oracle already boots 25.12.5
 
 The warning depends on the release, not on how it was chosen: an explicit
 `--release 24.10.8` is honoured and warned the same way.
+
+## The wizard offers 25.x only
+
+The web wizard (`docs/wizard.html`) shows what `docs/wizard-bundle.json`
+holds, and `python3 scripts/generate_site.py` bakes that file. Since
+2026-12-24 (#1433) the bundle carries the 25.x track alone: `versions` is
+`["25"]`, the line of `DEFAULT_RELEASE` (`offered_line()` in
+`scripts/generate_site.py`), and every render it holds names 25.12.7 (baked
+2026-12-25).
+
+The 14 species whose `openwrt.version` is a 24.x track are still listed
+("Who is on what" counts 15 by the image they source: `zyxel-gs1900-24e`
+is qualified on 25 and sources 24.10.2). What the page shows for
+them is the 25.12 recipe, and it says so next to the recipe: "This model is
+qualified on OpenWrt 24, which this wizard does not offer. The recipe below
+is rendered for OpenWrt 25 and has not been run on this model." No
+`openwrt.version` was changed to get there: that field is a claim of
+qualification, not a preference. Before, the bundle held a `24` and a `25`
+render for every species alike, and the page could switch between them
+without saying which one the species had been run on.
+
+**The command line is not changed.** `conwrt flow` still renders a species
+on the track its `openwrt.version` names — the newest 24.10.x, with `opkg`
+in the header, for `extreme-networks-ws-ap3915i` — and prints no
+deprecation warning of its own: the warning under "What you see" is on the
+paths that source an image and at plan time, not on `flow`.
+
+**What it costs, offline.** When the downloads listing cannot be read, the
+committed bundle stands in for it (`latest_openwrt_version` in
+`scripts/profile/target.py`), and it now records the 25.x line only:
+
+- `conwrt flow` on a species qualified on 24.x, without `--version`, is
+  refused instead of rendered from the bundle's record:
+  `track "24" names no release — https://downloads.openwrt.org/releases/
+  could not be read, and wizard-bundle.json records no 24.x release. Pass a
+  full release (--version N.M.K).` Online nothing changes: the listing
+  decides.
+- `conwrt asu-preview` leaves such a species' track as asked and marks the
+  row `unresolved` (`resolve_asu_version` in
+  `scripts/firmware-manager.py`). The live `flash --request-image` is not
+  affected: it asks ASU's `latest.json`, which listed 24.10.8 on 2026-12-11.
+
+A species gets its own recipe back by leaving 24.10 ("How a species leaves
+24.10"): once `openwrt.version` says `25`, the next bake records it on the
+offered line.
 
 ## Who is on what
 
@@ -147,12 +194,19 @@ of qualification, not a preference.
   explicit override.
 - `scripts/check_version_pins.py` (`make check-pins`): prints the census of
   24.x species and how many of them pin `openwrt.release`.
+- `tests/test_generate_site.py`: the bundle offers the default's line only;
+  a species qualified on another line is listed, has no option of its own,
+  and the page says so next to the recipe ("The wizard offers 25.x only").
+  `tests/test_profile_target.py::test_offline_a_line_the_bundle_does_not_record_is_refused`
+  and `tests/test_asu_preview.py::TestOffline::test_all_models_resolves_offline`
+  hold the two offline consequences.
 
 ## Not part of this change
 
 - No refusal. #607's last step turns the planner's warning into a refusal once
   the oracle and the models are on 25.x.
 - No `openwrt.version` bump for any species, and no hardware was flashed.
-- `scripts/firmware-manager.py` keeps its own offline fallback table for ASU
-  branch tracks (`"25": "25.12.5"`). That is the ASU build path, not the
-  vanilla image, and is left as it is.
+- `scripts/firmware-manager.py` kept its own offline fallback table for ASU
+  branch tracks. That table is gone since #1390 (2026-12-24): the ASU path
+  resolves a track from ASU's `latest.json`, or from the committed wizard
+  bundle (`docs/version-pins-ssot.md`).

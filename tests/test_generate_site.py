@@ -12,16 +12,22 @@ import pytest
 
 import generate_site
 import profile.target as target
-from generate_site import build_bundle, main, offered_tracks, unreleased_renders, version_option
+from conwrt.image_source import DEFAULT_RELEASE
+from generate_site import build_bundle, main, offered_line, on_line, offered_tracks, unreleased_renders, version_option
+from model_loader import load_model
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_bundle_has_models_flows_versions_and_rendered():
+    """`versions` is the offered line and nothing else. It used to be every
+    line the models declare — `["24", "25"]` — so the wizard rendered 24.10
+    recipes for species qualified on 25.12, and the other way round (#1433)."""
     b = build_bundle()
     assert len(b["models"]) > 0
     assert any(f["name"] == "net4sats" for f in b["flows"])
-    assert "24" in b["versions"] and "25" in b["versions"]
+    assert b["versions"] == [offered_line()]
+    assert "24" not in b["versions"]
     assert len(b["rendered"]) == len(b["models"])
 
 
@@ -35,17 +41,74 @@ def test_net4sats_flow_exposes_param_schema():
 
 def test_rendered_templates_carry_placeholders_for_substitution():
     b = build_bundle()
-    shell = b["rendered"]["dlink-covr-x1860-a1"]["net4sats"]["24"]["shell"]
+    shell = b["rendered"]["dlink-covr-x1860-a1"]["net4sats"][offered_line()]["shell"]
     assert "{{upstream_ssid}}" in shell
     assert "{{upstream_key}}" in shell
 
 
-def test_version_dimension_switches_package_manager():
+def test_the_bundle_renders_the_offered_line_only():
+    """What replaced the version dimension. Every (model, flow) has one
+    option — the offered line — and every render speaks that line's package
+    manager: `apk`, never `opkg`. Read per render and named on failure: a
+    model left on another option is invisible in a count. (`radius-nas`
+    installs no package at all, so it is not asked for `apk add`.)"""
     b = build_bundle()
-    mt3000 = b["rendered"]["glinet-mt3000"]["net4sats"]
-    assert "opkg install" in mt3000["24"]["shell"]
-    assert "apk add" in mt3000["25"]["shell"]
-    assert "opkg install" not in mt3000["25"]["shell"]
+    line = offered_line()
+    for model_id, flows in b["rendered"].items():
+        for flow, options in flows.items():
+            assert set(options) == {line}, (model_id, flow, sorted(options))
+            for kind in ("shell", "markdown"):
+                assert "opkg install" not in options[line][kind], (model_id, flow, kind)
+            header = options[line]["shell"].splitlines()[2]
+            assert header.split(" · ")[-1] == "apk", (model_id, flow, header)
+    for flow in ("net4sats", "tollgate"):     # the flows that install packages
+        assert [m for m in b["rendered"] if "apk add" not in b["rendered"][m][flow][line]["shell"]] == [], flow
+
+
+def test_the_offered_line_is_the_line_of_the_default_release():
+    """The wizard offers the project's line: the line of the default vanilla
+    release, read where `conwrt source-image` reads it
+    (conwrt.image_source.DEFAULT_RELEASE) and written as a literal nowhere —
+    not here, not in the bake. When the default moves, the wizard moves with
+    it. The owner, 2026-12-24 (#1433): "openwrt 24 is not really interesting
+    for conwrt. we are focused on 25.x latest only for now"."""
+    assert offered_line() == DEFAULT_RELEASE.split(".")[0]
+    assert re.fullmatch(r"\d+", offered_line()), "a line is one number, as a model declares a major track"
+
+
+@pytest.mark.parametrize("track, on_it", [
+    ("25", True),
+    ("25.12", True),       # the same line, spelled with a minor
+    ("24", False),
+    ("24.10", False),
+    ("2", False),          # a prefix is not a line
+    ("255", False),
+    ("", False),
+])
+def test_what_is_on_the_offered_line(track, on_it):
+    assert on_line(track, "25") is on_it
+
+
+def test_a_model_qualified_on_another_line_is_listed_and_marked():
+    """The species on 24.10 are neither dropped from the wizard nor silently
+    re-qualified (#1433). Still listed; `version_option` "" — nothing offered
+    renders their own track, and the page says so; rendered for the offered
+    line like every other model. What a model is qualified on stays what
+    models/<id>.json says: this change bumps nothing."""
+    b = build_bundle()
+    line = offered_line()
+    elsewhere = [m for m in b["models"] if m["version"] not in ("", "snapshot") and not on_line(m["version"], line)]
+    own = [m for m in b["models"] if on_line(m["version"], line)]
+    assert "extreme-networks-ws-ap3915i" in {m["id"] for m in elsewhere}
+    assert "glinet-mt3000" in {m["id"] for m in own}
+    assert [m["id"] for m in own if m["version_option"] != line] == []
+    assert [m["id"] for m in elsewhere if m["version_option"] != ""] == []
+    flows = [f["name"] for f in b["flows"]]
+    for m in b["models"]:
+        for flow in flows:
+            assert list(b["rendered"][m["id"]][flow]) == [line], (m["id"], flow)
+        declared = json.loads((REPO_ROOT / "models" / f"{m['id']}.json").read_text()).get("openwrt", {})
+        assert m["version"] == declared.get("version", ""), m["id"]
 
 
 def test_bundle_is_json_serializable_roundtrip():
@@ -64,6 +127,26 @@ def test_bundle_includes_addons():
     assert "chpasswd" not in rp["shell"]
     hn = next(a for a in b["addons"] if a["name"] == "hostname")
     assert "{{hostname}}" in hn["shell"]
+
+
+def test_the_add_ons_are_baked_for_the_offered_line(monkeypatch):
+    """The add-ons are baked once, with a sample model only to shape the
+    rendering. That model (the first of the registry) is qualified on
+    24.10, and a listing that knows the offered line only — what the unit
+    tier freezes to once the bundle records it, and what an offline bake
+    has — could not resolve its own track: the bake raised UnresolvedTrack
+    and wrote nothing."""
+    def offered_only(track) -> str:
+        return "99.99.9" if str(track) == offered_line() else ""
+
+    monkeypatch.setattr(target, "latest_openwrt_version", offered_only)
+    monkeypatch.setattr(target, "openwrt_releases", lambda: ["99.99.9"])
+    off_line = load_model("extreme-networks-ws-ap3915i")     # qualified on 24, as the first model is
+    addons = generate_site._addons_bundle(off_line)
+    assert sorted(a["name"] for a in addons) == ["hostname", "random-password", "set-password", "wan-ssh"]
+    assert "99.99.9" not in json.dumps(addons), "an add-on names a release"
+    assert "opkg" not in json.dumps(addons), "an add-on speaks the sample model's package manager"
+    assert build_bundle()["addons"] == addons
 
 
 @pytest.mark.parametrize("resolve, expected", [
@@ -116,13 +199,19 @@ HEADER = re.compile(r"^# OpenWrt (\S+) · ", re.MULTILINE)
 def _models_not_started_on_their_own_release(bundle: dict, resolve) -> list[tuple]:
     """(model, its track, the option it starts on, what went wrong) for every
     model that does not start on the option that renders its own track's
-    release — read from the renders, not from the field."""
+    release — read from the renders, not from the field. A model on a
+    snapshot, on no version, or on a line the wizard does not offer has no
+    such option: it must have none (#1433)."""
     wrong = []
     for m in bundle["models"]:
         option = m.get("version_option")
         if m["version"] in ("", "snapshot"):
             if option != "":
                 wrong.append((m["id"], m["version"], option, "a snapshot model has no option"))
+            continue
+        if not on_line(m["version"], offered_line()):
+            if option != "":
+                wrong.append((m["id"], m["version"], option, "a model qualified on another line has no option"))
             continue
         want = resolve(m["version"])
         for flow, options in bundle["rendered"][m["id"]].items():
@@ -136,7 +225,9 @@ def _models_not_started_on_their_own_release(bundle: dict, resolve) -> list[tupl
 def test_the_committed_bundle_starts_every_model_on_its_own_release():
     """docs/wizard-bundle.json is what the page reads. The option it records
     per model must be the one whose render is the model's own track's
-    release."""
+    release — or none, for a model qualified on a line the wizard does not
+    offer (#1433): nothing in the bundle is its own recipe, and the page
+    says so."""
     bundle = json.loads((REPO_ROOT / "docs" / "wizard-bundle.json").read_text())
     recorded = target.bundle_releases()
     wrong = _models_not_started_on_their_own_release(bundle, lambda track: target.newest_release(recorded, track))
@@ -341,12 +432,12 @@ def test_main_writes_a_bundle_in_which_every_render_names_a_release(tmp_path, mo
 
 # --- the page: what a model starts on ---------------------------------------
 
-def _page_version_option_code() -> str:
-    """The page's preselect helper, to run under node."""
+def _page_code(marker: str) -> str:
+    """One marked block of the page's script, to run under node."""
     if not shutil.which("node"):
         pytest.skip("node is not installed")
     html = (REPO_ROOT / "docs" / "wizard.html").read_text()
-    return html.split("// <version-option>")[1].split("// </version-option>")[0]
+    return html.split(f"// <{marker}>")[1].split(f"// </{marker}>")[0]
 
 
 @pytest.mark.parametrize("model, versions, expected", [
@@ -357,7 +448,7 @@ def _page_version_option_code() -> str:
     ({"version": "25", "version_option": "26"}, ["24", "25"], "24"),      # the field names no offered option
 ])
 def test_the_page_starts_a_model_on_the_option_that_renders_its_track(model, versions, expected):
-    js = _page_version_option_code() + (
+    js = _page_code("version-option") + (
         f"BUNDLE = {json.dumps({'versions': versions})};\n"
         "document = {getElementById: () => ({options: BUNDLE.versions.map(v => ({value: v}))})};\n"
         f"process.stdout.write(String(versionForModel({json.dumps(model)})));\n")
@@ -376,3 +467,47 @@ def test_the_page_uses_it_where_it_preselects_a_version():
         '    vsel.value = versionForModel(m); state.version = vsel.value;',
     ]
     assert "BUNDLE.versions[0]" not in after, "a preselect that ignores the model"
+
+
+# --- the page: what a model is qualified on ----------------------------------
+
+@pytest.mark.parametrize("model, fragments", [
+    ({"version": "24", "version_option": ""},
+     ["qualified on OpenWrt 24", "does not offer", "rendered for OpenWrt 25", "has not been run on this model"]),
+    ({"version": "24.10", "version_option": ""}, ["qualified on OpenWrt 24.10"]),
+    ({"version": "snapshot", "version_option": ""}, ["qualified on a snapshot"]),
+    ({"version": "", "version_option": ""}, ["qualified on no OpenWrt version at all"]),
+    ({"version": "25", "version_option": "25"}, []),      # its own line: nothing to say
+    (None, []),                                           # no model selected
+], ids=["24", "24.10", "snapshot", "no version", "own line", "no model"])
+def test_the_page_says_when_the_recipe_is_not_the_model_s_own_line(model, fragments):
+    """A 25.12 recipe shown for a species qualified on 24.10 must not pass
+    as its own (#1433): the note names what the model is qualified on, that
+    the wizard does not offer it, and that what is shown was not run on the
+    model. For a model on the offered line there is nothing to say."""
+    js = _page_code("qualification-note") + (
+        f"process.stdout.write(qualificationNote({json.dumps(model)}, {json.dumps(offered_line())}));\n")
+    page = subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True)
+    if not fragments:
+        assert page.stdout == "", page.stdout
+    for fragment in fragments:
+        assert fragment in page.stdout, (fragment, page.stdout)
+
+
+def test_the_page_shows_the_note_next_to_the_recipe():
+    """A helper nothing calls is a comment. The one function that renders
+    the recipe fills the note and hides it when there is nothing to say —
+    also when no model is selected, and when there is no recipe to qualify
+    (a note about the model selected before would otherwise stay)."""
+    html = (REPO_ROOT / "docs" / "wizard.html").read_text()
+    note = '<div id="qualify-note" class="warn" style="display:none"></div>'
+    assert note in html
+    assert html.index(note) < html.index('<pre id="output">'), "the note is not next to the recipe"
+    lines = html.split("function renderOutput()")[1].split("\nfunction ")[0].splitlines()
+    filled = "  note.textContent = qualificationNote(m, state.version);"
+    assert [line for line in lines if "qualificationNote(" in line] == [filled]
+    assert lines[lines.index(filled) + 1] == '  note.style.display = note.textContent ? "block" : "none";'
+    hidden = '    document.getElementById("qualify-note").style.display = "none";'
+    assert lines.count(hidden) == 2, "hidden when no model is selected, and when there is no recipe"
+    assert lines[lines.index(hidden) - 2] == "  if (!state.model) {"
+    assert lines[lines.index(hidden, lines.index(hidden) + 1) - 2] == "  if (!entry) {"

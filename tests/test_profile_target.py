@@ -106,36 +106,37 @@ def test_what_a_stable_release_is(text, is_one):
 
 # --- the flow render -------------------------------------------------------
 
-def _listed(track: str) -> str:
-    """What the frozen listing says a track is. For a track the bundle's
-    select has no key for: "24.10" is offered as "24" while the two are one
-    release."""
-    return target.newest_release(target.openwrt_releases(), track)
-
-
-def test_an_n_m_track_renders_as_its_release(frozen_wizard_versions):
+def test_an_n_m_track_renders_as_its_release(monkeypatch):
     """The #1390 instance: models/raspberrypi-4b.json is on "24.10". The
     render used to pass a track with a dot through untouched, and published
     downloads.openwrt.org/releases/24.10/ — a directory that does not
-    exist."""
-    recorded = _listed("24.10")
-    assert recorded, "the frozen listing holds no 24.10.x release to compare with"
+    exist. The listing is the test's own: the wizard bundle no longer
+    records the 24.x line (#1433), so the tier's freeze cannot stand in."""
+    live = _live_module()
+    monkeypatch.setattr(live, "openwrt_releases", lambda: ["24.10.8", "25.12.7"])
     for asked in (None, "24.10"):
-        profile = target.derive_target_profile(load_model("raspberrypi-4b"), version=asked)
-        assert profile["version"] == recorded, asked
-        assert f"/releases/{recorded}/" in profile["firmware_url"], profile["firmware_url"]
-    assert frozen_wizard_versions.asked == ["24.10", "24.10"]
+        profile = live.derive_target_profile(load_model("raspberrypi-4b"), version=asked)
+        assert profile["version"] == "24.10.8", asked
+        assert "/releases/24.10.8/" in profile["firmware_url"], profile["firmware_url"]
 
 
-def test_two_tracks_render_the_same_thing_exactly_when_they_are_one_release(frozen_wizard_versions):
+@pytest.mark.parametrize("listing, one_release", [
+    (["24.10.8", "25.12.7"], True),               # 24.10 is the only 24.x line
+    (["24.10.8", "24.11.0", "25.12.7"], False),   # a second 24.x line upstream
+], ids=["one 24.x line", "two 24.x lines"])
+def test_two_tracks_render_the_same_thing_exactly_when_they_are_one_release(monkeypatch, listing, one_release):
     """While 24.10 is the only 24.x line, "24" and "24.10" are the same
-    release — which is why the wizard offers one option for the two. A
-    second 24.x line upstream makes them two."""
+    release — for `conwrt flow`, as for what the bake offers per outcome
+    (generate_site.offered_tracks). A second 24.x line upstream makes them
+    two."""
+    live = _live_module()
+    monkeypatch.setattr(live, "openwrt_releases", lambda: listing)
     pi = load_model("raspberrypi-4b")
-    by_24 = target.derive_target_profile(pi, version="24")
-    by_2410 = target.derive_target_profile(pi, version="24.10")
-    assert (by_24 == by_2410) is (_listed("24") == _listed("24.10"))
-    assert frozen_wizard_versions.asked == ["24", "24.10"]
+    by_24 = live.derive_target_profile(pi, version="24")
+    by_2410 = live.derive_target_profile(pi, version="24.10")
+    assert (by_24 == by_2410) is one_release
+    assert by_2410["version"] == "24.10.8"
+    assert by_24["version"] == ("24.10.8" if one_release else "24.11.0")
 
 
 @pytest.mark.parametrize("version", ["24.10.2", "snapshot", "24.10.2-rc1"])
@@ -149,17 +150,36 @@ def test_an_unreadable_listing_is_answered_from_the_bundles_record(monkeypatch, 
     """The listing could not be read: the track is what the committed bundle
     recorded. It used to be the track as given — `releases/24.10/`, the
     #1390 404 under another trigger, and not a word about it. The render is
-    still a release, and stderr says which and why."""
+    still a release, and stderr says which and why. The bundle records the
+    25.x line only (#1433): that is the track it can stand in for."""
     live = _live_module()
     monkeypatch.setattr(live, "openwrt_releases", lambda: [])
-    recorded = target.newest_release(target.bundle_releases(), "24.10")
-    assert recorded, "the committed bundle records no 24.10.x release"
-    profile = live.derive_target_profile(load_model("raspberrypi-4b"))
+    recorded = target.newest_release(target.bundle_releases(), "25")
+    assert recorded, "the committed bundle records no 25.x release"
+    profile = live.derive_target_profile(load_model("glinet-mt3000"))
     assert profile["version"] == recorded
     assert profile["firmware_url"].startswith(f"{DOWNLOADS}{recorded}/targets/")
     assert capsys.readouterr().err == (
-        f"conwrt: {DOWNLOADS} could not be read — track 24.10 is {recorded}, "
+        f"conwrt: {DOWNLOADS} could not be read — track 25 is {recorded}, "
         "the release wizard-bundle.json recorded when it was last baked\n")
+
+
+def test_offline_a_line_the_bundle_does_not_record_is_refused(monkeypatch, capsys):
+    """What #1433 costs offline. The wizard bundle used to stand in for a
+    24.x track when the listing could not be read; it records the 25.x line
+    only now. `conwrt flow` on a species qualified on 24.10, without
+    --version and without the listing, is refused — with what was asked,
+    why, and the way out — and the release still renders when it is named."""
+    live = _live_module()
+    monkeypatch.setattr(live, "openwrt_releases", lambda: [])
+    pi = load_model("raspberrypi-4b")
+    with pytest.raises(live.UnresolvedTrack) as refused:
+        live.derive_target_profile(pi)
+    assert str(refused.value) == (
+        f'track "24.10" names no release — {DOWNLOADS} could not be read, and '
+        "wizard-bundle.json records no 24.10.x release. Pass a full release (--version N.M.K).")
+    assert capsys.readouterr() == ("", ""), "nothing was stood in, so nothing is announced"
+    assert live.derive_target_profile(pi, version="24.10.8")["version"] == "24.10.8"
 
 
 def test_a_readable_listing_decides_even_where_the_bundle_says_otherwise(monkeypatch, capsys):
