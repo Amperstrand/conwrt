@@ -132,6 +132,7 @@ conwrt targets OpenWrt 25.x only (owner ruling 2026-12-25; ADR-0017, `docs/adr/A
 - **Every tracked `.uc` must pass `make ucode-gate`**, which compiles it with the PINNED release interpreter (`scripts/ucode-toolchain.sh`; on a new host it builds the toolchain first). The gate is a compile: it catches syntax the floor does not know and imports that do not resolve there. It does not run the file
 - **What cost time in the spike and in its first hardware run** (`docs/spike-ucode.md` §3):
   - `throw` is not a statement at the floor — every `throw X;` is a syntax error (exit 255, nothing runs). Raise with `die(X)`: a catchable exception whose `.message` is `X`
+  - `ucode - --flag` never reaches `ARGV` at the floor: each character is parsed as an interpreter option (`--on-dirty=…` even becomes `-o`), so a requested `--dry-run` applies for real. Pass flags inside the streamed program — `exit(main_plan(<plan>, ["--dry-run"]));` — not on the command line
   - `for (let k, v in x)` binds the KEY first (index or property name)
   - A function is bound where it is written, not hoisted: under strict mode, calling it above its declaration is a `Reference error`
   - `print()` concatenates its arguments and adds no separator and no newline: `print(v, "\n")` is one line
