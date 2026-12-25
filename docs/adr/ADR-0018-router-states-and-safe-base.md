@@ -55,8 +55,11 @@ in `models/*.json` carry `resources_required` and `envelope`,
 `schemas/model.schema.json` restricts both to enumerated values, and
 `tests/test_transition_annotations.py` fails when one is absent. Its refuse-in-code
 half did not: no run-time code in this repository reads either field. Refusal exists
-as prose a reader has to apply (`AGENTS.md`, `prompts/brick-risk-audit.md`) and as
-flags kept by hand per tool (`reset_allowed` in `scripts/bench_adopt.py`).
+as prose a reader has to apply (`AGENTS.md`, `prompts/brick-risk-audit.md`), as flags
+kept by hand per tool (`reset_allowed` in `scripts/bench_adopt.py`), and once as a
+mechanism: in that same file, `stage_envelope` verifies a recovery envelope and
+returns a receipt, and `stage_reset` refuses to run without one. That is the shape
+D7 generalises.
 
 *The configuration side.* The 1.x registry has 51 presets (`scripts/use_cases/`): 28
 marked `tested`, 17 `untested`, 6 `experimental`. `profile.v1` (ADR-0006) declares
@@ -122,7 +125,9 @@ ADR fixes is the check that proves the unit is there.
 1. **An always-on, isolated management SSID.** Its own interface and subnet, with a
    DHCP server on that subnet; encrypted with a key derived for the unit; never
    bridged into the LAN. It yields on a radio that a station or mesh role needs. The
-   owner's wording allows the wired form in its place, a management VLAN with DHCP.
+   owner's wording allows both and either: *"mgmt wifi ssid with dhcp and/or a
+   management vlan with dhcp"*. A species without a radio meets the reachability
+   invariant in the wired form, a management VLAN with DHCP.
 2. **Our public key**, in root's `authorized_keys`.
 3. **A derived root password** — not blank, and not a literal chosen per image.
 4. **The rogue-DHCP triple** on the LAN side: `dhcp.lan.ignore='1'`,
@@ -156,9 +161,12 @@ lifecycle becomes a closed list. The labgrid seed file, any `lab.yaml` copies an
 PRTA's inventory are generated from the registry, and are no longer written by hand.
 
 **D6 — The control plane is bench-only and hash-pinned in version 1.** A state
-bundle is the `provision.v1` envelope plus a `profile.v1` profile, so signing can be
-switched on later without a new format. One Ed25519 fleet key. No Nostr keys on
-routers. No trusted boot.
+bundle is the `provision.v1` envelope plus a `profile.v1` profile. Version 1 relies
+on hash pins for what a state names, its image and its artifacts. The envelope
+itself is already signed: the `provision.v1` agent verifies the fleet signature
+before it opens anything (`crates/conwrt-provision/src/envelope.rs`). Signing
+switched on later would mean signing the state bundle's hash pin with that same
+key. One Ed25519 fleet key. No Nostr keys on routers. No trusted boot.
 
 Bench-only: the control plane runs on the bench, as `provision.v1` does on its
 isolated VLAN. Hash-pinned: a state names its image and its artifacts by content
@@ -188,7 +196,7 @@ transition starts:
 | deadman | `AGENTS.md`, "Network-Gear Config Discipline": a self-reboot armed before any commit and reload |
 | counted escape hatches | `AGENTS.md`, "Escape-Hatch Discipline" rule 1: fewer than two verified doors means stop |
 | recovery ladder with no empty rung | `AGENTS.md`, "Brick-Zone Audit"; `docs/DEVICE-ONBOARDING-PLAYBOOK.md`, P2 |
-| backups | `AGENTS.md`, "Irreversible Write Discipline" rule 5; the playbook's P1 |
+| backups | `AGENTS.md`, "Decode Before Probe" gate 2: backups exist; the playbook's P1 |
 | tested observation channels | `AGENTS.md`, "Irreversible Write Discipline" rule 6 |
 | auto-reboot watchers killed first | `AGENTS.md`, "Brick-Zone Audit" |
 
@@ -234,19 +242,21 @@ console, so it is where the safe base has to work with nobody holding a cable.
 
 The owner may overrule any of these:
 
-- Patterns are borrowed from two sibling research lines inside the organisation.
-  Their code is on local-only branches and is not copied until it lands and is
-  pinned.
+- Patterns are borrowed from two sibling research lines inside the organisation,
+  both named in the private direction record: the Kali line, the public repository
+  `Amperstrand/kali-live-headless`, and the Seedling line, an internal boot-security
+  line that is not public. Their code is on local-only branches and is not copied
+  until it lands and is pinned.
 - Test-defined state — a wallet, a mint pin, a portal session — stays in PRTA.
 - labgrid keeps acquisition (ADR-0010). There is no new lease system.
 
 ### Patterns to borrow, not code
 
-- From the first line: "mode" as a versioned state assignment with rollback; a
+- From the Kali line: "mode" as a versioned state assignment with rollback; a
   guarded destructive action (proof of identity, a denylist, nothing mounted, a
   typed bypass, a full readback); the honesty tooling, as the post-flight on the
   device; later, the bench controller as one reproducible image.
-- From the second line: pins in two layers that fail loudly and name the re-fetch
+- From the Seedling line: pins in two layers that fail loudly and name the re-fetch
   recipe; a provenance header on every result; a golden state tree for each state,
   meaning a configuration tree pinned by hash; build it twice, so that the image
   bake and adoption render the same configuration; one board contract; a host-wide
@@ -258,14 +268,14 @@ The owner may overrule any of these:
   `conwrt state <unit> safe-base` after it. TollGate tests with PRTA stop depending
   on what the previous lane left on the unit.
 - "A unit that boots" comes to mean a unit an operator can reach — on the management
-  SSID, on its wired address and on the link-local — with nobody having run a
-  script. The blank-password audit in `scripts/conwrt/device_credentials.py` stays
+  SSID where the species has a radio, on its wired address and on the link-local —
+  with nobody having run a script. The blank-password audit in `scripts/conwrt/device_credentials.py` stays
   as a guard for units found in the old state; it is no longer the expected start.
 - Every path that produces a configured unit has to end in the safe base: the image
   bake, the sysupgrade overlay, adoption and the provision payload. The two existing
   management access points become one that is both isolated and encrypted.
-- `password = "key-only"` (`config.example.toml`) leaves a unit with a blank root
-  password, outside the safe base. S1 of the roadmap either removes the mode or
+- `[password] mode = "key-only"` (`config.example.toml`) leaves a unit with a blank
+  root password, outside the safe base. S1 of the roadmap either removes the mode or
   makes it an explicit, recorded deviation.
 - The post-flight is an on-device program, so the safe base waits for the ucode
   probe layer (U2 in `docs/roadmap/ucode-roadmap.md`) and inherits ADR-0017's
@@ -318,13 +328,26 @@ Each is a trigger to reopen this decision.
   `provision.v1` device key. The v1 derivation is frozen and units in the field
   compute their root password with it (`crates/conwrt-core/src/identity.rs`), and
   `docs/PROVISION-V1.md` makes a rotation a new domain. A rotation therefore visits
-  every unit. The owner ruled on 2026-12-25: the fleet secret lives on the `ai-legion`
-  build host under `/etc` for now, protected by permissions only; device keys are
-  derived from that secret plus a device identifier through BIP-85, in the
-  `Amperstrand/BIP85KMS` project, as a new derivation version — so units in the field
-  keep their credentials until they are next adopted, and no device holds the fleet
-  secret. Rotation and backup of the fleet secret remain open. A planned rotation, or
-  a compromise, reopens D3 and D6.
+  every unit. The owner ruled on 2026-12-25 on two things: the fleet salt can live
+  on the `ai-legion` build host under `/etc` for now, and device keys are derived
+  from the salt plus a device identifier through BIP-85, in the
+  `Amperstrand/BIP85KMS` project. The first is a temporary departure from
+  `docs/PROVISION-V1.md`, which says to keep the salt offline and SOPS-encrypted.
+  What follows is the accompanying plan, not the ruling: the derivation ships as a
+  new version, so that units in the field keep their credentials until they are next
+  adopted, and so that no device holds the fleet salt. No device holding the fleet
+  salt is a target, not a fact today. v1 is the only derivation a device computes
+  itself: the `fleet-identity` preset interpolates the salt into the shell that does
+  it (`scripts/use_cases/fleet_identity.py`), and that preset is delivered by first
+  boot and by SSH alike (`configure_via` defaults to `both`), so the salt reaches
+  the device. Rotation and backup of the fleet salt remain open. A planned
+  rotation, or a compromise, reopens D3 and D6.
+- **How the image bake delivers per-unit credentials once the salt stops travelling
+  to the device.** Under the new version the host derives them, and each unit's own
+  have to reach it in its image or at adoption. `provision.v1` does this for its
+  device key, which is derived host-side and injected with the agent config at
+  flash or adoption (`docs/PROVISION-V1.md`). A path that produces a unit without
+  its credentials leaves it outside the safe base, which reopens D3.
 - **What happens to a unit when provisioning fails.** The deadman reverts the unit
   to the state before the apply, which is the safe base whenever the transition
   started there. A failed transition that starts somewhere else has no such

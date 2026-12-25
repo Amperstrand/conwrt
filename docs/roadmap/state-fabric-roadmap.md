@@ -30,24 +30,31 @@ open question for the owner.
 
 ## S1 — Safe base as the default, plus its post-flight
 
-Depends on: U2, the probe layer, in [ucode-roadmap.md](ucode-roadmap.md). The
-post-flight is a read-only check run on the device that reports the safe-base
-invariants as one JSON document, which is the shape U2 builds; this step is its
-first customer. The invariants and the host side can be written while U2 lands. The
-step cannot finish before it.
+Depends on: U2, the probe layer, in [ucode-roadmap.md](ucode-roadmap.md), and the
+fleet-keys work in `Amperstrand/BIP85KMS` and conwrt. The post-flight is a read-only
+check run on the device that reports the safe-base invariants as one JSON document,
+which is the shape U2 builds; this step is its first customer. The root password and
+the management key are derived from the fleet salt, and no device holding the salt
+is a target of that work (ADR-0018, open questions). The invariants and the host
+side can be written while both land. The step cannot finish before they do.
 
 - The invariants of ADR-0018 D3 become what every path that produces a configured
   unit ends with: the image bake, the sysupgrade overlay, adoption and the provision
   payload.
 - One management SSID replaces the two access points: isolated, as the `mgmt_wifi`
   step's is, and encrypted with a derived key, as `fleet-identity`'s is.
+- `[password] mode = "key-only"` (`config.example.toml`) leaves a unit with a blank
+  root password, outside the safe base: this step either removes the mode or makes
+  it an explicit, recorded deviation.
 - The post-flight on the device, and the host side that runs it after every
   transition and after every boot.
 
 Done when: on the VM and on one physical species on OpenWrt 25.x, a unit from each
 path reads `declared` for every invariant; a unit with one invariant deliberately
-broken reads `differs` and names it; and the image bake and the SSH path render the
-same configuration for the invariants.
+broken reads `differs` and names it, on an isolated DUT bay — a unit with an
+invariant broken may answer DHCP where it should not (`AGENTS.md`, "Rogue-DHCP
+Discipline"); and the image bake and the SSH path render the same configuration for
+the invariants.
 
 ## S2 — State verdict and per-model transition table, read-only first
 
@@ -57,7 +64,9 @@ Depends on: nothing in this roadmap. It can run beside S1.
   state X", on both layers.
 - A transition table per model in `models/*.json`: each transition with its class
   (R, C, B or X), its expected time, its preconditions and its recovery ladder.
-  `make validate-models` refuses a transition that lacks one of the four.
+  `make validate-models` refuses a transition that lacks one of the four. The schema
+  absorbs the keys that stand in for parts of that row today, on one flash method
+  each — `risk`, `doors_kept`, `rollback` and `backup_required`.
 - The mapping from the probe-time classifications (the table in ADR-0018, Context)
   onto the six names of the firmware and boot layer.
 
@@ -73,13 +82,15 @@ Depends on: S1, S2, `provision.v1` (`docs/PROVISION-V1.md`).
 - `conwrt state <unit> <state>`: plans, and executes when the gates pass.
 - The config layer first: converge onto a role delta and back to `safe-base` on the
   COVR-X1860, behind the deadman.
-- Boot media behind the same verb: the existing per-species runbook, run only when
-  the D7 envelope is complete, each missing item named in the refusal.
+- Boot media behind the same verb: the existing per-species runbook, run unattended
+  only when the D7 envelope is complete. Where it is incomplete, each missing item
+  is named and the transition is refused for unattended use and offered as an
+  owner-timed runbook (ADR-0018, D7).
 - A state bundle is the `provision.v1` envelope plus a profile.
 
 Done when: on the COVR-X1860, the verb takes a unit from `safe-base` to a role delta
 and back, and the post-flight reads `declared` after each leg; and a transition whose
-envelope is incomplete is refused, never planned around.
+envelope is incomplete is refused for unattended use, never planned around.
 
 ## S4 — Registry unification
 
@@ -109,11 +120,11 @@ banked.
 | Step | Depends on | Gate |
 |---|---|---|
 | S0 | the owner interview | ADR-0018 and this roadmap on `master` |
-| S1 | U2 of the ucode roadmap | post-flight reads `declared` on the VM and on one physical species, from every path; image bake and SSH path render the same configuration |
+| S1 | U2 of the ucode roadmap; the fleet-keys work in `Amperstrand/BIP85KMS` and conwrt | post-flight reads `declared` on the VM and on one physical species, from every path; image bake and SSH path render the same configuration |
 | S2 | — | every transition table validates; the verdict has been read from a unit in each state it names |
-| S3 | S1, S2, `provision.v1` | converge and return on the COVR-X1860 behind the deadman; an incomplete envelope is refused. Unattended on hardware only when the owner has confirmed D7 and the envelope is mechanical |
+| S3 | S1, S2, `provision.v1` | converge and return on the COVR-X1860 behind the deadman; an incomplete envelope is refused for unattended use and offered as an owner-timed runbook. Unattended on hardware only when the owner has confirmed D7 and the envelope is mechanical |
 | S4 | the owner's word, per lane | one writable registry; every other copy generated; a hand edit to a copy fails a check |
-| S5 | S1–S3 | the four proofs of D8, each with banked evidence |
+| S5 | S1–S3 | the four proofs of D8, each with banked evidence; power cuts owner-performed or witnessed (the COVR-X1860's power is manual — `docs/DEVICE-TRANSITIONS.md` §2); the recovery drill stays attended until D7 is confirmed |
 
 Rollback at every step is the path that exists today: the per-species runbooks,
 `scripts/bench_adopt.py` and the bench's bake-per-scenario flash stay in the tree
@@ -138,4 +149,4 @@ in data.
 | State vocabularies | 11 enumerations | the table in ADR-0018, Context |
 | Places that record unit state | 4 or more | the bench registry and its copies; `data/inventory.jsonl` |
 | Presets with a real test | 28 of 51, by declared `test_status` | `scripts/use_cases/`; the README's generated status block |
-| Transitions declared in data, against prose | 67 flash-method entries with resources and envelope, 32 of them with a time, none with a class or a recovery ladder, and none read at run time. No table declares a config-layer transition | `models/*.json`; `tests/test_transition_annotations.py`; `docs/DEVICE-TRANSITIONS.md` §3 |
+| Transitions declared in data, against prose | 67 flash-method entries with resources and envelope, 32 of them with a time, none with a class or a recovery ladder, and none read at run time. Four keys that stand in for a class or a ladder are on one flash method each, as free text or a flag: `risk` and `doors_kept` (`stock-linux-mtd`, `models/zyxel-lte3316-m604.json`), `rollback` (`zte-suf-root-uimage`, `models/zte-mf286d.json`, and once more in the `backup` section of `models/zyxel-lte5388-m804.json`) and `backup_required` (`extreme-rdwr-tftp-initramfs`, `models/extreme-networks-ws-ap3915i.json`). No table declares a config-layer transition | `models/*.json`; `tests/test_transition_annotations.py`; `docs/DEVICE-TRANSITIONS.md` §3 |
