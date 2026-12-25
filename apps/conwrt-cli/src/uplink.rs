@@ -7,7 +7,7 @@
 use clap::{Args, Subcommand};
 use conwrt_uplink::accounting::{AccountingState, sellable_capacity};
 use conwrt_uplink::descriptor::UplinkDescriptor;
-use conwrt_uplink::policy::{evaluate, Eligibility};
+use conwrt_uplink::policy::{Eligibility, evaluate};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -53,7 +53,9 @@ enum UplinkCommand {
 
 fn load_descriptor(path: Option<&Path>) -> Result<UplinkDescriptor, String> {
     let p = path.map(|p| p.to_path_buf()).unwrap_or_else(|| {
-        std::env::var("CONWRT_CONFIG").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("config.toml"))
+        std::env::var("CONWRT_CONFIG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("config.toml"))
     });
     let s = std::fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
     toml::from_str(&s).map_err(|e| format!("parse {}: {e}", p.display()))
@@ -61,7 +63,11 @@ fn load_descriptor(path: Option<&Path>) -> Result<UplinkDescriptor, String> {
 
 fn ledger_dir(arg: Option<&Path>) -> PathBuf {
     arg.map(|p| p.to_path_buf())
-        .or_else(|| std::env::var("CONWRT_UPLINK_LEDGER").ok().map(PathBuf::from))
+        .or_else(|| {
+            std::env::var("CONWRT_UPLINK_LEDGER")
+                .ok()
+                .map(PathBuf::from)
+        })
         .unwrap_or_else(|| PathBuf::from("/etc/uplink/ledger"))
 }
 
@@ -139,19 +145,29 @@ fn inner(a: UplinkArgs) -> Result<ExitCode, String> {
             }
         }
         UplinkCommand::Inspect { id } => {
-            let u = d.uplinks.iter().find(|u| u.id == id).ok_or_else(|| format!("no uplink {id:?}"))?;
+            let u = d
+                .uplinks
+                .iter()
+                .find(|u| u.id == id)
+                .ok_or_else(|| format!("no uplink {id:?}"))?;
             let acct = state.uplinks.get(&id);
             println!("id:            {}", u.id);
             println!("interface:     {}", u.interface);
             println!("bearer:        {}", u.bearer);
             println!("label:         {}", u.label);
-            println!("pool:          {}", if u.pool.is_empty() { "(none)" } else { &u.pool });
+            println!(
+                "pool:          {}",
+                if u.pool.is_empty() { "(none)" } else { &u.pool }
+            );
             println!();
             println!("--- capacity (configured):");
             println!("  download:     {}", human_bps(u.capacity.download_bps));
             println!("  upload:       {}", human_bps(u.capacity.upload_bps));
             if u.capacity.expected_download_bps > 0 {
-                println!("  expected dl:  {}", human_bps(u.capacity.expected_download_bps));
+                println!(
+                    "  expected dl:  {}",
+                    human_bps(u.capacity.expected_download_bps)
+                );
             }
             println!();
             println!("--- cost:");
@@ -169,7 +185,9 @@ fn inner(a: UplinkArgs) -> Result<ExitCode, String> {
                 let p = d.uplink_pools.iter().find(|p| p.id == u.pool);
                 if let Some(p) = p {
                     let pa = state.pools.get(&u.pool);
-                    let rem = pa.map(|x| x.declared_remaining_bytes).unwrap_or(p.remaining_bytes);
+                    let rem = pa
+                        .map(|x| x.declared_remaining_bytes)
+                        .unwrap_or(p.remaining_bytes);
                     println!("  kind:         finite (pool {})", u.pool);
                     println!("  total:        {}", human_bytes(p.total_bytes));
                     println!("  remaining:    {} (declared)", human_bytes(rem));
@@ -180,7 +198,10 @@ fn inner(a: UplinkArgs) -> Result<ExitCode, String> {
                 println!("  kind:         {}", u.allowance.kind);
                 if u.allowance.kind == conwrt_uplink::AllowanceKind::Finite {
                     println!("  total:        {}", human_bytes(u.allowance.total_bytes));
-                    println!("  remaining:    {} (declared)", human_bytes(u.allowance.remaining_bytes));
+                    println!(
+                        "  remaining:    {} (declared)",
+                        human_bytes(u.allowance.remaining_bytes)
+                    );
                 }
             }
             if let Some(a) = acct {
@@ -236,7 +257,9 @@ fn inner(a: UplinkArgs) -> Result<ExitCode, String> {
             // descriptor lives in config.toml — the operator edits it or
             // the future `conwrt configure` handles it). This documents
             // the intended surface:
-            Err(format!("policy set: not yet implemented — edit the [uplink_policy] section in config.toml (mode={mode} is valid)"))?;
+            Err(format!(
+                "policy set: not yet implemented — edit the [uplink_policy] section in config.toml (mode={mode} is valid)"
+            ))?;
         }
         UplinkCommand::Select { id } => {
             // Verify the selection is eligible before writing the override.
@@ -251,17 +274,34 @@ fn inner(a: UplinkArgs) -> Result<ExitCode, String> {
                 }
                 Err(format!("refused: {id} is not eligible"))?;
             }
-            eprintln!("uplink: manual selection {id} is eligible (override stored in CONWRT_UPLINK_MANUAL / /etc/uplink/manual)");
+            eprintln!(
+                "uplink: manual selection {id} is eligible (override stored in CONWRT_UPLINK_MANUAL / /etc/uplink/manual)"
+            );
         }
         UplinkCommand::SelectAuto => {
             eprintln!("uplink: returned to automatic selection");
         }
         UplinkCommand::AllowanceShow => {
             for (pid, p) in &state.pools {
-                let total = d.uplink_pools.iter().find(|x| x.id == *pid).map(|x| x.total_bytes).unwrap_or(0);
-                println!("pool {pid}: {} / {} remaining (declared)", human_bytes(p.declared_remaining_bytes), human_bytes(total));
-                println!("  local consumed:    {}", human_bytes(p.local_consumed_bytes));
-                println!("  outstanding tokens: {}", human_bytes(p.outstanding_token_bytes));
+                let total = d
+                    .uplink_pools
+                    .iter()
+                    .find(|x| x.id == *pid)
+                    .map(|x| x.total_bytes)
+                    .unwrap_or(0);
+                println!(
+                    "pool {pid}: {} / {} remaining (declared)",
+                    human_bytes(p.declared_remaining_bytes),
+                    human_bytes(total)
+                );
+                println!(
+                    "  local consumed:    {}",
+                    human_bytes(p.local_consumed_bytes)
+                );
+                println!(
+                    "  outstanding tokens: {}",
+                    human_bytes(p.outstanding_token_bytes)
+                );
             }
             if state.pools.is_empty() {
                 println!("(no pools configured)");

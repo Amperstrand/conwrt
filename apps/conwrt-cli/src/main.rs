@@ -43,13 +43,13 @@ use provision::ProvisionAction;
 
 mod analyze;
 mod blankdl;
-mod uplink;
 mod desired;
 mod hdr2;
 mod profile_json;
 mod provision;
 #[cfg(target_os = "linux")]
 mod recovery_flash;
+mod uplink;
 mod watch;
 mod zycast;
 mod zycast_framework;
