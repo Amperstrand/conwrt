@@ -119,8 +119,17 @@ class TestEui64:
 
 @pytest.fixture(autouse=True)
 def _this_host_holds_the_adopted_key(monkeypatch) -> None:
-    """This host can use the key adopt installs (every fake unit holds it)."""
+    """This host can use the key adopt installs (every fake unit holds it) —
+    and nothing read from this machine's own ssh configuration. Both names
+    the audit asks: a way back in, and a key that is merely there (#1394)."""
     monkeypatch.setattr(A.dc, "offered_public_keys", lambda ip, key: {OUR_KEY})
+    monkeypatch.setattr(A.dc, "_offered_keys", lambda ip, key: {OUR_KEY})
+
+
+
+# Every test in this file dials nothing: one that lets a dial reach the
+# tier's ssh stub fails at teardown (#1394).
+pytestmark = pytest.mark.usefixtures("no_dial_leaves")
 
 
 class TestAdoptLadder:

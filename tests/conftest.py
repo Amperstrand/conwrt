@@ -23,6 +23,15 @@ os.environ.setdefault("CONWRT_RUST_MIGRATION_DELAY", "0")
 # exec resolves to a stub that logs the invocation and fails instantly —
 # escaped network egress becomes deterministic and visible instead of a
 # probabilistic CI hang.
+#
+# What a test may do with a dial (#1394). One that means a helper to answer
+# mocks it. A test file where no dial may leave says so, with
+# `usefixtures("no_dial_leaves")`: each of its tests fails at teardown if
+# the stub saw one — green on a dial nobody mocked is the "passes on the
+# wrong path" shape of #1097 (30 tests and 104 calls a run, counted
+# 2026-12-24; one of them had said that ssh accepts a bracketed address,
+# which it does not). A test that MEANS its dial to fail says so with
+# `stubbed_dials`, and asserts the stub saw it.
 # ---------------------------------------------------------------------------
 
 import importlib
@@ -31,7 +40,7 @@ import shutil
 import stat
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -51,6 +60,10 @@ _session_notes: list[str] = []
 # (a session empties it when it starts), still there when the note at the
 # end of the run points at it.
 SSH_STUB_CALLS = Path(__file__).resolve().parent.parent / "test-results" / "ssh-stub-calls.log"
+
+# The clients of this machine, read at import — before the stub below is on
+# PATH. A test that is about what the REAL client parses takes them from here.
+_REAL_CLIENTS = {tool: shutil.which(tool) for tool in ("ssh", "scp", "sftp")}
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus):
@@ -93,6 +106,54 @@ def _ssh_egress_stub():
                     f"[conwrt] ssh stub intercepted {len(calls)} escaped network call(s) from "
                     f"{len(tests)} test(s); {log_path.parent.name}/{log_path.name} names each call:")
                 _session_notes.extend(f"[conwrt]   {nodeid}" for nodeid in tests)
+
+
+@pytest.fixture
+def stubbed_dials() -> Callable[[], list[str] | None]:
+    """What the stub intercepted from THIS test so far: the command lines.
+
+    None where there is no stub (the real-network tier). For a test that
+    means its dial to fail (#1394): it says so, and asserts that the stub saw
+    the dial — not merely that something, somewhere, failed.
+    """
+    def read() -> list[str] | None:
+        log = os.environ.get("CONWRT_SSH_STUB_LOG")
+        if not log:
+            return None
+        test = os.environ.get("PYTEST_CURRENT_TEST", "").split(" (")[0]
+        with open(log, encoding="utf-8", errors="replace") as handle:
+            return [line.split("\t", 2)[2] for line in handle.read().splitlines()
+                    if line.split("\t", 1)[0].split(" (")[0] == test]
+    return read
+
+
+@pytest.fixture
+def no_dial_leaves(stubbed_dials):
+    """For a test file whose tests must dial nothing (`usefixtures` at module
+    level): each of its tests fails at teardown if the stub saw a dial from
+    it. Green on a dial nobody mocked is the "passes on the wrong path" shape
+    (#1394, #1097); where a dial is MEANT to fail, a test says so with
+    `stubbed_dials` instead.
+    """
+    yield
+    dials = stubbed_dials()
+    assert not dials, f"a dial left this test — mock what it meant to control: {dials}"
+
+
+@pytest.fixture
+def real_client() -> Callable[[str], Path]:
+    """`real_client("ssh")`: that binary of this machine — not the tier's stub.
+
+    For a test that is about what the REAL client parses. A dial it makes is
+    neither intercepted nor counted: it goes wherever the test sends it, so
+    that is the loopback and nowhere else.
+    """
+    def find(tool: str) -> Path:
+        found = _REAL_CLIENTS.get(tool)
+        if not found:
+            pytest.skip(f"no {tool} binary on this machine")
+        return Path(found)
+    return find
 
 
 @pytest.fixture(scope="session", autouse=True)
