@@ -19,7 +19,10 @@ module level):
   the ASU is contacted, proceeds for a builder the operator declared their
   own in ``CONWRT_SELF_HOSTED_ASU``, and warns under
   ``CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU=1``; the flash path and the
-  offline preview inherit both.
+  offline preview inherit both;
+* the cache — a build's ``build.metadata.json`` holds the sha256 of its
+  first-boot script where it used to hold the script, and what the flash
+  and the inventory take from that file is unchanged.
 
 Placeholders only, never a real salt, password or key.
 """
@@ -45,6 +48,8 @@ fm = importlib.import_module("firmware-manager")
 from config import ConwrtConfig, UseCaseConfig  # noqa: E402
 from conwrt import asu_preview, firmware  # noqa: E402
 from conwrt import asu_preview as ap  # noqa: E402
+from conwrt.device_inventory import _record_inventory  # noqa: E402
+from flash.context import RecoveryContext, State, Timeline  # noqa: E402
 from profile import build_plan, print_plan, ssh_steps_preview  # noqa: E402
 from profile.plan import (  # noqa: E402
     FLEET_DOMAIN_VERSION,
@@ -734,3 +739,199 @@ class TestTheOfflinePreview:
         assert shown.err.count("one leak yields every unit's credentials") == 1
         assert "PUBLIC" in shown.err
         assert SALT not in shown.err + json.dumps(p) + ap.render(p)
+
+
+# ---------------------------------------------------------------------------
+# The cached build holds a digest, not the script
+# ---------------------------------------------------------------------------
+
+
+def _metadata_of(capsys) -> tuple[Path, dict]:
+    """The cache dir cmd_request printed, and the metadata it wrote there."""
+    build_dir = _build_dir(capsys)
+    return build_dir, json.loads((build_dir / "build.metadata.json").read_text())
+
+
+class TestTheCacheHoldsNoSecret:
+    def test_the_metadata_file_holds_a_digest_where_the_script_used_to_be(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
+        _own_builder(monkeypatch)
+        posts, _, _ = _stub_network(monkeypatch, tmp_path)
+        blob = base64.b64encode(PASSWORD.encode()).decode()
+
+        assert fm.cmd_request(_args(password=PASSWORD)) == 0
+
+        # the builder was asked for exactly this — that is what self-hosted means
+        sent = posts[0][1]["defaults"]
+        assert SALT in sent and blob in sent and "passwd root" in sent
+        build_dir, meta = _metadata_of(capsys)
+        text = (build_dir / "build.metadata.json").read_text()
+        assert "defaults" not in meta
+        assert meta["defaults_sha256"] == hashlib.sha256(sent.encode()).hexdigest()
+        for secret in (SALT, PASSWORD, blob, "passwd root", "conwrt-fleet-v1"):
+            assert secret not in text, secret
+        # the non-secret build request fields are still there
+        for key in ("cache_key", "request_hash", "distro", "version", "target", "profile", "packages"):
+            assert key in meta, key
+        # and it is still the file the cache answers from
+        assert fm._find_cached_firmware(PROFILE, build_dir.name) == build_dir
+
+    def test_no_defaults_script_is_an_empty_digest(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(
+            fm,
+            "_load_config",
+            lambda: ConwrtConfig(password_mode="key-only", disable_lan_dhcp=False, lan_ip_mode="keep"),
+        )
+        posts, _, _ = _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(_args()) == 0
+
+        assert "defaults" not in posts[0][1]
+        _, meta = _metadata_of(capsys)
+        assert "defaults" not in meta and meta["defaults_sha256"] == ""
+
+    def test_show_prints_the_metadata_and_no_script(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
+        _own_builder(monkeypatch)
+        _stub_network(monkeypatch, tmp_path)
+        assert fm.cmd_request(_args(password=PASSWORD)) == 0
+        build_dir, _meta = _metadata_of(capsys)
+
+        assert fm.cmd_show(SimpleNamespace(profile=PROFILE, hash=build_dir.name)) == 0
+
+        shown = capsys.readouterr().out
+        assert SALT not in shown and PASSWORD not in shown and "passwd root" not in shown
+        assert json.loads(shown)["defaults_sha256"] == _meta["defaults_sha256"]
+
+    def test_show_never_prints_the_script_of_an_entry_written_before(self, monkeypatch, tmp_path, capsys):
+        """A build cached before 2026-12-25 still holds its script in clear on
+        disk. Reading it stays compatible; showing it is no way to read the
+        script. A read does not rewrite the file — that is the operator's."""
+        monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
+        script = "(\nprintf '%s\\n%s\\n' \"$(echo 'cGxhY2Vob2xkZXI=' | base64 -d)\" x | passwd root\n) || exit 1"
+        build = tmp_path / "images" / PROFILE / ("a" * 64)
+        build.mkdir(parents=True)
+        entry = build / "build.metadata.json"
+        entry.write_text(json.dumps({"cache_key": "a" * 64, "version": "24.10.2", "defaults": script, "images": []}))
+
+        assert fm.cmd_show(SimpleNamespace(profile=PROFILE, hash="a" * 64)) == 0
+
+        shown = capsys.readouterr().out
+        assert "passwd root" not in shown and "cGxhY2Vob2xkZXI" not in shown
+        meta = json.loads(shown)
+        assert "defaults" not in meta and meta["version"] == "24.10.2"
+        assert meta["defaults_sha256"] == hashlib.sha256(script.encode()).hexdigest()
+        on_disk = json.loads(entry.read_text())
+        assert on_disk["defaults"] == script, "a read rewrites nothing"
+        assert firmware.defaults_digest(on_disk) == meta["defaults_sha256"]
+
+    def test_the_cache_readers_still_find_the_build(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
+        _own_builder(monkeypatch)
+        posts, _, _ = _stub_network(monkeypatch, tmp_path)
+        assert fm.cmd_request(_args()) == 0
+        build_dir, _ = _metadata_of(capsys)
+        cache_key = build_dir.name
+
+        assert fm._find_cached_firmware(PROFILE, cache_key) == build_dir
+        choice = firmware.select_cached_image(PROFILE, "sysupgrade", cache_key=cache_key)
+        assert choice.path == str(build_dir / "fw-sysupgrade.bin")
+        # and a second request is a cache hit: nothing new is sent
+        assert fm.cmd_request(_args()) == 0
+        assert len(posts) == 1
+
+    def test_the_flash_path_is_handed_the_digest(self, monkeypatch, tmp_path, capsys):
+        _write_config(tmp_path, monkeypatch)
+        _own_builder(monkeypatch)
+        _stub_network(monkeypatch, tmp_path)
+        key = _key(tmp_path)
+
+        image_path, metadata = firmware._request_custom_image(MODEL, key, None, False, "sysupgrade", lambda m: None)
+
+        assert image_path
+        assert "defaults" not in metadata
+        assert len(metadata["defaults_sha256"]) == 64
+        assert SALT not in json.dumps(metadata)
+        # and it is the digest of what was sent: the dry run of the SAME
+        # request (same args, through the seam the flash uses) reports it
+        dry = firmware.build_asu_request_args(MODEL, key, None, False, "sysupgrade", dry_run=True)
+        assert fm.cmd_request(dry) == 0
+        assert metadata["defaults_sha256"] == dry.dry_run_summary["defaults_sha256"]
+
+
+# ---------------------------------------------------------------------------
+# What the flash and the inventory take from that file is unchanged
+# ---------------------------------------------------------------------------
+
+
+def _ctx(**overrides) -> RecoveryContext:
+    defaults = dict(
+        profile=SimpleNamespace(openwrt_ip="192.168.1.1", recovery_ip="192.168.1.1", name="test-model"),
+        image_path="/tmp/fw.bin",
+        interface="en0",
+        pcap_path="",
+        timeline=Timeline(),
+        state=State.COMPLETE,
+    )
+    defaults.update(overrides)
+    return RecoveryContext(**defaults)
+
+
+class TestWhatTheFlashTakesFromTheFileIsUnchanged:
+    SCRIPT = "(\nuci set system.@system[0].hostname='probe'\n) || exit 1"
+
+    def test_either_form_of_the_cache_entry_gives_the_same_digest(self):
+        """A cache entry written before 2026-12-25 carries the script; one
+        written since carries its digest. The flash gets the same answer
+        from both, and the script of an old entry is hashed, not shown."""
+        digest = hashlib.sha256(self.SCRIPT.encode()).hexdigest()
+        legacy = {"defaults": self.SCRIPT}
+        redacted = {"defaults_sha256": digest}
+
+        assert firmware.defaults_digest(legacy) == firmware.defaults_digest(redacted) == digest
+        assert self.SCRIPT not in firmware.defaults_digest(legacy)
+        for empty in ({}, {"defaults": None}, {"defaults": ""}, {"defaults_sha256": ""}):
+            assert firmware.defaults_digest(empty) == ""
+
+    def test_the_two_questions_the_flash_asks_of_it(self):
+        digest = hashlib.sha256(self.SCRIPT.encode()).hexdigest()
+        with_script = _ctx(defaults_sha256=digest)
+        without = _ctx()
+
+        # was a first-boot script baked? (the verification expects a management WiFi then)
+        assert with_script.defaults_baked and not without.defaults_baked
+        # its short digest, for the inventory
+        assert with_script.defaults_digest16() == digest[:16]
+        assert without.defaults_digest16() == ""
+
+    def test_the_verification_is_told_a_script_was_baked(self):
+        seen: list[dict] = []
+        ctx = _ctx(defaults_sha256="a" * 64)
+        ctx._say_fn = lambda message: None
+
+        ctx.mark_success("router recovered.", verify_fn=lambda ip, **kw: seen.append(kw))
+
+        assert seen == [{"wan_ssh_expected": False, "mgmt_wifi_expected": True}]
+
+    @patch("conwrt.device_inventory._append_to_inventory")
+    @patch("conwrt.device_inventory.save_fingerprint", return_value=Path("/tmp/fp.json"))
+    @patch("conwrt.device_inventory.load_model", return_value={})
+    @patch("conwrt.device_inventory._load_config", return_value=MagicMock(ssh_all_keys=[]))
+    @patch("conwrt.device_inventory.fingerprint_router")
+    @patch("conwrt.device_inventory.log")
+    def test_the_inventory_records_the_digest_from_the_redacted_entry(
+        self, mock_log, mock_fp, mock_cfg, mock_model, mock_save, mock_append
+    ):
+        mock_fp.return_value = {
+            "identity": {"hostname": "h", "board": "b", "serial": "s"},
+            "firmware": {},
+            "network": {"macs": {}},
+            "security": {},
+            "diagnostics": {},
+        }
+        digest = hashlib.sha256(self.SCRIPT.encode()).hexdigest()
+
+        _record_inventory(_ctx(defaults_sha256=digest))
+
+        entry = mock_append.call_args[0][0]
+        assert entry["defaults_script_hash"] == digest[:16]

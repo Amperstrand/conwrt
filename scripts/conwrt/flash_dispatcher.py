@@ -115,6 +115,7 @@ from conwrt.infrastructure import (
 
 from conwrt.firmware import (
     _request_custom_image,
+    defaults_digest,
     resolve_request_auth,
 )
 
@@ -597,7 +598,7 @@ def _handle_rebooting(ctx: RecoveryContext, eq: queue.Queue) -> None:
                 log("SUCCESS — router recovered (SSH detected during reboot phase).")
                 verify_router(openwrt_ip,
                              wan_ssh_expected=ctx.wan_ssh_enabled,
-                             mgmt_wifi_expected=bool(ctx.defaults_script))
+                             mgmt_wifi_expected=ctx.defaults_baked)
                 ctx.state = State.COMPLETE
                 return
             elif event == Event.LINK_UP and ctx.state == State.REBOOTING:
@@ -1151,7 +1152,9 @@ def cmd_flash(args: argparse.Namespace) -> int:
         request_hash=request_metadata.get("request_hash", ""),
         cache_key=request_metadata.get("cache_key", ""),
         packages=request_metadata.get("packages", []),
-        defaults_script=request_metadata.get("defaults") or "",
+        # The cache entry holds the digest of the first-boot script, never
+        # the script (it carries every secret baked into the image).
+        defaults_sha256=defaults_digest(request_metadata),
         assume_yes=bool(getattr(args, "yes", False)),
         isolate_port=args.isolate_port or "",
         _say_fn=_say_fn,

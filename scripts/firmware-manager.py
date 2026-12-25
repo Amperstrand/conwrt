@@ -192,6 +192,12 @@ def _compute_cache_key(
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def defaults_sha256(defaults_script: Optional[str]) -> str:
+    """sha256 of a first-boot script — the digest a cache entry and a dry-run
+    summary carry in place of the script. "" when none was baked."""
+    return hashlib.sha256(defaults_script.encode()).hexdigest() if defaults_script else ""
+
+
 # ---------------------------------------------------------------------------
 # Fleet-secret gate
 # ---------------------------------------------------------------------------
@@ -641,8 +647,7 @@ uci commit system
                 requested_version, version, offline=offline),
             "defaults_lines": len(defaults_script.splitlines()) if defaults_script else 0,
             "defaults_bytes": defaults_bytes,
-            "defaults_sha256": hashlib.sha256(defaults_script.encode()).hexdigest()
-            if defaults_script else "",
+            "defaults_sha256": defaults_sha256(defaults_script),
             "cache_key": cache_key,
             "cache_dir": str(IMAGES_DIR / asu_profile / cache_key),
             "cached": str(cached) if cached else None,
@@ -838,7 +843,15 @@ uci commit system
         "profile": status_data.get("profile", asu_profile),
         "packages": packages_to_send or [],
         "packages_all": status_data.get("packages", {}),
-        "defaults": defaults_script if defaults_script else None,
+        # The digest of the first-boot script, not the script. It carries
+        # every secret baked into the image — the root password, a PSK, and
+        # for the fleet_identity preset the fleet salt — and this file is
+        # read by `show`, by the flash and by the inventory. The digest
+        # identifies the script without showing it; like the cache key (the
+        # directory's name) it is a hash over the secret-bearing script, so
+        # it belongs on this disk and nowhere that is pasted around: a dry
+        # run prints it for no script that carries a secret.
+        "defaults_sha256": defaults_sha256(defaults_script),
         "ssh_key_source": ssh_key_source,
         "images": downloaded_images,
         "linux_kernel": status_data.get("linux_kernel", {}),
@@ -979,8 +992,25 @@ def cmd_show(args: argparse.Namespace) -> int:
         )
         return 1
 
-    print(json.dumps(meta, indent=2))
+    print(json.dumps(_shown_metadata(meta), indent=2))
     return 0
+
+
+def _shown_metadata(meta: dict[str, Any]) -> dict[str, Any]:
+    """A cache entry the way it may be shown. An entry written before
+    2026-12-25 carries the first-boot script under ``defaults``; it is shown
+    as its digest, the way entries written since are stored. The file itself
+    is not rewritten."""
+    script = meta.get("defaults")
+    if not script:
+        return meta
+    shown: dict[str, Any] = {}
+    for key, value in meta.items():
+        if key == "defaults":
+            shown.setdefault("defaults_sha256", defaults_sha256(str(script)))
+        else:
+            shown[key] = value
+    return shown
 
 
 # ---------------------------------------------------------------------------

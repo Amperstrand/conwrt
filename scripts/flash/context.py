@@ -178,7 +178,10 @@ class RecoveryContext:
     request_hash: str = ""
     cache_key: str = ""
     packages: list = field(default_factory=list)
-    defaults_script: str = ""
+    # sha256 of the image build's first-boot script (the cache entry's
+    # `defaults_sha256`), "" when none was baked. The script itself is not
+    # carried here: it holds every secret baked into the image.
+    defaults_sha256: str = ""
     assume_yes: bool = False
     _say_fn: object = field(default=None, repr=False)
     oem_state: dict | OemState = field(default_factory=dict)
@@ -188,6 +191,17 @@ class RecoveryContext:
     def __post_init__(self):
         if self._say_fn is None:
             self._say_fn = say
+
+    @property
+    def defaults_baked(self) -> bool:
+        """A first-boot script was baked into this image."""
+        return bool(self.defaults_sha256)
+
+    def defaults_digest16(self) -> str:
+        """The first 16 hex chars of the script's sha256 — what the inventory
+        records (`defaults_script_hash`), the same value it computed from the
+        script itself until 2026-12-25."""
+        return self.defaults_sha256[:16]
 
     def manual(self, msg: str) -> bool:
         """Announce an operator physical-action step (labgrid
@@ -205,7 +219,7 @@ class RecoveryContext:
             verify_fn(
                 getattr(self.profile, "post_flash_ip", "") or self.profile.openwrt_ip or self.profile.recovery_ip,
                 wan_ssh_expected=self.wan_ssh_enabled,
-                mgmt_wifi_expected=bool(self.defaults_script),
+                mgmt_wifi_expected=self.defaults_baked,
             )
         self.state = State.COMPLETE
 
