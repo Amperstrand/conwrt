@@ -313,12 +313,18 @@ Each is a trigger to reopen this decision.
   not yet as confirmed. If the owner narrows it — fewer species, fewer transition
   classes, or nothing unattended on boot media — D7 reopens, and the roadmap's gate
   for unattended runs on hardware moves with it.
-- **Where the fleet salt lives, and how it rotates.** Every derived credential in
-  the safe base comes from it: the root password, the management key and the
+- **Where the fleet salt lives, and how it rotates.** Every derived credential in the
+  safe base comes from it: the root password, the management key and the
   `provision.v1` device key. The v1 derivation is frozen and units in the field
   compute their root password with it (`crates/conwrt-core/src/identity.rs`), and
   `docs/PROVISION-V1.md` makes a rotation a new domain. A rotation therefore visits
-  every unit. A planned rotation, or a compromise, reopens D3 and D6.
+  every unit. The owner ruled on 2026-12-25: the fleet secret lives on the `ai-legion`
+  build host under `/etc` for now, protected by permissions only; device keys are
+  derived from that secret plus a device identifier through BIP-85, in the
+  `Amperstrand/BIP85KMS` project, as a new derivation version — so units in the field
+  keep their credentials until they are next adopted, and no device holds the fleet
+  secret. Rotation and backup of the fleet secret remain open. A planned rotation, or
+  a compromise, reopens D3 and D6.
 - **What happens to a unit when provisioning fails.** The deadman reverts the unit
   to the state before the apply, which is the safe base whenever the transition
   started there. A failed transition that starts somewhere else has no such
