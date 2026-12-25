@@ -30,10 +30,12 @@ from pathlib import Path
 
 import pytest
 
+from ucode_interpreter import toolchain_dir
+
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts" / "ucode-toolchain.sh"
 PINS = REPO / "scripts" / "ucode-toolchain.json"
-TOOLCHAIN_DIR = Path(os.environ.get("CONWRT_UCODE_TOOLCHAIN_DIR") or Path.home() / ".cache/conwrt-ucode-toolchain")
+TOOLCHAIN_DIR = toolchain_dir()
 FLOOR_MODULES = ("fs", "ubus", "uci", "uloop")
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
