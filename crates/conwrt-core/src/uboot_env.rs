@@ -114,6 +114,17 @@ impl UbootEnvBlock {
         })
     }
 
+    /// A byte of the header the way it was parsed: the CRC's, and whatever
+    /// is preserved between it and the variables. For the AP391x CFG
+    /// blocks that is the active flag at offset 4 (`0x01` = the block is
+    /// live) — which a stock backup must carry before anything is built
+    /// on top of it, and which [`Self::to_bytes`] carries into the
+    /// prepared block unchanged.
+    #[must_use]
+    pub fn preserved_header_byte(&self, offset: usize) -> Option<u8> {
+        self.header_bytes.get(offset).copied()
+    }
+
     /// True when the stored CRC matches the CRC over the rebuilt payload.
     pub fn validate_crc(&self) -> bool {
         if self.header_bytes.len() < 4 {

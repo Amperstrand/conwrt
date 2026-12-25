@@ -4140,11 +4140,200 @@ fn say_new_host_key(kh_path: &Path, addr: &str, key: &HostKeyView, known_before:
 // flash-ap391x: the two-stage no-serial CFG1 preparation (P1 Rust driver)
 // ---------------------------------------------------------------------------
 
-/// Prepare an AP391x CFG1 block for the `extreme-rdwr-tftp-initramfs`
-/// flash method. Parses the stock backup, applies the species recipe
-/// (stage-1: `run boot_net` only; final: `run boot_openwrt; run boot_net`
-/// with the 0x83600000 load address — the Sept-2026 constraint was this
-/// address, not kernel version), and writes the new block.
+/// The keys the AP391x species recipe touches. A prepared block may differ
+/// from its stock backup in these and in nothing else (#68).
+const AP391X_RECIPE_KEYS: [&str; 8] = [
+    "WATCHDOG_COUNT",
+    "WATCHDOG_LIMIT",
+    "MOSTRECENTKERNEL",
+    "serverip",
+    "ipaddr",
+    "bootcmd",
+    "boot_openwrt",
+    "bootargs",
+];
+
+const AP391X_CFG_BLOCK_SIZE: usize = 65536;
+/// AP391x: a 4-byte CRC, then the active flag (`0x01` = the block is live).
+const AP391X_CRC_OFFSET: usize = 5;
+const AP391X_ACTIVE_FLAG: u8 = 0x01;
+
+type Env = conwrt_core::uboot_env::UbootEnvBlock;
+type EnvMap = std::collections::BTreeMap<String, String>;
+
+/// A key as the stock block has it and as the prepared one does (`None`:
+/// not there).
+type Ap391xValue = Option<String>;
+
+/// The block to write, and what makes it different from the stock one.
+#[derive(Debug)]
+struct Ap391xPrepared {
+    block: Vec<u8>,
+    changes: Vec<(&'static str, Ap391xValue, Ap391xValue)>,
+}
+
+/// The recipe's keys whose value differs between two states of the block,
+/// and every OTHER key that differs — which none may (#68): a stock backup
+/// is the block the recipe was written for only if the recipe is all that
+/// changes in it.
+fn ap391x_recipe_changes(
+    stock: &EnvMap,
+    prepared: &EnvMap,
+) -> (Vec<(&'static str, Ap391xValue, Ap391xValue)>, Vec<String>) {
+    let changed: std::collections::BTreeSet<&String> = stock
+        .keys()
+        .chain(prepared.keys())
+        .filter(|key| stock.get(*key) != prepared.get(*key))
+        .collect();
+    let mut recipe = Vec::new();
+    let mut outside = Vec::new();
+    for key in changed {
+        match AP391X_RECIPE_KEYS.iter().find(|k| *k == key) {
+            Some(known) => {
+                recipe.push((*known, stock.get(key).cloned(), prepared.get(key).cloned()))
+            }
+            None => outside.push((*key).clone()),
+        }
+    }
+    (recipe, outside)
+}
+
+/// Prepare an AP391x CFG1 block for the `extreme-rdwr-tftp-initramfs` flash
+/// method: the stock backup with the species recipe applied.
+///
+///   stage 1: `run boot_net` (TFTP-boot the initramfs from stock)
+///   final:   `run boot_openwrt; run boot_net` — flash first, a TFTP
+///            fallback tail (a semicolon, never `||`), with the 0x83600000
+///            load address (the Sept-2026 constraint was this address, not
+///            the kernel version)
+///
+/// Refuses, and builds nothing, for everything the recipe is not. These
+/// gates used to live in operator procedure, and one was missed once
+/// (#61, #68): a block read by MTD *number* was a different partition, and
+/// what stopped the write was a human recognising an ELF.
+fn prepare_ap391x_cfg1(
+    stock_block: &[u8],
+    tftp_server: &str,
+    ap_ip: &str,
+    stage: &str,
+) -> Result<Ap391xPrepared, String> {
+    let bootcmd = match stage {
+        // Stage 1: force TFTP boot (flash the initramfs from stock)
+        "stage1" => "run boot_net",
+        // Final: flash first, TFTP fallback tail (semicolon, never ||)
+        "final" => "run boot_openwrt; run boot_net",
+        _ => {
+            return Err(format!(
+                "--stage must be 'stage1' or 'final' (got {stage:?})"
+            ));
+        }
+    };
+    build_on_stock(stock_block, |env| {
+        env.set("WATCHDOG_COUNT", "0");
+        env.set("WATCHDOG_LIMIT", "0");
+        env.set("MOSTRECENTKERNEL", "0");
+        env.set("serverip", tftp_server);
+        env.set("ipaddr", ap_ip);
+        env.set("bootcmd", bootcmd);
+        env.set(
+            "boot_openwrt",
+            "sf probe; sf read 0x83600000 0x280000 0xc00000; bootm 0x83600000",
+        );
+        // Strip ubi.mtd=0 from bootargs (causes kernel UBI attach failure)
+        if let Some(ba) = env.get("bootargs") {
+            let scrubbed: String = ba
+                .replace("ubi.mtd=0", " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            env.set("bootargs", &scrubbed);
+        }
+    })
+}
+
+/// The gates, around whatever is going to be done to a stock block. Kept
+/// apart from the recipe so that a recipe which touches anything else can
+/// be shown the door in a test.
+fn build_on_stock(
+    stock_block: &[u8],
+    recipe: impl FnOnce(&mut Env),
+) -> Result<Ap391xPrepared, String> {
+    if stock_block.len() != AP391X_CFG_BLOCK_SIZE {
+        return Err(format!(
+            "the CFG1 block must be exactly {AP391X_CFG_BLOCK_SIZE} bytes (got {})",
+            stock_block.len()
+        ));
+    }
+    let mut env = Env::from_bytes(stock_block, AP391X_CRC_OFFSET)
+        .map_err(|e| format!("cannot parse the CFG1 block: {e}"))?;
+    // parse before write: a block whose CRC does not match its contents is
+    // not an intact CFG block, and one built on top of it would carry
+    // whatever it holds under a fresh, valid CRC
+    if !env.validate_crc() {
+        return Err(
+            "the stock CFG1 block's CRC does not match its contents — it is not an intact CFG block. \
+             Its MTD number differs between the stock firmware and OpenWrt, so a read by number \
+             can bring back another partition: take the backup by NAME from /proc/mtd, from the \
+             unit's CFG1, and start again"
+                .into(),
+        );
+    }
+    let flag = env.preserved_header_byte(4);
+    if flag != Some(AP391X_ACTIVE_FLAG) {
+        let shown = flag.map_or_else(|| "absent".to_string(), |byte| format!("0x{byte:02x}"));
+        return Err(format!(
+            "the stock CFG1 block's active flag is {shown}, not 0x01 — it is marked inactive: \
+             a spare slot, or not a CFG block"
+        ));
+    }
+    let stock: EnvMap = env
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+
+    recipe(&mut env);
+
+    // the prepared block is parsed back on the way out, never trusted
+    let block = env.to_bytes();
+    let reparsed = Env::from_bytes(&block, AP391X_CRC_OFFSET)
+        .map_err(|e| format!("internal error — the prepared block does not parse: {e}"))?;
+    if !reparsed.validate_crc() {
+        return Err("internal error — the prepared block's CRC does not validate".into());
+    }
+    let prepared: EnvMap = reparsed
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let (changes, outside) = ap391x_recipe_changes(&stock, &prepared);
+    if !outside.is_empty() {
+        return Err(format!(
+            "{} key(s) outside the recipe would change ({}) — the recipe touches only {}, \
+             so this backup is not the block it was written for",
+            outside.len(),
+            outside.join(", "),
+            AP391X_RECIPE_KEYS.join(", ")
+        ));
+    }
+    Ok(Ap391xPrepared { block, changes })
+}
+
+/// What to do with a prepared block, on the unit. The partition is resolved
+/// by NAME: CFG1's MTD number differs between the stock firmware and
+/// OpenWrt, so a command with the number in it is right on one of the two
+/// and writes another partition on the other. An MTD device is a character
+/// device. A write is not done until it is read back, and CFG2 — the last
+/// resort — has to read the same afterwards as before.
+const AP391X_WRITE_STEPS: [&str; 8] = [
+    "_cfg1=/dev/$(grep -m1 '\"CFG1\"' /proc/mtd | cut -d: -f1)",
+    "{ [ -c \"$_cfg1\" ] || [ -b \"$_cfg1\" ]; } || { echo \"no partition named CFG1 in /proc/mtd - stop\"; exit 1; }",
+    "_cfg2=/dev/$(grep -m1 '\"CFG2\"' /proc/mtd | cut -d: -f1)",
+    "sha256sum /tmp/cfg1.bin              # must print the sha256 above",
+    "sha256sum \"$_cfg2\"                  # note it: CFG2 must read the same after the write",
+    "flashcp /tmp/cfg1.bin \"$_cfg1\"      # CFG1 only, from the stock firmware's shell (under OpenWrt the CFG partitions are read-only)",
+    "head -c 65536 \"$_cfg1\" | sha256sum   # must print the sha256 above too",
+    "sha256sum \"$_cfg2\"                  # unchanged",
+];
+
 fn flash_ap391x(
     cfg1_backup: &Path,
     tftp_server: &str,
@@ -4152,9 +4341,6 @@ fn flash_ap391x(
     stage: &str,
     output: Option<PathBuf>,
 ) -> ExitCode {
-    const CRC_OFFSET: usize = 5; // AP391x: 4-byte CRC + 1-byte active flag
-
-    // 1. Read and parse the stock block
     let data = match std::fs::read(cfg1_backup) {
         Ok(d) => d,
         Err(e) => {
@@ -4162,121 +4348,43 @@ fn flash_ap391x(
             return ExitCode::from(2);
         }
     };
-    if data.len() != 65536 {
-        eprintln!(
-            "conwrt: CFG1 block must be exactly 65536 bytes (got {})",
-            data.len()
-        );
-        return ExitCode::from(2);
-    }
-    let mut env = match conwrt_core::uboot_env::UbootEnvBlock::from_bytes(&data, CRC_OFFSET) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("conwrt: cannot parse CFG1 block: {e}");
+    let prepared = match prepare_ap391x_cfg1(&data, tftp_server, ap_ip, stage) {
+        Ok(prepared) => prepared,
+        Err(why) => {
+            eprintln!("conwrt: refused: {why}.");
+            eprintln!("conwrt: nothing was written.");
             return ExitCode::from(2);
         }
     };
-    if !env.validate_crc() {
-        eprintln!(
-            "conwrt: WARNING: stock CFG1 CRC does not validate — the backup may be corrupt. Proceeding anyway (the new block gets a fresh CRC)."
-        );
-    }
 
-    let before: std::collections::BTreeMap<String, String> = env
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-
-    // 2. Apply the species recipe
-    env.set("WATCHDOG_COUNT", "0");
-    env.set("WATCHDOG_LIMIT", "0");
-    env.set("MOSTRECENTKERNEL", "0");
-    env.set("serverip", tftp_server);
-    env.set("ipaddr", ap_ip);
-
-    match stage {
-        "stage1" => {
-            // Stage 1: force TFTP boot (flash the initramfs from stock)
-            env.set("bootcmd", "run boot_net");
-            // boot_openwrt stays for the final transition
-            env.set(
-                "boot_openwrt",
-                "sf probe; sf read 0x83600000 0x280000 0xc00000; bootm 0x83600000",
-            );
-        }
-        "final" => {
-            // Final: flash first, TFTP fallback tail (semicolon, never ||)
-            env.set("bootcmd", "run boot_openwrt; run boot_net");
-            env.set(
-                "boot_openwrt",
-                "sf probe; sf read 0x83600000 0x280000 0xc00000; bootm 0x83600000",
-            );
-        }
-        _ => {
-            eprintln!("conwrt: --stage must be 'stage1' or 'final' (got {stage:?})");
-            return ExitCode::from(2);
-        }
-    }
-
-    // Strip ubi.mtd=0 from bootargs (causes kernel UBI attach failure)
-    if let Some(ba) = env.get("bootargs") {
-        let scrubbed: String = ba
-            .replace("ubi.mtd=0", " ")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        env.set("bootargs", &scrubbed);
-    }
-
-    // 3. Serialize and verify
-    let new_block = env.to_bytes();
-    let reparsed = match conwrt_core::uboot_env::UbootEnvBlock::from_bytes(&new_block, CRC_OFFSET) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("conwrt: internal error — reparse failed: {e}");
-            return ExitCode::from(2);
-        }
-    };
-    if !reparsed.validate_crc() {
-        eprintln!("conwrt: internal error — new block CRC does not validate");
-        return ExitCode::from(2);
-    }
-
-    // 4. Print the diff
-    let after: std::collections::BTreeMap<String, String> = reparsed
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect();
-    let changed: Vec<&String> = before
-        .keys()
-        .chain(after.keys())
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .filter(|k| before.get(*k) != after.get(*k))
-        .collect();
     println!(
-        "conwrt: CFG1 prepared ({stage} stage, {} keys changed)",
-        changed.len()
+        "conwrt: CFG1 prepared ({stage} stage, {} key(s) changed)",
+        prepared.changes.len()
     );
-    for k in &changed {
+    for (key, old, new) in &prepared.changes {
         println!(
-            "  {k}:\n    old: {}\n    new: {}",
-            before.get(*k).map_or("<unset>", |v| v.as_str()),
-            after.get(*k).map_or("<unset>", |v| v.as_str()),
+            "  {key}:\n    old: {}\n    new: {}",
+            old.as_deref().unwrap_or("<unset>"),
+            new.as_deref().unwrap_or("<unset>")
         );
     }
-
-    // 5. Write output
+    // what the unit must read back, before and after the write
+    println!(
+        "conwrt: sha256 of the prepared block: {}",
+        conwrt_profiles::sha256_hex(&prepared.block)
+    );
     match output {
         Some(path) => {
-            if let Err(e) = std::fs::write(&path, &new_block) {
+            if let Err(e) = std::fs::write(&path, &prepared.block) {
                 eprintln!("conwrt: cannot write {path:?}: {e}");
                 return ExitCode::from(2);
             }
-            println!("conwrt: wrote {} bytes to {path:?}", new_block.len());
-            println!("conwrt: next steps on the device:");
-            println!("  scp -O {path:?} root@<device>:/tmp/cfg1.bin");
-            println!("  flashcp /tmp/cfg1.bin /dev/mtd1   # CFG1 only; CFG2 stays pristine");
+            println!("conwrt: wrote {} bytes to {path:?}", prepared.block.len());
+            println!("conwrt: next steps, on the unit:");
+            println!("  scp -O {path:?} root@<unit>:/tmp/cfg1.bin");
+            for step in AP391X_WRITE_STEPS {
+                println!("  {step}");
+            }
         }
         None => {
             println!("conwrt: dry-run (no --output given). The prepared block is valid.");
@@ -4285,6 +4393,154 @@ fn flash_ap391x(
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod ap391x_cfg1_tests {
+    use super::*;
+
+    /// `conwrt-core`'s fixture: a sanitized reconstruction of a stock CFG1
+    /// captured on a unit — what the gates have to let through.
+    fn stock() -> Vec<u8> {
+        std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/conwrt-core/tests/fixtures/ap391x_cfg1_stock_redacted.bin"
+        ))
+        .expect("the conwrt-core fixture is present")
+    }
+
+    fn variables(block: &[u8]) -> EnvMap {
+        Env::from_bytes(block, AP391X_CRC_OFFSET)
+            .expect("parses")
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn a_captured_stock_block_passes_for_both_stages() {
+        for (stage, bootcmd) in [
+            ("stage1", "run boot_net"),
+            ("final", "run boot_openwrt; run boot_net"),
+        ] {
+            let prepared = prepare_ap391x_cfg1(&stock(), "192.0.2.10", "192.0.2.20", stage)
+                .unwrap_or_else(|why| panic!("{stage}: {why}"));
+            assert_eq!(prepared.block.len(), AP391X_CFG_BLOCK_SIZE);
+            let env = Env::from_bytes(&prepared.block, AP391X_CRC_OFFSET).expect("parses");
+            assert!(env.validate_crc());
+            assert_eq!(env.preserved_header_byte(4), Some(AP391X_ACTIVE_FLAG));
+            assert_eq!(env.get("bootcmd"), Some(bootcmd));
+            assert_eq!(env.get("serverip"), Some("192.0.2.10"));
+            assert_eq!(env.get("ipaddr"), Some("192.0.2.20"));
+            // the watchdog the stock script arms: off, and never re-armed
+            assert_eq!(env.get("WATCHDOG_COUNT"), Some("0"));
+            assert_eq!(env.get("WATCHDOG_LIMIT"), Some("0"));
+            // every difference is the recipe's, and each one is reported
+            let (recipe, outside) =
+                ap391x_recipe_changes(&variables(&stock()), &variables(&prepared.block));
+            assert!(outside.is_empty(), "{outside:?}");
+            assert_eq!(recipe.len(), prepared.changes.len());
+            for key in prepared.changes.iter().map(|(key, _, _)| *key) {
+                assert!(AP391X_RECIPE_KEYS.contains(&key), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_that_does_not_match_its_own_crc_is_refused() {
+        let mut damaged = stock();
+        let equals = damaged[AP391X_CRC_OFFSET..]
+            .iter()
+            .position(|&b| b == b'=')
+            .expect("a variable");
+        damaged[AP391X_CRC_OFFSET + equals + 1] ^= 0x01;
+        let why = prepare_ap391x_cfg1(&damaged, "192.0.2.10", "192.0.2.20", "final")
+            .expect_err("a block that fails its CRC must not be built on");
+        assert!(why.contains("CRC does not match"), "{why}");
+    }
+
+    #[test]
+    fn a_block_marked_inactive_is_refused_though_its_crc_is_valid() {
+        let mut spare = stock();
+        spare[4] = 0x00;
+        assert!(
+            Env::from_bytes(&spare, AP391X_CRC_OFFSET)
+                .expect("parses")
+                .validate_crc()
+        );
+        let why = prepare_ap391x_cfg1(&spare, "192.0.2.10", "192.0.2.20", "final")
+            .expect_err("an inactive block must not be built on");
+        assert!(why.contains("active flag is 0x00"), "{why}");
+    }
+
+    #[test]
+    fn a_block_that_is_not_64_kib_is_refused() {
+        let why = prepare_ap391x_cfg1(&stock()[..1000], "192.0.2.10", "192.0.2.20", "final")
+            .expect_err("a truncated backup must be refused");
+        assert!(why.contains("exactly 65536 bytes (got 1000)"), "{why}");
+    }
+
+    #[test]
+    fn an_unknown_stage_is_refused() {
+        let why = prepare_ap391x_cfg1(&stock(), "192.0.2.10", "192.0.2.20", "stage2")
+            .expect_err("an unknown stage must be refused");
+        assert!(why.contains("--stage must be 'stage1' or 'final'"), "{why}");
+    }
+
+    #[test]
+    fn anything_outside_the_recipe_counts_as_outside() {
+        let of = |entries: &[(&str, &str)]| {
+            entries
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect::<EnvMap>()
+        };
+        let stock = of(&[("bootcmd", "a"), ("ipaddr", "1"), ("CURR_VER", "v1")]);
+        let prepared = of(&[
+            ("bootcmd", "b"),
+            ("ipaddr", "1"),
+            ("CURR_VER", "v2"),
+            ("EXTRA", "new"),
+        ]);
+        let (recipe, outside) = ap391x_recipe_changes(&stock, &prepared);
+        assert_eq!(
+            recipe,
+            vec![("bootcmd", Some("a".to_string()), Some("b".to_string()))]
+        );
+        assert_eq!(outside, vec!["CURR_VER".to_string(), "EXTRA".to_string()]);
+    }
+
+    #[test]
+    fn a_recipe_that_touches_anything_else_is_refused_and_names_it() {
+        // the gate, end to end: the stock block is intact and active, and
+        // the ONLY thing wrong is a change the recipe has no business making
+        let why = build_on_stock(&stock(), |env| env.set("CURR_VER", "something-else"))
+            .expect_err("a change outside the recipe must not come out as a block");
+        assert!(
+            why.contains("1 key(s) outside the recipe would change (CURR_VER)"),
+            "{why}"
+        );
+    }
+
+    #[test]
+    fn the_printed_write_step_names_the_partition_and_never_its_number() {
+        assert!(
+            AP391X_WRITE_STEPS
+                .iter()
+                .any(|step| step.contains("\"CFG1\""))
+        );
+        assert!(
+            AP391X_WRITE_STEPS
+                .iter()
+                .any(|step| step.contains("\"CFG2\""))
+        );
+        for step in AP391X_WRITE_STEPS {
+            assert!(
+                !step.contains("/dev/mtd"),
+                "{step}: a number is right on one firmware and wrong on the other"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
