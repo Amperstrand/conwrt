@@ -19,6 +19,10 @@
 // `exit(main_plan(<plan text as a string literal>, ARGV));` line through stdin
 // (`ucode -`), so nothing is installed on the device. run.py is the host harness.
 //
+// ucode note: the 25.12 release interpreter has no `throw` statement - every `throw X;`
+// is a syntax error there (exit 255, nothing runs). `die(X)` is the raise: the same
+// catchable { message, stacktrace } exception, on it and on a 2026-11 host build.
+//
 // ucode note: in `for (let k, v in x)` the KEY comes first (index or property name).
 //
 // Op set (mirrors scripts/profile/ops.py and PlanOp in crates/conwrt-core):
@@ -63,10 +67,10 @@ function estr(e)
 function need(v, what)
 {
 	if (type(v) != "string" || length(v) == 0)
-		throw `plan invalid: ${what} must be a non-empty string`;
+		die(`plan invalid: ${what} must be a non-empty string`);
 	// the same line sh_quote() draws (scripts/shell_safe.py): no control characters
 	if (index(v, "\n") >= 0 || index(v, "\r") >= 0 || length(replace(v, chr(0), "")) != length(v))
-		throw `plan invalid: ${what} must not contain control characters`;
+		die(`plan invalid: ${what} must not contain control characters`);
 	return v;
 }
 
@@ -132,7 +136,7 @@ function validate(op, i)
 			need(op.name, `${at}.name`);
 		if (op.options != null) {
 			if (type(op.options) != "object")
-				throw `plan invalid: ${at}.options must be an object`;
+				die(`plan invalid: ${at}.options must be an object`);
 			for (let k, v in op.options)
 				need(v, `${at}.options.${k}`);
 		}
@@ -143,7 +147,7 @@ function validate(op, i)
 		need(op.section, `${at}.section`);
 		need(op.option, `${at}.option`);
 		if (type(op.values) != "array" || length(op.values) == 0)
-			throw `plan invalid: ${at}.values must be a non-empty array`;
+			die(`plan invalid: ${at}.values must be a non-empty array`);
 		for (let n, v in op.values)
 			need(v, `${at}.values[${n}]`);
 		break;
@@ -159,9 +163,9 @@ function validate(op, i)
 		need(op.service, `${at}.service`);
 		need(op.action, `${at}.action`);
 		if (!match(op.service, SVC_NAME) || index(op.service, "..") >= 0)
-			throw `plan invalid: ${at}.service must be a plain init.d script name`;
+			die(`plan invalid: ${at}.service must be a plain init.d script name`);
 		if (index(SVC_ACTIONS, op.action) < 0)
-			throw `plan invalid: ${at}.action must be one of ${join(", ", SVC_ACTIONS)}`;
+			die(`plan invalid: ${at}.action must be one of ${join(", ", SVC_ACTIONS)}`);
 		break;
 
 	case "shell":
@@ -178,20 +182,20 @@ function validate(op, i)
 			if (op.uci.in_list != null) n++;
 			if (op.uci.absent != null) n++;
 			if (n != 1)
-				throw `plan invalid: ${at}.uci needs exactly one of equals, in_list, absent`;
+				die(`plan invalid: ${at}.uci needs exactly one of equals, in_list, absent`);
 			if (op.uci.absent != null && op.uci.absent != true)
-				throw `plan invalid: ${at}.uci.absent must be true when given`;
+				die(`plan invalid: ${at}.uci.absent must be true when given`);
 		}
 		else if (type(op.command) == "string" && length(op.command) > 0) {
 			// a read-only check command, run with sh -c exactly like conwrt-provision's
 		}
 		else {
-			throw `plan invalid: ${at} needs "uci": {...} or "command": "..."`;
+			die(`plan invalid: ${at} needs "uci": {...} or "command": "..."`);
 		}
 		break;
 
 	default:
-		throw `plan invalid: ${at}.op '${op.op}' is not a known op`;
+		die(`plan invalid: ${at}.op '${op.op}' is not a known op`);
 	}
 }
 
@@ -241,7 +245,7 @@ function run(plan, argv)
 	function ok(res, at, what)
 	{
 		if (!res)
-			throw `${at}: ${what}: ${cursor.error()}`;
+			die(`${at}: ${what}: ${cursor.error()}`);
 	}
 
 	try {
@@ -257,11 +261,11 @@ function run(plan, argv)
 				opts.on_dirty_cli = true;
 			}
 			else
-				throw `usage: unknown argument '${a}' (expected --dry-run, --on-dirty=abort|revert)`;
+				die(`usage: unknown argument '${a}' (expected --dry-run, --on-dirty=abort|revert)`);
 		}
 
 		if (type(plan) != "object" || type(plan.ops) != "array")
-			throw 'plan invalid: expected an object with an "ops" array';
+			die('plan invalid: expected an object with an "ops" array');
 		report.plan = (type(plan.id) == "string") ? plan.id : null;
 		report.dry_run = opts.dry_run || plan.dry_run == true;
 		// an explicit command-line flag outranks the plan
@@ -269,7 +273,7 @@ function run(plan, argv)
 
 		for (let i, op in plan.ops) {
 			if (type(op) != "object")
-				throw `plan invalid: ops[${i}] is not an object`;
+				die(`plan invalid: ops[${i}] is not an object`);
 			validate(op, i);
 		}
 
@@ -277,14 +281,14 @@ function run(plan, argv)
 		let savedir = env("CONWRT_UCI_SAVEDIR", "/tmp/.uci");
 		let initd = env("CONWRT_INITD", "/etc/init.d");
 		if (!fs.access(confdir + "/.", "x"))
-			throw `plan invalid: uci config directory '${confdir}' does not exist`;
+			die(`plan invalid: uci config directory '${confdir}' does not exist`);
 
 		// 1. clean baseline
 		stage = "baseline";
 
 		cursor = uci.cursor(confdir, savedir);
 		if (cursor == null)
-			throw `uci: cannot open cursor on '${confdir}'`;
+			die(`uci: cannot open cursor on '${confdir}'`);
 
 		for (let op in plan.ops)
 			if (index(UCI_OPS, op.op) >= 0)
@@ -293,7 +297,7 @@ function run(plan, argv)
 
 		for (let cfg in report.touched) {
 			if (fs.access(`${confdir}/${cfg}`, "r") && !cursor.load(cfg))
-				throw `uci: cannot load '${cfg}': ${cursor.error()}`;
+				die(`uci: cannot load '${cfg}': ${cursor.error()}`);
 			if ((length(cursor.changes(cfg)) ?? 0) > 0) {
 				if (report.on_dirty == "abort" || report.dry_run) {
 					report.staged[cfg] = cursor.changes(cfg);
