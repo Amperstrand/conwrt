@@ -257,6 +257,14 @@ def _firstboot_for_mode(uc, resolved: dict, mode: ProfileMode) -> str:
     return ""
 
 
+def _fleet_secrets(uc, resolved: dict) -> tuple[str, ...]:
+    """The resolved values of the use case's fleet-wide parameters
+    (`ParamDef.fleet_wide`), in the order the use case declares them."""
+    return tuple(
+        str(resolved[name]) for name, pdef in uc.params.items() if pdef.fleet_wide and resolved.get(name) is not None
+    )
+
+
 # conwrt#307: the full rogue-DHCP triple with restart + read-back —
 # ignore alone left odhcpd advertising RA/DHCPv6 on the shared segment
 # (the bench utilities' proven shape: dut_recover.py:209-211,
@@ -644,6 +652,7 @@ def build_plan(
             opkg_remove=remove,
             include_in_asu=bool(fb or pkgs),
             include_in_post_install=bool(cfg_script or pkgs),
+            fleet_secrets=_fleet_secrets(uc, resolved),
         ))
 
     if effective_lan_ip_mode == "keep":

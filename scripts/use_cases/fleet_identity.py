@@ -162,6 +162,11 @@ register(
                 type=str,
                 required=True,
                 allow_empty=False,
+                # Every unit's root password and management key derive from
+                # this one value: it is fleet-wide secret material, and an
+                # image request that carries it is refused for a public image
+                # builder (firmware-manager.py, `check_fleet_secrets`).
+                fleet_wide=True,
                 description="Fleet salt (openssl rand -hex 16); [A-Za-z0-9_-]{8,128}",
             ),
             "hostname_prefix": ParamDef(type=str, default="fleet", description="Hostname prefix (e.g. nr7101)"),

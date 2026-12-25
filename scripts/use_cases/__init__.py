@@ -33,6 +33,11 @@ class ParamDef:
     min_value: int | None = None
     max_value: int | None = None
     allow_empty: bool = True
+    # The value is fleet-wide secret material: one secret that more than one
+    # unit depends on (`profile/plan.py`, "Fleet-wide secret material"). The
+    # plan builder records the resolved value on the step, and a step that
+    # bakes it into the image is refused for a public image builder.
+    fleet_wide: bool = False
 
 
 @dataclass
