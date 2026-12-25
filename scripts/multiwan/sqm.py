@@ -134,7 +134,12 @@ def _current_sqm(args: argparse.Namespace, iface: str) -> dict[str, Any] | None:
     return data
 
 
-def apply_sqm(args: argparse.Namespace, iface: str, rates: dict[str, int]) -> None:
+def apply_sqm(args: argparse.Namespace, iface: str, rates: dict[str, int],
+              diffserv: str = "off") -> None:
+    diffserv_lines = ""
+    if diffserv != "off":
+        diffserv_lines = (f"uci set sqm.{iface}.eqdisc_opts='{{ds}}'\n"
+                           f"uci set sqm.{iface}.iqdisc_opts='{{ds}} wash'")
     script = f"""
 uci -q delete sqm.{iface} || true
 uci set sqm.{iface}=queue
@@ -144,6 +149,7 @@ uci set sqm.{iface}.download='{rates["download"]}'
 uci set sqm.{iface}.upload='{rates["upload"]}'
 uci set sqm.{iface}.qdisc='cake'
 uci set sqm.{iface}.script='piece_of_cake.qos'
+{diffserv_lines.format(ds=diffserv)}
 uci set sqm.{iface}.verbosity='1'
 uci commit sqm
 command -v uci >/dev/null && [ "$(uci -q get sqm.{iface}.download)" = '{rates["download"]}' ] || exit 31
@@ -202,11 +208,12 @@ def sqm_autotune(args: argparse.Namespace) -> int:
         report["capacity_mbps"] = {"download": down, "upload": up}
         rates = sqm_rates(down, up, fraction=args.fraction)
         report["sqm_rates_kbit"] = rates
+        report["diffserv"] = getattr(args, "diffserv", "off")
         bak = _current_sqm(args, args.iface)
         if bak:
             report["previous_instance"] = bak
             _ssh(args, "mkdir -p /etc/conwrt; uci export sqm > /etc/conwrt/sqm-autotune.bak", timeout=15)
-        apply_sqm(args, args.iface, rates)
+        apply_sqm(args, args.iface, rates, diffserv=getattr(args, 'diffserv', 'off'))
         time.sleep(2)
         report["after"] = measure_under_load(args, src_ip, args.remote, seconds=args.seconds, remote_port=args.remote_port)
         print(f"[sqm] after: {report['after']}", flush=True)
@@ -245,6 +252,8 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     p.add_argument("--remote-port", type=int, default=5201, help="iperf3 server port on --remote")
     p.add_argument("--seconds", type=int, default=10, help="load window per direction")
     p.add_argument("--fraction", type=float, default=0.8, help="capacity fraction for CAKE rates")
+    p.add_argument("--diffserv", default="off", choices=("off", "diffserv3", "diffserv4"),
+                   help="CAKE tin structure (off = besteffort; diffserv3/4 honour DSCP)")
     p.add_argument("--rollback", action="store_true", help="restore the pre-autotune sqm config")
     p.add_argument("--force", action="store_true", help="re-fit even if the iface is already CAKE-shaped")
     p.add_argument("--output", default=None, help="JSON report path")

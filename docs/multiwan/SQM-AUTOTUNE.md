@@ -35,6 +35,30 @@ given (≈50 Mbps down / ≈4.8 Mbps up in the verification pass). Raw
 capacity of that radio: ~30 Mbit/s up / 80–158 Mbit/s down (single vs
 4 streams), so the autotuned 80 % rates sit safely below.
 
+## DSCP-aware CAKE (diffserv presets)
+
+By default CAKE runs in `besteffort` mode — one tin, DSCP marks ignored.
+For links that carry mixed traffic (voice/video + bulk), the `--diffserv`
+flag switches CAKE into multi-tin mode:
+
+```sh
+conwrt multiwan sqm-autotune ... --diffserv diffserv4
+```
+
+* `diffserv3` — 3 tins (Bulk / Best Effort / Voice); good for
+  general-purpose uplinks.
+* `diffserv4` — 4 tins (Bulk / Best Effort / Video / Voice); use when the
+  uplink carries recognisable video-conferencing or real-time traffic.
+* `off` (default) — `besteffort`; DSCP marks ignored, all traffic in one
+  tin.
+
+Implementation: writes `eqdisc_opts='diffservN'` and
+`iqdisc_opts='diffservN wash'` into the UCI `sqm` instance. The
+`piece_of_cake.qos` script appends these after the hardcoded `besteffort`
+keyword; tc's CAKE parser takes the last diffserv-mode keyword, so
+`diffservN` wins. Verified live: `tc qdisc show` reports `diffserv4
+triple-isolate` after applying with `--diffserv diffserv4`.
+
 ## Usage
 
 ```sh

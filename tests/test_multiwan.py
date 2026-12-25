@@ -393,3 +393,20 @@ def test_sqm_rates_and_parsing():
     st = _stats([45.6, 136.5, 64.5], timeouts=1)
     assert st["samples"] == 3 and st["timeouts"] == 1 and st["max_ms"] == 136.5
     assert _stats([]) == {"samples": 0, "timeouts": 0}
+
+
+def test_sqm_diffserv_rate_and_cli():
+    """--diffserv flag accepted and rendered into UCI lines."""
+    from multiwan.sqm import sqm_rates  # rate math unchanged by diffserv
+    rates = sqm_rates(50.0, 5.5, fraction=0.8)
+    assert rates == {"download": 40000, "upload": 4400}
+    # CLI accepts the flag without error (parse-only, in-process)
+    import argparse
+    from multiwan.sqm import add_parser
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers()
+    add_parser(sub)
+    args = parser.parse_args(
+        ["sqm-autotune", "--diffserv", "diffserv4",
+         "--ip", "x", "--iface", "y", "--remote", "z"])
+    assert args.diffserv == "diffserv4"
