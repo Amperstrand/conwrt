@@ -67,6 +67,16 @@ ROOT="${CONWRT_UCODE_TOOLCHAIN_DIR:-$HOME/.cache/conwrt-ucode-toolchain}"
 PREFIX="$ROOT/prefix"
 JOBS="${CONWRT_UCODE_BUILD_JOBS:-$(nproc)}"
 
+# The environment lines are meant to be eval'd and pasted into an env file, so the one
+# path they carry must be a plain one: a space or a shell metacharacter in it would
+# break both, silently.
+case "$ROOT" in
+*[![:alnum:]/._+-]*)
+	printf 'ucode-toolchain: the toolchain directory has a character other than A-Z a-z 0-9 / . _ + - in it, and the environment lines must survive eval: %s\nSet CONWRT_UCODE_TOOLCHAIN_DIR to a plain path.\n' "$ROOT" >&2
+	exit 2
+	;;
+esac
+
 log() { printf '%s\n' "$*" >&2; }
 die() { local rc=$1; shift; printf 'ucode-toolchain: %s\n' "$*" >&2; exit "$rc"; }
 
@@ -353,12 +363,14 @@ controls() { # controls <dir>
 
 cmd_gate() {
 	local file name rc=0 failed=0 total=0
-	need_tools
+	# In this order, so that each is reported as itself: the pin file (python3 only),
+	# then what there is to compile, then the build tools.
 	read_pins
 	# Counted before anything is built: nothing to compile is not a pass, and a build
 	# may need the network. NUL-delimited: a path with a space or a newline is one file.
 	while IFS= read -r -d '' file; do total=$((total + 1)); done < <(tracked_uc)
 	[ "$total" -gt 0 ] || die 2 "no tracked *.uc file found under $REPO_ROOT — is this a git checkout?"
+	need_tools
 	for name in "${ORDER[@]}"; do
 		build_one "$name"
 	done
@@ -393,8 +405,8 @@ usage() {
 
 case "${1:-}" in
 build)
-	need_tools
 	read_pins
+	need_tools
 	for name in "${ORDER[@]}"; do
 		build_one "$name"
 	done
