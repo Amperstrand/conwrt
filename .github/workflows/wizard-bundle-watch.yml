@@ -1,0 +1,57 @@
+name: Wizard Bundle Watch
+
+on:
+  schedule:
+    # Mondays 04:23 UTC — weekly: is the committed wizard bundle behind OpenWrt? (#1391)
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      selftest:
+        description: "Prove the filing path once on one throwaway issue (closed by the same run)"
+        type: boolean
+        default: false
+
+# One run at a time: two that filed at once would leave two issues.
+concurrency:
+  group: wizard-bundle-watch
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # A job's block REPLACES the workflow's, so checkout's read is named here
+      # too. Issues: one per finding, titles starting "wizard-bundle-watch:" —
+      # nothing else is written.
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Prove the filing path once (manual dispatch, selftest input)
+        if: inputs.selftest == true
+        run: python3 scripts/wizard_bundle_watch.py --selftest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+      - name: Is the committed wizard bundle behind OpenWrt? (files an issue when it is)
+        # The issues belong to the default branch's bundle. A dispatch names its own branch, and
+        # that branch's bundle would close or file the repository's issues over it.
+        if: "inputs.selftest != true && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)"
+        run: python3 scripts/wizard_bundle_watch.py --file
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+      - name: Not the default branch — its bundle is not the one the issues are about
+        if: "inputs.selftest != true && github.ref != format('refs/heads/{0}', github.event.repository.default_branch)"
+        run: |
+          echo "wizard-bundle-watch: '${{ github.ref_name }}' is not '${{ github.event.repository.default_branch }}', the default branch."
+          echo "Nothing was filed and nothing was closed: the issues belong to the default branch's bundle."
