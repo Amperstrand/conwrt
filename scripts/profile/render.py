@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import re
 
-from profile.plan import ProfilePlan, StepKind
+from profile.plan import FLEET_SALT_IN_SCRIPT, ProfilePlan, StepKind
 
 _ROOT_PASSWORD_LINE = re.compile(r"^[^\n]*\|\s*passwd root\s*$", re.M)
 _WITHHELD = "printf '(root password withheld)' | passwd root"
 _REDACTED = "<redacted>"
+FLEET_SALT_REDACTED = "<redacted: fleet salt>"
 
 # A uci value, and a line that assigns a literal to a name: ini, yaml, env.
 _UCI_SET = re.compile(
@@ -50,14 +51,29 @@ def without_root_password(script: str) -> str:
     return _ROOT_PASSWORD_LINE.sub(_WITHHELD, script)
 
 
+def without_fleet_secrets(script: str) -> str:
+    """``script`` with the fleet salt of a v1 derivation line replaced by a
+    marker.
+
+    The salt is written inside a command substitution assigned to ``_pw`` —
+    a name that says nothing — so :func:`without_named_secrets` walks past
+    it, and every dry run printed it (until 2026-12-25): the one secret in a
+    plan that every unit depends on. Read by shape
+    (:data:`profile.plan.FLEET_SALT_IN_SCRIPT`), so it holds wherever the
+    line is shown. What runs on the unit is not touched by this.
+    """
+    return FLEET_SALT_IN_SCRIPT.sub(lambda m: m.group("head") + FLEET_SALT_REDACTED, script)
+
+
 def without_named_secrets(script: str) -> str:
     """``script`` without the secrets written under a name that says so — a
     best effort, for display only.
 
     Redacted: a uci option whose name ends in key, password, secret, psk or
     token (`network.wg0.private_key`, `wireless.guest.key`); a literal
-    assigned to such a name, as an ini line, a yaml line or an env line. Not
-    recognised: a secret passed as a bare argument (`echo`, `curl -u`), or
+    assigned to such a name, as an ini line, a yaml line or an env line; and
+    the fleet salt of a v1 derivation line (:func:`without_fleet_secrets`).
+    Not recognised: a secret passed as a bare argument (`echo`, `curl -u`), or
     written under a name that says nothing. Until 2026-12-11
     `configure --dry-run` printed a WireGuard private key. What runs on the
     unit is never touched by this. The root password has its own line and
@@ -70,8 +86,9 @@ def without_named_secrets(script: str) -> str:
         quote = value[0] if value[:1] in ("'", '"') else ""
         return match.group("head") + quote + _REDACTED + quote
 
-    return "\n".join(
+    by_name = "\n".join(
         _NAMED_LITERAL.sub(hide, _UCI_SET.sub(hide, line)) for line in script.split("\n"))
+    return without_fleet_secrets(by_name)
 
 
 def without_secrets(script: str) -> str:
@@ -82,10 +99,11 @@ def without_secrets(script: str) -> str:
 
 def names_a_secret(script: str) -> bool:
     """Whether ``script`` carries a secret an operator chose, written under a
-    name that says so. A hash over such a script — the ASU cache key is one —
-    can be checked against guesses, so it is not shown for a script like
-    this. The root password is not counted: a literal one is dealt with where
-    the password is known, and one drawn at random is no guess of anyone's."""
+    name that says so — or the fleet salt in a v1 derivation line. A hash over
+    such a script — the ASU cache key is one — can be checked against
+    guesses, so it is not shown for a script like this. The root password is
+    not counted: a literal one is dealt with where the password is known, and
+    one drawn at random is no guess of anyone's."""
     return without_named_secrets(script) != script
 
 
