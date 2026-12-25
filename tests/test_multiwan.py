@@ -411,3 +411,51 @@ def test_bond_subcommand_registered():
     args2 = parser.parse_args(
         ["bond", "measure", "--ip", "r", "--seconds", "10", "--port-a", "5301"])
     assert args2.seconds == 10 and args2.port_a == 5301
+
+
+def test_policy_auto_selection():
+    """policy-auto: quota exhaustion excludes cellular, failover still works."""
+    from multiwan.policy_auto import load_uplink_state, pick_policy
+    import tempfile, json as _json
+
+    cfg = preset_dual_uplink()  # wan (unmetered), wanb (default not metered in preset)
+    cfg_data = _json.loads(render_config_json(cfg))
+    cfg_data["uplinks"][1]["metered"] = True
+    cfg = parse_config(cfg_data)
+
+    # both eligible → active policy (failover) still valid
+    state_data = {"ranked": [
+        {"id": "wan", "eligibility": "eligible"},
+        {"id": "wanb", "eligibility": "eligible"},
+    ]}
+    tf = tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False)
+    _json.dump(state_data, tf); tf.close()
+    state = load_uplink_state(tf.name)
+    name, reason = pick_policy(cfg, state["eligible"])
+    assert name == "failover" and "still valid" in reason
+
+    # wanb ineligible (quota exhausted) → wan_only
+    state_data["ranked"][1]["eligibility"] = "held"
+    _json.dump(state_data, open(tf.name, "w"))
+    state = load_uplink_state(tf.name)
+    name, reason = pick_policy(cfg, state["eligible"])
+    assert name == "wan_only"
+
+    # wan ineligible (fiber down) → wanb_only
+    state_data["ranked"][0]["eligibility"] = "ineligible"
+    state_data["ranked"][1]["eligibility"] = "eligible"
+    _json.dump(state_data, open(tf.name, "w"))
+    state = load_uplink_state(tf.name)
+    name, reason = pick_policy(cfg, state["eligible"])
+    assert name == "wanb_only"
+
+    # both ineligible → graceful degradation (not a crash)
+    state_data["ranked"] = [
+        {"id": "wan", "eligibility": "ineligible"},
+        {"id": "wanb", "eligibility": "held"},
+    ]
+    _json.dump(state_data, open(tf.name, "w"))
+    state = load_uplink_state(tf.name)
+    name, reason = pick_policy(cfg, state["eligible"])
+    assert name == "failover"  # safe default when everything is ineligible
+    import os; os.unlink(tf.name)
