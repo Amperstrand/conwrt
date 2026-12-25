@@ -1,0 +1,14 @@
+{
+	"up": false,
+	"pending": true,
+	"available": true,
+	"autostart": true,
+	"uptime": 0,
+	"l3_device": "br-lan",
+	"ipv4-address": [
+	],
+	"ipv6-address": [
+	],
+	"data": {
+	}
+}

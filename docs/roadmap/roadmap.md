@@ -9,6 +9,10 @@ criterion. Adjust after every milestone retro.
 > [nr7101-cellular-roadmap.md](nr7101-cellular-roadmap.md) (N0–N5). It is not a
 > Conwrt 2.0 milestone; the two schedules are independent.
 
+> **Separate programme:** the ucode on-device track lives at
+> [ucode-roadmap.md](ucode-roadmap.md) (U0–U7), decided by
+> [ADR-0017](../adr/ADR-0017-ucode-on-device-layer.md).
+
 ```
 M0 design ──► M1 foundation ──► M2 native CLI ──► M3 agent ──► M4 openwrt agent
                     │                                          └──────────► M5 mcu agents ──► M6 standalone mcu
