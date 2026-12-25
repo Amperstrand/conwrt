@@ -6,7 +6,8 @@ The single source of truth for the router dimension that every renderer
 
   - CPU architecture           (→ which tollgate ipk/apk to install)
   - package manager            (opkg on OpenWrt ≤24.x, apk on ≥25.x)
-  - stock firmware image URL   (→ what to flash)
+  - stock firmware image URL   (→ what to flash; the file's name is read
+                                from the release, never built — #1413)
 
 Keeping this here means ``opkg`` vs ``apk``, ``mipsel_24kc`` vs
 ``aarch64_cortex-a53``, and the downloads.openwrt.org URL are derived in ONE
@@ -22,6 +23,12 @@ from pathlib import Path
 from typing import Any, Iterable
 
 _VERSION_TTL = 3600
+# A release's image listing: an hour — a read that succeeded — and this
+# soon for one that failed. Not on every render: an offline bake would wait
+# out a timeout per line. Not an hour: a network that came back would stay
+# hidden for one.
+_IMAGES_TTL = 3600
+_IMAGES_RETRY = 30
 RELEASES_URL = "https://downloads.openwrt.org/releases/"
 
 # The wizard bundle is the project's record of what each track meant when it
@@ -34,10 +41,25 @@ _TRACK = re.compile(r"^([0-9]+(?:\.[0-9]+)?)$")
 _STABLE_RELEASE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 _RELEASE_IN_HEADER = re.compile(r"^# OpenWrt ([0-9]+\.[0-9]+\.[0-9]+) · ", re.MULTILINE)
 _RELEASE_IN_LISTING = re.compile(r'href="([0-9]+\.[0-9]+\.[0-9]+)/"')
+_FIRMWARE_IN_HEADER = re.compile(r"^# firmware: (.+)$", re.MULTILINE)
+# What a render says of its firmware when the release publishes no image for
+# the model's profile (flows/render.py writes it, generate_site.py checks
+# it, bundle_images reads it), and how it marks a URL that no source named.
+FIRMWARE_NONE = (
+    "none — downloads.openwrt.org publishes no {release} {kind} image for profile {profile} on {target}")
+FIRMWARE_UNCHECKED = (
+    "(unchecked — built from the model's target and profile; the release's own listing did not name it)")
+_NONE_FIRMWARE = r"none — downloads\.openwrt\.org publishes no (\S+) \S+ image for profile \S+ on \S+$"
+FIRMWARE_NONE_IN_SHELL = re.compile(rf"^# firmware: {_NONE_FIRMWARE}", re.MULTILINE)
+FIRMWARE_NONE_IN_MARKDOWN = re.compile(rf"^> Firmware: {_NONE_FIRMWARE}", re.MULTILINE)
+FIRMWARE_UNCHECKED_IN_SHELL = re.compile(r"^# firmware: (\S+) \(unchecked — ", re.MULTILINE)
+FIRMWARE_UNCHECKED_IN_MARKDOWN = re.compile(r"^> Firmware: `(\S+)` \(unchecked — ", re.MULTILINE)
 
 _version_cache: dict[str, tuple[float, str]] = {}
 _release_list_cache: tuple[float, list[str]] | None = None
 _bundle_cache: dict[Path, tuple[tuple[int, int], list[str]]] = {}
+_images_cache: dict[tuple[str, str], tuple[float, dict[str, list[dict]] | None]] = {}
+_bundle_images_cache: dict[Path, tuple[tuple[int, int], dict[tuple[str, str], str]]] = {}
 
 
 class UnresolvedTrack(ValueError):
@@ -135,6 +157,73 @@ def openwrt_releases() -> list[str]:
     return releases
 
 
+def candidate_images(images: list[dict], kind: str = "sysupgrade") -> list[str]:
+    """The names, among one profile's images in a release, that a render may point at for *kind*.
+
+    The rule, over the first of these the profile has: the images of the kind
+    — "sysupgrade"; then, for a sysupgrade only, "combined-efi" and
+    "combined", because x86 publishes no image of type sysupgrade: its
+    combined image is both the first install and the sysupgrade. Of those,
+    the squashfs ones.
+
+    >>> candidate_images([{"name": "a-ext4-sysupgrade.img.gz", "type": "sysupgrade"},
+    ...                   {"name": "a-squashfs-sysupgrade.img.gz", "type": "sysupgrade"}])
+    ['a-squashfs-sysupgrade.img.gz']
+    >>> candidate_images([{"name": "a-squashfs-combined.img.gz", "type": "combined"},
+    ...                   {"name": "a-squashfs-combined-efi.img.gz", "type": "combined-efi"},
+    ...                   {"name": "a-rootfs.img.gz", "type": "rootfs"}])
+    ['a-squashfs-combined-efi.img.gz']
+    >>> candidate_images([{"name": "a-squashfs-sysupgrade.bin", "type": "sysupgrade"}], "factory")
+    []
+
+    [] when the profile has no such image — or an entry with no name, or no
+    type; more than one when upstream publishes two the rule cannot tell
+    apart — never seen; the caller then reads what the bundle recorded.
+    """
+    types = [kind] + (["combined-efi", "combined"] if kind == "sysupgrade" else [])
+    for image_type in types:
+        names = [image["name"] for image in images
+                 if image.get("type") == image_type and image.get("name")]
+        squashfs = [name for name in names if "squashfs" in name]
+        if squashfs or names:
+            return squashfs or names
+    return []
+
+
+def release_images(release: str, target_dir: str) -> dict[str, list[dict]] | None:
+    """The images each profile of *target_dir* has in *release*: profile → its images, each with a name and a type.
+
+    Read from the release's own ``targets/<target>/profiles.json``. The name
+    of an image file is upstream's to decide — ``.img.gz`` on bcm27xx,
+    ``.tar`` on octeon, a combined image on x86, a profile renamed between
+    releases — so it is read here and never built (#1413: 16 of the URLs the
+    bundle published named no file). Cached for an hour — a read that
+    succeeded. None when the file could not be read: curl failed, was cut
+    short, or answered something that is not the listing; asked again after
+    ``_IMAGES_RETRY``, so neither an offline render waits out a timeout per
+    line nor a network that came back stays hidden for the hour.
+    """
+    key = (str(release), str(target_dir))
+    hit = _images_cache.get(key)
+    if hit and time.time() - hit[0] < (_IMAGES_TTL if hit[1] is not None else _IMAGES_RETRY):
+        return hit[1]
+
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            ["curl", "-s", "--max-time", "10", f"{RELEASES_URL}{release}/targets/{target_dir}/profiles.json"],
+            capture_output=True, text=True, timeout=15,
+        )
+        listed = json.loads(result.stdout)["profiles"] if result.returncode == 0 else {}
+        # an empty answer is not a listing: every profile would read as "no image"
+        images = {str(profile): entry["images"] for profile, entry in listed.items()} or None
+    except Exception:
+        images = None
+    _images_cache[key] = (time.time(), images)
+    return images
+
+
 def latest_openwrt_version(track: str | int) -> str:
     """The latest stable OpenWrt release of a track ("24", "24.10", "25").
 
@@ -208,6 +297,48 @@ def bundle_releases(path: Path = WIZARD_BUNDLE) -> list[str]:
     _bundle_cache[path] = (stamp, releases)
     return releases
 
+def bundle_images(path: Path = WIZARD_BUNDLE) -> dict[tuple[str, str], str]:
+    """The firmware file the wizard bundle at *path* names for each (model, release).
+
+    Read from the ``# firmware:`` line under the ``# OpenWrt <release> ·``
+    header of every shell render the bundle holds, as
+    ``profile.target.firmware_image`` wrote it — so it is what the bundle
+    publishes and not a note about it. "" for a (model, release) where the
+    line says the release publishes none; a line that is neither — a URL no
+    source named, marked unchecked — records nothing. {} when the file is
+    missing, unreadable, or not a bundle.
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return {}
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    hit = _bundle_images_cache.get(path)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    recorded: dict[tuple[str, str], str] = {}
+    try:
+        bundle = json.loads(path.read_text())
+        for model_id, flows in bundle["rendered"].items():
+            for tracks in flows.values():
+                for render in tracks.values():
+                    # the header: the firmware line is the fourth line of a render
+                    head = str(render["shell"])[:400]
+                    release = _RELEASE_IN_HEADER.search(head)
+                    if not release:
+                        continue
+                    if FIRMWARE_NONE_IN_SHELL.search(head):
+                        recorded[(str(model_id), release.group(1))] = ""
+                        continue
+                    firmware = _FIRMWARE_IN_HEADER.search(head)
+                    if firmware and " " not in firmware.group(1):
+                        recorded[(str(model_id), release.group(1))] = firmware.group(1).rsplit("/", 1)[-1]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
+        return {}
+    _bundle_images_cache[path] = (stamp, recorded)
+    return recorded
+
+
 # OpenWrt target → package architecture.
 # Canonical home; ``use_cases/tollgate`` re-exports ``arch_from_target`` for
 # backward compatibility, but new code should import it from here.
@@ -251,46 +382,74 @@ def package_manager(version: str) -> str:
         return "opkg"
 
 
+def firmware_image(
+    model: dict[str, Any],
+    version: str | None = None,
+    kind: str = "sysupgrade",
+) -> tuple[str, bool]:
+    """The URL of the release's *kind* image for the model, and whether a source named the file.
+
+    The name of an image file is upstream's to decide, so it is read from
+    the release's own ``profiles.json`` (``release_images``) and never
+    built. Three answers:
+
+    - ``(url, True)``: the release lists one such image for the model's
+      profile — or, the listing unreadable, the committed wizard bundle
+      recorded one for the model in that release (``bundle_images``).
+    - ``("", True)``: the release publishes none — a profile it does not
+      list (renamed, snapshot-only, a custom build), or a kind it has no
+      image of.
+    - ``(url, False)``: nothing could say — the listing was unreadable for
+      a release the bundle does not record — and the URL is the old rule's,
+      which names no file for 10 of the 29 models (#1413). A render marks it
+      unchecked (``FIRMWARE_UNCHECKED``) and a bake refuses it.
+
+    *version* is a full release, or the model's ``openwrt.version``; a track
+    is resolved before this (``derive_target_profile``).
+    """
+    ow = model["openwrt"]
+    release = version or ow["version"]
+    target_dir, profile = ow["target"], ow["profile"]
+    directory = f"{RELEASES_URL}{release}/targets/{target_dir}/"
+    images = release_images(release, target_dir)
+    if images is not None:
+        names = candidate_images(images.get(profile, []), kind)
+        if len(names) <= 1:
+            return (directory + names[0], True) if names else ("", True)
+    # the listing could not be read, or named two: what the bundle recorded
+    # for the model in that release, if it is an image of this target
+    recorded = bundle_images().get((model.get("id", ""), release))
+    if recorded is not None and (recorded == "" or f"-{target_dir.replace('/', '-')}-" in recorded):
+        return (directory + recorded, True) if recorded else ("", True)
+    return directory + _image_name_by_rule(release, target_dir, profile, kind), False
+
+
+def _image_name_by_rule(release: str, target_dir: str, profile: str, kind: str) -> str:
+    """The file name the old rule built for every model. It is what a render
+    says when nothing could say, marked unchecked — and what #1413 found
+    naming no file for 10 of the 29."""
+    return f"openwrt-{release}-{target_dir.replace('/', '-')}-{profile}-squashfs-{kind}.bin"
+
+
 def firmware_image_url(
     model: dict[str, Any],
     version: str | None = None,
     kind: str = "sysupgrade",
 ) -> str:
-    """Build the stock OpenWrt image URL for a model + version + image kind.
-
-    Mirrors the downloads.openwrt.org layout::
-
-        https://downloads.openwrt.org/releases/{version}/targets/{target}/
-            openwrt-{version}-{target-dashes}-{profile}-squashfs-{kind}.bin
-
-    Args:
-        model: A conwrt model dict (needs ``openwrt.target/profile``).
-        version: OpenWrt version; defaults to ``model["openwrt"]["version"]``.
-        kind: Image kind — ``sysupgrade``, ``factory``, or ``recovery``
-              (recovery is not published for every device).
-
-    Raises:
-        KeyError: if the model lacks the required openwrt fields.
-    """
-    ow = model["openwrt"]
-    ver = version or ow["version"]
-    target = ow["target"]                       # e.g. "mediatek/filogic"
-    profile = ow["profile"]                     # e.g. "glinet_gl-mt6000"
-    target_dash = target.replace("/", "-")      # "mediatek-filogic"
-    filename = f"openwrt-{ver}-{target_dash}-{profile}-squashfs-{kind}.bin"
-    return f"https://downloads.openwrt.org/releases/{ver}/targets/{target}/{filename}"
+    """``firmware_image``'s URL: "" when the release publishes no image for the model."""
+    return firmware_image(model, version, kind)[0]
 
 
 def derive_target_profile(
     model: dict[str, Any],
     version: str | None = None,
     image_kind: str = "sysupgrade",
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """Bundle every per-router derivative a renderer/deployer needs.
 
     Keys: ``model_id``, ``target``, ``arch``, ``pkg_manager``, ``version``,
-    ``image_kind``, ``firmware_url``, ``default_ip``, ``lan_subnet``,
-    ``lan_gateway``.
+    ``image_kind``, ``firmware_url``, ``firmware_checked``, ``default_ip``,
+    ``lan_subnet``, ``lan_gateway``.
 
     ``version`` (or the model's ``openwrt.version``) that is a track —
     "24", "24.10", "25" — is the latest stable release carrying its
@@ -321,6 +480,7 @@ def derive_target_profile(
             lan_gateway = str(net.network_address + 1)
         except ValueError:
             lan_gateway = ""
+    url, checked = firmware_image(model, ver, image_kind)
     return {
         "model_id": model.get("id", ""),
         "target": ow["target"],
@@ -328,7 +488,8 @@ def derive_target_profile(
         "pkg_manager": package_manager(ver),
         "version": ver,
         "image_kind": image_kind,
-        "firmware_url": firmware_image_url(model, ver, image_kind),
+        "firmware_url": url,
+        "firmware_checked": checked,
         "default_ip": ow.get("default_ip", "192.168.1.1"),
         "lan_subnet": lan_subnet,
         "lan_gateway": lan_gateway,

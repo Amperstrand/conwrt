@@ -222,6 +222,19 @@ def _models_not_started_on_their_own_release(bundle: dict, resolve) -> list[tupl
     return wrong
 
 
+def test_the_bake_asks_the_release_s_listing_for_every_target_it_renders(frozen_wizard_versions, frozen_release_images):
+    """The file a firmware URL names is read from the release's own listing
+    (#1413). A bake that stopped asking would publish the bundle's record of
+    itself — a bake behind every rename upstream — and the freshness check
+    could not see it: offline, that record is what it compares with. So the
+    ask is pinned: every target the bundle renders, for the release it
+    renders."""
+    frozen_release_images.asked.clear()
+    b = build_bundle()
+    release, = target.bundle_releases()
+    assert sorted(frozen_release_images.asked) == sorted({(release, m["target"]) for m in b["models"]})
+
+
 def test_the_committed_bundle_starts_every_model_on_its_own_release():
     """docs/wizard-bundle.json is what the page reads. The option it records
     per model must be the one whose render is the model's own track's
@@ -245,6 +258,10 @@ def _url(release: str, host: str = DOWNLOADS) -> str:
 
 
 GOOD = _url("24.10.8")
+# What a render says instead of a URL (profile.target.FIRMWARE_NONE), and
+# how it marks one that no source named (FIRMWARE_UNCHECKED).
+NONE = "none — downloads.openwrt.org publishes no 24.10.8 sysupgrade image for profile a_b on a/b"
+UNCHECKED = target.FIRMWARE_UNCHECKED
 SHELL = (
     "#!/bin/sh\n"
     "# conwrt flow: a-flow on a-model\n"
@@ -321,6 +338,21 @@ MUST_FLAG = [
     ("the header is spelled in fullwidth digits",
      _bundle(SHELL.replace("# OpenWrt 24.10.8 · ", "# OpenWrt \uff12\uff14.\uff11\uff10.\uff18 · ")),
      ROW + 'shell header says "\uff12\uff14.\uff11\uff10.\uff18"'),
+    ("the firmware line says none, naming another release",
+     _bundle(SHELL.replace(f"# firmware: {GOOD}\n", f"# firmware: {NONE.replace('24.10.8', '25.12.7')}\n")),
+     ROW + "shell firmware line says 25.12.7, not 24.10.8"),
+    ("the firmware line says none, naming the track",
+     _bundle(SHELL.replace(f"# firmware: {GOOD}\n", f"# firmware: {NONE.replace('24.10.8', '24.10')}\n")),
+     ROW + 'shell firmware line says "24.10"'),
+    ("the firmware URL is marked unchecked",
+     _bundle(SHELL.replace(f"# firmware: {GOOD}\n", f"# firmware: {GOOD} {UNCHECKED}\n")),
+     ROW + f"shell firmware URL not checked against the release: {GOOD}"),
+    ("the markdown firmware URL is marked unchecked",
+     _bundle(markdown=MARKDOWN.replace(f"> Firmware: `{GOOD}`\n", f"> Firmware: `{GOOD}` {UNCHECKED}\n")),
+     ROW + f"markdown firmware URL not checked against the release: {GOOD}"),
+    ("the markdown firmware line says none, naming another release",
+     _bundle(markdown=MARKDOWN.replace(f"> Firmware: `{GOOD}`\n", f"> Firmware: {NONE.replace('24.10.8', '25.12.7')}\n")),
+     ROW + "markdown firmware line says 25.12.7, not 24.10.8"),
 ]
 
 
@@ -334,6 +366,13 @@ MUST_PASS = [
     ("with CRLF line ends", _bundle(SHELL.replace("\n", "\r\n"), MARKDOWN.replace("\n", "\r\n"))),
     ("a flow without a flash step", _bundle(SHELL.split("# flash with conwrt")[0])),
     ("two firmware lines, both the release", _bundle(SHELL.replace(GOOD, GOOD + "\n# firmware: " + GOOD))),
+    ("the shell says the release publishes no image for the model",
+     _bundle(SHELL.replace(f"# firmware: {GOOD}\n", f"# firmware: {NONE}\n"))),
+    ("the markdown says the release publishes no image for the model",
+     _bundle(markdown=MARKDOWN.replace(f"> Firmware: `{GOOD}`\n", f"> Firmware: {NONE}\n"))),
+    ("both say the release publishes no image for the model",
+     _bundle(SHELL.replace(f"# firmware: {GOOD}\n", f"# firmware: {NONE}\n"),
+             MARKDOWN.replace(f"> Firmware: `{GOOD}`\n", f"> Firmware: {NONE}\n"))),
 ]
 
 
@@ -393,6 +432,28 @@ def test_main_refuses_to_write_a_bundle_whose_render_names_no_release(tmp_path, 
     assert err.splitlines() == [
         f"{out} not written — 1 render(s) name no release:",
         '  a-model · a-flow · 25: shell header says "25"',
+    ]
+
+
+def test_main_refuses_to_publish_a_firmware_url_that_no_source_named(tmp_path, monkeypatch, capsys):
+    """#1413: a URL built from the model's target and profile named no file
+    for 16 of the 58 the bundle published. The file is read from the
+    release's own listing now; where nothing could read it — offline, a
+    release the bundle does not record — the render keeps the old rule's
+    URL, marked unchecked, and the bake refuses it. An unchecked URL is the
+    404, one bake later."""
+    unchecked = _bundle(
+        SHELL.replace(f"# firmware: {GOOD}\n", f"# firmware: {GOOD} {UNCHECKED}\n"),
+        MARKDOWN.replace(f"> Firmware: `{GOOD}`\n", f"> Firmware: `{GOOD}` {UNCHECKED}\n"),
+    )["rendered"]["a-model"]["a-flow"]["24"]
+    out = _refuse_to_bake(monkeypatch, tmp_path, {"rendered": {"a-model": {"a-flow": {"24": unchecked}}}})
+    with pytest.raises(SystemExit) as stopped:
+        main()
+    assert stopped.value.code == 1
+    assert not out.exists(), "a refused bundle was written"
+    assert capsys.readouterr().err.splitlines() == [
+        f"{out} not written — 1 render(s) name no release:",
+        f"  a-model · a-flow · 24: shell firmware URL not checked against the release: {GOOD}",
     ]
 
 

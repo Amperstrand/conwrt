@@ -20,7 +20,10 @@ Two gates stand before a bundle is written (main): a track that names no
 release stops the bake (profile.target.UnresolvedTrack — it used to be
 rendered as itself, ``releases/26/``), and a render that does not name one
 full stable release — in its header, its firmware URL and its flash hint —
-is refused (unreleased_renders). The GitHub Pages deploy (device-matrix.yml)
+is refused (unreleased_renders), and so is a firmware URL that no source
+named: the file is read from the release's own listing
+(profile.target.firmware_image), never built — 16 of the URLs a bundle
+published named no file (#1413). The GitHub Pages deploy (device-matrix.yml)
 bakes live and runs no test: a bake that cannot reach the listing used to
 publish every track as itself.
 """
@@ -218,13 +221,34 @@ _NAMED = (
 )
 
 
+# What stands in for a firmware URL, and what is refused as one. A model
+# whose profile has no image in the release says so instead of naming a
+# file (profile.target.FIRMWARE_NONE): the sentence names the release, and
+# goes through the same checks as the header. A URL that no source named is
+# marked unchecked (profile.target.FIRMWARE_UNCHECKED) — the release's
+# listing was unreadable, and the name is the old rule's — and is refused.
+_NO_IMAGE = {"shell": target.FIRMWARE_NONE_IN_SHELL, "markdown": target.FIRMWARE_NONE_IN_MARKDOWN}
+_UNCHECKED = {"shell": target.FIRMWARE_UNCHECKED_IN_SHELL, "markdown": target.FIRMWARE_UNCHECKED_IN_MARKDOWN}
+
+
 def _render_problem(render: dict) -> str:
     """"" when *render* names one full stable release everywhere it names a
     release; else what is wrong with it."""
     versions: dict[str, str] = {}
     urls: list[tuple[str, str]] = []
     for required, kind, pattern, what, is_url in _NAMED:
-        found = pattern.findall(render.get(kind) or "")
+        rendered = render.get(kind) or ""
+        found = pattern.findall(rendered)
+        if is_url:
+            unchecked = _UNCHECKED[kind].findall(rendered)
+            if unchecked:
+                return f"{kind} {what} not checked against the release: {unchecked[0]}"
+            if not found:
+                # the release publishes no image for the model's profile, and
+                # the render says so — naming the release
+                found = _NO_IMAGE[kind].findall(rendered)
+                if found:
+                    what, is_url = "firmware line", False
         if not found:
             if required:
                 return f"{kind} {what} missing"
@@ -255,8 +279,11 @@ def unreleased_renders(bundle: dict) -> list[str]:
     One row per render that does not — "model · flow · option: what" — so
     the bake (main) refuses to write it and a test can name them. This is
     the offline half of "a track is always a release": a release where a
-    release must be. Whether upstream still publishes the FILE the URL
-    names is the network half, and not checked here.
+    release must be. Whether upstream publishes the FILE a firmware URL
+    names is asked where the URL is made — profile.target.firmware_image
+    reads the release's own listing — and what comes back here is a URL
+    that nothing could check (unchecked), or a line saying the release
+    publishes none for the model's profile.
     """
     rows = []
     for model_id, flows in bundle.get("rendered", {}).items():

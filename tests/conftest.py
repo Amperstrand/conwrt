@@ -168,6 +168,12 @@ def _config_inline_key_under_tmp():
 # version stays real — only the source is replaced — so a bake, a render and
 # the ASU fallback all run the code that ships. #589 froze the resolver
 # inside the bundle freshness check alone.
+#
+# Same for each release's image listing (profiles.json, read for the `#
+# firmware:` line of a render, #1413): unreadable in this tier, it is
+# answered as it is offline — the file the committed bundle recorded for
+# the model in that release — and a release the bundle does not record
+# renders the old rule's URL, marked unchecked.
 # ---------------------------------------------------------------------------
 
 WIZARD_BUNDLE = Path(__file__).resolve().parent.parent / "docs" / "wizard-bundle.json"
@@ -203,6 +209,21 @@ class TrackPin:
         return _track_resolver().newest_release(self.releases, str(track))
 
 
+class FrozenImages:
+    """The release's image listing, unreadable — "could not be read" for
+    every (release, target) — with `asked` holding what the code under test
+    looked up. A test that bakes ends with every target accounted for
+    (tests/test_generate_site.py): a bake that stopped asking would publish
+    the bundle's own record of itself, and nothing offline could tell."""
+
+    def __init__(self) -> None:
+        self.asked: set[tuple[str, str]] = set()
+
+    def __call__(self, release, target_dir):
+        self.asked.add((str(release), str(target_dir)))
+        return None
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _frozen_release_tracks():
     seen: set[str] = set()
@@ -212,6 +233,7 @@ def _frozen_release_tracks():
     target = _track_resolver()
     releases = target.bundle_releases(WIZARD_BUNDLE)
     live_listing, live_resolver = target.openwrt_releases, target.latest_openwrt_version
+    live_images = target.release_images
 
     def frozen_listing() -> list[str]:
         seen.add(_here())
@@ -222,17 +244,34 @@ def _frozen_release_tracks():
     def frozen_resolver(track) -> str:
         return target.newest_release(target.openwrt_releases(), str(track))
 
+    # "The listing could not be read": no curl from the unit tier, and the
+    # answer is the committed bundle's (profile.target.bundle_images).
+    frozen_images = FrozenImages()
+
     target.openwrt_releases = frozen_listing
     target.latest_openwrt_version = frozen_resolver
+    target.release_images = frozen_images
     try:
         yield seen
     finally:
         target.openwrt_releases = live_listing
         target.latest_openwrt_version = live_resolver
+        target.release_images = live_images
         if seen:
             _session_notes.append(
                 f"[conwrt] the frozen release listing answered {len(seen)} test(s) that resolve an OpenWrt track:")
             _session_notes.extend(f"[conwrt]   {nodeid}" for nodeid in sorted(seen))
+
+
+@pytest.fixture(scope="session")
+def frozen_release_images(_frozen_release_tracks) -> FrozenImages:
+    """The tier's unreadable image listing (see FrozenImages). None to ask
+    in the real-network tier: there the listing is read."""
+    if os.environ.get("CONWRT_REAL_NETWORK") == "1":
+        pytest.skip("this tier wants the real network")
+    frozen = _track_resolver().release_images
+    assert isinstance(frozen, FrozenImages)
+    return frozen
 
 
 @pytest.fixture

@@ -13,6 +13,7 @@ Anything else reading a version must derive from its layer, not re-pin.
 | **Harness test image** | "What image does the QEMU/VM oracle boot?" | conwrt: `tests/integration/_pins.py` · prta: `configs/test-matrix.yaml` (one definition per repo — enforced, not duplicated) | integration suites, ring-2 apply tests |
 | **Policy floors** | "What is refused / warned at plan time?" | `conwrt/crates/conwrt-core/src/plan.rs` (`min_openwrt`, kernel 6.12.113 check, 24.x warning) | `conwrt plan` / `conwrt apply` |
 | **Latest stable release, per track** (2026-12-24, #1390) | "A model on the `24`, `24.10` or `25` *track* means which release — today?" | Upstream's `releases/` index on downloads.openwrt.org, read through ONE rule: `newest_release()` in `scripts/profile/target.py` (the newest stable `N.M.K` that carries the track's numbers; never an `-rc` or a SNAPSHOT). The repo's dated record of what the index said: `docs/wizard-bundle.json` — the `# OpenWrt <N.M.K> ·` header of every render — renewed by `python3 scripts/generate_site.py`; since #1433 (2026-12-24) it offers the `25` track only, so offline it stands in for that line alone (`docs/DEPRECATION-24.10.md`, "The wizard offers 25.x only") | `conwrt flow` and the wizard bake (live index; index unreadable: the committed bundle, with a note on stderr; a track no source names: refused — `UnresolvedTrack`, never rendered as itself); `conwrt asu preview` (live: ASU's own `latest.json`, because ASU builds only what it lists; offline, or `latest.json` without the track: the committed bundle) |
+| **The file a firmware URL names** (2026-12-25, #1413) | "Which image file does release *R* publish for this model — the file the wizard's URL and `conwrt flow`'s `# firmware:` line point at?" | The release's own `targets/<target>/profiles.json` on downloads.openwrt.org, read through ONE rule: `candidate_images()` in `scripts/profile/target.py` — the profile's image of the asked kind, squashfs first; on x86 also the `combined-efi`/`combined` image. The repo's dated record of what the listing said: the `# firmware:` line of every shell render in `docs/wizard-bundle.json`, renewed with it | `conwrt flow` and the wizard bake (live listing; listing unreadable: the bundle's record; a release the bundle does not record: the old rule's name, marked *unchecked*, and the bake refuses to publish it; a profile the release does not list: `none — downloads.openwrt.org publishes no … image for profile … on …`, published as such). Not yet `conwrt source-image`, which builds the name (#1446) |
 
 ## Enforcement
 
@@ -39,8 +40,12 @@ The latest-release layer is enforced by the unit tier, not by the checker:
    `tests/test_profile_target.py::test_the_committed_bundle_names_a_release_in_every_render`
    holds the committed bundle to the same check; what the check must catch
    is the table in `tests/test_generate_site.py`. `releases/24.10/` is a
-   404 (#1390), and so is a header that says `24.10`. Whether the FILE the
-   URL names is still published upstream is the network half: #1391.
+   404 (#1390), and so is a header that says `24.10`. Since #1413 the FILE
+   is read from the release's own listing (the row above), so a header and
+   a URL that disagree is no longer the shape to expect. Whether the file
+   upstream names *today* is still the one the bundle recorded — a rename
+   or a withdrawal between bakes — is the network half: #1391's job asks it
+   of releases, not yet of files (#1447).
 5. **The bundle matches the code** —
    `tests/integration/test_wizard_recipes.py::TestBundleFreshness`.
    The unit tier freezes the release index to what the committed bundle
@@ -48,6 +53,11 @@ The latest-release layer is enforced by the unit tier, not by the checker:
    is red on code drift alone, never on upstream's release clock (#589,
    #1258). Whether the bundle is *behind* the index is a different
    question: it needs the network, and #1391 tracks the job that asks it.
+   Since #1413 the release's image listing is frozen the same way
+   (`FrozenImages`): offline a render reads the file the bundle recorded.
+   A bake that stopped asking either would be green here and wrong live,
+   so the ask is pinned too, for a file in
+   `tests/test_generate_site.py::test_the_bake_asks_the_release_s_listing_for_every_target_it_renders`.
 
 ## Audit findings (2026-10-31, first run)
 

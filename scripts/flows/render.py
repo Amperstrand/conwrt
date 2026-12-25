@@ -21,7 +21,7 @@ from profile.ops import (
     render_shell,
 )
 from profile.render_markdown import render_markdown
-from profile.target import derive_target_profile
+from profile.target import FIRMWARE_NONE, FIRMWARE_UNCHECKED, derive_target_profile
 from shell_safe import sh_quote
 
 from . import Flow, Step
@@ -581,15 +581,37 @@ def _first_executable_step(steps) -> int:
     return next((i for i, s in enumerate(steps) if s.kind != "flash"), len(steps))
 
 
+def _firmware(target: dict[str, str], model: dict[str, Any]) -> tuple[str, str]:
+    """What a render says of its firmware: (the shell line's text, the markdown line's).
+
+    Three things it can be. The URL of the release's image for the model.
+    That the release publishes none for the model's profile — a snapshot-only
+    species, a custom build, a profile renamed — in so many words, because
+    the line used to name a file that does not exist (#1413). Or the URL by
+    the old rule, marked unchecked: no source could name the file, and a
+    bake refuses to publish the render (generate_site._render_problem).
+    """
+    url = target["firmware_url"]
+    if not url:
+        said = FIRMWARE_NONE.format(release=target["version"], kind=target["image_kind"],
+                                    profile=model["openwrt"]["profile"], target=target["target"])
+        return said, said
+    if target["firmware_checked"]:
+        return url, f"`{url}`"
+    remark = " " + FIRMWARE_UNCHECKED
+    return url + remark, f"`{url}`" + remark
+
+
 def render_flow_shell(flow: Flow, model: dict[str, Any], params: dict[str, Any],
                       version: str | None = None) -> str:
     target = derive_target_profile(model, version=version)
     ip = target["default_ip"]
+    firmware, _ = _firmware(target, model)
     out: list[str] = [
         "#!/bin/sh",
         f"# conwrt flow: {flow.name} on {target['model_id']}",
         f"# OpenWrt {target['version']} · {target['arch']} · {target['pkg_manager']}",
-        f"# firmware: {target['firmware_url']}",
+        f"# firmware: {firmware}",
         "set -e",
         f"IP=${{IP:-{ip}}}",
         "",
@@ -614,13 +636,14 @@ def render_flow_shell(flow: Flow, model: dict[str, Any], params: dict[str, Any],
 def render_flow_markdown(flow: Flow, model: dict[str, Any], params: dict[str, Any],
                          version: str | None = None) -> str:
     target = derive_target_profile(model, version=version)
+    _, firmware = _firmware(target, model)
     out: list[str] = [
         f"# {flow.name} on {model.get('description', target['model_id'])}",
         "",
         f"> OpenWrt **{target['version']}** · arch `{target['arch']}` · "
         f"package manager `{target['pkg_manager']}`",
         ">",
-        f"> Firmware: `{target['firmware_url']}`",
+        f"> Firmware: {firmware}",
         "",
     ]
     for step in flow.steps:
