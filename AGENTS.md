@@ -120,6 +120,24 @@ Any shell script that modifies device state (uci set, network config, IP changes
 - Python-side hash algorithms MUST match what BusyBox provides (sha256, matching on-device `sha256sum`)
 - For UBIFS overlay devices: `uci commit` is permanent after reboot — there is no "undo" after reboot
 
+### On-device ucode (25.12 floor)
+
+conwrt targets OpenWrt 25.x only (owner ruling 2026-12-25; ADR-0017, `docs/adr/ADR-0017-ucode-on-device-layer.md`). On 25.12 ucode is a platform primitive, with rules of its own:
+
+- **The floor is the interpreter 25.12 release images ship**, pinned in `scripts/ucode-toolchain.json` (`ucode-2026.01.16~85922056-r2` on 25.12.6, measured on hardware 2026-12-25: `docs/ucode/BENCH-BASELINE-2026-12-25.md`). It is OLDER than the `openwrt-25.12` branch head, so neither a branch snapshot nor a newer host build says anything about the unit; the pin moves to a newer *release*, never to a branch
+- **The interpreter and its `fs`, `ubus`, `uci` and `uloop` modules may be used on-device like BusyBox applets** — `netifd` depends on them, so every image has them. Declare them in the package anyway
+- **Any other `ucode-mod-*` is a declared package dependency**, never a hand-copied `.so` (`docs/nr7101/PINNED-STACK.md`: 32 files under `/usr/share/ucode/wwand/` belonged to no package)
+- **Every `.uc` file opens with `'use strict';`** as its first statement: the pragma takes effect where it is written, so a function declared above it is not strict
+- **Nothing cryptographic is written in ucode** — verification, decryption and MCU code stay Rust (ADR-0017)
+- **Every tracked `.uc` must pass `make ucode-gate`**, which compiles it with the PINNED release interpreter (`scripts/ucode-toolchain.sh`; on a new host it builds the toolchain first). The gate is a compile: it catches syntax the floor does not know and imports that do not resolve there. It does not run the file
+- **What cost time in the spike and in its first hardware run** (`docs/spike-ucode.md` §3):
+  - `throw` is not a statement at the floor — every `throw X;` is a syntax error (exit 255, nothing runs). Raise with `die(X)`: a catchable exception whose `.message` is `X`
+  - `for (let k, v in x)` binds the KEY first (index or property name)
+  - A function is bound where it is written, not hoisted: under strict mode, calling it above its declaration is a `Reference error`
+  - `print()` concatenates its arguments and adds no separator and no newline: `print(v, "\n")` is one line
+  - An uncaught exception exits **254** (a syntax error 255), so a wrapper treats ANY non-zero as failure
+  - libuci keeps staged deltas in memory until `save()`/`commit()`: a killed one-shot program leaves no `/tmp/.uci` debris, unlike each `uci set` in shell
+
 ## Irreversible Write Discipline (Boot-Media / Self-Flash Operations)
 
 The section above protects config; this one protects boot media. A bad config
