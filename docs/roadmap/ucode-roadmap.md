@@ -49,6 +49,9 @@ true values through the helper, in CI.
 ## U2 — Probe layer (1–2 days)
 
 A read-only `probe.uc` streamed over SSH: checks as data, one JSON report back.
+Its first customer is the safe-base post-flight
+([state-fabric-roadmap.md](state-fabric-roadmap.md), S1), a check of that shape over
+the safe-base invariants of [ADR-0018](../adr/ADR-0018-router-states-and-safe-base.md).
 
 - Replace text scraping: `echo k=$(…)` at `postflash.py:499-520` and `apply.py:720-724`,
   and the `cut` over `/etc/openwrt_release` at `tollgate.py:322`.
