@@ -1,0 +1,149 @@
+# ucode Roadmap (U0–U7)
+
+Status: proposed · Decision: [ADR-0017](../adr/ADR-0017-ucode-on-device-layer.md)
+Evidence: [the ucode spike](../spike-ucode.md) · Scope: OpenWrt 25.x only
+(owner, 2026-12-25). Items are dependency-ordered; each names its "done when".
+
+## Where the work is
+
+From the on-router survey at `aec9d625` (line counts are approximate):
+
+| What runs on the router today | Size | ucode answer |
+|---|---|---|
+| Plans rendered to shell by the presets | ~3,900 lines across 49 presets, ~2,250 of it raw shell | the applier (U3) |
+| Readback and status probes, JSON read as text | 14 sites: `ubus call … \| grep`, `jsonfilter`, three awk parsers, a jq-or-sed helper | the probe layer (U2) |
+| Hand-written daemons and loops in ash | mt3000-ssid-gate (488-line render), net-roles ×3 (228), nr7101 failover + zone guard (1,207), pia watchdog ×5 (201), rescue-watchdog, nodns poll | adopt upstream, else port (U5) |
+| Streamed tools and bench scripts | nadanada gates + wwand tools (2,177), conwrt-lite (1,044), tofb, nodns-bridge, gs1900-portmap | port when touched (U5) |
+| Python on the router | the conwrt ipk, the openperf presets | leave; out of this roadmap |
+
+Already ucode and staying so: the one-shot pbr patcher
+(`ansible/roles/nr7101_failover/files/nr7101-pbr-p2p-patch.uc`), wwand, mwan3.
+
+## U0 — Foundations (½–1 day) · first
+
+- **U0.1 AGENTS.md.** Add the on-device rule next to "BusyBox tools only": on 25.12,
+  ucode's core and its `fs`, `ubus`, `uci` and `uloop` modules are platform
+  primitives; every other module is a declared dependency; `.uc` files are strict;
+  nothing cryptographic is written in ucode.
+- **U0.2 CI.** Build ucode at the 25.12 snapshot (`b885dd0f`, with libuci) on the
+  runner. Compile every tracked `.uc` with it. Run `spikes/ucode/run.py` as a pytest
+  that skips when the interpreter is absent.
+- **U0.3 Package skeleton.** `conwrt-ucode`, an arch-independent apk installing
+  `/usr/share/conwrt/ucode/*.uc`, `DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-uci
+  +ucode-mod-ubus`. Add it to `packaging/nr7101/config.tollgate`.
+
+Done when: a `.uc` file that does not compile on the snapshot fails CI, and the
+applier can be installed on a VM from a package.
+
+## U1 — Fix `json_get()` (½ day)
+
+The jq-less branch of `json_get()` (`scripts/use_cases/vpn_providers/base.py:26-38`)
+returns an empty string for every string value, and that is the branch an offline,
+freshly flashed router takes. On 25.12 the fix is `json()` in ucode, not a better
+`sed`. Add a test that executes the helper for real; none does today.
+
+Done when: the three fixtures in `spikes/ucode/fixtures/api_*.json` return their
+true values through the helper, in CI.
+
+## U2 — Probe layer (1–2 days)
+
+A read-only `probe.uc` streamed over SSH: checks as data, one JSON report back.
+
+- Replace `echo k=$(…)` parsing: `postflash.py:499-520`, `apply.py:720-724`,
+  `tollgate.py:322`.
+- Replace `ubus call … status | grep`: `lan_election.py:58`, `net_roles.py:110`,
+  `:294`, `:416`, `:443-444`, `dut_recover.py:230`, `er6p_redeploy.py:123`.
+- Replace `jsonfilter` and awk JSON: `nr7101-zone-guard` (a JSON parser in awk),
+  `nr7101-failover`, `wwand-doctor`, `wwand-window`, the ssid gate, `auto_sqm.py`,
+  `gs1900-portmap.sh`. Each keeps its pytest, fed with fixtures.
+
+Done when: the VM acceptance suite passes, and on the same units every converted
+probe returns what its shell predecessor returned.
+
+## U3 — Applier (3–5 days)
+
+Promote `spikes/ucode/apply.uc` from a prototype to the product.
+
+- Add the package op (apk only), multi-phase plans, and checks over ubus.
+- The deadman stays shell; it is the rollback while the renderer is new.
+- Rust `conwrt apply --renderer ucode|shell`, plus `--explain` so a dry run is still
+  readable.
+- Parity: both renderers must produce the same `uci show` on the VM matrix.
+- After two green weeks make ucode the default, then retire the HTTP ubus transport
+  or make it fail closed on an op it cannot carry.
+
+Done when: ucode is the default renderer and `tests/fixtures/parity/goldens/` have a
+JSON sibling that the applier reproduces byte for byte in `uci show`.
+
+## U4 — Provision payload (1–2 days, after U3)
+
+`conwrt-provision-agent` applies a shell script today. Let the sealed envelope carry
+a plan instead, executed by the applier. Signature verification stays in Rust. Add a
+schema version (`conwrt-apply/0` → `/1`) so an old agent refuses a new plan.
+
+Done when: a VM enrolls through the provision flow with a plan payload and no shell.
+
+## U5 — Daemons (per unit, only when the unit is touched)
+
+For each ash daemon, in this order: first ask whether upstream ships it; if so, adopt
+and delete conwrt's copy. Only otherwise port to ucode (`uloop` plus `ubus`), with
+host mock tests, and prove it with a cold boot on hardware.
+
+| Order | Unit | Lines | Upstream check first |
+|---|---|---|---|
+| 1 | mt3000-ssid-gate | 488 | none known; port |
+| 2 | net-roles daemons (tollgate-mode, conn-adapter, metered-guard) | 228 | mwan3 policies, ADR-0016 |
+| 3 | nr7101-failover, nr7101-zone-guard | 1,207 | mwan3; the zone guard's awk JSON parser goes first |
+| 4 | pia watchdog, health, enforce, failopen, status | 201 | the OpenVPN upstream itself |
+| 5 | rescue-watchdog, nodns poll | ~90 | none known; port |
+| 6 | nadanada gates, wwand-doctor, wwand-window | 2,177 | stream as `ucode -` instead of `sh -s`; the holder scan is written three times |
+
+Done when (per unit): the ash file is deleted, its replacement has host tests, and a
+cold boot on hardware shows the service running under procd.
+
+## U6 — Hygiene the survey surfaced (cheap, not ucode)
+
+- `roles/fips`, `roles/fips-next`, `roles/fips-gateway` carry 1,023 lines of
+  byte-identical shell each. Build the three variants from one tree.
+- `make lint` skips `roles/` and `scripts/conwrt-lite/conwrt-lite.sh`.
+- No test covers the fips on-router scripts, the pia scripts,
+  `nodns-bridge-install.sh`, `gs1900-portmap.sh`, `bond_demo.sh` or `at-query.sh`.
+- The fips scripts edit `fips.yaml` as indentation-sensitive text. That becomes a
+  data read once those scripts are ported.
+
+## U7 — Only when something consumes it
+
+- An rpcd ucode plugin, or a module for OpenWrt's `cli` package, once a LuCI app or
+  an on-device `conwrt status` exists.
+- netifd protocol handlers in ucode (on main, not 25.12) if conwrt ever needs a
+  protocol handler; it has none today.
+- The `provision` package's UBI-backed JSON store for bootstrap data on UBI devices.
+- Watch: issue #1011 (exit-time SIGSEGV), mwan4, and each new ucode snapshot.
+
+## Order and gates
+
+| Step | Depends on | Gate |
+|---|---|---|
+| U0 | — | compile gate red on a broken `.uc`; package installs in the VM |
+| U1 | U0 | helper returns true values in CI |
+| U2 | U0 | VM suite green; probes agree with their shell predecessors |
+| U3 | U2 | same `uci show` from both renderers on the VM matrix; a killed run leaves no residue |
+| U4 | U3 | VM enrollment with a plan payload |
+| U5, U6, U7 | any time | per-unit "done when" above |
+
+Rollback at every step is switching back: the shell renderer and each shell daemon
+stay in the tree until their replacement has passed its gate on hardware.
+
+## Not in this roadmap
+
+Rewriting `conwrt-lite` or any stock-firmware and bootloader path (stock firmware has
+no ucode); ucode for anything cryptographic; a new health-check daemon (ADR-0016);
+removing Python from the router.
+
+## Measures
+
+- Lines of on-device shell, by the survey's table above (today ~10,600 in files,
+  ~2,250 rendered as raw shell).
+- Sites that read JSON as text (today 14).
+- `.uc` files exercised by a host test in CI, over all `.uc` files (today 0 of 3: the
+  spike's harness runs them, but it is not in CI yet).

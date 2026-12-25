@@ -43,7 +43,7 @@ One plan is one transaction: every `uci_*` op stages and is verified, then commi
 ```json
 { "id": "example", "ops": [
   { "op": "uci_set",     "config": "system", "section": "@system[0]", "option": "hostname", "value": "r1" },
-  { "op": "uci_add",     "config": "dhcp", "type": "host", "name": "printer", "options": { "mac": "02:00:00:00:00:01" } },
+  { "op": "uci_add",     "config": "dhcp", "type": "host", "name": "printer", "options": { "mac": "aa:bb:cc:00:00:01" } },
   { "op": "uci_add_list", "config": "dhcp", "section": "printer", "option": "tags", "values": ["bench"] },
   { "op": "uci_delete",  "config": "system", "section": "ntp" },
   { "op": "service",     "service": "dnsmasq", "action": "restart" },

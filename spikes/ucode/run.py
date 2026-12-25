@@ -58,7 +58,7 @@ PLAN = {
             "config": "dhcp",
             "type": "host",
             "name": "printer",
-            "options": {"mac": "02:00:00:00:00:01", "ip": "192.0.2.50"},
+            "options": {"mac": "aa:bb:cc:00:00:01", "ip": "192.0.2.50"},
         },
         {
             "op": "uci_add_list",

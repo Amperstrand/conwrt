@@ -1,8 +1,12 @@
 # Spike: ucode for conwrt — what OpenWrt does with it, and what conwrt should do
 
-Date: 2026-12-25 · Lane: `ucode-spike/feat` · ADR: none yet (a proposed decision is in
-§7; do not treat this document as one)
-Scope: host-only. Nothing was flashed, no device, VM or bench port was touched.
+Date: 2026-12-25 · Lane: `ucode-spike/feat` · ADR: [ADR-0017](adr/ADR-0017-ucode-on-device-layer.md)
+Roadmap: [roadmap/ucode-roadmap.md](roadmap/ucode-roadmap.md)
+Scope: host-only, OpenWrt 25.x only. Nothing was flashed, no device, VM or bench port
+was touched.
+
+conwrt focuses on 25.x (owner, 2026-12-25), so 25.12 is the only floor here. The 24.10
+column in §1–§2 is upstream evidence, not a conwrt target.
 
 Owner ask: *"OpenWrt is using more and more ucode. Spike it for conwrt and see what
 parts of conwrt should be ucode instead of custom stuff. Analyse best practices and
@@ -24,8 +28,10 @@ give advice."*
    (`conwrt-agent`, `conwrt-provision-agent`). ucode is not a fit for the trust layer.
 6. **First-boot stays shell**: OpenWrt sources every `/etc/uci-defaults/*` file as a
    shell script on 24.10 and on main. A ucode first-boot step can only be a shim.
-7. **Write against the 24.10 floor**: `ucode` + `ucode-mod-uci` + `ubus` + `fs` are
-   present on every image that has `firewall4`; `uloop` is guaranteed only on 25.12.
+7. **Write against the 25.12 floor**: `netifd` puts `ucode` and its `fs`, `ubus`, `uci`
+   and `uloop` modules in every image; anything else is a declared package dependency.
+   Pin CI to the 25.12 interpreter snapshot (`2026-07-09`), which is older than the
+   host build this spike ran on.
 
 ## What was measured
 
@@ -62,17 +68,19 @@ give advice."*
 
 ## 2. Availability floor — the first question for anything that runs on a device
 
-| | 24.10 (deprecated; 15 species pinned to 24.10.2) | 25.12 (default) |
+| | 24.10 (out of scope; for contrast) | 25.12 (the floor) |
 |---|---|---|
-| interpreter snapshot | `2025-07-18` at branch head; **24.10.2 images are older — read it off a unit** | `2026-07-09` (matches the NR7101 evidence) |
+| interpreter snapshot | `2025-07-18` at branch head | `2026-07-09` (`b885dd0f`; matches the NR7101 evidence) |
 | guaranteed modules | `fs`, `ubus`, `uci` (via firewall4), `nl80211`, `rtnl` on wifi targets | `fs`, `ubus`, `uci`, `uloop` (via netifd); the x86-64 base image also ships `html`, `log`, `math`, `uclient` |
 | absent from the packages checked | `uloop` (none of firewall4, netifd, wifi-scripts pulls it), `struct`, `digest` | `struct`, `digest`, `rtnl` (absent from the x86-64 base image list) |
 
 Consequences for conwrt:
 
-- A plan applier can rely on `uci`, `ubus` and `fs` everywhere. **No base package checked
-  pulls `uloop` into a 24.10 image**: treat it as absent there until read off a 24.10.2
-  unit, and have every daemon declare `ucode-mod-uloop` as a package dependency.
+- On 25.12 a plan applier or a daemon can rely on `uci`, `ubus`, `fs` and `uloop`.
+  Declare them in the package anyway, and declare `struct`, `digest` or `rtnl` when
+  used.
+- The host build this spike ran on (2026-11) is newer than the 25.12 snapshot: CI must
+  compile every `.uc` file with the snapshot (`b885dd0f`), not with whatever is handy.
 - Install modules as packages from the feed. The NR7101 notes record both halves of
   this: the image's `ucode` is statically linked, so an SDK build had to hand-deploy
   `.so` files; and a hand-built interpreter (`-nostdlib`) was the cause of the
@@ -166,7 +174,7 @@ Reading the table honestly:
   dozen, nested paths and filters that text tools cannot express, no subprocess per
   field, and fixtures instead of no tests.
 
-Not shown by this spike: anything on a device; the interpreter inside 24.10.2 images;
+Not shown by this spike: anything on a device; the 25.12 interpreter snapshot itself;
 the live `ubus` half of `status.uc`; `uloop` daemons; packages; multi-transaction plans;
 the deadman; start-up time on a small SoC.
 
@@ -178,7 +186,7 @@ the deadman; start-up time on a small SoC.
 | Readback, verification, status probes (`postflash.py:499-520`, `verify_router`) | `echo k=$(…)`, `grep`/`sed`/`awk` over JSON — 14 sites by the survey's count | **Move first — pilot phase 1.** Read-only, largest hand-rolled surface |
 | ubus JSON-RPC over HTTP (`ubus_utils.py`, `ops.py:206-269`) | drops every `ShellCommand` op by default (`apply.py:590`) | **Retire in favour of the applier**, or make it fail closed on an unsupported op |
 | Ash daemons: ssid gate (~475-line template), net_roles probes, nr7101-failover (551), zone-guard (437), rescue_watchdog, tofb-device.sh | shell loops, `ubus call` + `grep` | **No new ones.** Use upstream where it exists; rewrite the rest in ucode when next touched, each with host mock tests |
-| Package installs (apk/opkg branch) | shell | **Keep** for now; low churn, needs the network |
+| Package installs (apk on 25.x) | shell | **Keep** for now; low churn, needs the network |
 | First-boot: ASU `defaults`, overlay tarball, `uci-defaults` | shell by contract | **Keep shell.** Generated from the same plan; at most a shim that invokes ucode |
 | `conwrt-agent` (postcard-rpc over COBS/TCP) | Rust | **Keep Rust** — the codec is shared with the MCU agents (ADR-0004) |
 | `conwrt-provision-agent` (ed25519, HKDF, ChaCha20-Poly1305) | Rust, applies a shell script | **Keep Rust.** Its payload can become a plan executed by the applier, after phase 2 |
@@ -190,7 +198,7 @@ the deadman; start-up time on a small SoC.
 
 | Phase | Size | Content | Gate to pass |
 |---|---|---|---|
-| 0 | ½ day | Ratify the floor (§2) in AGENTS.md; add a host ucode to CI; build the interpreter that 24.10.2 images carry and use it as a compile gate for every `.uc` | the prototypes compile and pass on both interpreters |
+| 0 | ½ day | Ratify the floor (§2) in AGENTS.md; add a host ucode to CI pinned to the 25.12 snapshot (`b885dd0f`) and use it as a compile gate for every `.uc` | the prototypes compile and pass on that interpreter |
 | 1 | 1–2 days | A `probe` program streamed over SSH: read-only checks as data, JSON back. Replace `verify_router()` and the ubus-through-grep sites in the Python path | VM acceptance suite green; identical answers to the shell probes on the same units |
 | 2 | 3–5 days | `conwrt apply --renderer ucode\|shell`: the Rust planner emits the plan, the deadman stays, shell remains the default until the gate passes | phase 1 gate plus: both renderers produce the same `uci show` on the VM matrix; a killed run leaves no residue (proven on host in §4, to be re-proven in the VM) |
 | 3 | per use case | Rewrite a conwrt-owned ash daemon in ucode, only when that use case is touched anyway | host mock tests, and a cold-boot check on hardware per the U-Boot env rules |
@@ -200,7 +208,7 @@ Rollback at every phase is "switch the renderer back": the shell path stays inta
 Not worth doing: ucode for anything cryptographic; an rpcd plugin with no consumer;
 rewriting `conwrt-lite`; a new health-check daemon (ADR-0016 forbids owning one).
 
-## 7. Proposed decision (text for an ADR, if the owner agrees)
+## 7. Decision (promoted to [ADR-0017](adr/ADR-0017-ucode-on-device-layer.md))
 
 > conwrt's on-device execution layer is ucode. Plans and probes cross the SSH
 > boundary as JSON and are executed by one ucode program that enforces the house rules
@@ -208,8 +216,8 @@ rewriting `conwrt-lite`; a new health-check daemon (ADR-0016 forbids owning one)
 > one JSON report). Shell remains for first-boot scripts, the deadman, and the
 > explicitly typed escape hatch. The host planners stay Rust and Python. The Rust agents
 > stay Rust. Anything that needs a ucode module beyond `uci`, `ubus` and `fs` declares
-> it as a package dependency. Every `.uc` file is compiled in CI against the oldest
-> supported interpreter.
+> it as a package dependency. Every `.uc` file is compiled in CI against the 25.12
+> interpreter snapshot. (conwrt targets OpenWrt 25.x only.)
 
 ## 8. Findings & caveats (recorded for the revisit)
 
@@ -220,8 +228,8 @@ rewriting `conwrt-lite`; a new health-check daemon (ADR-0016 forbids owning one)
 2. `render_ubus` applies a plan partially and silently: `skip_fallback` defaults to
    `True` (`apply.py:590`). Documented in code, but a plan with 314 `ShellCommand` ops
    against 102 `UciSet` means most plans lose most of themselves on that transport.
-3. The 24.10.2 interpreter is unverified. Every prototype claim in §4 is for the
-   2026-11 host build.
+3. The 25.12 interpreter snapshot (`2026-07-09`) is unverified. Every prototype claim
+   in §4 is for the 2026-11 host build, which is newer.
 4. Golden files today are shell a human can read (`crates/conwrt-core/tests/goldens/`,
    4,841 lines). A JSON plan needs an `--explain` renderer to keep dry-run reviewable.
 5. Start-up cost of `ucode` versus `ash` on MT7621-class hardware is unmeasured.
