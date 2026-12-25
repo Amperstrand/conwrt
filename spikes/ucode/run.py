@@ -17,6 +17,7 @@ docs/spike-ucode.md.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -154,16 +155,18 @@ def no_residue(root: Path) -> bool:
 
 
 def json_get_shell(helper: str, key: str, fixture: Path) -> str:
-    """Run conwrt's json_get() VERBATIM with the jq branch unavailable (offline router)."""
+    """Run conwrt's json_get() VERBATIM in a PATH sandbox that holds the interpreter and
+    nothing else: no jq, so this is the branch a router takes when jq cannot be
+    installed. Until roadmap U1 the function fell back to sed there, and returned ''
+    for every string value; it is ucode's json() now."""
     with tempfile.TemporaryDirectory() as only:
-        for tool in ("tr", "sed"):
-            os.symlink(shutil.which(tool), Path(only) / tool)
+        os.symlink(UCODE, Path(only) / "ucode")
         p = subprocess.run(
             ["/bin/sh", "-c", helper + f"\njson_get {key}"],
             input=fixture.read_text(),
             capture_output=True,
             text=True,
-            env={"PATH": only},
+            env={"PATH": only, "LD_LIBRARY_PATH": LD_LIBRARY_PATH},
             timeout=30,
         )
     return p.stdout
@@ -365,8 +368,17 @@ def c_status_iface_fixtures():
 
 
 def c_json_get_ab():
+    """conwrt's own json_get(), verbatim, against json() on the same bytes.
+
+    The `ucode` column reads the expression with the interpreter — for `city` a nested
+    path, to show what a real parser reaches. `json_get()` reads a TOP-LEVEL key and must
+    return that value, raw, and nothing for a key that is not there (`city` is nested in
+    api_nested.json). It did not before roadmap U1: its sed fallback returned '' for every
+    string value, which is the finding docs/spike-ucode.md §8.1 recorded.
+    """
     src = (REPO / "scripts/use_cases/vpn_providers/base.py").read_text()
-    helper = re.search(r'JSON_HELPER_SH = """(.*?)"""', src, re.S).group(1)
+    # The literal's VALUE: the source text has `\\n` where the shell must see `\n`.
+    helper = ast.literal_eval(re.search(r'^JSON_HELPER_SH = (""".*?""")$', src, re.S | re.M).group(1))
     cases = [
         ("api_simple.json", "name", "d.name", lambda d: d["name"]),
         ("api_nested.json", "name", "d.name", lambda d: d["name"]),
@@ -375,11 +387,14 @@ def c_json_get_ab():
     lines, ok = [], True
     for fname, key, expr, oracle in cases:
         fixture = HERE / "fixtures" / fname
-        want = oracle(json.loads(fixture.read_text()))
+        doc = json.loads(fixture.read_text())
+        want = oracle(doc)
         _, got, _ = run_ucode(HERE / "status.uc", status_tail(expr, fixture))
+        top = doc.get(key)
+        helper_want = "" if top is None or top is False else f"{top}\n"
         shell = json_get_shell(helper, key, fixture)
-        ok = ok and got == want
-        lines.append(f"{fname} {key!r}: true={want!r} ucode={got!r} json_get()={shell!r}")
+        ok = ok and got == want and shell == helper_want
+        lines.append(f"{fname} {key!r}: true={want!r} ucode={got!r} json_get({key!r})={shell!r}")
     return ok, "\n      ".join(lines)
 
 

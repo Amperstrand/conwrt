@@ -4312,18 +4312,20 @@ pub(super) fn plan_vpn_pia_openvpn(
     })
 }
 
+/// The provider scripts' `json_get()` and the jq install block: byte for byte the
+/// Python `JSON_HELPER_SH` (scripts/use_cases/vpn_providers/base.py), which is
+/// authoritative — `tests/test_json_get_ucode.py` reads this literal and holds the two
+/// equal without compiling. json_get() is ucode, not jq (ADR-0017); jq stays installed
+/// for the server-selection filters of surfshark, mullvad and ivpn.
 pub(super) const VPN_JSON_HELPER_SH: &str = concat!(
-    "# JSON parsing: try jq, install via apk (OpenWrt >=25.x) or opkg (<=24.x)\n",
+    "# jq, which the server-selection filters of some providers need: install via apk (OpenWrt >=25.x) or opkg (<=24.x)\n",
     "if ! command -v jq >/dev/null 2>&1; then\n",
     "    apk add jq >/dev/null 2>&1 || { opkg update >/dev/null 2>&1 && opkg install jq >/dev/null 2>&1; }\n",
     "fi\n",
     "json_get() {\n",
-    "    # $1 = key name; reads JSON from stdin; returns first string value\n",
-    "    if command -v jq >/dev/null 2>&1; then\n",
-    "        jq -r \".$1 // empty\"\n",
-    "    else\n",
-    "        tr -d '\\n' | sed \"s/.*\\\"$1\\\"[[:space:]]*:[[:space:]]*//\" | sed 's/[,\"].*//' | tr -d '\"'\n",
-    "    fi\n",
+    "    # $1 = key name; reads JSON from stdin; prints the value, nothing for null/false/missing.\n",
+    "    # ucode ships in every 25.x image and json() is a real parser.\n",
+    "    ucode -e 'let d = json(require(\"fs\").readfile(\"/dev/stdin\")); let v = d[ARGV[0]]; if (v == null || v == false) exit(0); let t = type(v); if (t == \"object\" || t == \"array\") printf(\"%J\\n\", v); else if (v == true) print(\"true\\n\"); else print(v, \"\\n\");' \"$1\"\n",
     "}\n",
     "\n",
 );

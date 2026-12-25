@@ -19,10 +19,15 @@ PASS  cli_flag_wins                    plan asked revert, flag asked abort: exit
 
 14/14 checks passed
 
-# The same harness on the interpreter OpenWrt 25.12.6 ships, 2026-12-25, after `throw` became `die()`
-# and the flags moved into the streamed line: 14/14, the table above byte for byte. That interpreter is
-# ucode 2026.01.16~85922056-r2, built from 85922056ef7abeace3cca3ab28bc1ac2d88e31b1 by
-# `scripts/ucode-toolchain.sh build`. Regenerate with
-#   eval "$(scripts/ucode-toolchain.sh env)"; python3 spikes/ucode/run.py
-# With the flags on the command line instead (`ucode - --dry-run`) the same program runs 10/14 there:
-# that interpreter parses a `--flag` after `-` as interpreter options, so no flag reaches ARGV.
+# The same harness on the interpreter OpenWrt 25.12.6 ships (ucode 2026.01.16~85922056-r2, built from
+# 85922056ef7abeace3cca3ab28bc1ac2d88e31b1 by `scripts/ucode-toolchain.sh build`), 2026-12-25, after
+# `throw` became `die()`, the flags moved into the streamed line, and json_get() became ucode's json()
+# (roadmap U1): 14/14. Identical to the table above except the json_get_ab lines, which now show the
+# helper returning the true value where the sed fallback returned '':
+#   PASS  json_get_ab                      api_simple.json 'name': true='wg-lease' ucode='wg-lease' json_get('name')='wg-lease\n'
+#         api_nested.json 'name': true='wg-lease' ucode='wg-lease' json_get('name')='wg-lease\n'
+#         api_nested.json 'city': true='Stockholm, SE' ucode='Stockholm, SE' json_get('city')=''
+# Regenerate: eval "$(scripts/ucode-toolchain.sh env)"; python3 spikes/ucode/run.py
+# A 2026-11 host build prints the same table. With the flags on the command line instead
+# (`ucode - --dry-run`) the program runs 10/14 on the release interpreter: that interpreter parses a
+# `--flag` after `-` as interpreter options, so no flag reaches ARGV.

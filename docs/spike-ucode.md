@@ -183,7 +183,8 @@ Reading the table honestly:
   string value**. Its `sed 's/[,"].*//'` deletes from the first quote, which is the
   opening quote of the value. That branch is the one a freshly flashed, offline router
   takes, because `jq` cannot be installed there. `json()` returns the right value on the
-  same bytes. See §8.
+  same bytes. See §8. Fixed the same day (roadmap U1): the helper is `json()` now, and
+  the `json_get()` column of a fresh harness run shows the true value.
 - The text idioms are not uniformly bad: the up/down and `l3_device` pipelines agree with
   `json()` on ordinary fixtures. The case for ucode here is one parser instead of a
   dozen, nested paths and filters that text tools cannot express, no subprocess per
@@ -240,10 +241,12 @@ rewriting `conwrt-lite`; a new health-check daemon (ADR-0016 forbids owning one)
 
 ## 8. Findings & caveats (recorded for the revisit)
 
-1. **Bug, to file:** `json_get()` fallback returns `''` for every string value
-   (`base.py:35`). Reproduce with the `json_get_ab` check in `spikes/ucode/run.py`.
-   Run on the host with GNU `tr`/`sed`; BusyBox `sed` has the same leftmost-match
-   semantics, but this was not re-run on a unit.
+1. **Bug, fixed the same day (roadmap U1):** `json_get()`'s jq-less fallback returned
+   `''` for every string value (`base.py:35` then). It is ucode's `json()` now —
+   verified on a 25.12.6 unit
+   ([first hardware run](ucode/BENCH-BASELINE-2026-12-25.md)) and run for real by
+   `tests/test_json_get_ucode.py`; the `json_get_ab` check in `spikes/ucode/run.py`
+   fails if it ever returns '' again.
 2. `render_ubus` applies a plan partially and silently: `skip_fallback` defaults to
    `True` (`apply.py:590`). Documented in code, but a plan with 314 `ShellCommand` ops
    against 102 `UciSet` means most plans lose most of themselves on that transport.

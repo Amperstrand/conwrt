@@ -50,6 +50,12 @@ freshly flashed router takes. On 25.12 the fix is `json()` in ucode, not a bette
 Done when: the three fixtures in `spikes/ucode/fixtures/api_*.json` return their
 true values through the helper, in CI.
 
+Done 2026-12-25: `json_get()` is ucode's `json()`, and `tests/test_json_get_ucode.py`
+executes it for real in the `ucode` CI workflow — those three fixtures are its "done
+when". Left as it was, on purpose: surfshark, mullvad and ivpn still select a server
+with `jq` filters that a top-level lookup cannot express. That is the probe layer's
+(U2) to replace.
+
 ## U2 — Probe layer (1–2 days)
 
 A read-only `probe.uc` streamed over SSH: checks as data, one JSON report back.
