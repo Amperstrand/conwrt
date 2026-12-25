@@ -1,0 +1,11 @@
+{
+	"name": "wg-lease",
+	"endpoint": "203.0.113.7:51820",
+	"location": {
+		"city": "Stockholm, SE",
+		"name": "se-sto-001"
+	},
+	"peer": {
+		"name": "peer-1"
+	}
+}

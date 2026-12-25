@@ -1,0 +1,17 @@
+# Output of `UCODE=~/.local/bin/ucode LD_LIBRARY_PATH=~/.local/lib python3 spikes/ucode/run.py` on x280, 2026-12-25 (ucode built from jow-/ucode 2026-11-14, ucode's uci module linked against libuci). Regenerate with that command.
+
+PASS  happy_path                       exit=0 committed=['system', 'dhcp'] verified=8 created={'2': 'printer'}
+PASS  hostile_values                   value with quotes/$/backticks/&&/backslash stored byte-exact: write exit=0, fresh-process read exit=0
+PASS  dirty_baseline_refused           exit=3 committed=[] error=[baseline] uci 'system' carries uncommitted changes from an earlier run (staging debris in /tmp/...
+PASS  dirty_baseline_revert            exit=0 reverted=['system']
+PASS  dry_run                          exit=0 committed=[] staged=['dhcp', 'system'] files byte-identical + no residue; then a real run exit=0
+PASS  bad_target_never_commits         exit=2 committed=[] error=[stage] ops[0] uci_set: set: Entry not found; files byte-identical + no residue; next run exit=0
+PASS  wrong_expectation_fails_loudly   exit=4 committed=['system'] observed='spike-r1'
+PASS  service_and_shell_failures       exit=4 shell_ops=2 exits=[7, 0, 3]
+PASS  invalid_plan_refused_untouched   exit codes=[1, 1, 1]; first error: [validate] plan invalid: ops[0].op 'rmrf' is not a known op
+PASS  status_iface_fixtures            ucode: up/br-lan/['192.0.2.1/24'] then pending; shell idioms agree on these fixtures
+PASS  json_get_ab                      api_simple.json 'name': true='wg-lease' ucode='wg-lease' json_get()=''
+      api_nested.json 'name': true='wg-lease' ucode='wg-lease' json_get()=''
+      api_nested.json 'city': true='Stockholm, SE' ucode='Stockholm, SE' json_get()=''
+
+11/11 checks passed
