@@ -26,18 +26,16 @@ pub struct LinuxCounterSource {
 
 impl CounterSource for LinuxCounterSource {
     fn read(&mut self, interface: &str) -> std::io::Result<CounterReading> {
-        let rx: u64 = std::fs::read_to_string(format!(
-            "/sys/class/net/{interface}/statistics/rx_bytes"
-        ))?
-        .trim()
-        .parse()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tx: u64 = std::fs::read_to_string(format!(
-            "/sys/class/net/{interface}/statistics/tx_bytes"
-        ))?
-        .trim()
-        .parse()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let rx: u64 =
+            std::fs::read_to_string(format!("/sys/class/net/{interface}/statistics/rx_bytes"))?
+                .trim()
+                .parse()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let tx: u64 =
+            std::fs::read_to_string(format!("/sys/class/net/{interface}/statistics/tx_bytes"))?
+                .trim()
+                .parse()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         // Epoch detection: sysfs counters reset on recreation; the
         // accounting layer's delta() also handles the decrease case, but
         // an ifindex change is a clean epoch bump even if the new counter
@@ -55,7 +53,11 @@ impl CounterSource for LinuxCounterSource {
         }
         self.epochs.insert(interface.to_string(), epoch);
         self.ifindexes.insert(interface.to_string(), ifindex);
-        Ok(CounterReading { rx_bytes: rx, tx_bytes: tx, epoch })
+        Ok(CounterReading {
+            rx_bytes: rx,
+            tx_bytes: tx,
+            epoch,
+        })
     }
 
     fn read_classes(&mut self, _uplink_id: &str) -> std::io::Result<ClassBytes> {
@@ -84,7 +86,12 @@ pub struct Collector<S: CounterSource> {
 impl<S: CounterSource> Collector<S> {
     /// Load the ledger from `dir`, seed any missing uplink/pool entries
     /// from the descriptor, and build a collector around `source`.
-    pub fn new(descriptor: UplinkDescriptor, dir: &Path, source: S, boot_id: &str) -> std::io::Result<Self> {
+    pub fn new(
+        descriptor: UplinkDescriptor,
+        dir: &Path,
+        source: S,
+        boot_id: &str,
+    ) -> std::io::Result<Self> {
         let state = AccountingState::load(dir)?;
         // Bind uplink -> pool references into the state.
         let mut st = state;
@@ -117,7 +124,13 @@ impl<S: CounterSource> Collector<S> {
                 );
             }
         }
-        Ok(Self { descriptor, state: st, source, dir: dir.to_path_buf(), boot_id: boot_id.to_string() })
+        Ok(Self {
+            descriptor,
+            state: st,
+            source,
+            dir: dir.to_path_buf(),
+            boot_id: boot_id.to_string(),
+        })
     }
 
     /// One collection pass: read all uplink counters, apply, persist.
@@ -136,7 +149,10 @@ impl<S: CounterSource> Collector<S> {
                 Err(_) => continue, // interface not present = skip
             };
             let classes = self.source.read_classes(&id).unwrap_or_default();
-            if let Some(ev) = self.state.apply_reading(&id, reading, classes, now_unix, &self.boot_id) {
+            if let Some(ev) =
+                self.state
+                    .apply_reading(&id, reading, classes, now_unix, &self.boot_id)
+            {
                 self.state.append_event(&self.dir, &ev)?;
                 events.push(ev);
             }
@@ -165,7 +181,9 @@ impl<S: CounterSource> Collector<S> {
                         rx_bytes: a.rx_bytes,
                         tx_bytes: a.tx_bytes,
                         classes: a.classes,
-                        estimated_cost_minor: u.cost.cost_per_byte
+                        estimated_cost_minor: u
+                            .cost
+                            .cost_per_byte
                             .saturating_mul(a.rx_bytes.saturating_add(a.tx_bytes)),
                     }
                 })
@@ -266,8 +284,15 @@ priority = 1
         let mk = |rx, tx, cust| FakeReading {
             uplink_id: "test".into(),
             interface: "eth0".into(),
-            reading: CounterReading { rx_bytes: rx, tx_bytes: tx, epoch: 0 },
-            classes: ClassBytes { customer: cust, ..Default::default() },
+            reading: CounterReading {
+                rx_bytes: rx,
+                tx_bytes: tx,
+                epoch: 0,
+            },
+            classes: ClassBytes {
+                customer: cust,
+                ..Default::default()
+            },
         };
         let src = FakeSource {
             readings: RefCell::new(vec![mk(1000, 500, 800)]),
@@ -302,7 +327,11 @@ priority = 1
                 readings: RefCell::new(vec![FakeReading {
                     uplink_id: "test".into(),
                     interface: "eth0".into(),
-                    reading: CounterReading { rx_bytes: 10000, tx_bytes: 5000, epoch: 0 },
+                    reading: CounterReading {
+                        rx_bytes: 10000,
+                        tx_bytes: 5000,
+                        epoch: 0,
+                    },
                     classes: ClassBytes::default(),
                 }]),
             };
@@ -315,7 +344,11 @@ priority = 1
             readings: RefCell::new(vec![FakeReading {
                 uplink_id: "test".into(),
                 interface: "eth0".into(),
-                reading: CounterReading { rx_bytes: 2000, tx_bytes: 1000, epoch: 1 },
+                reading: CounterReading {
+                    rx_bytes: 2000,
+                    tx_bytes: 1000,
+                    epoch: 1,
+                },
                 classes: ClassBytes::default(),
             }]),
         };

@@ -391,7 +391,11 @@ impl<'de> Deserialize<'de> for Allowance {
         let total_bytes = raw.total_bytes.unwrap_or(0);
         let remaining_bytes = raw
             .remaining_bytes
-            .unwrap_or(if kind == AllowanceKind::Finite { total_bytes } else { 0 });
+            .unwrap_or(if kind == AllowanceKind::Finite {
+                total_bytes
+            } else {
+                0
+            });
         Ok(Self {
             kind,
             total_bytes,

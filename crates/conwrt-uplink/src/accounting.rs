@@ -177,11 +177,14 @@ pub struct Delta {
 /// now and flag the reset event.
 #[must_use]
 pub fn delta(prev: CounterReading, cur: CounterReading) -> Delta {
-    let reset = cur.epoch != prev.epoch
-        || cur.rx_bytes < prev.rx_bytes
-        || cur.tx_bytes < prev.tx_bytes;
+    let reset =
+        cur.epoch != prev.epoch || cur.rx_bytes < prev.rx_bytes || cur.tx_bytes < prev.tx_bytes;
     if reset {
-        Delta { rx: cur.rx_bytes, tx: cur.tx_bytes, reset_detected: true }
+        Delta {
+            rx: cur.rx_bytes,
+            tx: cur.tx_bytes,
+            reset_detected: true,
+        }
     } else {
         Delta {
             rx: cur.rx_bytes.saturating_sub(prev.rx_bytes),
@@ -211,7 +214,11 @@ impl AccountingState {
         let d = delta(prev, reading);
 
         let emit = d.rx != 0 || d.tx != 0 || classes.total() != 0 || d.reset_detected;
-        let kind = if d.reset_detected { SnapshotKind::Reset } else { SnapshotKind::Interval };
+        let kind = if d.reset_detected {
+            SnapshotKind::Reset
+        } else {
+            SnapshotKind::Interval
+        };
         entry.last_rx = reading.rx_bytes;
         entry.last_tx = reading.tx_bytes;
         entry.counter_epoch = reading.epoch;
@@ -224,8 +231,10 @@ impl AccountingState {
         // Track pool local consumption.
         if !entry.pool.is_empty() {
             if let Some(p) = self.pools.get_mut(&entry.pool) {
-                p.local_consumed_bytes =
-                    p.local_consumed_bytes.saturating_add(d.rx).saturating_add(d.tx);
+                p.local_consumed_bytes = p
+                    .local_consumed_bytes
+                    .saturating_add(d.rx)
+                    .saturating_add(d.tx);
             }
         }
 
@@ -254,7 +263,8 @@ impl AccountingState {
             return Ok(Self::default());
         }
         let s = std::fs::read_to_string(p)?;
-        serde_json::from_str(&s).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        serde_json::from_str(&s)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
 
     /// Persist atomically (write tmp + rename).
@@ -283,7 +293,11 @@ impl AccountingState {
 /// The sellable capacity computation (ACCOUNTING.md §6) — the issuance
 /// gate: what the operator MAY still issue tokens against.
 #[must_use]
-pub fn sellable_capacity(descriptor: &UplinkDescriptor, state: &AccountingState, uplink_id: &str) -> u64 {
+pub fn sellable_capacity(
+    descriptor: &UplinkDescriptor,
+    state: &AccountingState,
+    uplink_id: &str,
+) -> u64 {
     let Some(u) = descriptor.uplinks.iter().find(|u| u.id == uplink_id) else {
         return 0;
     };
@@ -310,7 +324,11 @@ pub fn sellable_capacity(descriptor: &UplinkDescriptor, state: &AccountingState,
                     .get(&u.id)
                     .map(|a| a.outstanding_token_bytes)
                     .unwrap_or(0);
-                (u.allowance.remaining_bytes, u.allowance.reserve_bytes, outstanding)
+                (
+                    u.allowance.remaining_bytes,
+                    u.allowance.reserve_bytes,
+                    outstanding,
+                )
             }
             _ => return u64::MAX, // unlimited/unknown: issuance is operator-ceilinged
         }
@@ -326,8 +344,16 @@ mod tests {
 
     #[test]
     fn delta_normal() {
-        let prev = CounterReading { rx_bytes: 1000, tx_bytes: 500, epoch: 0 };
-        let cur = CounterReading { rx_bytes: 2500, tx_bytes: 900, epoch: 0 };
+        let prev = CounterReading {
+            rx_bytes: 1000,
+            tx_bytes: 500,
+            epoch: 0,
+        };
+        let cur = CounterReading {
+            rx_bytes: 2500,
+            tx_bytes: 900,
+            epoch: 0,
+        };
         let d = delta(prev, cur);
         assert_eq!((d.rx, d.tx, d.reset_detected), (1500, 400, false));
     }
@@ -336,8 +362,16 @@ mod tests {
     fn delta_reset_credits_new_epoch_reading() {
         // Counter reset on interface recreation: prev was already counted
         // in the previous interval, so only the new epoch's cur counts.
-        let prev = CounterReading { rx_bytes: 900_000, tx_bytes: 100_000, epoch: 0 };
-        let cur = CounterReading { rx_bytes: 5_000, tx_bytes: 200, epoch: 1 };
+        let prev = CounterReading {
+            rx_bytes: 900_000,
+            tx_bytes: 100_000,
+            epoch: 0,
+        };
+        let cur = CounterReading {
+            rx_bytes: 5_000,
+            tx_bytes: 200,
+            epoch: 1,
+        };
         let d = delta(prev, cur);
         assert!(d.reset_detected);
         assert_eq!(d.rx, 5_000);
@@ -346,8 +380,16 @@ mod tests {
 
     #[test]
     fn delta_decrease_same_epoch_is_reset() {
-        let prev = CounterReading { rx_bytes: 9_000, tx_bytes: 1_000, epoch: 0 };
-        let cur = CounterReading { rx_bytes: 500, tx_bytes: 100, epoch: 0 };
+        let prev = CounterReading {
+            rx_bytes: 9_000,
+            tx_bytes: 1_000,
+            epoch: 0,
+        };
+        let cur = CounterReading {
+            rx_bytes: 500,
+            tx_bytes: 100,
+            epoch: 0,
+        };
         let d = delta(prev, cur);
         assert!(d.reset_detected);
         assert_eq!((d.rx, d.tx), (500, 100));
@@ -356,7 +398,11 @@ mod tests {
     #[test]
     fn write_skip_when_idle() {
         let mut s = AccountingState::default();
-        let r = CounterReading { rx_bytes: 100, tx_bytes: 100, epoch: 0 };
+        let r = CounterReading {
+            rx_bytes: 100,
+            tx_bytes: 100,
+            epoch: 0,
+        };
         let ev = s.apply_reading("wan", r, ClassBytes::default(), 1000, "boot1");
         assert!(ev.is_some());
         // Same reading again = nothing changed:
@@ -370,8 +416,16 @@ mod tests {
         let mut s = AccountingState::default();
         s.apply_reading(
             "phone",
-            CounterReading { rx_bytes: 1_048_576, tx_bytes: 262_144, epoch: 0 },
-            ClassBytes { customer: 786_432, router: 131_072, ..Default::default() },
+            CounterReading {
+                rx_bytes: 1_048_576,
+                tx_bytes: 262_144,
+                epoch: 0,
+            },
+            ClassBytes {
+                customer: 786_432,
+                router: 131_072,
+                ..Default::default()
+            },
             1794420000,
             "b1",
         );

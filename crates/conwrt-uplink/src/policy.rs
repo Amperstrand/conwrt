@@ -3,8 +3,10 @@
 //! one active forwarding uplink at a time (netifd metrics — the
 //! existing net-roles machinery).
 
-use crate::descriptor::{AllowanceKind, Metered, PolicyMode, Uplink, UplinkDescriptor, UplinkPolicy};
 use crate::accounting::AccountingState;
+use crate::descriptor::{
+    AllowanceKind, Metered, PolicyMode, Uplink, UplinkDescriptor, UplinkPolicy,
+};
 
 /// Why an uplink is (in)eligible — the CLI surfaces these reasons.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +36,9 @@ pub enum Ineligible {
 impl core::fmt::Display for Ineligible {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::UnknownCost { allow_unknown: false } => {
+            Self::UnknownCost {
+                allow_unknown: false,
+            } => {
                 write!(f, "cost unknown and allow_unknown_cost=false")
             }
             Self::UnknownCost { .. } => write!(f, "cost unknown"),
@@ -42,7 +46,9 @@ impl core::fmt::Display for Ineligible {
                 write!(f, "allowance exhausted ({on_exhaustion})")
             }
             Self::SpendCeilingExceeded => write!(f, "spend ceiling exceeded"),
-            Self::BackupOnlyWhenNotBackupMode => write!(f, "backup-only uplink outside backup mode"),
+            Self::BackupOnlyWhenNotBackupMode => {
+                write!(f, "backup-only uplink outside backup mode")
+            }
             Self::CustomerUseForbidden => write!(f, "customer use forbidden"),
             Self::AutomaticUseForbidden => write!(f, "automatic use forbidden"),
             Self::NotBackupEligible => write!(f, "not backup-eligible"),
@@ -82,7 +88,9 @@ fn hard_constraints(
 ) -> Eligibility {
     // 1. Unknown cost + conservative default = ineligible.
     if matches!(u.cost.metered, Metered::Unknown) && !policy.allow_unknown_cost {
-        return Eligibility::Ineligible(Ineligible::UnknownCost { allow_unknown: policy.allow_unknown_cost });
+        return Eligibility::Ineligible(Ineligible::UnknownCost {
+            allow_unknown: policy.allow_unknown_cost,
+        });
     }
     // 2. Exhausted allowance: hard stop unless throttling or explicitly
     //    allowed paid overage. `require_approval` has no approval channel
@@ -98,7 +106,9 @@ fn hard_constraints(
             _ => true,
         };
         if hard_stop {
-            return Eligibility::Ineligible(Ineligible::PoolExhausted { on_exhaustion: on.to_string() });
+            return Eligibility::Ineligible(Ineligible::PoolExhausted {
+                on_exhaustion: on.to_string(),
+            });
         }
     }
     // 3. Automatic spend ceiling (minor units per renewal period). A
@@ -180,8 +190,16 @@ fn effective_allowance_exhausted(
 }
 
 /// Score an eligible uplink under the mode (higher = more preferred).
-fn score(descriptor: &UplinkDescriptor, u: &Uplink, mode: PolicyMode, state: &AccountingState) -> i64 {
-    let expected = u.capacity.expected_download_bps.max(u.capacity.download_bps);
+fn score(
+    descriptor: &UplinkDescriptor,
+    u: &Uplink,
+    mode: PolicyMode,
+    state: &AccountingState,
+) -> i64 {
+    let expected = u
+        .capacity
+        .expected_download_bps
+        .max(u.capacity.download_bps);
     let bw_score = (expected / 1_000_000).min(i64::MAX as u64) as i64; // Mbps as integer
     let cost = u.cost.cost_per_byte.min(i64::MAX as u64) as i64;
     match mode {
@@ -220,7 +238,9 @@ fn score(descriptor: &UplinkDescriptor, u: &Uplink, mode: PolicyMode, state: &Ac
                     .unwrap_or(0);
                 let sellable = crate::accounting::sellable_capacity(descriptor, state, &u.id);
                 let used = total.saturating_sub(sellable).min(total);
-                used.checked_mul(100).and_then(|v| v.checked_div(total)).unwrap_or(0)
+                used.checked_mul(100)
+                    .and_then(|v| v.checked_div(total))
+                    .unwrap_or(0)
             } else if u.allowance.kind == AllowanceKind::Finite && u.allowance.total_bytes > 0 {
                 let total = u.allowance.total_bytes;
                 let sellable = crate::accounting::sellable_capacity(descriptor, state, &u.id);
@@ -246,7 +266,11 @@ fn score(descriptor: &UplinkDescriptor, u: &Uplink, mode: PolicyMode, state: &Ac
 /// descriptor's `manual` mode with a selected id) is authoritative for
 /// WHICH eligible uplink is active, but hard constraints still win.
 #[must_use]
-pub fn evaluate(descriptor: &UplinkDescriptor, state: &AccountingState, manual: Option<&str>) -> Selection {
+pub fn evaluate(
+    descriptor: &UplinkDescriptor,
+    state: &AccountingState,
+    manual: Option<&str>,
+) -> Selection {
     let mode = descriptor.uplink_policy.mode;
     let effective_manual = manual;
     let mut eligible: Vec<(&Uplink, i64)> = Vec::new();
@@ -278,7 +302,10 @@ pub fn evaluate(descriptor: &UplinkDescriptor, state: &AccountingState, manual: 
     }
 
     // Sort: score DESC, then priority ASC (lower priority number = preferred).
-    eligible.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.policy.priority.cmp(&b.0.policy.priority)));
+    eligible.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then(a.0.policy.priority.cmp(&b.0.policy.priority))
+    });
     let selected = eligible.first().map(|(u, _)| u.id.clone());
 
     let mut ranked: Vec<(String, Eligibility)> = Vec::new();
@@ -377,7 +404,10 @@ priority = 1
         let s = AccountingState::default();
         let sel = evaluate(&d, &s, None);
         assert!(sel.selected.is_none());
-        assert!(matches!(sel.ranked[0].1, Eligibility::Ineligible(Ineligible::UnknownCost { .. })));
+        assert!(matches!(
+            sel.ranked[0].1,
+            Eligibility::Ineligible(Ineligible::UnknownCost { .. })
+        ));
     }
 
     #[test]
@@ -431,7 +461,11 @@ priority = 1
         let s = AccountingState::default();
         let sel = evaluate(&d, &s, None);
         assert!(sel.selected.is_none());
-        assert!(sel.ranked.iter().all(|(_, el)| matches!(el, Eligibility::Held)));
+        assert!(
+            sel.ranked
+                .iter()
+                .all(|(_, el)| matches!(el, Eligibility::Held))
+        );
     }
 
     #[test]
@@ -459,11 +493,17 @@ priority = 1
         let mut s = AccountingState::default();
         s.uplinks.insert(
             "paid".into(),
-            crate::accounting::UplinkAccounting { tx_bytes: 600, ..Default::default() },
+            crate::accounting::UplinkAccounting {
+                tx_bytes: 600,
+                ..Default::default()
+            },
         );
         let sel = evaluate(&d, &s, Some("paid"));
         assert!(sel.selected.is_none());
-        assert!(matches!(sel.ranked[0].1, Eligibility::Ineligible(Ineligible::SpendCeilingExceeded)));
+        assert!(matches!(
+            sel.ranked[0].1,
+            Eligibility::Ineligible(Ineligible::SpendCeilingExceeded)
+        ));
     }
 
     #[test]
@@ -498,5 +538,4 @@ priority = 1
         let d2 = desc(&toml.replace("allow_paid_overage = false", "allow_paid_overage = true"));
         assert_eq!(evaluate(&d2, &s, None).selected.as_deref(), Some("over"));
     }
-
 }
