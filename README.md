@@ -528,6 +528,20 @@ Two rules keep this from locking anyone out. (1) A blank unit lets every login i
 
 The password is also only ever set on THE unit (AGENTS.md: verify the specimen). Wherever conwrt knows a hardware address of the unit — `adopt`'s `--mac`, `flash`'s `--expect-mac` or router MAC — it is read back over the key path before anything is set, and a unit that does not carry it is left alone with a loud `specimen mismatch` (on a shared bench, another unit can hold the management address; `adopt` then goes on to the specimen's own link-local address). Any rung, `configure` and the flow scripts included, takes the address from `CONWRT_EXPECT_MAC=<mac>` in the environment when nothing else names it.
 
+### Fleet-wide secrets never go to a public image builder (2026-12-25)
+
+The `fleet_identity` preset derives every unit's root password and management key from one fleet salt (its `salt` parameter) and the unit's MAC. Its script carries that salt, so an image requested with the preset enabled used to send it — inside the ASU `defaults` — to whatever `CONWRT_ASU_BASE` names, the public instance by default, and to store it in clear in the cached build's `build.metadata.json`. MACs are public, so one leak of that salt yields every unit's credentials.
+
+An image request that would put fleet-wide secret material into the `defaults` is now **refused before the ASU is contacted** — by `conwrt flash --request-image`, `conwrt asu-preview` and `firmware-manager.py request` alike, dry runs included — unless the image builder is one you declared your own. The refusal names the steps and the ways out:
+
+- **Your own ASU.** Point `CONWRT_ASU_BASE` at it (the existing override) and list its exact origin — scheme, host, port — in `CONWRT_SELF_HOSTED_ASU` (several: comma-separated). The public instances (`sysupgrade.openwrt.org`, `asu.openwrt.org`) are never self-hosted, listed or not.
+- **Deliver the secret at adoption.** Leave the preset out of the image (not in `[use_cases].enabled` when the image is requested) and apply it to the unit afterwards: `conwrt configure` sends the script over SSH to that one unit.
+- **Accept the exposure knowingly.** `CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU=1` sends the request and prints a warning.
+
+A cached build's `build.metadata.json` no longer holds the first-boot script (any password or key baked into it included); it holds `defaults_sha256` instead. Dry runs show the fleet salt as `<redacted: fleet salt>` and withhold a cache key derived from it.
+
+This closes the door to the builder only. An image built with the preset still carries the salt inside, on every unit it is flashed to — the v1 derivation computes the password on the device. Treat a salt that was ever baked into an image as exposed.
+
 ## Data Model
 
 `models/` holds **species-level** data: what a COVR-X1860 is, how to flash it, what its boot signatures look like. Static, checked into git.
