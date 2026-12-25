@@ -104,7 +104,12 @@
     "openwrt_25_12_7": {
       "tested": true,
       "date": "2026-12-22",
-      "notes": "Unit on OpenWrt 25.12.7, configured with conwrt; mt3000-ssid-gate live-tested 2026-12-23 (USB blackhole failover, conditional SSID hide/restore, status readback)."
+      "notes": "Unit on OpenWrt 25.12.7, configured with conwrt; mt3000-ssid-gate live-tested 2026-12-23 (that daemon was retired as a route writer on 2026-12-25; see travel_router_multiwan) (USB blackhole failover, conditional SSID hide/restore, status readback)."
+    },
+    "travel_router_multiwan": {
+      "tested": true,
+      "date": "2026-12-25",
+      "notes": "Travel-router layout: WiFi STA uplink on the 5 GHz radio, client APs on the 2.4 GHz radio, conwrt multiwan hot_standby (Ethernet > WiFi > USB tether). LAN client 298/164 Mbit/s through the box; failover to the USB tether at +32 s, failback at +75 s."
     },
     "usb_tether_android": {
       "tested": true,

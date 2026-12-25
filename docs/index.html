@@ -820,6 +820,7 @@ python3 scripts/conwrt.py auto</div>
           <td class="test-entries"><div class="test-entry tested"><code>uboot-http</code> <span class="badge tested">tested</span> <span class="date">2026-05-16</span></div>
 <div class="test-entry tested"><code>sysupgrade</code> <span class="badge tested">tested</span> <span class="date">2026-05-16</span></div>
 <div class="test-entry tested"><code>openwrt_25_12_7</code> <span class="badge tested">tested</span> <span class="date">2026-12-22</span></div>
+<div class="test-entry tested"><code>travel_router_multiwan</code> <span class="badge tested">tested</span> <span class="date">2026-12-25</span></div>
 <div class="test-entry tested"><code>usb_tether_android</code> <span class="badge tested">tested</span> <span class="date">2026-05-16</span></div></td>
         </tr>
         <tr>
@@ -1332,7 +1333,7 @@ Serves 1-5 managed machines comfortably on 4GB RAM.
 
 <footer>
   Generated from <a href="https://github.com/amperstrand/conwrt/tree/master/models">models/*.json</a> — the authoritative single source of truth.<br>
-  Last update: 2026-12-23 20:18 UTC · <a href="wizard.html">Deployment Wizard</a> · <a href="https://github.com/amperstrand/conwrt">GitHub</a>
+  Last update: 2026-12-25 13:47 UTC · <a href="wizard.html">Deployment Wizard</a> · <a href="https://github.com/amperstrand/conwrt">GitHub</a>
 </footer>
 
 <div class="cmd-source" id="cmd-0"># --- AdGuard Home ---
@@ -3178,6 +3179,18 @@ MARKER=/etc/cellular-modem.done
   # APN on cid 1 (matches the modem auto-dial in ECM mode).
   at &#x27;\&#x27;&#x27;AT+CGDCONT=1,&quot;IPV4V6&quot;,&quot;&quot;&#x27;\&#x27;&#x27; || { logger -t cellular-setup &quot;apn set failed&quot;; FAIL=1; }
   # Reset applies mode+slot; USB re-enumerates (~40s); registration &lt;=135s.
+  #
+  # HAZARD (conwrt#574: observed 2026-10-26 on one bench RG502Q-EA; the
+  # research found no public record of it): after AT+CFUN=1,1 that
+  # modem&#x27;\&#x27;&#x27;s MBIM control plane stayed dead — AT ports alive, MBIM
+  # answering &quot;device is closed&quot; — and nothing recovered it but a COLD
+  # power cycle (ifdown, a link bounce and a second CFUN did not).
+  # Fine HERE: this bring-up is ECM, the host never touches MBIM. But
+  # never add an MBIM-dependent step after this line (a tool, a probe,
+  # a future lpac driver) without a cold power cycle between them — a
+  # modem-only reset is NOT a host power cycle. The A/B plan for
+  # replacing this reset (QPOWD / no-reset / router-reboot arms) is on
+  # #574; it runs when the unit is back on the bench.
   at &#x27;\&#x27;&#x27;AT+CFUN=1,1&#x27;\&#x27;&#x27; || { logger -t cellular-setup &quot;cfun reset failed&quot;; FAIL=1; }
   sleep 45
   ifup wan 2&gt;/dev/null

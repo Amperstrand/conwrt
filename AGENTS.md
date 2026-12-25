@@ -242,6 +242,15 @@ working uplink with a dead one and kill the session mid-task.
    how to get back (nmcli/route commands written down before the switch).
 4. DHCP timeouts and "connected, no internet" states on the AI host are an
    immediate abort: restore the last working connection before continuing.
+5. A router under test can become the AI host's default route without
+   anyone touching the host. A `wifi reload` or a netifd restart on the
+   router restarts its dnsmasq; the wired laptop renews its lease and
+   installs the router as gateway (Ethernet metric 100 beats WiFi at 600).
+   On 2026-12-25 the MT3000 under test was briefly this laptop's uplink. Before experimenting on any router this host is cabled to, pin
+   the wired profile's route metric high (`nmcli con mod <profile>
+   ipv4.route-metric 20100 && nmcli dev reapply <dev>`) and re-check
+   `ip route get 1.1.1.1` after every router-side change. If it has moved
+   onto the router under test, restore it before continuing.
 
 ## Brick-Zone Audit — never flash another SoC's manifest; kill auto-reboot loops first (2026-11-08)
 
@@ -971,6 +980,57 @@ conwrt flashes devices that land on shared bench and house segments. The authori
 3. **A use case that genuinely needs a DHCP server** (captive portal, tollgate AP, router-mode tests) deploys onto an isolated VLAN/DUT bay, never a shared segment.
 4. **Never target or cable a DUT onto ERX eth3** (production). Use bench DUT bays.
 5. After package installs on any managed device, verify dnsmasq/odhcpd did not auto-start serving.
+
+## One Route Writer (2026-12-25)
+
+A box gets ONE process that decides which uplink carries a packet and
+writes routes, marks or metrics for it: `conwrt multiwan` (the evaluated
+backend), `pbr`, or the nr7101 failover role. The audit gate in #1297 / #100
+S2 says so, and the MT3000 showed why: `mt3000-ssid-gate` probed uplinks and
+demoted routes beside mwan3 for two days on the unit that carried the house.
+Full record: `docs/lessons/2026-12-25-mt3000-uplink-gate.md`.
+
+1. **Before adding a probe, a metric change or a mark to a preset, name the
+   existing writer that owns the decision.** If there is one, the new code
+   is a consumer: it reads the writer's state and acts on something outside
+   the dataplane (an SSID, a price, a log line). Entitlement, quota, cost
+   policy, the management SSID and payments stay out of the dataplane.
+2. **Never derive a demotion target from state the daemon may have written.**
+   Read a route metric back from the table this daemon demoted and the metric
+   ratchets on every poll. Configuration is the base; a live value that
+   differs from it is logged once, not chased.
+3. **A "not yet decided" state gets a deadline.** `up`, `down` and
+   `unknown` is not a complete design: an uplink alternating good and bad
+   stays `unknown` forever. Resolve it to the safe side after a bounded
+   number of observations.
+4. **A firewall zone is applied when fw4 loads, not when UCI is committed.**
+   After changing zone membership, reload the firewall and read the device
+   set back (`nft list chain inet fw4 forward`), then verify from a client.
+   Router-side checks passing while a LAN client gets nothing is this.
+5. **The policy writer steers the router's own traffic too.** A measurement
+   bound to an uplink that is not the policy's first choice is dropped. Pause
+   the writer, measure, start it again and confirm its rules are back; or
+   read the writer's own status. Scope a test blackhole to the probe targets,
+   never to the interface.
+
+## Test Doubles Must Remember Writes (2026-12-25)
+
+The gate's first harness faked `ip` with a logger. The daemon had a P1: it
+re-read the metric of the route it had demoted itself, so every poll while an
+uplink was down raised the metric again and failback restored the ratcheted
+value. The stub printed each command and forgot it, so the tests proved the
+commands were issued and never saw their effect compound. An independent
+review found it; no test did. It was on master and on the live unit for two
+days.
+
+1. **A fake of a stateful command keeps the state.** A route table remembers
+   `replace` and `del`; a UCI fake remembers `set`. Assert on the state after
+   the run, not only on the calls made during it.
+2. **Re-introduce the bug once and confirm the test goes red** before trusting
+   the test that is meant to catch it.
+3. **Embedded shell bodies carry quote parity.** The parity harness joins
+   lines by single-quote parity; one apostrophe in a comment inside an
+   embedded daemon body breaks tokenization.
 
 ## Multi-Agent Coordination on the Shared Host (the 2026-10-13 collisions)
 
