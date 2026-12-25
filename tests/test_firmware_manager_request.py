@@ -89,7 +89,11 @@ def _args(**kw):
 
 
 def _stub_plan(monkeypatch):
+    # `steps` since the fleet-secret gate (2026-12-25): cmd_request asks the
+    # plan which steps carry fleet-wide secret material, and a plan it cannot
+    # inspect is refused by crashing — never by being sent.
     plan = SimpleNamespace(
+        mode="asu_build", steps=[],
         asu_defaults_script=lambda: "# defaults\n",
         all_packages=lambda: [],
         all_packages_remove=lambda: [],

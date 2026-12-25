@@ -7,28 +7,44 @@ in place — used to be POSTed as the ASU ``defaults`` to whatever
 clear, into the cached build's ``build.metadata.json``.
 
 The plan layer is where such a step is recognised, and nothing here touches
-a wire or a device:
+a wire or a device (every network seam of firmware-manager is stubbed at
+module level):
 
 * the predicate — ``profile.plan.carries_fleet_secret`` names exactly the
   steps whose ASU first-boot script carries such a value;
 * the display — every renderer that shows a plan (``configure --dry-run``
   included) replaces the salt with a marker, and a script that carries it
-  counts as a secret where a cache key would be shown.
+  counts as a secret where a cache key would be shown;
+* the gate — ``cmd_request`` refuses the v1 plan for a public builder before
+  the ASU is contacted, proceeds for a builder the operator declared their
+  own in ``CONWRT_SELF_HOSTED_ASU``, and warns under
+  ``CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU=1``; the flash path and the
+  offline preview inherit both.
 
 Placeholders only, never a real salt, password or key.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import importlib
+import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+fm = importlib.import_module("firmware-manager")
+
 from config import ConwrtConfig, UseCaseConfig  # noqa: E402
+from conwrt import asu_preview, firmware  # noqa: E402
+from conwrt import asu_preview as ap  # noqa: E402
 from profile import build_plan, print_plan, ssh_steps_preview  # noqa: E402
 from profile.plan import (  # noqa: E402
     FLEET_DOMAIN_VERSION,
@@ -48,6 +64,13 @@ from use_cases import registry  # noqa: E402
 
 SALT = "salthatismorethan8"
 PASSWORD = "example-password"
+OWN_ASU = "https://asu.example.org"
+MODEL = "virtual-x86-64"
+PROFILE = "generic"  # the registry's openwrt.profile for MODEL: the cache dir name
+KEY_TEXT = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIUnitTestUnitTestUnitTestUnitTestUnitTestUni test\n"
+
+IMG_BYTES = b"IMAGEDATA-0123456789"
+IMG_SHA = hashlib.sha256(IMG_BYTES).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -63,6 +86,112 @@ def _fleet_step(plan):
     """The plan's fleet_identity step."""
     (step,) = [s for s in plan.steps if s.use_case_name == "fleet_identity"]
     return step
+
+
+# --- what a request needs ---------------------------------------------------
+
+
+def _write_config(tmp_path: Path, monkeypatch) -> None:
+    """An operator config.toml that enables fleet_identity — what the flash
+    and the preview read through CONWRT_CONFIG."""
+    cfg = tmp_path / "config.toml"
+    cfg.write_text(f'[use_cases]\nenabled = ["fleet_identity"]\n\n[use_cases.fleet_identity]\nsalt = "{SALT}"\n')
+    monkeypatch.setenv("CONWRT_CONFIG", str(cfg))
+
+
+def _key(tmp_path: Path) -> str:
+    key = tmp_path / "id_test.pub"
+    key.write_text(KEY_TEXT)
+    return str(key)
+
+
+def _args(**kw) -> SimpleNamespace:
+    base = dict(
+        profile=MODEL,
+        version="24.10.0",
+        target=None,
+        packages=None,
+        ssh_key=None,
+        password=None,
+        wan_ssh=False,
+        tofb=False,
+        model_capabilities=None,
+        dry_run=False,
+        netconsole=None,
+    )
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def _own_builder(monkeypatch, listed: str = OWN_ASU) -> None:
+    """CONWRT_ASU_BASE names the operator's own ASU, declared as such."""
+    monkeypatch.setattr(fm, "ASU_BASE", OWN_ASU)
+    monkeypatch.setenv(fm.ENV_SELF_HOSTED_ASU, listed)
+
+
+class _FakeResp:
+    """Streaming-shaped: read(n) yields the NEXT chunk, b"" at EOF."""
+
+    def __init__(self, body: bytes):
+        self._body = body
+        self._pos = 0
+
+    def read(self, n=-1):
+        if self._pos >= len(self._body):
+            return b""
+        chunk = self._body[self._pos :] if n < 0 else self._body[self._pos : self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _stub_network(monkeypatch, tmp_path: Path):
+    """Stub every network seam of firmware-manager; returns the call logs."""
+    posts, gets, downloads = [], [], []
+
+    def fake_post(url, data, timeout=30):
+        posts.append((url, data))
+        return {"request_hash": "rq1"}
+
+    def fake_get(url, timeout=15):
+        gets.append(url)
+        return {
+            "status": "done",
+            "bin_dir": "bd",
+            "images": [{"name": "fw-sysupgrade.bin", "sha256": IMG_SHA, "size": len(IMG_BYTES)}],
+        }
+
+    def fake_urlopen(req, timeout=120):
+        downloads.append(req.full_url)
+        return _FakeResp(IMG_BYTES)
+
+    monkeypatch.setattr(fm, "_http_post_json", fake_post)
+    monkeypatch.setattr(fm, "_http_get_json", fake_get)
+    monkeypatch.setattr(fm.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
+    monkeypatch.setattr(firmware, "IMAGES_DIR", tmp_path / "images")
+    monkeypatch.setattr(fm.time, "sleep", lambda s: None)
+    return posts, gets, downloads
+
+
+def _build_dir(capsys) -> Path:
+    """The cache dir cmd_request prints as its last stdout line."""
+    return Path(capsys.readouterr().out.strip().splitlines()[-1])
+
+
+@pytest.fixture(autouse=True)
+def _public_builder(monkeypatch):
+    """Every test starts from the default — the public ASU, nothing declared
+    self-hosted, no override — whatever the host running the tests has in
+    its environment."""
+    monkeypatch.setattr(fm, "ASU_BASE", fm.DEFAULT_ASU_BASE)
+    monkeypatch.delenv(fm.ENV_SELF_HOSTED_ASU, raising=False)
+    monkeypatch.delenv(fm.ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU, raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -108,8 +237,6 @@ class TestCarriesFleetSecret:
         """A root password is per image, not per fleet: one leak of it is one
         unit's door. Whether it should travel to the builder at all is a
         separate decision; the predicate does not make it."""
-        import base64
-
         plan = build_plan(ConwrtConfig(), mode="asu_build", password=PASSWORD)
         blob = base64.b64encode(PASSWORD.encode()).decode()
         assert blob in plan.asu_defaults_script(), "it is baked into the image, as ever"
@@ -218,3 +345,392 @@ class TestTheDisplayNeverShowsTheSalt:
             "uci set system.@system[0].hostname='conwrt-fleet-v1'",
         ):
             assert without_fleet_secrets(line) == line and not names_a_secret(line)
+
+
+# ---------------------------------------------------------------------------
+# "Self-hosted" is an exact origin, listed by the operator
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "base,listed,self_hosted",
+    [
+        (fm.DEFAULT_ASU_BASE, "", False),
+        # the public instances stay public, listed or not
+        (fm.DEFAULT_ASU_BASE, fm.DEFAULT_ASU_BASE, False),
+        ("https://asu.openwrt.org", "https://asu.openwrt.org", False),
+        ("https://ASU.openwrt.org:443", "https://asu.openwrt.org", False),
+        # anything else is public until its origin is listed
+        (OWN_ASU, "", False),
+        (OWN_ASU, OWN_ASU, True),
+        (OWN_ASU, OWN_ASU + "/", True),
+        (OWN_ASU, "https://ASU.example.org:443", True),  # case and default port are not the origin's
+        (OWN_ASU, "https://other.example.org, " + OWN_ASU, True),  # a list
+        (OWN_ASU, "https://other.example.org\n" + OWN_ASU, True),
+        ("https://asu.example.org/asu", OWN_ASU, True),  # the base may carry a path
+        ("http://[::1]:8000", "http://[::1]:8000", True),
+        # near-misses are not matches
+        ("https://asu.example.org:8443", OWN_ASU, False),
+        ("http://asu.example.org", OWN_ASU, False),
+        ("https://asu.example.org.evil.example", OWN_ASU, False),
+        ("https://evil.example/?next=" + OWN_ASU, OWN_ASU, False),
+        # a listing that is not an origin lists nothing
+        (OWN_ASU, "asu.example.org", False),
+        (OWN_ASU, OWN_ASU + "/asu", False),
+        (OWN_ASU, "https://operator:placeholder@" + "asu.example.org", False),
+        (OWN_ASU, "::", False),
+        # nor is a base that is not one trusted
+        ("asu.example.org", "asu.example.org", False),
+        ("https://operator:placeholder@asu.example.org", OWN_ASU, False),
+    ],
+)
+def test_self_hosted_is_an_exact_origin_match(base, listed, self_hosted):
+    assert fm.asu_is_self_hosted(base, {fm.ENV_SELF_HOSTED_ASU: listed}) is self_hosted
+
+
+def test_self_hosted_reads_the_environment_by_default(monkeypatch):
+    monkeypatch.setenv(fm.ENV_SELF_HOSTED_ASU, OWN_ASU)
+    assert fm.asu_is_self_hosted(OWN_ASU)
+    assert not fm.asu_is_self_hosted(fm.DEFAULT_ASU_BASE)
+
+
+def test_the_two_public_instances_are_the_ones_named():
+    assert sorted(fm.PUBLIC_ASU_ORIGINS) == [
+        "https://asu.openwrt.org",
+        "https://sysupgrade.openwrt.org",
+    ]
+    assert fm.DEFAULT_ASU_BASE in fm.PUBLIC_ASU_ORIGINS
+
+
+class TestTheMessages:
+    def test_the_public_builder_is_told_how_to_name_an_own_one(self):
+        text = fm.fleet_secret_refusal("use case: fleet_identity", fm.DEFAULT_ASU_BASE)
+        assert "step(s) carrying it: use case: fleet_identity" in text
+        assert "one leak" in text and "every unit's credentials" in text
+        assert "CONWRT_ASU_BASE=" in text and fm.ENV_SELF_HOSTED_ASU + "=" in text
+        assert fm.ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU + "=1" in text
+        # and never as a listing of a public instance
+        assert "https://<your-asu-host>" in text
+        assert fm.ENV_SELF_HOSTED_ASU + "=" + fm.DEFAULT_ASU_BASE not in text
+
+    def test_an_unlisted_base_is_told_its_exact_origin(self):
+        """The common slip: CONWRT_ASU_BASE already names your own ASU and
+        the listing is missing (or names another port, or a path)."""
+        text = fm.fleet_secret_refusal("use case: fleet_identity", OWN_ASU + "/")
+        assert fm.ENV_SELF_HOSTED_ASU + "=" + OWN_ASU in text
+        assert "<your-asu-host>" not in text
+
+    def test_the_warning_names_the_consequence(self):
+        text = fm.fleet_secret_warning("use case: fleet_identity", fm.DEFAULT_ASU_BASE)
+        assert "one leak yields every unit's credentials" in text
+        assert "PUBLIC" in text and fm.DEFAULT_ASU_BASE in text
+        assert "step(s) carrying it: use case: fleet_identity" in text
+        assert fm.ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU in text
+
+    @pytest.mark.parametrize("make", [fm.fleet_secret_refusal, fm.fleet_secret_warning])
+    def test_userinfo_of_a_base_is_neither_shown_nor_trusted(self, make):
+        base = "https://operator:placeholder-password@asu.example.org"
+        text = make("use case: fleet_identity", base)
+        assert "placeholder-password" not in text and "operator:" not in text
+        assert not fm.asu_is_self_hosted(base, {fm.ENV_SELF_HOSTED_ASU: OWN_ASU})
+
+
+# ---------------------------------------------------------------------------
+# The gate
+# ---------------------------------------------------------------------------
+
+
+class TestTheGate:
+    def test_the_v1_plan_is_refused_for_the_public_builder_and_the_asu_is_never_contacted(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
+        posts, gets, downloads = _stub_network(monkeypatch, tmp_path)
+
+        rc = fm.cmd_request(_args())
+
+        assert rc == 1
+        assert not posts and not gets and not downloads, "a refused request must not touch the network"
+        assert not (tmp_path / "images").exists(), "nothing is cached for a refused request"
+        shown = capsys.readouterr()
+        assert shown.out == ""
+        err = shown.err
+        assert err.startswith("ERROR: REFUSED: ")
+        assert fm.fleet_secret_refusal("use case: fleet_identity", fm.DEFAULT_ASU_BASE) in err
+        assert "step(s) carrying it: use case: fleet_identity" in err
+        assert fm.ENV_SELF_HOSTED_ASU in err and "CONWRT_ASU_BASE" in err
+        assert "(b)" in err and "adoption" in err
+        assert fm.ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU in err
+        assert err.count("REFUSED") == 1 and err.count("ERROR") == 1, "one message"
+        assert SALT not in err
+
+    @pytest.mark.parametrize("version", ["24", "25", "SNAPSHOT"])
+    def test_no_version_is_resolved_for_a_refused_request(self, monkeypatch, tmp_path, version):
+        """A branch track asks ASU for latest.json. The plan is checked
+        before that, so even that GET never happens for a refused request."""
+        monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
+        posts, gets, _ = _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(_args(version=version)) == 1
+        assert not posts and not gets
+
+    def test_the_dry_run_is_refused_too_and_shows_nothing(self, monkeypatch, tmp_path, capsys):
+        """`--dry-run` answers "what would be sent"; for a plan the live path
+        refuses, the answer is the refusal — also where a script reads the
+        exit code to decide whether to go ahead."""
+        monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
+        posts, gets, _ = _stub_network(monkeypatch, tmp_path)
+
+        rc = fm.cmd_request(_args(dry_run=True))
+
+        shown = capsys.readouterr()
+        assert rc == 1 and not posts and not gets
+        assert shown.out == ""
+        assert "ERROR: REFUSED" in shown.err and "use case: fleet_identity" in shown.err
+        assert SALT not in shown.err
+
+    def test_the_texts_are_left_on_the_args_for_a_caller_that_reports_them(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
+        _stub_network(monkeypatch, tmp_path)
+        args = _args(dry_run=True)
+
+        assert fm.cmd_request(args) == 1
+        assert args.fleet_secret_refusal and not args.fleet_secret_warning
+        assert not hasattr(args, "dry_run_summary"), "nothing of a refused request is summarised"
+
+    def test_a_builder_declared_self_hosted_receives_the_build(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
+        _own_builder(monkeypatch, listed=OWN_ASU + "/")  # the origin, not the string
+        posts, _, _ = _stub_network(monkeypatch, tmp_path)
+
+        rc = fm.cmd_request(_args())
+
+        assert rc == 0
+        assert len(posts) == 1 and SALT in posts[0][1]["defaults"]
+        shown = capsys.readouterr()
+        assert "REFUSED" not in shown.err
+        assert fm.fleet_secret_warning("use case: fleet_identity", OWN_ASU) not in shown.err
+        build_dir = Path(shown.out.strip().splitlines()[-1])
+        assert build_dir.is_dir()
+
+    def test_the_override_sends_the_build_and_warns_once(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
+        posts, _, _ = _stub_network(monkeypatch, tmp_path)
+        monkeypatch.setenv(fm.ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU, "1")
+
+        rc = fm.cmd_request(_args())
+
+        assert rc == 0 and len(posts) == 1
+        err = capsys.readouterr().err
+        assert err.startswith("WARNING: ")
+        assert fm.fleet_secret_warning("use case: fleet_identity", fm.DEFAULT_ASU_BASE) in err
+        assert "one leak yields every unit's credentials" in err and "PUBLIC" in err
+        assert err.count("WARNING") == 1, "loud, and said once"
+        assert SALT not in err
+
+    @pytest.mark.parametrize("value", ["true", "yes", "on", "0", "", " 1 x", "11"])
+    def test_nothing_but_1_is_the_override(self, monkeypatch, tmp_path, value):
+        monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
+        posts, _, _ = _stub_network(monkeypatch, tmp_path)
+        monkeypatch.setenv(fm.ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU, value)
+
+        assert fm.cmd_request(_args()) == 1
+        assert not posts
+
+    @pytest.mark.parametrize("base", sorted(fm.PUBLIC_ASU_ORIGINS))
+    def test_a_public_instance_stays_public_when_listed(self, monkeypatch, tmp_path, base):
+        """Listing the public instance is a slip, not a statement that it is
+        yours; the loud override is the only way past the gate."""
+        monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
+        monkeypatch.setattr(fm, "ASU_BASE", base)
+        monkeypatch.setenv(fm.ENV_SELF_HOSTED_ASU, base)
+        posts, _, _ = _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(_args()) == 1
+        assert not posts
+
+    def test_a_plan_without_fleet_secrets_is_not_asked(self, monkeypatch, tmp_path, capsys):
+        """The default flow — a key and a per-image password — is untouched.
+        (Whether a per-image password should travel to the builder is a
+        separate decision; this gate is about one secret every unit shares.)"""
+        monkeypatch.setattr(fm, "_load_config", lambda: ConwrtConfig())
+        posts, _, _ = _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(_args(password=PASSWORD)) == 0
+        assert len(posts) == 1
+        err = capsys.readouterr().err
+        assert "REFUSED" not in err and "WARNING" not in err
+
+    def test_the_text_is_checked_too_not_only_the_plan(self, monkeypatch, tmp_path, capsys):
+        """The POST body is what leaves. A v1 derivation line in it is
+        refused even when no step of the plan was there to name it."""
+        monkeypatch.setattr(fm, "_load_config", lambda: ConwrtConfig())
+        monkeypatch.setattr(
+            fm,
+            "build_plan",
+            lambda *a, **kw: SimpleNamespace(
+                steps=[],
+                asu_defaults_script=lambda: f"printf '%s' \"conwrt-fleet-v1:root:{SALT}:$_m\" | sha256sum\n",
+                all_packages=lambda: [],
+                all_packages_remove=lambda: [],
+                ssh_key_cleaned="",
+                ssh_key_source="none",
+            ),
+        )
+        posts, _, _ = _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(_args()) == 1
+        assert not posts
+        assert "step(s) carrying it: the defaults script" in capsys.readouterr().err
+
+    def test_a_plan_the_gate_cannot_inspect_sends_nothing(self, monkeypatch, tmp_path):
+        """Fail closed: a plan without steps is not one the gate can vouch
+        for. That is a programming error, and the request dies here — not at
+        the builder."""
+        monkeypatch.setattr(fm, "_load_config", lambda: ConwrtConfig())
+        monkeypatch.setattr(
+            fm,
+            "build_plan",
+            lambda *a, **kw: SimpleNamespace(
+                asu_defaults_script=lambda: "# d\n",
+                all_packages=lambda: [],
+                all_packages_remove=lambda: [],
+                ssh_key_cleaned="",
+                ssh_key_source="none",
+            ),
+        )
+        posts, _, _ = _stub_network(monkeypatch, tmp_path)
+
+        with pytest.raises(AttributeError, match="steps"):
+            fm.cmd_request(_args())
+        assert not posts
+
+    def test_the_flash_path_stops_before_it_has_an_image(self, monkeypatch, tmp_path, capsys):
+        """`conwrt flash --request-image` asks for the image first and touches
+        the unit only once it has one. The `conwrt` CLI configures no
+        logging: the refusal reaches stderr regardless."""
+        _write_config(tmp_path, monkeypatch)
+        posts, gets, _ = _stub_network(monkeypatch, tmp_path)
+
+        image_path, metadata = firmware._request_custom_image(
+            MODEL, _key(tmp_path), None, False, "sysupgrade", lambda m: None
+        )
+
+        assert image_path is None and metadata == {}
+        assert not posts and not gets
+        err = capsys.readouterr().err
+        assert err.count("ERROR: REFUSED: ") == 1
+        assert "step(s) carrying it: use case: fleet_identity" in err
+        assert SALT not in err
+
+    def test_the_flash_path_gets_its_image_from_a_self_hosted_builder(self, monkeypatch, tmp_path):
+        _write_config(tmp_path, monkeypatch)
+        _own_builder(monkeypatch)
+        _stub_network(monkeypatch, tmp_path)
+
+        image_path, metadata = firmware._request_custom_image(
+            MODEL, _key(tmp_path), None, False, "sysupgrade", lambda m: None
+        )
+
+        assert image_path and image_path.endswith("fw-sysupgrade.bin")
+        assert metadata["cache_key"] == Path(image_path).parent.name
+
+
+# ---------------------------------------------------------------------------
+# The request dry run, where the gate lets the request through
+# ---------------------------------------------------------------------------
+
+
+class TestTheRequestDryRunUnderTheGate:
+    @pytest.mark.parametrize("own", [True, False], ids=["self-hosted", "override"])
+    def test_it_shows_the_marker_withholds_the_cache_key_and_never_the_salt(self, monkeypatch, tmp_path, capsys, own):
+        monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
+        _stub_network(monkeypatch, tmp_path)
+        if own:
+            _own_builder(monkeypatch)
+        else:
+            monkeypatch.setenv(fm.ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU, "1")
+
+        assert fm.cmd_request(_args(dry_run=True)) == 0
+
+        shown = capsys.readouterr()
+        assert SALT not in shown.out + shown.err
+        # the request (JSON) and the printed defaults script each carry both
+        # derivation lines with the marker
+        assert shown.out.count(FLEET_SALT_REDACTED) >= 4
+        assert "cache_key=<withheld" in shown.out, "the cache key is a hash over the salt"
+        assert ("WARNING: " in shown.err) is not own
+
+
+# ---------------------------------------------------------------------------
+# The offline preview
+# ---------------------------------------------------------------------------
+
+
+_PREVIEW_ARGS = dict(
+    all=False,
+    model_id=MODEL,
+    ssh_key=None,
+    password=None,
+    no_password=True,
+    wan_ssh=False,
+    flash_method="sysupgrade",
+    version=None,
+    router_mac="",
+    json_out=False,
+    script=False,
+)
+
+
+class TestTheOfflinePreview:
+    def _prepare(self, tmp_path, monkeypatch):
+        _write_config(tmp_path, monkeypatch)
+        _stub_network(monkeypatch, tmp_path)
+        return _key(tmp_path)
+
+    def _preview(self, tmp_path, monkeypatch):
+        key = self._prepare(tmp_path, monkeypatch)
+        return ap.build_preview(MODEL, ssh_key_path=key, no_password=True, flash_method="sysupgrade")
+
+    def test_a_refused_request_is_refused_by_name(self, tmp_path, monkeypatch, capsys):
+        with pytest.raises(ap.PreviewError, match="use case: fleet_identity") as raised:
+            self._preview(tmp_path, monkeypatch)
+
+        assert "REFUSED" in str(raised.value)
+        assert SALT not in str(raised.value)
+        shown = capsys.readouterr()
+        assert shown.out == "", "nothing of a refused request is previewed"
+        assert shown.err == "", "the preview itself stays silent; its CLI prints the error"
+
+    def test_the_cli_prints_the_refusal_once(self, tmp_path, monkeypatch, capsys):
+        self._prepare(tmp_path, monkeypatch)
+
+        assert ap.cmd_asu_preview(SimpleNamespace(**{**_PREVIEW_ARGS, "ssh_key": _key(tmp_path)})) == 1
+
+        shown = capsys.readouterr()
+        assert shown.out == ""
+        assert shown.err.startswith("ERROR: REFUSED: ")
+        assert shown.err.count("REFUSED: this image request carries") == 1
+        assert "step(s) carrying it: use case: fleet_identity" in shown.err
+        assert SALT not in shown.err
+
+    def test_the_own_builder_is_previewed_without_the_salt_and_the_cache_key(self, tmp_path, monkeypatch):
+        _own_builder(monkeypatch)
+
+        p = self._preview(tmp_path, monkeypatch)
+
+        assert SALT not in json.dumps(p) + ap.render(p)
+        assert FLEET_SALT_REDACTED in p["request"]["defaults"]
+        assert p["cache_key"] is None and p["cache_key_basis"] == "withheld"
+        (fleet,) = [s for s in p["steps"] if s["label"] == "use case: fleet_identity"]
+        assert fleet["in_asu"], "the step is in the image; only what it prints is hidden"
+
+    def test_the_preview_under_the_override_warns_on_stderr_once(self, tmp_path, monkeypatch, capsys):
+        monkeypatch.setenv(fm.ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU, "1")
+
+        p = self._preview(tmp_path, monkeypatch)
+
+        shown = capsys.readouterr()
+        assert shown.err.count("one leak yields every unit's credentials") == 1
+        assert "PUBLIC" in shown.err
+        assert SALT not in shown.err + json.dumps(p) + ap.render(p)

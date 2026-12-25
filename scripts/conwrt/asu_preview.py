@@ -12,6 +12,12 @@ socket guard, so anything that tries to open a connection fails loudly
 instead of quietly reaching ASU. The only value that can differ from a live
 flash is a branch-track version ("25"): offline it resolves from the pinned
 fallback table and the output says so (``version_source``).
+
+The preview is refused exactly where the flash would be. A request that
+carries fleet-wide secret material to a public image builder stops at the
+same gate, before anything is printed about it (firmware-manager,
+``check_fleet_secrets``); under the deliberate override it is previewed and
+warns on stderr, like the flash.
 """
 from __future__ import annotations
 
@@ -24,7 +30,7 @@ import logging
 import os
 import socket
 import sys
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, Optional
 
@@ -177,15 +183,30 @@ def build_preview(
         dry_run=True, offline=True,
     )
     buf = io.StringIO()
+    err = io.StringIO()
     try:
-        with no_network(), redirect_stdout(buf):
+        with no_network(), redirect_stdout(buf), redirect_stderr(err):
             rc = firmware.firmware_request(request_args)
     except NetworkAttempt as exc:
+        sys.stderr.write(err.getvalue())
         raise PreviewError(f"{exc} — this is a conwrt bug: the offline preview stayed offline") from exc
     except (OSError, ValueError) as exc:
+        sys.stderr.write(err.getvalue())
         raise PreviewError(f"cannot plan the request: {exc}") from exc
+    # What the request wrote to stderr is the operator's to see, once: the
+    # warning the fleet-secret gate raises under the override, a warning from
+    # the config. The gate's refusal is repeated by the error raised here, so
+    # that copy is dropped.
+    stderr_text = err.getvalue()
+    refusal = getattr(request_args, "fleet_secret_refusal", "")
     if rc != 0 or not hasattr(request_args, "dry_run_summary"):
+        if refusal:
+            stderr_text = stderr_text.replace(_fm.loud_line("ERROR", refusal), "")
+        sys.stderr.write(stderr_text)
+        if refusal:
+            raise PreviewError(refusal)
         raise PreviewError(f"request planning failed (rc={rc}); see the log lines above")
+    sys.stderr.write(stderr_text)
     summary: dict[str, Any] = request_args.dry_run_summary
     plan = summary["plan"]
     request = dict(summary["request"])
