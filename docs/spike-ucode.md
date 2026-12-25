@@ -31,8 +31,9 @@ give advice."*
    step can only be a shim.
 7. **Write against the 25.12 floor**: `netifd` puts `ucode` and its `fs`, `ubus`, `uci`
    and `uloop` modules in every image; anything else is a declared package dependency.
-   Pin CI to the 25.12 interpreter snapshot (`2026-07-09`), which is older than the
-   host build this spike ran on.
+   Pin CI to the interpreter 25.12 **release** images ship (`2026-01-16` on 25.12.6 —
+   not the branch snapshot `2026-07-09`, which is newer than the release), which is
+   older than the host build this spike ran on.
 
 ## What was measured
 
@@ -74,7 +75,7 @@ give advice."*
 
 | | 24.10 (out of scope; for contrast) | 25.12 (the floor) |
 |---|---|---|
-| interpreter snapshot | `2025-07-18` at branch head | `2026-07-09` (`b885dd0f`; matches the NR7101 evidence) |
+| interpreter | `2025-07-18` at branch head | release images ship `2026-01-16` (`85922056`) on 25.12.6; images built from the branch carry `2026-07-09` (`b885dd0f`). The release is the floor |
 | guaranteed modules | `fs`, `ubus`, `uci` (via firewall4), `nl80211`, `rtnl` on wifi targets | `fs`, `ubus`, `uci`, `uloop` (via netifd); one 25.12.6 image (EdgeRouter 6P, mips64) also ships `html`, `log`, `math`, `uclient` |
 | absent from the packages checked | `uloop` (none of firewall4, netifd, wifi-scripts pulls it), `struct`, `digest` | `struct`, `digest`, `rtnl` (absent from that image's package list) |
 
@@ -83,8 +84,14 @@ Consequences for conwrt:
 - On 25.12 a plan applier or a daemon can rely on `uci`, `ubus`, `fs` and `uloop`.
   Declare them in the package anyway, and declare `struct`, `digest` or `rtnl` when
   used.
-- The host build this spike ran on (2026-11) is newer than the 25.12 snapshot: CI must
-  compile every `.uc` file with the snapshot (`b885dd0f`), not with whatever is handy.
+- The host build this spike ran on (2026-11) is newer than the interpreter 25.12
+  releases ship: CI must compile every `.uc` file with THAT one (the release
+  interpreter, pinned in `scripts/ucode-toolchain.json`), not with whatever is handy
+  — nor with a branch snapshot. Corrected 2026-12-25: this line first named
+  `b885dd0f`, the branch head, which is what the NR7101 notes' image carried; the
+  first hardware run showed that a stock 25.12.6 image ships `2026-01-16`, and that
+  interpreter has no `throw`
+  ([baseline](ucode/BENCH-BASELINE-2026-12-25.md)).
 - Install modules as packages from the feed. The NR7101 notes record what happens
   otherwise: the image's `ucode` is statically linked, so an SDK build had to
   hand-deploy `.so` files (`docs/nr7101/NR7101-CELLULAR-GUIDE.md`), and 32 files under
@@ -182,9 +189,12 @@ Reading the table honestly:
   dozen, nested paths and filters that text tools cannot express, no subprocess per
   field, and fixtures instead of no tests.
 
-Not shown by this spike: anything on a device; the 25.12 interpreter snapshot itself;
-the live `ubus` half of `status.uc`; `uloop` daemons; packages; multi-transaction plans;
-the deadman; start-up time on a small SoC.
+Not shown by this spike: the live `ubus` half of `status.uc`; `uloop` daemons;
+packages; multi-transaction plans; the deadman. Shown since, on a real 25.12.6 unit
+([first hardware run](ucode/BENCH-BASELINE-2026-12-25.md)): the four floor modules
+load, one `ucode` spawn costs about 1.3 ms more than `ash`, and `json()` returns the
+true values where `json_get()` did not. The applier itself has reached a unit only as
+far as a syntax error (`throw`); with `die()` it is being run again.
 
 ## 5. Decision matrix
 
@@ -206,7 +216,7 @@ the deadman; start-up time on a small SoC.
 
 | Phase | Size | Content | Gate to pass |
 |---|---|---|---|
-| 0 | ½ day | Ratify the floor (§2) in AGENTS.md; add a host ucode to CI pinned to the 25.12 snapshot (`b885dd0f`) and use it as a compile gate for every `.uc` | the prototypes compile and pass on that interpreter |
+| 0 | ½ day | Ratify the floor (§2) in AGENTS.md; add a host ucode to CI pinned to the interpreter 25.12 releases ship (`2026-01-16`) and use it as a compile gate for every `.uc` | the prototypes compile and pass on that interpreter |
 | 1 | 1–2 days | A `probe` program streamed over SSH: read-only checks as data, JSON back. Replace `verify_router()` and the ubus-through-grep sites in the Python path | VM acceptance suite green; identical answers to the shell probes on the same units |
 | 2 | 3–5 days | `conwrt apply --renderer ucode\|shell`: the Rust planner emits the plan, the deadman stays, shell remains the default until the gate passes | phase 1 gate plus: both renderers produce the same `uci show` on the VM matrix; a killed run leaves no residue (proven on host in §4, to be re-proven in the VM) |
 | 3 | per use case | Rewrite a conwrt-owned ash daemon in ucode, only when that use case is touched anyway | host mock tests, and a cold-boot check on hardware per the U-Boot env rules |
@@ -237,8 +247,12 @@ rewriting `conwrt-lite`; a new health-check daemon (ADR-0016 forbids owning one)
 2. `render_ubus` applies a plan partially and silently: `skip_fallback` defaults to
    `True` (`apply.py:590`). Documented in code, but a plan with 314 `ShellCommand` ops
    against 102 `UciSet` means most plans lose most of themselves on that transport.
-3. The 25.12 interpreter snapshot (`2026-07-09`) is unverified. Every prototype claim
-   in §4 is for the 2026-11 host build, which is newer.
+3. The interpreter 25.12 releases ship (`2026-01-16` on 25.12.6) was unverified when
+   this was written, and it is OLDER than the branch snapshot (`2026-07-09`) named
+   here at first. It has no `throw`: `apply.uc` as merged did not compile on it. With
+   `die()` and the flags moved into the streamed line the prototypes pass on it
+   (14/14) and on the host build alike
+   ([first hardware run](ucode/BENCH-BASELINE-2026-12-25.md)).
 4. Golden files today are shell a human can read (`crates/conwrt-core/tests/goldens/`,
    44 files, 3,416 lines). A JSON plan needs an `--explain` renderer to keep dry-run reviewable.
 5. Start-up cost of `ucode` versus `ash` on MT7621-class hardware is unmeasured.
@@ -270,7 +284,8 @@ PLAN=$(python3 -c 'import json,sys; print(json.dumps(open(sys.argv[1]).read()))'
 ```
 
 Sources: `openwrt/openwrt` at `openwrt-24.10` (`ucode` `PKG_SOURCE_DATE 2025-07-18`),
-`openwrt-25.12` (`2026-07-09`) and `main`, fetched 2026-12-25; `openwrt/firewall4`
+`openwrt-25.12` (`2026-07-09`), tag `v25.12.6` (`2026-01-16`) and `main`, fetched
+2026-12-25; `openwrt/firewall4`
 `main`; `openwrt/luci` `master` (`modules/luci-base/root/usr/share/rpcd/ucode/`); the
 25.12.6 package list of an EdgeRouter 6P unit (mips64) in
 `recipes/ubiquiti/edgerouter-6p/test-evidence/wave-0/w0-1-baseline/apk-packages.txt`;

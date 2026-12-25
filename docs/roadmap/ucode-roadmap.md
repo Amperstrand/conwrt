@@ -25,16 +25,20 @@ Already ucode and staying so: the one-shot pbr patcher
   ucode's core and its `fs`, `ubus`, `uci` and `uloop` modules are platform
   primitives; every other module is a declared dependency; `.uc` files are strict;
   nothing cryptographic is written in ucode.
-- **U0.2 CI.** Build ucode at the 25.12 snapshot (`b885dd0f`, with libuci) on the
-  runner. Compile every tracked `.uc` with it. Run `spikes/ucode/run.py` as a pytest
-  that skips when the interpreter is absent, and make it pyright-clean when it moves
-  under `tests/`.
+- **U0.2 CI.** Build the interpreter OpenWrt 25.12 **release** images ship on the
+  runner — `ucode-2026.01.16~85922056-r2` on 25.12.6, pinned in
+  `scripts/ucode-toolchain.json`. The branch head (`b885dd0f`) is newer than the
+  release and is not the floor. Compile every tracked `.uc` with it
+  (`make ucode-gate`). Run `spikes/ucode/run.py` as a pytest that skips when the
+  interpreter is absent, and make it pyright-clean when it moves under `tests/`.
 - **U0.3 Package skeleton.** `conwrt-ucode`, an arch-independent apk installing
   `/usr/share/conwrt/ucode/*.uc`, `DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-uci
-  +ucode-mod-ubus`. Add it to `packaging/nr7101/config.tollgate`.
+  +ucode-mod-ubus`. Add it to `packaging/nr7101/config.tollgate`. Deferred to U3:
+  until there is a product to ship, the package would carry prototypes only.
 
-Done when: a `.uc` file that does not compile on the snapshot fails CI, and the
-applier can be installed on a VM from a package.
+Done when: a `.uc` file that does not compile on the release interpreter fails CI;
+the applier runs on a real 25.12 unit; and the applier can be installed on a VM
+from a package.
 
 ## U1 — Fix `json_get()` (½ day)
 
@@ -127,7 +131,8 @@ cold boot on hardware shows the service running under procd.
 - netifd protocol handlers in ucode (on main, not 25.12) if conwrt ever needs a
   protocol handler; it has none today.
 - The `provision` package's UBI-backed JSON store for bootstrap data on UBI devices.
-- Watch: issue #1011 (exit-time SIGSEGV), mwan4, and each new ucode snapshot.
+- Watch: issue #1011 (exit-time SIGSEGV), mwan4, and each new 25.12 point release —
+  the floor moves with a release, never with a branch snapshot.
 
 ## Order and gates
 
