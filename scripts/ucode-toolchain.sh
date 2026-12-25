@@ -32,12 +32,18 @@
 #           exit status is 1 if any failed.
 #
 # STDOUT OF `build` AND `env` IS EXACTLY THREE LINES, the toolchain's environment, so
-# this is the whole setup (progress and build logs go to stderr):
+# this is the whole setup — for children too, since each line is exported (progress
+# and build logs go to stderr):
 #
 #   eval "$(scripts/ucode-toolchain.sh env)"        # or: ... build
-#   UCODE=<prefix>/bin/ucode
-#   LD_LIBRARY_PATH=<prefix>/lib
-#   UCODE_MODULE_PATH=<prefix>/lib/ucode
+#   export UCODE=<prefix>/bin/ucode
+#   export LD_LIBRARY_PATH=<prefix>/lib
+#   export UCODE_MODULE_PATH=<prefix>/lib/ucode
+#
+# Set all three. The binaries carry runpaths that resolve the same files, but an
+# LD_LIBRARY_PATH already in the environment (a host build's ~/.local/lib, say) is
+# searched BEFORE a runpath, so without the second line a stale library can be picked
+# up by accident; the third line replaces the module search path outright.
 #
 # Modules the interpreter is built with are the 25.12 floor (fs, ubus, uci, uloop —
 # netifd depends on them, so every image has them) plus struct and math; the list is
@@ -65,9 +71,11 @@ log() { printf '%s\n' "$*" >&2; }
 die() { local rc=$1; shift; printf 'ucode-toolchain: %s\n' "$*" >&2; exit "$rc"; }
 
 print_env() {
-	printf 'UCODE=%s\n' "$PREFIX/bin/ucode"
-	printf 'LD_LIBRARY_PATH=%s\n' "$PREFIX/lib"
-	printf 'UCODE_MODULE_PATH=%s\n' "$PREFIX/lib/ucode"
+	# `export` on each line: `eval "$(… env)"` must reach CHILD processes, and a plain
+	# NAME=value assignment leaves a variable unexported unless it already was.
+	printf 'export UCODE=%s\n' "$PREFIX/bin/ucode"
+	printf 'export LD_LIBRARY_PATH=%s\n' "$PREFIX/lib"
+	printf 'export UCODE_MODULE_PATH=%s\n' "$PREFIX/lib/ucode"
 }
 
 # The interpreter, with the environment it needs, as an argument vector.
@@ -170,19 +178,27 @@ common_args() {
 # usock.h) returns — because the sources include <libubox/blobmsg.h>.
 link_args_of() { # link_args_of <name>
 	case "$1" in
+	# The three libraries go into lib/ and depend on each other (libubus and
+	# libblobmsg_json on libubox). A $ORIGIN runpath makes each find its
+	# dependencies next to itself; without it, a ucode module that dlopen()s one of
+	# them cannot resolve that one's own dependencies without LD_LIBRARY_PATH.
+	libubox) printf '%s\n' "-DCMAKE_INSTALL_RPATH=\$ORIGIN" ;;
 	uci)
-		printf '%s\n' "-Dubox=$PREFIX/lib/libubox.so" "-Dubox_include_dir=$PREFIX/include"
+		printf '%s\n' \
+			"-Dubox=$PREFIX/lib/libubox.so" \
+			"-Dubox_include_dir=$PREFIX/include" \
+			"-DCMAKE_INSTALL_RPATH=\$ORIGIN"
 		;;
 	ubus)
 		printf '%s\n' \
 			"-Dubox_library=$PREFIX/lib/libubox.so" \
 			"-Dblob_library=$PREFIX/lib/libblobmsg_json.so" \
-			"-Dubox_include_dir=$PREFIX/include"
+			"-Dubox_include_dir=$PREFIX/include" \
+			"-DCMAKE_INSTALL_RPATH=\$ORIGIN"
 		;;
 	# ucode locates its libraries with find_library() under CMAKE_PREFIX_PATH. The
-	# rpath lets bin/ucode find the pinned libucode.so next to it with or without
-	# LD_LIBRARY_PATH ($ORIGIN/../lib), and a module in lib/ucode/ find the
-	# libraries in lib/ ($ORIGIN/..).
+	# runpath lets bin/ucode find the pinned libucode.so next to it ($ORIGIN/../lib),
+	# and a module in lib/ucode/ its direct dependencies ($ORIGIN/..).
 	ucode)
 		printf '%s\n' \
 			"-Dlibubox=$PREFIX/lib/libubox.so" \
@@ -336,7 +352,7 @@ controls() { # controls <dir>
 }
 
 cmd_gate() {
-	local file name rc=0 failed=0 total=0 scratch_dir
+	local file name rc=0 failed=0 total=0
 	need_tools
 	read_pins
 	# Counted before anything is built: nothing to compile is not a pass, and a build
@@ -347,12 +363,13 @@ cmd_gate() {
 		build_one "$name"
 	done
 	local version=${PIN_COMMIT[ucode]} floor=${FLOOR[package_version]:-unknown}
-	scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/ucode-gate.XXXXXX")
-	trap 'rm -rf "$scratch_dir"' EXIT
-	SCRATCH="$scratch_dir/out.uco"
+	# Not a local: the EXIT trap runs after this function has returned.
+	SCRATCH_DIR=$(mktemp -d "${TMPDIR:-/tmp}/ucode-gate.XXXXXX")
+	trap 'rm -rf "$SCRATCH_DIR"' EXIT
+	SCRATCH="$SCRATCH_DIR/out.uco"
 	log "gate: $PREFIX/bin/ucode (ucode $floor, commit $version: the interpreter OpenWrt ${FLOOR[release]:-25.12} release images ship)"
-	mkdir "$scratch_dir/controls"
-	controls "$scratch_dir/controls"
+	mkdir "$SCRATCH_DIR/controls"
+	controls "$SCRATCH_DIR/controls"
 	failed=0
 	while IFS= read -r -d '' file; do
 		rc=0
@@ -364,7 +381,7 @@ cmd_gate() {
 			log "ok   $file"
 		fi
 	done < <(tracked_uc)
-	log "gate: $((total - failed))/$total tracked .uc files compile on ucode ${version:0:9}"
+	log "gate: $((total - failed))/$total tracked .uc files compile on ucode $floor"
 	[ "$failed" -eq 0 ] || die 1 "$failed of $total tracked .uc files do not compile on the pinned interpreter"
 }
 
