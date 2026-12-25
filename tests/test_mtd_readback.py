@@ -7,7 +7,10 @@ read, 0xFF probe). Also pins the flash.sh wiring by contract.
 """
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -81,6 +84,59 @@ class TestVerifyScript:
     def test_emits_parseable_line(self):
         joined = "\n".join(verify_script_lines("CFG1", "/tmp/cfg1.bin"))
         assert "RB_SHA=" in joined and "RB_NONFF=" in joined
+
+    def test_a_name_that_is_not_a_name_is_refused_here(self):
+        # the name is interpolated into a shell line: anything but a
+        # partition name is refused before it can become shell
+        with pytest.raises(ValueError):
+            verify_script_lines('CFG2"; rm -rf /', "/tmp/x.bin")
+
+    @pytest.mark.skipif(not os.path.exists("/dev/null"), reason="needs a character device")
+    def test_the_whole_name_is_matched_on_this_species_partition_table(self):
+        # The WS-AP3915i in offset order (models/extreme-networks-ws-ap3915i.json):
+        # WINGCFG2 is listed BEFORE CFG2, so a substring match for the
+        # latter answered the former (#1426). The lines are RUN, with the
+        # mtd table at another path: a test cannot write /proc.
+        table = (
+            'mtd0: 000e0000 00010000 "CFG1"\n'
+            'mtd1: 000f0000 00070000 "BootBAK"\n'
+            'mtd2: 00160000 00010000 "WINGCFG1"\n'
+            'mtd5: 001f0000 00010000 "WINGCFG2"\n'
+            'mtd10: 01fe0000 00010000 "CFG2"\n'
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".mtd", delete=False) as handle:
+            handle.write(table)
+            path = handle.name
+        try:
+            for name, number in (("CFG1", "mtd0"), ("CFG2", "mtd10"), ("WINGCFG2", "mtd5")):
+                resolve = verify_script_lines(name, "/tmp/x.bin")[0].replace("/proc/mtd", path)
+                found = subprocess.run(
+                    ["sh", "-c", resolve + '; printf "%s" "$_mtd_dev"'],
+                    capture_output=True, text=True, check=True,
+                ).stdout
+                assert found == f"/dev/{number}", f"{name} resolved to {found!r}"
+        finally:
+            os.unlink(path)
+
+    @pytest.mark.skipif(not os.path.exists("/dev/null"), reason="needs a character device")
+    def test_the_guard_takes_a_character_device_and_refuses_the_rest(self):
+        # an MTD is a character device: a guard that asks for a block
+        # device (the old `-b`) answered MTD-NAME-FAIL for every real one
+        guard = verify_script_lines("CFG1", "/tmp/x.bin")[1]
+
+        def answer(device: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["sh", "-c", f'_mtd_dev="{device}"; {guard}; echo GUARD-PASSED'],
+                capture_output=True, text=True,
+            )
+
+        passed = answer("/dev/null")          # a character device, like every MTD
+        assert passed.returncode == 0 and "GUARD-PASSED" in passed.stdout, passed.stderr
+        for not_a_device in ("/nonexistent", "/tmp", "/dev/"):
+            refused = answer(not_a_device)
+            assert refused.returncode == 1 and "MTD-NAME-FAIL: CFG1" in refused.stdout, (
+                not_a_device, refused.stdout
+            )
 
 
 class TestParseRbLine:
