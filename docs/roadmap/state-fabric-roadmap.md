@@ -1,0 +1,141 @@
+# State Fabric Roadmap (S0–S5)
+
+Status: proposed · Decision: [ADR-0018](../adr/ADR-0018-router-states-and-safe-base.md)
+(accepted, owner interview 2026-12-25) · Scope: OpenWrt 25.x only. Items are
+dependency-ordered; each names its "done when".
+
+Puts any router into a declared state on demand and returns it to the safe base
+afterwards. The decision, the vocabulary and the reasons are in ADR-0018; this file
+is the order of work. The S-numbers are this programme's. They are not the S-steps of
+`docs/plans/prta-transition-plan.md`, which is the venue migration.
+
+## Where the work is
+
+| Step | What is there today |
+|---|---|
+| S1 | The ingredients of the safe base, none of them a default: the step kinds `DHCP_DISABLE`, `SSH_KEY`, `PASSWORD` and `LAN_IP_MAC_HASH` in `scripts/profile/plan.py`; the sysupgrade overlay in `scripts/profile/overlay.py`; an open management access point in `scripts/profile/wifi.py` and an encrypted one on `lan` in `scripts/use_cases/fleet_identity.py` |
+| S2 | `conwrt profile check` returns a verdict for one profile (`apps/conwrt-cli/src/profile_json.rs`); 67 flash-method entries on 29 models carry `resources_required` and `envelope`, which no run-time code reads |
+| S3 | No `conwrt state` verb. `scripts/bench_tollgate.py` drives one bench and the `opkg` path; boot media is a set of per-species runbooks |
+| S4 | Unit state recorded in four or more places (ADR-0018, Context) |
+| S5 | The COVR-X1860 recovery path and its timings in `models/dlink-covr-x1860-a1.json` |
+
+## S0 — Direction (this step) · first
+
+ADR-0018 and this roadmap, from the owner's interview of 2026-12-25.
+
+Depends on: the interview.
+
+Done when: both files are on `master`, and the D7 interpretation is on record as an
+open question for the owner.
+
+## S1 — Safe base as the default, plus its post-flight
+
+Depends on: U2, the probe layer, in [ucode-roadmap.md](ucode-roadmap.md). The
+post-flight is a read-only check run on the device that reports the safe-base
+invariants as one JSON document, which is the shape U2 builds; this step is its
+first customer. The invariants and the host side can be written while U2 lands. The
+step cannot finish before it.
+
+- The invariants of ADR-0018 D3 become what every path that produces a configured
+  unit ends with: the image bake, the sysupgrade overlay, adoption and the provision
+  payload.
+- One management SSID replaces the two access points: isolated, as the `mgmt_wifi`
+  step's is, and encrypted with a derived key, as `fleet-identity`'s is.
+- The post-flight on the device, and the host side that runs it after every
+  transition and after every boot.
+
+Done when: on the VM and on one physical species on OpenWrt 25.x, a unit from each
+path reads `declared` for every invariant; a unit with one invariant deliberately
+broken reads `differs` and names it; and the image bake and the SSH path render the
+same configuration for the invariants.
+
+## S2 — State verdict and per-model transition table, read-only first
+
+Depends on: nothing in this roadmap. It can run beside S1.
+
+- One verdict — `declared`, `differs`, `refused` or `unknown` — for "is this unit in
+  state X", on both layers.
+- A transition table per model in `models/*.json`: each transition with its class
+  (R, C, B or X), its expected time, its preconditions and its recovery ladder.
+  `make validate-models` refuses a transition that lacks one of the four.
+- The mapping from the probe-time classifications (the table in ADR-0018, Context)
+  onto the six names of the firmware and boot layer.
+
+Nothing in S2 writes to a device.
+
+Done when: the verdict exists for both layers and has been read correctly from units
+known to be in each state it names, and every model's transition table validates.
+
+## S3 — The gated transition verb
+
+Depends on: S1, S2, `provision.v1` (`docs/PROVISION-V1.md`).
+
+- `conwrt state <unit> <state>`: plans, and executes when the gates pass.
+- The config layer first: converge onto a role delta and back to `safe-base` on the
+  COVR-X1860, behind the deadman.
+- Boot media behind the same verb: the existing per-species runbook, run only when
+  the D7 envelope is complete, each missing item named in the refusal.
+- A state bundle is the `provision.v1` envelope plus a profile.
+
+Done when: on the COVR-X1860, the verb takes a unit from `safe-base` to a role delta
+and back, and the post-flight reads `declared` after each leg; and a transition whose
+envelope is incomplete is refused, never planned around.
+
+## S4 — Registry unification
+
+Depends on: the owner's word, per lane that holds a copy.
+
+- The bench registry is the only place unit state is written.
+- Lifecycle is a closed list, refused by the registry's validator when a value is
+  outside it.
+- The labgrid seed file, any `lab.yaml` copies and PRTA's inventory are generated
+  from the registry.
+
+Done when: a unit's state is written once; every other copy is generated from it;
+and a hand edit to a generated copy fails a check.
+
+## S5 — First proof on the COVR-X1860
+
+Depends on: S1, S2, S3.
+
+The proof of ADR-0018 D8: any state to a TollGate DUT; several cold boots converged;
+a power-cut soak; one recovery drill.
+
+Done when: each of the four has run on the case-sealed unit and its evidence is
+banked.
+
+## Order and gates
+
+| Step | Depends on | Gate |
+|---|---|---|
+| S0 | the owner interview | ADR-0018 and this roadmap on `master` |
+| S1 | U2 of the ucode roadmap | post-flight reads `declared` on the VM and on one physical species, from every path; image bake and SSH path render the same configuration |
+| S2 | — | every transition table validates; the verdict has been read from a unit in each state it names |
+| S3 | S1, S2, `provision.v1` | converge and return on the COVR-X1860 behind the deadman; an incomplete envelope is refused. Unattended on hardware only when the owner has confirmed D7 and the envelope is mechanical |
+| S4 | the owner's word, per lane | one writable registry; every other copy generated; a hand edit to a copy fails a check |
+| S5 | S1–S3 | the four proofs of D8, each with banked evidence |
+
+Rollback at every step is the path that exists today: the per-species runbooks,
+`scripts/bench_adopt.py` and the bench's bake-per-scenario flash stay in the tree
+until the verb has passed its gate on hardware.
+
+## Not in this roadmap
+
+Trusted or measured boot, in any form; Nostr or Blossom pointers on routers; a second
+lease system; a new bundle format; anything but OpenWrt 25.x. Also out: test-defined
+state (a wallet, a mint pin, a portal session), which stays in PRTA, and code from
+branches that exist on one workstation, from which patterns are borrowed and nothing
+else.
+
+## Measures
+
+The direction of each: one vocabulary answers "what state is this unit in", one
+place is written, every role delta has a real test, and every transition is declared
+in data.
+
+| Measure | Today | Where it is read |
+|---|---|---|
+| State vocabularies | 11 enumerations | the table in ADR-0018, Context |
+| Places that record unit state | 4 or more | the bench registry and its copies; `data/inventory.jsonl` |
+| Presets with a real test | 28 of 51, by declared `test_status` | `scripts/use_cases/`; the README's generated status block |
+| Transitions declared in data, against prose | 67 flash-method entries with resources and envelope, 32 of them with a time, none with a class or a recovery ladder, and none read at run time. No table declares a config-layer transition | `models/*.json`; `tests/test_transition_annotations.py`; `docs/DEVICE-TRANSITIONS.md` §3 |
