@@ -1,0 +1,100 @@
+{
+  "_comment": "Pinned HOST ucode toolchain for `make ucode-gate` (scripts/ucode-toolchain.sh). The interpreter is the one OpenWrt 25.12 release images ship, built from the same commit; every pkg_* field is transcribed from the Makefile named in openwrt_makefile (PKG_SOURCE_URL, PKG_SOURCE_DATE, PKG_SOURCE_VERSION, PKG_MIRROR_HASH, PKG_ABI_VERSION, PKG_RELEASE), and `url` is where the script fetches that commit from - the pkg_source_url itself, or its GitHub mirror where the Makefile names $(PROJECT_GIT), which is https://git.openwrt.org. THE FLOOR IS THE RELEASE, NOT THE BRANCH: 25.12.6 ships ucode-2026.01.16~85922056-r2, measured on hardware 2026-12-25 and printed in the release's own openwrt-25.12.6-ipq40xx-generic.manifest. The openwrt-25.12 branch head (b885dd0fe1e974551fb1233ca5f3aa74d80b74d9, 2026-07-09) is NEWER than the release and is NOT the floor: it has a `throw` statement the release interpreter lacks. The three libraries stay at the openwrt-25.12 branch: uci and ubus carry the same commits in the release tag, libubox does not (the release ships 7dd12784e82eb1cfb61185da37dde7b9bd9ba6d, 2026-06-19) - only the interpreter is what a unit runs. A separate file from scripts/openwrt-toolchain.json on purpose: that manifest is the cross-lane SDK/rust pin and scripts/sdk_rust_version.py guards its shape. Why a pin at all: docs/adr/ADR-0017-ucode-on-device-layer.md, decision 4 and 5 - every conwrt .uc file must compile on the floor, so the gate runs this interpreter and never whatever `ucode` is on PATH. Modules built are the floor (fs, ubus, uci, uloop - netifd depends on them) plus struct and math; a .uc file that imports anything else fails the gate until the module is added here AND declared as a package dependency. Moving the floor is one commit here, from the newest 25.12 release's tag - see docs/version-pins-ssot.md.",
+  "floor": {
+    "release": "25.12.6",
+    "package_version": "2026.01.16~85922056-r2",
+    "evidence": [
+      "docs/ucode/BENCH-BASELINE-2026-12-25.md (measured on a unit)",
+      "https://downloads.openwrt.org/releases/25.12.6/targets/ipq40xx/generic/openwrt-25.12.6-ipq40xx-generic.manifest"
+    ]
+  },
+  "build_order": ["libubox", "uci", "ubus", "ucode"],
+  "components": {
+    "libubox": {
+      "what": "libubox (uloop, ulog, blobmsg) and libblobmsg-json, which ucode's ubus module links",
+      "url": "https://github.com/openwrt/libubox.git",
+      "openwrt_makefile": "package/libs/libubox/Makefile (branch openwrt-25.12)",
+      "pkg_source_url": "$(PROJECT_GIT)/project/libubox.git",
+      "pkg_source_date": "2026-11-02",
+      "pkg_source_version": "ff13b89e82e64cdd7853419504e51ec0c7e487e0",
+      "pkg_mirror_hash": "85cd7eb507b6f48922aab16c1dd6b5ce62493dbb1c7369536b73a350c94e1a15",
+      "pkg_abi_version": "20260213",
+      "pkg_release": "1",
+      "release_25_12_6": "7dd12784e82eb1cfb61185da37dde7b9bd9ba6d (2026-06-19): the release tag is older than this pin",
+      "depends": [],
+      "cmake": {
+        "ABIVERSION": "20260213",
+        "BUILD_EXAMPLES": "OFF",
+        "BUILD_LUA": "OFF"
+      }
+    },
+    "uci": {
+      "what": "libuci, which ucode's uci module links (the package is named uci; it builds libuci)",
+      "url": "https://github.com/openwrt/uci.git",
+      "openwrt_makefile": "package/system/uci/Makefile (branch openwrt-25.12; the same commit in tag v25.12.6)",
+      "pkg_source_url": "$(PROJECT_GIT)/project/uci.git",
+      "pkg_source_date": "2025-12-02",
+      "pkg_source_version": "66127cd76c5d0bd46d5a90302cc6110f53a4e2f8",
+      "pkg_mirror_hash": "ff23a9825aeac8da14a7142e985d598043c0287a463279f24863c580622bf18d",
+      "pkg_abi_version": "20250120",
+      "pkg_release": "1",
+      "depends": ["libubox"],
+      "cmake": {
+        "ABIVERSION": "20250120",
+        "BUILD_LUA": "OFF"
+      }
+    },
+    "ubus": {
+      "what": "libubus, which ucode's ubus module links",
+      "url": "https://github.com/openwrt/ubus.git",
+      "openwrt_makefile": "package/system/ubus/Makefile (branch openwrt-25.12; the same commit in tag v25.12.6)",
+      "pkg_source_url": "$(PROJECT_GIT)/project/ubus.git",
+      "pkg_source_date": "2026-06-28",
+      "pkg_source_version": "24864e7840b3a02a9ef76284a373f6b2f00b8a9b",
+      "pkg_mirror_hash": "33072c12e6d9a1fd59e3774f029575df61393b5a465486726609ff59314b8a84",
+      "pkg_abi_version": "20251202",
+      "pkg_release": "2",
+      "depends": ["libubox"],
+      "cmake": {
+        "ABIVERSION": "20251202",
+        "BUILD_EXAMPLES": "OFF",
+        "BUILD_LUA": "OFF"
+      }
+    },
+    "ucode": {
+      "what": "the interpreter (libucode, bin/ucode) and its modules: the one OpenWrt 25.12.6 release images ship",
+      "url": "https://github.com/jow-/ucode.git",
+      "openwrt_makefile": "package/utils/ucode/Makefile (tag v25.12.6)",
+      "pkg_source_url": "https://github.com/jow-/ucode.git",
+      "pkg_source_date": "2026-01-16",
+      "pkg_source_version": "85922056ef7abeace3cca3ab28bc1ac2d88e31b1",
+      "pkg_mirror_hash": "8c6f586f90e704827dc8736bf3726d15989a978c6a726a52d51e33f8019403b6",
+      "pkg_abi_version": "20230711",
+      "pkg_release": "2",
+      "branch_head_is_newer": "b885dd0fe1e974551fb1233ca5f3aa74d80b74d9 (2026-07-09): not the floor",
+      "cmake_notes": {
+        "CMAKE_C_FLAGS": "the 2026.01.16 tree predates GCC 16, which diagnoses four char *p = strrchr(...) sites as -Werror=discarded-qualifiers (lib.c, compiler.c; OpenWrt builds the release with GCC 14). That ONE warning stays visible but stops being fatal; every other -Werror in the project's own build still is."
+      },
+      "depends": ["libubox", "uci", "ubus"],
+      "cmake": {
+        "CMAKE_C_FLAGS": "-Wno-error=discarded-qualifiers",
+        "DEBUG_SUPPORT": "OFF",
+        "DIGEST_SUPPORT": "OFF",
+        "FS_SUPPORT": "ON",
+        "IO_SUPPORT": "OFF",
+        "LOG_SUPPORT": "OFF",
+        "MATH_SUPPORT": "ON",
+        "NL80211_SUPPORT": "OFF",
+        "RESOLV_SUPPORT": "OFF",
+        "RTNL_SUPPORT": "OFF",
+        "SOCKET_SUPPORT": "OFF",
+        "SOVERSION": "20230711",
+        "STRUCT_SUPPORT": "ON",
+        "UBUS_SUPPORT": "ON",
+        "UCI_SUPPORT": "ON",
+        "ULOOP_SUPPORT": "ON",
+        "ZLIB_SUPPORT": "OFF"
+      }
+    }
+  }
+}

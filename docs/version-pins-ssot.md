@@ -14,6 +14,7 @@ Anything else reading a version must derive from its layer, not re-pin.
 | **Policy floors** | "What is refused / warned at plan time?" | `conwrt/crates/conwrt-core/src/plan.rs` (`min_openwrt`, kernel 6.12.113 check, 24.x warning) | `conwrt plan` / `conwrt apply` |
 | **Latest stable release, per track** (2026-12-24, #1390) | "A model on the `24`, `24.10` or `25` *track* means which release — today?" | Upstream's `releases/` index on downloads.openwrt.org, read through ONE rule: `newest_release()` in `scripts/profile/target.py` (the newest stable `N.M.K` that carries the track's numbers; never an `-rc` or a SNAPSHOT). The repo's dated record of what the index said: `docs/wizard-bundle.json` — the `# OpenWrt <N.M.K> ·` header of every render — renewed by `python3 scripts/generate_site.py`; since #1433 (2026-12-24) it offers the `25` track only, so offline it stands in for that line alone (`docs/DEPRECATION-24.10.md`, "The wizard offers 25.x only") | `conwrt flow` and the wizard bake (live index; index unreadable: the committed bundle, with a note on stderr; a track no source names: refused — `UnresolvedTrack`, never rendered as itself); `conwrt asu preview` (live: ASU's own `latest.json`, because ASU builds only what it lists; offline, or `latest.json` without the track: the committed bundle) |
 | **The file a firmware URL names** (2026-12-25, #1413) | "Which image file does release *R* publish for this model — the file the wizard's URL and `conwrt flow`'s `# firmware:` line point at?" | The release's own `targets/<target>/profiles.json` on downloads.openwrt.org, read through ONE rule: `candidate_images()` in `scripts/profile/target.py` — the profile's image of the asked kind, squashfs first; on x86 also the `combined-efi`/`combined` image. The repo's dated record of what the listing said: the `# firmware:` line of every shell render in `docs/wizard-bundle.json`, renewed with it | `conwrt flow` and the wizard bake (live listing; listing unreadable: the bundle's record; a release the bundle does not record: the old rule's name, marked *unchecked*, and the bake refuses to publish it; a profile the release does not list: `none — downloads.openwrt.org publishes no … image for profile … on …`, published as such). Not yet `conwrt source-image`, which builds the name (#1446) |
+| **Host ucode toolchain pin** (2026-12-25, ADR-0017) | "Which interpreter compiles conwrt's `.uc` files in CI?" | `scripts/ucode-toolchain.json` — the interpreter OpenWrt 25.12 **release** images ship (`ucode-2026.01.16~85922056-r2` on 25.12.6), transcribed from the release tag's `package/utils/ucode/Makefile`, with the libraries its modules link | `make ucode-gate` (`scripts/ucode-toolchain.sh`), the `ucode` CI workflow, `tests/test_ucode_spike.py` through the environment the script prints |
 
 ## Enforcement
 
@@ -89,3 +90,12 @@ The latest-release layer is enforced by the unit tier, not by the checker:
   release — removed 2026-12-24 (#1390). A test asserts against the
   releases the committed bundle records (`profile.target.bundle_releases()`),
   never against a literal of its own.
+- The ucode floor moves to a newer **release, never to a branch**. The
+  `openwrt-25.12` branch head (`b885dd0f`, 2026-07-09) is newer than the
+  25.12.6 release and has a `throw` statement the release interpreter
+  lacks; ADR-0017 first named that branch commit as the floor and the
+  first hardware run corrected it
+  (`docs/ucode/BENCH-BASELINE-2026-12-25.md`). Moving it is one commit in
+  `scripts/ucode-toolchain.json` — date, commit and mirror hash from the
+  newest release tag's `package/utils/ucode/Makefile` — and the gate then
+  says which `.uc` file the new interpreter rejects.

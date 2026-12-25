@@ -2,7 +2,7 @@ SHELL := /bin/bash
 SCRIPTS_DIR := scripts
 SCHEMAS_DIR := schemas
 
-.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests phone-uplink-tests phone-uplink-check phone-uplink-status phone-uplink-probe phone-uplink-world sta-diagnose sta-tests rsim-status rsim-key rsim-check nr7101-hw-tests
+.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status ucode-gate init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests phone-uplink-tests phone-uplink-check phone-uplink-status phone-uplink-probe phone-uplink-world sta-diagnose sta-tests rsim-status rsim-key rsim-check nr7101-hw-tests
 
 # Modem section name for the rsim targets.
 MODEM ?= wwmodem_auto
@@ -74,6 +74,9 @@ gen-status: ## Regenerate the README's self-documenting test-status block
 
 check-pins: ## OpenWrt version-pin audit (SSOT layering: docs/version-pins-ssot.md)
 	python3 scripts/check_version_pins.py
+
+ucode-gate: ## Compile every tracked .uc with the PINNED 25.12 release interpreter (ADR-0017; builds ~/.cache/conwrt-ucode-toolchain on first use)
+	@$(SCRIPTS_DIR)/ucode-toolchain.sh gate
 
 validate-models: ## Validate all models/*.json against schemas/model.schema.json
 	@python3 scripts/validate_models.py
