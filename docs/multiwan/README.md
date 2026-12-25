@@ -16,6 +16,15 @@ user preference (active_policy)          ─┘        │
                                         netifd + nftables + Linux routing
 ```
 
+Companion pages: [`ROADMAP.md`](ROADMAP.md) (where this is going, the state
+of the art, and where TollGate fits), [`TRAVEL-ROUTER.md`](TRAVEL-ROUTER.md) (a
+travel router brought up by hand and measured), [`TESTED.md`](TESTED.md),
+[`RESEARCH.md`](RESEARCH.md), [`BONDING.md`](BONDING.md),
+[`SQM-AUTOTUNE.md`](SQM-AUTOTUNE.md),
+[`TOLLGATE-COMPATIBILITY.md`](TOLLGATE-COMPATIBILITY.md) and
+[`PHYSICAL-TEST-PLAN.md`](PHYSICAL-TEST-PLAN.md).
+
+
 ## Supported backends
 
 | `backend` value | Package | Upstream | Status |

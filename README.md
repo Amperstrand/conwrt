@@ -679,7 +679,7 @@ any specimen via env pins (`CONWRT_HW_TARGET/KEY/EXPECT_MAC`).
 | `doh` | DNS-over-HTTPS via https-dns-proxy for encrypted DNS | No |
 | `mwan3` | Multi-WAN failover or load balancing | No |
 | `net-roles` | Interface role assignment for constrained devices (NR7101 class): ordered sim/wifi/ethernet uplinks as failover metrics, tagged-VLAN uplink/mgmt doors, optional tollgate-mode engine (uplink-aware pricing + WPS-button override) | No |
-| `mt3000-ssid-gate` | MT3000 uplink failover (Ethernet/USB/WiFi) + conditional 5GHz SSID gate, with a WPA2 management SSID and `mt3000-ssid-gate status` ([docs](docs/MT3000-SSID-GATE.md)) | No |
+| `mt3000-ssid-gate` | **Deprecated** (2026-12-25): a second route writer, removal pending. Uplink failover is `conwrt multiwan`; see [docs/multiwan/TRAVEL-ROUTER.md](docs/multiwan/TRAVEL-ROUTER.md) and [docs/MT3000-SSID-GATE.md](docs/MT3000-SSID-GATE.md) | No |
 | `travelmate` | Auto-connect to captive portal WiFi | No |
 | `tollgate` | Bitcoin/Lightning payment gateway (ipk from GitHub CI) | Yes (ipk deploy) |
 | `wireguard-client` | VPN tunnel (auto-generates keys per device) | Auto (registration) |

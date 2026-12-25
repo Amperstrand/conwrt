@@ -22,6 +22,7 @@ row below names the example it was exercised with. Companion evidence:
 | `dual-uplink.toml` (physical, sqm) | sqm-scripts CAKE on cellular | same rig | load RTT avg 203.5→55.6 ms (p95 436.7→70.2) via `sqm-autotune`; raw capacity 30/80–158 Mbps | `results/mt3000-sqm-autotune.json`, `mt3000-cellular-fullspeed.json`, SQM-AUTOTUNE.md |
 | `triple-uplink.toml` (as-rendered) | mwan3 + dl12345 | QEMU (3rd uplink = spare NIC, netifd `ifup` mid-run) | dynamic uplink discovery without reboot: wanc created at runtime, tracked, carried third-tier failover when wan+wanb down | scenario `dynamic_uplink` in both backend result files |
 | `triple-uplink.toml` (as-rendered) | mwan4 | QEMU | renderer covered (unit + render determinism); runtime blocked by mwan4 defects above | render tests `tests/test_multiwan.py` |
+| travel-router policy (`TRAVEL-ROUTER.md`) | mwan3 2.12.0 | GL-MT3000 + WiFi STA uplink (5 GHz) + USB-tether cellular, Ethernet absent | at rest the WiFi uplink carries 100% and a LAN client gets 298/164 Mbit/s through the box; WiFi uplink removed: policy moves to the USB tether at +32 s (the client leaves by a different public address); restored: back to WiFi at +75 s | `TRAVEL-ROUTER.md`, 2026-12-25 |
 
 ## Scenario C — quota exhaustion → policy switch (unit-tested)
 
