@@ -153,13 +153,18 @@ class TestResolveAsuVersion:
         """latest.json unreachable: the track resolves to what the committed
         wizard bundle was baked with — the project's record of the latest
         stable releases, never a table of its own (it went stale with
-        25.12.7 and nothing said so)."""
+        25.12.7 and nothing said so). The bundle records the 25.x line only
+        (#1433): a 24.x track is left as asked, as a track no source names
+        is."""
         self._set_latest(monkeypatch, [])
         recorded = target.bundle_releases()
-        assert fm.resolve_asu_version("25") == target.newest_release(recorded, "25")
-        assert fm.resolve_asu_version("24") == target.newest_release(recorded, "24")
-        assert fm.resolve_asu_version("24.10") == target.newest_release(recorded, "24.10")
-        assert target.newest_release(recorded, "25"), "the bundle records no 25.x release"
+        latest_25 = target.newest_release(recorded, "25")
+        assert latest_25, "the bundle records no 25.x release"
+        assert fm.resolve_asu_version("25") == latest_25
+        assert fm.resolve_asu_version("25.12") == latest_25
+        assert target.newest_release(recorded, "24.10") == ""
+        assert fm.resolve_asu_version("24") == "24"
+        assert fm.resolve_asu_version("24.10") == "24.10"
 
     def test_unknown_track_no_fallback_passthrough(self, monkeypatch):
         self._set_latest(monkeypatch, ["25.12.5"])

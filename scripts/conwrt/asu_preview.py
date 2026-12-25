@@ -334,7 +334,11 @@ def render(p: dict[str, Any]) -> str:
     note = {
         "pinned-fallback": f'  <- branch "{p["requested_version"]}", the release docs/wizard-bundle.json recorded; the live path asks ASU latest.json and may get a newer patch',
         "asu-latest": f'  <- branch "{p["requested_version"]}", ASU latest.json',
-        "unresolved": f'  !! a branch track ASU REJECTS ("{p["requested_version"]}"): the wizard bundle records no release of it, and neither would ASU',
+        # Offline the preview cannot know whether ASU lists a track the wizard
+        # bundle does not record: the bundle records the offered line only.
+        "unresolved": f'  !! a branch track left as asked ("{p["requested_version"]}"): the wizard bundle records '
+                      "no release of it, and ASU was not consulted (offline) — it may know the line. "
+                      "Pass a full release: --version N.M.K",
         "alias": "  <- the SNAPSHOT alias",
         "explicit": "",
     }[p["version_source"]]

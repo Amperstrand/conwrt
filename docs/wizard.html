@@ -88,6 +88,7 @@
 
 <div class="meta" id="target-meta"></div>
 <div class="permalink" id="permalink"></div>
+<div id="qualify-note" class="warn" style="display:none"></div>
 
 <div class="tabs">
   <div class="tab active" data-tab="shell">Shell script</div>
@@ -150,6 +151,21 @@ function versionForModel(m) {
   return (want && [...vsel.options].some(o => o.value === want)) ? want : BUNDLE.versions[0];
 }
 // </version-option>
+
+// <qualification-note>
+// What the page says when the recipe it shows is not the model's own line.
+// The wizard offers the project's line only (docs/wizard-bundle.json,
+// `versions`); a model qualified on another line — or on a snapshot — has
+// `version_option` "" (nothing offered renders its own track), and the page
+// shows it on the offered track anyway. That must be said next to the recipe:
+// nobody has run it on the model.
+function qualificationNote(m, version) {
+  if (!m || m.version_option === version) return "";
+  const own = m.version === "snapshot" ? "a snapshot" : m.version ? "OpenWrt " + m.version : "no OpenWrt version at all";
+  return "This model is qualified on " + own + ", which this wizard does not offer. " +
+    "The recipe below is rendered for OpenWrt " + version + " and has not been run on this model.";
+}
+// </qualification-note>
 
 function renderAddons() {
   const box = document.getElementById("addons");
@@ -246,10 +262,18 @@ function isPasswordAddon(name) {
 
 function renderOutput() {
   const out = document.getElementById("output");
-  if (!state.model) { out.innerHTML = '<span class="empty">Search and select a router…</span>'; return; }
+  if (!state.model) {
+    out.innerHTML = '<span class="empty">Search and select a router…</span>';
+    document.getElementById("qualify-note").style.display = "none";
+    return;
+  }
   const flow = currentFlowObj();
   const entry = ((BUNDLE.rendered[state.model] || {})[state.flow] || {})[state.version];
-  if (!entry) { out.innerHTML = '<span class="empty">No rendered output for this combination.</span>'; return; }
+  if (!entry) {
+    out.innerHTML = '<span class="empty">No rendered output for this combination.</span>';
+    document.getElementById("qualify-note").style.display = "none";
+    return;
+  }
   const vals = Object.assign({}, paramValues(), { model_id: state.model });
   const missing = flow ? Object.entries(flow.params).filter(([n, p]) => p.required && !vals[n]).map(x=>x[0]) : [];
   let text = substitute(state.output === "shell" ? entry.shell : entry.markdown, vals);
@@ -260,6 +284,9 @@ function renderOutput() {
   }
   out.textContent = text;
   const m = BUNDLE.models.find(x => x.id === state.model);
+  const note = document.getElementById("qualify-note");
+  note.textContent = qualificationNote(m, state.version);
+  note.style.display = note.textContent ? "block" : "none";
   const fm = text.match(/OpenWrt[^\n]*·[^\n]*·[^\n]*/);
   let meta = m ? `Target: <code>${m.id}</code>${fm ? " · " + fm[0] : ""}` : "";
   if (missing.length) meta += ` — <span style="color:#c0392b">missing required: ${missing.join(", ")}</span>`;

@@ -12,7 +12,7 @@ Anything else reading a version must derive from its layer, not re-pin.
 | **Specimen reality** | "What is ACTUALLY flashed on THIS physical unit right now?" | `conwrt-bench/registry/inventory.jsonl` (+ `registry/devices/*.yaml`) | bench sessions, labgrid places, hardware lanes |
 | **Harness test image** | "What image does the QEMU/VM oracle boot?" | conwrt: `tests/integration/_pins.py` · prta: `configs/test-matrix.yaml` (one definition per repo — enforced, not duplicated) | integration suites, ring-2 apply tests |
 | **Policy floors** | "What is refused / warned at plan time?" | `conwrt/crates/conwrt-core/src/plan.rs` (`min_openwrt`, kernel 6.12.113 check, 24.x warning) | `conwrt plan` / `conwrt apply` |
-| **Latest stable release, per track** (2026-12-24, #1390) | "A model on the `24`, `24.10` or `25` *track* means which release — today?" | Upstream's `releases/` index on downloads.openwrt.org, read through ONE rule: `newest_release()` in `scripts/profile/target.py` (the newest stable `N.M.K` that carries the track's numbers; never an `-rc` or a SNAPSHOT). The repo's dated record of what the index said: `docs/wizard-bundle.json` — the `# OpenWrt <N.M.K> ·` header of every render — renewed by `python3 scripts/generate_site.py` | `conwrt flow` and the wizard bake (live index; index unreadable: the committed bundle, with a note on stderr; a track no source names: refused — `UnresolvedTrack`, never rendered as itself); `conwrt asu preview` (live: ASU's own `latest.json`, because ASU builds only what it lists; offline, or `latest.json` without the track: the committed bundle) |
+| **Latest stable release, per track** (2026-12-24, #1390) | "A model on the `24`, `24.10` or `25` *track* means which release — today?" | Upstream's `releases/` index on downloads.openwrt.org, read through ONE rule: `newest_release()` in `scripts/profile/target.py` (the newest stable `N.M.K` that carries the track's numbers; never an `-rc` or a SNAPSHOT). The repo's dated record of what the index said: `docs/wizard-bundle.json` — the `# OpenWrt <N.M.K> ·` header of every render — renewed by `python3 scripts/generate_site.py`; since #1433 (2026-12-24) it offers the `25` track only, so offline it stands in for that line alone (`docs/DEPRECATION-24.10.md`, "The wizard offers 25.x only") | `conwrt flow` and the wizard bake (live index; index unreadable: the committed bundle, with a note on stderr; a track no source names: refused — `UnresolvedTrack`, never rendered as itself); `conwrt asu preview` (live: ASU's own `latest.json`, because ASU builds only what it lists; offline, or `latest.json` without the track: the committed bundle) |
 
 ## Enforcement
 
@@ -22,7 +22,7 @@ Anything else reading a version must derive from its layer, not re-pin.
    `_pins.py` in the integration suite (the flash-lifecycle duplicate
    that motivated this doc is gone).
 2. **Model parse check** — every `models/*.json` version parses; the
-   24.x species (16 today) are listed as carrying the deprecation
+   24.x species (14 today, by `openwrt.version`) are listed as carrying the deprecation
    warning (#607 stages their migration), together with how many
    species pin `openwrt.release` instead of inheriting the default.
 3. **Cross-repo visibility** (informational, skips if not checked out):
