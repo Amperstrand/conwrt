@@ -22,6 +22,15 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from config import ConwrtConfig  # noqa: E402
+from conwrt import commands_configure  # noqa: E402
+
+# Every test in this file dials nothing: one that lets a dial reach the
+# tier's ssh stub fails at teardown (#1394).
+pytestmark = pytest.mark.usefixtures("no_dial_leaves")
+
+# The root-password audit itself, read before any test's fixture stands in
+# for it: the one test that is about its probe takes it back.
+_REAL_AUDIT = commands_configure._ensure_root_password
 
 
 # ---------------------------------------------------------------------------
@@ -81,6 +90,19 @@ def _make_cfg(**overrides):
     for k, v in overrides.items():
         setattr(cfg, k, v)
     return cfg
+
+
+@pytest.fixture(autouse=True)
+def _root_password_audit_passed(monkeypatch):
+    """Every `conwrt configure` test gets past the root-password audit.
+
+    The audit dials the unit. Unmocked, the dial reached the tier's ssh stub
+    and failed five times over — and `cmd_configure` answers 1 ("password
+    hardening incomplete") right after the step sixteen of these tests were
+    looking at (#1394): green, on the path where configure reports failure.
+    It passes here unless a test patches it to say otherwise.
+    """
+    monkeypatch.setattr(commands_configure, "_ensure_root_password", lambda *args, **kwargs: True)
 
 
 # ---------------------------------------------------------------------------
@@ -169,7 +191,8 @@ class TestCmdConfigureDryRun:
         def answer(ip, cmd, key=None, **kwargs):
             return _mock_result(0, stdout="len=63\n" if "shadow" in cmd else "192.168.5.1/24\n")
 
-        with patch("conwrt.commands_configure.run_ssh", side_effect=answer) as mock_ssh:
+        with patch("conwrt.commands_configure.run_ssh", side_effect=answer) as mock_ssh, \
+                patch("conwrt.commands_configure._ensure_root_password", _REAL_AUDIT):
             result = cmd_configure(_make_configure_args())
 
         assert result == 0
@@ -252,7 +275,7 @@ class TestCmdConfigureRealRun:
         mock_iface.return_value = "en0"
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args())
+        assert cmd_configure(_make_configure_args()) == 0
 
         mock_install.assert_not_called()
 
@@ -273,7 +296,7 @@ class TestCmdConfigureRealRun:
         mock_iface.return_value = "en0"
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args())
+        assert cmd_configure(_make_configure_args()) == 0
 
         mock_install.assert_called_once()
 
@@ -294,7 +317,7 @@ class TestCmdConfigureRealRun:
         mock_iface.return_value = "en0"
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args())
+        assert cmd_configure(_make_configure_args()) == 0
 
         mock_install.assert_called_once()
 
@@ -365,7 +388,7 @@ class TestCmdConfigureVerify:
         mock_iface.return_value = "en0"
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args())  # verify=False default
+        assert cmd_configure(_make_configure_args()) == 0  # verify=False default
 
         mock_verify.assert_not_called()
 
@@ -437,7 +460,7 @@ class TestCmdConfigureEffectiveOptions:
         mock_iface.return_value = "en0"
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args(hostname="cli-host"))
+        assert cmd_configure(_make_configure_args(hostname="cli-host")) == 0
 
         assert mock_apply.call_args.kwargs["hostname"] == "cli-host"
 
@@ -458,7 +481,7 @@ class TestCmdConfigureEffectiveOptions:
         mock_iface.return_value = "en0"
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args())
+        assert cmd_configure(_make_configure_args()) == 0
 
         assert mock_apply.call_args.kwargs["hostname"] == "cfg-host"
 
@@ -480,7 +503,7 @@ class TestCmdConfigureEffectiveOptions:
         mock_iface.return_value = "en0"
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args(wifi_disable=True))
+        assert cmd_configure(_make_configure_args(wifi_disable=True)) == 0
 
         assert mock_apply.call_args.kwargs["wifi_disable"] is True
 
@@ -501,7 +524,7 @@ class TestCmdConfigureEffectiveOptions:
         mock_iface.return_value = "en0"
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args(lan_ip_mode="static"))
+        assert cmd_configure(_make_configure_args(lan_ip_mode="static")) == 0
 
         assert mock_apply.call_args.kwargs["lan_ip_mode"] == "static"
 
@@ -522,7 +545,7 @@ class TestCmdConfigureEffectiveOptions:
         mock_iface.return_value = "en0"
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args(hostname_pattern="model_mac"))
+        assert cmd_configure(_make_configure_args(hostname_pattern="model_mac")) == 0
 
         assert mock_apply.call_args.kwargs["hostname_pattern"] == "model_mac"
 
@@ -543,9 +566,9 @@ class TestCmdConfigureEffectiveOptions:
         mock_iface.return_value = "en0"
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args(
+        assert cmd_configure(_make_configure_args(
             transport="ubus", ubus_user="admin", ubus_password="secret",
-        ))
+        )) == 0
 
         kw = mock_apply.call_args.kwargs
         assert kw["transport"] == "ubus"
@@ -569,7 +592,7 @@ class TestCmdConfigureEffectiveOptions:
         mock_iface.return_value = "en0"
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args())  # default transport="ssh"
+        assert cmd_configure(_make_configure_args()) == 0  # default transport="ssh"
 
         assert mock_apply.call_args.kwargs["transport"] == "ssh"
 
@@ -592,7 +615,7 @@ class TestCmdConfigureInterfaceDetect:
         mock_iface.return_value = "auto-en1"
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args(interface="my-eth0"))
+        assert cmd_configure(_make_configure_args(interface="my-eth0")) == 0
 
         # auto_detect_interface should not affect; args.interface wins
         assert mock_apply.call_args.kwargs["interface"] == "my-eth0"
@@ -614,7 +637,7 @@ class TestCmdConfigureInterfaceDetect:
         mock_iface.return_value = "auto-en1"
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args())
+        assert cmd_configure(_make_configure_args()) == 0
 
         assert mock_apply.call_args.kwargs["interface"] == "auto-en1"
 
@@ -635,7 +658,7 @@ class TestCmdConfigureInterfaceDetect:
         mock_iface.return_value = None
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args())
+        assert cmd_configure(_make_configure_args()) == 0
 
         assert mock_apply.call_args.kwargs["interface"] == ""
 
@@ -658,7 +681,7 @@ class TestCmdConfigureModelId:
         mock_iface.return_value = "en0"
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args(model_id="my-model"))
+        assert cmd_configure(_make_configure_args(model_id="my-model")) == 0
 
         assert mock_apply.call_args.kwargs["model_id"] == "my-model"
 
@@ -679,7 +702,7 @@ class TestCmdConfigureModelId:
         mock_iface.return_value = "en0"
         mock_apply.return_value = "192.168.1.1"
 
-        cmd_configure(_make_configure_args(model_id=None))
+        assert cmd_configure(_make_configure_args(model_id=None)) == 0
 
         assert mock_apply.call_args.kwargs["model_id"] == ""
 

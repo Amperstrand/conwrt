@@ -37,18 +37,24 @@ def test_the_subcommand_execs_the_module_and_passes_arguments_through():
     assert "nr7101-esim-gates.sh preflight" in proc.stdout
 
 
-def test_the_verdict_exit_status_is_propagated():
+def test_the_verdict_exit_status_is_propagated(stubbed_dials):
     """A unit that cannot be reached is BLOCKED, and the subcommand says so.
 
-    The ssh egress stub (tests/conftest.py) makes every dial fail instantly,
-    so the gather returns unknown facts and the verdict fails closed — the
-    exact propagation the provisioner's gate-before-spend depends on.
+    This test means its dials to fail: the subcommand is run as a process, so
+    they cannot be mocked, and the ssh egress stub (tests/conftest.py) is
+    what fails them — instantly, and counted. The gather returns unknown
+    facts and the verdict fails closed: the exact propagation the
+    provisioner's gate-before-spend depends on (#1394).
     """
     proc = _run(["sh", str(GATES), "preflight", "--host", "unit.invalid"])
 
     assert proc.returncode == 1
     assert "VERDICT: BLOCKED" in proc.stdout
     assert "do not spend an activation code" in proc.stdout
+    dials = stubbed_dials()
+    if dials is not None:      # the real-network tier has no stub to ask
+        assert dials, "the verdict did not come from a dial that failed"
+        assert all("root@unit.invalid" in dial for dial in dials), dials
 
 
 def test_streamed_to_a_unit_it_refuses_instead_of_hanging():

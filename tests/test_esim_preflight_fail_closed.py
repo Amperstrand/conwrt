@@ -23,6 +23,10 @@ SPEC = importlib.util.spec_from_file_location(
 preflight = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(preflight)
 
+# Every test in this file dials nothing: one that lets a dial reach the
+# tier's ssh stub fails at teardown (#1394).
+pytestmark = pytest.mark.usefixtures("no_dial_leaves")
+
 READY = '{"card_application_state":"ready"}'
 HELP = "--uim-power-off --uim-power-on"
 BOOT_ID = "6f1c9a2e-1111-2222-3333-444455556666"
@@ -249,6 +253,9 @@ def test_a_declared_relay_makes_the_dp_probe_run(tmp_path, monkeypatch):
     relay.write_text("#!/usr/bin/env python3\n")
     probed = []
     monkeypatch.setattr(preflight, "probe_dp", lambda host: probed.append(host) or True)
+    # The unit answers none of the gather's probes (it is stated here, not
+    # left to the tier's ssh stub, #1394): the relay facts do not depend on them.
+    monkeypatch.setattr(preflight, "ssh", lambda host, script: (255, ""))
 
     facts = preflight.gather(
         "target.invalid", "/opt/lpac", str(tmp_path / "absent.json"),
@@ -258,8 +265,8 @@ def test_a_declared_relay_makes_the_dp_probe_run(tmp_path, monkeypatch):
     assert facts["relay_declared"] is True
     assert facts["dp_reachable"] is True
     assert probed, "a declared relay must actually probe the DP"
-    # ssh is unpatched here: the gather's device probes go nowhere (the egress
-    # stub), but the relay fact does not depend on them.
+    assert (facts["driver_preload_rc"], facts["binary_runs"], facts["missing_sonames"]) == (None, None, None), \
+        "no probe answered, so nothing is known of the bundle"
 
 
 def test_collect_cold_reset_runs_the_collector_first(monkeypatch, tmp_path):

@@ -15,6 +15,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from conwrt import device_credentials as dc  # noqa: E402
 
+# Every test in this file dials nothing: one that lets a dial reach the
+# tier's ssh stub fails at teardown (#1394).
+pytestmark = pytest.mark.usefixtures("no_dial_leaves")
+
 
 def test_generate_charset_and_length():
     pw = dc.generate()
@@ -320,7 +324,13 @@ UNIT_HAS_HOST_KEY = _Resp(HOST_KEY + " host@bench\n" + OTHER_KEY + " someone@els
 
 
 def _this_host_offers(monkeypatch, *keys: str) -> None:
+    """This host offers exactly *keys* to the unit — of any type — and nothing
+    read from this machine's own ssh configuration. Both names are set: the
+    audit asks `offered_public_keys` for a way back in, and `_offered_keys`
+    for a key that is merely there (#1394: the second was left real, and its
+    `ssh -G` reached the tier's ssh stub in seven tests)."""
     monkeypatch.setattr(dc, "offered_public_keys", lambda ip, key: set(keys))
+    monkeypatch.setattr(dc, "_offered_keys", lambda ip, key: set(keys))
 
 
 MAC = _Resp("aa:bb:cc:00:11:22\n")
@@ -754,12 +764,12 @@ def test_the_key_is_read_from_the_unit_not_from_the_path_given(monkeypatch, tmp_
 
         return runner
 
-    monkeypatch.setattr(dc, "offered_public_keys", lambda ip, key: set())
+    _this_host_offers(monkeypatch)                  # nothing of this host's is a way back in
     result = dc.ensure_root_password("1.2.3.4", ssh_key="/k", runner=unit(),
                                      log_fn=lambda *_: None)
     assert not result.ok and result.left_blank and not credfile.exists()
 
-    monkeypatch.setattr(dc, "offered_public_keys", lambda ip, key: {HOST_KEY})
+    _this_host_offers(monkeypatch, HOST_KEY)
     result = dc.ensure_root_password("1.2.3.4", ssh_key="/k", runner=unit(),
                                      log_fn=lambda *_: None)
     assert result.ok and result.changed

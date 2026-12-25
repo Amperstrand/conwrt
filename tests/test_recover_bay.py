@@ -13,6 +13,10 @@ import pytest
 
 from flash import recover_bay
 
+# Every test in this file dials nothing: one that lets a dial reach the
+# tier's ssh stub fails at teardown (#1394).
+pytestmark = pytest.mark.usefixtures("no_dial_leaves")
+
 REACHABLE = "192.168.0.1 dev eth0.1006 lladdr 3e:85:be:87:55:42 REACHABLE"
 CLOSED_STREAM = lambda: iter(())  # noqa: E731
 
@@ -21,10 +25,9 @@ def _lines(*lines: str):
     return types.SimpleNamespace(stdout=iter(lines))
 
 
-def _poller(**kw) -> recover_bay.TrunkCarrierPoller:
+def _poller(port: str = "lan6", **kw) -> recover_bay.TrunkCarrierPoller:
     kw.setdefault("carrier_lines", CLOSED_STREAM)
-    poller = recover_bay.TrunkCarrierPoller("eth0.1006", "192.168.0.1", "root@switch", "lan6", **kw)
-    return poller
+    return recover_bay.TrunkCarrierPoller("eth0.1006", "192.168.0.1", "root@switch", port, **kw)
 
 
 def test_parse_poll_reads_carrier_and_neigh():
@@ -422,7 +425,10 @@ def test_local_poll_loop_reports_a_missing_interface_as_unknown():
 
 
 def test_switch_port_stream_reports_a_missing_port_as_unknown():
-    poller = recover_bay.TrunkCarrierPoller("eth0.1006", "192.168.0.1", "root@switch", "doesnotexist0", interval=0.1)
+    """The switch-side script, run here. The poller is built only for its
+    script: its stream is closed, so no dial is made for a test that reads
+    none (#1394)."""
+    poller = _poller("doesnotexist0", interval=0.1)
     try:
         assert _one_line_of(poller._remote_cmd()) == "?"
     finally:

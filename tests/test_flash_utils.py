@@ -8,6 +8,12 @@ import tempfile
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+# Every test in this file dials nothing: one that lets a dial reach the
+# tier's ssh stub fails at teardown (#1394).
+pytestmark = pytest.mark.usefixtures("no_dial_leaves")
+
 
 
 def _mock_result(returncode: int = 0, stdout: str = "", stderr: str = "") -> MagicMock:
@@ -82,16 +88,21 @@ class TestScpUpload:
 
     @patch("conwrt.flash_utils.os.path.getsize", return_value=1024)
     @patch("conwrt.flash_utils.scp_cmd", return_value=["scp", "src", "dst"])
-    def test_the_upload_hands_scp_cmd_plain_paths(self, mock_scp_cmd, mock_getsize):
+    @patch("conwrt.flash_utils.subprocess.run")
+    def test_the_upload_hands_scp_cmd_plain_paths(self, mock_run, mock_scp_cmd, mock_getsize):
         """The starter writes no operand: scp_cmd names the unit (conwrt#1086).
 
         The argv that reaches subprocess.run is pinned end to end in
-        tests/test_scp_site_argv.py.
+        tests/test_scp_site_argv.py; here nothing is uploaded — the test is
+        about the arguments, so scp does not run (#1394).
         """
+        mock_run.return_value = _mock_result(0)
         from conwrt.flash_utils import _scp_upload
         _scp_upload("1.2.3.4", "/some/deep/path/myimage.bin")
         assert mock_scp_cmd.call_args.args == (
             "1.2.3.4", "/some/deep/path/myimage.bin", "/tmp/myimage.bin")
+        mock_run.assert_called_once_with(["scp", "src", "dst"], capture_output=True, text=True,
+                                         timeout=120, check=False)
 
 
 class TestFlashViaSysupgrade:

@@ -2,6 +2,12 @@
 import sys
 import unittest
 from unittest import mock
+
+import pytest
+
+# Every test in this file dials nothing: one that lets a dial reach the
+# tier's ssh stub fails at teardown (#1394).
+pytestmark = pytest.mark.usefixtures("no_dial_leaves")
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -248,6 +254,12 @@ class TestArmTransitionOrder(unittest.TestCase):
         def fake_healthy(router, tftp_root=None):
             return next(health)
 
+        def fake_ssh(router, cmd):
+            # the rollback reads the daemon's log for the operator; it is
+            # this test's answer, never a dial (#1394)
+            events.append(("log", "logread" in cmd))
+            return 0, "", ""
+
         args = SimpleNamespace(
             router="192.168.1.1", tree="/tmp/tree", mac=["E4:5F:01:12:34:56"],
             tftp_root="/tmp/tftp", bootfile="config.txt", ip=None)
@@ -260,9 +272,10 @@ class TestArmTransitionOrder(unittest.TestCase):
             mock.patch.object(pi_netboot, "upload_tree", fake_upload),
             mock.patch.object(pi_netboot, "restart_dnsmasq", fake_restart),
             mock.patch.object(pi_netboot, "dnsmasq_healthy", fake_healthy),
+            mock.patch.object(pi_netboot, "_ssh", fake_ssh),
         ]
         with patches[0], patches[1], patches[2], patches[3], \
-                patches[4], patches[5]:
+                patches[4], patches[5], patches[6]:
             rc = pi_netboot.cmd_arm(args)
         return rc, events
 
@@ -291,6 +304,8 @@ class TestArmTransitionOrder(unittest.TestCase):
         self.assertEqual(writes[-1], ("write", False),
                          "rollback must be the DISARMED base — old allowlist "
                          "+ new tree is the #267 hazard")
+        self.assertIn(("log", True), events,
+                      "the rollback shows the operator the daemon's log")
 
     def test_unhealthy_disarm_step_restores_and_never_touches_tree(self):
         rc, events = self._run_arm(self.ARMED_A, [False, True])

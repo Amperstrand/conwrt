@@ -75,8 +75,10 @@ def scp_user_at(target: str, user: str = "root") -> str:
     Accepts: a bare v4 address, a bare v6 (with or without %zone),
     an already-prefixed user@host, or a user@[bracketed-v6].
     v6 colons must be bracketed for scp (they read as the host:path
-    separator otherwise); ssh wants the same bracketed form, so this
-    is safe to feed either binary.
+    separator otherwise). ssh is the other way round: it takes the address
+    bare and does not parse brackets (OpenSSH 9.6: ``ssh root@[::1]`` is
+    "Could not resolve hostname [::1]"), so an ssh target must NOT come
+    through here.
     """
     if "@" in target:
         user, target = target.split("@", 1)
