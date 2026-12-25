@@ -23,7 +23,23 @@ row below names the example it was exercised with. Companion evidence:
 | `triple-uplink.toml` (as-rendered) | mwan3 + dl12345 | QEMU (3rd uplink = spare NIC, netifd `ifup` mid-run) | dynamic uplink discovery without reboot: wanc created at runtime, tracked, carried third-tier failover when wan+wanb down | scenario `dynamic_uplink` in both backend result files |
 | `triple-uplink.toml` (as-rendered) | mwan4 | QEMU | renderer covered (unit + render determinism); runtime blocked by mwan4 defects above | render tests `tests/test_multiwan.py` |
 
-## Unit-test coverage (`tests/test_multiwan.py`, 31 tests)
+## Scenario C — quota exhaustion → policy switch (unit-tested)
+
+`conwrt multiwan policy-auto` reads an uplink state JSON (produced by
+`conwrt uplink status --json` or written manually) and picks the best
+multi-WAN policy whose member uplinks are all eligible:
+
+* both eligible → active policy (failover) unchanged
+* wanb quota-exhausted (held) → switches to `wan_only`
+* wan ineligible (fiber down) → switches to `wanb_only`
+* all ineligible → keeps `failover` as safe default (no crash)
+
+Unit-tested (`tests/test_multiwan.py::test_policy_auto_selection`);
+live QEMU verification pending (needs the harness to produce a matching
+uplink-state file, which is straightforward once the accounting collector
+is deployed to a bench router).
+
+## Unit-test coverage (`tests/test_multiwan.py`, 33 tests)
 
 Model validation (names, limits, families, masks, collision gate),
 deterministic/idempotent rendering for all three backends, runtime policy

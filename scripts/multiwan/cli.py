@@ -130,6 +130,9 @@ def add_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParse
     from .bond import add_parser as add_bond_parser
     add_bond_parser(sub)
 
+    from .policy_auto import add_parser as add_policy_auto_parser
+    add_policy_auto_parser(sub)
+
     from .bench import add_parser as add_bench_parser
     add_bench_parser(sub)
     return parser
