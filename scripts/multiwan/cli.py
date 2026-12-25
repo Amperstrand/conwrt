@@ -127,6 +127,9 @@ def add_parser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParse
     from .sqm import add_parser as add_sqm_parser
     add_sqm_parser(sub)
 
+    from .bond import add_parser as add_bond_parser
+    add_bond_parser(sub)
+
     from .bench import add_parser as add_bench_parser
     add_bench_parser(sub)
     return parser

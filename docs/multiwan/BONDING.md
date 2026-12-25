@@ -64,6 +64,36 @@ The deterministic pattern is per-inner-source `ip rule` tables + source
 binding, which is also easier to reason about and mirrors the mwan3
 mental model. Keep ECMP only as the unbound-flow fallback.
 
+## CLI: `conwrt multiwan bond`
+
+The recipe below is productised as a subcommand:
+
+```sh
+# setup (generates keys on the router if not supplied):
+conwrt multiwan bond setup \
+  --ip <router-ip> --srv-ip <endpoint-ip> --srv-pub <endpoint-wg-pubkey>
+
+# status (JSON: tunnel state, handshake ages, rx/tx bytes, mwan3 rule presence):
+conwrt multiwan bond status --ip <router-ip>
+
+# concurrent iperf3 measure (down + up, per-tunnel breakdown):
+conwrt multiwan bond measure --ip <router-ip> --seconds 5 --parallel 4
+
+# teardown (restores ADR-0016 production state):
+conwrt multiwan bond teardown --ip <router-ip>
+```
+
+`setup` generates WireGuard key pairs on the router if `--wg0-key`/`--wg1-key`
+are not supplied; it also writes the mwan3 pin rules, sets
+`last_resort=default` on the pin policies, and adds `flush_conntrack=ifdown`
+— the two S4 requirements documented below. Every value is read back after
+the UCI commit.
+
+`measure` runs two concurrent iperf3 sessions (one per tunnel, bound to the
+tunnel's inner source IP) and reports per-tunnel + aggregate Mbit/s. The
+remote host needs iperf3 servers on both ports (default 5301/5302) — use
+conwrt-bench `tools/multiwan/physical/wgbond-server.sh` to set them up.
+
 ## Operational recipe (router side)
 
 ```sh

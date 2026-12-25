@@ -393,3 +393,21 @@ def test_sqm_rates_and_parsing():
     st = _stats([45.6, 136.5, 64.5], timeouts=1)
     assert st["samples"] == 3 and st["timeouts"] == 1 and st["max_ms"] == 136.5
     assert _stats([]) == {"samples": 0, "timeouts": 0}
+
+
+def test_bond_subcommand_registered():
+    """bond setup/teardown/status/measure parse correctly."""
+    from multiwan.bond import add_parser
+    import argparse
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers()
+    add_parser(sub)
+    args = parser.parse_args(
+        ["bond", "setup", "--ip", "r", "--srv-ip", "1.2.3.4",
+         "--srv-pub", "k", "--inner0", "10.99.100.2/30"])
+    assert args.bond_command == "setup"
+    assert args.srv_ip == "1.2.3.4"
+    assert args.inner0 == "10.99.100.2/30"
+    args2 = parser.parse_args(
+        ["bond", "measure", "--ip", "r", "--seconds", "10", "--port-a", "5301"])
+    assert args2.seconds == 10 and args2.port_a == 5301
