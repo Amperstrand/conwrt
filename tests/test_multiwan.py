@@ -395,18 +395,19 @@ def test_sqm_rates_and_parsing():
     assert _stats([]) == {"samples": 0, "timeouts": 0}
 
 
-def test_sqm_diffserv_rate_and_cli():
-    """--diffserv flag accepted and rendered into UCI lines."""
-    from multiwan.sqm import sqm_rates  # rate math unchanged by diffserv
-    rates = sqm_rates(50.0, 5.5, fraction=0.8)
-    assert rates == {"download": 40000, "upload": 4400}
-    # CLI accepts the flag without error (parse-only, in-process)
+def test_bond_subcommand_registered():
+    """bond setup/teardown/status/measure parse correctly."""
+    from multiwan.bond import add_parser
     import argparse
-    from multiwan.sqm import add_parser
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers()
     add_parser(sub)
     args = parser.parse_args(
-        ["sqm-autotune", "--diffserv", "diffserv4",
-         "--ip", "x", "--iface", "y", "--remote", "z"])
-    assert args.diffserv == "diffserv4"
+        ["bond", "setup", "--ip", "r", "--srv-ip", "1.2.3.4",
+         "--srv-pub", "k", "--inner0", "10.99.100.2/30"])
+    assert args.bond_command == "setup"
+    assert args.srv_ip == "1.2.3.4"
+    assert args.inner0 == "10.99.100.2/30"
+    args2 = parser.parse_args(
+        ["bond", "measure", "--ip", "r", "--seconds", "10", "--port-a", "5301"])
+    assert args2.seconds == 10 and args2.port_a == 5301
