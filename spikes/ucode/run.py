@@ -100,8 +100,12 @@ def run_ucode(lib: Path, tail: str, args=(), env=None):
 
 def apply(plan: dict, root: Path, args=()):
     # json.dumps twice: a JSON document quoted as a ucode string literal, parsed by json()
-    tail = "exit(main_plan(%s, ARGV));" % json.dumps(json.dumps(plan))
-    return run_ucode(HERE / "apply.uc", tail, args, ucode_env(root))
+    # The flags travel IN THIS LINE, as an array literal, never on the command line: the
+    # interpreter 25.12.6 ships parses a `--flag` after `-` as interpreter options (each
+    # character an "invalid option", and `--on-dirty=…` as `-o n-dirty=…`, a bytecode file
+    # in the cwd), so ARGV arrives empty and a requested dry run would apply for real.
+    tail = "exit(main_plan(%s, %s));" % (json.dumps(json.dumps(plan)), json.dumps(list(args)))
+    return run_ucode(HERE / "apply.uc", tail, (), ucode_env(root))
 
 
 _ROOTS: list[Path] = []

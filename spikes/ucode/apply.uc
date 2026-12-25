@@ -16,8 +16,13 @@
 //   4. one JSON report - the host parses a document, not `echo k=$(...)` text
 //
 // Delivered like today's script: the host streams this file plus one trailing
-// `exit(main_plan(<plan text as a string literal>, ARGV));` line through stdin
-// (`ucode -`), so nothing is installed on the device. run.py is the host harness.
+// `exit(main_plan(<plan text as a string literal>, <flags as an array literal>));` line
+// through stdin (`ucode -`), so nothing is installed on the device. run.py is the host
+// harness.
+//
+// ucode note: the flags go IN that line, not on the command line. The interpreter
+// OpenWrt 25.12.6 ships (2026.01.16) parses a `--flag` after `-` as interpreter
+// options, so ARGV arrives empty and a requested --dry-run would apply for real.
 //
 // ucode note: the 25.12 release interpreter has no `throw` statement - every `throw X;`
 // is a syntax error there (exit 255, nothing runs). `die(X)` is the raise: the same
@@ -447,7 +452,7 @@ function run(plan, argv)
 	}
 }
 
-// Entry point for streamed delivery: `exit(main_plan("<plan text>", ARGV));`.
+// Entry point for streamed delivery: `exit(main_plan("<plan text>", ["--dry-run"]));`.
 // A plan that is not valid JSON still produces a report and exit code 1.
 function main_plan(text, argv)
 {

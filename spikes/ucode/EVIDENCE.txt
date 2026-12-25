@@ -18,3 +18,11 @@ PASS  dry_run_keeps_debris             exit=3 another run's staged changes kept=
 PASS  cli_flag_wins                    plan asked revert, flag asked abort: exit=3 staged changes kept=True
 
 14/14 checks passed
+
+# The same harness on the interpreter OpenWrt 25.12.6 ships, 2026-12-25, after `throw` became `die()`
+# and the flags moved into the streamed line: 14/14, the table above byte for byte. That interpreter is
+# ucode 2026.01.16~85922056-r2, built from 85922056ef7abeace3cca3ab28bc1ac2d88e31b1 by
+# `scripts/ucode-toolchain.sh build`. Regenerate with
+#   eval "$(scripts/ucode-toolchain.sh env)"; python3 spikes/ucode/run.py
+# With the flags on the command line instead (`ucode - --dry-run`) the same program runs 10/14 there:
+# that interpreter parses a `--flag` after `-` as interpreter options, so no flag reaches ARGV.

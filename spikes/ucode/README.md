@@ -16,13 +16,19 @@ the host rendered?*
 
 ## Run it
 
-Needs a host `ucode` built with its native `uci` module (libuci). This run used the
-build already present on x280 (`~/.local/bin/ucode`, 2026-11-14); it was not rebuilt
-here.
+Needs a host `ucode` built with its native `uci` module (libuci). Run it on the
+interpreter OpenWrt 25.12 release images ship — the one the compile gate uses. The
+toolchain script builds it under `~/.cache/conwrt-ucode-toolchain` on first use
+(`make ucode-gate` does the same), and `pytest tests/test_ucode_spike.py` runs each
+check as a test.
 
 ```sh
-UCODE=~/.local/bin/ucode LD_LIBRARY_PATH=~/.local/lib python3 spikes/ucode/run.py
+eval "$(scripts/ucode-toolchain.sh env)"   # exports UCODE, LD_LIBRARY_PATH, UCODE_MODULE_PATH
+python3 spikes/ucode/run.py
 ```
+
+Another host build works too (`UCODE=~/.local/bin/ucode LD_LIBRARY_PATH=~/.local/lib`);
+the table is the same on a 2026-11 build and on the pinned one (`EVIDENCE.txt`).
 
 Exit status is non-zero if any check fails. Nothing touches a device, the network or
 the host's `/etc/config`: the applier refuses to run unless the config directory given
@@ -32,9 +38,13 @@ To send a plan the way `conwrt apply` would, nothing is installed on the device 
 program is streamed through stdin, exactly like today's `sh -s`:
 
 ```sh
-{ cat apply.uc; printf '\nexit(main_plan(%s, ARGV));\n' "$(python3 -c 'import json,sys; print(json.dumps(open(sys.argv[1]).read()))' plan.json)"; } \
-  | ssh root@<unit-ip> ucode - --dry-run
+{ cat apply.uc; printf '\nexit(main_plan(%s, ["--dry-run"]));\n' "$(python3 -c 'import json,sys; print(json.dumps(open(sys.argv[1]).read()))' plan.json)"; } \
+  | ssh root@<unit-ip> ucode -
 ```
+
+The flags are in that last line, not on the command line: the interpreter 25.12.6
+ships parses a `--flag` after `-` as interpreter options, so it never reaches `ARGV`
+there — and a requested `--dry-run` would apply for real.
 
 ## Plan shape
 
@@ -59,8 +69,10 @@ aborted, nothing committed · `3` dirty baseline refused · `4` committed (check
 
 ## Not covered by this spike
 
-- Running on a device or in the OpenWrt VM harness, and the 25.12 interpreter snapshot
-  itself (the host build is newer). Both are roadmap gates.
+- What the applier does on a device, or in the OpenWrt VM harness. The first hardware
+  run reached a unit but only as far as a syntax error (`throw`); with the fix in this
+  tree that run is being repeated (`docs/ucode/BENCH-BASELINE-2026-12-25.md`). On the
+  host the prototypes pass on the interpreter 25.12.6 ships and on a newer build alike.
 - Creating a config file that does not exist yet, re-running a plan (`uci_add` of an
   existing name fails), list or numeric values, and a per-op timeout (the host enforces
   one).
