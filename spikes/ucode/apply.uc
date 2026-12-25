@@ -12,12 +12,12 @@
 //   2. value readback  - every staged value is read back and compared BEFORE commit,
 //                        and again from a fresh cursor AFTER commit
 //   3. no shell        - values are data (libuci calls); services run as argv arrays.
-//                        `shell` is the only op that reaches a shell, and it is counted
+//                        only `shell` ops and command checks reach a shell; both are counted
 //   4. one JSON report - the host parses a document, not `echo k=$(...)` text
 //
 // Delivered like today's script: the host streams this file plus one trailing
-// `exit(run(json(<plan literal>), ARGV));` line through stdin (`ucode -`), so nothing
-// is installed on the device. run.py is the host harness.
+// `exit(main_plan(<plan text as a string literal>, ARGV));` line through stdin
+// (`ucode -`), so nothing is installed on the device. run.py is the host harness.
 //
 // ucode note: in `for (let k, v in x)` the KEY comes first (index or property name).
 //
@@ -33,8 +33,9 @@
 // One plan = one transaction: all uci ops stage, verify, commit; service/shell/check
 // ops run in plan order afterwards. Multi-phase plans are split on the host.
 //
-// Exit: 0 ok | 1 invalid plan or usage | 2 aborted (nothing committed, all reverted)
-//       3 dirty baseline (refused)     | 4 committed, but a post-commit step failed
+// Exit: 0 ok | 1 invalid plan or usage | 2 aborted, nothing committed (all reverted)
+//       3 dirty baseline (refused)     | 4 committed -- possibly only part of a multi-config
+//       plan; `committed` in the report says which -- but a later step failed
 
 'use strict';
 
@@ -43,7 +44,7 @@ import * as fs from "fs";
 
 const EXIT = { ok: 0, invalid: 1, aborted: 2, dirty: 3, post: 4 };
 const UCI_OPS = [ "uci_set", "uci_add", "uci_add_list", "uci_delete" ];
-const SVC_NAME = /^[A-Za-z0-9_.-]+$/;
+const SVC_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
 const SVC_ACTIONS = [ "start", "stop", "restart", "reload", "enable", "disable", "boot" ];
 
 function env(name, dflt)
@@ -63,6 +64,9 @@ function need(v, what)
 {
 	if (type(v) != "string" || length(v) == 0)
 		throw `plan invalid: ${what} must be a non-empty string`;
+	// the same line sh_quote() draws (scripts/shell_safe.py): no control characters
+	if (index(v, "\n") >= 0 || index(v, "\r") >= 0 || length(replace(v, chr(0), "")) != length(v))
+		throw `plan invalid: ${what} must not contain control characters`;
 	return v;
 }
 
@@ -154,7 +158,7 @@ function validate(op, i)
 	case "service":
 		need(op.service, `${at}.service`);
 		need(op.action, `${at}.action`);
-		if (!match(op.service, SVC_NAME))
+		if (!match(op.service, SVC_NAME) || index(op.service, "..") >= 0)
 			throw `plan invalid: ${at}.service must be a plain init.d script name`;
 		if (index(SVC_ACTIONS, op.action) < 0)
 			throw `plan invalid: ${at}.action must be one of ${join(", ", SVC_ACTIONS)}`;
@@ -175,6 +179,8 @@ function validate(op, i)
 			if (op.uci.absent != null) n++;
 			if (n != 1)
 				throw `plan invalid: ${at}.uci needs exactly one of equals, in_list, absent`;
+			if (op.uci.absent != null && op.uci.absent != true)
+				throw `plan invalid: ${at}.uci.absent must be true when given`;
 		}
 		else if (type(op.command) == "string" && length(op.command) > 0) {
 			// a read-only check command, run with sh -c exactly like conwrt-provision's
@@ -215,7 +221,7 @@ function run(plan, argv)
 		shell_ops: 0,
 		errors: [],
 	};
-	let opts = { dry_run: false, on_dirty: "abort" };
+	let opts = { dry_run: false, on_dirty: "abort", on_dirty_cli: false };
 	let cursor = null;
 	let touched = {};
 	let expects = [];
@@ -242,10 +248,14 @@ function run(plan, argv)
 		for (let a in argv ?? []) {
 			if (a == "--dry-run")
 				opts.dry_run = true;
-			else if (a == "--on-dirty=revert")
+			else if (a == "--on-dirty=revert") {
 				opts.on_dirty = "revert";
-			else if (a == "--on-dirty=abort")
+				opts.on_dirty_cli = true;
+			}
+			else if (a == "--on-dirty=abort") {
 				opts.on_dirty = "abort";
+				opts.on_dirty_cli = true;
+			}
 			else
 				throw `usage: unknown argument '${a}' (expected --dry-run, --on-dirty=abort|revert)`;
 		}
@@ -254,7 +264,8 @@ function run(plan, argv)
 			throw 'plan invalid: expected an object with an "ops" array';
 		report.plan = (type(plan.id) == "string") ? plan.id : null;
 		report.dry_run = opts.dry_run || plan.dry_run == true;
-		report.on_dirty = (plan.on_dirty in [ "abort", "revert" ]) ? plan.on_dirty : opts.on_dirty;
+		// an explicit command-line flag outranks the plan
+		report.on_dirty = (opts.on_dirty_cli || !(plan.on_dirty in [ "abort", "revert" ])) ? opts.on_dirty : plan.on_dirty;
 
 		for (let i, op in plan.ops) {
 			if (type(op) != "object")
@@ -262,13 +273,14 @@ function run(plan, argv)
 			validate(op, i);
 		}
 
-		// 1. clean baseline
-		stage = "baseline";
 		let confdir = env("CONWRT_UCI_CONFDIR", "/etc/config");
 		let savedir = env("CONWRT_UCI_SAVEDIR", "/tmp/.uci");
 		let initd = env("CONWRT_INITD", "/etc/init.d");
 		if (!fs.access(confdir + "/.", "x"))
-			throw `uci: config directory '${confdir}' does not exist`;
+			throw `plan invalid: uci config directory '${confdir}' does not exist`;
+
+		// 1. clean baseline
+		stage = "baseline";
 
 		cursor = uci.cursor(confdir, savedir);
 		if (cursor == null)
@@ -283,9 +295,9 @@ function run(plan, argv)
 			if (fs.access(`${confdir}/${cfg}`, "r") && !cursor.load(cfg))
 				throw `uci: cannot load '${cfg}': ${cursor.error()}`;
 			if ((length(cursor.changes(cfg)) ?? 0) > 0) {
-				if (report.on_dirty == "abort") {
+				if (report.on_dirty == "abort" || report.dry_run) {
 					report.staged[cfg] = cursor.changes(cfg);
-					return fail(EXIT.dirty, `uci '${cfg}' carries uncommitted changes from an earlier run (staging debris in ${savedir}); revert them, or pass --on-dirty=revert`, false);
+					return fail(EXIT.dirty, `uci '${cfg}' carries uncommitted changes from an earlier run (staging debris in ${savedir}); revert them, or pass --on-dirty=revert (a dry run never discards them)`, false);
 				}
 				cursor.revert(cfg);
 				push(report.reverted, cfg);
@@ -400,6 +412,7 @@ function run(plan, argv)
 					entry.observed = r.observed;
 				}
 				else {
+					report.shell_ops++; // a command check reaches a shell too
 					entry.detail = op.command;
 					entry.exit = system([ "sh", "-c", op.command ]);
 					entry.ok = (entry.exit == 0);
@@ -423,6 +436,31 @@ function run(plan, argv)
 		return finish(report);
 	}
 	catch (e) {
-		return fail((stage == "validate") ? EXIT.invalid : EXIT.aborted, e, stage in [ "stage", "readback" ]);
+		// a multi-config commit can stop halfway: then something IS committed
+		let code = (stage == "validate") ? EXIT.invalid
+			: (length(report.committed) > 0) ? EXIT.post : EXIT.aborted;
+		return fail(code, e, stage in [ "stage", "readback" ]);
 	}
+}
+
+// Entry point for streamed delivery: `exit(main_plan("<plan text>", ARGV));`.
+// A plan that is not valid JSON still produces a report and exit code 1.
+function main_plan(text, argv)
+{
+	let plan;
+
+	try {
+		plan = json(text);
+	}
+	catch (e) {
+		return finish({
+			spike: "conwrt-ucode-apply/0",
+			plan: null,
+			ok: false,
+			exit: EXIT.invalid,
+			errors: [ `[parse] plan is not valid JSON: ${estr(e)}` ],
+		});
+	}
+
+	return run(plan, argv);
 }

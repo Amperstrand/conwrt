@@ -25,12 +25,12 @@ That shape produces the bug classes conwrt's own rules are written against:
   that wrote a literal string as the LAN address (`docs/gotchas.md`);
 - verification hand-written in shell at roughly ten sites, and absent from the
   Python apply path itself;
-- JSON read with `grep`, `sed` and `awk` at fourteen sites, including a 130-line JSON
-  parser in awk; one of them, the jq-less `json_get()`, returns an empty string for
-  every string value;
+- JSON read with `grep`, `sed` and `awk` at fourteen sites, plus a JSON parser of about
+  130 lines written in awk; one of the fourteen, the jq-less `json_get()`, returns an
+  empty string for every string value;
 - state read back as text (`echo k=$(…)`), so the host parses words, not values.
 
-OpenWrt itself has moved: 8 `.uc` files in the 24.10 core tree, 48 in 25.12, 57 on
+OpenWrt itself has moved: 8 `.uc` files in the 24.10 core tree, 39 in 25.12, 44 on
 main. On 25.12 `netifd` depends on ucode and its `fs`, `ubus`, `uloop` and `uci`
 modules, so the interpreter is already in every image conwrt targets, and firewall4
 is the reference for how to structure and test a ucode program.
@@ -44,8 +44,8 @@ Conwrt's on-device execution layer is ucode.
    config carrying staged changes is refused), value readback before and after
    commit, process starts as argv rather than shell strings, and one JSON report.
 2. Shell remains for first-boot scripts (OpenWrt sources `/etc/uci-defaults/*` as
-   shell), for the deadman switch, and for the explicitly typed escape hatch, which
-   the report counts.
+   shell), for the deadman switch, for the explicitly typed escape hatch and for
+   command checks. The report counts both of the last two.
 3. Host planners stay Rust and Python. `conwrt-agent` and `conwrt-provision-agent`
    stay Rust: anything that verifies, decrypts, or must also build for an MCU is not
    written in ucode.
@@ -60,8 +60,10 @@ Conwrt's on-device execution layer is ucode.
 
 ## Consequences
 
-- The rendering of a plan stops being a second language for values to be mangled in.
-  The `$_host` class cannot occur, because there is no quote for a `$` to hide inside.
+- For uci values the rendering stops being a second language for values to be
+  mangled in. The `$_host` class cannot occur there, because there is no quote for a
+  `$` to hide inside. Shell ops and command checks keep every shell risk, which is
+  why they are typed and counted.
 - The house rules for uci move from prose in AGENTS.md into one tested program.
 - A dry run stops being shell a human can read. It needs an `--explain` renderer.
 - One plan is one transaction. Multi-phase plans are split on the host.

@@ -12,7 +12,7 @@ From the on-router survey at `aec9d625` (line counts are approximate):
 |---|---|---|
 | Plans rendered to shell by the presets | ~3,900 lines across 49 presets, ~2,250 of it raw shell | the applier (U3) |
 | Readback and status probes, JSON read as text | 14 sites: `ubus call … \| grep`, `jsonfilter`, three awk parsers, a jq-or-sed helper | the probe layer (U2) |
-| Hand-written daemons and loops in ash | mt3000-ssid-gate (488-line render), net-roles ×3 (228), nr7101 failover + zone guard (1,207), pia watchdog ×5 (201), rescue-watchdog, nodns poll | adopt upstream, else port (U5) |
+| Hand-written daemons and loops in ash | mt3000-ssid-gate (488-line render), net-roles ×3 (228), nr7101 failover family (1,207), pia watchdog ×5 (201), rescue-watchdog, nodns poll | adopt upstream, else port (U5) |
 | Streamed tools and bench scripts | nadanada gates + wwand tools (2,177), conwrt-lite (1,044), tofb, nodns-bridge, gs1900-portmap | port when touched (U5) |
 | Python on the router | the conwrt ipk, the openperf presets | leave; out of this roadmap |
 
@@ -27,7 +27,8 @@ Already ucode and staying so: the one-shot pbr patcher
   nothing cryptographic is written in ucode.
 - **U0.2 CI.** Build ucode at the 25.12 snapshot (`b885dd0f`, with libuci) on the
   runner. Compile every tracked `.uc` with it. Run `spikes/ucode/run.py` as a pytest
-  that skips when the interpreter is absent.
+  that skips when the interpreter is absent, and make it pyright-clean when it moves
+  under `tests/`.
 - **U0.3 Package skeleton.** `conwrt-ucode`, an arch-independent apk installing
   `/usr/share/conwrt/ucode/*.uc`, `DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-uci
   +ucode-mod-ubus`. Add it to `packaging/nr7101/config.tollgate`.
@@ -49,8 +50,8 @@ true values through the helper, in CI.
 
 A read-only `probe.uc` streamed over SSH: checks as data, one JSON report back.
 
-- Replace `echo k=$(…)` parsing: `postflash.py:499-520`, `apply.py:720-724`,
-  `tollgate.py:322`.
+- Replace text scraping: `echo k=$(…)` at `postflash.py:499-520` and `apply.py:720-724`,
+  and the `cut` over `/etc/openwrt_release` at `tollgate.py:322`.
 - Replace `ubus call … status | grep`: `lan_election.py:58`, `net_roles.py:110`,
   `:294`, `:416`, `:443-444`, `dut_recover.py:230`, `er6p_redeploy.py:123`.
 - Replace `jsonfilter` and awk JSON: `nr7101-zone-guard` (a JSON parser in awk),
@@ -64,7 +65,12 @@ probe returns what its shell predecessor returned.
 
 Promote `spikes/ucode/apply.uc` from a prototype to the product.
 
-- Add the package op (apk only), multi-phase plans, and checks over ubus.
+- Add the package op (apk only) and checks over ubus.
+- Add a config-creation op: the applier cannot stage into a package whose file does
+  not exist yet, while goldens such as `auto-sqm.sh` and `tollgate.sh` `touch` the file
+  first.
+- Phase rule: a plan stages every uci op before any shell step, so the host splits a
+  plan at each shell step a golden contains.
 - The deadman stays shell; it is the rollback while the renderer is new.
 - Rust `conwrt apply --renderer ucode|shell`, plus `--explain` so a dry run is still
   readable.
@@ -72,8 +78,8 @@ Promote `spikes/ucode/apply.uc` from a prototype to the product.
 - After two green weeks make ucode the default, then retire the HTTP ubus transport
   or make it fail closed on an op it cannot carry.
 
-Done when: ucode is the default renderer and `tests/fixtures/parity/goldens/` have a
-JSON sibling that the applier reproduces byte for byte in `uci show`.
+Done when: ucode is the default renderer, and every `tests/fixtures/parity/golden/*.sh`
+fixture applied by both renderers in the VM yields the same `uci show`.
 
 ## U4 — Provision payload (1–2 days, after U3)
 
@@ -93,7 +99,7 @@ host mock tests, and prove it with a cold boot on hardware.
 |---|---|---|---|
 | 1 | mt3000-ssid-gate | 488 | none known; port |
 | 2 | net-roles daemons (tollgate-mode, conn-adapter, metered-guard) | 228 | mwan3 policies, ADR-0016 |
-| 3 | nr7101-failover, nr7101-zone-guard | 1,207 | mwan3; the zone guard's awk JSON parser goes first |
+| 3 | nr7101 failover family: failover, zone guard, pbr-ruleset | 1,207 | mwan3; the zone guard's awk JSON parser goes first |
 | 4 | pia watchdog, health, enforce, failopen, status | 201 | the OpenVPN upstream itself |
 | 5 | rescue-watchdog, nodns poll | ~90 | none known; port |
 | 6 | nadanada gates, wwand-doctor, wwand-window | 2,177 | stream as `ucode -` instead of `sh -s`; the holder scan is written three times |

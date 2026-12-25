@@ -27,7 +27,8 @@ give advice."*
 5. **Keep Rust for anything that verifies, decrypts, or must also build for an MCU**
    (`conwrt-agent`, `conwrt-provision-agent`). ucode is not a fit for the trust layer.
 6. **First-boot stays shell**: OpenWrt sources every `/etc/uci-defaults/*` file as a
-   shell script on 24.10 and on main. A ucode first-boot step can only be a shim.
+   shell script (verified for 24.10 and main, which brackets 25.12). A ucode first-boot
+   step can only be a shim.
 7. **Write against the 25.12 floor**: `netifd` puts `ucode` and its `fs`, `ubus`, `uci`
    and `uloop` modules in every image; anything else is a declared package dependency.
    Pin CI to the 25.12 interpreter snapshot (`2026-07-09`), which is older than the
@@ -36,20 +37,23 @@ give advice."*
 ## What was measured
 
 - Two read-only surveys of conwrt at `aec9d625`: what actually reaches a router
-  through every apply path, and what the on-device Rust agents and ADRs say.
+  through every apply path, what the on-device Rust agents and ADRs say, and the
+  on-router shell inventory. The counts quoted below (314 `ShellCommand` ops against
+  102 `UciSet`, ~10,600 lines of on-router shell, 14 JSON-as-text sites) come from those
+  sessions: the line references are in the tree, the transcripts are not.
 - Upstream sources, read at `openwrt-24.10`, `openwrt-25.12` and `main`: the `.uc`
   file census of the core tree, the `ucode`, `netifd`, `firewall4`, `wifi-scripts`,
   `cli` and `provision` Makefiles, firewall4 (`sbin/fw4`, `main.uc`, `fw4.uc`,
   `mocklib.uc`), netifd's `main.uc` and proto loaders, and `package/utils/cli`'s module
   API.
 - Two prototypes in [`spikes/ucode/`](../spikes/ucode/README.md), run on the build host
-  against real libuci in a scratch tree (11 checks, all passing — §4).
+  against real libuci in a scratch tree (14 checks, all passing — §4).
 
 ## 1. OpenWrt is moving its core logic to ucode — the evidence
 
 | | 24.10 | 25.12 | main |
 |---|---|---|---|
-| `.uc` files in the core tree | 8 | 48 | 57 |
+| `.uc` files in the core tree | 8 | 39 | 44 |
 | where | wifi-scripts, hostapd glue, packet-steering | + netifd `main.uc`/`utils.uc`, the wifi rework, umdns, unetd/unetmsg, `cli`, `provision` | + netifd proto handlers (`proto-ucode.uc`), `wireguard.uc` |
 
 - `netifd` on 25.12 **depends on** `+ucode +ucode-mod-fs +ucode-mod-ubus
@@ -71,8 +75,8 @@ give advice."*
 | | 24.10 (out of scope; for contrast) | 25.12 (the floor) |
 |---|---|---|
 | interpreter snapshot | `2025-07-18` at branch head | `2026-07-09` (`b885dd0f`; matches the NR7101 evidence) |
-| guaranteed modules | `fs`, `ubus`, `uci` (via firewall4), `nl80211`, `rtnl` on wifi targets | `fs`, `ubus`, `uci`, `uloop` (via netifd); the x86-64 base image also ships `html`, `log`, `math`, `uclient` |
-| absent from the packages checked | `uloop` (none of firewall4, netifd, wifi-scripts pulls it), `struct`, `digest` | `struct`, `digest`, `rtnl` (absent from the x86-64 base image list) |
+| guaranteed modules | `fs`, `ubus`, `uci` (via firewall4), `nl80211`, `rtnl` on wifi targets | `fs`, `ubus`, `uci`, `uloop` (via netifd); one 25.12.6 image (EdgeRouter 6P, mips64) also ships `html`, `log`, `math`, `uclient` |
+| absent from the packages checked | `uloop` (none of firewall4, netifd, wifi-scripts pulls it), `struct`, `digest` | `struct`, `digest`, `rtnl` (absent from that image's package list) |
 
 Consequences for conwrt:
 
@@ -81,11 +85,10 @@ Consequences for conwrt:
   used.
 - The host build this spike ran on (2026-11) is newer than the 25.12 snapshot: CI must
   compile every `.uc` file with the snapshot (`b885dd0f`), not with whatever is handy.
-- Install modules as packages from the feed. The NR7101 notes record both halves of
-  this: the image's `ucode` is statically linked, so an SDK build had to hand-deploy
-  `.so` files; and a hand-built interpreter (`-nostdlib`) was the cause of the
-  2026-11-07 exit-139 crash (`docs/nr7101/NR7101-CELLULAR-GUIDE.md`,
-  `docs/nr7101/PINNED-STACK.md`).
+- Install modules as packages from the feed. The NR7101 notes record what happens
+  otherwise: the image's `ucode` is statically linked, so an SDK build had to
+  hand-deploy `.so` files (`docs/nr7101/NR7101-CELLULAR-GUIDE.md`), and 32 files under
+  `/usr/share/ucode/wwand/` belonged to no package (`docs/nr7101/PINNED-STACK.md`).
 - Known upstream defect: `wwand stop` logs an exit-time SIGSEGV in
   `libucode.so.20230711` (issue #1011, no reproducer). It affects the shutdown of
   long-running daemons, not one-shot scripts.
@@ -99,7 +102,7 @@ Consequences for conwrt:
 |---|---|---|---|
 | 1 | Thin shell wrapper around a ucode core | `/sbin/fw4` keeps `flock`, state files and usage text; `utpl -S main.uc` does the work | Shell is not banned; it is used for what it is good at. Locking and the deadman can stay shell |
 | 2 | A pure library plus a dispatcher | `main.uc` switches on `ACTION`; `fw4.uc` never touches argv | Pure functions are testable on the host with no device |
-| 3 | Host-side tests through mocks | `mocklib.uc` replaces `system`, `time`, `print` and feeds `tests/mocks/` | conwrt's engine tests only run `sh -n` today; BusyBox `ash` is exercised only in the VM harness. A ucode core gets real unit tests |
+| 3 | Host-side tests through mocks | `mocklib.uc` replaces `system`, `time`, `print` and feeds `tests/mocks/` | conwrt's Python engine tests only run `sh -n` (the Rust profile tests execute blocks under the host `sh` with stubs); BusyBox `ash` is exercised only in the VM harness. A ucode core gets real unit tests |
 | 4 | Data in, data out | `cursor.foreach`, `ubus.connect()`, `fs.popen()` + `json()` | Retires `grep`/`sed`/`awk` over JSON, one idiom per site |
 | 5 | Processes as argv, not shell strings | `system([...], timeout)` | No quoting layer exists to get wrong |
 | 6 | Strict mode, `warn()` to stderr, `exit(n)` | the `cli`, `netifd` and `provision` files open with `'use strict';` | An uncaught exception exits **254**: a wrapper must treat any non-zero as failure |
@@ -129,7 +132,7 @@ behaviour, what conwrt's shell path hand-writes per site:
 |---|---|
 | refuse a config that already carries staged changes | per-site `uci -q revert`; the rule exists only in AGENTS.md — `apply.py` itself has no such gate |
 | read every staged value back and compare, before any commit | readbacks embedded in shell text at ~10 sites (`builder.py:54-80`, `:264-274`, `net_roles.py:772-789`, `adopt.py:132-213`) |
-| read it back again from a fresh cursor after commit | `verify_persistence()` reboots the unit (`apply.py:661-745`) |
+| read it back again from a fresh cursor after commit | the post-commit `uci get` readbacks in the shell text. A same-boot re-read proves the file, not survival of a reboot, so `verify_persistence()` (`apply.py:661-745`) stays |
 | validate the whole plan before touching anything | transport picked by regex over the generated shell (`apply.py:171-194`) |
 | values as data, services as argv | `sh_quote` (`shell_safe.py:28-32`) plus nine hand-inlined copies of the same escape |
 | one JSON report | `echo k=$(…)` and `split("=", 1)` (`postflash.py:499-520`, `apply.py:720-724`) |
@@ -137,22 +140,27 @@ behaviour, what conwrt's shell path hand-writes per site:
 For scale: `render_shell` (`scripts/profile/ops.py:135-192`) is 58 lines and only
 renders; it has no baseline gate, no readback, no commit protocol and no report.
 
-Harness result (`spikes/ucode/EVIDENCE.txt`, 11/11):
+Harness result (`spikes/ucode/EVIDENCE.txt`, 14/14):
 
 ```
 PASS  happy_path                       exit=0 committed=['system', 'dhcp'] verified=8 created={'2': 'printer'}
 PASS  hostile_values                   value with quotes/$/backticks/&&/backslash stored byte-exact: write exit=0, fresh-process read exit=0
-PASS  dirty_baseline_refused           exit=3 committed=[] error=[baseline] uci 'system' carries uncommitted changes from an earlier run …
+PASS  dirty_baseline_refused           exit=3 committed=[] error=[baseline] uci 'system' carries uncommitted changes from an earlier run (staging debris in /tmp/...
 PASS  dirty_baseline_revert            exit=0 reverted=['system']
 PASS  dry_run                          exit=0 committed=[] staged=['dhcp', 'system'] files byte-identical + no residue; then a real run exit=0
-PASS  bad_target_never_commits         exit=2 committed=[] error=[stage] ops[0] uci_set: set: Entry not found; … next run exit=0
+PASS  bad_target_never_commits         exit=2 committed=[] error=[stage] ops[0] uci_set: set: Entry not found; files byte-identical + no residue; next run exit=0
 PASS  wrong_expectation_fails_loudly   exit=4 committed=['system'] observed='spike-r1'
 PASS  service_and_shell_failures       exit=4 shell_ops=2 exits=[7, 0, 3]
-PASS  invalid_plan_refused_untouched   exit codes=[1, 1, 1]; first error: [validate] plan invalid: ops[0].op 'rmrf' is not a known op
+PASS  invalid_plan_refused_untouched   exit codes=[1, 1, 1, 1, 1]; first error: [validate] plan invalid: ops[0].op 'rmrf' is not a known op
 PASS  status_iface_fixtures            ucode: up/br-lan/['192.0.2.1/24'] then pending; shell idioms agree on these fixtures
 PASS  json_get_ab                      api_simple.json 'name': true='wg-lease' ucode='wg-lease' json_get()=''
-                                       api_nested.json 'name': true='wg-lease' ucode='wg-lease' json_get()=''
-                                       api_nested.json 'city': true='Stockholm, SE' ucode='Stockholm, SE' json_get()=''
+      api_nested.json 'name': true='wg-lease' ucode='wg-lease' json_get()=''
+      api_nested.json 'city': true='Stockholm, SE' ucode='Stockholm, SE' json_get()=''
+PASS  malformed_plan_is_a_report       exit=1 error=[parse] plan is not valid JSON: Failed to parse JSON string: quoted object property name
+PASS  dry_run_keeps_debris             exit=3 another run's staged changes kept=True
+PASS  cli_flag_wins                    plan asked revert, flag asked abort: exit=3 staged changes kept=True
+
+14/14 checks passed
 ```
 
 Reading the table honestly:
@@ -213,16 +221,17 @@ rewriting `conwrt-lite`; a new health-check daemon (ADR-0016 forbids owning one)
 > conwrt's on-device execution layer is ucode. Plans and probes cross the SSH
 > boundary as JSON and are executed by one ucode program that enforces the house rules
 > (clean baseline, value readback before and after commit, argv-only process starts,
-> one JSON report). Shell remains for first-boot scripts, the deadman, and the
-> explicitly typed escape hatch. The host planners stay Rust and Python. The Rust agents
-> stay Rust. Anything that needs a ucode module beyond `uci`, `ubus` and `fs` declares
+> one JSON report). Shell remains for first-boot scripts, the deadman, the explicitly
+> typed escape hatch and command checks (both counted). The host planners stay Rust
+> and Python. The Rust agents stay Rust. Anything that needs a ucode module beyond
+> `uci`, `ubus`, `fs` and `uloop` declares
 > it as a package dependency. Every `.uc` file is compiled in CI against the 25.12
 > interpreter snapshot. (conwrt targets OpenWrt 25.x only.)
 
 ## 8. Findings & caveats (recorded for the revisit)
 
 1. **Bug, to file:** `json_get()` fallback returns `''` for every string value
-   (`base.py:34`). Reproduce with the `json_get_ab` check in `spikes/ucode/run.py`.
+   (`base.py:35`). Reproduce with the `json_get_ab` check in `spikes/ucode/run.py`.
    Run on the host with GNU `tr`/`sed`; BusyBox `sed` has the same leftmost-match
    semantics, but this was not re-run on a unit.
 2. `render_ubus` applies a plan partially and silently: `skip_fallback` defaults to
@@ -231,7 +240,7 @@ rewriting `conwrt-lite`; a new health-check daemon (ADR-0016 forbids owning one)
 3. The 25.12 interpreter snapshot (`2026-07-09`) is unverified. Every prototype claim
    in §4 is for the 2026-11 host build, which is newer.
 4. Golden files today are shell a human can read (`crates/conwrt-core/tests/goldens/`,
-   4,841 lines). A JSON plan needs an `--explain` renderer to keep dry-run reviewable.
+   44 files, 3,416 lines). A JSON plan needs an `--explain` renderer to keep dry-run reviewable.
 5. Start-up cost of `ucode` versus `ash` on MT7621-class hardware is unmeasured.
    firewall4 runs it at every boot, so it is probably fine; it is not a number yet.
 6. Debugging on a unit is by stack trace (`e.stacktrace[0].context`) and `warn()`.
@@ -263,7 +272,7 @@ PLAN=$(python3 -c 'import json,sys; print(json.dumps(open(sys.argv[1]).read()))'
 Sources: `openwrt/openwrt` at `openwrt-24.10` (`ucode` `PKG_SOURCE_DATE 2025-07-18`),
 `openwrt-25.12` (`2026-07-09`) and `main`, fetched 2026-12-25; `openwrt/firewall4`
 `main`; `openwrt/luci` `master` (`modules/luci-base/root/usr/share/rpcd/ucode/`); the
-25.12.6 x86-64 package list in
+25.12.6 package list of an EdgeRouter 6P unit (mips64) in
 `recipes/ubiquiti/edgerouter-6p/test-evidence/wave-0/w0-1-baseline/apk-packages.txt`;
 the ucode interpreter in `~/.local/bin` on the build host (built 2026-11-14, not
 rebuilt for this spike).

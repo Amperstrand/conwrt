@@ -1,7 +1,8 @@
 # ucode spike — prototypes and host harness
 
-Companion code for [`docs/spike-ucode.md`](../../docs/spike-ucode.md). It answers one
-question on a real interpreter before anyone proposes an ADR: *can conwrt's on-device
+Companion code for [`docs/spike-ucode.md`](../../docs/spike-ucode.md) and the evidence
+behind [ADR-0017](../../docs/adr/ADR-0017-ucode-on-device-layer.md). It answers one
+question on a real interpreter: *can conwrt's on-device
 work be "data in, JSON out, executed by one ucode program" instead of shell text that
 the host rendered?*
 
@@ -9,7 +10,7 @@ the host rendered?*
 |---|---|
 | `apply.uc` | plan-as-data applier: JSON plan → libuci staging → clean-baseline gate → value readback before and after commit → services as argv → one JSON report |
 | `status.uc` | status-as-data: ubus replies and JSON files become values, not `grep`/`sed`/`awk` output |
-| `run.py` | host harness: 11 checks against real libuci in a scratch tree, plus an A/B that runs conwrt's own `json_get()` verbatim |
+| `run.py` | host harness: 14 checks against real libuci in a scratch tree, plus an A/B that runs conwrt's own `json_get()` verbatim |
 | `fixtures/` | canned `ubus call network.interface.X status` replies and API documents |
 | `EVIDENCE.txt` | the harness table from the run quoted in the findings doc |
 
@@ -31,7 +32,7 @@ To send a plan the way `conwrt apply` would, nothing is installed on the device 
 program is streamed through stdin, exactly like today's `sh -s`:
 
 ```sh
-{ cat apply.uc; printf '\nexit(run(json(%s), ARGV));\n' "$(python3 -c 'import json,sys; print(json.dumps(open(sys.argv[1]).read()))' plan.json)"; } \
+{ cat apply.uc; printf '\nexit(main_plan(%s, ARGV));\n' "$(python3 -c 'import json,sys; print(json.dumps(open(sys.argv[1]).read()))' plan.json)"; } \
   | ssh root@<unit-ip> ucode - --dry-run
 ```
 
@@ -52,12 +53,16 @@ One plan is one transaction: every `uci_*` op stages and is verified, then commi
   { "op": "shell",       "command": "echo escape hatch, reported and counted" } ] }
 ```
 
-Exit codes: `0` ok · `1` invalid plan or usage · `2` aborted, nothing committed ·
-`3` dirty baseline refused · `4` committed, a post-commit step failed.
+Exit codes: `0` ok · `1` invalid plan or usage, or a plan that is not JSON · `2`
+aborted, nothing committed · `3` dirty baseline refused · `4` committed (check
+`committed`: a multi-config plan can stop halfway), a later step failed.
 
 ## Not covered by this spike
 
-- Running on a device or in the OpenWrt VM harness, and the interpreter that the
-  24.10.2 images actually carry (the floor for 15 species). Both are pilot gates.
+- Running on a device or in the OpenWrt VM harness, and the 25.12 interpreter snapshot
+  itself (the host build is newer). Both are roadmap gates.
+- Creating a config file that does not exist yet, re-running a plan (`uci_add` of an
+  existing name fails), list or numeric values, and a per-op timeout (the host enforces
+  one).
 - The live `ubus` half of `status.uc` (needs a ubus socket) and `uloop` daemons.
 - Packages (apk/opkg), multi-transaction plans, and the deadman switch.

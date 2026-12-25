@@ -100,8 +100,19 @@ def run_ucode(lib: Path, tail: str, args=(), env=None):
 
 def apply(plan: dict, root: Path, args=()):
     # json.dumps twice: a JSON document quoted as a ucode string literal, parsed by json()
-    tail = "exit(run(json(%s), ARGV));" % json.dumps(json.dumps(plan))
+    tail = "exit(main_plan(%s, ARGV));" % json.dumps(json.dumps(plan))
     return run_ucode(HERE / "apply.uc", tail, args, ucode_env(root))
+
+
+_ROOTS: list[Path] = []
+
+
+def _cleanup() -> None:
+    """Remove only the scratch trees this process created. A glob over $TMPDIR would
+    delete another harness instance's trees mid-run."""
+    for root in _ROOTS:
+        shutil.rmtree(root, ignore_errors=True)
+    _ROOTS.clear()
 
 
 def scratch() -> Path:
@@ -115,6 +126,7 @@ def scratch() -> Path:
     (root / "initd/badd").write_text("#!/bin/sh\nexit 7\n")
     for f in ("okd", "badd"):
         (root / "initd" / f).chmod(0o755)
+    _ROOTS.append(root)
     return root
 
 
@@ -169,6 +181,7 @@ def c_happy_path():
         and rep["ok"]
         and rep["committed"] == ["system", "dhcp"]
         and rep["verified"] == 8
+        and rep["shell_ops"] == 1  # the command check reaches a shell and is counted
         and rep["created"]["2"] == "printer"
         and "config host 'printer'" in (root / "etc/config/dhcp").read_text()
         and "option hostname 'spike-r1'" in (root / "etc/config/system").read_text()
@@ -294,10 +307,20 @@ def c_invalid_plan_refused_untouched():
         "id": "non-string-value",
         "ops": [{"op": "uci_set", "config": "system", "section": "system", "option": "hostname", "value": 12}],
     }
-    rcs = [apply(p, root)[0] for p in (p1, p2, p3)]
+    p4 = {
+        "id": "absent-false",
+        "ops": [
+            {"op": "check", "uci": {"config": "system", "section": "system", "option": "hostname", "absent": False}}
+        ],
+    }
+    p5 = {
+        "id": "control-char",
+        "ops": [{"op": "uci_set", "config": "system", "section": "system", "option": "hostname", "value": "a\nb"}],
+    }
+    rcs = [apply(p, root)[0] for p in (p1, p2, p3, p4, p5)]
     msg = apply(p1, root)[1]["errors"][0]
     return (
-        rcs == [1, 1, 1] and snapshot(root) == before,
+        rcs == [1, 1, 1, 1, 1] and snapshot(root) == before,
         f"exit codes={rcs}; first error: {msg}",
     )
 
@@ -356,6 +379,32 @@ def c_json_get_ab():
     return ok, "\n      ".join(lines)
 
 
+def c_malformed_plan_is_a_report():
+    root = scratch()
+    rc, rep, _ = run_ucode(HERE / "apply.uc", 'exit(main_plan("{not json", ARGV));', (), ucode_env(root))
+    return rc == 1 and "not valid JSON" in rep["errors"][0], f"exit={rc} error={rep['errors'][0][:88]}"
+
+
+def c_dry_run_keeps_debris():
+    root = scratch()
+    leave_debris(root)
+    rc, rep, _ = apply(PLAN, root, ("--dry-run", "--on-dirty=revert"))
+    return (
+        rc == 3 and rep["reverted"] == [] and not no_residue(root),
+        f"exit={rc} another run's staged changes kept={not no_residue(root)}",
+    )
+
+
+def c_cli_flag_wins():
+    root = scratch()
+    leave_debris(root)
+    rc, rep, _ = apply(dict(PLAN, on_dirty="revert"), root, ("--on-dirty=abort",))
+    return (
+        rc == 3 and rep["reverted"] == [] and not no_residue(root),
+        f"plan asked revert, flag asked abort: exit={rc} staged changes kept={not no_residue(root)}",
+    )
+
+
 CHECKS = [
     ("happy_path", c_happy_path),
     ("hostile_values", c_hostile_values),
@@ -368,6 +417,9 @@ CHECKS = [
     ("invalid_plan_refused_untouched", c_invalid_plan_refused_untouched),
     ("status_iface_fixtures", c_status_iface_fixtures),
     ("json_get_ab", c_json_get_ab),
+    ("malformed_plan_is_a_report", c_malformed_plan_is_a_report),
+    ("dry_run_keeps_debris", c_dry_run_keeps_debris),
+    ("cli_flag_wins", c_cli_flag_wins),
 ]
 
 
@@ -383,9 +435,7 @@ def main() -> int:
             ok, detail = False, f"EXCEPTION {type(exc).__name__}: {exc}"
         failed += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name:32s} {detail}")
-        for root in Path(tempfile.gettempdir()).glob("conwrt-ucode-spike.*"):
-            shutil.rmtree(root, ignore_errors=True)
-        # (scratch trees are removed per check; they live under $TMPDIR)
+        _cleanup()  # only the trees this process created; never a glob over $TMPDIR
     print(f"\n{len(CHECKS) - failed}/{len(CHECKS)} checks passed")
     return 1 if failed else 0
 

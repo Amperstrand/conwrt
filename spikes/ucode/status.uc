@@ -25,6 +25,8 @@ function iface(st)
 
 	return {
 		up: up,
+		// Same ladder as OpenWrt's cli: an interface that lost its link but is autostarted
+		// and available reads "pending" there too.
 		state: up ? "up"
 			: (st?.autostart == false) ? "down"
 			: (st?.available == false) ? "unavailable"
