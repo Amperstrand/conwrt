@@ -65,12 +65,14 @@ class TestBracketsActuallyParse:
     every form the same way — and the one test it had said ssh ACCEPTS
     brackets, which it does not (#1394). Both clients are taken real: each
     dial goes to the loopback and nowhere else (scp reaches ssh by its own
-    path, not by PATH, so the stub never sees it).
+    path, not by PATH, so the stub never sees it) — and the operator's ssh
+    configuration is not read (`-F /dev/null`): a ProxyCommand or ProxyJump
+    in it would answer for the loopback, and take the dial off it.
     """
 
     def _ran(self, binary, *argv):
         return subprocess.run(
-            [str(binary), *ssh_opts(timeout=3, batch=True), *argv],
+            [str(binary), "-F", "/dev/null", *ssh_opts(timeout=3, batch=True), *argv],
             capture_output=True, text=True, timeout=10,
         )
 
@@ -84,6 +86,16 @@ class TestBracketsActuallyParse:
         """Why an ssh target stays bare: the real client does not parse brackets."""
         r = self._ran(real_client("ssh"), "root@[::1]", "true")
         assert "Could not resolve hostname [::1]" in (r.stderr or ""), r.stderr
+
+    def test_the_operator_s_ssh_configuration_is_not_read(self, real_client, monkeypatch):
+        """`-F /dev/null`, for both clients (scp hands its options to ssh): a
+        ProxyCommand or ProxyJump in the operator's configuration would
+        answer for the loopback — and take these tests' dials off it."""
+        seen: list[list[str]] = []
+        monkeypatch.setattr(subprocess, "run", lambda argv, **kw: seen.append([str(a) for a in argv]))
+        self._ran(real_client("ssh"), "root@::1", "true")
+        self._ran(real_client("scp"), "probe.txt", "root@[::1]:/tmp/probe.txt")
+        assert [argv[1:3] for argv in seen] == [["-F", "/dev/null"], ["-F", "/dev/null"]]
 
     def test_scp_parses_the_bracketed_v6_form(self, real_client, tmp_path):
         src = tmp_path / "probe.txt"

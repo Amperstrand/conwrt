@@ -32,14 +32,21 @@ os.environ.setdefault("CONWRT_RUST_MIGRATION_DELAY", "0")
 # 2026-12-24; one of them had said that ssh accepts a bracketed address,
 # which it does not). A test that MEANS its dial to fail says so with
 # `stubbed_dials`, and asserts the stub saw it.
+#
+# What the stub saw is the run's to judge too (pytest_sessionfinish): a
+# test the assertion could not fail (xfail), and a dial that names no test
+# at all, fail the run.
 # ---------------------------------------------------------------------------
 
+import atexit
 import importlib
 import json
+import re
 import shutil
 import stat
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -56,10 +63,23 @@ import pytest
 _session_notes: list[str] = []
 
 # What the ssh stub intercepted, one line per call, each naming its test.
-# Next to the integration run logs: ignored by git, one file per checkout
-# (a session empties it when it starts), still there when the note at the
-# end of the run points at it.
-SSH_STUB_CALLS = Path(__file__).resolve().parent.parent / "test-results" / "ssh-stub-calls.log"
+# Next to the integration run logs, ignored by git, still there when the
+# note at the end of the run points at it. One call log per test session:
+# two sessions in one checkout — two terminals, two workers — must not
+# empty or read each other's.
+SSH_STUB_CALLS_DIR = Path(__file__).resolve().parent.parent / "test-results"
+_STUB_LOG_KEEP = 24 * 60 * 60
+_stub_log: Path | None = None
+_DIALS_LEFT: dict[str, list[str]] = {}
+
+# What pytest appends to a test's id while it runs it: `…::test_x[a (b)] (call)`.
+_PHASE = re.compile(r" \((?:call|setup|teardown)\)$")
+
+
+def _test_of(tag: str) -> str:
+    """The test a stub-log line names. Only the trailing phase comes off: a
+    test id can hold " (" of its own, and two such ids are two tests."""
+    return _PHASE.sub("", tag)
 
 # The clients of this machine, read at import — before the stub below is on
 # PATH. A test that is about what the REAL client parses takes them from here.
@@ -71,15 +91,72 @@ def pytest_terminal_summary(terminalreporter, exitstatus):
         terminalreporter.write_line(note)
 
 
+def _judge_what_the_stub_saw(session) -> None:
+    """The stub's account of the run, and the run's verdict on it. The
+    teardown assertion of `no_dial_leaves` fails its test — except where
+    pytest is told not to fail it (xfail): there the record is what the run
+    is failed on. So is a dial that names no test: a child started without
+    PYTEST_CURRENT_TEST, which no assertion could ever have seen."""
+    if _stub_log is None:
+        return
+    try:
+        calls = _stub_log.read_text().splitlines()
+    except OSError:
+        calls = []
+    tags = [_test_of(line.split("\t", 1)[0]) for line in calls]
+    tests = sorted({tag for tag in tags if tag != "<no test>"})
+    loose = [line for line, tag in zip(calls, tags, strict=True) if tag == "<no test>"]
+    left = sorted(_DIALS_LEFT)
+    if calls:
+        _session_notes.append(
+            f"[conwrt] ssh stub intercepted {len(calls)} escaped network call(s) from "
+            f"{len(tests)} test(s); {_stub_log.parent.name}/{_stub_log.name} names each call:")
+        _session_notes.extend(f"[conwrt]   {nodeid}" for nodeid in tests)
+    if loose:
+        _session_notes.append(
+            f"[conwrt] {len(loose)} of them name no test — a child was started without "
+            "PYTEST_CURRENT_TEST, and the guard cannot attribute them:")
+        _session_notes.extend(f"[conwrt]   {line.split(chr(9), 1)[-1][:160]}" for line in loose[:10])
+    if left:
+        _session_notes.append(
+            f"[conwrt] a dial left {len(left)} test(s) that the guard could not fail (xfail?):")
+        _session_notes.extend(f"[conwrt]   {nodeid}" for nodeid in left)
+    if loose or left:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def _new_stub_log() -> Path:
+    """This session's call log, empty. A file per session would collect in
+    test-results/ for as long as the checkout: a day old is swept."""
+    SSH_STUB_CALLS_DIR.mkdir(parents=True, exist_ok=True)
+    for old in [*SSH_STUB_CALLS_DIR.glob("ssh-stub-calls.*.log"),
+                SSH_STUB_CALLS_DIR / "ssh-stub-calls.log"]:
+        try:
+            if time.time() - old.stat().st_mtime > _STUB_LOG_KEEP:
+                old.unlink()
+        except OSError:
+            pass
+    handle, name = tempfile.mkstemp(prefix=f"ssh-stub-calls.{os.getpid()}.", suffix=".log",
+                                    dir=SSH_STUB_CALLS_DIR)
+    os.close(handle)
+    return Path(name)
+
+
+def _retire_stub(stub_dir: Path, old_path: str) -> None:
+    """At process end — after the threads a test left behind are joined:
+    until then the stub is what a late dial reaches, not the network."""
+    os.environ["PATH"] = old_path
+    shutil.rmtree(stub_dir, ignore_errors=True)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _ssh_egress_stub():
+    global _stub_log
     if os.environ.get("CONWRT_REAL_NETWORK") == "1":
         yield
         return
     stub_dir = Path(tempfile.mkdtemp(prefix="conwrt-ssh-stub-"))
-    log_path = SSH_STUB_CALLS
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text("")
+    log_path = _new_stub_log()
     for tool in ("ssh", "scp", "sftp"):
         stub = stub_dir / tool
         stub.write_text(
@@ -93,19 +170,9 @@ def _ssh_egress_stub():
     os.environ["CONWRT_SSH_STUB_LOG"] = str(log_path)
     old_path = os.environ["PATH"]
     os.environ["PATH"] = f"{stub_dir}:{old_path}"
-    try:
-        yield
-    finally:
-        os.environ["PATH"] = old_path
-        shutil.rmtree(stub_dir, ignore_errors=True)
-        if log_path.exists():
-            calls = log_path.read_text().splitlines()
-            tests = sorted({line.split("\t", 1)[0].split(" (")[0] for line in calls})
-            if calls:
-                _session_notes.append(
-                    f"[conwrt] ssh stub intercepted {len(calls)} escaped network call(s) from "
-                    f"{len(tests)} test(s); {log_path.parent.name}/{log_path.name} names each call:")
-                _session_notes.extend(f"[conwrt]   {nodeid}" for nodeid in tests)
+    _stub_log = log_path
+    atexit.register(_retire_stub, stub_dir, old_path)
+    yield
 
 
 @pytest.fixture
@@ -120,10 +187,10 @@ def stubbed_dials() -> Callable[[], list[str] | None]:
         log = os.environ.get("CONWRT_SSH_STUB_LOG")
         if not log:
             return None
-        test = os.environ.get("PYTEST_CURRENT_TEST", "").split(" (")[0]
+        test = _test_of(os.environ.get("PYTEST_CURRENT_TEST", ""))
         with open(log, encoding="utf-8", errors="replace") as handle:
             return [line.split("\t", 2)[2] for line in handle.read().splitlines()
-                    if line.split("\t", 1)[0].split(" (")[0] == test]
+                    if _test_of(line.split("\t", 1)[0]) == test]
     return read
 
 
@@ -133,10 +200,16 @@ def no_dial_leaves(stubbed_dials):
     level): each of its tests fails at teardown if the stub saw a dial from
     it. Green on a dial nobody mocked is the "passes on the wrong path" shape
     (#1394, #1097); where a dial is MEANT to fail, a test says so with
-    `stubbed_dials` instead.
+    `stubbed_dials` instead. The dial is recorded as well as raised: for a
+    test pytest is not to fail (xfail) the assertion is swallowed, and the
+    record is what the run is failed on (pytest_sessionfinish). A dial from
+    an earlier test's leftover thread is named under the test running at
+    the time — look to the spawner, not to the test named.
     """
     yield
     dials = stubbed_dials()
+    if dials:
+        _DIALS_LEFT[_test_of(os.environ.get("PYTEST_CURRENT_TEST", ""))] = dials
     assert not dials, f"a dial left this test — mock what it meant to control: {dials}"
 
 
@@ -248,7 +321,7 @@ def _track_resolver():
 
 
 def _here() -> str:
-    return os.environ.get("PYTEST_CURRENT_TEST", "").split(" (")[0]
+    return _test_of(os.environ.get("PYTEST_CURRENT_TEST", ""))
 
 
 class TrackPin:
@@ -521,7 +594,9 @@ def _leaves_nothing_in_the_checkout():
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session, exitstatus):
     """Last, so session fixtures have been torn down first: a path they
-    clean up is not a leftover."""
+    clean up is not a leftover — and what the ssh stub saw is the whole
+    run's by then, on a worker as on the controller."""
+    _judge_what_the_stub_saw(session)
     if os.environ.get("CONWRT_REAL_NETWORK") == "1" or os.environ.get("PYTEST_XDIST_WORKER"):
         return
     _note_what_the_session_left(session)
