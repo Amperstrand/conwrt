@@ -355,6 +355,16 @@ def test_flow_run_proceeds_on_a_supported_or_unversioned_unit(monkeypatch, capsy
     assert "WARNING" not in capsys.readouterr().err
 
 
+def test_flow_run_names_a_release_file_that_names_none_apart(monkeypatch, capsys):
+    """A release file without a release is not "not reported": refused unless
+    the override is set, and then the run says so in its own words."""
+    monkeypatch.setenv("CONWRT_ALLOW_UNSUPPORTED_OPENWRT", "1")
+    started = _stub_unit(monkeypatch, stdout="DISTRIB_ID='OpenWrt'\n")
+    assert cmd_flow(_args(**_RUN)) == 0
+    assert [c[0] for c in started] == ["ssh", "sh"]
+    assert "(OpenWrt no stable release named)" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("answer", [
     dict(returncode=255, stderr="ssh: connect to host 192.168.1.1 port 22: Connection refused\n"),
     dict(returncode=1, stderr="sh: can't get hostname - not enough arguments\n"),   # a shell that cannot answer

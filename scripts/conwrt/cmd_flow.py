@@ -164,8 +164,12 @@ def cmd_flow(args: SimpleNamespace) -> int:
             if reported is not None:
                 require_supported_release(reported)
             env = {**os.environ, "IP": args.ip}
+            # Three answers, named apart: the release; a release file that names
+            # none (seen here only under the override — it is refused otherwise);
+            # and no OpenWrt release file at all.
+            said = reported or ("no stable release named" if reported == "" else "release not reported")
             sys.stderr.write(f"[flow] running {flow.name} on {args.model_id} at {args.ip} "
-                             f"(OpenWrt {reported or 'release not reported'})\n")
+                             f"(OpenWrt {said})\n")
             return subprocess.run(["sh", "-c", script], env=env).returncode
         else:
             raise SystemExit(f"Unknown flow command: {flow_command!r}")
