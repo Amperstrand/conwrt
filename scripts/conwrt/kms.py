@@ -213,13 +213,32 @@ class KmsEndpoint:
     def ssh_argv(self, connect_timeout: int = DEFAULT_CONNECT_TIMEOUT) -> list[str]:
         """The exact ssh command line of one round trip.
 
-        Every option the operator's ssh config could otherwise decide is
-        pinned here, because a setting of theirs must not change what this
-        connection proves: the given key and no other (``IdentitiesOnly``),
-        no prompt (``BatchMode``), no pty, no forwarding, and the host key
-        checked against known_hosts (``StrictHostKeyChecking=yes``). Above
-        all no multiplexing: a config with ``ControlMaster auto`` would ride
-        a connection another key opened, and a key test on it proves nothing.
+        Pinned here, because the operator's ssh config must not decide
+        them: a setting of theirs must not change what this connection
+        proves. No prompt (``BatchMode``), no pty, no port forwarding
+        (``ClearAllForwardings``), no agent or X11 forwarding and no key
+        of ours loaded into the operator's agent (``ForwardAgent``,
+        ``ForwardX11``, ``AddKeysToAgent`` — ``ClearAllForwardings``
+        clears port forwards only), the host key checked against
+        known_hosts (``StrictHostKeyChecking=yes``), and above all no
+        multiplexing: a config with ``ControlMaster auto`` would ride a
+        connection another key opened, and a key test on it proves nothing.
+        A test holds this list against ``ssh -G`` under a config that
+        sets every one of them the other way.
+
+        What the config still decides, said here so no reader overclaims:
+
+        * the given key is offered FIRST; ``IdentitiesOnly`` keeps the
+          agent's keys out, not the ``IdentityFile`` entries the config
+          names for that host. Those are offered after it — so if the
+          given key is refused, a config key the service also accepts
+          would authenticate instead, and the service's audit line names
+          that key. Nothing client-side clears them short of ``-F
+          /dev/null``, which would also drop the aliases a target may be
+          written with.
+        * ``PermitLocalCommand``/``LocalCommand``, ``VerifyHostKeyDNS`` and
+          ``UpdateHostKeys``: the operator's own machine and known_hosts,
+          not what this connection proves to the service.
         """
         return [
             "ssh",
@@ -230,6 +249,9 @@ class KmsEndpoint:
             "-o", "ControlPath=none",
             "-o", "RequestTTY=no",
             "-o", "ClearAllForwardings=yes",
+            "-o", "ForwardAgent=no",
+            "-o", "ForwardX11=no",
+            "-o", "AddKeysToAgent=no",
             "-o", "StrictHostKeyChecking=yes",
             "-o", f"ConnectTimeout={connect_timeout}",
             self.ssh_target,

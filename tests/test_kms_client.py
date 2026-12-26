@@ -67,6 +67,20 @@ def _endpoint(tmp_path: Path) -> kms.KmsEndpoint:
     return kms.KmsEndpoint(ssh_target="kms@192.0.2.10", identity=str(key))
 
 
+# Where a real OpenSSH lives on the hosts this suite runs on. Looked up by
+# path and never through PATH: there the test tier's ssh stub stands first,
+# and running it is a recorded dial. `ssh -G` is the one thing the real
+# binary is asked here — it prints a configuration and connects to nothing.
+_OPENSSH_PATHS = ("/usr/bin/ssh", "/usr/local/bin/ssh", "/opt/homebrew/bin/ssh", "/opt/local/bin/ssh")
+
+
+def _openssh() -> str | None:
+    for candidate in _OPENSSH_PATHS:
+        if os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
 class RecordingRunner:
     """Stands where ``subprocess.run`` stands: records what the transport
     gave it and answers as told."""
@@ -156,7 +170,9 @@ class TestTheTransportWithoutTheStub:
         # this list is the contract. Every option an operator's ssh config
         # could otherwise decide is pinned — above all no multiplexing: a
         # config with ControlMaster auto rides a connection another key
-        # opened, and a key test on that proves nothing.
+        # opened, and a key test on that proves nothing. No agent or X11
+        # forwarding (ClearAllForwardings clears port forwards only), and
+        # no key of ours loaded into the operator's agent.
         assert _endpoint(tmp_path).ssh_argv(7) == [
             "ssh",
             "-i", str(tmp_path / "example-client-key"),
@@ -166,6 +182,9 @@ class TestTheTransportWithoutTheStub:
             "-o", "ControlPath=none",
             "-o", "RequestTTY=no",
             "-o", "ClearAllForwardings=yes",
+            "-o", "ForwardAgent=no",
+            "-o", "ForwardX11=no",
+            "-o", "AddKeysToAgent=no",
             "-o", "StrictHostKeyChecking=yes",
             "-o", "ConnectTimeout=7",
             "kms@192.0.2.10",
@@ -175,17 +194,79 @@ class TestTheTransportWithoutTheStub:
     def test_nothing_else_decides_the_connection(self, tmp_path):
         # No `-F`, `-J`, `-p`, `-t`: no config file of conwrt's own, no jump
         # host, no port, no pty. No user-known-hosts override, no password or
-        # keyboard-interactive, no agent: the host key is checked against
-        # the operator's known_hosts and the one key is offered.
+        # keyboard-interactive, no agent of the operator's, no persistence
+        # of a master: the host key is checked against the operator's
+        # known_hosts and the one key is offered first. (What the config
+        # still decides — its own IdentityFile entries after that key —
+        # `KmsEndpoint.ssh_argv` says.)
         argv = _endpoint(tmp_path).ssh_argv()
         for flag in ("-F", "-J", "-p", "-t", "-f", "-N", "-A", "-X", "-l"):
             assert flag not in argv, flag
         values = [argv[i + 1] for i, item in enumerate(argv) if item == "-o"]
         assert all("=" in value for value in values)
         for forbidden in ("UserKnownHostsFile", "PasswordAuthentication", "KbdInteractiveAuthentication",
-                          "ProxyCommand", "ProxyJump", "ForwardAgent", "IdentityAgent", "ControlPersist"):
+                          "ProxyCommand", "ProxyJump", "IdentityAgent", "ControlPersist"):
             assert not any(value.startswith(forbidden + "=") for value in values), forbidden
         assert argv.count("-i") == 1 and argv[argv.index("-i") + 1] == str(tmp_path / "example-client-key")
+
+    def test_the_pins_hold_against_a_config_that_sets_the_opposite(self, tmp_path):
+        # `ssh -G` prints the configuration ssh WOULD use and connects to
+        # nothing: the one honest proof that a command-line option beats a
+        # config file. The config here sets, for every host, each thing the
+        # client pins the other way — the shape of an operator's `~/.ssh/
+        # config` that carries `ControlMaster auto` for the lab host.
+        # The real OpenSSH is taken by path, never through PATH, where the
+        # test tier's ssh stub stands first.
+        ssh = _openssh()
+        if ssh is None:
+            pytest.skip("no OpenSSH at a known path — `ssh -G` cannot be run here")
+        endpoint = _endpoint(tmp_path)
+        config = tmp_path / "ssh_config"
+        config.write_text(
+            "Host *\n"
+            "  ControlMaster auto\n"
+            f"  ControlPath {tmp_path / 'stub-%C'}\n"
+            "  ControlPersist 10m\n"
+            "  ForwardAgent yes\n"
+            "  ForwardX11 yes\n"
+            "  AddKeysToAgent yes\n"
+            "  LocalForward 8080 127.0.0.1:80\n"
+            "  PermitLocalCommand yes\n"
+            f"  IdentityFile {tmp_path / 'config-named-key'}\n"
+        )
+        pinned = endpoint.ssh_argv()
+        assert pinned[-1] == kms.REMOTE_COMMAND and pinned[-2] == endpoint.ssh_target
+        shown = subprocess.run(
+            [ssh, "-G", "-F", str(config), *pinned[1:-1]],
+            capture_output=True, text=True, check=True, timeout=30,
+        ).stdout
+        effective = {}
+        for line in shown.splitlines():
+            key, _, value = line.partition(" ")
+            effective.setdefault(key, value.lower())
+
+        def is_yes(key: str) -> bool:
+            # OpenSSH prints a yes/no setting as `yes` or as `true`,
+            # by version: both mean it.
+            return effective[key] in ("yes", "true")
+
+        assert effective["controlmaster"] in ("no", "false")
+        # A ControlPath of `none` is printed as no line at all; the
+        # config's path would be printed.
+        assert effective.get("controlpath", "none") == "none"
+        assert not is_yes("forwardagent")
+        assert not is_yes("forwardx11")
+        assert not is_yes("addkeystoagent")
+        assert is_yes("clearallforwardings")
+        assert not is_yes("requesttty")
+        assert is_yes("batchmode")
+        assert is_yes("stricthostkeychecking")
+        assert is_yes("identitiesonly")
+        # The config was read at all: what the client does not pin is the
+        # config's (the operator's own machine, nothing the connection
+        # proves to the service) — so the assertions above held against a
+        # config in force, not an ignored one.
+        assert is_yes("permitlocalcommand")
 
     def test_the_request_goes_on_stdin_as_the_services_json(self, tmp_path):
         runner = RecordingRunner(stdout=json.dumps({"scheme": kms.SCHEME, "values": {"wg": {"value": STUB_WG}}}).encode())
