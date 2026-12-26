@@ -786,6 +786,14 @@ miss — both are upstream mesh11sd 7.3.1 issues.
 
 **When it bites:** adding a client that only makes sense on the host (the fleet key service's) and reaching for it from `profile/apply.py`. **Fix:** inject it. `apply_plan(resolve_secret=…)` takes a callable and `profile/apply.py` imports nothing of the client; `conwrt/postflash.py` looks it up with `importlib.util.find_spec("conwrt.kms")`, the way `conwrt/cli.py` registers `cmd_flow`, and passes `None` where it is not installed — the applier then refuses a plan that carries a reference before anything is sent.
 
+### A `secret://` value is one reference or refused — nothing else resolves it here
+
+**Rule:** on the Python plan path a value that spells `secret://` must be exactly one key service reference, `secret://kms/<id>/<purpose>`. Any other spelling — `secret://env/NAME` or `secret://file/path` (ADR-0006's, which the Rust apply paths' store resolves), a malformed reference, one glued to other text — is refused where the plan is built (`profile.plan.check_kms_reference`: every string use-case parameter, every string inside a list or table parameter, a Wi-Fi key) and so is the root password's place on any path (`config.load_config`, `builder.build_plan`, the password audit, `conwrt flash` before any device contact). A last net, `profile.builder._record_kms_references`, refuses a step whose script carries a `secret://` that is not a whole reference, whatever route it took.
+
+**Why:** the Python plan layer has one resolver, the key service's. A value of another scheme written into a script reaches the unit as its literal text — the "key" is then a string anyone who knows the convention can type — and the run reads as configured. The independent review of #1457 saw it: with `secret://file/etc/example.psk` as a use-case parameter, the applier sent that literal text to the (stand-in) unit and the run returned the IP.
+
+**When it bites:** (1) a profile written for the Rust planner (`examples/profile.v1/*.toml` uses `secret://file/…`) given to `conwrt configure`: refused now, by the parameter's name — the value has to come another way on this path. (2) A parameter that is a list of tables (`net_roles` `uplinks`): the check walks into it and names the element (`uplinks[1]`). (3) Two predicates nearly shared a name: `profile.render.names_a_secret(script)` asks whether a script names a secret *field*; the one behind these guards is `profile.plan.is_secret_reference(value)`.
+
 ## OpenWrt below 25.12.7 is refused, with one way out (2026-12-26)
 
 The minimum supported release is **25.12.7** (owner ruling 2026-12-25;

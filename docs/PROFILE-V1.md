@@ -162,6 +162,11 @@ A value that starts with `secret://` is a reference, resolved on the
   Python applier behind `conwrt configure` is the path that fetches it
   (README, "Per-device keys from the key service").
 
+The other way round does not hold: `env` and `file` references resolve
+on the Rust apply paths only. The Python plan layer (`conwrt configure`,
+which reads `config.toml`, not these files) has no resolver for them, and
+refuses such a value where the plan is built, by the parameter's name.
+
 The value never enters a plan, a log or an error: the plan carries the
 reference, the apply script carries the value (and is not printed), and
 a device-side check compares a SHA-256 digest. A reference that cannot
