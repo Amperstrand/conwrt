@@ -1,17 +1,14 @@
 # golden: conwrt 1.x output of scripts/use_cases/vpn_providers/nordvpn.py build_configure — regenerate with the command in tests/use_case_goldens.rs
 # --- NordVPN NordLynx WireGuard VPN (access token, server 'de500.nordvpn.com' (endpoint de500.nordvpn.com:51820)) ---
 cat > /tmp/vpn_setup.sh << 'VPN_SETUP_EOF'
-# JSON parsing: try jq, install via apk (OpenWrt >=25.x) or opkg (<=24.x)
+# jq, which the server-selection filters of some providers need: install via apk (OpenWrt >=25.x) or opkg (<=24.x)
 if ! command -v jq >/dev/null 2>&1; then
     apk add jq >/dev/null 2>&1 || { opkg update >/dev/null 2>&1 && opkg install jq >/dev/null 2>&1; }
 fi
 json_get() {
-    # $1 = key name; reads JSON from stdin; returns first string value
-    if command -v jq >/dev/null 2>&1; then
-        jq -r ".$1 // empty"
-    else
-        tr -d '\n' | sed "s/.*\"$1\"[[:space:]]*:[[:space:]]*//" | sed 's/[,"].*//' | tr -d '"'
-    fi
+    # $1 = key name; reads JSON from stdin; prints the value, nothing for null/false/missing.
+    # ucode ships in every 25.x image and json() is a real parser.
+    ucode -e 'let d = json(require("fs").readfile("/dev/stdin")); let v = d[ARGV[0]]; if (v == null || v === false) exit(0); let t = type(v); if (t == "object" || t == "array") printf("%J\n", v); else if (v === true) print("true\n"); else print(v, "\n");' "$1"
 }
 
 WG_PRIV="STUBPRIVKEYbase64filledfortestonly0000="

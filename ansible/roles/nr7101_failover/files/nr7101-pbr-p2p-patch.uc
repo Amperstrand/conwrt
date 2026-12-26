@@ -36,6 +36,8 @@
 //
 // USAGE  ucode nr7101-pbr-p2p-patch.uc /etc/init.d/pbr
 
+'use strict';
+
 import { readfile, writefile } from 'fs';
 
 const MARKER = 'nr7101-p2p';

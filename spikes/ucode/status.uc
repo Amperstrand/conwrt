@@ -4,7 +4,7 @@
 // conwrt's generated shell reads system state out of JSON with text tools:
 //   ubus call network.interface."$1" status | grep -q '"up":[ ]*true'
 //   ubus call ... | grep -o '"l3_device": *"[^"]*"' | cut -d'"' -f4
-//   tr -d '\n' | sed "s/.*\"$1\"[[:space:]]*:[[:space:]]*//" | sed 's/[,"].*//' | tr -d '"'
+//   tr -d '\n' | sed "s/.*\"$1\"[[:space:]]*:[[:space:]]*//" | sed 's/[,"].*//' | tr -d '"'   (json_get(), until U1)
 //   (plus awk match()/gsub() scrapes of `ndsctl json`, and `echo k=$(...)` probing)
 // ucode has a JSON parser and a ubus client, so the same reads are property accesses.
 //

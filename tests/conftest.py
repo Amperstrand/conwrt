@@ -600,3 +600,32 @@ def pytest_sessionfinish(session, exitstatus):
     if os.environ.get("CONWRT_REAL_NETWORK") == "1" or os.environ.get("PYTEST_XDIST_WORKER"):
         return
     _note_what_the_session_left(session)
+
+
+# ---------------------------------------------------------------------------
+# Which ucode interpreter the on-device-ucode tests run on (ADR-0017):
+# tests/ucode_interpreter.py says which one, and makes an interpreter that does
+# not run a failure rather than a skip. The fixture lives here, not as an import
+# in each test module: a test takes it as a parameter of the same name, and an
+# imported name reused as a parameter is F811 to ruff. Imported here, not at the
+# top: a conftest that fails to import takes every test with it.
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def ucode_env(monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str]:
+    """The interpreter under test as (binary, LD_LIBRARY_PATH), with its libraries in
+    the environment child processes inherit. There is no module path to set: ucode reads
+    none from the environment (tests/ucode_interpreter.py)."""
+    from ucode_interpreter import resolve
+
+    chosen = resolve()
+    if chosen is None:
+        pytest.skip("no usable ucode interpreter: set UCODE=..., or run scripts/ucode-toolchain.sh build")
+    _, lib = chosen
+    if lib:
+        monkeypatch.setenv("LD_LIBRARY_PATH", lib)
+    else:
+        # not an empty value: in a search list an empty entry can mean the current directory
+        monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
+    return chosen

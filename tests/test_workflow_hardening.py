@@ -436,6 +436,7 @@ def test_pip_hash_detectors_fire_on_seeded_divergences(tmp_path):
         "ci.yml",
         "integration.yml",
         "rust.yml",
+        "ucode.yml",
         "vm-lifecycle.yml",
         "vpn-drift-watch.yml",
     }

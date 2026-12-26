@@ -8,18 +8,60 @@
 // and house rules that are hand-written per site today become engine behaviour:
 //
 //   1. clean baseline  - refuse a config that carries staged changes (abort by
-//                        default; --on-dirty=revert discards them first)
+//                        default; --on-dirty=revert-foreign discards them first, and
+//                        that means every staged change of that config, whoever staged
+//                        it - see the libuci note on staging below)
 //   2. value readback  - every staged value is read back and compared BEFORE commit,
 //                        and again from a fresh cursor AFTER commit
 //   3. no shell        - values are data (libuci calls); services run as argv arrays.
 //                        only `shell` ops and command checks reach a shell; both are counted
 //   4. one JSON report - the host parses a document, not `echo k=$(...)` text
+//   5. names           - config, section, option and type are held to uci's identifier
+//                        rules before anything is touched, and no string field may carry
+//                        a control character. libuci does NOT check: through its API an
+//                        option called "bad option" is accepted and written
+//   6. converge        - a rerun is refused, never duplicated. libuci is glad to add a
+//                        second section under a name that exists, and to append a list
+//                        value that is already there (both seen on hardware)
+//   7. commit = a changed file
+//                      - a config is listed under `committed` only if its FILE changed.
+//                        libuci reports success for a commit that has no delta, and
+//                        rewrites the file unchanged for one with no net effect
 //
 // Delivered like today's script: the host streams this file plus one trailing
-// `exit(main_plan(<plan text as a string literal>, ARGV));` line through stdin
-// (`ucode -`), so nothing is installed on the device. run.py is the host harness.
+// `exit(main_plan(<plan text as a string literal>, <flags as an array literal>));` line
+// through stdin (`ucode -`), so nothing is installed on the device. run.py is the host
+// harness.
+//
+// ucode note: the flags go IN that line, not on the command line. That is the one form
+// that works on every 25.12 interpreter. The interpreter 25.12.7 ships (2026-07-09) does
+// pass `ucode - --dry-run` through to ARGV; 25.12.0 to 25.12.6 (2026-01-16) parse each
+// character as an interpreter option instead - the flag never arrives, `--on-dirty=…`
+// becomes `-o n-dirty=…` (a bytecode file in the cwd) - and the program runs WITHOUT
+// the flag, exit 0. A requested dry run applies for real there.
+//
+// ucode note: no 25.12 interpreter through 25.12.7 has a `throw` statement - upstream
+// added it on 2026-10-19, after the 25.12.7 commit - so every `throw X;` is a syntax
+// error there (exit 255, nothing runs). `die(X)` is the raise: the same catchable
+// { message, stacktrace } exception, on each of them and on a 2026-11 host build.
+//
+// ucode note: a string cannot be indexed. `s[i]` is a run-time "Reference error:
+// left-hand side expression is not an array or object" (exit 254), which a compile
+// gate cannot see; take a byte with `substr(s, i, 1)`.
 //
 // ucode note: in `for (let k, v in x)` the KEY comes first (index or property name).
+//
+// libuci note (staging): uci_set_savedir() APPENDS the given directory to a delta
+// search list that already holds /tmp/.uci, and every load applies <dir>/<config> for
+// each directory in that list. The save-dir argument therefore isolates where changes
+// are WRITTEN, not which staged changes a load SEES: `changes(cfg)` reports every
+// staged change of that config NAME, whoever staged it, and `revert(cfg)` discards all
+// of them. For a plan against /etc/config that is what the baseline gate wants (staged
+// changes exist -> refuse). It is why the flag is `--on-dirty=revert-foreign` and not
+// `--on-dirty=revert`: on a live unit it discards another process's staged changes - a
+// service's working set, LuCI's unsaved edits. And it is why a scratch test on a live
+// unit must use config names no real delta uses (found on hardware, 2026-12-25:
+// docs/ucode/BENCH-BASELINE-2026-12-25.md).
 //
 // Op set (mirrors scripts/profile/ops.py and PlanOp in crates/conwrt-core):
 //   uci_set     {config, section, option, value}
@@ -30,12 +72,17 @@
 //   shell       {command}                                escape hatch, always reported
 //   check       {uci: {config, section, option, equals|in_list|absent}} | {command}
 //
+// `section` names a section, or refers to an anonymous one as @type[index]. `option`
+// is ".type" only in a check: section metadata, visible through get_all(), not get().
+//
 // One plan = one transaction: all uci ops stage, verify, commit; service/shell/check
 // ops run in plan order afterwards. Multi-phase plans are split on the host.
 //
-// Exit: 0 ok | 1 invalid plan or usage | 2 aborted, nothing committed (all reverted)
-//       3 dirty baseline (refused)     | 4 committed -- possibly only part of a multi-config
-//       plan; `committed` in the report says which -- but a later step failed
+// Exit: 0 ok | 1 invalid plan or usage | 2 aborted, nothing committed (all reverted) -
+//       also a rerun that would duplicate | 3 dirty baseline (refused) |
+//       4 committed -- possibly only part of a multi-config plan, or a commit that did
+//       not change the file; `committed` in the report says which -- but a later step
+//       failed
 
 'use strict';
 
@@ -44,8 +91,21 @@ import * as fs from "fs";
 
 const EXIT = { ok: 0, invalid: 1, aborted: 2, dirty: 3, post: 4 };
 const UCI_OPS = [ "uci_set", "uci_add", "uci_add_list", "uci_delete" ];
+const ON_DIRTY = [ "abort", "revert-foreign" ];
 const SVC_NAME = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
 const SVC_ACTIONS = [ "start", "stop", "restart", "reload", "enable", "disable", "boot" ];
+
+// libuci's own rules for names (util.c, uci_validate_str): a NAME - a section or an
+// option - is letters, digits and underscore; a PACKAGE, the config file, may also
+// contain a hyphen. The library checks them when it PARSES a file, not when a program
+// calls set()/add()/rename(), so they are checked here first. A section TYPE is held
+// to the package rule: stricter than libuci, which allows more and writes the type
+// unquoted.
+const UCI_NAME = /^[A-Za-z0-9_]+$/;
+const UCI_PACKAGE = /^[A-Za-z0-9_-]+$/;
+// libuci's extended reference to an anonymous section. libuci also takes an empty type
+// and a negative index; a plan does not - both depend on position.
+const UCI_ANON = /^@[A-Za-z0-9_-]+\[\d+\]$/;
 
 function env(name, dflt)
 {
@@ -60,13 +120,52 @@ function estr(e)
 	return sprintf("%s", e);
 }
 
+function has_control_chars(v)
+{
+	// Byte by byte. A NUL or DEL can arrive through JSON ("\u0000"), and a regex class
+	// cannot name them in ucode. Every non-ASCII byte is 0x80 or above.
+	for (let i = 0; i < length(v); i++) {
+		let b = ord(substr(v, i, 1));
+		if (b < 0x20 || b == 0x7f)
+			return true;
+	}
+	return false;
+}
+
 function need(v, what)
 {
 	if (type(v) != "string" || length(v) == 0)
-		throw `plan invalid: ${what} must be a non-empty string`;
-	// the same line sh_quote() draws (scripts/shell_safe.py): no control characters
-	if (index(v, "\n") >= 0 || index(v, "\r") >= 0 || length(replace(v, chr(0), "")) != length(v))
-		throw `plan invalid: ${what} must not contain control characters`;
+		die(`plan invalid: ${what} must be a non-empty string`);
+	// the line sh_quote() draws (scripts/shell_safe.py), drawn wider: every C0 control
+	// character and DEL. None has a place in a uci value, a name or an argv element.
+	if (has_control_chars(v))
+		die(`plan invalid: ${what} must not contain control characters`);
+	return v;
+}
+
+function shaped(v, what, pattern, rule)
+{
+	need(v, what);
+	if (!match(v, pattern))
+		die(`plan invalid: ${what} must be ${rule}, not ${sprintf("%J", v)}`);
+	return v;
+}
+
+function need_name(v, what)
+{
+	return shaped(v, what, UCI_NAME, "a uci name (letters, digits, underscore)");
+}
+
+function need_package(v, what)
+{
+	return shaped(v, what, UCI_PACKAGE, "a uci package name (letters, digits, underscore, hyphen)");
+}
+
+function need_target(v, what)
+{
+	need(v, what);
+	if (!match(v, UCI_NAME) && !match(v, UCI_ANON))
+		die(`plan invalid: ${what} must be a uci section name or an anonymous reference @type[index], not ${sprintf("%J", v)}`);
 	return v;
 }
 
@@ -119,49 +218,52 @@ function validate(op, i)
 
 	switch (op.op) {
 	case "uci_set":
-		need(op.config, `${at}.config`);
-		need(op.section, `${at}.section`);
-		need(op.option, `${at}.option`);
+		need_package(op.config, `${at}.config`);
+		need_target(op.section, `${at}.section`);
+		need_name(op.option, `${at}.option`);
 		need(op.value, `${at}.value`);
 		break;
 
 	case "uci_add":
-		need(op.config, `${at}.config`);
-		need(op.type, `${at}.type`);
+		need_package(op.config, `${at}.config`);
+		shaped(op.type, `${at}.type`, UCI_PACKAGE, "a uci section type (letters, digits, underscore, hyphen)");
+		// the name of a section being created: it has to be addressable afterwards
 		if (op.name != null)
-			need(op.name, `${at}.name`);
+			need_name(op.name, `${at}.name`);
 		if (op.options != null) {
 			if (type(op.options) != "object")
-				throw `plan invalid: ${at}.options must be an object`;
-			for (let k, v in op.options)
+				die(`plan invalid: ${at}.options must be an object`);
+			for (let k, v in op.options) {
+				need_name(k, `${at}.options.${k}`);
 				need(v, `${at}.options.${k}`);
+			}
 		}
 		break;
 
 	case "uci_add_list":
-		need(op.config, `${at}.config`);
-		need(op.section, `${at}.section`);
-		need(op.option, `${at}.option`);
+		need_package(op.config, `${at}.config`);
+		need_target(op.section, `${at}.section`);
+		need_name(op.option, `${at}.option`);
 		if (type(op.values) != "array" || length(op.values) == 0)
-			throw `plan invalid: ${at}.values must be a non-empty array`;
+			die(`plan invalid: ${at}.values must be a non-empty array`);
 		for (let n, v in op.values)
 			need(v, `${at}.values[${n}]`);
 		break;
 
 	case "uci_delete":
-		need(op.config, `${at}.config`);
-		need(op.section, `${at}.section`);
+		need_package(op.config, `${at}.config`);
+		need_target(op.section, `${at}.section`);
 		if (op.option != null)
-			need(op.option, `${at}.option`);
+			need_name(op.option, `${at}.option`);
 		break;
 
 	case "service":
 		need(op.service, `${at}.service`);
 		need(op.action, `${at}.action`);
 		if (!match(op.service, SVC_NAME) || index(op.service, "..") >= 0)
-			throw `plan invalid: ${at}.service must be a plain init.d script name`;
+			die(`plan invalid: ${at}.service must be a plain init.d script name`);
 		if (index(SVC_ACTIONS, op.action) < 0)
-			throw `plan invalid: ${at}.action must be one of ${join(", ", SVC_ACTIONS)}`;
+			die(`plan invalid: ${at}.action must be one of ${join(", ", SVC_ACTIONS)}`);
 		break;
 
 	case "shell":
@@ -170,28 +272,34 @@ function validate(op, i)
 
 	case "check":
 		if (type(op.uci) == "object") {
-			need(op.uci.config, `${at}.uci.config`);
-			need(op.uci.section, `${at}.uci.section`);
-			need(op.uci.option, `${at}.uci.option`);
+			need_package(op.uci.config, `${at}.uci.config`);
+			need_target(op.uci.section, `${at}.uci.section`);
+			if (op.uci.option != ".type")
+				need_name(op.uci.option, `${at}.uci.option`);
+			if (op.uci.equals != null)
+				need(op.uci.equals, `${at}.uci.equals`);
+			if (op.uci.in_list != null)
+				need(op.uci.in_list, `${at}.uci.in_list`);
 			let n = 0;
 			if (op.uci.equals != null) n++;
 			if (op.uci.in_list != null) n++;
 			if (op.uci.absent != null) n++;
 			if (n != 1)
-				throw `plan invalid: ${at}.uci needs exactly one of equals, in_list, absent`;
+				die(`plan invalid: ${at}.uci needs exactly one of equals, in_list, absent`);
 			if (op.uci.absent != null && op.uci.absent != true)
-				throw `plan invalid: ${at}.uci.absent must be true when given`;
+				die(`plan invalid: ${at}.uci.absent must be true when given`);
 		}
 		else if (type(op.command) == "string" && length(op.command) > 0) {
 			// a read-only check command, run with sh -c exactly like conwrt-provision's
+			need(op.command, `${at}.command`);
 		}
 		else {
-			throw `plan invalid: ${at} needs "uci": {...} or "command": "..."`;
+			die(`plan invalid: ${at} needs "uci": {...} or "command": "..."`);
 		}
 		break;
 
 	default:
-		throw `plan invalid: ${at}.op '${op.op}' is not a known op`;
+		die(`plan invalid: ${at}.op '${op.op}' is not a known op`);
 	}
 }
 
@@ -201,7 +309,7 @@ function finish(report)
 	return report.exit;
 }
 
-// Entry point. `plan` is the parsed JSON document, `argv` the interpreter arguments.
+// Entry point. `plan` is the parsed JSON document, `argv` the flags.
 function run(plan, argv)
 {
 	let report = {
@@ -241,35 +349,58 @@ function run(plan, argv)
 	function ok(res, at, what)
 	{
 		if (!res)
-			throw `${at}: ${what}: ${cursor.error()}`;
+			die(`${at}: ${what}: ${cursor.error()}`);
+	}
+
+	function section_exists(config, name)
+	{
+		// get_all() answers null and records "Entry not found" for a section that is
+		// not there; it does not raise.
+		return type(cursor.get_all(config, name)) == "object";
+	}
+
+	// What a list op appends to: the option's items. A string option counts as a list
+	// of one, because that is what libuci turns it into.
+	function items_of(config, section, option)
+	{
+		let got = cursor.get(config, section, option);
+		if (type(got) == "array")
+			return got;
+		return (got == null) ? [] : [ got ];
 	}
 
 	try {
 		for (let a in argv ?? []) {
 			if (a == "--dry-run")
 				opts.dry_run = true;
-			else if (a == "--on-dirty=revert") {
-				opts.on_dirty = "revert";
+			else if (a == "--on-dirty=revert-foreign") {
+				opts.on_dirty = "revert-foreign";
 				opts.on_dirty_cli = true;
 			}
 			else if (a == "--on-dirty=abort") {
 				opts.on_dirty = "abort";
 				opts.on_dirty_cli = true;
 			}
+			else if (a == "--on-dirty=revert")
+				die(`usage: '${a}' was renamed '--on-dirty=revert-foreign', because that is what it does: it discards EVERY staged change of a config, whoever staged it - another process's included`);
 			else
-				throw `usage: unknown argument '${a}' (expected --dry-run, --on-dirty=abort|revert)`;
+				die(`usage: unknown argument '${a}' (expected --dry-run, --on-dirty=abort|revert-foreign)`);
 		}
 
 		if (type(plan) != "object" || type(plan.ops) != "array")
-			throw 'plan invalid: expected an object with an "ops" array';
+			die('plan invalid: expected an object with an "ops" array');
+		if (plan.id != null)
+			need(plan.id, "plan.id");
+		if (plan.on_dirty != null && !(plan.on_dirty in ON_DIRTY))
+			die(`plan invalid: plan.on_dirty ${sprintf("%J", plan.on_dirty)} is not one of ${join(", ", ON_DIRTY)} (--on-dirty=revert is now --on-dirty=revert-foreign: it discards every staged change of a config, whoever staged it)`);
 		report.plan = (type(plan.id) == "string") ? plan.id : null;
 		report.dry_run = opts.dry_run || plan.dry_run == true;
 		// an explicit command-line flag outranks the plan
-		report.on_dirty = (opts.on_dirty_cli || !(plan.on_dirty in [ "abort", "revert" ])) ? opts.on_dirty : plan.on_dirty;
+		report.on_dirty = (opts.on_dirty_cli || plan.on_dirty == null) ? opts.on_dirty : plan.on_dirty;
 
 		for (let i, op in plan.ops) {
 			if (type(op) != "object")
-				throw `plan invalid: ops[${i}] is not an object`;
+				die(`plan invalid: ops[${i}] is not an object`);
 			validate(op, i);
 		}
 
@@ -277,14 +408,14 @@ function run(plan, argv)
 		let savedir = env("CONWRT_UCI_SAVEDIR", "/tmp/.uci");
 		let initd = env("CONWRT_INITD", "/etc/init.d");
 		if (!fs.access(confdir + "/.", "x"))
-			throw `plan invalid: uci config directory '${confdir}' does not exist`;
+			die(`plan invalid: uci config directory '${confdir}' does not exist`);
 
 		// 1. clean baseline
 		stage = "baseline";
 
 		cursor = uci.cursor(confdir, savedir);
 		if (cursor == null)
-			throw `uci: cannot open cursor on '${confdir}'`;
+			die(`uci: cannot open cursor on '${confdir}'`);
 
 		for (let op in plan.ops)
 			if (index(UCI_OPS, op.op) >= 0)
@@ -293,11 +424,11 @@ function run(plan, argv)
 
 		for (let cfg in report.touched) {
 			if (fs.access(`${confdir}/${cfg}`, "r") && !cursor.load(cfg))
-				throw `uci: cannot load '${cfg}': ${cursor.error()}`;
+				die(`uci: cannot load '${cfg}': ${cursor.error()}`);
 			if ((length(cursor.changes(cfg)) ?? 0) > 0) {
 				if (report.on_dirty == "abort" || report.dry_run) {
 					report.staged[cfg] = cursor.changes(cfg);
-					return fail(EXIT.dirty, `uci '${cfg}' carries uncommitted changes from an earlier run (staging debris in ${savedir}); revert them, or pass --on-dirty=revert (a dry run never discards them)`, false);
+					return fail(EXIT.dirty, `uci '${cfg}' carries uncommitted changes from an earlier run or another process (staging debris in ${savedir}); revert them, or pass --on-dirty=revert-foreign (it discards EVERY staged change of '${cfg}', whoever staged it; a dry run never discards them)`, false);
 				}
 				cursor.revert(cfg);
 				push(report.reverted, cfg);
@@ -316,6 +447,11 @@ function run(plan, argv)
 				break;
 
 			case "uci_add": {
+				// libuci adds a second section under a name that exists without a word
+				// (seen on hardware: a rerun wrote a second, empty section). Duplicate
+				// named sections are the dnsmasq crash class. A rerun converges or stops.
+				if (op.name != null && section_exists(op.config, op.name))
+					die(`ops[${i}] uci_add: a section named '${op.name}' already exists in '${op.config}' - already exists, plans must converge`);
 				let gen = cursor.add(op.config, op.type);
 				ok(gen, at, "add");
 				if (op.name != null)
@@ -330,12 +466,20 @@ function run(plan, argv)
 				break;
 			}
 
-			case "uci_add_list":
+			case "uci_add_list": {
+				// the same for lists: libuci appends a value that is already there (a
+				// rerun wrote the entry twice)
+				let have = items_of(op.config, op.section, op.option);
+				let appended = []; // what this op itself staged so far
 				for (let n, v in op.values) {
+					if (index(have, v) >= 0 || index(appended, v) >= 0)
+						die(`ops[${i}] uci_add_list: ${sprintf("%J", v)} is already in ${where(op)} - already there, plans must converge`);
 					ok(cursor.list_append(op.config, op.section, op.option, v), at, `append [${n}]`);
+					push(appended, v);
 					push(expects, { i: i, config: op.config, section: op.section, option: op.option, in_list: v });
 				}
 				break;
+			}
 
 			case "uci_delete":
 				if (op.option != null) {
@@ -370,12 +514,24 @@ function run(plan, argv)
 			return finish(report);
 		}
 
-		// 3. commit, then prove persistence from a cursor that never saw the staging
+		// 3. commit. A config is `committed` only if its FILE changed: libuci answers
+		//    success for a commit that has no delta, and rewrites the file unchanged
+		//    for one with no net effect. Neither is a commit.
 		stage = "commit";
+		let unchanged = [];
 		for (let cfg in report.touched) {
+			if ((length(cursor.changes(cfg)) ?? 0) == 0)
+				continue; // nothing staged for this config: nothing to commit
+			let path = `${confdir}/${cfg}`;
+			let before = fs.readfile(path);
 			ok(cursor.commit(cfg), "commit", cfg);
-			push(report.committed, cfg);
+			if (before == fs.readfile(path))
+				push(unchanged, cfg); // never listed under `committed`
+			else
+				push(report.committed, cfg);
 		}
+		if (length(unchanged) > 0)
+			return fail(EXIT.post, `commit of ${join(", ", unchanged)} reported success but left the file byte-identical although changes were staged: nothing changed, and it is not listed under committed`, false);
 
 		stage = "persisted-readback";
 		let after = uci.cursor(confdir, savedir);
@@ -443,7 +599,7 @@ function run(plan, argv)
 	}
 }
 
-// Entry point for streamed delivery: `exit(main_plan("<plan text>", ARGV));`.
+// Entry point for streamed delivery: `exit(main_plan("<plan text>", ["--dry-run"]));`.
 // A plan that is not valid JSON still produces a report and exit code 1.
 function main_plan(text, argv)
 {
