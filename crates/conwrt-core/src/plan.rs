@@ -15,7 +15,7 @@
 //! hard precondition for configuring a device (AGENTS.md identity gates).
 use crate::state::DeviceState;
 use alloc::format;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 use conwrt_types::DeviceModel;
 
 mod deadman;
