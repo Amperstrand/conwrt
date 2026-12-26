@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 IFS=$'\n\t'
+
+# The minimum supported OpenWrt release (docs/version-pins-ssot.md): the
+# release this recipe flashes is judged before anything is downloaded.
+# shellcheck source=scripts/lib/openwrt-minimum.sh
+_conwrt_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+while [ -n "$_conwrt_root" ] && [ ! -f "$_conwrt_root/scripts/lib/openwrt-minimum.sh" ]; do
+  _conwrt_root="${_conwrt_root%/*}"
+done
+if [ -z "$_conwrt_root" ]; then
+  echo "ERROR: scripts/lib/openwrt-minimum.sh not found above this recipe — run it from the conwrt checkout" >&2
+  exit 1
+fi
+. "$_conwrt_root/scripts/lib/openwrt-minimum.sh"
 #
 # The minimum supported OpenWrt release is 25.12.7 (owner ruling 2026-12-25;
 # docs/version-pins-ssot.md). This recipe's default moved with it on
@@ -72,6 +85,8 @@ done
 
 [[ -n "$RECOVERY_PIN" ]] || die "Recovery pin is required. Use --pin XXXXX."
 [[ "$RECOVERY_PIN" =~ ^[0-9]{5}$ ]] || die "Recovery pin must be exactly 5 digits. Got: ${RECOVERY_PIN}"
+
+conwrt_require_supported_openwrt "$OPENWRT_VERSION" || exit 1
 
 step "Linksys MX4200 V1 — OpenWrt Flash Script"
 step "Target: ${TARGET_IP}  |  OpenWrt: ${OPENWRT_VERSION}  |  Pin: ${RECOVERY_PIN:0:2}***"

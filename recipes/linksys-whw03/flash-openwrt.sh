@@ -2,6 +2,19 @@
 set -euo pipefail
 IFS=$'\n\t'
 
+# The minimum supported OpenWrt release (docs/version-pins-ssot.md): the
+# release this recipe flashes is judged before anything is downloaded.
+# shellcheck source=scripts/lib/openwrt-minimum.sh
+_conwrt_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+while [ -n "$_conwrt_root" ] && [ ! -f "$_conwrt_root/scripts/lib/openwrt-minimum.sh" ]; do
+  _conwrt_root="${_conwrt_root%/*}"
+done
+if [ -z "$_conwrt_root" ]; then
+  echo "ERROR: scripts/lib/openwrt-minimum.sh not found above this recipe — run it from the conwrt checkout" >&2
+  exit 1
+fi
+. "$_conwrt_root/scripts/lib/openwrt-minimum.sh"
+
 #
 # The minimum supported OpenWrt release is 25.12.7 (owner ruling 2026-12-25;
 # docs/version-pins-ssot.md). This recipe's default moved with it on
@@ -28,6 +41,8 @@ usage() {
 }
 
 [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]] && usage
+
+conwrt_require_supported_openwrt "$OPENWRT_VERSION" || exit 1
 
 step() { echo "[$(date +%H:%M:%S)] $*"; }
 die() { echo "[ERROR] $*" >&2; exit 1; }
