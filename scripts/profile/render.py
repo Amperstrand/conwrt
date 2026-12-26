@@ -86,8 +86,7 @@ def without_named_secrets(script: str) -> str:
         quote = value[0] if value[:1] in ("'", '"') else ""
         return match.group("head") + quote + _REDACTED + quote
 
-    by_name = "\n".join(
-        _NAMED_LITERAL.sub(hide, _UCI_SET.sub(hide, line)) for line in script.split("\n"))
+    by_name = "\n".join(_NAMED_LITERAL.sub(hide, _UCI_SET.sub(hide, line)) for line in script.split("\n"))
     return without_fleet_secrets(by_name)
 
 
