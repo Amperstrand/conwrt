@@ -11,33 +11,33 @@
     "device": "dlink,covr-c1200-a1",
     "profile": "dlink_covr-c1200-a1",
     "version": "25",
-    "release": "25.12.6",
+    "release": "25.12.7",
     "image_suffix": "squashfs-factory.bin",
     "default_ip": "192.168.1.1",
     "images": [
       {
-        "name": "openwrt-25.12.6-ath79-generic-dlink_covr-c1200-a1-squashfs-sysupgrade.bin",
+        "name": "openwrt-25.12.7-ath79-generic-dlink_covr-c1200-a1-squashfs-sysupgrade.bin",
         "type": "sysupgrade",
-        "sha256": "02427056263cf586cae1eb43c9b89599007f39df442082b2ba914a6c9c2a4490",
-        "size": 7602455
+        "sha256": "98e84669ebed774f78b0910ebb010849cd8c0ef9f95dda2781000f617159bd0f",
+        "size": 7667991
       },
       {
-        "name": "openwrt-25.12.6-ath79-generic-dlink_covr-c1200-a1-squashfs-factory.bin",
+        "name": "openwrt-25.12.7-ath79-generic-dlink_covr-c1200-a1-squashfs-factory.bin",
         "type": "factory",
-        "sha256": "fdf869ddd45d12be2e8c73cade401daa086d45e2df03922f0647b3dd185dc040",
+        "sha256": "b1ef4eb84156cbbb4f6c1a75979d449e7d152a5804117f1369a44dd811d7ec8d",
         "size": 15992609
       },
       {
-        "name": "openwrt-25.12.6-ath79-generic-dlink_covr-c1200-a1-initramfs-kernel.bin",
+        "name": "openwrt-25.12.7-ath79-generic-dlink_covr-c1200-a1-initramfs-kernel.bin",
         "type": "kernel",
-        "sha256": "425c8d2f17d1ff0e68ee1266dafa76611101469d8409aac914bf5eb66858f07f",
-        "size": 7196440
+        "sha256": "dc9fa5584ee83d9f714f02936237580483cd58dcc1ce92a84c33875805d07d2a",
+        "size": 7235238
       }
     ]
   },
   "_generated": {
     "source": "imagebuilder profiles.json",
-    "version_number": "25.12.6",
+    "version_number": "25.12.7",
     "generated_keys": [
       "id",
       "vendor",

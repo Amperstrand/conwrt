@@ -443,3 +443,8 @@ def test_add_on_records_name_the_selected_model_not_the_sample_one():
     random_password = next(a for a in bundle["addons"] if a["name"] == "random-password")
     assert "'{{model_id}}'" in random_password["shell"], "the record's model argument"
 
+
+# These tests render and request 24.10.x only for the test's sake (what they
+# assert does not depend on the release being supported), so they take the
+# product's one way past the minimum supported release — see the fixture.
+pytestmark = pytest.mark.usefixtures("allow_unsupported_openwrt")

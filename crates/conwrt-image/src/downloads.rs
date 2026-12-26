@@ -16,6 +16,7 @@ use crate::error::ImageError;
 use crate::vanilla::{
     DEFAULT_DOWNLOADS_BASE, ReleaseOverrides, SuffixOverrides, VanillaModel, image_filename,
     image_url, parse_sha256sums, resolve_image_suffix, resolve_release, target_dir_url,
+    unsupported_openwrt_allowed, unsupported_release_refusal, unsupported_release_warning,
 };
 
 /// User-Agent for downloads.openwrt.org (`image_source.py` sends
@@ -131,6 +132,10 @@ pub struct FetchedImage {
     /// `true` when an existing cached file satisfied the request and no
     /// download happened.
     pub already_cached: bool,
+    /// Set when the release is below the minimum supported release (or names
+    /// no stable release) and `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` let it
+    /// through: the warning the caller owes the operator. `None` otherwise.
+    pub unsupported_release_warning: Option<String>,
 }
 
 /// Downloads (or reuses) the vanilla OpenWrt image for a model —
@@ -151,6 +156,16 @@ pub async fn fetch_image<C: DownloadsClient>(
     options: &FetchOptions<'_>,
 ) -> Result<FetchedImage, ImageError> {
     let release = resolve_release(model, &options.release)?;
+    // The minimum supported release (owner ruling 2026-12-25), before
+    // anything is fetched — the same check, and the same text, as
+    // `fetch_image` in image_source.py. Every caller of this function goes
+    // through it; with the override the warning is returned for the caller
+    // to say.
+    let unsupported_release_warning = match unsupported_release_refusal(&release) {
+        None => None,
+        Some(_) if unsupported_openwrt_allowed() => unsupported_release_warning(&release),
+        Some(refusal) => return Err(ImageError::UnsupportedRelease(refusal)),
+    };
     let suffix = resolve_image_suffix(model, &options.suffix);
     let filename = image_filename(model, &release, &suffix)?;
     let base = client.base_url();
@@ -183,6 +198,7 @@ pub async fn fetch_image<C: DownloadsClient>(
                 url,
                 sha256: options.verify.then_some(expected),
                 already_cached: true,
+                unsupported_release_warning,
             });
         }
     }
@@ -209,6 +225,7 @@ pub async fn fetch_image<C: DownloadsClient>(
         url,
         sha256: options.verify.then_some(actual),
         already_cached: false,
+        unsupported_release_warning,
     })
 }
 

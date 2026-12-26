@@ -16,11 +16,12 @@ place instead of being scattered across use cases and renderers.
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 _VERSION_TTL = 3600
 # A release's image listing: an hour — a read that succeeded — and this
@@ -71,6 +72,175 @@ class UnresolvedTrack(ValueError):
     listing nor the wizard bundle carries one. Raised by
     ``derive_target_profile`` — a render that cannot name a release is not
     published (``releases/26/`` is a 404)."""
+
+
+# --- The minimum supported release ------------------------------------------
+#
+# Owner ruling, 2026-12-25: "we should focus on 25.12.7 or later since it has
+# important security updates in effect making any previous version no longer
+# interesting" and "set 25.12.7 as a minimum version across all amperstrand
+# projects because of the security issue". Anything below it — 25.12.0 to
+# 25.12.6, every 24.10.x, older — is not a target here.
+#
+# Stated in docs/version-pins-ssot.md ("Policy floors"). The same literal is
+# in scripts/ucode-toolchain.json (min_supported_release, the ucode floor),
+# in crates/conwrt-core/src/plan.rs and in crates/conwrt-image/src/vanilla.rs;
+# tests/test_version_pins_minimum.py holds them all to one another, so the
+# doc, the pin and the code cannot disagree. Moving it is one commit.
+
+#: The minimum OpenWrt release conwrt supports.
+MIN_SUPPORTED_RELEASE = "25.12.7"
+#: The one way past the floor: set to exactly ``1``, a release that would be
+#: refused is used with a warning on every path that would have refused.
+ALLOW_UNSUPPORTED_OPENWRT_ENV = "CONWRT_ALLOW_UNSUPPORTED_OPENWRT"
+
+#: How a version stands against the minimum.
+ReleaseStanding = str  # "supported" | "older" | "no-release"
+
+#: The leading numeric components of a version and nothing else: "25.12.7",
+#: "24.10-SNAPSHOT" ("24.10", then "-SNAPSHOT"), "25" — ASCII digits only.
+_LEADING_NUMBERS = re.compile(r"^(?:[0-9]+(?:\.(?=[0-9]))?)+")
+
+
+class UnsupportedRelease(ValueError):
+    """An OpenWrt version below the minimum supported release, or one that
+    names no stable release. Raised by :func:`require_supported_release`
+    unless ``CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`` is set. The text is the
+    one both implementations say (tests/fixtures/parity/)."""
+
+
+def _minimum_numbers() -> tuple[int, ...]:
+    return tuple(int(n) for n in MIN_SUPPORTED_RELEASE.split("."))
+
+
+def leading_release_numbers(version: Any) -> Optional[tuple[tuple[int, ...], str]]:
+    """The leading numeric components of *version* and what follows them.
+
+    ``"25.12.7"`` → ``((25, 12, 7), "")``; ``"24.10-SNAPSHOT"`` →
+    ``((24, 10), "-SNAPSHOT")``; ``"24.10.2-rc1"`` → ``((24, 10, 2), "-rc1")``.
+    ``None`` when it starts with no number: ``snapshot``, ``SNAPSHOT``, a
+    git-describe string (``r28739-d6b9…``), ``""``.
+    """
+    text = str(version or "").strip()
+    match = _LEADING_NUMBERS.match(text)
+    if match is None:
+        return None
+    numbers = tuple(int(n) for n in match.group(0).split("."))
+    return numbers, text[match.end():]
+
+
+def release_standing(version: Any) -> ReleaseStanding:
+    """How *version* stands against :data:`MIN_SUPPORTED_RELEASE`.
+
+    ``"supported"`` when its numbers order at or above the minimum and
+    nothing but a stable release is named. Fewer numbers than the minimum is
+    a track, and a track is its newest stable release: ``25`` and ``25.12``
+    are supported while the newest 25.x is at least 25.12.7; ``26`` is.
+
+    ``"older"`` when its numbers order below it: 25.12.6, 25.12.0, every
+    24.10.x, ``24``, ``24.10``, 23.05.5 — and ``24.10-SNAPSHOT``, whose
+    numbers are below the minimum whatever follows them.
+
+    ``"no-release"`` when nothing stable can be ordered against the minimum:
+    ``snapshot``, ``SNAPSHOT``, ``25.12.7-rc1``, ``25.12-SNAPSHOT``, a
+    git-describe string. A security floor cannot be verified against a
+    version that names no release, so it is refused like an older one
+    (docs/version-pins-ssot.md, "Policy floors").
+
+    >>> release_standing("25.12.7"), release_standing("25.12.10"), release_standing("26.1.0")
+    ('supported', 'supported', 'supported')
+    >>> release_standing("25"), release_standing("25.12"), release_standing("26")
+    ('supported', 'supported', 'supported')
+    >>> release_standing("25.12.6"), release_standing("25.12.0"), release_standing("24.10.8")
+    ('older', 'older', 'older')
+    >>> release_standing("24"), release_standing("25.11.9"), release_standing("24.10-SNAPSHOT")
+    ('older', 'older', 'older')
+    >>> release_standing("snapshot"), release_standing("25.12.7-rc1"), release_standing("r28739-d6b9")
+    ('no-release', 'no-release', 'no-release')
+    """
+    parsed = leading_release_numbers(version)
+    if parsed is None:
+        return "no-release"
+    numbers, rest = parsed
+    for have, need in zip(numbers, _minimum_numbers(), strict=False):
+        if have < need:
+            return "older"
+        if have > need:
+            break
+    return "supported" if not rest else "no-release"
+
+
+def unsupported_release_reason(version: Any) -> Optional[str]:
+    """Why *version* is not supported, as the sentence both implementations
+    say; ``None`` when it is supported."""
+    standing = release_standing(version)
+    if standing == "supported":
+        return None
+    if standing == "older":
+        return (
+            f"OpenWrt {version} is below the minimum supported release {MIN_SUPPORTED_RELEASE} "
+            f"(owner ruling 2026-12-25: earlier releases lack its security updates and are "
+            f"not supported here)."
+        )
+    return (
+        f"OpenWrt version '{version}' names no stable release, so it cannot be shown to be at "
+        f"least the minimum supported release {MIN_SUPPORTED_RELEASE}."
+    )
+
+
+def unsupported_release_refusal(version: Any) -> Optional[str]:
+    """The refusal for *version*: the reason, and the way out. ``None`` when
+    it is supported."""
+    reason = unsupported_release_reason(version)
+    if reason is None:
+        return None
+    return (
+        f"{reason} Refusing. To proceed anyway, set {ALLOW_UNSUPPORTED_OPENWRT_ENV}=1: "
+        f"it warns and continues."
+    )
+
+
+def unsupported_release_warning(version: Any) -> Optional[str]:
+    """What is said instead when the override is set: the same reason,
+    announced as a warning. ``None`` when *version* is supported."""
+    reason = unsupported_release_reason(version)
+    if reason is None:
+        return None
+    return f"{ALLOW_UNSUPPORTED_OPENWRT_ENV}=1 is set: proceeding anyway. {reason}"
+
+
+def allow_unsupported_openwrt(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """``True`` when the override is set to exactly ``1``."""
+    source = os.environ if environ is None else environ
+    return source.get(ALLOW_UNSUPPORTED_OPENWRT_ENV) == "1"
+
+
+def require_supported_release(
+    version: Any,
+    *,
+    environ: Optional[Mapping[str, str]] = None,
+    warn: Optional[Callable[[str], None]] = None,
+) -> None:
+    """Refuse *version* below the minimum, or naming no stable release.
+
+    The one check every Python path that plans, renders or builds for an
+    OpenWrt version goes through (:func:`derive_target_profile`,
+    ``conwrt.image_source.fetch_image``, the ASU request). Raises
+    :class:`UnsupportedRelease` with :func:`unsupported_release_refusal`
+    unless ``CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`` is set, in which case
+    :func:`unsupported_release_warning` is said through *warn* — stderr by
+    default — and the caller proceeds.
+    """
+    reason = unsupported_release_reason(version)
+    if reason is None:
+        return
+    if not allow_unsupported_openwrt(environ):
+        raise UnsupportedRelease(unsupported_release_refusal(version))
+    (warn or _warn_stderr)(unsupported_release_warning(version))
+
+
+def _warn_stderr(text: str) -> None:
+    print(f"WARNING: {text}", file=sys.stderr)
 
 
 def track_parts(version) -> tuple[int, ...] | None:
@@ -490,7 +660,10 @@ def derive_target_profile(
     ``version`` (or the model's ``openwrt.version``) that is a track —
     "24", "24.10", "25" — is the latest stable release carrying its
     numbers; anything else is rendered as written. Raises
-    ``UnresolvedTrack`` for a track that names no release.
+    ``UnresolvedTrack`` for a track that names no release, and
+    ``UnsupportedRelease`` for a version below the minimum supported
+    release or one that names no stable release (:func:`require_supported_release`)
+    unless ``CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`` is set.
 
     ``lan_gateway`` is the router's own address on ``lan_subnet`` (network +1),
     used to move the LAN off the OpenWrt default 192.168.1.1 so a freshly
@@ -512,6 +685,8 @@ def derive_target_profile(
     # render the track as given; a track no source can name is refused now.
     if track_parts(ver):
         ver = _resolve_track(ver)
+    # the plan-time floor: a render names a release conwrt supports
+    require_supported_release(ver)
     lan_subnet = model.get("lan_subnet", "")
     lan_gateway = ""
     if lan_subnet:

@@ -82,3 +82,11 @@ def test_mt6000_model_supported_by_flow():
     script = render_flow_shell(get_flow("net4sats"), load_model("glinet-mt6000"), _PARAMS, version="25.12.0")
     assert "glinet-mt6000" in script
     assert "aarch64_cortex-a53" in script
+
+import pytest  # noqa: E402  (the module mark below)
+
+
+# These tests render and request 24.10.x only for the test's sake (what they
+# assert does not depend on the release being supported), so they take the
+# product's one way past the minimum supported release — see the fixture.
+pytestmark = pytest.mark.usefixtures("allow_unsupported_openwrt")

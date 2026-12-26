@@ -34,7 +34,7 @@ from flash.context import sha256_file
 from profile.builder import build_plan
 from profile.plan import fleet_secret_steps, undeclared_fleet_secret
 from profile.render import names_a_secret, print_plan, without_secrets
-from profile.target import bundle_releases, newest_release, track_parts
+from profile.target import UnsupportedRelease, bundle_releases, newest_release, require_supported_release, track_parts
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -767,6 +767,20 @@ def cmd_request(args: argparse.Namespace) -> int:
     if offline and not dry_run:
         logger.error("--offline only applies to --dry-run: a real build request has to reach ASU")
         return 2
+    # The minimum supported release (owner ruling 2026-12-25,
+    # docs/version-pins-ssot.md): ASU is never asked to build anything below
+    # 25.12.7, nor a version that names no stable release. Before anything
+    # else here — before the version is resolved (a branch track asks ASU
+    # for latest.json), before the cache is consulted, before a dry run
+    # prints, before the POST — so a dry run answers what the live path
+    # would do: the same refusal. CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1
+    # proceeds, with the warning said here.
+    try:
+        require_supported_release(requested_version,
+                                  warn=lambda text: loud("WARNING", text))
+    except UnsupportedRelease as refusal:
+        loud("ERROR", str(refusal))
+        return 1
     target: Optional[str] = args.target
     packages_str: Optional[str] = args.packages
     ssh_key_path: Optional[str] = args.ssh_key

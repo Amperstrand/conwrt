@@ -7,7 +7,7 @@
     "device": "zte,mf286d",
     "default_ip": "192.168.1.1",
     "profile": "zte_mf286d",
-    "release": "25.12.6",
+    "release": "25.12.7",
     "version": "25"
   },
   "hardware": {

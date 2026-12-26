@@ -322,3 +322,9 @@ class TestLanIpFlag:
     def test_ipv6_rejected(self, monkeypatch, tmp_path):
         self._cfg_stub(monkeypatch)
         assert fm.cmd_request(_args(lan_ip="fd00::1")) == 1
+
+
+# These tests render and request 24.10.x only for the test's sake (what they
+# assert does not depend on the release being supported), so they take the
+# product's one way past the minimum supported release — see the fixture.
+pytestmark = pytest.mark.usefixtures("allow_unsupported_openwrt")

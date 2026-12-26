@@ -1,0 +1,1 @@
+OpenWrt 24.10.2 is below the minimum supported release 25.12.7 (owner ruling 2026-12-25: earlier releases lack its security updates and are not supported here). Refusing. To proceed anyway, set CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1: it warns and continues.

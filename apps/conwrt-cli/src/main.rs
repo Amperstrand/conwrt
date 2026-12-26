@@ -404,8 +404,9 @@ enum Command {
         #[arg(long)]
         model_id: String,
         /// Full X.Y.Z release; defaults to the model's `openwrt.release`,
-        /// then the repo default (25.12.6). A 24.10.x release is
-        /// deprecated: it still downloads, with a warning.
+        /// then the repo default (25.12.7). Anything below the minimum
+        /// supported release (25.12.7) is refused;
+        /// CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 proceeds with a warning.
         #[arg(long)]
         release: Option<String>,
         /// Image flavour (e.g. squashfs-factory.bin); defaults to the
@@ -3766,7 +3767,8 @@ struct SourceImageArgs<'a> {
 fn cmd_source_image(args: &SourceImageArgs<'_>, dir: &Path) -> ExitCode {
     use conwrt_image::downloads::{FetchOptions, ReqwestDownloadsClient, fetch_image};
     use conwrt_image::vanilla::{
-        ReleaseOverrides, SuffixOverrides, VanillaModel, deprecation_warning, resolve_release,
+        ReleaseOverrides, SuffixOverrides, VanillaModel, resolve_release,
+        unsupported_openwrt_allowed, unsupported_release_refusal, unsupported_release_warning,
     };
 
     let (registry, _) = load_registry(dir);
@@ -3821,9 +3823,11 @@ fn cmd_source_image(args: &SourceImageArgs<'_>, dir: &Path) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // Resolve up front so a deprecated 24.10.x release is announced BEFORE
-    // anything is fetched — same inputs as `fetch_image`, same answer.
-    // image_source.py logs the identical line from `fetch_image`.
+    // Resolve up front so a release below the minimum supported one is
+    // refused BEFORE anything is fetched — same inputs as `fetch_image`, same
+    // answer (it gates too, for its other callers). image_source.py raises
+    // the identical line from `fetch_image`. CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1
+    // proceeds, with the warning said first.
     let release = match resolve_release(&vanilla_model, &options.release) {
         Ok(release) => release,
         Err(e) => {
@@ -3831,8 +3835,16 @@ fn cmd_source_image(args: &SourceImageArgs<'_>, dir: &Path) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Some(warning) = deprecation_warning(&release) {
-        eprintln!("WARNING: {warning}");
+    if let Some(refusal) = unsupported_release_refusal(&release) {
+        if unsupported_openwrt_allowed() {
+            eprintln!(
+                "WARNING: {}",
+                unsupported_release_warning(&release).unwrap_or_default()
+            );
+        } else {
+            eprintln!("source-image refused: {refusal}");
+            return ExitCode::FAILURE;
+        }
     }
     match runtime.block_on(fetch_image(
         &client,
@@ -4771,7 +4783,7 @@ mod tests {
                 target: "x/y".into(),
                 device: device.into(),
                 profile: "x_y".into(),
-                version: "24".into(),
+                version: "25.12.7".into(),
                 board_name: board_name.map(str::to_string),
                 board_names: None,
                 default_ip: None,

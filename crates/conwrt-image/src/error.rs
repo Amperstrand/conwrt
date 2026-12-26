@@ -41,9 +41,15 @@ pub enum ImageError {
     /// A vanilla-image release string was not a full `X.Y.Z` version
     /// (mirrors the `ValueError` from `image_source.resolve_release`).
     #[error(
-        "invalid OpenWrt release '{0}': expected a full version like 25.12.6 (the model's openwrt.version is the ASU major, not a download release)"
+        "invalid OpenWrt release '{0}': expected a full version like 25.12.7 (the model's openwrt.version is the ASU major, not a download release)"
     )]
     InvalidRelease(String),
+    /// The vanilla image's release is below the minimum supported release
+    /// (25.12.7), or names no stable release. The text is the Python side's
+    /// (`profile.target.UnsupportedRelease`); `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`
+    /// lets it through with a warning instead.
+    #[error("{0}")]
+    UnsupportedRelease(String),
     /// The model's `openwrt.target` lacked the `<target>/<subtarget>`
     /// shape needed to build a downloads URL.
     #[error(

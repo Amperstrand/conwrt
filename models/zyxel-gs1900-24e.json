@@ -9,6 +9,7 @@
     "default_ip": "192.168.1.1",
     "profile": "zyxel_gs1900-24e",
     "version": "25",
+    "below_minimum": "openwrt.release stays 24.10.2: the minimum supported release, 25.12.7, publishes no image for profile zyxel_gs1900-24e (25.12 renamed it zyxel_gs1900-24e-a1), so `source-image` refuses the pin until profile and pin move together (docs/version-pins-ssot.md).",
     "release": "24.10.2"
   },
   "hardware": {

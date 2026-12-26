@@ -120,42 +120,61 @@ def test_what_a_stable_release_is(text, is_one):
 # --- the flow render -------------------------------------------------------
 
 def test_an_n_m_track_renders_as_its_release(monkeypatch):
-    """The #1390 instance: models/raspberrypi-4b.json is on "24.10". The
-    render used to pass a track with a dot through untouched, and published
-    downloads.openwrt.org/releases/24.10/ — a directory that does not
-    exist. The listing is the test's own: the wizard bundle no longer
-    records the 24.x line (#1433), so the tier's freeze cannot stand in."""
+    """The #1390 instance: a track with a dot ("24.10") used to pass through
+    untouched, and the render published downloads.openwrt.org/releases/24.10/
+    — a directory that does not exist. A track is resolved to a release
+    first, whatever the minimum says about it: the model's own "24.10"
+    (models/raspberrypi-4b.json) resolves to 24.10.8 and is THEN refused by
+    the minimum supported release, never rendered as a track. The listing is
+    the test's own: the wizard bundle no longer records the 24.x line
+    (#1433), so the tier's freeze cannot stand in."""
     live = _live_module()
     monkeypatch.setattr(live, "openwrt_releases", lambda: ["24.10.8", "25.12.7"])
-    for asked in (None, "24.10"):
-        profile = live.derive_target_profile(load_model("raspberrypi-4b"), version=asked)
-        assert profile["version"] == "24.10.8", asked
-        assert "/releases/24.10.8/" in profile["firmware_url"], profile["firmware_url"]
+    pi = load_model("raspberrypi-4b")
+    profile = live.derive_target_profile(pi, version="25.12")
+    assert profile["version"] == "25.12.7"
+    assert "/releases/25.12.7/" in profile["firmware_url"], profile["firmware_url"]
+    with pytest.raises(live.UnsupportedRelease, match="OpenWrt 24.10.8 is below the minimum"):
+        live.derive_target_profile(pi)
+    with pytest.raises(live.UnsupportedRelease, match="OpenWrt 24.10.8 is below the minimum"):
+        live.derive_target_profile(pi, version="24.10")
 
 
 @pytest.mark.parametrize("listing, one_release", [
-    (["24.10.8", "25.12.7"], True),               # 24.10 is the only 24.x line
-    (["24.10.8", "24.11.0", "25.12.7"], False),   # a second 24.x line upstream
-], ids=["one 24.x line", "two 24.x lines"])
+    (["24.10.8", "25.12.7"], True),               # 25.12 is the only 25.x line
+    (["25.12.7", "25.13.0"], False),              # a second 25.x line upstream
+], ids=["one 25.x line", "two 25.x lines"])
 def test_two_tracks_render_the_same_thing_exactly_when_they_are_one_release(monkeypatch, listing, one_release):
-    """While 24.10 is the only 24.x line, "24" and "24.10" are the same
+    """While 25.12 is the only 25.x line, "25" and "25.12" are the same
     release — for `conwrt flow`, as for what the bake offers per outcome
-    (generate_site.offered_tracks). A second 24.x line upstream makes them
-    two."""
+    (generate_site.offered_tracks). A second 25.x line upstream makes them
+    two. (It was "24" and "24.10" until 2026-12-26: both are below the
+    minimum supported release now, refused whatever they resolve to.)"""
     live = _live_module()
     monkeypatch.setattr(live, "openwrt_releases", lambda: listing)
     pi = load_model("raspberrypi-4b")
-    by_24 = live.derive_target_profile(pi, version="24")
-    by_2410 = live.derive_target_profile(pi, version="24.10")
-    assert (by_24 == by_2410) is one_release
-    assert by_2410["version"] == "24.10.8"
-    assert by_24["version"] == ("24.10.8" if one_release else "24.11.0")
+    by_25 = live.derive_target_profile(pi, version="25")
+    by_2512 = live.derive_target_profile(pi, version="25.12")
+    assert (by_25 == by_2512) is one_release
+    assert by_2512["version"] == "25.12.7"
+    assert by_25["version"] == ("25.12.7" if one_release else "25.13.0")
 
 
-@pytest.mark.parametrize("version", ["24.10.2", "snapshot", "24.10.2-rc1"])
+@pytest.mark.parametrize("version", ["25.12.7", "25.12.10", "26.1.0"])
 def test_a_release_is_rendered_as_written(version, frozen_wizard_versions):
     profile = target.derive_target_profile(load_model("raspberrypi-4b"), version=version)
     assert profile["version"] == version
+    assert frozen_wizard_versions.asked == []
+
+
+@pytest.mark.parametrize("version", ["24.10.2", "snapshot", "24.10.2-rc1", "25.12.6"])
+def test_an_older_or_unstable_version_is_refused_as_written(version, frozen_wizard_versions):
+    """A full release is not a track and is not resolved (the freeze is not
+    asked); below the minimum, or naming no stable release, it is refused —
+    as written, naming it (tests/test_version_pins_minimum.py has the rule)."""
+    with pytest.raises(target.UnsupportedRelease) as refused:
+        target.derive_target_profile(load_model("raspberrypi-4b"), version=version)
+    assert version in str(refused.value), str(refused.value)
     assert frozen_wizard_versions.asked == []
 
 
@@ -192,7 +211,11 @@ def test_offline_a_line_the_bundle_does_not_record_is_refused(monkeypatch, capsy
         f'track "24.10" names no release — {DOWNLOADS} could not be read, and '
         "wizard-bundle.json records no 24.10.x release. Pass a full release (--version N.M.K).")
     assert capsys.readouterr() == ("", ""), "nothing was stood in, so nothing is announced"
-    assert live.derive_target_profile(pi, version="24.10.8")["version"] == "24.10.8"
+    # a named release is not resolved: 24.10.8 is refused by the minimum
+    # (below 25.12.7), a supported one renders
+    with pytest.raises(live.UnsupportedRelease, match="OpenWrt 24.10.8 is below the minimum"):
+        live.derive_target_profile(pi, version="24.10.8")
+    assert live.derive_target_profile(pi, version="25.12.7")["version"] == "25.12.7"
 
 
 def test_a_readable_listing_decides_even_where_the_bundle_says_otherwise(monkeypatch, capsys):

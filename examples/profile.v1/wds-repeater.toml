@@ -34,7 +34,7 @@ schema_version = "profile.v1"
 id = "wds-repeater"
 description = "repeater: WDS 6 GHz backhaul STA + rebroadcast APs + lan1 mgmt door"
 model = "zyxel-ex5700-telenor"
-min_openwrt = "24.10"
+min_openwrt = "25.12"
 
 [uci."system.@system[0]"]
 hostname = "repeater"

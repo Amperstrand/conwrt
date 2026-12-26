@@ -11,7 +11,7 @@ schema_version = "profile.v1"
 id = "dumb-ap"
 description = "one radio as a 2.4 GHz access point"
 model = "dlink-covr-x1860-a1"
-min_openwrt = "24.10"
+min_openwrt = "25.12"
 
 [uci."wireless.radio0"]
 section_type = "wifi-device"

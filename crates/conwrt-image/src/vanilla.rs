@@ -9,19 +9,160 @@ use crate::error::ImageError;
 
 /// Fallback release when neither the model nor overrides provide one
 /// (`DEFAULT_RELEASE` in image_source.py). The default line is OpenWrt
-/// 25.12; `scripts/gen_status.py` reads this literal and the Python one
-/// and refuses to generate when they disagree.
-pub const DEFAULT_RELEASE: &str = "25.12.6";
+/// 25.12 — the minimum supported release, and never below it;
+/// `scripts/gen_status.py` reads this literal and the Python one and
+/// refuses to generate when they disagree.
+pub const DEFAULT_RELEASE: &str = "25.12.7";
 
-/// The deprecated release family (`DEPRECATED_RELEASE_FAMILY` in
-/// image_source.py): 24.10 is past end-of-support (September 2026) and its
-/// 6.6 kernels carry unpatched CVEs. Sourcing a `24.10.x` image is still
-/// allowed; the CLI announces [`deprecation_warning`] first.
-pub const DEPRECATED_RELEASE_FAMILY: [u32; 2] = [24, 10];
+/// The minimum OpenWrt release conwrt supports, anywhere (owner ruling
+/// 2026-12-25: 25.12.7 "has important security updates in effect making any
+/// previous version no longer interesting"). The same literal as
+/// `MIN_SUPPORTED_RELEASE` in `scripts/profile/target.py` and
+/// `MIN_SUPPORTED_OPENWRT` in `conwrt-core` — `tests/test_version_pins_minimum.py`
+/// holds them together. This crate does not depend on `conwrt-core`, so the
+/// rule is written twice and both are held to the same goldens.
+pub const MIN_SUPPORTED_RELEASE: &str = "25.12.7";
 
-/// The page a 24.10 deprecation points to (`DEPRECATION_DOC` in
-/// image_source.py).
+/// The one way past the floor: set to exactly `1`, and a release that would
+/// be refused is sourced with a warning instead
+/// ([`unsupported_openwrt_allowed`]).
+pub const ALLOW_UNSUPPORTED_OPENWRT_ENV: &str = "CONWRT_ALLOW_UNSUPPORTED_OPENWRT";
+
+/// The page that says what became of the 24.10 line and how a species
+/// leaves it (`DEPRECATION_DOC` in image_source.py).
 pub const DEPRECATION_DOC: &str = "docs/DEPRECATION-24.10.md";
+
+/// How a release stands against [`MIN_SUPPORTED_RELEASE`] — the rule is
+/// `profile.target.release_standing` on the Python side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseStanding {
+    /// At or above the minimum, and nothing but a stable release is named.
+    Supported,
+    /// Below the minimum: 25.12.6, 25.12.0, every 24.10.x, older.
+    Older,
+    /// Nothing stable can be ordered against the minimum: `SNAPSHOT`, an
+    /// `-rc`, a git-describe string. A security floor cannot be verified
+    /// against it, so it is refused like an older one.
+    NoRelease,
+}
+
+/// The leading numeric components of `version` and what follows them:
+/// `25.12.7` → `([25, 12, 7], "")`, `24.10-SNAPSHOT` → `([24, 10],
+/// "-SNAPSHOT")`. `None` when it starts with no number.
+fn leading_release_numbers(version: &str) -> Option<(Vec<u32>, &str)> {
+    let mut rest = version.trim();
+    let mut numbers = Vec::new();
+    loop {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            break;
+        }
+        numbers.push(rest[..digits].parse().ok()?);
+        rest = &rest[digits..];
+        match rest.strip_prefix('.') {
+            Some(after)
+                if after
+                    .bytes()
+                    .next()
+                    .is_some_and(|byte| byte.is_ascii_digit()) =>
+            {
+                rest = after;
+            }
+            _ => break,
+        }
+    }
+    if numbers.is_empty() {
+        None
+    } else {
+        Some((numbers, rest))
+    }
+}
+
+/// How `version` stands against [`MIN_SUPPORTED_RELEASE`]. A track — fewer
+/// numbers than the minimum — is its newest stable release: `25` and
+/// `25.12` are supported while the newest 25.x is at least 25.12.7.
+#[must_use]
+pub fn release_standing(version: &str) -> ReleaseStanding {
+    let Some((numbers, rest)) = leading_release_numbers(version) else {
+        return ReleaseStanding::NoRelease;
+    };
+    let minimum = MIN_SUPPORTED_RELEASE
+        .split('.')
+        .map(|part| part.parse().expect("MIN_SUPPORTED_RELEASE is numeric"));
+    for (have, need) in numbers.iter().copied().zip(minimum) {
+        if have < need {
+            return ReleaseStanding::Older;
+        }
+        if have > need {
+            break;
+        }
+    }
+    if rest.is_empty() {
+        ReleaseStanding::Supported
+    } else {
+        ReleaseStanding::NoRelease
+    }
+}
+
+/// The sentence the refusal and the warning share (`unsupported_release_reason`
+/// in `profile/target.py`).
+fn unsupported_reason(release: &str, standing: ReleaseStanding) -> String {
+    if standing == ReleaseStanding::Older {
+        format!(
+            "OpenWrt {release} is below the minimum supported release {MIN_SUPPORTED_RELEASE} \
+             (owner ruling 2026-12-25: earlier releases lack its security updates and are \
+             not supported here)."
+        )
+    } else {
+        format!(
+            "OpenWrt version '{release}' names no stable release, so it cannot be shown to be \
+             at least the minimum supported release {MIN_SUPPORTED_RELEASE}."
+        )
+    }
+}
+
+/// The refusal for `release` — the version found, the minimum and the way
+/// out — or `None` when it is supported. The text is the Python side's
+/// (`profile.target.unsupported_release_refusal`) and `conwrt-core`'s: all
+/// three are held to `tests/fixtures/parity/unsupported_openwrt_*.txt`.
+#[must_use]
+pub fn unsupported_release_refusal(release: &str) -> Option<String> {
+    match release_standing(release) {
+        ReleaseStanding::Supported => None,
+        standing => Some(format!(
+            "{} Refusing. To proceed anyway, set {ALLOW_UNSUPPORTED_OPENWRT_ENV}=1: it warns \
+             and continues.",
+            unsupported_reason(release, standing)
+        )),
+    }
+}
+
+/// What is said instead when the override is set: the same reason,
+/// announced as a warning. `None` when `release` is supported.
+#[must_use]
+pub fn unsupported_release_warning(release: &str) -> Option<String> {
+    match release_standing(release) {
+        ReleaseStanding::Supported => None,
+        standing => Some(format!(
+            "{ALLOW_UNSUPPORTED_OPENWRT_ENV}=1 is set: proceeding anyway. {}",
+            unsupported_reason(release, standing)
+        )),
+    }
+}
+
+/// Whether a value of [`ALLOW_UNSUPPORTED_OPENWRT_ENV`] is the operator
+/// saying so: exactly `1`.
+#[must_use]
+pub fn allow_unsupported_value(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// Whether [`ALLOW_UNSUPPORTED_OPENWRT_ENV`] is set to exactly `1` in this
+/// process.
+#[must_use]
+pub fn unsupported_openwrt_allowed() -> bool {
+    allow_unsupported_value(std::env::var(ALLOW_UNSUPPORTED_OPENWRT_ENV).ok().as_deref())
+}
 
 /// Fallback image flavour (`DEFAULT_IMAGE_SUFFIX` in image_source.py).
 pub const DEFAULT_IMAGE_SUFFIX: &str = "squashfs-sysupgrade.bin";
@@ -101,40 +242,6 @@ pub fn resolve_release(
     } else {
         Err(ImageError::InvalidRelease(candidate.to_string()))
     }
-}
-
-/// Numeric components of a full `X.Y.Z` release, `None` for anything
-/// else (majors, snapshots, junk).
-fn release_family(release: &str) -> Option<Vec<u32>> {
-    if !is_full_release(release) {
-        return None;
-    }
-    release.split('.').map(|part| part.parse().ok()).collect()
-}
-
-/// `true` for a full release on the deprecated 24.10 line
-/// (`is_deprecated_release` in image_source.py).
-#[must_use]
-pub fn is_deprecated_release(release: &str) -> bool {
-    release_family(release).is_some_and(|family| family[..2] == DEPRECATED_RELEASE_FAMILY)
-}
-
-/// The 24.10 deprecation warning for `release`, `None` off the line
-/// (`deprecation_warning` in image_source.py). Byte-for-byte the Python
-/// string — both sides are held to one golden — because the CLI prints it
-/// where Python logs it.
-#[must_use]
-pub fn deprecation_warning(release: &str) -> Option<String> {
-    if !is_deprecated_release(release) {
-        return None;
-    }
-    Some(format!(
-        "OpenWrt {release} is DEPRECATED: the 24.10 line is past end-of-support \
-         (September 2026) and its kernels carry unpatched CVEs. The default line \
-         is OpenWrt {DEFAULT_RELEASE}: pass --release {DEFAULT_RELEASE} to source \
-         it instead, or lift the model's openwrt.release pin once the species is \
-         requalified on 25.x ({DEPRECATION_DOC})."
-    ))
 }
 
 /// Resolves the image flavour suffix (no validation — any suffix goes,
@@ -298,44 +405,96 @@ mod tests {
     }
 
     #[test]
-    fn default_release_is_a_full_release_on_the_2512_line() {
-        // Moving the default line is a deliberate act: this test, the
-        // Python twin and the model pins move together
-        // (docs/DEPRECATION-24.10.md).
+    fn default_release_is_a_full_release_at_the_minimum_or_above() {
+        // Moving the default is a deliberate act: this test, the Python
+        // twin (tests/test_default_release.py) and the model pins move
+        // together. Below the minimum it would make every model without a
+        // pin refused.
         assert!(is_full_release(DEFAULT_RELEASE), "{DEFAULT_RELEASE}");
         assert!(
             DEFAULT_RELEASE.starts_with("25.12."),
             "default line moved to {DEFAULT_RELEASE}"
         );
-        assert!(!is_deprecated_release(DEFAULT_RELEASE));
+        assert_eq!(
+            release_standing(DEFAULT_RELEASE),
+            ReleaseStanding::Supported
+        );
+        assert_eq!(MIN_SUPPORTED_RELEASE, "25.12.7");
+        assert_eq!(
+            ALLOW_UNSUPPORTED_OPENWRT_ENV,
+            "CONWRT_ALLOW_UNSUPPORTED_OPENWRT"
+        );
     }
 
     #[test]
-    fn deprecation_predicate_is_the_2410_family_only() {
-        for release in ["24.10.0", "24.10.2", "24.10.8"] {
-            assert!(is_deprecated_release(release), "{release}");
+    fn the_minimum_decides_like_the_python_side() {
+        // tests/test_version_pins_minimum.py holds this table and the
+        // Python one to the same cases.
+        for release in [
+            "25.12.7", "25.12.10", "25.13.0", "26", "26.1.0", "25", "25.12",
+        ] {
+            assert_eq!(
+                release_standing(release),
+                ReleaseStanding::Supported,
+                "{release}"
+            );
+            assert!(unsupported_release_refusal(release).is_none(), "{release}");
+            assert!(unsupported_release_warning(release).is_none(), "{release}");
         }
         for release in [
-            "23.05.5", "24.9.9", "24.11.0", "25.12.6", "26.1.0", "24",    // ASU major
-            "24.10", // missing patch
-            "SNAPSHOT", "",
+            "25.12.6", "25.12.0", "25.11.9", "24.10.8", "24.10.2", "24.10", "24", "23.05.5",
         ] {
-            assert!(!is_deprecated_release(release), "{release}");
+            assert_eq!(
+                release_standing(release),
+                ReleaseStanding::Older,
+                "{release}"
+            );
         }
+        for release in [
+            "snapshot",
+            "SNAPSHOT",
+            "25.12.7-rc1",
+            "25.12-SNAPSHOT",
+            "r28739-d6b9",
+            "",
+        ] {
+            assert_eq!(
+                release_standing(release),
+                ReleaseStanding::NoRelease,
+                "{release:?}"
+            );
+        }
+        assert_eq!(release_standing("24.10-SNAPSHOT"), ReleaseStanding::Older);
     }
 
     #[test]
-    fn deprecation_warning_is_the_shared_golden() {
-        // One golden for both implementations: Python's
-        // tests/test_default_release.py checks the same bytes.
-        const GOLDEN: &str =
-            include_str!("../../../tests/fixtures/parity/deprecation_warning_24.10.2.txt");
+    fn the_refusal_and_the_warning_are_the_shared_goldens() {
+        // One golden for every implementation: Python
+        // (tests/test_version_pins_minimum.py) and conwrt-core include the
+        // same files, so a rewording on any side fails all of them.
+        const GOLDEN_REFUSAL: &str =
+            include_str!("../../../tests/fixtures/parity/unsupported_openwrt_24.10.2.txt");
+        const GOLDEN_NO_RELEASE: &str =
+            include_str!("../../../tests/fixtures/parity/unsupported_openwrt_snapshot.txt");
+        const GOLDEN_OVERRIDE: &str =
+            include_str!("../../../tests/fixtures/parity/unsupported_openwrt_override_24.10.2.txt");
         assert_eq!(
-            deprecation_warning("24.10.2").as_deref(),
-            Some(GOLDEN.trim_end_matches('\n'))
+            unsupported_release_refusal("24.10.2").as_deref(),
+            Some(GOLDEN_REFUSAL.trim_end_matches('\n'))
         );
-        assert_eq!(deprecation_warning(DEFAULT_RELEASE), None);
-        assert_eq!(deprecation_warning("23.05.5"), None);
+        assert_eq!(
+            unsupported_release_refusal("snapshot").as_deref(),
+            Some(GOLDEN_NO_RELEASE.trim_end_matches('\n'))
+        );
+        assert_eq!(
+            unsupported_release_warning("24.10.2").as_deref(),
+            Some(GOLDEN_OVERRIDE.trim_end_matches('\n'))
+        );
+        assert_eq!(unsupported_release_refusal(DEFAULT_RELEASE), None);
+        assert_eq!(unsupported_release_refusal("23.05.5").is_some(), true);
+        assert!(allow_unsupported_value(Some("1")));
+        assert!(!allow_unsupported_value(Some("true")));
+        assert!(!allow_unsupported_value(None));
     }
 
     #[test]

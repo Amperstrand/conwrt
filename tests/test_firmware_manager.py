@@ -7,6 +7,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -182,12 +184,17 @@ class TestResolveAsuVersion:
             assert resolved == "SNAPSHOT" or len(resolved.split("-")[0].split(".")) >= 3 or resolved == version
 
 
+@pytest.mark.usefixtures("allow_unsupported_openwrt")
 class TestAsuProfileFromRegistry:
     """The ASU profile name is a per-device FACT (openwrt.profile), never
     derivable by separator-swapping the model id — and the swap is NOT
     invertible ('glinet-mt3000' id vs 'glinet_gl-mt3000' profile).
     Whatever spelling the caller passes, the outbound request carries
-    the registry's canonical name (#487/#506 lineage)."""
+    the registry's canonical name (#487/#506 lineage).
+
+    The request is for 24.10.x only for the test's sake: the minimum
+    supported release refuses it by default, so the class takes the override.
+    """
 
     def _request_body_for(self, monkeypatch, tmp_path, profile_arg, target=None):
         import argparse

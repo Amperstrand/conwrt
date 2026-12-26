@@ -43,6 +43,7 @@ from flash.device_profile import find_recovery_flash_method
 from mac_hash import mac_to_lan_ip
 from model_loader import list_models, load_model
 from profile.render import names_a_secret, without_named_secrets
+from profile.target import MIN_SUPPORTED_RELEASE, release_standing
 
 _fm = importlib.import_module("firmware-manager")
 
@@ -321,7 +322,9 @@ def build_preview(
 
 
 def all_models() -> list[dict[str, Any]]:
-    """Per-model ASU version resolution, offline — which species bake 25.x."""
+    """Per-model ASU version resolution, offline — which species bake 25.x,
+    and which are below the minimum supported release (their own track
+    would be refused by `cmd_request`; `--version` names a supported one)."""
     rows: list[dict[str, Any]] = []
     for model in list_models():
         requested = str(model.get("openwrt", {}).get("version", ""))
@@ -334,6 +337,7 @@ def all_models() -> list[dict[str, Any]]:
             "requested_version": requested,
             "asu_version": resolved,
             "version_source": _fm.version_source(requested, resolved, offline=True),
+            "below_minimum": release_standing(requested) != "supported",
         })
     return rows
 
@@ -461,10 +465,15 @@ def cmd_asu_preview(args: argparse.Namespace) -> int:
             if args.json_out:
                 print(json.dumps(rows, indent=2))
                 return 0
-            print(f"{'MODEL':<30} {'ASU PROFILE':<28} {'openwrt.version':<16} {'ASU VERSION':<12} SOURCE")
+            print(f"{'MODEL':<30} {'ASU PROFILE':<28} {'openwrt.version':<16} {'ASU VERSION':<12} "
+                  f"{'MINIMUM':<8} SOURCE")
             for r in rows:
                 print(f"{r['model']:<30} {r['asu_profile']:<28} {r['requested_version']:<16} "
-                      f"{r['asu_version']:<12} {r['version_source']}")
+                      f"{r['asu_version']:<12} "
+                      f"{'below' if r['below_minimum'] else 'ok':<8} {r['version_source']}")
+            if any(r["below_minimum"] for r in rows):
+                print(f"\nbelow: refused by the flash unless --version names a release at or above "
+                      f"{MIN_SUPPORTED_RELEASE}, or CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 is set")
             return 0
 
         if not args.model_id:

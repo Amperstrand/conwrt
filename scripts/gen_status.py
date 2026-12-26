@@ -62,6 +62,19 @@ def _default_release() -> str:
     return py_m.group(1)
 
 
+def _minimum_release() -> str:
+    """The minimum supported OpenWrt release, read from the one Python
+    literal (``scripts/profile/target.py``).
+    ``tests/test_version_pins_minimum.py`` holds it to the Rust ones and to
+    ``scripts/ucode-toolchain.json``; a README line generated from it makes a
+    moved floor a red test here too."""
+    source = REPO / "scripts" / "profile" / "target.py"
+    match = re.search(r'^MIN_SUPPORTED_RELEASE = "([^"]+)"', source.read_text(), re.M)
+    if not match:
+        raise SystemExit(f"MIN_SUPPORTED_RELEASE literal not found in {source}")
+    return match.group(1)
+
+
 def _preset_census() -> tuple[int, list[str], int]:
     sys.path.insert(0, str(REPO / "scripts"))
     from use_cases import registry
@@ -75,13 +88,18 @@ def generate() -> str:
     version = _pins_version()
     typed, total_presets = _matrix_counts()
     default = _default_release()
+    minimum = _minimum_release()
     total, untested_list, untested_count = _preset_census()
     untested_names = f" ({', '.join(sorted(untested_list))})" if untested_list else ""
     return (
         f"**Test status (generated — do not edit; sources: "
         f"`tests/integration/_pins.py`, `docs/roadmap/parity-matrix.md`, "
-        f"`DEFAULT_RELEASE` (Python and Rust), the use-case registry; refresh: "
-        f"`make gen-status`):**\n"
+        f"`DEFAULT_RELEASE` (Python and Rust), `MIN_SUPPORTED_RELEASE`, the use-case "
+        f"registry; refresh: `make gen-status`):**\n"
+        f"- **Minimum supported OpenWrt: {minimum}** (owner ruling 2026-12-25; "
+        f"`docs/version-pins-ssot.md`) — anything below it is refused at plan time "
+        f"and build time, in Rust and in Python, unless "
+        f"`CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` is set (it warns and continues)\n"
         f"- QEMU/oracle image: OpenWrt **{version}** "
         f"(single pin: `tests/integration/_pins.py`)\n"
         f"- §4 typed-ops: **{typed} of {total_presets}** presets ported with golden parity\n"
@@ -89,11 +107,11 @@ def generate() -> str:
         f"**{untested_count}** still 1.x-untested{untested_names}\n"
         f"- Vanilla image default (`conwrt flash --source-image`, "
         f"`make source-image`): OpenWrt **{default}**, one literal in Python "
-        f"and Rust; OpenWrt 24.10 is deprecated — species not yet requalified "
-        f"pin `openwrt.release` (`docs/DEPRECATION-24.10.md`)\n"
-        f"- Policy: 24.x models plan with a deprecation warning "
-        f"(CVE-2026-98432 / EoS — #607); mptcp-bonding requires ≥ 25.12 "
-        f"and a kernel ≥ 6.12.113"
+        f"and Rust; `openwrt.release` pins below the minimum are refused — a "
+        f"species not requalified on {minimum} is recorded in its model "
+        f"(`openwrt.below_minimum`; `docs/DEPRECATION-24.10.md`)\n"
+        f"- Policy: mptcp-bonding requires ≥ 25.12 and a kernel ≥ 6.12.113; "
+        f"24.10 is unsupported (past end-of-support, CVE-2026-98432 — #607)"
     )
 
 

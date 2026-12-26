@@ -131,13 +131,14 @@ def _build_parser() -> argparse.ArgumentParser:
     # Set by --source-image itself (see _StoreTrueIfGiven); False otherwise.
     flash_parser.set_defaults(source_image_explicit=False)
     flash_parser.add_argument("--release", default=None,
-                        help="OpenWrt release for --source-image (e.g. 25.12.6). Defaults to "
+                        help="OpenWrt release for --source-image (e.g. 25.12.7). Defaults to "
                              "openwrt.release in the model, then the repo default "
-                             f"({DEFAULT_RELEASE}). 24.10.x is deprecated: it still downloads, "
+                             f"({DEFAULT_RELEASE}). Anything below the minimum supported release "
+                             "(25.12.7) is refused; CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 proceeds "
                              f"with a warning ({DEPRECATION_DOC}).")
     flash_parser.add_argument("--version", default=None, metavar="X.Y.Z",
                         help="With --request-image: ask ASU for this full OpenWrt release "
-                             "(e.g. 25.12.6) instead of the model's openwrt.version. Only "
+                             "(e.g. 25.12.7) instead of the model's openwrt.version. Only "
                              "the request's version field changes; announced before any "
                              "request. Refused for a branch track or SNAPSHOT, without "
                              "--request-image, or with --source-image (that path takes --release)")

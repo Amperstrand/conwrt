@@ -70,7 +70,7 @@ fn model() -> DeviceModel {
     serde_json::from_str(
         "{\"id\":\"test-model\",\"vendor\":\"Test\",\"description\":\"d\",\
           \"openwrt\":{\"target\":\"x/y\",\"device\":\"t,d\",\"profile\":\"t_d\",\
-          \"version\":\"25.12.6\"},\"mac_oui\":[],\"capabilities\":[]}",
+          \"version\":\"25.12.7\"},\"mac_oui\":[],\"capabilities\":[]}",
     )
     .expect("fixture model parses")
 }

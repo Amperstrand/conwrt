@@ -63,6 +63,7 @@ from conwrt import asu_preview as ap  # noqa: E402
 from conwrt.device_inventory import _record_inventory  # noqa: E402
 from flash.context import RecoveryContext, State, Timeline  # noqa: E402
 from profile import build_plan, print_plan, ssh_steps_preview  # noqa: E402
+from profile.target import MIN_SUPPORTED_RELEASE  # noqa: E402
 from profile.plan import (  # noqa: E402
     FLEET_DOMAIN_VERSION,
     FLEET_SALT_IN_SCRIPT,
@@ -138,10 +139,13 @@ def _key(tmp_path: Path) -> str:
     return str(key)
 
 
+MINIMUM = MIN_SUPPORTED_RELEASE
+
+
 def _args(**kw) -> SimpleNamespace:
     base = dict(
         profile=MODEL,
-        version="24.10.0",
+        version=MINIMUM,
         target=None,
         packages=None,
         ssh_key=None,
@@ -804,7 +808,7 @@ class TestTheGate:
         assert err.count("REFUSED") == 1 and err.count("ERROR") == 1, "one message"
         assert SALT not in err
 
-    @pytest.mark.parametrize("version", ["24", "25", "SNAPSHOT"])
+    @pytest.mark.parametrize("version", ["25", "25.12", MINIMUM])
     def test_no_version_is_resolved_for_a_refused_request(self, monkeypatch, tmp_path, version):
         """A branch track asks ASU for latest.json. The plan is checked
         before that, so even that GET never happens for a refused request."""
@@ -978,7 +982,7 @@ class TestTheGate:
         posts, gets, _ = _stub_network(monkeypatch, tmp_path)
 
         image_path, metadata = firmware._request_custom_image(
-            MODEL, _key(tmp_path), None, False, "sysupgrade", lambda m: None
+            MODEL, _key(tmp_path), None, False, "sysupgrade", lambda m: None, version=MINIMUM
         )
 
         assert image_path is None and metadata == {}
@@ -994,7 +998,7 @@ class TestTheGate:
         _stub_network(monkeypatch, tmp_path)
 
         image_path, metadata = firmware._request_custom_image(
-            MODEL, _key(tmp_path), None, False, "sysupgrade", lambda m: None
+            MODEL, _key(tmp_path), None, False, "sysupgrade", lambda m: None, version=MINIMUM
         )
 
         assert image_path and image_path.endswith("fw-sysupgrade.bin")
@@ -1104,7 +1108,7 @@ class TestADryRunRendersAsALiveRequestDoes:
         calls = _stub_provider_apis(monkeypatch)
         posts, gets, downloads = _stub_network(monkeypatch, tmp_path)
 
-        assert fm.cmd_request(_args(dry_run=True, version="24.10.0")) == 0
+        assert fm.cmd_request(_args(dry_run=True, version=MINIMUM)) == 0
 
         shown = capsys.readouterr()
         assert "ASU build request (dry run):" in shown.out
@@ -1165,7 +1169,10 @@ class TestADryRunRendersAsALiveRequestDoes:
         monkeypatch.setattr(fm, "_http_get_json", no_builder_request)
 
         with pytest.raises(ap.PreviewError, match="the offline preview stayed offline"):
-            ap.build_preview(MODEL, ssh_key_path=_key(tmp_path), no_password=True, flash_method="sysupgrade")
+            # the model's own line is below the minimum (it is qualified on
+            # 24.x): the preview asks for the minimum, as an operator would
+            ap.build_preview(MODEL, ssh_key_path=_key(tmp_path), no_password=True, flash_method="sysupgrade",
+                             version=MINIMUM)
 
         assert "placeholder-token" not in capsys.readouterr().err
 
@@ -1183,7 +1190,9 @@ _PREVIEW_ARGS = dict(
     no_password=True,
     wan_ssh=False,
     flash_method="sysupgrade",
-    version=None,
+    # the model's own track is below the minimum (it is qualified on 24.x):
+    # the preview asks for the minimum, as an operator would
+    version=MINIMUM,
     router_mac="",
     json_out=False,
     script=False,
@@ -1198,7 +1207,8 @@ class TestTheOfflinePreview:
 
     def _preview(self, tmp_path, monkeypatch):
         key = self._prepare(tmp_path, monkeypatch)
-        return ap.build_preview(MODEL, ssh_key_path=key, no_password=True, flash_method="sysupgrade")
+        return ap.build_preview(MODEL, ssh_key_path=key, no_password=True, flash_method="sysupgrade",
+                                version=MINIMUM)
 
     def test_a_refused_request_is_refused_by_name(self, tmp_path, monkeypatch, capsys):
         with pytest.raises(ap.PreviewError, match="use case: fleet_identity") as raised:
@@ -1349,7 +1359,8 @@ class TestTheCacheHoldsNoSecret:
         _stub_network(monkeypatch, tmp_path)
         key = _key(tmp_path)
 
-        image_path, metadata = firmware._request_custom_image(MODEL, key, None, False, "sysupgrade", lambda m: None)
+        image_path, metadata = firmware._request_custom_image(
+            MODEL, key, None, False, "sysupgrade", lambda m: None, version=MINIMUM)
 
         assert image_path
         assert "defaults" not in metadata
@@ -1357,7 +1368,8 @@ class TestTheCacheHoldsNoSecret:
         assert SALT not in json.dumps(metadata)
         # and it is the digest of what was sent: the dry run of the SAME
         # request (same args, through the seam the flash uses) reports it
-        dry = firmware.build_asu_request_args(MODEL, key, None, False, "sysupgrade", dry_run=True)
+        dry = firmware.build_asu_request_args(MODEL, key, None, False, "sysupgrade", dry_run=True,
+                                              version=MINIMUM)
         assert fm.cmd_request(dry) == 0
         assert metadata["defaults_sha256"] == dry.dry_run_summary["defaults_sha256"]
 
@@ -1788,3 +1800,8 @@ class TestWhatTheFlashTakesFromTheFileIsUnchanged:
 
         entry = mock_append.call_args[0][0]
         assert entry["defaults_script_hash"] == digest[:16]
+
+# The request these tests send is for the minimum supported release (it was
+# 24.10.0 until 2026-12-26): the minimum is refused before anything else in
+# `cmd_request`, so a 24.10.x default would have answered every test with the
+# wrong refusal. tests/test_version_pins_minimum.py has that gate.

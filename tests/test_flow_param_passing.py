@@ -81,3 +81,9 @@ def test_params_the_use_case_does_not_declare_are_ignored():
     shell = _render({}, {"server": "ok.example", "unrelated_flow_only": "SHOULD-NOT-APPEAR"})
     assert "server=ok.example" in shell
     assert "SHOULD-NOT-APPEAR" not in shell
+
+
+# These tests render and request 24.10.x only for the test's sake (what they
+# assert does not depend on the release being supported), so they take the
+# product's one way past the minimum supported release — see the fixture.
+pytestmark = pytest.mark.usefixtures("allow_unsupported_openwrt")

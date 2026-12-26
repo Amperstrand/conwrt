@@ -7,7 +7,7 @@ fn model_with_capabilities(caps: Option<Vec<String>>) -> DeviceModel {
     });
     let json = format!(
         "{{\"id\":\"test-model\",\"vendor\":\"Test\",\"description\":\"d\",\
-              \"openwrt\":{{\"target\":\"x/y\",\"device\":\"t,d\",\"profile\":\"t_d\",\"version\":\"25.12.6\"}},\
+              \"openwrt\":{{\"target\":\"x/y\",\"device\":\"t,d\",\"profile\":\"t_d\",\"version\":\"25.12.7\"}},\
               \"mac_oui\":[]{}}}",
         caps_json.unwrap_or_default()
     );
@@ -26,21 +26,114 @@ fn sqm() -> SqmProfile {
     }
 }
 
-#[test]
-fn openwrt_24x_models_get_deprecation_warning_not_refusal() {
-    let v24 = model_with_version("24.10.2");
-    let plan = plan_profile(
+/// The goldens every implementation says — Python
+/// (`tests/test_version_pins_minimum.py`) and `conwrt-image` include the
+/// same files, so a rewording on any side fails all of them.
+const GOLDEN_REFUSAL_2410: &str =
+    include_str!("../../../../tests/fixtures/parity/unsupported_openwrt_24.10.2.txt");
+const GOLDEN_REFUSAL_SNAPSHOT: &str =
+    include_str!("../../../../tests/fixtures/parity/unsupported_openwrt_snapshot.txt");
+const GOLDEN_OVERRIDE_2410: &str =
+    include_str!("../../../../tests/fixtures/parity/unsupported_openwrt_override_24.10.2.txt");
+
+fn refused(version: &str) -> Unsupported {
+    plan_profile_with(
         &DeviceState::OpenWrt,
-        &v24,
+        &model_with_version(version),
         &Profile::Sqm(test_sqm_defaults()),
+        false,
     )
-    .expect("24.x plans — policy is warn, not refuse");
+    .expect_err("below the minimum is refused")
+}
+
+#[test]
+fn below_the_minimum_is_refused_not_warned() {
+    // Owner ruling 2026-12-25: the 24.x advisory that used to be a plan
+    // warning is a refusal now, and it covers 25.12.0 to 25.12.6 as well.
+    for version in [
+        "24.10.2", "24.10.8", "25.12.6", "25.12.0", "24", "24.10", "23.05.5",
+    ] {
+        match refused(version) {
+            Unsupported::OpenWrtUnsupported { have, no_release } => {
+                assert_eq!((have.as_str(), no_release), (version, false), "{version}");
+            }
+            other => panic!("{version} must be refused, got {other:?}"),
+        }
+    }
+    // the refusal is the shared golden, and there is no plan to render
+    let text = refused("24.10.2").to_string();
+    assert_eq!(text, GOLDEN_REFUSAL_2410.trim_end_matches('\n'));
+    assert!(text.contains(MIN_SUPPORTED_OPENWRT));
+    assert!(text.contains(ALLOW_UNSUPPORTED_OPENWRT_ENV));
+}
+
+#[test]
+fn a_version_that_names_no_release_is_refused() {
+    // A security floor cannot be verified against `snapshot`, an -rc or a
+    // git-describe string: refused like an older one, with its own wording.
+    for version in [
+        "snapshot",
+        "SNAPSHOT",
+        "25.12.7-rc1",
+        "25.12-SNAPSHOT",
+        "r28739-d6b9",
+        "",
+    ] {
+        match refused(version) {
+            Unsupported::OpenWrtUnsupported { have, no_release } => {
+                assert!(no_release, "{version}: {have}");
+                assert_eq!(have, version);
+            }
+            other => panic!("{version:?} must be refused, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        refused("snapshot").to_string(),
+        GOLDEN_REFUSAL_SNAPSHOT.trim_end_matches('\n')
+    );
+    // a line that names a below-minimum family is "older", whatever follows it
+    assert_eq!(release_standing("24.10-SNAPSHOT"), ReleaseStanding::Older);
+    assert_eq!(
+        release_standing("25.12-SNAPSHOT"),
+        ReleaseStanding::NoRelease
+    );
+}
+
+#[test]
+fn at_or_above_the_minimum_plans_without_a_warning() {
+    // A track is its newest stable release: `25` and `25.12` are supported
+    // while the newest 25.x is at least 25.12.7.
+    for version in [
+        "25.12.7", "25.12.10", "25.13.0", "26", "26.1.0", "25", "25.12",
+    ] {
+        let plan = plan_profile_with(
+            &DeviceState::OpenWrt,
+            &model_with_version(version),
+            &Profile::Sqm(test_sqm_defaults()),
+            false,
+        )
+        .unwrap_or_else(|reason| panic!("{version} must plan: {reason}"));
+        assert!(plan.warnings.is_empty(), "{version}: {:?}", plan.warnings);
+    }
+}
+
+#[test]
+fn the_override_plans_with_the_warning_as_a_comment() {
+    let plan = plan_profile_with(
+        &DeviceState::OpenWrt,
+        &model_with_version("24.10.2"),
+        &Profile::Sqm(test_sqm_defaults()),
+        true,
+    )
+    .expect("the override plans an unsupported release");
     assert_eq!(plan.warnings.len(), 1);
-    assert!(plan.warnings[0].contains("24.x"));
-    assert!(plan.warnings[0].contains("CVE-2026-98432"));
+    assert_eq!(
+        plan.warnings[0],
+        GOLDEN_OVERRIDE_2410.trim_end_matches('\n')
+    );
     // and the warning renders as a comment, never a command
     let script = render_shell(&plan);
-    assert!(script.contains("# WARNING: OpenWrt 24.x"));
+    assert!(script.contains(&format!("# WARNING: {}", plan.warnings[0])));
     let command = script
         .lines()
         .find(|l| l.trim_start().starts_with("WARNING") && !l.starts_with('#'));
@@ -48,15 +141,49 @@ fn openwrt_24x_models_get_deprecation_warning_not_refusal() {
         command.is_none(),
         "warning must render as a comment line only"
     );
-    // 25.12 models: no warning
-    let v25 = model_with_version("25.12.6");
-    let clean = plan_profile(
+    // a supported release with the override set says nothing
+    let clean = plan_profile_with(
         &DeviceState::OpenWrt,
-        &v25,
+        &model_with_version("25.12.7"),
         &Profile::Sqm(test_sqm_defaults()),
+        true,
     )
     .expect("plans");
     assert!(clean.warnings.is_empty());
+}
+
+#[test]
+fn the_override_is_exactly_one_and_the_floor_is_stated_once() {
+    assert!(allow_unsupported_value(Some("1")));
+    for value in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("true"),
+        Some("yes"),
+        Some(" 1"),
+    ] {
+        assert!(!allow_unsupported_value(value), "{value:?}");
+    }
+    assert_eq!(MIN_SUPPORTED_OPENWRT, "25.12.7");
+    assert_eq!(
+        ALLOW_UNSUPPORTED_OPENWRT_ENV,
+        "CONWRT_ALLOW_UNSUPPORTED_OPENWRT"
+    );
+    for (version, standing) in [
+        ("25.12.7", ReleaseStanding::Supported),
+        ("24.10.2", ReleaseStanding::Older),
+        ("snapshot", ReleaseStanding::NoRelease),
+        (" 25.12.7 ", ReleaseStanding::Supported),
+        ("v25.12.7", ReleaseStanding::NoRelease),
+    ] {
+        assert_eq!(release_standing(version), standing, "{version:?}");
+    }
+    assert_eq!(
+        leading_release_numbers("24.10-SNAPSHOT"),
+        Some((vec![24u32, 10u32], "-SNAPSHOT"))
+    );
+    assert_eq!(leading_release_numbers("snapshot"), None);
 }
 
 #[test]
@@ -70,35 +197,61 @@ fn live_release_overrides_stale_model_version() {
     };
     let v24_model = model_with_version("24.10.2");
     // device sysupgraded under a stale `24.10.2` model: the
-    // authenticated 25.12.6 release wins — plans, no warning
-    let plan = plan_profile_for_device(&DeviceState::OpenWrt, &v24_model, &mp(), Some("25.12.6"))
-        .expect("live release wins over the stale model claim");
+    // authenticated 25.12.7 release wins — plans, no warning
+    // (the `_with` forms: no environment read, so the shell cannot answer)
+    let plan = plan_profile_for_device_with(
+        &DeviceState::OpenWrt,
+        &v24_model,
+        &mp(),
+        Some("25.12.7"),
+        false,
+    )
+    .expect("live release wins over the stale model claim");
     assert!(plan.warnings.is_empty());
     // and the reverse: a model claiming 25.12 on a device actually
-    // running 24.10 is judged by reality — refused + (via the
-    // model path) would warn
+    // running 24.10 is judged by reality — refused by the profile's floor
     assert!(matches!(
-        plan_profile_for_device(
+        plan_profile_for_device_with(
             &DeviceState::OpenWrt,
-            &model_with_version("25.12.6"),
+            &model_with_version("25.12.7"),
             &mp(),
-            Some("24.10.2")
+            Some("24.10.2"),
+            false,
         ),
         Err(Unsupported::OpenWrtTooOld { .. })
     ));
-    // unparseable live release falls back to the model claim
-    assert!(
-        plan_profile_for_device(
+    // ... and, for a profile without a floor of its own, by the repo minimum
+    assert!(matches!(
+        plan_profile_for_device_with(
             &DeviceState::OpenWrt,
-            &model_with_version("25.12.6"),
+            &model_with_version("25.12.7"),
+            &Profile::Sqm(test_sqm_defaults()),
+            Some("24.10.2"),
+            false,
+        ),
+        Err(Unsupported::OpenWrtUnsupported {
+            no_release: false,
+            ..
+        })
+    ));
+    // a live release that names no release is judged by what the device
+    // runs, not by the model's claim: refused (it used to fall back)
+    assert!(matches!(
+        plan_profile_for_device_with(
+            &DeviceState::OpenWrt,
+            &model_with_version("25.12.7"),
             &mp(),
-            Some("local-build-2026")
-        )
-        .is_ok()
-    );
+            Some("local-build-2026"),
+            false,
+        ),
+        Err(Unsupported::OpenWrtUnsupported {
+            no_release: true,
+            ..
+        })
+    ));
     // None = offline planning, model claim governs
     assert!(matches!(
-        plan_profile_for_device(&DeviceState::OpenWrt, &v24_model, &mp(), None),
+        plan_profile_for_device_with(&DeviceState::OpenWrt, &v24_model, &mp(), None, false),
         Err(Unsupported::OpenWrtTooOld { .. })
     ));
 }
@@ -136,7 +289,7 @@ fn mptcp_bonding_requires_25_12_floor() {
         ),
         Err(Unsupported::OpenWrtTooOld { .. })
     ));
-    for ok_version in ["25.12.6", "25", "snapshot"] {
+    for ok_version in ["25.12.7", "25", "26"] {
         assert!(
             plan_profile(
                 &DeviceState::OpenWrt,

@@ -23,7 +23,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use conwrt_core::plan::{Plan, PlanOp, ServiceAction, UciValue, Unsupported, VerificationCheck};
+use conwrt_core::plan::{
+    Plan, PlanOp, ServiceAction, UciValue, Unsupported, VerificationCheck, unsupported_openwrt,
+    unsupported_openwrt_warning,
+};
 use conwrt_core::{DeviceState, parse_openwrt_version};
 use conwrt_types::DeviceModel;
 
@@ -236,7 +239,8 @@ fn gate(
     device: &DeviceState,
     model: &DeviceModel,
     live: Option<&LiveState>,
-) -> Result<(), CompileError> {
+    allow_unsupported: bool,
+) -> Result<Option<String>, CompileError> {
     if *device != DeviceState::OpenWrt {
         return Err(Unsupported::UnconfirmedDeviceState(*device).into());
     }
@@ -251,7 +255,36 @@ fn gate(
         }
     }
     gate_version_floor(profile, model, live)?;
-    Ok(())
+    gate_minimum(model, live, allow_unsupported)
+}
+
+/// The minimum supported release (owner ruling 2026-12-25;
+/// `conwrt_core::plan::MIN_SUPPORTED_OPENWRT`): the repo-wide floor, where
+/// `gate_version_floor` is the profile's own. Judged against the release the
+/// device reports when it reported one, else against the model's claim —
+/// the same rule as `conwrt_core::plan::plan_profile`. `Ok(Some(warning))`
+/// when the override is set and the version is unsupported: the sentence the
+/// refusal would have carried.
+fn gate_minimum(
+    model: &DeviceModel,
+    live: Option<&LiveState>,
+    allow_unsupported: bool,
+) -> Result<Option<String>, CompileError> {
+    let reported = live
+        .and_then(|live| live.release.as_deref())
+        .map(str::trim)
+        .filter(|reported| !reported.is_empty());
+    let judged = match reported {
+        Some(reported) => reported,
+        None => model.openwrt.version.as_str(),
+    };
+    match (unsupported_openwrt(judged), allow_unsupported) {
+        (None, _) => Ok(None),
+        (Some(_), true) => Ok(Some(
+            unsupported_openwrt_warning(judged).unwrap_or_default(),
+        )),
+        (Some(refusal), false) => Err(refusal.into()),
+    }
 }
 
 /// The profile's `min_openwrt` floor. Against a live device the judge is
@@ -1116,11 +1149,18 @@ fn compile_hooks(
 /// references for the comparison (and for
 /// [`Compiled::instantiate`]); pass `None` for an offline render.
 ///
+/// A version below the minimum supported release (25.12.7), or one that
+/// names no stable release, fails the gate like a missing capability —
+/// unless `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` is set, and then the warning
+/// is the plan's. [`compile_with`] takes the override as a value; this
+/// wrapper's is the only environment read.
+///
 /// # Errors
 ///
 /// [`CompileError::Unsupported`] when the device or model fails a profile
-/// gate, [`CompileError::Conflict`] when the profile contradicts the
-/// device, [`CompileError::LiveState`] when the live state is incomplete.
+/// gate or the minimum supported release, [`CompileError::Conflict`] when
+/// the profile contradicts the device, [`CompileError::LiveState`] when the
+/// live state is incomplete.
 pub fn compile(
     profile: &DesiredProfile,
     live: Option<&LiveState>,
@@ -1128,7 +1168,27 @@ pub fn compile(
     model: &DeviceModel,
     secrets: Option<&dyn SecretStore>,
 ) -> Result<Compiled, CompileError> {
-    gate(profile, device, model, live)?;
+    compile_with(
+        profile,
+        live,
+        device,
+        model,
+        secrets,
+        conwrt_core::plan::unsupported_openwrt_allowed(),
+    )
+}
+
+/// [`compile`] with the override supplied by the caller: `true` stands for
+/// `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` set.
+pub fn compile_with(
+    profile: &DesiredProfile,
+    live: Option<&LiveState>,
+    device: &DeviceState,
+    model: &DeviceModel,
+    secrets: Option<&dyn SecretStore>,
+    allow_unsupported: bool,
+) -> Result<Compiled, CompileError> {
+    let unsupported_warning = gate(profile, device, model, live, allow_unsupported)?;
     if let Some(live) = live {
         if !live.parse_errors.is_empty() {
             return Err(CompileError::LiveState(format!(
@@ -1153,6 +1213,7 @@ pub fn compile(
     }
     compile_services(state, live, &mut out)?;
     compile_hooks(profile, live, &touched, &mut warnings, &mut out)?;
+    warnings.extend(unsupported_warning);
 
     if live.is_none() {
         for section in &state.uci {

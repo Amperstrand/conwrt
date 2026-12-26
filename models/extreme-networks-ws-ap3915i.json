@@ -9,7 +9,8 @@
   "profile": "extreme-networks_ws-ap3915i",
   "board_name": "extreme-networks,ws-ap3915i",
   "version": "24",
-  "release": "24.10.2",
+  "below_minimum": "openwrt.version is the qualification claim and stays on 24.x until a 25.12.7 flash and apply is recorded on hardware (docs/DEPRECATION-24.10.md, How a species leaves 24.10). Below the minimum supported release (docs/version-pins-ssot.md) the planner, the flow render and the ASU path refuse this species until then; CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 proceeds with a warning. The vanilla image pin is 25.12.7: the release publishes this profile's image.",
+  "release": "25.12.7",
   "default_ip": "192.168.1.1"
  },
  "hardware": {

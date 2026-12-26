@@ -71,7 +71,12 @@
         "release": {
           "type": "string",
           "pattern": "^\\d+\\.\\d+\\.\\d+$",
-          "description": "Optional full OpenWrt release (e.g. 25.12.6) pinning the vanilla image download. A model without it inherits the repo default (DEFAULT_RELEASE); a species qualified on another line must pin it (docs/DEPRECATION-24.10.md)"
+          "description": "Optional full OpenWrt release (e.g. 25.12.7) pinning the vanilla image download. A model without it inherits the repo default (DEFAULT_RELEASE). Below the minimum supported release (25.12.7) it is refused unless the model carries below_minimum (docs/version-pins-ssot.md; docs/DEPRECATION-24.10.md)"
+        },
+        "below_minimum": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Present only while this species is below the minimum supported OpenWrt release (25.12.7; docs/version-pins-ssot.md): openwrt.version still qualified on an older line, a pin the release publishes no image for, or a version that names no stable release. The planner and the ASU path refuse the species until then; the string says why and what moves it. make check-pins fails when it is missing or stale"
         },
         "image_suffix": {
           "type": "string",

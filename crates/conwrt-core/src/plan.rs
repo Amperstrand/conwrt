@@ -39,8 +39,11 @@ pub use profiles::*;
 pub use render::render_shell;
 use types::*;
 pub use types::{
-    NotReverted, Plan, PlanOp, Profile, RollbackLimits, ServiceAction, UciValue, Unsupported,
-    VerificationCheck, parse_openwrt_version,
+    ALLOW_UNSUPPORTED_OPENWRT_ENV, MIN_SUPPORTED_OPENWRT, NotReverted, Plan, PlanOp, Profile,
+    ReleaseStanding, RollbackLimits, ServiceAction, UciValue, Unsupported, VerificationCheck,
+    allow_unsupported_value, leading_release_numbers, parse_openwrt_version, release_standing,
+    unsupported_openwrt, unsupported_openwrt_allowed, unsupported_openwrt_refusal_text,
+    unsupported_openwrt_warning,
 };
 
 #[cfg(test)]
@@ -51,34 +54,72 @@ mod tests;
 /// the species-level model version is a qualification claim that goes
 /// stale the moment a device is sysupgraded (Codex #606 P2: a device
 /// upgraded to 25.12 under a `version: "24"` model was refused despite
-/// running a supported kernel). Unparseable live values (local builds)
-/// fall back to the model claim; `None` is offline planning.
+/// running a supported kernel). What the device RUNS decides whenever it
+/// reported a release: a number-bearing one, and — since the minimum
+/// supported release — one that names no release at all (a git-describe
+/// string, `SNAPSHOT`), which the floor then refuses where a fallback to
+/// the model's claim would have planned. `None` is offline planning: the
+/// model claim governs. Reads [`ALLOW_UNSUPPORTED_OPENWRT_ENV`];
+/// [`plan_profile_for_device_with`] takes the override as a value.
 pub fn plan_profile_for_device(
     state: &DeviceState,
     model: &DeviceModel,
     profile: &Profile,
     live_release: Option<&str>,
 ) -> Result<Plan, Unsupported> {
-    if let Some(live) = live_release {
-        if parse_openwrt_version(live).is_some() {
-            let mut live_model = model.clone();
-            live_model.openwrt.version = live.to_string();
-            return plan_profile(state, &live_model, profile);
-        }
+    plan_profile_for_device_with(
+        state,
+        model,
+        profile,
+        live_release,
+        unsupported_openwrt_allowed(),
+    )
+}
+
+/// [`plan_profile_for_device`] with the override supplied by the caller:
+/// `true` stands for [`ALLOW_UNSUPPORTED_OPENWRT_ENV`] set.
+pub fn plan_profile_for_device_with(
+    state: &DeviceState,
+    model: &DeviceModel,
+    profile: &Profile,
+    live_release: Option<&str>,
+    allow_unsupported: bool,
+) -> Result<Plan, Unsupported> {
+    if let Some(live) = live_release.map(str::trim).filter(|live| !live.is_empty()) {
+        let mut live_model = model.clone();
+        live_model.openwrt.version = live.to_string();
+        return plan_profile_with(state, &live_model, profile, allow_unsupported);
     }
-    plan_profile(state, model, profile)
+    plan_profile_with(state, model, profile, allow_unsupported)
 }
 
 /// Plan the operations to reach a profile's desired state, judged
 /// against the species-level model claim (offline planning — prefer
 /// [`plan_profile_for_device`] when the live release is known).
 ///
-/// Pure: consumes the already-classified state, model facts, and the profile;
-/// performs no I/O and touches no provider.
+/// Refuses a version below [`MIN_SUPPORTED_OPENWRT`], or one that names no
+/// stable release ([`unsupported_openwrt`]), unless
+/// [`ALLOW_UNSUPPORTED_OPENWRT_ENV`] is set — then the refusal is the
+/// plan's warning instead. [`plan_profile_with`] takes the override as a
+/// value; this wrapper's is the only environment read.
+///
+/// Pure otherwise: consumes the already-classified state, model facts, and
+/// the profile; performs no I/O and touches no provider.
 pub fn plan_profile(
     state: &DeviceState,
     model: &DeviceModel,
     profile: &Profile,
+) -> Result<Plan, Unsupported> {
+    plan_profile_with(state, model, profile, unsupported_openwrt_allowed())
+}
+
+/// [`plan_profile`] with the override supplied by the caller: `true` stands
+/// for [`ALLOW_UNSUPPORTED_OPENWRT_ENV`] set.
+pub fn plan_profile_with(
+    state: &DeviceState,
+    model: &DeviceModel,
+    profile: &Profile,
+    allow_unsupported: bool,
 ) -> Result<Plan, Unsupported> {
     if *state != DeviceState::OpenWrt {
         return Err(Unsupported::UnconfirmedDeviceState(*state));
@@ -144,18 +185,18 @@ pub fn plan_profile(
         Profile::FleetIdentity(fi) => plan_fleet_identity(model, fi),
         Profile::TollgateCellular(tc) => plan_tollgate_cellular(model, tc),
     }?;
-    // 24.x deprecation advisory (warning, not refusal — policy: warn
-    // and plan the upgrade; see the deprecation tracking issue):
-    // 24.10 kernels (6.6) sit past end-of-support with unpatched CVEs
-    // (e.g. CVE-2026-98432, fixed at 6.6.159) and most presets are
-    // 25.x-qualified.
-    if let Some((24, _)) = parse_openwrt_version(&model.openwrt.version) {
-        plan.warnings.push(
-            "OpenWrt 24.x is past end-of-support: known kernel CVEs unpatched \
-             (CVE-2026-98432 fixed only at 6.6.159+) and 25.x is the \
-             qualified release family — plan an upgrade"
-                .into(),
-        );
+    // The minimum supported release (owner ruling 2026-12-25;
+    // docs/version-pins-ssot.md, "Policy floors") — where the 24.x advisory
+    // used to be, and it is a refusal now: 25.12.0 to 25.12.6, every 24.10.x,
+    // older, and a version that names no stable release are not planned.
+    // With the override the same sentence is the plan's warning: every
+    // caller prints it, and the render writes it as a comment.
+    match unsupported_openwrt(&model.openwrt.version) {
+        None => {}
+        Some(_) if allow_unsupported => plan
+            .warnings
+            .push(unsupported_openwrt_warning(&model.openwrt.version).unwrap_or_default()),
+        Some(refusal) => return Err(refusal),
     }
     Ok(plan)
 }

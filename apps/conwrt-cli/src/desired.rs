@@ -756,7 +756,7 @@ mod tests {
             (
                 ProfileRunError::ReleaseDisagreement {
                     collector: None,
-                    fingerprint: Some("25.12.6".into()),
+                    fingerprint: Some("25.12.7".into()),
                 },
                 2,
                 false,

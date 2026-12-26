@@ -788,3 +788,9 @@ class TestVersionOverrideParity:
         assert "has no such flag" not in preview_help          # the stale claim
         assert "conwrt flash --request-image --version X.Y.Z" in preview_help
         assert "preview-only" in preview_help
+
+
+# These tests render and request 24.10.x only for the test's sake (what they
+# assert does not depend on the release being supported), so they take the
+# product's one way past the minimum supported release — see the fixture.
+pytestmark = pytest.mark.usefixtures("allow_unsupported_openwrt")

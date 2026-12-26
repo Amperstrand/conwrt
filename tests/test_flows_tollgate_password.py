@@ -765,3 +765,9 @@ def test_our_dsa_key_on_the_unit_leaves_it_blank_and_is_named(tmp_path):
     assert "A key of this host is on it, but not as a way back in" in proc.stderr
     assert "ssh-dss" in proc.stderr
     assert not (tmp_path / "unit" / "passwd-stdin").exists()
+
+
+# These tests render and request 24.10.x only for the test's sake (what they
+# assert does not depend on the release being supported), so they take the
+# product's one way past the minimum supported release — see the fixture.
+pytestmark = pytest.mark.usefixtures("allow_unsupported_openwrt")
