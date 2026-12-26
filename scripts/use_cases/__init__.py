@@ -13,6 +13,8 @@ import pkgutil
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal, Optional
 
+from profile.plan import check_kms_reference
+
 PackageDelivery = Literal["image", "opkg", "auto"]
 ConfigureDelivery = Literal["firstboot", "ssh", "both"]
 TestStatus = Literal["tested", "experimental", "untested"]
@@ -125,6 +127,13 @@ def _validate_param(name: str, pname: str, pdef: ParamDef, value: Any) -> Any:
     if pdef.choices is not None and value not in pdef.choices:
         choices = ", ".join(str(v) for v in pdef.choices)
         raise ValueError(f"Use case '{name}' param '{pname}' must be one of: {choices}")
+    if isinstance(value, str):
+        # A `secret://kms/<id>/<purpose>` reference names a key of the fleet
+        # key service (profile/plan.py, "Per-device keys from the fleet key
+        # service"). A well-formed one is an ordinary string from here on —
+        # each builder writes it into its script as any value, and the
+        # applier resolves it; one that is not well-formed is refused now.
+        check_kms_reference(value, f"use case '{name}' param '{pname}'")
     return value
 
 

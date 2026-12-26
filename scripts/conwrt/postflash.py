@@ -7,7 +7,7 @@ so that `conwrt.<name>` and `@patch("conwrt.<name>")` continue to work.
 
 import argparse
 import base64
-import importlib
+import importlib.util
 import os
 import subprocess
 import time
@@ -99,7 +99,8 @@ def _apply_profile_post_flash(
             dry_run=dry_run, log=log,
         )
     else:
-        ip = apply_plan(plan, ip, ssh_key=ssh_key, dry_run=dry_run, log=log)
+        ip = apply_plan(plan, ip, ssh_key=ssh_key, dry_run=dry_run, log=log,
+                        resolve_secret=_kms_resolver(getattr(cfg, "kms", None)))
 
     # --- Post-apply: hostname read-back (SSH only) ---
     if transport == "ssh" and not dry_run:
@@ -183,6 +184,24 @@ def _apply_profile_post_flash(
             log(f"  ⚠ {step.label}: failed to set MAC-hash IP")
 
     return ip
+
+
+def _kms_resolver(kms_config=None):
+    """The resolver of ``secret://kms/<id>/<purpose>`` references for one
+    apply run, or ``None`` where the key service client is not installed.
+
+    The client (``conwrt.kms``) is host-only — ``scripts/build_ipk.sh``
+    strips it from the router ipk — so it is looked up by name here, the way
+    ``conwrt.cli`` registers ``cmd_flow``: the router CLI builds without it.
+    ``None`` makes ``apply_plan`` refuse a plan that carries a reference
+    before anything is sent. Nothing is read or reached by this call: the
+    endpoint is looked up when a reference is first resolved, so a plan
+    without one never needs it. A dry run never resolves.
+    """
+    if importlib.util.find_spec("conwrt.kms") is None:
+        return None
+    from conwrt import kms
+    return kms.ReferenceResolver.for_config(kms_config)
 
 
 def _apply_sticker_credentials_post_flash(

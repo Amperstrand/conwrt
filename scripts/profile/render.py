@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from profile.plan import FLEET_SALT_IN_SCRIPT, ProfilePlan, StepKind
+from profile.plan import FLEET_SALT_IN_SCRIPT, KMS_REFERENCE_RE, ProfilePlan, StepKind
 
 _ROOT_PASSWORD_LINE = re.compile(r"^[^\n]*\|\s*passwd root\s*$", re.M)
 _WITHHELD = "printf '(root password withheld)' | passwd root"
@@ -44,6 +44,15 @@ def _is_a_literal(value: str) -> bool:
     return not (bare.startswith("$") or "$(" in bare or "`" in bare)
 
 
+def _is_kms_reference(value: str) -> bool:
+    """A value that is exactly one key service reference. It names a key and
+    holds none — the identifier and the purpose are no secret — so it stays
+    visible in every dry run; the value is resolved at apply time and is
+    never in a script that is shown (`profile.plan`, "Per-device keys from
+    the fleet key service")."""
+    return KMS_REFERENCE_RE.fullmatch(value.strip("\"'")) is not None
+
+
 def without_root_password(script: str) -> str:
     """``script`` the way it may be shown: the line that sets the root
     password keeps its shape and loses the password. Base64 is not a
@@ -81,7 +90,11 @@ def without_named_secrets(script: str) -> str:
     """
     def hide(match: re.Match) -> str:
         value = match.group("value")
-        if not _names_a_secret(match.group("name")) or not _is_a_literal(value):
+        if (
+            not _names_a_secret(match.group("name"))
+            or not _is_a_literal(value)
+            or _is_kms_reference(value)
+        ):
             return match.group(0)
         quote = value[0] if value[:1] in ("'", '"') else ""
         return match.group("head") + quote + _REDACTED + quote
@@ -199,6 +212,10 @@ def print_plan(plan: ProfilePlan) -> None:
             print(f"       ssh: {preview}{'...' if len(step.configure_script) > 120 else ''}")
         if step.wifi_detect_band:
             print(f"       wifi: detect {step.wifi_detect_band} → {step.wifi_role}")
+        if step.kms_references and step.include_in_post_install:
+            # The references, as written: what they name is fetched by
+            # `conwrt configure` when it applies this step, and shown nowhere.
+            print(f"       kms: {', '.join(step.kms_references)} (resolved at apply time)")
 
 
 def ssh_steps_preview(plan: ProfilePlan) -> list[str]:
@@ -221,4 +238,7 @@ def ssh_steps_preview(plan: ProfilePlan) -> list[str]:
                     lines.append(without_secrets(ln.strip()))
         if step.wifi_detect_band:
             lines.append(f"# {step.label}: detect radio for {step.wifi_detect_band}")
+        if step.kms_references and step.include_in_post_install:
+            lines.append(f"# {step.label}: key service reference(s), resolved at apply time:")
+            lines.extend(f"#   {reference}" for reference in step.kms_references)
     return lines

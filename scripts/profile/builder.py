@@ -11,7 +11,18 @@ from config import ConwrtConfig, read_ssh_pubkey, strip_key_comment
 from model_loader import load_model
 from profile.ops import Op, ServiceAction, ShellCommand, UciCommit, UciSet
 from profile.uci_helpers import uci_cleanup_sections
-from profile.plan import ProfileMode, ProfilePlan, ProfileStep, StepKind
+from profile.ops import render_shell
+from profile.plan import (
+    KMS_REFERENCE_PREFIX,
+    KmsReferenceError,
+    ProfileMode,
+    ProfilePlan,
+    ProfileStep,
+    StepKind,
+    carries_kms_reference,
+    check_kms_reference,
+    kms_references,
+)
 from profile.wifi import (
     build_mgmt_wifi_script,
     wifi_ap_firstboot_script,
@@ -346,6 +357,32 @@ def _tofb_firstboot() -> str:
     ])
 
 
+def _record_kms_references(step: ProfileStep) -> ProfileStep:
+    """Record on *step* the key service references its post-install scripts
+    carry, and keep every one of them out of the image.
+
+    Read from what the step will send — its SSH script, its rendered ops and
+    the key of a Wi-Fi step — so the applier needs no pattern of its own.
+    A first-boot script has no host to ask the key service, so one that
+    carries a reference is dropped and the step is applied after install only
+    (`profile.apply.apply_plan`); nothing is baked in its place.
+    """
+    texts = [step.configure_script, render_shell(step.ops) if step.ops else ""]
+    key = step.wifi_params.get("key")
+    if isinstance(key, str):
+        texts.append(key)
+    found: list[str] = []
+    for text in texts:
+        for reference in kms_references(text):
+            if reference not in found:
+                found.append(reference)
+    step.kms_references = tuple(found)
+    if step.firstboot_script and carries_kms_reference(step.firstboot_script):
+        step.firstboot_script = ""
+        step.include_in_asu = bool(step.opkg_packages)
+    return step
+
+
 def build_plan(
     cfg: ConwrtConfig,
     mode: ProfileMode = "preview",
@@ -367,6 +404,21 @@ def build_plan(
     caps = list(model_capabilities or [])
     plan = ProfilePlan(mode=mode, model_capabilities=caps)
     steps: list[ProfileStep] = []
+
+    if password and KMS_REFERENCE_PREFIX in password:
+        # Not this layer's to resolve yet: a root password from the key
+        # service is fleet identity v3, where the value reaches the unit
+        # through one setter that records it first. Left alone, the reference
+        # would be baked into an image as the literal password.
+        raise KmsReferenceError(
+            "password: the root password cannot be a key service reference yet "
+            f"({KMS_REFERENCE_PREFIX}<id>/root_pw is fleet identity v3, not built); "
+            "give the password itself, or none"
+        )
+    if cfg.wifi_sta:
+        check_kms_reference(cfg.wifi_sta.key, "[network.sta] key")
+    for ap in cfg.wifi_aps:
+        check_kms_reference(ap.key, f"[[network.ap]] key (ssid {ap.ssid})")
 
     effective_lan_ip_mode = lan_ip_mode or cfg.lan_ip_mode
     # #828 parity: a per-request flag beats both the config mode and the
@@ -750,5 +802,5 @@ def build_plan(
             include_in_post_install=False,
         ))
 
-    plan.steps = steps
+    plan.steps = [_record_kms_references(step) for step in steps]
     return plan

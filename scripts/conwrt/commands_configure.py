@@ -24,6 +24,7 @@ from ssh_utils import run_ssh
 
 from config import WifiSTAConfig, load_config as _load_config
 from profile.apply import verify_persistence as _verify_persistence
+from profile.plan import KmsReferenceError
 from conwrt.postflash import _client_ip_for_subnet
 
 _CONWRT_DIR = str(Path(__file__).resolve().parent.parent)
@@ -118,21 +119,28 @@ def cmd_configure(args: argparse.Namespace) -> int:
 
     if args.dry_run:
         log("  (dry run — no changes will be made)")
-        ip = _apply_profile_post_flash(
-            ip, ssh_key=ssh_key_path, cfg=cfg, model_id=model_id or "",
-            interface=interface, old_client_ip=old_client_ip,
-            password=None,
-            wan_ssh=wan_ssh,
-            ssh_key_path=ssh_pub_path or None,
-            dry_run=True,
-            hostname=effective_hostname,
-            wifi_disable=effective_wifi_disable,
-            lan_ip_mode=effective_lan_ip_mode,
-            hostname_pattern=effective_hostname_pattern,
-            transport=getattr(args, "transport", "ssh"),
-            ubus_user=getattr(args, "ubus_user", "root"),
-            ubus_password=getattr(args, "ubus_password", ""),
-        )
+        try:
+            ip = _apply_profile_post_flash(
+                ip, ssh_key=ssh_key_path, cfg=cfg, model_id=model_id or "",
+                interface=interface, old_client_ip=old_client_ip,
+                password=None,
+                wan_ssh=wan_ssh,
+                ssh_key_path=ssh_pub_path or None,
+                dry_run=True,
+                hostname=effective_hostname,
+                wifi_disable=effective_wifi_disable,
+                lan_ip_mode=effective_lan_ip_mode,
+                hostname_pattern=effective_hostname_pattern,
+                transport=getattr(args, "transport", "ssh"),
+                ubus_user=getattr(args, "ubus_user", "root"),
+                ubus_password=getattr(args, "ubus_password", ""),
+            )
+        except KmsReferenceError as exc:
+            # A `secret://kms/` value in the profile that is not a
+            # reference: said in one line, where the dry run would have
+            # printed the plan.
+            log(f"  ✗ {exc}")
+            return 2
         if ssh_pub_path or ssh_key_text:
             print("  # SSH key: idempotent install via authorized_keys check")
         log(_PASSWORD_NOTE + (" — and replaced with the password given to this run"
@@ -142,21 +150,25 @@ def cmd_configure(args: argparse.Namespace) -> int:
     if ssh_pub_path or ssh_key_text:
         _cfg_install_ssh_key(ip, key_path=ssh_pub_path, auth_key=ssh_key_path, ssh_key=ssh_key_text)
 
-    ip = _apply_profile_post_flash(
-        ip, ssh_key=ssh_key_path, cfg=cfg, model_id=model_id or "",
-        interface=interface, old_client_ip=old_client_ip,
-        password=None,
-        wan_ssh=wan_ssh,
-        ssh_key_path=ssh_pub_path or None,
-        dry_run=False,
-        hostname=effective_hostname,
-        wifi_disable=effective_wifi_disable,
-        lan_ip_mode=effective_lan_ip_mode,
-        hostname_pattern=effective_hostname_pattern,
-        transport=getattr(args, "transport", "ssh"),
-        ubus_user=getattr(args, "ubus_user", "root"),
-        ubus_password=getattr(args, "ubus_password", ""),
-    )
+    try:
+        ip = _apply_profile_post_flash(
+            ip, ssh_key=ssh_key_path, cfg=cfg, model_id=model_id or "",
+            interface=interface, old_client_ip=old_client_ip,
+            password=None,
+            wan_ssh=wan_ssh,
+            ssh_key_path=ssh_pub_path or None,
+            dry_run=False,
+            hostname=effective_hostname,
+            wifi_disable=effective_wifi_disable,
+            lan_ip_mode=effective_lan_ip_mode,
+            hostname_pattern=effective_hostname_pattern,
+            transport=getattr(args, "transport", "ssh"),
+            ubus_user=getattr(args, "ubus_user", "root"),
+            ubus_password=getattr(args, "ubus_password", ""),
+        )
+    except KmsReferenceError as exc:
+        log(f"  ✗ {exc}")
+        return 2
 
     if not ip and not args.dry_run:
         log("  ⚠ Profile application failed (no IP). Aborting configure.")
