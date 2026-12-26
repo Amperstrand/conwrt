@@ -86,7 +86,13 @@ def cmd_configure(args: argparse.Namespace) -> int:
     if port is not None:
         # venue-fed port: every nested ssh/scp in the apply stack reads it
         os.environ["CONWRT_SSH_PORT"] = str(port)
-    cfg = _load_config()
+    try:
+        cfg = _load_config()
+    except KmsReferenceError as exc:
+        # The profile names a key service reference where a password is
+        # wanted: said here in one line, before anything is dialled.
+        log(f"  ✗ {exc}")
+        return 2
 
     sta = _sta_config_from_args(args, cfg)
     if sta is not None:

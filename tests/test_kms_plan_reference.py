@@ -611,3 +611,72 @@ class TestTheWiring:
         imported = {alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names}
         imported |= {node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)}
         assert not any(name.startswith(("conwrt", "kms")) for name in imported)
+
+
+class TestTheRootPasswordIsNotAReferenceYet:
+    """Fleet identity v3 is where the root password comes from the key
+    service. Until then a reference in the password's place is refused on
+    every path that could set or bake one — never read as the password."""
+
+    def test_the_audit_refuses_before_any_dial_and_records_nothing(self, tmp_path, monkeypatch):
+        from conwrt import device_credentials
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("the audit dialled the unit")
+
+        said = Log()
+        audit = device_credentials.ensure_root_password(
+            IP, None, provided=f"secret://kms/{ID}/root_pw", log_fn=said, runner=forbidden)
+        assert audit.ok is False and audit.changed is False
+        assert "cannot be the root password yet (fleet identity v3)" in audit.reason
+        assert said == [f"  ⚠ {audit.reason}"]
+        records = tmp_path / "credentials.jsonl"
+        monkeypatch.setenv("CONWRT_CREDENTIALS_FILE", str(records))
+        audit = device_credentials.ensure_root_password(
+            IP, None, provided=f"secret://kms/{ID}/root_pw", log_fn=Log(), runner=forbidden)
+        assert not audit.ok and not records.exists()
+
+    def test_a_profile_password_mode_is_refused_when_the_profile_is_read(self, tmp_path, monkeypatch):
+        from config import load_config
+        config = tmp_path / "config.toml"
+        config.write_text(f'[password]\nmode = "secret://kms/{ID}/root_pw"\n')
+        monkeypatch.setenv("CONWRT_CONFIG", str(config))
+        with pytest.raises(KmsReferenceError) as raised:
+            load_config()
+        assert str(raised.value).startswith("[password] mode: the root password cannot be a key service reference yet")
+        assert f"secret://kms/{ID}/root_pw" not in str(raised.value)
+
+    @pytest.mark.parametrize("mode", ["random", "key-only", "example-password"])
+    def test_every_other_password_mode_reads_as_before(self, tmp_path, monkeypatch, mode):
+        from config import load_config
+        config = tmp_path / "config.toml"
+        config.write_text(f'[password]\nmode = "{mode}"\n')
+        monkeypatch.setenv("CONWRT_CONFIG", str(config))
+        assert load_config().password_mode == mode
+
+    def test_configure_says_it_in_one_line(self, tmp_path, monkeypatch, capsys):
+        from conwrt import commands_configure
+        config = tmp_path / "config.toml"
+        config.write_text(f'[password]\nmode = "secret://kms/{ID}/root_pw"\n')
+        monkeypatch.setenv("CONWRT_CONFIG", str(config))
+        assert commands_configure.cmd_configure(_configure_args()) == 2
+        out, err = capsys.readouterr()
+        assert "cannot be a key service reference yet" in out and "Traceback" not in out + err
+        assert f"secret://kms/{ID}/root_pw" not in out
+
+    def test_configure_with_a_reference_as_the_password_flag_fails_by_name(self, monkeypatch, capsys):
+        from conwrt import commands_configure
+        monkeypatch.setattr(commands_configure, "_load_config", lambda: ConwrtConfig())
+        monkeypatch.setattr(commands_configure, "auto_detect_interface", lambda: "")
+        monkeypatch.setattr(commands_configure, "_apply_profile_post_flash", lambda ip, **kwargs: ip)
+        args = _configure_args(password=f"secret://kms/{ID}/root_pw")
+        assert commands_configure.cmd_configure(args) == 1
+        out, err = capsys.readouterr()
+        assert "cannot be the root password yet (fleet identity v3)" in out
+        assert "password hardening incomplete" in out
+
+    def test_the_two_spellings_of_the_prefix_agree(self):
+        from conwrt import device_credentials
+        assert device_credentials._KMS_REFERENCE_PREFIX == KMS_REFERENCE_PREFIX
+
+

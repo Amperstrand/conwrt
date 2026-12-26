@@ -615,7 +615,7 @@ The identifier and the purpose are no secret — the service's index is unkeyed 
 
 A value with `secret://kms/` in it that is not exactly one reference is refused where the plan is built, naming the field and the rule and never the value. Without the endpoint configured, or when the service refuses, the step is not sent and `conwrt configure` fails by name — a unit meant to carry a key and not carrying it never reads as configured.
 
-**Not in this yet:** the root password cannot come from the service (fleet identity v3); a use case whose own grammar checks a key (`ap-nostr-id`, `ddns`, `mesh11sd`, …) still refuses the reference string — `wireguard-client` (`private_key`, `peer_psk`) and the Wi-Fi keys take one today; a value that is not one line of plain characters (`ssh_hostkey` is a key file) is refused for inline use; registry identity blocks are separate work. `conwrt fleet-derive --help` says the same.
+**Not in this yet:** the root password cannot come from the service (fleet identity v3) — a reference in its place is refused where the profile is read, by the plan and by the password audit, before anything is baked, set or dialled; a use case whose own grammar checks a key (`ap-nostr-id`, `ddns`, `mesh11sd`, …) still refuses the reference string — `wireguard-client` (`private_key`, `peer_psk`) and the Wi-Fi keys take one today; a value that is not one line of plain characters (`ssh_hostkey` is a key file) is refused for inline use; registry identity blocks are separate work. `conwrt fleet-derive --help` says the same.
 
 ## Data Model
 

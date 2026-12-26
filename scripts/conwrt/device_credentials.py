@@ -89,6 +89,11 @@ _KEY_TYPES = frozenset({
 # "unreachable" (nor — before that — as a blank hash).
 _PROBE_ATTEMPTS = 5
 _PROBE_RETRY_DELAY = 2.0
+# The start of a key service reference (held equal to
+# `profile.plan.KMS_REFERENCE_PREFIX` by a test; this module takes no import
+# from the plan layer). A reference names a key; it is not a password, and
+# the root password does not come from the key service yet.
+_KMS_REFERENCE_PREFIX = "secret://kms/"
 
 
 @dataclass
@@ -521,6 +526,15 @@ def ensure_root_password(
         say(f"  ⚠ {reason}")
         return PasswordAudit(ok=ok, reached=reached, reason=reason, left_blank=left_blank,
                              not_the_specimen=stranger)
+
+    if provided and _KMS_REFERENCE_PREFIX in provided:
+        # Before any dial: a `secret://kms/<id>/root_pw` reference is not a
+        # password. The root password does not come from the key service yet
+        # (fleet identity v3, where one setter records the value first); set
+        # as given, the unit would carry the reference for its password and
+        # the credentials file would record it.
+        return refused("root password not changed: a secret://kms/<id>/<purpose> reference cannot be "
+                       "the root password yet (fleet identity v3); give the password itself, or none")
 
     def specimen() -> PasswordAudit | None:
         """The refusal when the unit that answered is not proven to be the
