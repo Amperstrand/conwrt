@@ -97,7 +97,7 @@ schema_version = "profile.v1"
 id = "lab-ap"
 description = "one line, for humans"
 model = "dlink-covr-x1860-a1"      # optional: the board this file is written for
-min_openwrt = "24.10"              # optional: floor, judged on the device's own release
+min_openwrt = "25.12"              # optional: floor of the profile's own, judged on the device's release (the repo-wide minimum, 25.12.7, applies on top of it)
 requires = ["wifi"]                # optional: capability tags the model must carry
 
 packages = ["ip-bridge"]           # installed when missing (never removed)

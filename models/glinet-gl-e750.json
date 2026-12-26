@@ -9,7 +9,7 @@
     "board_name": "glinet,gl-e750",
     "default_ip": "192.168.8.1",
     "version": "25",
-    "release": "25.12.5"
+    "release": "25.12.7"
   },
   "hardware": {
     "soc": "QCA9533 ver 2 rev 0 (MIPS 24Kc V7.4)",

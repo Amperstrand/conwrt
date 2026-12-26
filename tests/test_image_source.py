@@ -13,20 +13,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
 from conwrt import image_source
 from conwrt.image_source import (
-    DEPRECATION_DOC,
     DEFAULT_IMAGE_SUFFIX,
     DEFAULT_RELEASE,
-    deprecation_warning,
     fetch_image,
     image_filename,
     image_suffix,
-    is_deprecated_release,
+    is_unsupported_release,
     parse_sha256sums,
     resolve_image_url,
     sysupgrade_image_suffix,
     resolve_release,
     target_dir_url,
 )
+from profile.target import ALLOW_UNSUPPORTED_OPENWRT_ENV, UnsupportedRelease
 
 _MT3000 = {
     "id": "glinet-mt3000",
@@ -34,26 +33,27 @@ _MT3000 = {
         "target": "mediatek/filogic",
         "device": "glinet,gl-mt3000",
         "profile": "glinet_gl-mt3000",
-        "version": "24",
-        "release": "24.10.2",
+        "version": "25",
+        "release": "25.12.7",
     },
 }
 
 
 class TestResolveRelease(TestCase):
     def test_uses_model_release(self):
-        self.assertEqual(resolve_release(_MT3000), "24.10.2")
+        self.assertEqual(resolve_release(_MT3000), "25.12.7")
 
     def test_override_wins_over_model(self):
-        self.assertEqual(resolve_release(_MT3000, override="25.12.6"), "25.12.6")
+        self.assertEqual(resolve_release(_MT3000, override="25.12.8"), "25.12.8")
 
     def test_env_wins_over_model(self):
-        with patch.dict("os.environ", {"CONWRT_OPENWRT_RELEASE": "25.12.5"}):
-            self.assertEqual(resolve_release(_MT3000), "25.12.5")
+        with patch.dict("os.environ", {"CONWRT_OPENWRT_RELEASE": "25.12.8"}):
+            self.assertEqual(resolve_release(_MT3000), "25.12.8")
 
     def test_default_when_absent(self):
         model = {"id": "x", "openwrt": {"target": "a/b", "profile": "p"}}
-        self.assertEqual(resolve_release(model), DEFAULT_RELEASE)
+        with patch.dict("os.environ", {"CONWRT_OPENWRT_RELEASE": "", "OPENWRT_RELEASE": ""}):
+            self.assertEqual(resolve_release(model), DEFAULT_RELEASE)
 
     def test_rejects_non_full_version(self):
         model = {"id": "x", "openwrt": {"target": "a/b", "profile": "p", "release": "24"}}
@@ -61,50 +61,39 @@ class TestResolveRelease(TestCase):
             resolve_release(model)
 
 
-class TestDeprecationWarning(TestCase):
-    def test_2410_family_is_deprecated(self):
-        for release in ("24.10.0", "24.10.2", "24.10.8"):
-            self.assertTrue(is_deprecated_release(release), release)
+class TestMinimum(TestCase):
+    """The minimum supported release (tests/test_version_pins_minimum.py has
+    the rule itself; this is the image-source side of it)."""
 
-    def test_other_lines_are_not_deprecated(self):
-        for release in ("23.05.5", "24.9.9", "24.11.0", "25.12.6", "26.1.0"):
-            self.assertFalse(is_deprecated_release(release), release)
+    def test_older_and_unstable_are_unsupported(self):
+        for release in ("23.05.5", "24.10.0", "24.10.2", "24.10.8", "25.12.0", "25.12.6"):
+            self.assertTrue(is_unsupported_release(release), release)
+        self.assertTrue(is_unsupported_release("SNAPSHOT"), "no stable release to order")
 
-    def test_non_releases_are_not_deprecated(self):
-        # Majors, snapshots and junk never match: the predicate is only
-        # meaningful for a release resolve_release accepted.
-        for release in ("24", "24.10", "SNAPSHOT", "", "24.x.2"):
-            self.assertFalse(is_deprecated_release(release), release)
-
-    def test_warning_names_the_release_the_default_and_the_doc(self):
-        warning = deprecation_warning("24.10.2")
-        self.assertIn("OpenWrt 24.10.2 is DEPRECATED", warning)
-        self.assertIn(f"--release {DEFAULT_RELEASE}", warning)
-        self.assertIn(DEPRECATION_DOC, warning)
-
-    def test_no_warning_off_the_deprecated_line(self):
-        self.assertIsNone(deprecation_warning(DEFAULT_RELEASE))
-        self.assertIsNone(deprecation_warning("23.05.5"))
+    def test_the_minimum_and_above_are_supported(self):
+        for release in (DEFAULT_RELEASE, "25.12.7", "25.12.10", "26.1.0"):
+            self.assertFalse(is_unsupported_release(release), release)
+        self.assertEqual(DEFAULT_RELEASE, "25.12.7")
 
 
 class TestImageFilenameAndUrl(TestCase):
     def test_filename(self):
         self.assertEqual(
-            image_filename(_MT3000, "24.10.2"),
-            "openwrt-24.10.2-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin",
+            image_filename(_MT3000, "25.12.7"),
+            "openwrt-25.12.7-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin",
         )
 
     def test_url(self):
         self.assertEqual(
-            resolve_image_url(_MT3000, "24.10.2"),
-            "https://downloads.openwrt.org/releases/24.10.2/targets/mediatek/filogic/"
-            "openwrt-24.10.2-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin",
+            resolve_image_url(_MT3000, "25.12.7"),
+            "https://downloads.openwrt.org/releases/25.12.7/targets/mediatek/filogic/"
+            "openwrt-25.12.7-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin",
         )
 
     def test_target_dir_url(self):
         self.assertEqual(
-            target_dir_url(_MT3000, "24.10.2"),
-            "https://downloads.openwrt.org/releases/24.10.2/targets/mediatek/filogic",
+            target_dir_url(_MT3000, "25.12.7"),
+            "https://downloads.openwrt.org/releases/25.12.7/targets/mediatek/filogic",
         )
 
     def test_invalid_target_raises(self):
@@ -119,7 +108,7 @@ class TestImageFilenameAndUrl(TestCase):
 
     def test_base_url_override(self):
         with patch.dict("os.environ", {"CONWRT_OPENWRT_BASE": "https://mirror.example"}):
-            self.assertTrue(resolve_image_url(_MT3000, "24.10.2").startswith("https://mirror.example/"))
+            self.assertTrue(resolve_image_url(_MT3000, "25.12.7").startswith("https://mirror.example/"))
 
 
 class TestImageSuffix(TestCase):
@@ -141,11 +130,11 @@ class TestImageSuffix(TestCase):
 
     def test_filename_and_url_use_suffix(self):
         self.assertEqual(
-            image_filename(_MT3000, "24.10.2", "squashfs-factory.bin"),
-            "openwrt-24.10.2-mediatek-filogic-glinet_gl-mt3000-squashfs-factory.bin",
+            image_filename(_MT3000, "25.12.7", "squashfs-factory.bin"),
+            "openwrt-25.12.7-mediatek-filogic-glinet_gl-mt3000-squashfs-factory.bin",
         )
         self.assertTrue(
-            resolve_image_url(_MT3000, "24.10.2", "squashfs-factory.bin").endswith(
+            resolve_image_url(_MT3000, "25.12.7", "squashfs-factory.bin").endswith(
                 "-squashfs-factory.bin")
         )
 
@@ -189,7 +178,7 @@ class TestParseSha256sums(TestCase):
         self.assertEqual(parse_sha256sums(text, "openwrt-foo.bin"), "abc")
 
 
-_SUMS_2410 = "deadbeef *openwrt-24.10.2-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin\n"
+_SUMS_PINNED = "deadbeef *openwrt-25.12.7-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin\n"
 
 
 def _quiet(_msg):
@@ -198,7 +187,7 @@ def _quiet(_msg):
 
 
 class TestFetchImage(TestCase):
-    def _run(self, tmp, sums_text=_SUMS_2410, content=b"FIRMWARE"):
+    def _run(self, tmp, sums_text=_SUMS_PINNED, content=b"FIRMWARE"):
         captured = {}
         logs = []
 
@@ -216,35 +205,53 @@ class TestFetchImage(TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
             path, captured, _logs = self._run(tmp)
-            self.assertTrue(path.endswith("openwrt-24.10.2-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin"))
-            self.assertIn("releases/24.10.2/targets/mediatek/filogic", captured["url"])
+            self.assertTrue(path.endswith("openwrt-25.12.7-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin"))
+            self.assertIn("releases/25.12.7/targets/mediatek/filogic", captured["url"])
 
-    def test_deprecated_release_warns_before_any_download(self):
-        # _MT3000 pins 24.10.2: the warning is logged FIRST, ahead of the
-        # checksum fetch and the download, whatever way the release was chosen.
+    def test_older_release_is_refused_before_any_download(self):
+        # The release comes from a model pin here (the fixture's own, set
+        # below the minimum for this test): the refusal comes FIRST, ahead of
+        # the checksum fetch and the download, whatever way the release was
+        # chosen, and nothing is said on the log.
+        import tempfile
+        pinned = dict(_MT3000, openwrt=dict(_MT3000["openwrt"], release="24.10.2"))
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict("os.environ", {ALLOW_UNSUPPORTED_OPENWRT_ENV: ""}), \
+                 patch.object(image_source, "_http_get_text") as get, \
+                 patch.object(image_source, "_download_file") as download:
+                with self.assertRaises(UnsupportedRelease) as caught:
+                    image_source.fetch_image(pinned, dest_dir=str(tmp), log_fn=lambda _line: None)
+            self.assertFalse(get.called or download.called)
+        self.assertIn("OpenWrt 24.10.2 is below the minimum supported release", str(caught.exception))
+        self.assertIn(ALLOW_UNSUPPORTED_OPENWRT_ENV, str(caught.exception))
+
+    def test_explicit_older_override_is_refused_too(self):
         import tempfile
         with tempfile.TemporaryDirectory() as tmp:
-            _path, _captured, logs = self._run(tmp)
-        self.assertEqual(logs[0], f"WARNING: {deprecation_warning('24.10.2')}")
-        self.assertEqual(
-            [line.split(":")[0] for line in logs[:3]],
-            ["WARNING", "Fetching checksums", "Downloading"],
-            logs,
-        )
-        self.assertEqual(sum(line.startswith("WARNING") for line in logs), 1)
+            with patch.dict("os.environ", {ALLOW_UNSUPPORTED_OPENWRT_ENV: ""}), \
+                 patch.object(image_source, "_http_get_text") as get, \
+                 patch.object(image_source, "_download_file") as download:
+                with self.assertRaises(UnsupportedRelease):
+                    fetch_image({"id": "x", "openwrt": {"target": "mediatek/filogic",
+                                                            "profile": "glinet_gl-mt3000"}},
+                                release="24.10.8", dest_dir=str(tmp), log_fn=lambda _line: None)
+        self.assertFalse(get.called or download.called)
 
-    def test_explicit_deprecated_override_warns_too(self):
+    def test_the_override_warns_first_then_downloads(self):
         import tempfile
         sums = "deadbeef *openwrt-24.10.8-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin\n"
         logs = []
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(image_source, "_http_get_text", return_value=sums), \
+            with patch.dict("os.environ", {ALLOW_UNSUPPORTED_OPENWRT_ENV: "1"}), \
+                 patch.object(image_source, "_http_get_text", return_value=sums), \
                  patch.object(image_source, "_download_file"), \
                  patch.object(image_source, "sha256_file", return_value="deadbeef"):
                 fetch_image({"id": "x", "openwrt": {"target": "mediatek/filogic",
                                                         "profile": "glinet_gl-mt3000"}},
                             release="24.10.8", dest_dir=str(tmp), log_fn=logs.append)
-        self.assertEqual(logs[0], f"WARNING: {deprecation_warning('24.10.8')}")
+        self.assertTrue(logs[0].startswith(
+            "WARNING: CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 is set: proceeding anyway. "
+            "OpenWrt 24.10.8 is below the minimum supported release 25.12.7"), logs)
 
     def test_default_line_downloads_silently(self):
         import tempfile
@@ -275,7 +282,7 @@ class TestFetchImage(TestCase):
             Path(dest).write_bytes(b"FIRMWARE")
 
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(image_source, "_http_get_text", return_value=_SUMS_2410), \
+            with patch.object(image_source, "_http_get_text", return_value=_SUMS_PINNED), \
                  patch.object(image_source, "_download_file", side_effect=fake_download), \
                  patch.object(image_source, "sha256_file", return_value="cafebabe"):
                 with self.assertRaises(RuntimeError):
@@ -286,7 +293,7 @@ class TestFetchImage(TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             first, _, _logs = self._run(tmp)
             # Second call: no download should occur when the cached hash matches.
-            with patch.object(image_source, "_http_get_text", return_value=_SUMS_2410), \
+            with patch.object(image_source, "_http_get_text", return_value=_SUMS_PINNED), \
                  patch.object(image_source, "_download_file") as mock_dl, \
                  patch.object(image_source, "sha256_file", return_value="deadbeef"):
                 second = fetch_image(_MT3000, dest_dir=str(tmp), log_fn=_quiet)

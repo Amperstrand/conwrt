@@ -15,7 +15,7 @@ schema_version = "profile.v1"
 id = "wds-backhaul-ap"
 description = "AP side: WDS/SAE backhaul AP on the 6 GHz radio (fragment)"
 model = "zyxel-ex5700-telenor"
-min_openwrt = "24.10"
+min_openwrt = "25.12"
 
 # HE160 is possible on this radio only with an explicit 160-capable primary
 # ("1", "33" and "65" tested; the first primary of each 160 MHz block): with

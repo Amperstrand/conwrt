@@ -1,5 +1,12 @@
 # ASUS Lyra MAP-AC2200 Session Notes
 
+> **Below the minimum supported release.** OpenWrt 25.12.7 is the minimum
+> conwrt supports (owner ruling 2026-12-25; `docs/DEPRECATION-24.10.md`).
+> The 24.10.x releases this page was written on are unsupported: every
+> conwrt path that plans, renders or builds for them is refused. The
+> `flash-openwrt.sh` beside this page defaults to 25.12.7.
+
+
 Operational details learned while flashing and provisioning Lyra MAP-AC2200 units.
 
 ## Scope

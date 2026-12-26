@@ -1,0 +1,1 @@
+OpenWrt version 'snapshot' names no stable release, so it cannot be shown to be at least the minimum supported release 25.12.7. Refusing. To proceed anyway, set CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1: it warns and continues.

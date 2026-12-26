@@ -269,6 +269,7 @@ def test_oem_mtd_write_names_the_unit_in_both_uploads(monkeypatch, tmp_path):
 
 def test_nor_recovery_names_the_unit_in_the_firmware_upload(monkeypatch):
     from conwrt import cmd_nor_recovery as nor
+    from profile.target import MIN_SUPPORTED_RELEASE
 
     def run_ssh(ip, cmd, **kw):
         if "sha256sum" in cmd:
@@ -287,11 +288,16 @@ def test_nor_recovery_names_the_unit_in_the_firmware_upload(monkeypatch):
             return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
         return rec(cmd, **kwargs)
 
+    NOR_URL = f"https://example.com/releases/{MIN_SUPPORTED_RELEASE}/nor.bin"
     model = {
         "id": "glinet-gl-ar300m-nand", "vendor": "GL.iNet", "description": "GL-AR300M (NAND)",
         "openwrt": {"device": "glinet,gl-ar300m-nand", "default_ip": UNIT},
         "nor_recovery": {
-            "nor_firmware": {"url": "https://example.com/nor.bin", "sha256": "b" * 64,
+            # The URL names the release of its image, as the real model's does
+            # (releases/<x>/): the setup judges that release against the
+            # minimum before anything is downloaded, and refuses a URL that
+            # names none. Not this test's subject — the scp argv below is.
+            "nor_firmware": {"url": NOR_URL, "sha256": "b" * 64,
                              "mtd_partition": "nor_firmware", "description": "nor"},
             "boot_env": {"boot_dev": "on"}, "boot_method": {"recommended": "bootcount"},
             "requires_kmod_mtd_rw": True, "mtd_rw_module_param": "i_want_a_brick=1",

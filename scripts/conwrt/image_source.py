@@ -10,14 +10,18 @@ against the target's ``sha256sums`` index.
 Design notes:
 
 * Release precedence is ``override`` (CLI/env) > ``openwrt.release`` (model) >
-  :data:`DEFAULT_RELEASE`. Only full versions (``25.12.6``) are downloadable;
+  :data:`DEFAULT_RELEASE`. Only full versions (``25.12.7``) are downloadable;
   the model's ``openwrt.version`` (``"25"``) is the ASU major and is untouched.
 * A model without ``openwrt.release`` inherits :data:`DEFAULT_RELEASE`, so a
   species qualified on another line pins ``openwrt.release`` explicitly — the
   pin is what keeps it from flipping when the default moves
   (``tests/test_default_release.py`` enforces the rule over ``models/``).
-* OpenWrt 24.10 is deprecated (docs/DEPRECATION-24.10.md). Sourcing a
-  ``24.10.x`` image still works and prints :func:`deprecation_warning`.
+* The minimum supported release is OpenWrt 25.12.7 (owner ruling
+  2026-12-25; ``profile.target.MIN_SUPPORTED_RELEASE``). Sourcing anything
+  below it, or a version that names no stable release, is refused by
+  :func:`fetch_image` before anything is fetched — unless
+  ``CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`` is set, which warns and continues
+  (``profile.target.require_supported_release``).
 * OpenWrt publishes a per-directory ``sha256sums`` file (there is no per-image
   ``.sha256``). Verification parses that index.
 """
@@ -34,18 +38,18 @@ from typing import Optional, Union
 
 from flash.context import log
 from model_loader import load_model
+from profile.target import require_supported_release, unsupported_release_refusal
 
 # Bump when the default vanilla image release changes. Per-model
 # ``openwrt.release`` overrides this; ``--release`` / the env var override both.
 # The default line is OpenWrt 25.12 — parity with `DEFAULT_RELEASE` in
 # crates/conwrt-image/src/vanilla.rs (scripts/gen_status.py reads both).
-DEFAULT_RELEASE = "25.12.6"
+DEFAULT_RELEASE = "25.12.7"
 
-# The deprecated release family: 24.10 is past end-of-support (September
-# 2026) and its 6.6 kernels carry unpatched CVEs. Sourcing a 24.10.x image
-# is still allowed and warns (docs/DEPRECATION-24.10.md); species not yet
-# requalified on 25.x stay on it through an explicit ``openwrt.release`` pin.
-DEPRECATED_RELEASE_FAMILY = (24, 10)
+# The 24.10 line: past end-of-support (September 2026), its 6.6 kernels
+# carrying unpatched CVEs, and below the minimum supported release. What the
+# page says now is history and how a species leaves the line — the refusal
+# itself is profile.target.require_supported_release.
 DEPRECATION_DOC = "docs/DEPRECATION-24.10.md"
 
 # Default OpenWrt image flavour. Models whose flash method needs a different
@@ -128,28 +132,10 @@ def release_family(release: str) -> Optional[tuple[int, ...]]:
     return tuple(int(part) for part in release.split("."))
 
 
-def is_deprecated_release(release: str) -> bool:
-    """``True`` when *release* belongs to the deprecated 24.10 family."""
-    family = release_family(release)
-    return family is not None and family[:2] == DEPRECATED_RELEASE_FAMILY
-
-
-def deprecation_warning(release: str) -> Optional[str]:
-    """The 24.10 deprecation warning for *release*, or ``None``.
-
-    Pure: callers that log (``fetch_image``) and the Rust CLI's stderr line
-    share one wording, so parity is asserted on this string.
-    """
-    if not is_deprecated_release(release):
-        return None
-    return (
-        f"OpenWrt {release} is DEPRECATED: the 24.10 line is past "
-        f"end-of-support (September 2026) and its kernels carry unpatched "
-        f"CVEs. The default line is OpenWrt {DEFAULT_RELEASE}: pass "
-        f"--release {DEFAULT_RELEASE} to source it instead, or lift the "
-        f"model's openwrt.release pin once the species is requalified on "
-        f"25.x ({DEPRECATION_DOC})."
-    )
+def is_unsupported_release(release: str) -> bool:
+    """``True`` when *release* is below the minimum supported release or
+    names no stable release (``profile.target.release_standing``)."""
+    return unsupported_release_refusal(release) is not None
 
 
 def _env_suffix() -> Optional[str]:
@@ -288,14 +274,16 @@ def fetch_image(
 
     Returns the local path. A cached file with a matching SHA-256 is reused
     unless *force* is set. *suffix* selects the image flavour (defaults to the
-    model's ``openwrt.image_suffix``). A 24.10.x release logs
-    :func:`deprecation_warning` first, whatever way it was chosen (explicit
-    override, env or a model pin) and before anything is downloaded.
+    model's ``openwrt.image_suffix``). A release below the minimum supported
+    one is refused first, whatever way it was chosen (explicit override, env
+    or a model pin) and before anything is fetched: raises
+    :class:`~profile.target.UnsupportedRelease`. With
+    ``CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`` the warning is logged through
+    *log_fn* and the image is sourced.
     """
     resolved = resolve_release(model, release)
-    warning = deprecation_warning(resolved)
-    if warning:
-        log_fn(f"WARNING: {warning}")
+    require_supported_release(
+        resolved, warn=lambda text: log_fn(f"WARNING: {text}"))
     filename = image_filename(model, resolved, suffix)
     url = resolve_image_url(model, resolved, suffix)
 

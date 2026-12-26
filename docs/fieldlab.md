@@ -207,19 +207,20 @@ If the field router has no internet (the unknown router may not provide upstream
 
 ```bash
 # On the Mac (has internet):
-REPO="https://downloads.openwrt.org/releases/24.10.7/packages/mipsel_24kc/base"
-curl -O "${REPO}/tcpdump_4.99.5-r1_mipsel_24kc.ipk"
-curl -O "${REPO}/libpcap1_1.10.5-r2_mipsel_24kc.ipk"
+REPO="https://downloads.openwrt.org/releases/25.12.7/packages/mipsel_24kc/base"
+curl -O "${REPO}/tcpdump-4.99.6-r1.apk"
+curl -O "${REPO}/libpcap1-1.10.7-r1.apk"
 
 # Transfer (note: -O required for Dropbear)
-scp -O tcpdump_*.ipk libpcap1_*.ipk root@192.168.1.1:/tmp/
+scp -O tcpdump-*.apk libpcap1-*.apk root@192.168.1.1:/tmp/
 
-# Install on the router
-ssh root@192.168.1.1 'opkg install /tmp/libpcap1_*.ipk && opkg install /tmp/tcpdump_*.ipk'
+# Install on the router (25.12: apk; a fetched local file is untrusted to it)
+ssh root@192.168.1.1 'apk add --allow-untrusted --force-non-repository /tmp/libpcap1-*.apk /tmp/tcpdump-*.apk'
 ```
 
-Replace the URL with the correct OpenWrt version, target, and architecture for
-your field router. Check with `ssh root@<ip> 'cat /etc/openwrt_release'`.
+25.12.7 is the minimum supported release (2026-12-26); a unit below it is
+upgraded first (`docs/UPGRADE-TO-25.12.md`). Replace the URL with the correct
+OpenWrt version, target, and architecture for your field router. Check with `ssh root@<ip> 'cat /etc/openwrt_release'`.
 
 ### 2. Verify the field router is online via Wi-Fi
 

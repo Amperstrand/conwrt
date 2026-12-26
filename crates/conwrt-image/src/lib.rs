@@ -54,9 +54,10 @@ pub use types::{
     BuildManifest, BuildRequest, BuildStatus, ImageType, ManifestImage, StatusValue, SubmitResponse,
 };
 pub use vanilla::{
-    DEFAULT_DOWNLOADS_BASE, DEFAULT_IMAGE_SUFFIX, DEFAULT_RELEASE, DEPRECATED_RELEASE_FAMILY,
-    DEPRECATION_DOC, ReleaseOverrides, SuffixOverrides, VanillaModel, deprecation_warning,
-    image_filename, image_url, is_deprecated_release, is_full_release, parse_sha256sums,
-    resolve_image_suffix, resolve_release, target_dir_url,
+    ALLOW_UNSUPPORTED_OPENWRT_ENV, DEFAULT_DOWNLOADS_BASE, DEFAULT_IMAGE_SUFFIX, DEFAULT_RELEASE,
+    DEPRECATION_DOC, MIN_SUPPORTED_RELEASE, ReleaseOverrides, ReleaseStanding, SuffixOverrides,
+    VanillaModel, allow_unsupported_value, image_filename, image_url, is_full_release,
+    parse_sha256sums, release_standing, resolve_image_suffix, resolve_release, target_dir_url,
+    unsupported_openwrt_allowed, unsupported_release_refusal, unsupported_release_warning,
 };
 pub use workflow::{RequestExtras, RequestOutcome, request_and_cache};

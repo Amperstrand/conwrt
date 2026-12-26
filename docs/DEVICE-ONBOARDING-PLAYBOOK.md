@@ -18,6 +18,15 @@ stage, each judged against a verdict registered BEFORE the attempt. A different 
 before every live session. The owner's decision log is the only source of "unattended is
 allowed". Evidence is banked with hash manifests; anything public is identifier-free.**
 
+**A first-booted port is below conwrt's floor by construction.** A rehearsal
+image reports no stable release (a git-describe string, `SNAPSHOT`), and the
+minimum supported OpenWrt release — 25.12.7 (`docs/version-pins-ssot.md`) —
+refuses what it cannot order. Every conwrt planner (`apply`, `profile run`,
+`plan`, `flow`) will refuse the unit until it is on a stable release at or
+above the minimum; during bring-up the door is
+`CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` (it proceeds, with a warning naming the
+reason). Bring-up writes are rehearsal-ladder steps, not conwrt plans.
+
 ## 1. The lifecycle and its gates
 
 | # | Stage | Gate (must pass before the next stage) | What it prevents | Case |

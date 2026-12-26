@@ -15,7 +15,7 @@ fn model() -> conwrt_types::DeviceModel {
     serde_json::from_str(
         "{\"id\":\"glinet-gl-ar150\",\"vendor\":\"GL.iNet\",\"description\":\"AR150\",\
           \"openwrt\":{\"target\":\"ath79/generic\",\"device\":\"glinet,gl-ar150\",\
-          \"profile\":\"glinet_gl-ar150\",\"version\":\"24\"},\
+          \"profile\":\"glinet_gl-ar150\",\"version\":\"25.12.7\"},\
           \"mac_oui\":[\"94:83:C4\"],\"capabilities\":[\"ethernet\",\"wifi\",\"usb\"]}",
     )
     .expect("fixture model parses")
@@ -190,7 +190,7 @@ fn apply_script_reverts_every_committed_config_before_mutations() {
             target: "x/y".into(),
             device: "t,d".into(),
             profile: "t_d".into(),
-            version: "24".into(),
+            version: "25.12.7".into(),
             board_name: None,
             board_names: None,
             default_ip: None,

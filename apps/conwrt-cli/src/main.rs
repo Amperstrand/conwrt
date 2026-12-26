@@ -404,8 +404,9 @@ enum Command {
         #[arg(long)]
         model_id: String,
         /// Full X.Y.Z release; defaults to the model's `openwrt.release`,
-        /// then the repo default (25.12.6). A 24.10.x release is
-        /// deprecated: it still downloads, with a warning.
+        /// then the repo default (25.12.7). Anything below the minimum
+        /// supported release (25.12.7) is refused;
+        /// CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 proceeds with a warning.
         #[arg(long)]
         release: Option<String>,
         /// Image flavour (e.g. squashfs-factory.bin); defaults to the
@@ -437,6 +438,11 @@ enum Command {
         #[arg(long)]
         model_id: String,
         /// OpenWrt release; defaults to the model's `openwrt.version`.
+        /// Anything below the minimum supported release (25.12.7), or naming
+        /// no stable release, is refused; CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1
+        /// proceeds with a warning. A species still qualified below the
+        /// minimum is refused on that default: name the release to build
+        /// (e.g. 25.12.7).
         #[arg(long)]
         release: Option<String>,
         /// Comma-separated extra packages baked into the image.
@@ -654,6 +660,12 @@ enum Command {
         /// Directory containing `*.json` model files.
         #[arg(long, default_value = "models")]
         dir: PathBuf,
+        /// OpenWrt release to plan for, in place of the model's own
+        /// `openwrt.version`. A species still qualified below the minimum
+        /// supported release (25.12.7) is refused without it; name the
+        /// release the unit runs (e.g. 25.12.7) to plan it.
+        #[arg(long)]
+        version: Option<String>,
     },
 }
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -2003,7 +2015,15 @@ fn main() -> ExitCode {
             ip,
             scenario,
             dir,
-        } => cmd_plan(profile_args, &model_id, ip, scenario, &dir),
+            version,
+        } => cmd_plan(
+            profile_args,
+            &model_id,
+            ip,
+            scenario,
+            &dir,
+            version.as_deref(),
+        ),
         Command::Profile { action } => {
             let (action, target, execute) = action.split();
             desired::cmd_profile(desired::ProfileFileArgs {
@@ -2191,6 +2211,7 @@ fn cmd_plan(
     ip: IpAddr,
     scenario: ScenarioChoice,
     dir: &Path,
+    version: Option<&str>,
 ) -> ExitCode {
     let (registry, _) = load_registry(dir);
     let model = match registry.models().iter().find(|m| m.id == model_id) {
@@ -2200,6 +2221,16 @@ fn cmd_plan(
             return ExitCode::from(2);
         }
     };
+    // `--version` plans for the release the operator names — the door for a
+    // species still qualified below the minimum (its own line is refused as
+    // the species' record): judged like any release, not as the label. The
+    // named release gets the judgement a device's reported release gets
+    // (`plan_profile_for_device`), so an explicit old `--version` is the
+    // generic refusal; put into the model's `openwrt.version` instead, it
+    // would be refused as the species' record — "qualified on OpenWrt
+    // 24.10.2" for a species qualified on 24. Without the flag the model's
+    // own line is the record.
+    let named = version.map(str::trim).filter(|version| !version.is_empty());
     let mut prober = MockProber::responding(ip, scenario.named());
     let diagnosis = match pollster::block_on(diagnose(&mut prober, ip, registry.models())) {
         Ok(d) => d,
@@ -2215,7 +2246,13 @@ fn cmd_plan(
             return ExitCode::from(2);
         }
     };
-    match plan_profile(&diagnosis.state, &model, &profile) {
+    let planned = match named {
+        Some(named) => {
+            conwrt_core::plan_profile_for_device(&diagnosis.state, &model, &profile, Some(named))
+        }
+        None => plan_profile(&diagnosis.state, &model, &profile),
+    };
+    match planned {
         Ok(plan) => {
             println!("plan:     {} → model {}", plan.profile_id, plan.model_id);
             for warning in &plan.warnings {
@@ -3766,7 +3803,8 @@ struct SourceImageArgs<'a> {
 fn cmd_source_image(args: &SourceImageArgs<'_>, dir: &Path) -> ExitCode {
     use conwrt_image::downloads::{FetchOptions, ReqwestDownloadsClient, fetch_image};
     use conwrt_image::vanilla::{
-        ReleaseOverrides, SuffixOverrides, VanillaModel, deprecation_warning, resolve_release,
+        ReleaseOverrides, SuffixOverrides, VanillaModel, resolve_release,
+        unsupported_openwrt_allowed, unsupported_release_refusal, unsupported_release_warning,
     };
 
     let (registry, _) = load_registry(dir);
@@ -3821,9 +3859,11 @@ fn cmd_source_image(args: &SourceImageArgs<'_>, dir: &Path) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // Resolve up front so a deprecated 24.10.x release is announced BEFORE
-    // anything is fetched — same inputs as `fetch_image`, same answer.
-    // image_source.py logs the identical line from `fetch_image`.
+    // Resolve up front so a release below the minimum supported one is
+    // refused BEFORE anything is fetched — same inputs as `fetch_image`, same
+    // answer (it gates too, for its other callers). image_source.py raises
+    // the identical line from `fetch_image`. CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1
+    // proceeds, with the warning said first.
     let release = match resolve_release(&vanilla_model, &options.release) {
         Ok(release) => release,
         Err(e) => {
@@ -3831,8 +3871,16 @@ fn cmd_source_image(args: &SourceImageArgs<'_>, dir: &Path) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Some(warning) = deprecation_warning(&release) {
-        eprintln!("WARNING: {warning}");
+    if let Some(refusal) = unsupported_release_refusal(&release) {
+        if unsupported_openwrt_allowed() {
+            eprintln!(
+                "WARNING: {}",
+                unsupported_release_warning(&release).unwrap_or_default()
+            );
+        } else {
+            eprintln!("source-image refused: {refusal}");
+            return ExitCode::FAILURE;
+        }
     }
     match runtime.block_on(fetch_image(
         &client,
@@ -3879,6 +3927,25 @@ fn cmd_image(
     let version = release
         .map(str::to_string)
         .unwrap_or_else(|| model.openwrt.version.clone());
+    // The minimum supported release (owner ruling 2026-12-25), as on every
+    // build path and where the Python ASU request (`cmd_request`) judges it:
+    // before the defaults file is read, before the fleet-secret gate below,
+    // before the client is built, before the cache is read — before anything
+    // is sent. The version judged is the one this command asks the builder
+    // for: an explicit `--release` is any release (the generic refusal);
+    // without one, the model's own line is the species' record (refused by
+    // name, `--release 25.12.7` its door). Nothing here resolves a branch
+    // track — `25` stands as its newest stable release and is sent as asked;
+    // the builder resolves it.
+    // CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 proceeds, the warning said first.
+    match conwrt_core::unsupported_version(model, release, Some("--release")) {
+        Ok(None) => {}
+        Ok(Some(warning)) => eprintln!("WARNING: {warning}"),
+        Err(refusal) => {
+            eprintln!("image refused: {refusal}");
+            return ExitCode::FAILURE;
+        }
+    }
     let packages = if packages.is_empty() {
         None
     } else {
@@ -4771,7 +4838,7 @@ mod tests {
                 target: "x/y".into(),
                 device: device.into(),
                 profile: "x_y".into(),
-                version: "24".into(),
+                version: "25.12.7".into(),
                 board_name: board_name.map(str::to_string),
                 board_names: None,
                 default_ip: None,

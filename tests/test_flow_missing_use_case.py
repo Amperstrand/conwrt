@@ -28,7 +28,7 @@ def _model() -> dict:
         "id": "test-model",
         "vendor": "Test",
         "description": "d",
-        "openwrt": {"target": "x/y", "device": "t,d", "profile": "t_d", "version": "25.12.6"},
+        "openwrt": {"target": "x/y", "device": "t,d", "profile": "t_d", "version": "25.12.7"},
         "capabilities": ["ethernet"],
         "mac_oui": [],
     }

@@ -100,7 +100,7 @@ fn compile_with(
         profile,
         live,
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         store,
     )
     .unwrap_or_else(|error| panic!("must compile: {error}"))
@@ -1062,7 +1062,7 @@ fn gates_refuse_the_device_before_anything_is_compared() {
         &profile,
         Some(&live),
         &DeviceState::SshOnly,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect_err("unconfirmed device");
@@ -1076,7 +1076,7 @@ fn gates_refuse_the_device_before_anything_is_compared() {
         &wants_wifi,
         Some(&live),
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect_err("no wifi capability");
@@ -1091,7 +1091,7 @@ fn gates_refuse_the_device_before_anything_is_compared() {
         &wants_wifi,
         Some(&live),
         &DeviceState::OpenWrt,
-        &model("25.12.6", &["wifi"]),
+        &model("25.12.7", &["wifi"]),
         None,
     )
     .expect("the capability is there");
@@ -1105,7 +1105,7 @@ fn gates_refuse_the_device_before_anything_is_compared() {
         &floor,
         Some(&device),
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect_err("the device is too old, whatever the model claims");
@@ -1116,7 +1116,8 @@ fn gates_refuse_the_device_before_anything_is_compared() {
             need: "25.12".into()
         })
     );
-    for fine in ["25.12.0", "25.12.6", "26"] {
+    // (at or above the repo minimum too: 25.12.0 and 25.12.6 are refused by it)
+    for fine in ["25.12.7", "25.12.10", "26"] {
         device.release = Some(fine.into());
         compile(
             &floor,
@@ -1132,7 +1133,7 @@ fn gates_refuse_the_device_before_anything_is_compared() {
         &floor,
         Some(&device),
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect_err("a snapshot has no version order");
@@ -1145,7 +1146,7 @@ fn gates_refuse_the_device_before_anything_is_compared() {
         &floor,
         Some(&device),
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect_err("a device that reports no release cannot prove the floor");
@@ -1157,7 +1158,7 @@ fn gates_refuse_the_device_before_anything_is_compared() {
         &floor,
         None,
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect("offline: the model's claim is new enough");
@@ -1183,7 +1184,7 @@ fn gates_refuse_the_device_before_anything_is_compared() {
         &profile,
         Some(&broken),
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect_err("truncated collector output");
@@ -1208,7 +1209,7 @@ fn contradictions_with_the_device_are_refused_not_planned_around() {
         &profile,
         Some(&live),
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect_err("anonymous section gone");
@@ -1238,7 +1239,7 @@ fn contradictions_with_the_device_are_refused_not_planned_around() {
         &profile,
         Some(&live),
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect_err("type clash");
@@ -1265,7 +1266,7 @@ fn contradictions_with_the_device_are_refused_not_planned_around() {
         &profile,
         Some(&live),
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect_err("no init script");
@@ -1296,7 +1297,7 @@ services = ["dnsmasq"]
         &hook_only,
         Some(&live),
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect_err("no init script for the hook");
@@ -1378,7 +1379,7 @@ enabled = true
         &bare,
         Some(&live),
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect_err("nothing installs it");
@@ -2140,7 +2141,7 @@ description = "d"
         &profile,
         None,
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect("renders");
@@ -2168,7 +2169,7 @@ description = "d"
         &profile,
         Some(&present),
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect("compiles");
@@ -2183,7 +2184,7 @@ description = "d"
         &profile,
         Some(&absent),
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect_err("the section is not there");
@@ -2213,7 +2214,7 @@ fn the_shipped_example_is_a_valid_profile() {
         &profile,
         None,
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect("the example renders");
@@ -2265,7 +2266,7 @@ fn the_shipped_wds_examples_are_valid_profiles() {
         &repeater,
         None,
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect("the repeater example renders");
@@ -2329,7 +2330,7 @@ fn the_shipped_wds_examples_are_valid_profiles() {
         &ap,
         None,
         &DeviceState::OpenWrt,
-        &model("25.12.6", &[]),
+        &model("25.12.7", &[]),
         None,
     )
     .expect("the backhaul-ap example renders");

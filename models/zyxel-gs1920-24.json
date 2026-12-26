@@ -9,6 +9,7 @@
     "default_ip": "192.168.1.1",
     "profile": "zyxel_gs1920-24hp-v1",
     "version": "snapshot",
+    "below_minimum": "openwrt.version is snapshot: the species is in no stable release (its profile zyxel_gs1920-24hp-v1 is in no 25.12.x listing), so it cannot be shown to be at the minimum supported release; the planner and the ASU path refuse it (CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 proceeds). Its vanilla image follows the repo default, which names no file for it (docs/version-pins-ssot.md).",
     "board_name": "AAOB",
     "note": "Official OpenWrt support targets GS1920-24HPv1 (PoE model). Non-PoE GS1920-24 is untested upstream — same RTL8392M SoC, DTS includes PoE hwmon/fan/SFP that may not exist on non-PoE board."
   },

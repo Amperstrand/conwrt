@@ -629,3 +629,33 @@ def ucode_env(monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str]:
         # not an empty value: in a search list an empty entry can mean the current directory
         monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
     return chosen
+
+
+# ---------------------------------------------------------------------------
+# The minimum supported OpenWrt release (owner ruling 2026-12-25).
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def allow_unsupported_openwrt(monkeypatch):
+    """Opt-in for a test that renders or requests an OpenWrt version BELOW the
+    minimum supported release (25.12.7) only for the test's sake.
+
+    The minimum is refused by default on every path
+    (docs/version-pins-ssot.md, "Policy floors"; the rule itself is
+    tests/test_version_pins_minimum.py). The tests that take this fixture keep
+    their 24.10.x / 25.12.6 fixtures because what they assert — a flow's
+    shape, an ASU request's cache key, a registry profile name — does not
+    depend on the release being supported. The override is the product's one
+    way past the floor, and it says a WARNING on stderr. Three rules:
+
+    - per test (``@pytest.mark.usefixtures("allow_unsupported_openwrt")`` on
+      the function or the class it is about), never a module-wide ``pytestmark``:
+      a module mark turns the floor off for every test added to the file;
+    - only for a test that is ABOUT the old line (what a 24.10 flow rendered,
+      what the resolver does with a track no record names); a fixture that
+      merely stands for "a version" names ``MIN_SUPPORTED_RELEASE`` instead —
+      a model the wizard bakes, the QEMU oracle, a render's ``version=``;
+    - never in a test that is ABOUT the floor: those pass ``environ={}`` or
+      delete the variable, so a developer's shell cannot answer for them.
+    """
+    monkeypatch.setenv("CONWRT_ALLOW_UNSUPPORTED_OPENWRT", "1")

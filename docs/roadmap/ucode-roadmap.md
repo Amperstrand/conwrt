@@ -36,10 +36,15 @@ Already ucode and staying so: the one-shot pbr patcher
   `/usr/share/conwrt/ucode/*.uc`, `DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-uci
   +ucode-mod-ubus`. Add it to `packaging/nr7101/config.tollgate`. Deferred to U3:
   until there is a product to ship, the package would carry prototypes only.
-- **U0b — own PR: raise conwrt's minimum OpenWrt to 25.12.7 everywhere** (policy floor
-  in the pins SSOT, plan-time check in Rust and Python, model pins, wizard bundle; 24.10
-  recipes become history). The ucode pin already treats 25.12.7 as the minimum supported
-  release; nothing else in conwrt enforces it.
+- **U0b — done 2026-12-26: conwrt's minimum OpenWrt is 25.12.7 everywhere.** The policy
+  floor is in the pins SSOT (`docs/version-pins-ssot.md`, "Minimum supported release"),
+  tied to the ucode pin by `tests/test_version_pins_minimum.py`; the plan-time and
+  build-time checks refuse anything below it in Rust and in Python with one message
+  (`CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` proceeds with a warning); the defaults (default
+  release, QEMU oracle, SDK image, mipsel toolchain) and 20 vanilla image pins moved to
+  25.12.7; a species still qualified below it carries `openwrt.below_minimum`
+  (`docs/DEPRECATION-24.10.md`); the 24.10 recipes are history. The two floors — ucode
+  interpreter and OpenWrt release — are now the same release and move together.
 
 Done when: a `.uc` file that does not compile on the floor interpreter fails CI; and
 the applier runs on a real unit at or above the minimum supported release.

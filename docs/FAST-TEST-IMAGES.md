@@ -65,9 +65,13 @@ WiFi, use cases, TOFB last on purpose).
 
 **Which models bake 25.x today** — the ones whose `openwrt.version` is on
 the 25 branch. `conwrt asu-preview --all` prints the current table offline.
-A model on `"24"` bakes **24.10.x** through this path even when its
-`openwrt.release` says 25.12.6 (that field is the vanilla `--source-image`
-download, a different path).
+A model on `"24"` is **refused** by this path: 25.12.7 is the minimum
+supported release (2026-12-26), and the ASU request for a species still
+qualified on 24.x is refused before the config is loaded — unless
+`--version` names a release at or above the minimum (its `openwrt.release`
+pin is the image the upgrade path flashes), or
+`CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` is set. `conwrt asu-preview --all`
+marks such a row `below`.
 
 ## 2. The first-boot script mechanism
 
@@ -168,16 +172,18 @@ python3 scripts/conwrt.py flash --model-id zyxel-nr7101 --request-image --no-pas
 ```
 
 **Pinning one flash to a full release.** `--version X.Y.Z` — with `--request-image` only,
-e.g. `python3 scripts/conwrt.py flash --model-id zyxel-nr7101 --request-image --no-password --version 24.10.8`
+e.g. `python3 scripts/conwrt.py flash --model-id zyxel-nr7101 --request-image --no-password --version 25.12.7`
 — replaces the request's `version` field and nothing else: `target`, `profile`, `packages` and the
 defaults script are byte-identical to the same command without it, so the build gets its own cache
 directory (the version is part of the cache key) and a cached build of the model's own version is never
-uploaded in its place. The override is the first line of output (`ASU version override: 24.10.8 replaces …`),
+uploaded in its place. The override is the first line of output (`ASU version override: 25.12.7 replaces …`),
 printed before the first router probe or ASU request, so a wrong release is caught while Ctrl-C is still
 free. It is refused — exit 2, before anything else happens — for anything that is not a full release (a
-branch track such as `25` or `24.10`, `SNAPSHOT`, a pre-release such as `25.12.0-rc1`), without
-`--request-image`, or together with `--source-image` (the vanilla download has its own `--release`).
-`conwrt asu-preview --model-id zyxel-nr7101 --no-password --version 24.10.8` prints the exact document
+branch track such as `25` or `24.10`, `SNAPSHOT`, a pre-release such as `25.12.0-rc1`), when it is
+below the minimum supported release (25.12.7) or names no stable release — the same refusal as the
+model's own version, `docs/DEPRECATION-24.10.md` — without `--request-image`, or together with
+`--source-image` (the vanilla download has its own `--release`).
+`conwrt asu-preview --model-id zyxel-nr7101 --no-password --version 25.12.7` prints the exact document
 that flash POSTs, byte for byte (a password is redacted in the preview by design); with a track or
 `SNAPSHOT` the preview is a what-if and says the flash refuses it. Write the flag after `flash`: as the
 first word, `--version` is still conwrt's own version.

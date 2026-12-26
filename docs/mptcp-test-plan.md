@@ -35,7 +35,13 @@ SHC VM A (europa-mptcp-router, 2C/8GB)     SHC VM B (europa-vpn-vps, existing)
    - iperf3 installed ✅ already installed
    - MPTCP enabled ✅ `net.mptcp.enabled=1`
 
-3. **OpenWrt image**: SNAPSHOT r35216+ (has CONFIG_MPTCP=y since Oct 2024)
+3. **OpenWrt image**: SNAPSHOT r35216+ (has CONFIG_MPTCP=y since Oct 2024).
+   25.12 has `CONFIG_MPTCP=y` too (`docs/version-testing-strategy.md`), and
+   25.12.7 is the minimum supported release (`docs/version-pins-ssot.md`):
+   prefer the 25.12.7 image (`tests/integration/_pins.py`) when a conwrt
+   planner is pointed at the guest. A SNAPSHOT names no stable release, and
+   the minimum refuses what it cannot verify — `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`
+   is the door for a deliberate run on one.
    - Download: `https://downloads.openwrt.org/snapshots/targets/x86/64/openwrt-x86-64-generic-squashfs-combined.img.gz`
 
 ## Test Procedures

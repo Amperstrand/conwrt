@@ -1,5 +1,7 @@
 # Linksys Velop WHW03 — OpenWrt Migration (V1 and V2)
 
+> The minimum supported OpenWrt release is 25.12.7 (2026-12-26); the image names below are its release's. The run recorded on this page was on 24.10.6 (`flash-openwrt.sh` defaults to 25.12.7 now): treat a first 25.12.7 run as a rehearsal.
+
 ## V1 vs V2 Differences
 
 | Field | WHW03 V1 | WHW03 V2 |
@@ -68,9 +70,9 @@ HWVER=$(curl -sk -X POST \
 
 # 2. Select the correct firmware
 if [ "$HWVER" = "1" ]; then
-  FIRMWARE="openwrt-24.10.6-ipq40xx-generic-linksys_whw03-squashfs-factory.bin"
+  FIRMWARE="openwrt-25.12.7-ipq40xx-generic-linksys_whw03-squashfs-factory.bin"
 else
-  FIRMWARE="openwrt-24.10.6-ipq40xx-generic-linksys_whw03v2-squashfs-factory.bin"
+  FIRMWARE="openwrt-25.12.7-ipq40xx-generic-linksys_whw03v2-squashfs-factory.bin"
 fi
 
 # 3. Verify default password works
@@ -97,10 +99,10 @@ If OpenWrt fails to boot, power-cycle the device 3 times in a row (off/on within
 
 ```
 # V1 (eMMC)
-https://downloads.openwrt.org/releases/24.10.6/targets/ipq40xx/generic/openwrt-24.10.6-ipq40xx-generic-linksys_whw03-squashfs-factory.bin
+https://downloads.openwrt.org/releases/25.12.7/targets/ipq40xx/generic/openwrt-25.12.7-ipq40xx-generic-linksys_whw03-squashfs-factory.bin
 
 # V2 (NAND)
-https://downloads.openwrt.org/releases/24.10.6/targets/ipq40xx/generic/openwrt-24.10.6-ipq40xx-generic-linksys_whw03v2-squashfs-factory.bin
+https://downloads.openwrt.org/releases/25.12.7/targets/ipq40xx/generic/openwrt-25.12.7-ipq40xx-generic-linksys_whw03v2-squashfs-factory.bin
 ```
 
 ## Post-Flash Configuration

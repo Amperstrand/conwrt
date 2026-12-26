@@ -121,11 +121,11 @@ flash-uboot: ## Force U-Boot recovery flash (enter U-Boot, then run; MODEL= reco
 
 source-image: ## Download + verify the vanilla OpenWrt image only (MODEL= required)
 	@if [ -z "$(MODEL)" ]; then \
-		echo "Usage: make source-image MODEL=zyxel-nr7101 [RELEASE=25.12.6]"; \
+		echo "Usage: make source-image MODEL=zyxel-nr7101 [RELEASE=25.12.7]"; \
 		exit 1; \
 	fi
 	@cargo run --quiet -p conwrt-cli -- source-image --model-id $(MODEL) $(if $(RELEASE),--release $(RELEASE),) $(ARGS)
-## Usage: make source-image MODEL=zyxel-nr7101 RELEASE=25.12.6
+## Usage: make source-image MODEL=zyxel-nr7101 RELEASE=25.12.7
 
 recovery: ## Flash a device in recovery mode for any model (MODEL=, optionally IFACE=)
 	@$(SCRIPTS_DIR)/flash-recovery.sh "$(MODEL)" "$(IFACE)"

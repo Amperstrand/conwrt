@@ -1,15 +1,30 @@
 # pyright: reportMissingImports=false, reportOptionalMemberAccess=false, reportArgumentType=false, reportCallIssue=false, reportAttributeAccessIssue=false
 import argparse
 import os
+import re
 import subprocess
 import sys
 import time
 import urllib.request
 
 from model_loader import load_model
+from profile.target import UnsupportedRelease, require_supported_release
 from ssh_utils import check_ssh, run_ssh, scp_cmd, ssh_cmd
 from flash.context import DEFAULT_IP, log, say, poll_until, sha256_file
 from conwrt.flash_utils import _detect_ssh_key_path
+
+
+#: Where a firmware URL names its release: the `releases/<x>/` directory of
+#: downloads.openwrt.org and its mirrors, or the `openwrt-<x>-` file name.
+_RELEASE_IN_URL = re.compile(r"/releases/([^/]+)/")
+_RELEASE_IN_NAME = re.compile(r"openwrt-(\d+\.\d+\.\d+)-")
+
+
+def _nor_firmware_release(url: str) -> str:
+    """The release *url* names; the URL itself when it names none — which the
+    floor refuses, as it refuses anything with no release to order."""
+    match = _RELEASE_IN_URL.search(url) or _RELEASE_IN_NAME.search(url)
+    return match.group(1) if match else url
 
 
 def cmd_setup_nor_recovery(args: argparse.Namespace) -> int:
@@ -51,6 +66,18 @@ def cmd_setup_nor_recovery(args: argparse.Namespace) -> int:
     uboot_cfg = nor.get("uboot_upgrade", {})
     nor_fw_cfg = nor.get("nor_firmware", {})
     boot_env_cfg = nor.get("boot_env", {})
+
+    # The minimum supported release (owner ruling 2026-12-25): the NOR
+    # firmware is an image this tool WRITES, so it is judged before anything
+    # is downloaded, hashed or flashed — as every image path is. A URL below
+    # the minimum, or naming no release, is refused; the override proceeds
+    # with its warning.
+    if nor_fw_cfg:
+        try:
+            require_supported_release(_nor_firmware_release(nor_fw_cfg.get("url", "")))
+        except UnsupportedRelease as refusal:
+            print(f"ERROR: {refusal}", file=sys.stderr)
+            return 1
     requires_kmod = nor.get("requires_kmod_mtd_rw", False)
     mtd_rw_param = nor.get("mtd_rw_module_param", "")
 

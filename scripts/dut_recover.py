@@ -21,7 +21,7 @@ Usage:
   python3 scripts/dut_recover.py \
       --model-id dlink-covr-x1860-a1 \
       --rig root@192.168.13.4 --bay br-lan.401 \
-      --image data/openwrt-24.10.7-x1860-recovery.bin \
+      --image data/openwrt-25.12.7-x1860-recovery.bin \
       --pubkey ~/.ssh/id_ed25519.pub
 
   # stage the watcher, return immediately (flash auto-fires when the

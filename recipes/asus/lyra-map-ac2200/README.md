@@ -1,5 +1,11 @@
 # ASUS Lyra MAP-AC2200 — OpenWrt Migration
 
+> **Below the minimum supported release.** OpenWrt 25.12.7 is the minimum
+> conwrt supports (owner ruling 2026-12-25; `docs/DEPRECATION-24.10.md`).
+> The 24.10.x releases this page was written on are unsupported: every
+> conwrt path that plans, renders or builds for them is refused. The
+> `flash-openwrt.sh` beside this page defaults to 25.12.7.
+
 ## Hardware
 
 | Field | Value |
@@ -148,12 +154,16 @@ scp -O admin@192.168.1.1:/tmp/*.backup ./stock-backup/
 
 ## Firmware Download
 
+The current path is 25.12.7, the minimum supported release (both files are
+in that release's `sha256sums`; the run recorded on this page was on 24.10.4,
+so a first 25.12.7 run is a rehearsal):
+
 ```
 # Initramfs (factory install)
-https://downloads.openwrt.org/releases/24.10.4/targets/ipq40xx/generic/openwrt-24.10.4-ipq40xx-generic-asus_map-ac2200-initramfs-uImage.itb
+https://downloads.openwrt.org/releases/25.12.7/targets/ipq40xx/generic/openwrt-25.12.7-ipq40xx-generic-asus_map-ac2200-initramfs-uImage.itb
 
 # Sysupgrade (permanent install)
-https://downloads.openwrt.org/releases/24.10.4/targets/ipq40xx/generic/openwrt-24.10.4-ipq40xx-generic-asus_map-ac2200-squashfs-sysupgrade.bin
+https://downloads.openwrt.org/releases/25.12.7/targets/ipq40xx/generic/openwrt-25.12.7-ipq40xx-generic-asus_map-ac2200-squashfs-sysupgrade.bin
 
 # OEM stock firmware
 https://www.asus.com/Networking/Lyra/HelpDesk_BIOS/

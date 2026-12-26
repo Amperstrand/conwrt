@@ -467,7 +467,7 @@ wifi = true
 
     fn identity() -> conwrt_local_std::profile::DeviceIdentity {
         conwrt_local_std::profile::DeviceIdentity {
-            release: Some("25.12.6".into()),
+            release: Some("25.12.7".into()),
             board_name: Some("dlink,covr-x1860-a1".into()),
             hostname: Some("ap".into()),
         }
@@ -789,7 +789,7 @@ wifi = true
             (
                 ProfileRunError::ReleaseDisagreement {
                     collector: None,
-                    fingerprint: Some("25.12.6".into()),
+                    fingerprint: Some("25.12.7".into()),
                 },
                 "release_disagreement",
                 2,

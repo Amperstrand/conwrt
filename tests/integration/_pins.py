@@ -8,18 +8,22 @@ docs/version-pins-ssot.md:
   species qualification  → models/*.json `openwrt.version`
   specimen reality       → ~/conwrt-bench registry/inventory.jsonl
   harness test image     → THIS module (per-repo, one definition)
-  planner floors/warns   → crates/conwrt-core/src/plan.rs
+  minimum + planner floors → scripts/profile/target.py (MIN_SUPPORTED_RELEASE),
+                           scripts/ucode-toolchain.json, crates/conwrt-core/src/plan.rs
 
 Override for a local run: CONWRT_TEST_OPENWRT_VERSION (full X.Y.Z). The
-QEMU oracle defaults to the 25.12 family — 24.10 is past end-of-support
-(2026-09) and carries unpatched kernel CVEs (CVE-2026-98432; see #607
-for the staged deprecation).
+QEMU oracle boots the MINIMUM SUPPORTED RELEASE, 25.12.7 (owner ruling
+2026-12-25; docs/version-pins-ssot.md, "Minimum supported release") — the
+oldest image conwrt supports: what the integration tier proves holds for
+the oldest release it does (newer ones are not exercised here). Below it
+the planner refuses
+(CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 proceeds with a warning).
 """
 from __future__ import annotations
 
 import os
 
-OPENWRT_VERSION = os.environ.get("CONWRT_TEST_OPENWRT_VERSION", "25.12.5")
+OPENWRT_VERSION = os.environ.get("CONWRT_TEST_OPENWRT_VERSION", "25.12.7")
 
 #: x86/64 combined image the QEMU oracle boots.
 IMAGE_URL = (
@@ -34,6 +38,6 @@ PACKAGES_URL = (
     f"{OPENWRT_VERSION}/packages/x86_64/packages"
 )
 
-#: package manager on this family (25.x = apk; 24.10 = opkg). Derived
-#: from the major so tests branch on fact, not on another literal.
+#: package manager on this family (25.x = apk). Derived from the major so
+#: tests branch on fact, not on another literal.
 PKG_MANAGER = "opkg" if OPENWRT_VERSION.split(".")[0] == "24" else "apk"

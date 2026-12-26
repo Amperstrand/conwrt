@@ -42,7 +42,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MANIFEST="$REPO_ROOT/scripts/openwrt-toolchain.json"
-ERA="${CONWRT_SDK_ERA:-apk}"                       # apk = 25.12 lane, ipk = 24.10
+ERA="${CONWRT_SDK_ERA:-apk}"                       # apk = the 25.12 lane (the only one: 25.12.7 minimum)
 CONTAINER_NAME="conwrt-zycast-mipsel-build"
 VOLUME_NAME="conwrt-sdk-ramips-mt7621"
 BOOTSTRAP_MIN_FREE_GB="${CONWRT_SDK_BOOTSTRAP_MIN_GB:-25}"

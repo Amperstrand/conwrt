@@ -1,8 +1,12 @@
 # Moving to OpenWrt 25.12: what it takes
 
-Written 2026-12-11 for the 17 species then pinned to 24.x; the current
-census is 15 (see `docs/DEPRECATION-24.10.md`). `glinet-mt3000` moved on
-2026-12-23 — see "Moved off 24.x" below.
+Written 2026-12-11 for the 17 species then pinned to 24.x. Since 2026-12-26
+(U0b) **25.12.7 is the minimum supported release** — anything below it is
+refused by the planner, the flow render, `source-image` and the ASU path —
+and the vanilla image pins moved to 25.12.7; the current census is 15
+species below the minimum by qualification (see
+`docs/DEPRECATION-24.10.md`). `glinet-mt3000` moved on 2026-12-23 — see
+"Moved off 24.x" below.
 Scope: what has to be true before a unit, or a whole species, moves from
 24.10.x to 25.12.x, in which order, and what has already caught us. No
 upgrade was performed for this page and no version pin was changed by it: a
@@ -11,13 +15,26 @@ species pin moves in its own per-model PR, after a real 25.x flash and apply
 
 ## Short version
 
-- 24.10 is past end-of-support (September 2026) and 25.12 is the current
-  stable line, 25.12.6 as of 2026-12-11. The planner warns on every 24.x
-  model. Its only refusals today are profile floors, such as MPTCP bonding,
-  which needs 25.12 (#606, #607).
-- All 15 species still pinned to 24.x have images in the official 25.12.6
-  tree (table below). None is waiting for an image. What is missing is a
-  verified 25.x flash and apply, per species.
+- 25.12.7 is the minimum supported release (owner ruling 2026-12-25). The
+  planner, the flow render and the ASU path **refuse** every species still
+  qualified below it (`openwrt.version` 24.x or `snapshot`), unless
+  `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` is set. The per-profile floors, such
+  as MPTCP bonding needing 25.12, stay (#606, #607).
+- All 15 species still below the minimum have images in the official
+  25.12.7 tree (their `openwrt.release` pins are there; table below). None
+  is waiting for an image. What is missing is a verified 25.12.7 flash and
+  apply, per species — which is exactly what moves `openwrt.version`.
+- **A unit already on 25.12.7 of a species still labelled 24 is served
+  through the doors** until the record moves: `--version 25.12.7` on `flow`,
+  `lan-migrate`, `conwrt plan` and `flash --request-image`, or
+  `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` (`docs/DEPRECATION-24.10.md`, "A
+  species refused on its own line").
+- **A unit below the minimum is refused by what runs against it**: `conwrt
+  apply` and `profile run` judge the release the device reports, and
+  `flow run` reads it over SSH first. The NR7101 fleet on 25.12.4 is
+  refused by `profile run` until each unit is upgraded to 25.12.7 (its
+  ansible assets are pinned to 25.12.4 as well — the artifact and the unit
+  move together).
 - Two moves get confused. The **species pin** is `openwrt.version` in
   `models/*.json`, and it is a claim that the species was qualified on that
   release. The **specimen** is one physical unit; its actual firmware lives
@@ -63,26 +80,29 @@ before its units move. A species that does not can move today.
 
 ## Per-species status
 
-Species pinned to 24.x in `models/`, with the image types listed for each
-profile in the official 25.12.6 indexes (checked 2026-12-11). "Nothing
-recorded" means the model file holds no 25.x observation: the move needs one
-flash and apply on real hardware, then the pin PR.
+Species still below the minimum by qualification in `models/`
+(`openwrt.below_minimum`), with the image types listed for each profile in
+the official 25.12.7 indexes (checked 2026-12-26; the column was read on
+25.12.6 on 2026-12-11 and the types did not change). "Nothing recorded"
+means the model file holds no 25.x observation: the move needs one 25.12.7
+flash and apply on real hardware, then the PR that sets `openwrt.version`.
 
-| Species | Target | Documented path | 25.12.6 images | Still needed |
+| Species | Target | Documented path | 25.12.7 images | Still needed |
 |---|---|---|---|---|
 | `asus-lyra-map-ac2200` | ipq40xx/generic | stock SSH (initramfs, then mtd), sysupgrade | initramfs, sysupgrade | Nothing recorded |
 | `extreme-networks-ws-ap3915i` | ipq40xx/generic | stock tools: CFG1 environment and `boot_openwrt`, initramfs over TFTP, sysupgrade | initramfs, sysupgrade | Re-verify flash-boot on 25.12. Our records show 6.12 images booting via `tftpboot` and failing via `sf read` + `bootm`; a later correction (2026-11-18) blamed the load address (0x83600000), and the corrected recipe is in the model file. A 25.12 flash-boot with that recipe is not recorded there. `fw_setenv` is unavailable on this species and `kmod-mtd-rw` is fetched with `opkg` today |
 | `glinet-gl-ar150` | ath79/generic | sysupgrade from OpenWrt | sysupgrade | Nothing recorded |
 | `glinet-gl-ar300m-lite` | ath79/generic | U-Boot HTTP recovery (pepe2k), sysupgrade | sysupgrade | Nothing recorded |
 | `glinet-gl-ar300m-nand` | ath79/nand | U-Boot HTTP recovery, sysupgrade, NOR recovery partition | factory, sysupgrade | Nothing recorded. Keep the boot arguments generic: the NAND-only default panics a NOR kernel |
-| `glinet-gl-ar300m-nor` | ath79/nand | U-Boot HTTP recovery, sysupgrade | sysupgrade (no factory image in 25.12.6) | Nothing recorded. Confirm which file the recovery step takes |
+| `glinet-gl-ar300m-nor` | ath79/nand | U-Boot HTTP recovery, sysupgrade | sysupgrade (no factory image in 25.12.7) | Nothing recorded. Confirm which file the recovery step takes |
 | `glinet-mt6000` | mediatek/filogic | U-Boot HTTP recovery, sysupgrade | factory, sysupgrade | Nothing recorded |
 | `linksys-mx4200-v1` | qualcommax/ipq807x | sysupgrade; JNAP upload or `alt_kernel` | factory, sysupgrade | Two boot partitions: check both after the move (`docs/device-recovery-status.md`) |
-| `linksys-whw03-v1`, `-v2` | ipq40xx/generic | sysupgrade from OpenWrt | factory, sysupgrade | Nothing recorded |
+| `linksys-whw03-v1`, `linksys-whw03-v2` | ipq40xx/generic | sysupgrade from OpenWrt | factory, sysupgrade | Nothing recorded |
 | `raspberrypi-4b` | bcm27xx/bcm2711 | SD or USB image, netboot rescue | factory and sysupgrade, ext4 and squashfs | Nothing recorded |
-| `ubnt-edgerouter-x` | ramips/mt7621 | sysupgrade from OpenWrt | sysupgrade, initramfs. **No factory image** | A unit still on stock firmware cannot go straight to 25.12.6: take it to 24.10.x with the factory image, then sysupgrade. The species itself is in use on 25.12 (`docs/gotchas.md`, 2026-12-07) |
-| `virtual-x86-64` | x86/64 | sysupgrade | combined images, ext4 and squashfs, BIOS and EFI | Pin only: the oracle already boots 25.12.5 |
+| `ubnt-edgerouter-x` | ramips/mt7621 | sysupgrade from OpenWrt | sysupgrade, initramfs. **No factory image** | A unit still on stock firmware cannot go straight to 25.12.7: take it to 24.10.x with the factory image, then sysupgrade. The species itself is in use on 25.12 (`docs/gotchas.md`, 2026-12-07) |
+| `virtual-x86-64` | x86/64 | sysupgrade | combined images, ext4 and squashfs, BIOS and EFI | Pin only: the oracle already boots 25.12.7 |
 | `zyxel-ex5700-telenor` | mediatek/filogic | sysupgrade from OpenWrt | sysupgrade | Nothing recorded |
+| `zyxel-gs1920-24` | realtek/rtl839x | — | **no profile in 25.12.7** (the model is on `snapshot`) | In no stable release: the species stays below the minimum until upstream ships it |
 | `zyxel-wx5600-t0` | mediatek/filogic | serial and TFTP (`-ubootmod` variant), sysupgrade; a stock-restore path is recorded | sysupgrade, initramfs factory and recovery, preloader, BL31/U-Boot | Bootloader writes are part of the path: brick-zone audit before anything (AGENTS.md) |
 
 ### Moved off 24.x
@@ -158,8 +178,8 @@ flash and apply on real hardware, then the pin PR.
   `docs/version-testing-strategy.md` (release table, use-case matrix)
 - `docs/postmortem-2026-10-12-x1860-sysupgrade.md`
 - #606 (OpenWrt floors, 24.x deprecation warning), #607 (deprecation plan)
-- `models/*.json` for the species above: the 15 still on 24.x, and the
-  two that moved
+- `models/*.json` for the species above: the 15 still below the minimum
+  (`openwrt.below_minimum`), and the two that moved
 - Image types: the `profiles.json` of each target under
   `https://downloads.openwrt.org/releases/25.12.6/targets/`, read on
   2026-12-11

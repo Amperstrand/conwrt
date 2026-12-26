@@ -6,11 +6,25 @@ No real hardware interaction.
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 from unittest.mock import patch
 
+import pytest
+
 
 from conwrt.cmd_nor_recovery import cmd_setup_nor_recovery
+
+
+NOR_URL = ("https://downloads.example.org/releases/25.12.7/targets/ath79/nand/"
+           "openwrt-25.12.7-ath79-nand-glinet_gl-ar300m-nor-squashfs-sysupgrade.bin")
+OLD_NOR_URL = NOR_URL.replace("25.12.7", "24.10.2")
+
+
+def _nor_model(url):
+    model = _model()
+    model["nor_recovery"]["nor_firmware"]["url"] = url
+    return model
 
 
 def _args(model_id="glinet-gl-ar300m-nand", ip=None, dry_run=False,
@@ -35,7 +49,10 @@ def _model(**overrides):
                 "version": "2022-02-16",
             },
             "nor_firmware": {
-                "url": "https://example.com/nor.bin",
+                # a URL that names a release at or above the minimum, as the
+                # real model's does (it was an opaque example.com path until
+                # 2026-12-26: one that names no release is refused now)
+                "url": NOR_URL,
                 "sha256": "b" * 64,
                 "mtd_partition": "nor_firmware",
                 "description": "NOR recovery firmware",
@@ -485,7 +502,7 @@ class TestDryRunMode:
             p["subprocess_run"].side_effect = _ssh_and_board_side_effects()
             cmd_setup_nor_recovery(_args(dry_run=True))
             calls = p["urlretrieve"].call_args_list
-            assert any("nor.bin" in str(c) for c in calls)
+            assert any("glinet_gl-ar300m-nor-squashfs-sysupgrade.bin" in str(c) for c in calls)
 
     def test_calls_sha256_file(self):
         with Patches(subprocess_run=_cp(0, "SSH_OK", ""), sha256_file="a" * 64) as p:
@@ -1429,7 +1446,7 @@ class TestMinimalNorRecovery:
             "openwrt": {"device": "minimal", "default_ip": "192.168.1.1"},
             "nor_recovery": {
                 "nor_firmware": {
-                    "url": "https://example.com/minimal.bin",
+                    "url": NOR_URL,
                     "sha256": "c" * 64,
                     "mtd_partition": "firmware",
                 },
@@ -1547,3 +1564,58 @@ class TestVoiceSuppressionAcrossCallSites:
             p["sha256_file"].side_effect = ["a" * 64, "b" * 64]
             cmd_setup_nor_recovery(_args(i_want_a_brick=True, no_voice=False))
             assert p["say"].call_count > 0
+
+
+class TestTheMinimumSupportedRelease:
+    """The NOR firmware is an image this tool writes: judged before anything
+    is downloaded, hashed or flashed (docs/version-pins-ssot.md)."""
+
+    def _run(self, url, env=None):
+        # the shell's override never answers; a test's own does (patch.dict
+        # puts the environment back on exit)
+        with patch.dict("os.environ", {}, clear=False):
+            os.environ.pop("CONWRT_ALLOW_UNSUPPORTED_OPENWRT", None)
+            os.environ.update(env or {})
+            with Patches(load_model=_nor_model(url)) as p:
+                rc = cmd_setup_nor_recovery(_args(i_want_a_brick=True, dry_run=True))
+        return rc, p
+
+    def test_an_older_release_is_refused_before_anything_is_touched(self, capsys):
+        rc, p = self._run(OLD_NOR_URL)
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert err.startswith(
+            "ERROR: OpenWrt 24.10.2 is below the minimum supported release 25.12.7 "
+            "(owner ruling 2026-12-25")
+        assert err.count("Refusing") == 1
+        for seam in ("ssh_cmd", "subprocess_run", "urlretrieve"):
+            assert not p[seam].called, seam
+
+    def test_the_dry_run_is_refused_too(self, capsys):
+        # --dry-run downloads to verify hashes: nothing is fetched for a refused image
+        rc, p = self._run(OLD_NOR_URL)
+        assert rc == 1 and not p["urlretrieve"].called
+
+    def test_a_url_that_names_no_release_is_refused(self, capsys):
+        rc, _p = self._run("https://example.com/nor.bin")
+        assert rc == 1
+        assert "OpenWrt version 'https://example.com/nor.bin' names no stable release" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("url", [
+        NOR_URL,
+        NOR_URL.replace("downloads.example.org/releases/25.12.7/targets/", "mirror.example/25.12.8/"),
+    ], ids=["releases directory", "file name only"])
+    def test_the_minimum_and_above_pass_the_gate(self, capsys, url):
+        rc, p = self._run(url)
+        assert p["ssh_cmd"].called, "the run went past the gate"
+        assert "Refusing" not in capsys.readouterr().err
+
+    def test_the_override_passes_the_gate_and_warns(self, capsys):
+        rc, p = self._run(OLD_NOR_URL, env={"CONWRT_ALLOW_UNSUPPORTED_OPENWRT": "1"})
+        assert p["ssh_cmd"].called, "the override lets the run past the gate"
+        err = capsys.readouterr().err
+        assert err.startswith(
+            "WARNING: CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 is set: proceeding anyway. "
+            "OpenWrt 24.10.2 is below the minimum")
+        assert err.count("WARNING: CONWRT_ALLOW_UNSUPPORTED_OPENWRT") == 1
+

@@ -10,6 +10,7 @@ import pytest
 from flows import Flow, Step, get as get_flow, registry as flow_registry
 from flows.render import render_flow_shell
 from model_loader import load_model
+from profile.target import MIN_SUPPORTED_RELEASE as MINIMUM
 
 
 def test_tollgate_and_net4sats_both_registered():
@@ -32,7 +33,7 @@ def test_tollgate_is_net4sats_minus_portal_with_generic_branding():
 
 def test_set_lan_ip_step_moves_lan_to_model_subnet_gateway():
     flow = Flow(name="lan", description="", steps=[Step(kind="set_lan_ip", title="Move the LAN off 192.168.1.1")])
-    script = render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version="24.10.7")
+    script = render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version=MINIMUM)
     assert "uci set network.lan.ipaddr='10.89.4.1'" in script
     assert "uci set network.lan.netmask='255.255.255.0'" in script
     assert "10.89.4.0/24" in script
@@ -44,13 +45,13 @@ def test_set_lan_ip_step_skipped_when_model_has_no_subnet():
     model = load_model("dlink-covr-x1860-a1")
     model["lan_subnet"] = ""
     flow = Flow(name="lan", description="", steps=[Step(kind="set_lan_ip", title="Move LAN")])
-    script = render_flow_shell(flow, model, {}, version="24.10.7")
+    script = render_flow_shell(flow, model, {}, version=MINIMUM)
     assert "skip LAN move" in script
 
 
 def _password_step_script():
     flow = Flow(name="pw", description="", steps=[Step(kind="password", title="Set a random root password")])
-    return render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version="24.10.7")
+    return render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version=MINIMUM)
 
 
 def test_password_step_renders_busybox_passwd():
@@ -151,7 +152,7 @@ def test_password_step_refuses_to_set_an_empty_password(tmp_path):
 def test_tollgate_flow_renders_without_portal():
     tollgate = get_flow("tollgate")
     script = render_flow_shell(tollgate, load_model("glinet-mt3000"),
-                               {"upstream_ssid": "A", "upstream_key": "B"}, version="24.10.7")
+                               {"upstream_ssid": "A", "upstream_key": "B"}, version=MINIMUM)
     assert "gatewayname='TollGate'" in script
     assert "configurationwizzard" not in script
 
@@ -159,7 +160,7 @@ def test_tollgate_flow_renders_without_portal():
 def test_set_password_step_renders_passwd_with_value():
     flow = Flow(name="sp", description="",
                 steps=[Step(kind="set_password", title="Set root password", password="s3cr3t")])
-    script = render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version="24.10.7")
+    script = render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version=MINIMUM)
     assert "printf '%s\\n%s\\n' 's3cr3t' 's3cr3t' | passwd root" in script
     assert "chpasswd" not in script
 
@@ -167,14 +168,14 @@ def test_set_password_step_renders_passwd_with_value():
 def test_hostname_step_renders_uci_and_proc():
     flow = Flow(name="hn", description="",
                 steps=[Step(kind="hostname", title="Set hostname", hostname="net4sats")])
-    script = render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version="24.10.7")
+    script = render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version=MINIMUM)
     assert "uci set system.@system[0].hostname='net4sats'" in script
     assert "echo 'net4sats' > /proc/sys/kernel/hostname" in script
 
 
 def test_wan_ssh_step_opens_firewall_port_22():
     flow = Flow(name="ws", description="", steps=[Step(kind="wan_ssh", title="WAN SSH")])
-    script = render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version="24.10.7")
+    script = render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version=MINIMUM)
     assert "firewall.wan_ssh" in script
     assert "firewall.wan_ssh.dest_port='22'" in script
     assert "/etc/init.d/firewall restart" in script
@@ -188,7 +189,7 @@ class TestInstallStepFailureSemantics:
         flow = Flow(name="x", description="", steps=[
             Step(kind="install_repo_package", title="portal", package="nodogsplash"),
         ])
-        script = render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version="24.10.7")
+        script = render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version=MINIMUM)
         assert "opkg install nodogsplash || {" in script or "apk add nodogsplash || {" in script
         # the old shape erased everything with a trailing `|| true`
         assert "start || true" not in script
@@ -203,7 +204,7 @@ class TestInstallStepFailureSemantics:
             Step(kind="install_package", title="pkg",
                  package="foo", artifact_url=f"https://b.example/{digest}.ipk"),
         ])
-        script = render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version="24.10.7")
+        script = render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version=MINIMUM)
         assert "command -v sha256sum" in script
         assert "shasum -a 256 -c" in script
         # no unconditional GNU-only invocation remains
@@ -272,7 +273,7 @@ def _throwaway_key(tmp_path):
 def _ensure_step_script():
     flow = Flow(name="pw", description="",
                 steps=[Step(kind="ensure_password", title="Set a root password if the unit has none")])
-    return render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version="24.10.7")
+    return render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version=MINIMUM)
 
 
 def _run_step_script(tmp_path, script, *, shell="sh", unit_keys=_UNSET, shadow_len="0",

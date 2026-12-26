@@ -35,6 +35,19 @@ fn coords(model_id: &str) -> (String, String) {
     )
 }
 
+/// The release a model pins (`openwrt.release`), read from the corpus — the
+/// tests that follow the pin follow the corpus, not a literal of their own.
+fn pinned_release(model_id: &str) -> String {
+    let model: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(repo(&format!("../../models/{model_id}.json"))).expect("model"),
+    )
+    .expect("parse model");
+    model["openwrt"]["release"]
+        .as_str()
+        .expect("the model pins a release")
+        .into()
+}
+
 fn expected_filename(model_id: &str, release: &str) -> String {
     let (target, profile) = coords(model_id);
     format!(
@@ -49,7 +62,20 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn run(server: &MockServer, model_id: &str, args: &[&str]) -> std::process::Output {
-    conwrt()
+    run_with(server, model_id, args, &[])
+}
+
+/// `conwrt source-image` against the mock, with extra environment pairs.
+/// The override is removed unless a test sets it: a developer shell must not
+/// answer for the CLI.
+fn run_with(
+    server: &MockServer,
+    model_id: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> std::process::Output {
+    let mut command = conwrt();
+    command
         .arg("source-image")
         .arg("--model-id")
         .arg(model_id)
@@ -61,8 +87,11 @@ fn run(server: &MockServer, model_id: &str, args: &[&str]) -> std::process::Outp
         .arg(repo("../../models"))
         .args(&args[1..])
         .env("CONWRT_CONFIG", "/nonexistent-config.toml")
-        .output()
-        .expect("run conwrt source-image")
+        .env_remove("CONWRT_ALLOW_UNSUPPORTED_OPENWRT");
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output().expect("run conwrt source-image")
 }
 
 fn mock_downloads<'a>(
@@ -89,7 +118,8 @@ fn mock_downloads<'a>(
 #[test]
 fn sources_verifies_and_caches_then_short_circuits() {
     let server = MockServer::start();
-    let (_sums, image_mock) = mock_downloads(&server, "dlink-covr-x1860-a1", "25.12.6");
+    let release = pinned_release("dlink-covr-x1860-a1");
+    let (_sums, image_mock) = mock_downloads(&server, "dlink-covr-x1860-a1", &release);
     let root = tempfile::tempdir().expect("images root");
 
     let out = run(
@@ -98,7 +128,7 @@ fn sources_verifies_and_caches_then_short_circuits() {
         &[
             root.path().to_str().expect("path"),
             "--release",
-            "25.12.6",
+            &release,
             "--image-suffix",
             "squashfs-sysupgrade.bin",
         ],
@@ -113,7 +143,7 @@ fn sources_verifies_and_caches_then_short_circuits() {
     assert!(stdout.contains("SHA-256 verified"), "stdout: {stdout}");
     let cached = root
         .path()
-        .join(expected_filename("dlink-covr-x1860-a1", "25.12.6"));
+        .join(expected_filename("dlink-covr-x1860-a1", &release));
     assert!(cached.exists(), "{} missing", cached.display());
     assert_eq!(
         sha256_hex(&std::fs::read(&cached).expect("read cached")),
@@ -126,7 +156,7 @@ fn sources_verifies_and_caches_then_short_circuits() {
         &[
             root.path().to_str().expect("path"),
             "--release",
-            "25.12.6",
+            &release,
             "--image-suffix",
             "squashfs-sysupgrade.bin",
         ],
@@ -144,10 +174,11 @@ fn sources_verifies_and_caches_then_short_circuits() {
 #[test]
 fn release_defaults_to_the_model_and_suffix_overrides() {
     let server = MockServer::start();
-    // The model pins release 25.12.6 and image_suffix squashfs-factory.bin
-    // (since the 2026-10-22 bump) — no --release needed; the suffix
-    // override selects the sysupgrade flavour.
-    let (_sums, _image) = mock_downloads(&server, "dlink-covr-x1860-a1", "25.12.6");
+    // The model pins a 25.12.x release (read from the corpus, not a
+    // literal) and image_suffix squashfs-factory.bin — no --release needed;
+    // the suffix override selects the sysupgrade flavour.
+    let release = pinned_release("dlink-covr-x1860-a1");
+    let (_sums, _image) = mock_downloads(&server, "dlink-covr-x1860-a1", &release);
     let root = tempfile::tempdir().expect("images root");
     let out = run(
         &server,
@@ -166,15 +197,20 @@ fn release_defaults_to_the_model_and_suffix_overrides() {
     );
     assert!(
         root.path()
-            .join(expected_filename("dlink-covr-x1860-a1", "25.12.6"))
+            .join(expected_filename("dlink-covr-x1860-a1", &release))
             .exists()
+    );
+    assert!(
+        conwrt_image::vanilla::release_standing(&release)
+            == conwrt_image::vanilla::ReleaseStanding::Supported,
+        "the corpus pin must be at or above the minimum: {release}"
     );
 }
 
 #[test]
 fn unpinned_model_follows_the_repo_default_without_a_warning() {
     // zyxel-nr7101 declares no `openwrt.release`: it inherits the repo
-    // default, and the default line is not deprecated (25.12).
+    // default, which is the minimum supported release or above.
     let server = MockServer::start();
     let default = conwrt_image::vanilla::DEFAULT_RELEASE;
     let (_sums, _image) = mock_downloads(&server, "zyxel-nr7101", default);
@@ -199,18 +235,85 @@ fn unpinned_model_follows_the_repo_default_without_a_warning() {
 }
 
 #[test]
-fn deprecated_model_pin_downloads_with_a_warning_on_stderr() {
-    // glinet-gl-ar150 pins `openwrt.release` 24.10.2 — the pin that keeps an
-    // un-requalified species from flipping with the default
-    // (docs/DEPRECATION-24.10.md). No --release is passed: the pin decides,
-    // the image still downloads, and the warning is on stderr.
+fn an_older_release_is_refused_before_anything_is_downloaded() {
+    // The minimum supported release (owner ruling 2026-12-25): an explicit
+    // --release below it is refused — nothing is fetched, nothing is
+    // cached — and the refusal names the release, the minimum and the way
+    // out, in the Python side's words (one golden).
     let server = MockServer::start();
-    let (_sums, _image) = mock_downloads(&server, "glinet-gl-ar150", "24.10.2");
+    let (sums, image) = mock_downloads(&server, "zyxel-nr7101", "24.10.8");
     let root = tempfile::tempdir().expect("images root");
     let out = run(
         &server,
-        "glinet-gl-ar150",
+        "zyxel-nr7101",
+        &[root.path().to_str().expect("path"), "--release", "24.10.8"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "stdout: {}\nstderr: {stderr}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(
+        stderr.contains(&format!(
+            "source-image refused: {}",
+            conwrt_image::vanilla::unsupported_release_refusal("24.10.8").expect("unsupported")
+        )),
+        "stderr: {stderr}"
+    );
+    assert_eq!(sums.hits(), 0, "no checksum index is fetched");
+    assert_eq!(image.hits(), 0, "no image is fetched");
+    assert_eq!(
+        std::fs::read_dir(root.path())
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0,
+        "nothing is cached"
+    );
+}
+
+#[test]
+fn a_model_pin_below_the_minimum_is_refused_too() {
+    // The refusal depends on the release, not on how it was chosen: a model
+    // whose `openwrt.release` pin is below the minimum (the two the 25.12.7
+    // release publishes no image for) is refused without --release.
+    let server = MockServer::start();
+    let release = pinned_release("zyxel-gs1900-24e");
+    assert!(
+        conwrt_image::vanilla::unsupported_release_refusal(&release).is_some(),
+        "this test wants a model pinned below the minimum: zyxel-gs1900-24e is on {release}"
+    );
+    let (sums, image) = mock_downloads(&server, "zyxel-gs1900-24e", &release);
+    let root = tempfile::tempdir().expect("images root");
+    let out = run(
+        &server,
+        "zyxel-gs1900-24e",
         &[root.path().to_str().expect("path")],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains(
+            &conwrt_image::vanilla::unsupported_release_refusal(&release).expect("unsupported")
+        ),
+        "stderr: {stderr}"
+    );
+    assert_eq!(sums.hits(), 0);
+    assert_eq!(image.hits(), 0);
+}
+
+#[test]
+fn the_override_downloads_an_older_release_with_a_warning() {
+    // CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 is the one way past the floor: the
+    // release is sourced, and the same sentence is said first, as a warning.
+    let server = MockServer::start();
+    let (_sums, _image) = mock_downloads(&server, "zyxel-nr7101", "24.10.8");
+    let root = tempfile::tempdir().expect("images root");
+    let out = run_with(
+        &server,
+        "zyxel-nr7101",
+        &[root.path().to_str().expect("path"), "--release", "24.10.8"],
+        &[("CONWRT_ALLOW_UNSUPPORTED_OPENWRT", "1")],
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -220,38 +323,31 @@ fn deprecated_model_pin_downloads_with_a_warning_on_stderr() {
     );
     assert!(
         root.path()
-            .join(expected_filename("glinet-gl-ar150", "24.10.2"))
+            .join(expected_filename("zyxel-nr7101", "24.10.8"))
             .exists()
     );
     assert!(
         stderr.contains(&format!(
             "WARNING: {}",
-            conwrt_image::vanilla::deprecation_warning("24.10.2").expect("deprecated")
+            conwrt_image::vanilla::unsupported_release_warning("24.10.8").expect("unsupported")
         )),
         "stderr: {stderr}"
     );
-}
-
-#[test]
-fn deprecated_override_on_an_unpinned_model_warns_too() {
-    // An explicit --release 24.10.x is still honoured and still warned: the
-    // warning is about the release, not about how it was chosen.
-    let server = MockServer::start();
-    let (_sums, _image) = mock_downloads(&server, "zyxel-nr7101", "24.10.8");
-    let root = tempfile::tempdir().expect("images root");
-    let out = run(
+    // any other value is not the override
+    let out = run_with(
         &server,
         "zyxel-nr7101",
-        &[root.path().to_str().expect("path"), "--release", "24.10.8"],
+        &[
+            root.path().to_str().expect("path"),
+            "--release",
+            "24.10.8",
+            "--force",
+        ],
+        &[("CONWRT_ALLOW_UNSUPPORTED_OPENWRT", "true")],
     );
-    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.success(),
-        "stdout: {}\nstderr: {stderr}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    assert!(
-        stderr.contains("WARNING: OpenWrt 24.10.8 is DEPRECATED"),
-        "stderr: {stderr}"
+        !out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
