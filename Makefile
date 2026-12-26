@@ -75,7 +75,7 @@ gen-status: ## Regenerate the README's self-documenting test-status block
 check-pins: ## OpenWrt version-pin audit (SSOT layering: docs/version-pins-ssot.md)
 	python3 scripts/check_version_pins.py
 
-ucode-gate: ## Compile every tracked .uc with the PINNED 25.12 release interpreter (ADR-0017; builds ~/.cache/conwrt-ucode-toolchain on first use)
+ucode-gate: ## Compile every tracked .uc with the PINNED interpreter of the minimum supported release, 25.12.7 (ADR-0017; builds ~/.cache/conwrt-ucode-toolchain on first use)
 	@$(SCRIPTS_DIR)/ucode-toolchain.sh gate
 
 validate-models: ## Validate all models/*.json against schemas/model.schema.json

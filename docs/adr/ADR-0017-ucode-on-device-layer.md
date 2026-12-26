@@ -2,8 +2,13 @@
 
 Status: accepted (owner, 2026-12-25; scope is OpenWrt 25.x only) · Reversible —
 reopen triggers in "Open questions"
-Amended 2026-12-25: floor corrected after the first hardware run — the release
-interpreter is older than the branch commit first named, and has no `throw`.
+Amended 2026-12-25 (the same day, twice; the status does not change): decision 4 first
+named the `openwrt-25.12` branch head (`b885dd0f`) as the floor; the first hardware run
+then showed that 25.12.6 ships an older interpreter (`85922056`), and it was corrected to
+"the interpreter 25.12 release images ship". The owner then set the minimum supported
+release at 25.12.7, so decision 4 now reads: the floor is the interpreter of the
+**minimum supported release**. That is the commit named at first, for a different
+reason — and with a rule and a test that keep it from drifting again.
 Date: 2026-12-25
 Scope: what runs on the router to apply a plan or read state. Host planners, the
 Rust agents and first-boot scripts are named only to say what does not change.
@@ -52,15 +57,17 @@ Conwrt's on-device execution layer is ucode.
 3. Host planners stay Rust and Python. `conwrt-agent` and `conwrt-provision-agent`
    stay Rust: anything that verifies, decrypts, or must also build for an MCU is not
    written in ucode.
-4. The floor is the interpreter OpenWrt 25.12 **release** images ship — oldest
-   observed `2026.01.16~85922056`, measured on a 25.12.6 unit on 2026-12-25
-   ([baseline](../ucode/BENCH-BASELINE-2026-12-25.md)) — with the `fs`, `ubus`,
-   `uci` and `uloop` modules. It is pinned in `scripts/ucode-toolchain.json`, and
-   CI compiles every `.uc` file against it. The `openwrt-25.12` branch head is
-   newer than the release and is not the floor: images built from the branch carry
-   `2026.07.09~b885dd0f`, and that interpreter has a `throw` statement the release
-   lacks. A file that needs any other module declares it as a package dependency.
-   Nothing bundles an interpreter.
+4. The floor is the interpreter OpenWrt 25.12.7 ships — the **minimum supported
+   release** (owner ruling 2026-12-25: 25.12.7 or later, for its security updates) —
+   which is `2026.07.09~b885dd0f` with the `fs`, `ubus`, `uci` and `uloop` modules. It
+   is pinned in `scripts/ucode-toolchain.json`, which also records what every other
+   25.12 point release ships (`interpreter_by_release`: `85922056` for 25.12.0–25.12.6),
+   and a test holds the pin to the map entry of `min_supported_release`. The floor
+   moves only when the minimum supported release moves — an owner call — never with a
+   branch snapshot, and not when a newer point release appears. CI compiles every `.uc`
+   file against it, and the gate's own controls refuse an interpreter that is older or
+   newer than the pin. A file that needs any other module declares it as a package
+   dependency. Nothing bundles an interpreter.
 5. Every `.uc` file is compiled in CI against that interpreter and tested on the
    host with mocks and fixtures, the way firewall4 tests its ruleset compiler.
 6. No new ash daemons. Where OpenWrt or its feeds already ship the daemon, conwrt
@@ -79,9 +86,14 @@ Conwrt's on-device execution layer is ucode.
 - conwrt gains a dependency on an interpreter it does not ship and cannot patch. An
   upstream defect, such as the exit-time SIGSEGV on wwand stop (issue #1011), becomes
   conwrt's defect.
-- The release interpreter trails the branch. A construct added upstream after the
-  release — `throw`, for one — is unavailable on a stock image until the next 25.12
-  point release; the compile gate is what says so, before a unit does.
+- The floor trails upstream. A construct added after the pinned commit — `throw`, added
+  on 2026-10-19, after the 25.12.7 one — is unavailable on every stock 25.12 image
+  through 25.12.7; the compile gate is what says so, before a unit does. `die()` is the
+  raise until a release ships it.
+- Hardware has reached the floor for the applier as it was on 2026-12-25: one unit ran
+  it on 25.12.6 and, after an in-place upgrade, on 25.12.7, with the same results
+  ([baseline](../ucode/BENCH-BASELINE-2026-12-25.md)). What has run on the host only is
+  everything changed since.
 - Reviewers need to read ucode. The language is small, but it is new to this repo.
 
 ## Alternatives considered
@@ -103,7 +115,8 @@ Each is a trigger to reopen this decision:
 
 - The pinned interpreter cannot host the applier or the probes on real hardware
   without a defect in ucode itself.
-- A 25.12 release ships an interpreter older than the pinned one.
+- The minimum supported release moves (an owner call), or a supported release turns out
+  to ship an interpreter other than the one `scripts/ucode-toolchain.json` records for it.
 - Start-up cost of the interpreter on MT7621-class hardware makes first boot or
   hotplug scripts noticeably slower than ash. Not measured; firewall4 runs on every
   boot.

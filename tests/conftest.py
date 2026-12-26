@@ -613,18 +613,19 @@ def pytest_sessionfinish(session, exitstatus):
 
 
 @pytest.fixture
-def ucode_env(monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str, "str | None"]:
-    """The interpreter under test as (binary, LD_LIBRARY_PATH, UCODE_MODULE_PATH or
-    None), with its libraries and modules in the environment child processes inherit."""
+def ucode_env(monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str]:
+    """The interpreter under test as (binary, LD_LIBRARY_PATH), with its libraries in
+    the environment child processes inherit. There is no module path to set: ucode reads
+    none from the environment (tests/ucode_interpreter.py)."""
     from ucode_interpreter import resolve
 
     chosen = resolve()
     if chosen is None:
         pytest.skip("no usable ucode interpreter: set UCODE=..., or run scripts/ucode-toolchain.sh build")
-    _, lib, modules = chosen
-    monkeypatch.setenv("LD_LIBRARY_PATH", lib)
-    if modules is None:
-        monkeypatch.delenv("UCODE_MODULE_PATH", raising=False)
+    _, lib = chosen
+    if lib:
+        monkeypatch.setenv("LD_LIBRARY_PATH", lib)
     else:
-        monkeypatch.setenv("UCODE_MODULE_PATH", modules)
+        # not an empty value: in a search list an empty entry can mean the current directory
+        monkeypatch.delenv("LD_LIBRARY_PATH", raising=False)
     return chosen

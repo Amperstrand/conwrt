@@ -31,9 +31,10 @@ give advice."*
    step can only be a shim.
 7. **Write against the 25.12 floor**: `netifd` puts `ucode` and its `fs`, `ubus`, `uci`
    and `uloop` modules in every image; anything else is a declared package dependency.
-   Pin CI to the interpreter 25.12 **release** images ship (`2026-01-16` on 25.12.6 —
-   not the branch snapshot `2026-07-09`, which is newer than the release), which is
-   older than the host build this spike ran on.
+   Pin CI to the interpreter of the **minimum supported release** — 25.12.7, so
+   `2026-07-09` (`b885dd0f`), by the owner's ruling of 2026-12-25 — which is older than
+   the host build this spike ran on. (This advice first named that commit as "the 25.12
+   snapshot", then `2026-01-16` as "what releases ship"; see §8.3 for how it moved.)
 
 ## What was measured
 
@@ -48,7 +49,8 @@ give advice."*
   `mocklib.uc`), netifd's `main.uc` and proto loaders, and `package/utils/cli`'s module
   API.
 - Two prototypes in [`spikes/ucode/`](../spikes/ucode/README.md), run on the build host
-  against real libuci in a scratch tree (14 checks, all passing — §4).
+  against real libuci in a scratch tree (17 checks, all passing on the pinned 25.12.7
+  interpreter, on the 25.12.6 one and on a 2026-11 host build — §4).
 
 ## 1. OpenWrt is moving its core logic to ucode — the evidence
 
@@ -75,7 +77,7 @@ give advice."*
 
 | | 24.10 (out of scope; for contrast) | 25.12 (the floor) |
 |---|---|---|
-| interpreter | `2025-07-18` at branch head | release images ship `2026-01-16` (`85922056`) on 25.12.6; images built from the branch carry `2026-07-09` (`b885dd0f`). The release is the floor |
+| interpreter | `2025-07-18` at branch head | 25.12.7 ships `2026-07-09` (`b885dd0f`): the floor, as the minimum supported release. 25.12.0 to 25.12.6 ship `2026-01-16` (`85922056`); the branch carries `2026.10` or later |
 | guaranteed modules | `fs`, `ubus`, `uci` (via firewall4), `nl80211`, `rtnl` on wifi targets | `fs`, `ubus`, `uci`, `uloop` (via netifd); one 25.12.6 image (EdgeRouter 6P, mips64) also ships `html`, `log`, `math`, `uclient` |
 | absent from the packages checked | `uloop` (none of firewall4, netifd, wifi-scripts pulls it), `struct`, `digest` | `struct`, `digest`, `rtnl` (absent from that image's package list) |
 
@@ -84,14 +86,10 @@ Consequences for conwrt:
 - On 25.12 a plan applier or a daemon can rely on `uci`, `ubus`, `fs` and `uloop`.
   Declare them in the package anyway, and declare `struct`, `digest` or `rtnl` when
   used.
-- The host build this spike ran on (2026-11) is newer than the interpreter 25.12
-  releases ship: CI must compile every `.uc` file with THAT one (the release
-  interpreter, pinned in `scripts/ucode-toolchain.json`), not with whatever is handy
-  — nor with a branch snapshot. Corrected 2026-12-25: this line first named
-  `b885dd0f`, the branch head, which is what the NR7101 notes' image carried; the
-  first hardware run showed that a stock 25.12.6 image ships `2026-01-16`, and that
-  interpreter has no `throw`
-  ([baseline](ucode/BENCH-BASELINE-2026-12-25.md)).
+- The host build this spike ran on (2026-11) is newer than the floor: CI must compile
+  every `.uc` file with the floor interpreter (pinned in `scripts/ucode-toolchain.json`),
+  not with whatever is handy — nor with a branch snapshot. The floor is the interpreter
+  of the minimum supported release, 25.12.7 (§8.3 says how that was settled).
 - Install modules as packages from the feed. The NR7101 notes record what happens
   otherwise: the image's `ucode` is statically linked, so an SDK build had to
   hand-deploy `.so` files (`docs/nr7101/NR7101-CELLULAR-GUIDE.md`), and 32 files under
@@ -118,9 +116,22 @@ Consequences for conwrt:
 | 9 | Daemons: `uloop` + ubus, guarded callbacks | netifd `main.uc`: `uloop.guard`, `ubus.guard`, callbacks wrapped in `try/catch` | The shape conwrt's ash watchdogs should have |
 | 10 | The process is named `ucode` | `pidof wwand` finds nothing (NR7101 notes) | Identify daemons by procd or their ubus object, not by `pidof` |
 
-Language behaviour that cost time in this spike, in the first hour (all confirmed on the
-host interpreter, see §4):
+Language behaviour that cost time in this spike, in the first hour and in its hardware
+runs (confirmed on the pinned 25.12.7 interpreter, on the 25.12.6 one and on the host
+build; see §4 and [the baseline](ucode/BENCH-BASELINE-2026-12-25.md)):
 
+- No 25.12 interpreter through 25.12.7 has a `throw` statement (upstream added it on
+  2026-10-19). `throw X;` is a syntax error, exit 255, nothing runs. `die(X)` is the
+  raise: a catchable exception on each of them.
+- A flag after `ucode -` on the command line reaches `ARGV` on 25.12.7, and does not on
+  25.12.0 to 25.12.6, which parse it as interpreter options and run the program without
+  it. Flags travel inside the streamed line.
+- A string cannot be indexed: `s[i]` is a run-time `Reference error`. Take a byte with
+  `substr(s, i, 1)`.
+- A regexp value has no method-call sugar: `re.test(s)` and `re.find(s)` compile and fail
+  at run time. The functions work: `match(s, re)`, `replace(s, re, …)`, `split(s, re)`.
+- No environment variable sets the module search path. An import resolves through `-L`,
+  the path compiled into the interpreter, and the importing file's own directory.
 - `for (let k, v in x)` binds the **key first**.
 - Under `'use strict'` a function is bound where it is written; calling it above its
   declaration is a `Reference error` (exit 254).
@@ -147,27 +158,31 @@ behaviour, what conwrt's shell path hand-writes per site:
 For scale: `render_shell` (`scripts/profile/ops.py:135-192`) is 58 lines and only
 renders; it has no baseline gate, no readback, no commit protocol and no report.
 
-Harness result (`spikes/ucode/EVIDENCE.txt`, 14/14):
+Harness result (`spikes/ucode/EVIDENCE.txt`, 17/17 on the pinned 25.12.7 interpreter,
+and the same table byte for byte on the 25.12.6 interpreter and on a 2026-11 host build):
 
 ```
 PASS  happy_path                       exit=0 committed=['system', 'dhcp'] verified=8 created={'2': 'printer'}
 PASS  hostile_values                   value with quotes/$/backticks/&&/backslash stored byte-exact: write exit=0, fresh-process read exit=0
-PASS  dirty_baseline_refused           exit=3 committed=[] error=[baseline] uci 'system' carries uncommitted changes from an earlier run (staging debris in /tmp/...
-PASS  dirty_baseline_revert            exit=0 reverted=['system']
+PASS  dirty_baseline_refused           exit=3 committed=[] error=[baseline] uci 'system' carries uncommitted changes from an earlier run or another process (stag...
+PASS  dirty_baseline_revert_foreign    exit=0 reverted=['system'] on_dirty=revert-foreign, other process's debris gone; old spelling: exit=1, error=[validate] usage: '--on-dirty=revert' was renamed '--on-di..., debris untouched
 PASS  dry_run                          exit=0 committed=[] staged=['dhcp', 'system'] files byte-identical + no residue; then a real run exit=0
 PASS  bad_target_never_commits         exit=2 committed=[] error=[stage] ops[0] uci_set: set: Entry not found; files byte-identical + no residue; next run exit=0
 PASS  wrong_expectation_fails_loudly   exit=4 committed=['system'] observed='spike-r1'
 PASS  service_and_shell_failures       exit=4 shell_ops=2 exits=[7, 0, 3]
 PASS  invalid_plan_refused_untouched   exit codes=[1, 1, 1, 1, 1]; first error: [validate] plan invalid: ops[0].op 'rmrf' is not a known op
 PASS  status_iface_fixtures            ucode: up/br-lan/['192.0.2.1/24'] then pending; shell idioms agree on these fixtures
-PASS  json_get_ab                      api_simple.json 'name': true='wg-lease' ucode='wg-lease' json_get()=''
-      api_nested.json 'name': true='wg-lease' ucode='wg-lease' json_get()=''
-      api_nested.json 'city': true='Stockholm, SE' ucode='Stockholm, SE' json_get()=''
+PASS  json_get_ab                      api_simple.json 'name': true='wg-lease' ucode='wg-lease' json_get('name')='wg-lease\n'
+      api_nested.json 'name': true='wg-lease' ucode='wg-lease' json_get('name')='wg-lease\n'
+      api_nested.json 'city': true='Stockholm, SE' ucode='Stockholm, SE' json_get('city')=''
 PASS  malformed_plan_is_a_report       exit=1 error=[parse] plan is not valid JSON: Failed to parse JSON string: quoted object property name
 PASS  dry_run_keeps_debris             exit=3 another run's staged changes kept=True
-PASS  cli_flag_wins                    plan asked revert, flag asked abort: exit=3 staged changes kept=True
+PASS  cli_flag_wins                    plan asked revert-foreign, flag asked abort: exit=3 staged changes kept=True
+PASS  rerun_refused                    add-only: first run exit=0, rerun exit=2 committed=[], one printer and one 'bench', error=ops[0] uci_add: a section named 'printer' already exists in 'dhcp' - a...; list-only rerun exit=2; full plan rerun exit=2; files byte-identical + no residue
+PASS  nothing_staged_is_not_committed  exit=0 committed=['dhcp'] staged: system 0, dhcp 1; system byte-identical (not rewritten), dhcp changed
+PASS  names_and_control_chars_refused  libuci itself accepts both: {'set_bad_option': True, 'rename_bad_name': True}; 16 plans refused, exit codes all 1: True, each error names its rule: True, files byte-identical + no residue: True
 
-14/14 checks passed
+17/17 checks passed
 ```
 
 Reading the table honestly:
@@ -191,11 +206,17 @@ Reading the table honestly:
   field, and fixtures instead of no tests.
 
 Not shown by this spike: the live `ubus` half of `status.uc`; `uloop` daemons;
-packages; multi-transaction plans; the deadman. Shown since, on a real 25.12.6 unit
-([first hardware run](ucode/BENCH-BASELINE-2026-12-25.md)): the four floor modules
+packages; multi-transaction plans; the deadman. Shown since, on a real unit — first
+on 25.12.6, below the minimum supported release, then at the floor on 25.12.7
+([hardware baseline](ucode/BENCH-BASELINE-2026-12-25.md)): the four floor modules
 load, one `ucode` spawn costs about 1.3 ms more than `ash`, and `json()` returns the
-true values where `json_get()` did not. The applier itself has reached a unit only as
-far as a syntax error (`throw`); with `die()` it is being run again.
+true values where `json_get()` did not. On both releases the applier ran its gate,
+staging, readback, commit, check, dirty refusal and revert paths end to end — after
+defects of the first design had shown up on the unit: `throw` is not a statement on
+either interpreter, and on 25.12.6 a flag on the command line never arrived, so a
+requested dry run applied for real. A rerun duplicated instead of failing, on both;
+the three guards at the end of the table above answer that, and have run on the host
+only.
 
 ## 5. Decision matrix
 
@@ -217,7 +238,7 @@ far as a syntax error (`throw`); with `die()` it is being run again.
 
 | Phase | Size | Content | Gate to pass |
 |---|---|---|---|
-| 0 | ½ day | Ratify the floor (§2) in AGENTS.md; add a host ucode to CI pinned to the interpreter 25.12 releases ship (`2026-01-16`) and use it as a compile gate for every `.uc` | the prototypes compile and pass on that interpreter |
+| 0 | ½ day | Ratify the floor (§2) in AGENTS.md; add a host ucode to CI pinned to the interpreter of the minimum supported release (`2026-07-09~b885dd0f`, 25.12.7) and use it as a compile gate for every `.uc` | the prototypes compile and pass on that interpreter |
 | 1 | 1–2 days | A `probe` program streamed over SSH: read-only checks as data, JSON back. Replace `verify_router()` and the ubus-through-grep sites in the Python path | VM acceptance suite green; identical answers to the shell probes on the same units |
 | 2 | 3–5 days | `conwrt apply --renderer ucode\|shell`: the Rust planner emits the plan, the deadman stays, shell remains the default until the gate passes | phase 1 gate plus: both renderers produce the same `uci show` on the VM matrix; a killed run leaves no residue (proven on host in §4, to be re-proven in the VM) |
 | 3 | per use case | Rewrite a conwrt-owned ash daemon in ucode, only when that use case is touched anyway | host mock tests, and a cold-boot check on hardware per the U-Boot env rules |
@@ -236,26 +257,40 @@ rewriting `conwrt-lite`; a new health-check daemon (ADR-0016 forbids owning one)
 > typed escape hatch and command checks (both counted). The host planners stay Rust
 > and Python. The Rust agents stay Rust. Anything that needs a ucode module beyond
 > `uci`, `ubus`, `fs` and `uloop` declares
-> it as a package dependency. Every `.uc` file is compiled in CI against the 25.12
-> interpreter snapshot. (conwrt targets OpenWrt 25.x only.)
+> it as a package dependency. Every `.uc` file is compiled in CI against the
+> interpreter of the minimum supported release. (conwrt targets OpenWrt 25.x only.)
 
 ## 8. Findings & caveats (recorded for the revisit)
 
 1. **Bug, fixed the same day (roadmap U1):** `json_get()`'s jq-less fallback returned
    `''` for every string value (`base.py:35` then). It is ucode's `json()` now —
-   verified on a 25.12.6 unit
-   ([first hardware run](ucode/BENCH-BASELINE-2026-12-25.md)) and run for real by
+   verified on a unit running 25.12.6 ([hardware
+   baseline](ucode/BENCH-BASELINE-2026-12-25.md), §4 and §5) and run for real by
    `tests/test_json_get_ucode.py`; the `json_get_ab` check in `spikes/ucode/run.py`
-   fails if it ever returns '' again.
+   fails if it ever returns '' again. A review found its comparisons loose: with `==`,
+   ucode coerces, so `1` printed `true`. They are `===` now, and the strict text was
+   verified on the unit too (on 25.12.6, 14 of 15 cases byte-identical, the fifteenth
+   JSON spacing; on 25.12.7, six cases, equal on every one).
 2. `render_ubus` applies a plan partially and silently: `skip_fallback` defaults to
    `True` (`apply.py:590`). Documented in code, but a plan with 314 `ShellCommand` ops
    against 102 `UciSet` means most plans lose most of themselves on that transport.
-3. The interpreter 25.12 releases ship (`2026-01-16` on 25.12.6) was unverified when
-   this was written, and it is OLDER than the branch snapshot (`2026-07-09`) named
-   here at first. It has no `throw`: `apply.uc` as merged did not compile on it. With
-   `die()` and the flags moved into the streamed line the prototypes pass on it
-   (14/14) and on the host build alike
-   ([first hardware run](ucode/BENCH-BASELINE-2026-12-25.md)).
+3. **How the floor was settled.** This doc first named the `openwrt-25.12` branch head
+   (`b885dd0f`, 2026-07-09). A unit on 25.12.6 then showed that that release ships an
+   older interpreter (`85922056`, 2026-01-16), and the floor was corrected to "whatever
+   releases ship". The owner then set the minimum supported release at 25.12.7, so the
+   floor is its interpreter, `b885dd0f` — the commit named at first, now by rule: it
+   moves only when the minimum supported release moves. One thing did not change on the
+   way: **no release through 25.12.7 has a `throw` statement** (upstream added it on
+   2026-10-19), so `apply.uc` as merged compiled on none of them, and `die()` is the
+   raise on all of them. With `die()` and the flags inside the streamed line the
+   prototypes pass on the pinned host build (17/17), on the 25.12.6 interpreter and on
+   the host build alike; on hardware they have run on one unit on 25.12.6 and at the floor,
+   on 25.12.7, with the same results ([baseline](ucode/BENCH-BASELINE-2026-12-25.md)).
+   libuci findings from the same hardware runs: `uci_set_savedir()` appends to a delta
+   search list that already holds `/tmp/.uci`, so a cursor sees every staged change of a
+   config name whoever staged it; a rerun duplicated instead of failing (libuci adds a
+   section under a name that exists); and libuci's API does not check names — an option
+   called `bad option` is accepted.
 4. Golden files today are shell a human can read (`crates/conwrt-core/tests/goldens/`,
    44 files, 3,416 lines). A JSON plan needs an `--explain` renderer to keep dry-run reviewable.
 5. Start-up cost of `ucode` versus `ash` on MT7621-class hardware is unmeasured.
@@ -272,12 +307,15 @@ rewriting `conwrt-lite`; a new health-check daemon (ADR-0016 forbids owning one)
 
 ```sh
 # prototypes against real libuci in a scratch tree (no device, no network)
-UCODE=~/.local/bin/ucode LD_LIBRARY_PATH=~/.local/lib python3 spikes/ucode/run.py
+eval "$(scripts/ucode-toolchain.sh build)"   # the pinned interpreter, built if needed
+python3 spikes/ucode/run.py
 
 # deliver a plan the way `sh -s` is delivered today: nothing installed on the unit
 cd spikes/ucode
 PLAN=$(python3 -c 'import json,sys; print(json.dumps(open(sys.argv[1]).read()))' plan.json)
-{ cat apply.uc; printf '\nexit(run(json(%s), ARGV));\n' "$PLAN"; } | ssh root@<unit-ip> ucode - --dry-run
+# the flags go IN the closing line: after `ucode -` on the command line they do not
+# reach ARGV on 25.12.0-25.12.6, and a requested dry run applies for real
+{ cat apply.uc; printf '\nexit(main_plan(%s, ["--dry-run"]));\n' "$PLAN"; } | ssh root@<unit-ip> ucode -
 
 # upstream facts, from the OpenWrt tree
 #   .uc census:      git ls-tree -r --name-only <openwrt-24.10|openwrt-25.12|main> | grep '\.uc$'
@@ -287,8 +325,9 @@ PLAN=$(python3 -c 'import json,sys; print(json.dumps(open(sys.argv[1]).read()))'
 ```
 
 Sources: `openwrt/openwrt` at `openwrt-24.10` (`ucode` `PKG_SOURCE_DATE 2025-07-18`),
-`openwrt-25.12` (`2026-07-09`), tag `v25.12.6` (`2026-01-16`) and `main`, fetched
-2026-12-25; `openwrt/firewall4`
+tags `v25.12.0` to `v25.12.7` (`2026-01-16` through 25.12.6, `2026-07-09` for 25.12.7)
+and `main`, fetched 2026-12-25; the `jow-/ucode` history, for what each interpreter can
+compile; `openwrt/firewall4`
 `main`; `openwrt/luci` `master` (`modules/luci-base/root/usr/share/rpcd/ucode/`); the
 25.12.6 package list of an EdgeRouter 6P unit (mips64) in
 `recipes/ubiquiti/edgerouter-6p/test-evidence/wave-0/w0-1-baseline/apk-packages.txt`;

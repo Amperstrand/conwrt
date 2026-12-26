@@ -120,24 +120,27 @@ Any shell script that modifies device state (uci set, network config, IP changes
 - Python-side hash algorithms MUST match what BusyBox provides (sha256, matching on-device `sha256sum`)
 - For UBIFS overlay devices: `uci commit` is permanent after reboot — there is no "undo" after reboot
 
-### On-device ucode (25.12 floor)
+### On-device ucode (the floor is OpenWrt 25.12.7's interpreter)
 
-conwrt targets OpenWrt 25.x only (owner ruling 2026-12-25; ADR-0017, `docs/adr/ADR-0017-ucode-on-device-layer.md`). On 25.12 ucode is a platform primitive, with rules of its own:
+conwrt targets OpenWrt 25.x only (owner ruling 2026-12-25; ADR-0017, `docs/adr/ADR-0017-ucode-on-device-layer.md`), and the ucode floor is set by the minimum supported release, 25.12.7 (owner ruling the same day: focus on 25.12.7 or later, for its security updates). On 25.12 ucode is a platform primitive, with rules of its own:
 
-- **The floor is the interpreter 25.12 release images ship**, pinned in `scripts/ucode-toolchain.json` (`ucode-2026.01.16~85922056-r2` on 25.12.6, measured on hardware 2026-12-25: `docs/ucode/BENCH-BASELINE-2026-12-25.md`). It is OLDER than the `openwrt-25.12` branch head, so neither a branch snapshot nor a newer host build says anything about the unit; the pin moves to a newer *release*, never to a branch
-- **The interpreter and its `fs`, `ubus`, `uci` and `uloop` modules may be used on-device like BusyBox applets** — `netifd` depends on them, so every image has them. Declare them in the package anyway
-- **Any other `ucode-mod-*` is a declared package dependency**, never a hand-copied `.so` (`docs/nr7101/PINNED-STACK.md`: 32 files under `/usr/share/ucode/wwand/` belonged to no package)
+- **The floor is the interpreter shipped by the MINIMUM SUPPORTED release** — today `ucode-2026.07.09~b885dd0f-r5` on 25.12.7 — pinned in `scripts/ucode-toolchain.json`. A newer point release does not move it, and neither does a branch snapshot: it moves only when the minimum supported release moves, which is an owner call. So neither a branch build nor a newer host build says anything about a unit. (Raising conwrt's own plan-time minimum to 25.12.7 everywhere is roadmap item U0b; until then this is a statement about the ucode floor only)
+- **The interpreter and its `fs`, `ubus`, `uci` and `uloop` modules may be used on-device like BusyBox applets** — `netifd` depends on them, so every image has them. Declare them in the package anyway. The gate resolves exactly these four and nothing more
+- **Any other `ucode-mod-*` is a declared package dependency**, never a hand-copied `.so` (`docs/nr7101/PINNED-STACK.md`: 32 files under `/usr/share/ucode/wwand/` belonged to no package). `struct` and `math` are in that class: a 25.12.7 image may carry `math`, but nothing guarantees either
 - **Every `.uc` file opens with `'use strict';`** as its first statement: the pragma takes effect where it is written, so a function declared above it is not strict
 - **Nothing cryptographic is written in ucode** — verification, decryption and MCU code stay Rust (ADR-0017)
-- **Every tracked `.uc` must pass `make ucode-gate`**, which compiles it with the PINNED release interpreter (`scripts/ucode-toolchain.sh`; on a new host it builds the toolchain first). The gate is a compile: it catches syntax the floor does not know and imports that do not resolve there. It does not run the file
-- **What cost time in the spike and in its first hardware run** (`docs/spike-ucode.md` §3):
-  - `throw` is not a statement at the floor — every `throw X;` is a syntax error (exit 255, nothing runs). Raise with `die(X)`: a catchable exception whose `.message` is `X`
-  - `ucode - --flag` never reaches `ARGV` at the floor: each character is parsed as an interpreter option (`--on-dirty=…` even becomes `-o`), so a requested `--dry-run` applies for real. Pass flags inside the streamed program — `exit(main_plan(<plan>, ["--dry-run"]));` — not on the command line
+- **Every tracked `.uc` must pass `make ucode-gate`**, which compiles it with the PINNED interpreter (`scripts/ucode-toolchain.sh`; on a fresh host `eval "$(scripts/ucode-toolchain.sh build)"` builds it and prints the environment). The gate is a compile: it catches syntax the floor does not know and imports that do not resolve there. It does not run the file, so it cannot see what is raised at run time — several of the entries below are of that kind. Its own controls refuse an interpreter that is not the pinned build, older or newer; one of them is that a file using `throw` is rejected. **Exit 0 with no report is a failure too**: a wrapper treats any result that is not one JSON document as a failure, whatever the exit code
+- **What cost time in the spike and in its hardware runs** (measured on builds of `85922056` and `b885dd0f`, and on units running 25.12.6 and 25.12.7; `docs/ucode/BENCH-BASELINE-2026-12-25.md`):
+  - **`throw` is not a statement at the floor** — 25.12.7's interpreter rejects it (exit 255), and so does every earlier 25.12 one; upstream added it on 2026-10-19, after the 25.12.7 commit. Raise with `die(X)`: a catchable exception whose `.message` is `X`, on every 25.12 interpreter. A `.uc` file that uses `throw` therefore fails `make ucode-gate`, and that is one of the gate's own controls
+  - **Conwrt always carries flags in the streamed line** — `exit(main_plan(<plan>, ["--dry-run"]));` — never as `ucode - --dry-run`. On interpreters up to 25.12.6 a flag after `-` is consumed as options (`--on-dirty=…` becomes `-o n-dirty=…`, a bytecode file in the cwd), so the program runs WITHOUT the flag and exits 0: a requested dry run applies for real. On 25.12.7's interpreter it reaches `ARGV` (bare `ucode -` gives `[ ]`). The streamed line is the one form that works on both, and units below the minimum are still on the bench
+  - **A string cannot be indexed**: `s[i]` is a run-time `Reference error` (exit 254); take a byte with `substr(s, i, 1)`
+  - **A regexp value has no method-call sugar**: `re.test(s)`, `re.find(s)` compile and then fail at run time (`Reference error`, exit 254). Use the functions: `match(s, re)`, `replace(s, re, …)`, `split(s, re)`
+  - **No environment variable sets the module search path** (`UCODE_MODULE_PATH` is read by no ucode): an import resolves through `-L`, then the path compiled into the interpreter, then the importing file's own directory
   - `for (let k, v in x)` binds the KEY first (index or property name)
   - A function is bound where it is written, not hoisted: under strict mode, calling it above its declaration is a `Reference error`
   - `print()` concatenates its arguments and adds no separator and no newline: `print(v, "\n")` is one line
   - An uncaught exception exits **254** (a syntax error 255), so a wrapper treats ANY non-zero as failure
-  - libuci keeps staged deltas in memory until `save()`/`commit()`: a killed one-shot program leaves no `/tmp/.uci` debris, unlike each `uci set` in shell
+  - libuci keeps staged deltas in memory until `save()`/`commit()`: a killed one-shot program leaves no `/tmp/.uci` debris, unlike each `uci set` in shell. But `revert()` goes through the delta file, and libuci's API does not check names: an option called `bad option` is accepted, and once saved it is a delta line libuci itself cannot read back. Check names before they reach libuci (`spikes/ucode/apply.uc` does)
 
 ## Irreversible Write Discipline (Boot-Media / Self-Flash Operations)
 
