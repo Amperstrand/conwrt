@@ -45,6 +45,7 @@ from model_loader import load_model  # noqa: E402
 from profile import build_plan  # noqa: E402
 from profile.ops import render_shell  # noqa: E402
 from profile.plan import StepKind  # noqa: E402
+from profile.target import MIN_SUPPORTED_RELEASE  # noqa: E402
 from ssh_utils import run_ssh  # noqa: E402
 
 rf = importlib.import_module("router-fingerprint")
@@ -254,7 +255,7 @@ class TestFlowDefaultStepOnVm:
     def _script() -> str:
         flow = Flow(name="pw", description="", steps=[
             Step(kind="ensure_password", title="Set a root password if the unit has none")])
-        return render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version="25.12.5")
+        return render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version=MIN_SUPPORTED_RELEASE)
 
     def _run(self, vm, tmp_path: Path, *, host_has_key: bool, tag: str):
         """Run the step with its `ssh` pointed at the VM.

@@ -43,6 +43,7 @@ from conwrt import device_credentials as dc  # noqa: E402
 from flows import Flow, Step  # noqa: E402
 from flows.render import render_flow_shell  # noqa: E402
 from model_loader import load_model  # noqa: E402
+from profile.target import MIN_SUPPORTED_RELEASE  # noqa: E402
 from ssh_utils import run_ssh  # noqa: E402
 
 SHADOW_LEN = "awk -F: '$1==\"root\" {print length($2)}' /etc/shadow"
@@ -265,7 +266,7 @@ class TestTheFlowStepOnSuchAUnit:
     def _script() -> str:
         flow = Flow(name="pw", description="", steps=[
             Step(kind="ensure_password", title="Set a root password if the unit has none")])
-        return render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version="25.12.5")
+        return render_flow_shell(flow, load_model("dlink-covr-x1860-a1"), {}, version=MIN_SUPPORTED_RELEASE)
 
     def _run(self, vm, tmp_path: Path, *, tag: str):
         home = tmp_path / tag / "home"
