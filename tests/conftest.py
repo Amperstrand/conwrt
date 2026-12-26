@@ -33,9 +33,12 @@ os.environ.setdefault("CONWRT_RUST_MIGRATION_DELAY", "0")
 # which it does not). A test that MEANS its dial to fail says so with
 # `stubbed_dials`, and asserts the stub saw it.
 #
-# What the stub saw is the run's to judge too (pytest_sessionfinish): a
-# test the assertion could not fail (xfail), and a dial that names no test
-# at all, fail the run.
+# What the stub saw is the run's to judge too (pytest_sessionfinish, and
+# once more at process exit for what came after it): a test the assertion
+# could not fail (xfail), a dial that names no test at all, and a dial
+# written under the name of a test that is not in the run, fail the run.
+# Under pytest-xdist a worker hands its verdict to the controller in a file
+# (`_pass_the_verdict_along`): the worker's exit status is not the run's.
 # ---------------------------------------------------------------------------
 
 import atexit
@@ -66,11 +69,19 @@ _session_notes: list[str] = []
 # Next to the integration run logs, ignored by git, still there when the
 # note at the end of the run points at it. One call log per test session:
 # two sessions in one checkout — two terminals, two workers — must not
-# empty or read each other's.
-SSH_STUB_CALLS_DIR = Path(__file__).resolve().parent.parent / "test-results"
+# empty or read each other's. CONWRT_SSH_STUB_LOG_DIR names another
+# directory: a run started from a test (the guard's own selftest) keeps its
+# logs out of the checkout's, and removes them itself.
+SSH_STUB_CALLS_DIR = Path(os.environ.get("CONWRT_SSH_STUB_LOG_DIR")
+                          or Path(__file__).resolve().parent.parent / "test-results")
 _STUB_LOG_KEEP = 24 * 60 * 60
 _stub_log: Path | None = None
+# the lines of the stub log the verdict at session end has judged: what is
+# written after them came late, and is judged at process exit
+_judged_lines = 0
 _DIALS_LEFT: dict[str, list[str]] = {}
+# every test of the run, by id — a stub-log line under another name is no test's
+_collected: set[str] = set()
 
 # What pytest appends to a test's id while it runs it: `…::test_x[a (b)] (call)`.
 _PHASE = re.compile(r" \((?:call|setup|teardown)\)$")
@@ -82,8 +93,26 @@ def _test_of(tag: str) -> str:
     return _PHASE.sub("", tag)
 
 # The clients of this machine, read at import — before the stub below is on
-# PATH. A test that is about what the REAL client parses takes them from here.
-_REAL_CLIENTS = {tool: shutil.which(tool) for tool in ("ssh", "scp", "sftp")}
+# PATH — and never the stub, wherever this runs: a run started from a test
+# (the guard's own selftest) begins with its parent's stub already on PATH,
+# where `shutil.which` answers with it. A test that is about what the REAL
+# client parses takes them from here.
+_STUB_DIR_PREFIX = "conwrt-ssh-stub-"
+
+
+def _which_real(tool: str) -> str | None:
+    """Where this machine's own *tool* is: the first on PATH outside a stub's
+    directory, or None."""
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory or Path(directory).name.startswith(_STUB_DIR_PREFIX):
+            continue
+        found = shutil.which(tool, path=directory)
+        if found:
+            return found
+    return None
+
+
+_REAL_CLIENTS = {tool: _which_real(tool) for tool in ("ssh", "scp", "sftp")}
 
 
 def pytest_terminal_summary(terminalreporter, exitstatus):
@@ -91,38 +120,110 @@ def pytest_terminal_summary(terminalreporter, exitstatus):
         terminalreporter.write_line(note)
 
 
+def pytest_collection_finish(session) -> None:
+    """What a stub-log line may name: every test of the run, by id."""
+    _collected.update(item.nodeid for item in session.items)
+
+
+def _tests_the_run_failed(session) -> set[str]:
+    """The tests pytest reported failed, or in error at setup or teardown —
+    by id. The guard did fail those, and owes no note that says it could not."""
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is None:
+        return set()
+    return {report.nodeid for kind in ("failed", "error") for report in reporter.stats.get(kind, ())}
+
+
 def _judge_what_the_stub_saw(session) -> None:
     """The stub's account of the run, and the run's verdict on it. The
     teardown assertion of `no_dial_leaves` fails its test — except where
     pytest is told not to fail it (xfail): there the record is what the run
     is failed on. So is a dial that names no test: a child started without
-    PYTEST_CURRENT_TEST, which no assertion could ever have seen."""
-    if _stub_log is None:
+    PYTEST_CURRENT_TEST, which no assertion could ever have seen. And a dial
+    under the name of a test that is not in the run: a child started with
+    PYTEST_CURRENT_TEST changed hides a dial from the only test that could
+    have failed on it. A dial that comes after this is judged at process
+    exit (`_judge_what_came_late`)."""
+    global _judged_lines
+    first_note = len(_session_notes)
+    if _stub_log is not None:
+        try:
+            calls = _stub_log.read_text().splitlines()
+        except OSError:
+            calls = []
+        else:
+            _judged_lines = len(calls)
+        tags = [_test_of(line.split("\t", 1)[0]) for line in calls]
+        named = sorted({tag for tag in tags if tag != "<no test>"})
+        alien = [tag for tag in named if _collected and tag not in _collected]
+        tests = [tag for tag in named if tag not in alien]
+        loose = [line for line, tag in zip(calls, tags, strict=True) if tag == "<no test>"]
+        left = sorted(nodeid for nodeid in _DIALS_LEFT if nodeid not in _tests_the_run_failed(session))
+        if tests or alien:
+            _session_notes.append(
+                f"[conwrt] ssh stub intercepted {len(calls)} escaped network call(s) from "
+                f"{len(tests)} test(s); {_stub_log.parent.name}/{_stub_log.name} names each call:")
+            _session_notes.extend(f"[conwrt]   {nodeid}" for nodeid in tests)
+        if loose:
+            _session_notes.append(
+                f"[conwrt] {len(loose)} of them name no test — a child was started without "
+                "PYTEST_CURRENT_TEST, and the guard cannot attribute them:")
+            _session_notes.extend(f"[conwrt]   {line.split(chr(9), 1)[-1][:160]}" for line in loose[:10])
+        if alien:
+            _session_notes.append(
+                f"[conwrt] {len(alien)} of them name a test that is not in this run — a child was "
+                "started with PYTEST_CURRENT_TEST changed, and no assertion could have seen them:")
+            _session_notes.extend(f"[conwrt]   {nodeid}" for nodeid in alien[:10])
+        if left:
+            _session_notes.append(
+                f"[conwrt] a dial left {len(left)} test(s) that the guard could not fail (xfail?):")
+            _session_notes.extend(f"[conwrt]   {nodeid}" for nodeid in left)
+        if loose or alien or left:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    _take_the_workers_verdicts(session)
+    _pass_the_verdict_along(session, _session_notes[first_note:])
+
+
+def _take_the_workers_verdicts(session) -> None:
+    """On the controller under pytest-xdist: what the workers passed along
+    (`_pass_the_verdict_along`). Their notes are the run's to print, and a
+    worker that failed its part fails the run. The files are this run's
+    only, by its id, and are consumed here; ones no controller took are
+    swept with the call logs."""
+    # the run's id is the node manager's, which the session plugin holds
+    dist = session.config.pluginmanager.get_plugin("dsession")
+    run = getattr(getattr(dist, "nodemanager", None), "testrunuid", None)
+    if not run:
         return
+    for relayed in sorted(SSH_STUB_CALLS_DIR.glob(f"ssh-stub-relay.{run}.*")):
+        try:
+            notes = relayed.read_text(encoding="utf-8").splitlines()
+            relayed.unlink()
+        except OSError:
+            continue
+        _session_notes.extend(notes)
+        if relayed.name.endswith(".fail"):
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def _pass_the_verdict_along(session, notes: list[str]) -> None:
+    """On a worker under pytest-xdist: the controller's to know, in a file
+    named for the run and this worker — a worker's exit status is not the
+    run's, and its summary is not what the run prints. Where the file
+    cannot be written, on stderr instead, where what a worker prints is
+    forwarded."""
+    worker = os.environ.get("PYTEST_XDIST_WORKER")
+    if not worker or not notes:
+        return
+    failed = session.exitstatus == pytest.ExitCode.TESTS_FAILED
+    relayed = SSH_STUB_CALLS_DIR / (
+        f"ssh-stub-relay.{os.environ.get('PYTEST_XDIST_TESTRUNUID', 'unknown')}.{worker}."
+        f"{'fail' if failed else 'note'}")
     try:
-        calls = _stub_log.read_text().splitlines()
+        SSH_STUB_CALLS_DIR.mkdir(parents=True, exist_ok=True)
+        relayed.write_text("\n".join(notes) + "\n", encoding="utf-8")
     except OSError:
-        calls = []
-    tags = [_test_of(line.split("\t", 1)[0]) for line in calls]
-    tests = sorted({tag for tag in tags if tag != "<no test>"})
-    loose = [line for line, tag in zip(calls, tags, strict=True) if tag == "<no test>"]
-    left = sorted(_DIALS_LEFT)
-    if calls:
-        _session_notes.append(
-            f"[conwrt] ssh stub intercepted {len(calls)} escaped network call(s) from "
-            f"{len(tests)} test(s); {_stub_log.parent.name}/{_stub_log.name} names each call:")
-        _session_notes.extend(f"[conwrt]   {nodeid}" for nodeid in tests)
-    if loose:
-        _session_notes.append(
-            f"[conwrt] {len(loose)} of them name no test — a child was started without "
-            "PYTEST_CURRENT_TEST, and the guard cannot attribute them:")
-        _session_notes.extend(f"[conwrt]   {line.split(chr(9), 1)[-1][:160]}" for line in loose[:10])
-    if left:
-        _session_notes.append(
-            f"[conwrt] a dial left {len(left)} test(s) that the guard could not fail (xfail?):")
-        _session_notes.extend(f"[conwrt]   {nodeid}" for nodeid in left)
-    if loose or left:
-        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        print("\n".join(notes), file=sys.stderr)
 
 
 def _new_stub_log() -> Path:
@@ -130,6 +231,7 @@ def _new_stub_log() -> Path:
     test-results/ for as long as the checkout: a day old is swept."""
     SSH_STUB_CALLS_DIR.mkdir(parents=True, exist_ok=True)
     for old in [*SSH_STUB_CALLS_DIR.glob("ssh-stub-calls.*.log"),
+                *SSH_STUB_CALLS_DIR.glob("ssh-stub-relay.*"),
                 SSH_STUB_CALLS_DIR / "ssh-stub-calls.log"]:
         try:
             if time.time() - old.stat().st_mtime > _STUB_LOG_KEEP:
@@ -147,6 +249,34 @@ def _retire_stub(stub_dir: Path, old_path: str) -> None:
     until then the stub is what a late dial reaches, not the network."""
     os.environ["PATH"] = old_path
     shutil.rmtree(stub_dir, ignore_errors=True)
+
+
+def _judge_what_came_late() -> None:
+    """At process end, after the stub is retired — so after the threads a
+    test left behind were joined, and whatever they still dialled reached
+    the stub and was written down: a line the verdict at session end did
+    not count. Nothing of pytest's is running to fail a test by then, and
+    the status it printed stands: os._exit is the one way to make the
+    process say 1. It is said on stderr first, and the streams are flushed."""
+    if _stub_log is None:
+        return
+    try:
+        late = _stub_log.read_text().splitlines()[_judged_lines:]
+    except OSError:
+        return
+    if not late:
+        return
+    print(f"[conwrt] {len(late)} dial(s) reached the ssh stub after the run was judged — from a "
+          "thread or a child a test left behind — and the status printed above did not count them:",
+          file=sys.stderr)
+    for line in late[:10]:
+        print(f"[conwrt]   {line[:200]}", file=sys.stderr)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except (OSError, ValueError):
+            pass
+    os._exit(1)
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -171,6 +301,10 @@ def _ssh_egress_stub():
     old_path = os.environ["PATH"]
     os.environ["PATH"] = f"{stub_dir}:{old_path}"
     _stub_log = log_path
+    # atexit runs what was registered last, first: the late dials are judged
+    # once the stub is retired — after the threads a test left behind were
+    # joined, and whatever they still dialled was written to the log
+    atexit.register(_judge_what_came_late)
     atexit.register(_retire_stub, stub_dir, old_path)
     yield
 
@@ -595,7 +729,8 @@ def _leaves_nothing_in_the_checkout():
 def pytest_sessionfinish(session, exitstatus):
     """Last, so session fixtures have been torn down first: a path they
     clean up is not a leftover — and what the ssh stub saw is the whole
-    run's by then, on a worker as on the controller."""
+    run's by then — on a worker too, which hands its verdict to the
+    controller (`_pass_the_verdict_along`)."""
     _judge_what_the_stub_saw(session)
     if os.environ.get("CONWRT_REAL_NETWORK") == "1" or os.environ.get("PYTEST_XDIST_WORKER"):
         return
