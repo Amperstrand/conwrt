@@ -42,6 +42,7 @@ from config import ConwrtConfig, load_config as _load_config
 from flash.device_profile import find_recovery_flash_method
 from mac_hash import mac_to_lan_ip
 from model_loader import list_models, load_model
+from profile.plan import KmsReferenceError
 from profile.render import names_a_secret, without_named_secrets
 from profile.target import MIN_SUPPORTED_RELEASE, release_standing
 
@@ -160,7 +161,13 @@ def build_preview(
     router_mac: str = "",
 ) -> dict[str, Any]:
     """Describe the ASU request for *model_id*. Raises :class:`PreviewError`."""
-    cfg = _load_config()
+    try:
+        cfg = _load_config()
+    except KmsReferenceError as exc:
+        # The profile spells a `secret://` value where the root password is
+        # wanted: said in one line, as `conwrt configure` says it — the one
+        # error type this command raises, never a traceback.
+        raise PreviewError(str(exc)) from None
     try:
         model = load_model(model_id)
     except FileNotFoundError as exc:

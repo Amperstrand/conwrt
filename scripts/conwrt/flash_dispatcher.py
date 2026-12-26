@@ -776,16 +776,26 @@ def cmd_flash(args: argparse.Namespace) -> int:
             log(f"WARNING: missing dependencies: {', '.join(missing)}")
             log("Install via: opkg update && opkg install " + " ".join(missing))
 
-    if args.request_image and not args.ssh_key:
-        cfg = _load_config()
-        if cfg.ssh_public_key_path:
-            args.ssh_key = cfg.ssh_public_key_path
-        else:
-            parser.error("No SSH public key found. Set [ssh].key in config.toml or use --ssh-key.")
+    # The profile is read before anything is flashed, on every path (the
+    # request-image branch reads it, the key lookup always does).
+    try:
+        if args.request_image and not args.ssh_key:
+            cfg = _load_config()
+            if cfg.ssh_public_key_path:
+                args.ssh_key = cfg.ssh_public_key_path
+            else:
+                parser.error("No SSH public key found. Set [ssh].key in config.toml or use --ssh-key.")
 
-    _say_fn = (lambda m: None) if args.no_voice else say
+        _say_fn = (lambda m: None) if args.no_voice else say
 
-    ssh_key_path = _detect_ssh_key_path()
+        ssh_key_path = _detect_ssh_key_path()
+    except KmsReferenceError as exc:
+        # The profile spells a `secret://` value where the root password is
+        # wanted: not a profile this run can use. Said in one line before
+        # any device contact — as `conwrt configure` says it — never a
+        # traceback.
+        log(f"  ✗ {exc}")
+        return 2
 
     if not args.model_id:
         probe_targets = ([args.ip] if getattr(args, "ip", None) else []) + PROBE_IPS
