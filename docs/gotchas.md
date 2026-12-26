@@ -752,3 +752,15 @@ miss — both are upstream mesh11sd 7.3.1 issues.
 
 **Rule:** a remote-syslog mesh node with this line is healthy; the volume
 (portal ~12 lines/min) is a log-budget fact, not a health fact.
+
+## Fleet-wide secrets never go to a public image builder (2026-12-25)
+
+### `flash --request-image` refuses: "this image request carries fleet-wide secret material"
+
+**Rule:** an image request that would carry the `fleet_identity` fleet salt — or anything else a preset declares fleet-wide — into the ASU `defaults` is refused before the ASU is contacted, unless the builder's exact origin (scheme, host, port) is listed in `CONWRT_SELF_HOSTED_ASU`. The public instances (`sysupgrade.openwrt.org`, `asu.openwrt.org`) are never self-hosted. `CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU=1` sends it anyway and warns.
+
+**Why:** one salt derives every unit's root password and management key from a MAC, and MACs are public — one leak of the request is every unit's credentials.
+
+**When it bites:** with the preset enabled in `config.toml` on the default builder; after pointing `CONWRT_ASU_BASE` at your own ASU without listing its origin; or when the listing names another port or scheme, or carries a path (`https://asu.example.org/asu` is not an origin — list `https://asu.example.org`). `conwrt asu-preview` and `--dry-run` are refused the same way, so it shows up before anything is flashed.
+
+**Fix:** set `CONWRT_SELF_HOSTED_ASU` to the exact origin the refusal prints, or deliver the preset at adoption with `conwrt configure`. Details: README, "Fleet-wide secrets never go to a public image builder".

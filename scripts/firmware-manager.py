@@ -14,19 +14,22 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from model_loader import load_model
 from model_loader import resolve_model_any as _resolve_registry_model
 from config import load_config as _load_config
 from flash.context import sha256_file
 from profile.builder import build_plan
+from profile.plan import FLEET_SALT_IN_SCRIPT, fleet_secret_steps
 from profile.render import names_a_secret, print_plan, without_secrets
 from profile.target import bundle_releases, newest_release, track_parts
 
@@ -37,7 +40,8 @@ from profile.target import bundle_releases, newest_release, track_parts
 REPO_ROOT = Path(__file__).resolve().parent.parent
 IMAGES_DIR = REPO_ROOT / "images"
 
-ASU_BASE = os.environ.get("CONWRT_ASU_BASE", "https://sysupgrade.openwrt.org")
+DEFAULT_ASU_BASE = "https://sysupgrade.openwrt.org"
+ASU_BASE = os.environ.get("CONWRT_ASU_BASE", DEFAULT_ASU_BASE)
 # CVE-2024-54143 class: the public ASU server had build-artifact poisoning via
 # truncated-hash + command injection. Set CONWRT_ASU_BASE to a self-hosted
 # instance or imagebuilder for fleet work; every image is sha-pinned locally
@@ -45,6 +49,25 @@ ASU_BASE = os.environ.get("CONWRT_ASU_BASE", "https://sysupgrade.openwrt.org")
 ASU_BUILD_URL = f"{ASU_BASE}/api/v1/build"
 ASU_STORE_URL = f"{ASU_BASE}/store"
 LATEST_VERSIONS_URL = f"{ASU_BASE}/json/v1/latest.json"
+
+# --- Fleet-wide secret material --------------------------------------------
+#
+# One secret that more than one unit depends on. Today that is the fleet salt
+# of the `fleet_identity` preset: every unit's root password and management
+# key derive from it and the unit's MAC (profile/plan.py, "Fleet-wide secret
+# material"). The ASU `defaults` is handed to the image builder and baked
+# into the image, so with the salt in it one leak of the request is every
+# unit's credentials. Such a request is refused before anything is sent
+# (`check_fleet_secrets`).
+#
+# "Your own ASU" is a statement, not a guess: the operator lists its origin
+# in CONWRT_SELF_HOSTED_ASU. The public instances are never anyone's own,
+# listed or not.
+
+ENV_SELF_HOSTED_ASU = "CONWRT_SELF_HOSTED_ASU"
+ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU = "CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU"
+# The public ASU instances, as origins. DEFAULT_ASU_BASE is the first.
+PUBLIC_ASU_ORIGINS = (DEFAULT_ASU_BASE, "https://asu.openwrt.org")
 
 # ASU rejects bare branch tracks ("Unsupported branch: 24") — a track is
 # resolved to a release by ONE rule (profile.target.newest_release). Live,
@@ -169,6 +192,216 @@ def _compute_cache_key(
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def defaults_sha256(defaults_script: Optional[str]) -> str:
+    """sha256 of a first-boot script — the digest a cache entry and a dry-run
+    summary carry in place of the script. "" when none was baked."""
+    return hashlib.sha256(defaults_script.encode()).hexdigest() if defaults_script else ""
+
+
+# ---------------------------------------------------------------------------
+# Fleet-secret gate
+# ---------------------------------------------------------------------------
+
+_DEFAULT_PORT = {"http": 80, "https": 443}
+
+
+def _split_url(url: str) -> Optional[tuple[urllib.parse.SplitResult, Optional[int]]]:
+    """*url* as (parts, port) when it is a plain http(s) URL with a host — no
+    userinfo, a port that parses (None when none is written). None otherwise:
+    no scheme, a bare host name, a bad port."""
+    try:
+        parts = urllib.parse.urlsplit(str(url).strip())
+        if parts.scheme.lower() not in _DEFAULT_PORT or not parts.hostname:
+            return None
+        if parts.username is not None or parts.password is not None:
+            return None
+        port = parts.port  # ValueError when it does not parse
+    except ValueError:
+        return None
+    return parts, port
+
+
+def _origin_of_url(url: str) -> Optional[tuple[str, str, int]]:
+    """The origin of *url*: scheme, host, port — host lower-cased, a default
+    port made explicit. ``https://HOST`` and ``https://host:443`` are one
+    origin; ``http://HOST`` is another; so are ``HOST`` and ``HOST.`` (the
+    DNS root's dot names the same host). None when *url* is no plain http(s)
+    URL."""
+    split = _split_url(url)
+    if split is None:
+        return None
+    parts, port = split
+    host = parts.hostname.lower()
+    host = host[:-1] if host.endswith(".") else host
+    if not host:
+        return None
+    scheme = parts.scheme.lower()
+    return scheme, host, port if port is not None else _DEFAULT_PORT[scheme]
+
+
+def _origin_text(origin: tuple[str, str, int]) -> str:
+    """The origin the way CONWRT_SELF_HOSTED_ASU writes it."""
+    scheme, host, port = origin
+    host = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{host}" + ("" if port == _DEFAULT_PORT[scheme] else f":{port}")
+
+
+def _listed_origin(entry: str) -> Optional[tuple[str, str, int]]:
+    """The origin a CONWRT_SELF_HOSTED_ASU entry names — only when the entry
+    IS an origin: scheme, host, an optional port, nothing else (a trailing
+    slash aside)."""
+    split = _split_url(entry)
+    if split is None:
+        return None
+    parts, _port = split
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        return None
+    return _origin_of_url(entry)
+
+
+# The public instances in origin form, and their hosts — what no listing can
+# make self-hosted.
+_PUBLIC_ORIGINS = frozenset(origin for origin in map(_origin_of_url, PUBLIC_ASU_ORIGINS) if origin is not None)
+_PUBLIC_HOSTS = frozenset(host for _scheme, host, _port in _PUBLIC_ORIGINS)
+
+
+def _is_public(origin: Optional[tuple[str, str, int]]) -> bool:
+    """Whether *origin* is one no listing can make the operator's own: a
+    public instance — on any scheme and port, it is still that instance — or
+    no plain http(s) origin at all."""
+    return origin is None or origin in _PUBLIC_ORIGINS or origin[1] in _PUBLIC_HOSTS
+
+
+def asu_is_self_hosted(base: str, env: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether *base* (``ASU_BASE``) names an ASU the operator declared their
+    own: its origin is listed in ``CONWRT_SELF_HOSTED_ASU`` in *env* (the
+    process environment by default) — one origin or several, comma- or
+    whitespace-separated.
+
+    The match is on the exact origin, scheme, host and port; the base itself
+    may carry a path. The public instances are never self-hosted, listed or
+    not — on any scheme or port (:func:`_is_public`). A base or an entry that
+    is not a plain http(s) origin counts for nothing: nothing is guessed from
+    a host name alone.
+    """
+    origin = _origin_of_url(base)
+    if _is_public(origin):
+        return False
+    environ = os.environ if env is None else env
+    listed = re.split(r"[,\s]+", str(environ.get(ENV_SELF_HOSTED_ASU, "")).strip())
+    return any(_listed_origin(entry) == origin for entry in listed if entry)
+
+
+def _shown_base(base: str) -> str:
+    """*base* for a message: origin and path, never userinfo."""
+    split = _split_url(base)
+    origin = _origin_of_url(base)
+    if split is None or origin is None:
+        return "<not a plain http(s) URL>"
+    return _origin_text(origin) + split[0].path
+
+
+def fleet_secret_refusal(labels: str, base: str) -> str:
+    """The refusal as the operator reads it: what carries the secret, why it
+    stops here, and the ways out. No value of any secret is in it."""
+    origin = _origin_of_url(base)
+    if origin is None or _is_public(origin):
+        own = "https://<your-asu-host>"
+        way_out = (
+            f"your own ASU — CONWRT_ASU_BASE={own} (the existing override) and "
+            f"{ENV_SELF_HOSTED_ASU}={own}, that same origin"
+        )
+    else:
+        way_out = (
+            f"CONWRT_ASU_BASE names {_origin_text(origin)}, which is not listed as yours — "
+            f"set {ENV_SELF_HOSTED_ASU}={_origin_text(origin)} (that exact origin)"
+        )
+    return "\n".join(
+        [
+            "REFUSED: this image request carries fleet-wide secret material to a public "
+            f"image builder ({_shown_base(base)}).",
+            f"  step(s) carrying it: {labels}",
+            "  It derives every unit's root password and management key: one leak of the "
+            "request yields every unit's credentials.",
+            "  Ways out:",
+            f"    (a) {way_out}.",
+            "        The public instances are never self-hosted, listed or not.",
+            "    (b) deliver the secret at adoption: leave the use case out of the image",
+            "        (not in [use_cases].enabled when the image is requested) and apply it",
+            "        to the unit afterwards — `conwrt configure` sends it over SSH to",
+            "        that one unit.",
+            f"  To accept the exposure knowingly: {ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU}=1 "
+            "(the request is sent, with a warning).",
+        ]
+    )
+
+
+def fleet_secret_warning(labels: str, base: str) -> str:
+    """The warning under ``CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU=1``."""
+    return "\n".join(
+        [
+            f"fleet-wide secret material is going to a PUBLIC image builder ({_shown_base(base)}).",
+            f"  step(s) carrying it: {labels}",
+            f"  {ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU} is set, so it is sent on your word: "
+            "one leak yields every unit's credentials.",
+        ]
+    )
+
+
+def check_fleet_secrets(
+    plan: Any,
+    defaults_script: str,
+    base: str,
+    env: Optional[Mapping[str, str]] = None,
+) -> tuple[str, str]:
+    """The gate on the request about to be built: ``(refusal, warning)`` — at
+    most one of them is not empty.
+
+    Asked of a request whose ``defaults`` would carry fleet-wide secret
+    material: a step of *plan* that ``profile.plan.fleet_secret_steps`` names,
+    or a v1 fleet derivation line in the finished *defaults_script* (the text
+    is checked too, so nothing reaches the builder on the strength of a plan
+    that did not declare it). Nothing of the kind, or a builder that is
+    self-hosted (:func:`asu_is_self_hosted`): not asked. Otherwise refused —
+    unless ``CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU`` is exactly ``1`` in
+    *env*, which sends it with a warning.
+
+    A plan without ``steps`` is not a plan this can vouch for: the attribute
+    error propagates and nothing is sent.
+    """
+    steps = fleet_secret_steps(plan)
+    by_shape = FLEET_SALT_IN_SCRIPT.search(defaults_script or "") is not None
+    if not steps and not by_shape:
+        return "", ""
+    if asu_is_self_hosted(base, env):
+        return "", ""
+    labels = ", ".join(dict.fromkeys(step.label for step in steps)) or (
+        "the defaults script (a v1 fleet derivation line no step of the plan declared)"
+    )
+    environ = os.environ if env is None else env
+    if str(environ.get(ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU, "")).strip() == "1":
+        return "", fleet_secret_warning(labels, base)
+    return fleet_secret_refusal(labels, base), ""
+
+
+def loud_line(level: str, text: str) -> str:
+    """The line :func:`loud` writes."""
+    return f"{level}: {text}\n"
+
+
+def loud(level: str, text: str) -> str:
+    """Say *text* on stderr whatever the logging configuration is, and return
+    what was written.
+
+    The ``conwrt`` CLI configures no logging: there a logger record reaches
+    the operator only through the last-resort handler, and not at all under
+    one configured elsewhere. The gate's two messages are the reason a flash
+    stops or a warning is owed, so they do not depend on that."""
+    line = loud_line(level, text)
+    sys.stderr.write(line)
+    return line
+
+
 # ---------------------------------------------------------------------------
 # request subcommand
 # ---------------------------------------------------------------------------
@@ -275,10 +508,6 @@ def cmd_request(args: argparse.Namespace) -> int:
     if offline and not dry_run:
         logger.error("--offline only applies to --dry-run: a real build request has to reach ASU")
         return 2
-    version = resolve_asu_version(requested_version, offline=offline)
-    if version != requested_version:
-        logger.info("version %s resolves to %s (%s)", requested_version, version,
-                    version_source(requested_version, version, offline=offline))
     target: Optional[str] = args.target
     packages_str: Optional[str] = args.packages
     ssh_key_path: Optional[str] = args.ssh_key
@@ -385,6 +614,24 @@ uci commit system
     if defaults_bytes > ASU_MAX_DEFAULTS_LENGTH:
         logger.warning("defaults script is %d bytes; ASU rejects more than %d",
                        defaults_bytes, ASU_MAX_DEFAULTS_LENGTH)
+
+    # Fleet-wide secret material never leaves for a public image builder —
+    # before the version is resolved (a branch track asks ASU for
+    # latest.json), before the cache is consulted, before a dry run prints,
+    # before the POST. A dry run answers what the live path would do: the
+    # same refusal. Both texts are left on the args for a caller that reports
+    # them its own way (conwrt/asu_preview.py).
+    args.fleet_secret_refusal, args.fleet_secret_warning = check_fleet_secrets(plan, defaults_script, ASU_BASE)
+    if args.fleet_secret_refusal:
+        loud("ERROR", args.fleet_secret_refusal)
+        return 1
+    if args.fleet_secret_warning:
+        loud("WARNING", args.fleet_secret_warning)
+
+    version = resolve_asu_version(requested_version, offline=offline)
+    if version != requested_version:
+        logger.info("version %s resolves to %s (%s)", requested_version, version,
+                    version_source(requested_version, version, offline=offline))
     build_request: dict[str, Any] = {
         "distro": "openwrt",
         "version": version,
@@ -415,8 +662,7 @@ uci commit system
                 requested_version, version, offline=offline),
             "defaults_lines": len(defaults_script.splitlines()) if defaults_script else 0,
             "defaults_bytes": defaults_bytes,
-            "defaults_sha256": hashlib.sha256(defaults_script.encode()).hexdigest()
-            if defaults_script else "",
+            "defaults_sha256": defaults_sha256(defaults_script),
             "cache_key": cache_key,
             "cache_dir": str(IMAGES_DIR / asu_profile / cache_key),
             "cached": str(cached) if cached else None,
@@ -612,7 +858,15 @@ uci commit system
         "profile": status_data.get("profile", asu_profile),
         "packages": packages_to_send or [],
         "packages_all": status_data.get("packages", {}),
-        "defaults": defaults_script if defaults_script else None,
+        # The digest of the first-boot script, not the script. It carries
+        # every secret baked into the image — the root password, a PSK, and
+        # for the fleet_identity preset the fleet salt — and this file is
+        # read by `show`, by the flash and by the inventory. The digest
+        # identifies the script without showing it; like the cache key (the
+        # directory's name) it is a hash over the secret-bearing script, so
+        # it belongs on this disk and nowhere that is pasted around: a dry
+        # run prints it for no script that carries a secret.
+        "defaults_sha256": defaults_sha256(defaults_script),
         "ssh_key_source": ssh_key_source,
         "images": downloaded_images,
         "linux_kernel": status_data.get("linux_kernel", {}),
@@ -753,8 +1007,25 @@ def cmd_show(args: argparse.Namespace) -> int:
         )
         return 1
 
-    print(json.dumps(meta, indent=2))
+    print(json.dumps(_shown_metadata(meta), indent=2))
     return 0
+
+
+def _shown_metadata(meta: dict[str, Any]) -> dict[str, Any]:
+    """A cache entry the way it may be shown. An entry written before
+    2026-12-25 carries the first-boot script under ``defaults``; it is shown
+    as its digest, the way entries written since are stored. The file itself
+    is not rewritten."""
+    script = meta.get("defaults")
+    if not script:
+        return meta
+    shown: dict[str, Any] = {}
+    for key, value in meta.items():
+        if key == "defaults":
+            shown.setdefault("defaults_sha256", defaults_sha256(str(script)))
+        else:
+            shown[key] = value
+    return shown
 
 
 # ---------------------------------------------------------------------------

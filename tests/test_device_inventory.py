@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -23,7 +24,9 @@ def _make_ctx(**overrides):
         request_hash="req123",
         cache_key="cache456",
         packages=["pkg1"],
-        defaults_script="echo hello",
+        # the digest of a first-boot script, not the script (2026-12-25: the
+        # flash context no longer carries a script that holds secrets)
+        defaults_sha256=hashlib.sha256(b"echo hello").hexdigest(),
         password_set=False,
         auth_type="key",
         wan_ssh_enabled=False,
@@ -236,6 +239,8 @@ class TestRecordInventory:
         assert entry["hostname"] == "test-router"
         assert entry["openwrt_target"] == "mediatek/filogic"
         assert entry["sha256_firmware"] == "deadbeef"
+        # the same short digest the inventory recorded when it hashed the script itself
+        assert entry["defaults_script_hash"] == hashlib.sha256(b"echo hello").hexdigest()[:16]
         assert entry["modem"]["model"] == "Quectel"
         assert "mac_eth0" not in entry["mac_addresses"]
         assert entry["mac_addresses"] == {"eth0": "aa:bb:cc:dd:ee:ff"}

@@ -153,6 +153,10 @@ wan_ssh = false
 # password_length = 20             # hex chars of the MAC-derived root password
 # disarm_dhcp = "1"                # dhcp.lan.ignore=1 + RA off (bench/shared segments)
 # Host-side twin: python3 scripts/fleet_secrets.py --mac <MAC> --check-shell
+# Image requests: the script carries the salt, so with this preset enabled they
+# are REFUSED for the public ASU — use your own (CONWRT_SELF_HOSTED_ASU=<origin>)
+# or deliver the preset at adoption (`conwrt configure`). README: "Fleet-wide
+# secrets never go to a public image builder".
 
 # --- WireGuard VPN server registration ---
 # After flashing, conwrt reads the auto-generated WireGuard public key from

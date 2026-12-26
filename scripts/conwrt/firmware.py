@@ -216,6 +216,22 @@ def select_cached_image(asu_profile: str, flash_method: str,
     return ImageChoice(path=None, image_type=None, preference=preference, is_fallback=False)
 
 
+def defaults_digest(metadata: dict) -> str:
+    """sha256 of a cached build's first-boot script, from a cache entry in
+    either form: ``defaults_sha256`` (written since 2026-12-25 — the script
+    itself is no longer stored, it carries every secret baked into the
+    image), or the script under ``defaults`` (entries written before: hashed
+    here, shown nowhere). "" when none was baked.
+
+    The digest is all the flash takes from that script: that one was baked
+    (``RecoveryContext.defaults_baked``) and its short form for the
+    inventory (``RecoveryContext.defaults_digest16``)."""
+    digest = metadata.get("defaults_sha256")
+    if digest:
+        return str(digest)
+    return _firmware_manager.defaults_sha256(metadata.get("defaults") or "")
+
+
 def _resolve_asu_profile(model_id: str) -> str:
     return openwrt_asu_profile(load_model(model_id))
 

@@ -1,4 +1,3 @@
-import hashlib
 import importlib
 import os
 import subprocess
@@ -147,7 +146,7 @@ def _record_inventory(ctx: RecoveryContext) -> None:
         "request_hash": ctx.request_hash or "",
         "cache_key": ctx.cache_key or "",
         "packages": ctx.packages or [],
-        "defaults_script_hash": hashlib.sha256(ctx.defaults_script.encode()).hexdigest()[:16] if ctx.defaults_script else "",
+        "defaults_script_hash": ctx.defaults_digest16(),
         "ssh_keys_installed": len(cfg.ssh_all_keys) if cfg else 0,
         "password_set": ctx.password_set,
         "auth_type": ctx.auth_type,
