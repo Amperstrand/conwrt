@@ -17,15 +17,12 @@ import json
 import logging
 import os
 import re
-import socket
 import stat
 import sys
 import time
-import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -610,89 +607,6 @@ def loud(level: str, text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Offline guard
-#
-# A dry run renders its plan offline, whatever its entry point: a preset
-# that has to fetch in order to render (vpn-nordvpn exchanges the operator's
-# access token; tollgate reads an exchange rate) stops the dry run and is
-# named, and nothing is fetched. ``request --dry-run`` here,
-# ``conwrt configure --dry-run`` (conwrt/postflash.py), ``conwrt profile
-# plan`` (conwrt/commands_profile.py) and the offline preview
-# (conwrt/asu_preview.py) all render inside :func:`no_network`. The live
-# paths render with the network, as ever.
-# ---------------------------------------------------------------------------
-
-
-class NetworkAttempt(RuntimeError):
-    """Something tried to open a connection inside an offline block."""
-
-
-@contextmanager
-def no_network():
-    """Refuse every outbound connection for the duration of the block.
-
-    Three seams, because stdlib clients reach the socket layer three ways:
-    ``socket.socket`` (direct), ``socket.create_connection`` (http.client
-    copies it per connection object) and ``socket.getaddrinfo`` (DNS).
-    Also silences this module's logger: its "no cached firmware found" lines
-    are ERROR-level and are the expected answer inside a dry run, not a
-    problem. Used by ``cmd_request`` to render the plan of a dry run, and by
-    the offline preview (``conwrt/asu_preview.py``) around a whole dry-run
-    request. Blocks nest: each restores what it found.
-    """
-    real = (socket.socket, socket.create_connection, socket.getaddrinfo)
-    fm_logger = logging.getLogger("conwrt.firmware")
-    level = fm_logger.level
-
-    def _refuse(*_args, **_kwargs):
-        raise NetworkAttempt("outbound connection attempted inside an offline block")
-
-    socket.socket = _refuse  # type: ignore[assignment]
-    socket.create_connection = _refuse  # type: ignore[assignment]
-    socket.getaddrinfo = _refuse  # type: ignore[assignment]
-    fm_logger.setLevel(logging.CRITICAL + 1)
-    try:
-        yield
-    finally:
-        socket.socket = real[0]
-        socket.create_connection = real[1]
-        socket.getaddrinfo = real[2]
-        fm_logger.setLevel(level)
-
-
-def fetching_use_case(exc: BaseException) -> str:
-    """The use case module whose rendering reached for the network — the
-    innermost frame under ``use_cases/`` — or "a use case" when no frame of
-    *exc* says."""
-    for frame in reversed(traceback.extract_tb(exc.__traceback__)):
-        parts = Path(frame.filename).parts
-        if "use_cases" in parts:
-            return "/".join(parts[parts.index("use_cases") :])
-    return "a use case"
-
-
-def dry_run_needs_the_network(exc: NetworkAttempt) -> int:
-    """A dry run stopped: a use case reached for the network when it
-    rendered, and a dry run fetches nothing. Says so on stderr (:func:`loud`)
-    and returns 1 — the exit code of every dry run that renders a plan
-    offline (``request --dry-run`` here, ``conwrt configure --dry-run``,
-    ``conwrt profile plan``)."""
-    loud(
-        "ERROR",
-        "\n".join(
-            [
-                "the dry run fetches nothing, and this plan cannot be rendered without it: "
-                f"{fetching_use_case(exc)} fetches when it renders.",
-                "  Nothing was fetched. Leave that use case out of [use_cases].enabled for the dry run,",
-                "  or give it explicitly what it would fetch (the parameters it resolves without the network).",
-                "  A live request renders with the network, as ever.",
-            ]
-        ),
-    )
-    return 1
-
-
-# ---------------------------------------------------------------------------
 # request subcommand
 # ---------------------------------------------------------------------------
 
@@ -864,30 +778,18 @@ def cmd_request(args: argparse.Namespace) -> int:
         if asu_profile != profile:
             logger.info("ASU profile '%s' (registry; arg was '%s')", asu_profile, profile)
 
-    try:
-        # A dry run renders its plan offline. Some presets fetch when they
-        # render — vpn-nordvpn exchanges the operator's access token at
-        # NordVPN, tollgate reads an exchange rate — and until 2026-12-26
-        # `--dry-run` did that fetch too, before the gate below. Inside the
-        # guard such a fetch cannot complete; the dry run then stops and
-        # says which use case needed the network. (What a dry run may still
-        # ask ASU for is a branch track's latest.json — `--offline` forgoes
-        # that.) The live request renders with the network, as ever.
-        with no_network() if dry_run else nullcontext():
-            plan = build_plan(
-                cfg,
-                mode="asu_build",
-                model_capabilities=model_capabilities,
-                ssh_key_path=ssh_key_path,
-                password=password,
-                wan_ssh=wan_ssh,
-                tofb=tofb,
-                extra_pub_keys=extra_pub_keys,
-                disable_dhcp=cfg.disable_lan_dhcp,
-                lan_ip=lan_ip_flag or "",
-            )
-    except NetworkAttempt as exc:
-        return dry_run_needs_the_network(exc)
+    plan = build_plan(
+        cfg,
+        mode="asu_build",
+        model_capabilities=model_capabilities,
+        ssh_key_path=ssh_key_path,
+        password=password,
+        wan_ssh=wan_ssh,
+        tofb=tofb,
+        extra_pub_keys=extra_pub_keys,
+        disable_dhcp=cfg.disable_lan_dhcp,
+        lan_ip=lan_ip_flag or "",
+    )
     defaults_script = plan.asu_defaults_script()
     ssh_key_cleaned = plan.ssh_key_cleaned
     ssh_key_source = plan.ssh_key_source
@@ -1545,10 +1447,7 @@ def main() -> int:
     )
     p_request.add_argument(
         "--dry-run", action="store_true",
-        help="Print ASU payload and defaults script without submitting a build. The plan is "
-             "rendered offline: a use case that has to fetch in order to render stops the dry "
-             "run, and nothing is fetched. A branch track is still resolved from ASU's "
-             "latest.json unless --offline",
+        help="Print ASU payload and defaults script without submitting a build",
     )
     p_request.add_argument(
         "--offline", action="store_true",

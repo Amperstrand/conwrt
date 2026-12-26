@@ -63,11 +63,38 @@ class PreviewError(RuntimeError):
     """The preview cannot describe the request (bad model, no key, ...)."""
 
 
-# The offline guard lives with the request it guards (firmware-manager):
-# a dry run renders its plan inside it, the preview runs a whole dry-run
-# request inside it. Resolved through the module, like everything else here.
-NetworkAttempt = _fm.NetworkAttempt
-no_network = _fm.no_network
+class NetworkAttempt(RuntimeError):
+    """Something tried to open a connection inside an offline preview."""
+
+
+@contextmanager
+def no_network():
+    """Refuse every outbound connection for the duration of the block.
+
+    Three seams, because stdlib clients reach the socket layer three ways:
+    ``socket.socket`` (direct), ``socket.create_connection`` (http.client
+    copies it per connection object) and ``socket.getaddrinfo`` (DNS).
+    Also silences firmware-manager's logger: its "no cached firmware found"
+    lines are ERROR-level and are the expected answer here, not a problem.
+    """
+    real = (socket.socket, socket.create_connection, socket.getaddrinfo)
+    fm_logger = logging.getLogger("conwrt.firmware")
+    level = fm_logger.level
+
+    def _refuse(*_args, **_kwargs):
+        raise NetworkAttempt("outbound connection attempted inside an offline preview")
+
+    socket.socket = _refuse  # type: ignore[assignment]
+    socket.create_connection = _refuse  # type: ignore[assignment]
+    socket.getaddrinfo = _refuse  # type: ignore[assignment]
+    fm_logger.setLevel(logging.CRITICAL + 1)
+    try:
+        yield
+    finally:
+        socket.socket = real[0]
+        socket.create_connection = real[1]
+        socket.getaddrinfo = real[2]
+        fm_logger.setLevel(level)
 
 
 def _other_cached_builds(asu_profile: str, cache_key: str) -> int:
