@@ -42,8 +42,8 @@ pub use types::{
     ALLOW_UNSUPPORTED_OPENWRT_ENV, MIN_SUPPORTED_OPENWRT, ModelLabelRefusal, NotReverted, Plan,
     PlanOp, Profile, ReleaseStanding, RollbackLimits, ServiceAction, UciValue, Unsupported,
     VerificationCheck, allow_unsupported_value, leading_release_numbers, parse_openwrt_version,
-    release_standing, unsupported_model_label, unsupported_openwrt, unsupported_openwrt_allowed,
-    unsupported_openwrt_refusal_text, unsupported_openwrt_warning,
+    release_standing, unsupported_model_label, unsupported_model_label_behind, unsupported_openwrt,
+    unsupported_openwrt_allowed, unsupported_openwrt_refusal_text, unsupported_openwrt_warning,
 };
 
 /// What a plan's version gate judges: the species' own qualified line
@@ -145,6 +145,62 @@ pub fn plan_profile_with(
     allow_unsupported: bool,
 ) -> Result<Plan, Unsupported> {
     plan_judged(state, model, profile, Judged::ModelLabel, allow_unsupported)
+}
+
+/// The minimum supported release for a request that names a version but has
+/// no plan to gate — `conwrt image` asks a builder for one. The planners'
+/// two judgements and nothing else: a version the operator named is judged
+/// like a release a device reports ([`plan_profile_for_device`]: any
+/// release, [`unsupported_openwrt`]); none named, the model's own line is
+/// the species' record ([`plan_profile`]: [`unsupported_model_label`]).
+/// `version_flag` is the command's own flag, which that refusal names as the
+/// door (`--release` for `conwrt image`; [`None`] for a command without one,
+/// and then the override alone). [`unsupported_version_with`] takes the
+/// override as a value; this wrapper's is the only environment read.
+pub fn unsupported_version(
+    model: &DeviceModel,
+    asked: Option<&str>,
+    version_flag: Option<&str>,
+) -> Result<Option<String>, Unsupported> {
+    unsupported_version_with(model, asked, version_flag, unsupported_openwrt_allowed())
+}
+
+/// [`unsupported_version`] with the override supplied by the caller: `true`
+/// stands for [`ALLOW_UNSUPPORTED_OPENWRT_ENV`] set.
+///
+/// A named version is judged once, here, and never as the label, whatever it
+/// says; a blank one is none named. Nothing here resolves a branch track:
+/// `25` stands as its newest stable release and is what the caller sends.
+///
+/// # Errors
+///
+/// The refusal — [`Unsupported::OpenWrtUnsupported`] for a named version,
+/// [`Unsupported::ModelLabelUnsupported`] for the species' own line — when
+/// the version is below the minimum or names no stable release and the
+/// override is not set. Otherwise [`Ok`]: the sentence the refusal would
+/// have carried when the override is set, [`None`] for a supported version.
+pub fn unsupported_version_with(
+    model: &DeviceModel,
+    asked: Option<&str>,
+    version_flag: Option<&str>,
+    allow_unsupported: bool,
+) -> Result<Option<String>, Unsupported> {
+    match asked.map(str::trim).filter(|asked| !asked.is_empty()) {
+        Some(asked) => match unsupported_openwrt(asked) {
+            None => Ok(None),
+            Some(_) if allow_unsupported => {
+                Ok(Some(unsupported_openwrt_warning(asked).unwrap_or_default()))
+            }
+            Some(refusal) => Err(refusal),
+        },
+        None => match unsupported_model_label_behind(model, version_flag) {
+            None => Ok(None),
+            Some(refusal) if allow_unsupported => Ok(Some(refusal.warning())),
+            Some(refusal) => Err(Unsupported::ModelLabelUnsupported {
+                text: refusal.to_string(),
+            }),
+        },
+    }
 }
 
 /// The planner under both judgements: everything but the version gate is

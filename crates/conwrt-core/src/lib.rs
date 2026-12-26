@@ -45,8 +45,9 @@ pub use plan::{
     PlanOp, Profile, ReleaseStanding, RollbackLimits, ServiceAction, SqmProfile, UciValue,
     Unsupported, VerificationCheck, parse_openwrt_version, plan_profile, plan_profile_for_device,
     plan_profile_for_device_with, plan_profile_with, release_standing, render_shell,
-    unsupported_model_label, unsupported_openwrt, unsupported_openwrt_allowed,
-    unsupported_openwrt_refusal_text, unsupported_openwrt_warning,
+    unsupported_model_label, unsupported_model_label_behind, unsupported_openwrt,
+    unsupported_openwrt_allowed, unsupported_openwrt_refusal_text, unsupported_openwrt_warning,
+    unsupported_version, unsupported_version_with,
 };
 pub use ssh::{
     HostKeyView, MemoryTrustStore, Refusal, RefusalReason, TrustDecision, TrustMode, TrustedHow,

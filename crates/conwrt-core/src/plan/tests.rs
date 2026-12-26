@@ -301,6 +301,89 @@ fn the_override_plans_with_the_warning_as_a_comment() {
     assert!(clean.warnings.is_empty());
 }
 
+/// The model-label golden with another flag as the door — `conwrt image`
+/// says `--release 25.12.7` where the others say `--version 25.12.7`. The
+/// reason, and everything else, is the golden's.
+fn label_refusal_behind(flag: &str) -> String {
+    let golden = GOLDEN_MODEL_LABEL.trim_end_matches('\n');
+    golden.replace("`--version 25.12.7`", &format!("`{flag} 25.12.7`"))
+}
+
+#[test]
+fn a_named_version_is_judged_like_a_device_release_and_the_own_line_by_name() {
+    // `conwrt image` asks a builder for a version and has no plan to gate:
+    // the planners' two judgements, and nothing else.
+    let qualified = species(
+        "{\"target\":\"x/y\",\"device\":\"t,d\",\"profile\":\"t_d\",\"version\":\"24\",\
+          \"release\":\"25.12.7\"}",
+    );
+    // A version the operator named is any release — the generic refusal, the
+    // shared golden, whatever the species is labelled; under the override,
+    // the generic warning.
+    let refused = unsupported_version_with(&qualified, Some("24.10.2"), Some("--release"), false)
+        .expect_err("an explicit old version is refused");
+    assert_eq!(
+        refused.to_string(),
+        GOLDEN_REFUSAL_2410.trim_end_matches('\n')
+    );
+    assert_eq!(
+        unsupported_version_with(&qualified, Some("24.10.2"), Some("--release"), true),
+        Ok(Some(
+            GOLDEN_OVERRIDE_2410.trim_end_matches('\n').to_string()
+        ))
+    );
+    let refused = unsupported_version_with(&qualified, Some("snapshot"), Some("--release"), false)
+        .expect_err("a version that names no release is refused");
+    assert_eq!(
+        refused.to_string(),
+        GOLDEN_REFUSAL_SNAPSHOT.trim_end_matches('\n')
+    );
+    // At or above the minimum, for a species still labelled 24: nothing is
+    // said. It is the door — the species built unqualified.
+    for named in ["25.12.7", "25.12.10", "26", "25", "25.12"] {
+        assert_eq!(
+            unsupported_version_with(&qualified, Some(named), Some("--release"), false),
+            Ok(None),
+            "{named}"
+        );
+    }
+    // Nothing named: the species' own line, by name. The command's own flag
+    // is the door — the `--version` golden with the flag's name, nothing
+    // else changed — or, for a command without one, the override alone.
+    let refused = unsupported_version_with(&qualified, None, Some("--release"), false)
+        .expect_err("a species on its own line is refused by name");
+    assert_eq!(refused.to_string(), label_refusal_behind("--release"));
+    let refused = unsupported_version_with(&qualified, None, None, false)
+        .expect_err("no flag of its own: the override is the door");
+    assert_eq!(
+        refused.to_string(),
+        GOLDEN_MODEL_LABEL_NO_FLAG.trim_end_matches('\n')
+    );
+    // A blank name is no name: the model's line decides.
+    for blank in [Some(""), Some("  ")] {
+        let refused = unsupported_version_with(&qualified, blank, Some("--release"), false)
+            .expect_err("a blank --release names no version");
+        assert_eq!(refused.to_string(), label_refusal_behind("--release"));
+    }
+    // The override: the label's warning — the refusal's own reason, announced.
+    let record =
+        unsupported_model_label_behind(&qualified, Some("--release")).expect("qualified on 24");
+    let warning = unsupported_version_with(&qualified, None, Some("--release"), true)
+        .expect("the override proceeds on the qualified line")
+        .expect("and says so");
+    assert_eq!(warning, record.warning());
+    // A species on a supported line: nothing is said, named or not.
+    let supported = model_with_version("25");
+    assert_eq!(
+        unsupported_version_with(&supported, None, Some("--release"), false),
+        Ok(None)
+    );
+    assert_eq!(
+        unsupported_version_with(&supported, Some("25.12.7"), Some("--release"), false),
+        Ok(None)
+    );
+}
+
 #[test]
 fn the_override_is_exactly_one_and_the_floor_is_stated_once() {
     assert!(allow_unsupported_value(Some("1")));

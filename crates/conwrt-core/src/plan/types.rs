@@ -446,11 +446,24 @@ impl fmt::Display for ModelLabelRefusal {
 /// `has_version_flag`: whether the caller takes `--version` — then
 /// `--version <minimum>` is the first door (it targets the species
 /// unqualified); otherwise the override is the only door and the text says
-/// so.
+/// so. A caller whose flag has another name uses
+/// [`unsupported_model_label_behind`].
 #[must_use]
 pub fn unsupported_model_label(
     model: &DeviceModel,
     has_version_flag: bool,
+) -> Option<ModelLabelRefusal> {
+    unsupported_model_label_behind(model, has_version_flag.then_some("--version"))
+}
+
+/// [`unsupported_model_label`] for a caller whose door is a flag of another
+/// name: `version_flag` is that flag as the operator types it (`--release`
+/// for `conwrt image`), and the door says so; [`None`] when the caller has
+/// no such flag, and then the override is the only door.
+#[must_use]
+pub fn unsupported_model_label_behind(
+    model: &DeviceModel,
+    version_flag: Option<&str>,
 ) -> Option<ModelLabelRefusal> {
     let label = model.openwrt.version.as_str();
     let standing = release_standing(label);
@@ -490,17 +503,16 @@ pub fn unsupported_model_label(
          build for it on that line. {image} Requalification pending: see \
          docs/UPGRADE-TO-25.12.md."
     );
-    let doors = if has_version_flag {
-        format!(
-            " To go on now: `--version {MIN_SUPPORTED_OPENWRT}` targets the species unqualified \
+    let doors = match version_flag {
+        Some(flag) => format!(
+            " To go on now: `{flag} {MIN_SUPPORTED_OPENWRT}` targets the species unqualified \
              (what it runs is then your call), or set {ALLOW_UNSUPPORTED_OPENWRT_ENV}=1 to proceed \
              on the qualified line, with a warning."
-        )
-    } else {
-        format!(
+        ),
+        None => format!(
             " To go on now: this command has no --version, so {ALLOW_UNSUPPORTED_OPENWRT_ENV}=1 is \
              the door (it proceeds on the qualified line, with a warning)."
-        )
+        ),
     };
     Some(ModelLabelRefusal { reason, doors })
 }

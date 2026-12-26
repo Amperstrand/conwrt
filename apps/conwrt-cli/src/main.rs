@@ -438,6 +438,11 @@ enum Command {
         #[arg(long)]
         model_id: String,
         /// OpenWrt release; defaults to the model's `openwrt.version`.
+        /// Anything below the minimum supported release (25.12.7), or naming
+        /// no stable release, is refused; CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1
+        /// proceeds with a warning. A species still qualified below the
+        /// minimum is refused on that default: name the release to build
+        /// (e.g. 25.12.7).
         #[arg(long)]
         release: Option<String>,
         /// Comma-separated extra packages baked into the image.
@@ -3922,6 +3927,25 @@ fn cmd_image(
     let version = release
         .map(str::to_string)
         .unwrap_or_else(|| model.openwrt.version.clone());
+    // The minimum supported release (owner ruling 2026-12-25), as on every
+    // build path and where the Python ASU request (`cmd_request`) judges it:
+    // before the defaults file is read, before the fleet-secret gate below,
+    // before the client is built, before the cache is read — before anything
+    // is sent. The version judged is the one this command asks the builder
+    // for: an explicit `--release` is any release (the generic refusal);
+    // without one, the model's own line is the species' record (refused by
+    // name, `--release 25.12.7` its door). Nothing here resolves a branch
+    // track — `25` stands as its newest stable release and is sent as asked;
+    // the builder resolves it.
+    // CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 proceeds, the warning said first.
+    match conwrt_core::unsupported_version(model, release, Some("--release")) {
+        Ok(None) => {}
+        Ok(Some(warning)) => eprintln!("WARNING: {warning}"),
+        Err(refusal) => {
+            eprintln!("image refused: {refusal}");
+            return ExitCode::FAILURE;
+        }
+    }
     let packages = if packages.is_empty() {
         None
     } else {
