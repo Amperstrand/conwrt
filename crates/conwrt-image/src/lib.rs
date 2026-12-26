@@ -28,7 +28,7 @@ pub mod types;
 pub mod vanilla;
 pub mod workflow;
 
-pub use cache::request_cache_key;
+pub use cache::{defaults_sha256, request_cache_key};
 pub use clean::{CleanOptions, CleanReport, clean_cache};
 pub use client::{AsuClient, AsuEndpoints, DEFAULT_ASU_BASE, PollConfig, USER_AGENT};
 pub use downloads::{

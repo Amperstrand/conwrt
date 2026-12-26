@@ -225,6 +225,7 @@ mod tests {
             profile: profile.into(),
             packages: vec![],
             packages_all: Map::new(),
+            defaults_sha256: String::new(),
             defaults: None,
             ssh_key_source: None,
             images: images

@@ -49,8 +49,18 @@ pub struct CachedMetadata {
     /// Full resolved package set (name → version) from the manifest.
     #[serde(default)]
     pub packages_all: Map<String, Value>,
-    /// First-boot defaults script, when one was baked in.
+    /// sha256 of the first-boot defaults script baked into the build, `""`
+    /// when none was (`defaults_sha256` in firmware-manager.py). The script
+    /// itself is not stored: it carries every secret baked into the image.
     #[serde(default)]
+    pub defaults_sha256: String,
+    /// The first-boot script, as a build cached before 2026-12-26 still
+    /// holds it in clear (the `defaults` key firmware-manager.py wrote until
+    /// #1453). Read, so those entries parse; never written — and dropped by
+    /// [`read_metadata`] and [`write_metadata`], which turn it into
+    /// [`defaults_sha256`](Self::defaults_sha256). `None` on every entry
+    /// that came through either.
+    #[serde(default, skip_serializing)]
     pub defaults: Option<String>,
     /// Where the embedded SSH key came from, when one was baked in.
     #[serde(default)]
@@ -70,6 +80,36 @@ pub struct CachedMetadata {
     /// When this build was downloaded and cached (UTC).
     #[serde(default)]
     pub downloaded_at: String,
+}
+
+impl CachedMetadata {
+    /// sha256 of the first-boot script this build baked, `""` when none was
+    /// — the digest the flash and the inventory take from a cache entry
+    /// (`defaults_digest` in scripts/conwrt/firmware.py), from an entry in
+    /// either form: `defaults_sha256`, or the script an entry written before
+    /// 2026-12-26 still holds — hashed here, shown nowhere.
+    pub fn defaults_digest(&self) -> String {
+        if !self.defaults_sha256.is_empty() {
+            return self.defaults_sha256.clone();
+        }
+        self.defaults
+            .as_deref()
+            .filter(|script| !script.is_empty())
+            .map(crate::cache::defaults_sha256)
+            .unwrap_or_default()
+    }
+
+    /// This entry as it is stored and returned: the script of an entry
+    /// written before 2026-12-26 turned into its digest and dropped.
+    pub fn digested(mut self) -> Self {
+        if self.defaults.is_some() {
+            if self.defaults_sha256.is_empty() {
+                self.defaults_sha256 = self.defaults_digest();
+            }
+            self.defaults = None;
+        }
+        self
+    }
 }
 
 /// One downloaded image recorded in [`CachedMetadata`].
@@ -125,7 +165,11 @@ pub fn read_metadata(images_root: &Path, profile: &str, cache_key: &str) -> Opti
         if legacy.exists() { legacy } else { return None }
     };
     let text = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
+    let metadata: CachedMetadata = serde_json::from_str(&text).ok()?;
+    // An entry written before 2026-12-26 still holds its first-boot script
+    // in clear: it becomes its digest here, and the text is handed to no
+    // reader. The file itself is not rewritten by a read.
+    Some(metadata.digested())
 }
 
 /// firmware-manager.py `_find_cached_firmware`: metadata present, every
@@ -154,11 +198,13 @@ pub fn find_cached(images_root: &Path, profile: &str, cache_key: &str) -> Option
 /// Writes metadata as pretty JSON with a trailing newline to
 /// `<images_root>/<profile>/<cache_key>/build.metadata.json`, creating the
 /// directory as needed. Parity with the `meta_path.write_text(json.dumps(
-/// metadata, indent=2) + "\n")` in firmware-manager.py.
+/// metadata, indent=2) + "\n")` in firmware-manager.py. The first-boot
+/// script is never written: a value that still carries one (an entry read
+/// before this change, or built by hand) is stored as its digest.
 pub fn write_metadata(images_root: &Path, metadata: &CachedMetadata) -> std::io::Result<PathBuf> {
     let dir = hash_dir(images_root, &metadata.profile, &metadata.cache_key);
     fs::create_dir_all(&dir)?;
-    let mut json = serde_json::to_string_pretty(metadata)
+    let mut json = serde_json::to_string_pretty(&metadata.clone().digested())
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     json.push('\n');
     let path = dir.join(METADATA_FILENAME);
@@ -316,6 +362,7 @@ mod tests {
             profile: profile.into(),
             packages: vec!["curl".into()],
             packages_all: Map::new(),
+            defaults_sha256: String::new(),
             defaults: None,
             ssh_key_source: None,
             images: vec![CachedImage {
@@ -372,6 +419,93 @@ mod tests {
         fs::create_dir_all(&dir).expect("mkdir");
         fs::write(dir.join(METADATA_FILENAME), "{not json").expect("write");
         assert!(read_metadata(root.path(), "p_one", "key1111").is_none());
+    }
+
+    #[test]
+    fn a_stored_entry_holds_the_digest_and_never_the_script() {
+        // What firmware-manager.py writes since #1453: the digest, no script.
+        let script = "(\nuci set system.@system[0].hostname='probe'\n) || exit 1";
+        let digest = crate::cache::defaults_sha256(script);
+        assert_eq!(
+            digest,
+            "a53a2f037c49cc3b694c7bb7dea200259a48e70f587108b4d52ab311f7f190b2"
+        );
+
+        let root = temp_root();
+        let mut metadata = sample_metadata("p_one", "key1111", "t");
+        metadata.defaults_sha256 = digest.clone();
+        let path = write_metadata(root.path(), &metadata).expect("write");
+        let text = fs::read_to_string(&path).expect("text");
+        assert!(
+            text.contains("\"defaults_sha256\": \"a53a2f037c49\""),
+            "{text}"
+        );
+        assert!(!text.contains("hostname='probe'") && !text.contains("\"defaults\""));
+
+        let read = read_metadata(root.path(), "p_one", "key1111").expect("read");
+        assert_eq!(read, metadata);
+        assert_eq!(read.defaults_digest(), digest);
+    }
+
+    #[test]
+    fn no_script_is_an_empty_digest() {
+        let metadata = sample_metadata("p_one", "key1111", "t");
+        assert_eq!(metadata.defaults_digest(), "");
+        let json = serde_json::to_string(&metadata).expect("json");
+        assert!(json.contains("\"defaults_sha256\":\"\""), "{json}");
+        assert!(!json.contains("\"defaults\""), "{json}");
+    }
+
+    #[test]
+    fn an_entry_written_before_holds_its_script_and_reads_as_its_digest() {
+        // What firmware-manager.py wrote until #1453: the whole first-boot
+        // script in clear under `defaults`, no digest.
+        let script = "(\nprintf '%s\\n' \"$(echo 'cGxhY2Vob2xkZXI=' | base64 -d)\" x | passwd root\n) || exit 1";
+        let root = temp_root();
+        let dir = hash_dir(root.path(), "p_one", "key1111");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let mut entry =
+            serde_json::to_value(sample_metadata("p_one", "key1111", "t")).expect("json");
+        entry["defaults"] = Value::String(script.into());
+        let file = dir.join(METADATA_FILENAME);
+        fs::write(&file, serde_json::to_string_pretty(&entry).expect("json")).expect("write");
+
+        let read =
+            read_metadata(root.path(), "p_one", "key1111").expect("an old entry still parses");
+        assert_eq!(read.defaults, None, "the script is handed to no reader");
+        assert_eq!(
+            read.defaults_digest(),
+            crate::cache::defaults_sha256(script)
+        );
+        assert_eq!(read.defaults_digest().len(), 64);
+        assert!(
+            find_cached(root.path(), "p_one", "key1111").is_some(),
+            "still a cached build"
+        );
+        // and a read rewrites nothing
+        assert!(
+            fs::read_to_string(&file)
+                .expect("text")
+                .contains("passwd root")
+        );
+    }
+
+    #[test]
+    fn writing_an_entry_that_still_carries_a_script_stores_its_digest() {
+        let script = "uci set system.@system[0].hostname='probe'\n";
+        let root = temp_root();
+        let mut metadata = sample_metadata("p_one", "key1111", "t");
+        metadata.defaults = Some(script.into());
+
+        let path = write_metadata(root.path(), &metadata).expect("write");
+        let text = fs::read_to_string(&path).expect("text");
+        assert!(!text.contains("hostname='probe'"), "{text}");
+        let read = read_metadata(root.path(), "p_one", "key1111").expect("read");
+        assert_eq!(
+            read.defaults_digest(),
+            crate::cache::defaults_sha256(script)
+        );
+        assert_eq!(read.defaults, None);
     }
 
     #[test]

@@ -39,6 +39,13 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(hex(&hasher.finalize()))
 }
 
+/// SHA-256 of a first-boot defaults script as lowercase hex — the digest
+/// `build.metadata.json` carries in place of the script (`defaults_sha256`
+/// in firmware-manager.py).
+pub fn defaults_sha256(script: &str) -> String {
+    hex(&Sha256::digest(script.as_bytes()))
+}
+
 /// Cache key for a build request — byte-for-byte parity with
 /// `_compute_cache_key` in `scripts/firmware-manager.py`:
 ///
@@ -237,6 +244,24 @@ mod tests {
             "chunked file hashing must equal whole-buffer hashing"
         );
         assert_eq!(digest.len(), 64);
+    }
+
+    #[test]
+    fn defaults_sha256_matches_python_golden() {
+        // Goldens are hashlib.sha256(...).hexdigest() — the parity oracle,
+        // as for the cache key above.
+        assert_eq!(
+            defaults_sha256("echo hello"),
+            "584a331fd6b02dcb1ecbe2eba731f609a2e1e3dac0bb73ae998dfad14c309a77"
+        );
+        assert_eq!(
+            defaults_sha256("(\nuci set system.@system[0].hostname='probe'\n) || exit 1"),
+            "a53a2f037c49cc3b694c7bb7dea200259a48e70f587108b4d52ab311f7f190b2"
+        );
+        assert_eq!(
+            defaults_sha256(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
     }
 
     #[test]

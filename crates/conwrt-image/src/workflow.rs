@@ -47,6 +47,11 @@ pub struct RequestOutcome {
 ///    manifest (deleting the file on mismatch), and classify its type from
 ///    the file name.
 /// 5. Write `build.metadata.json` and return the outcome.
+///
+/// The request goes out as given: a `defaults` script that carries
+/// fleet-wide secret material is refused for a public builder by the CALLER,
+/// before this is reached — [`crate::fleet_gate::check_fleet_secrets`] is
+/// that decision, and `conwrt image` makes it first.
 pub async fn request_and_cache<C: AsuClient>(
     client: &C,
     images_root: &Path,
@@ -126,7 +131,11 @@ pub async fn request_and_cache<C: AsuClient>(
         profile: fallback(&manifest.profile, &request.profile),
         packages: request.packages.clone().unwrap_or_default(),
         packages_all: manifest.packages.clone(),
-        defaults: request.defaults.clone(),
+        // The digest of the first-boot script, never the script: it carries
+        // every secret baked into the image (firmware-manager.py since
+        // #1453).
+        defaults_sha256: defaults_digest(request.defaults.as_deref()),
+        defaults: None,
         ssh_key_source: extras.ssh_key_source.map(str::to_string),
         images,
         linux_kernel: manifest.linux_kernel.clone(),
@@ -187,6 +196,16 @@ fn fallback(value: &str, alternative: &str) -> String {
     } else {
         value.to_string()
     }
+}
+
+/// sha256 of the request's first-boot script, `""` when there is none —
+/// what firmware-manager.py stores under `defaults_sha256` (an empty script
+/// is no script there either).
+fn defaults_digest(defaults: Option<&str>) -> String {
+    defaults
+        .filter(|script| !script.is_empty())
+        .map(crate::cache::defaults_sha256)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -421,6 +440,62 @@ mod tests {
         .expect("cached second run");
         assert!(outcome.already_cached);
         assert!(second.downloads.lock().expect("lock").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_cached_metadata_holds_the_digest_of_the_defaults_script() {
+        // firmware-manager.py since #1453: `defaults_sha256`, never the
+        // script — it carries every secret baked into the image.
+        let script = "uci set system.@system[0].hostname='probe'\n";
+        let mut with_defaults = request();
+        with_defaults.defaults = Some(script.into());
+        let client =
+            FakeAsuClient::with_statuses(submit_ok(), vec![Scripted::Done(done_manifest())]);
+        let root = tempfile::tempdir().expect("tempdir");
+
+        let outcome = request_and_cache(
+            &client,
+            root.path(),
+            &with_defaults,
+            &fast_poll(),
+            &RequestExtras::default(),
+        )
+        .await
+        .expect("cached");
+
+        assert_eq!(outcome.metadata.defaults, None);
+        assert_eq!(
+            outcome.metadata.defaults_digest(),
+            crate::cache::defaults_sha256(script)
+        );
+        let file = crate::metadata::metadata_path(
+            root.path(),
+            "dlink_covr_x1860_a1",
+            &crate::cache::request_cache_key(&with_defaults),
+        );
+        let text = std::fs::read_to_string(file).expect("metadata");
+        assert!(
+            text.contains("\"defaults_sha256\": \"9bb62d9581a9"),
+            "{text}"
+        );
+        assert!(!text.contains("hostname='probe'"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn no_defaults_script_is_an_empty_digest() {
+        let client =
+            FakeAsuClient::with_statuses(submit_ok(), vec![Scripted::Done(done_manifest())]);
+        let root = tempfile::tempdir().expect("tempdir");
+        let outcome = request_and_cache(
+            &client,
+            root.path(),
+            &request(),
+            &fast_poll(),
+            &RequestExtras::default(),
+        )
+        .await
+        .expect("cached");
+        assert_eq!(outcome.metadata.defaults_digest(), "");
     }
 
     #[tokio::test]
