@@ -19,6 +19,7 @@ pub mod clean;
 pub mod client;
 pub mod downloads;
 pub mod error;
+pub mod fleet_gate;
 pub mod http;
 pub mod metadata;
 pub mod select;
@@ -35,6 +36,11 @@ pub use downloads::{
     fetch_image,
 };
 pub use error::ImageError;
+pub use fleet_gate::{
+    ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU, ENV_SELF_HOSTED_ASU, FLEET_SECRET_MARKER, FleetGate,
+    Origin, PUBLIC_ASU_ORIGINS, asu_is_self_hosted, check_fleet_secrets,
+    defaults_carry_fleet_secret, origin_of_url,
+};
 pub use http::ReqwestAsuClient;
 pub use metadata::{
     CachedImage, CachedMetadata, ListEntry, METADATA_FILENAME, find_cached, find_cached_build,

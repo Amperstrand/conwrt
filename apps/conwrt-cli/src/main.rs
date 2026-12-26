@@ -449,7 +449,11 @@ enum Command {
         #[arg(long, default_value = "images")]
         images_root: PathBuf,
         /// ASU base URL (default: the public instance; env
-        /// CONWRT_ASU_BASE overrides; tests point this at a mock).
+        /// CONWRT_ASU_BASE overrides; tests point this at a mock). A
+        /// `--defaults` file that carries fleet-wide secret material is
+        /// refused for a builder whose exact origin is not listed in
+        /// CONWRT_SELF_HOSTED_ASU (CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU=1
+        /// sends it, with a warning).
         #[arg(long, env = "CONWRT_ASU_BASE")]
         asu_base: Option<String>,
         /// Directory containing `*.json` model files.
@@ -3884,6 +3888,30 @@ fn cmd_image(
         }
         text
     });
+    // Fleet-wide secret material never leaves for a public image builder
+    // (`check_fleet_secrets` in firmware-manager.py; conwrt-image
+    // `fleet_gate`). Decided from the defaults text, the base and two
+    // environment variables alone — before the client is built, before
+    // the cache is read, before anything is sent.
+    let base = asu_base.unwrap_or(conwrt_image::DEFAULT_ASU_BASE);
+    let gate = conwrt_image::fleet_gate::check_fleet_secrets(
+        defaults_script.as_deref(),
+        base,
+        std::env::var(conwrt_image::fleet_gate::ENV_SELF_HOSTED_ASU)
+            .ok()
+            .as_deref(),
+        std::env::var(conwrt_image::fleet_gate::ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU)
+            .ok()
+            .as_deref(),
+    );
+    match gate.announcement() {
+        Some(("ERROR", text)) => {
+            eprintln!("ERROR: {text}");
+            return ExitCode::FAILURE;
+        }
+        Some((level, text)) => eprintln!("{level}: {text}"),
+        None => {}
+    }
     let mut request = BuildRequest::openwrt(
         version,
         model.openwrt.target.clone(),
