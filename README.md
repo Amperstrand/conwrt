@@ -608,7 +608,7 @@ The identifier and the purpose are no secret — the service's index is unkeyed 
 | where | what you see |
 |---|---|
 | `conwrt configure --dry-run`, `conwrt profile plan`, any plan print or preview | the reference, as written — never a value |
-| an image request (`--request-image`, `asu-preview`) | nothing: a step that carries a reference is never baked (a first-boot script has no host to ask); it is applied after install |
+| an image request (`--request-image`, `asu-preview`) | nothing: a step that carries a reference is never baked (a first-boot script has no host to ask); it is applied after install — and a step that nothing would apply after install is refused where the plan is built, by its name (no use case configures at first boot only today) |
 | `conwrt configure` (the ssh transport) | each reference is fetched just before the script that carries it is sent, once per distinct reference; the value goes to the unit on stdin, in no command line, and in no log line |
 | `conwrt configure --transport ubus` | the step is not sent; the run fails by name |
 | `conwrt plan`, the Rust apply paths | the planner accepts the shape; no Rust path resolves one — the apply refuses it by name, before anything is sent |
