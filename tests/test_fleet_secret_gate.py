@@ -33,6 +33,7 @@ import base64
 import hashlib
 import importlib
 import json
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,10 +54,14 @@ from flash.context import RecoveryContext, State, Timeline  # noqa: E402
 from profile import build_plan, print_plan, ssh_steps_preview  # noqa: E402
 from profile.plan import (  # noqa: E402
     FLEET_DOMAIN_VERSION,
+    FLEET_SALT_IN_SCRIPT,
+    FLEET_SECRET_MARKER,
     ProfileStep,
     StepKind,
     carries_fleet_secret,
     fleet_secret_steps,
+    has_marker_line,
+    undeclared_fleet_secret,
 )
 from profile.render import (  # noqa: E402
     FLEET_SALT_REDACTED,
@@ -76,6 +81,18 @@ KEY_TEXT = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIUnitTestUnitTestUnitTestUnitTes
 
 IMG_BYTES = b"IMAGEDATA-0123456789"
 IMG_SHA = hashlib.sha256(IMG_BYTES).hexdigest()
+
+# The Rust gate (`conwrt image --defaults <file>`, crates/conwrt-image
+# `fleet_gate`) is this gate's twin for the one ASU path that passes no plan.
+# Its tests and these read ONE table of cases, and a few tests below read its
+# source as text to hold the spellings equal — nothing is compiled.
+CRATES = ROOT / "crates" / "conwrt-image"
+GATE_TABLE = CRATES / "tests" / "fixtures" / "fleet_gate.json"
+FLEET_GATE_RS = CRATES / "src" / "fleet_gate.rs"
+
+
+def _gate_table(section: str) -> list[dict]:
+    return json.loads(GATE_TABLE.read_text())[section]
 
 
 # ---------------------------------------------------------------------------
@@ -306,6 +323,186 @@ class TestCarriesFleetSecret:
         assert FLEET_DOMAIN_VERSION == fleet_secrets.DOMAIN_VERSION
 
 
+class TestTheShapeIsTheSaltClassOverEveryCharacter:
+    """``FLEET_SALT_IN_SCRIPT``'s salt is ``fleet_secrets.SALT_RE``'s — 8 to
+    128 of ``[A-Za-z0-9_-]`` — so a legal salt is never missed and nothing
+    else is taken for one. Held together character by character and at both
+    length ends, not by two samples."""
+
+    @staticmethod
+    def _admits(salt: str) -> tuple[bool, bool]:
+        import fleet_secrets
+
+        by_rule = fleet_secrets.SALT_RE.match(salt) is not None
+        by_shape = carries_fleet_secret(
+            ProfileStep(
+                kind=StepKind.USE_CASE,
+                label="by shape",
+                firstboot_script=f"_pw=$(printf '%s' \"conwrt-fleet-v1:root:{salt}:$_m\" | sha256sum)",
+            )
+        )
+        return by_rule, by_shape
+
+    @pytest.mark.parametrize("code", range(32, 127))
+    def test_every_printable_ascii_character(self, code):
+        rule, shape = self._admits("aaaaaaa" + chr(code))
+        assert rule is shape, repr(chr(code))
+
+    @pytest.mark.parametrize("character", ["é", "­s", "ｓ", "。", " ü", "π"])
+    def test_nothing_outside_ascii(self, character):
+        rule, shape = self._admits("aaaaaaa" + character)
+        assert rule is shape is False
+
+    @pytest.mark.parametrize("length,admitted", [(1, False), (7, False), (8, True), (64, True), (128, True), (129, False)])
+    def test_both_length_ends(self, length, admitted):
+        rule, shape = self._admits("a" * length)
+        assert rule is shape is admitted
+
+    def test_the_classes_are_the_same_characters_in_the_same_order(self):
+        """And as text, so neither spelling moves without the other."""
+        import fleet_secrets
+
+        assert fleet_secrets.SALT_RE.pattern == r"^[A-Za-z0-9_-]{8,128}$"
+        assert r"(?P<salt>[A-Za-z0-9_-]{8,128})(?=:\$_m)" in FLEET_SALT_IN_SCRIPT.pattern
+
+
+# ---------------------------------------------------------------------------
+# A generated script says what it carries
+# ---------------------------------------------------------------------------
+
+
+class TestTheMarker:
+    """``asu_defaults_script`` writes :data:`FLEET_SECRET_MARKER` first when
+    the plan has a fleet-wide step. It is what a reader that has no plan —
+    the Rust ``conwrt image --defaults <file>`` — refuses on."""
+
+    @pytest.mark.parametrize("mode", ["asu_build", "preview"])
+    def test_a_script_with_a_fleet_step_starts_with_it(self, mode):
+        script = build_plan(_fleet_cfg(), mode=mode).asu_defaults_script()
+        assert script.splitlines()[0] == FLEET_SECRET_MARKER
+        assert script.startswith(FLEET_SECRET_MARKER + "\n("), "then the first block, as ever"
+        assert SALT in script and has_marker_line(script)
+
+    def test_nothing_but_that_line_is_added(self):
+        plan = build_plan(_fleet_cfg(), mode="asu_build")
+        blocks = "\n\n".join(
+            f"(\n{step.firstboot_script.strip()}\n) || exit 1"
+            for step in plan.steps
+            if step.include_in_asu and step.firstboot_script
+        )
+        assert plan.asu_defaults_script() == FLEET_SECRET_MARKER + "\n" + blocks
+
+    def test_the_script_of_a_plan_without_a_fleet_step_carries_no_marker(self):
+        """A root password is per image, not per fleet; a step delivered over
+        SSH alone is not in the script at all."""
+        for plan in (
+            build_plan(ConwrtConfig(), mode="asu_build", password=PASSWORD),
+            build_plan(_fleet_cfg(), mode="post_install"),
+        ):
+            script = plan.asu_defaults_script()
+            assert not has_marker_line(script), "written only for a fleet-wide step"
+            assert undeclared_fleet_secret(script) == ""
+
+    def test_it_is_no_secret_and_the_renderers_leave_it_alone(self):
+        assert not names_a_secret(FLEET_SECRET_MARKER)
+        assert without_secrets(FLEET_SECRET_MARKER) == FLEET_SECRET_MARKER
+        assert without_named_secrets(FLEET_SECRET_MARKER) == FLEET_SECRET_MARKER
+        script = FLEET_SECRET_MARKER + "\nuci set network.guest.key='placeholder-psk'\n"
+        assert without_secrets(script) == FLEET_SECRET_MARKER + "\nuci set network.guest.key='<redacted>'\n"
+
+    def test_it_counts_on_a_line_of_its_own_only(self):
+        indented = "uci set x=y\n  # conwrt-fleet-secret: yes  \r\nuci set z=w\r\n"
+        assert has_marker_line(FLEET_SECRET_MARKER) and has_marker_line(indented)
+        for text in ("", "uci set x=y\n", "# conwrt-fleet-secret: no\n", FLEET_SECRET_MARKER + ", really\n",
+                     f'echo "{FLEET_SECRET_MARKER}"\n', f"# see {FLEET_SECRET_MARKER} above\n"):
+            assert not has_marker_line(text), text
+            assert undeclared_fleet_secret(text) == "", text
+
+    def test_undeclared_names_the_line_that_carries_it(self):
+        v1 = f"(\nprintf '%s' \"conwrt-fleet-v1:root:{SALT}:$_m\" | sha256sum\n) || exit 1"
+        assert undeclared_fleet_secret(v1) == "the defaults script (a v1 fleet derivation line no step of the plan declared)"
+        marked = undeclared_fleet_secret(FLEET_SECRET_MARKER + "\nuci set x=y\n")
+        assert marked == f"the defaults script (it carries the marker line {FLEET_SECRET_MARKER}; no step of the plan declared it)"
+        assert undeclared_fleet_secret("") == ""
+
+    def test_the_text_is_checked_for_it_too_not_only_the_plan(self, monkeypatch, tmp_path, capsys):
+        """The POST body is what leaves. A defaults script that says it
+        carries fleet-wide secret material is refused even when no step of
+        the plan was there to name it."""
+        monkeypatch.setattr(fm, "_load_config", lambda: ConwrtConfig())
+        monkeypatch.setattr(
+            fm,
+            "build_plan",
+            lambda *a, **kw: SimpleNamespace(
+                steps=[],
+                asu_defaults_script=lambda: FLEET_SECRET_MARKER + "\nuci set x=y\n",
+                all_packages=lambda: [],
+                all_packages_remove=lambda: [],
+                ssh_key_cleaned="",
+                ssh_key_source="none",
+            ),
+        )
+        posts, _, _ = _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(_args()) == 1
+        assert not posts
+        err = capsys.readouterr().err
+        assert "step(s) carrying it: the defaults script" in err and FLEET_SECRET_MARKER in err
+
+
+def test_the_gate_table_is_the_rust_gates_table_too():
+    """One file two test suites read; no production module does."""
+    assert sorted(_gate_table("origins")[0]) == ["base", "id", "listed", "self_hosted"]
+    assert sorted(_gate_table("scripts")[0]) == ["carries", "id", "text"]
+    rust_tests = (CRATES / "tests" / "fleet_gate.rs").read_text()
+    assert 'include_str!("fixtures/fleet_gate.json")' in rust_tests
+
+
+@pytest.mark.parametrize("case", _gate_table("scripts"), ids=lambda case: case["id"])
+def test_a_defaults_text_says_whether_it_carries_fleet_secret_material(case):
+    """Every script case of the shared table, through the reader of a defaults
+    text. The Rust gate's own tests hold its
+    ``conwrt_image::fleet_gate::defaults_carry_fleet_secret`` to the same rows."""
+    assert (undeclared_fleet_secret(case["text"]) != "") is case["carries"], case["id"]
+
+
+# ---------------------------------------------------------------------------
+# The Rust gate spells the marker and the two variables the same
+# ---------------------------------------------------------------------------
+
+
+def _rust_string_const(path: Path, declaration: str) -> str:
+    """The string a ``pub const <declaration> = "...";`` holds in a Rust
+    source file, read as text (nothing is compiled — the way
+    tests/test_json_get_ucode.py reads the planner's copy of json_get)."""
+    match = re.search(rf'^pub const {re.escape(declaration)}.*? = ("[^"\n]*");$', path.read_text(), re.M)
+    assert match, f"{declaration} not found in {path.relative_to(ROOT)}"
+    return json.loads(match.group(1))
+
+
+@pytest.mark.parametrize(
+    "ours,declaration",
+    [
+        (FLEET_SECRET_MARKER, "FLEET_SECRET_MARKER: &str"),
+        (fm.ENV_SELF_HOSTED_ASU, "ENV_SELF_HOSTED_ASU: &str"),
+        (fm.ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU, "ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU: &str"),
+    ],
+)
+def test_the_rust_gate_spells_the_marker_and_the_two_variables_the_same(ours, declaration):
+    assert _rust_string_const(FLEET_GATE_RS, declaration) == ours
+
+
+def test_the_rust_gate_knows_the_same_public_instances():
+    assert _rust_string_const(CRATES / "src" / "client.rs", "DEFAULT_ASU_BASE: &str") == fm.DEFAULT_ASU_BASE
+    match = re.search(
+        r'^pub const PUBLIC_ASU_ORIGINS: \[&str; 2\] = \[DEFAULT_ASU_BASE, ("[^"\n]*")\];$',
+        FLEET_GATE_RS.read_text(),
+        re.M,
+    )
+    assert match, "PUBLIC_ASU_ORIGINS not found in fleet_gate.rs"
+    assert sorted([fm.DEFAULT_ASU_BASE, json.loads(match.group(1))]) == sorted(fm.PUBLIC_ASU_ORIGINS)
+
+
 # ---------------------------------------------------------------------------
 # The display: no dry run prints the salt
 # ---------------------------------------------------------------------------
@@ -522,6 +719,7 @@ class TestTheGate:
 
         assert rc == 0
         assert len(posts) == 1 and SALT in posts[0][1]["defaults"]
+        assert posts[0][1]["defaults"].startswith(FLEET_SECRET_MARKER + "\n"), "the builder is told what the script carries"
         shown = capsys.readouterr()
         assert "REFUSED" not in shown.err
         assert fm.fleet_secret_warning("use case: fleet_identity", OWN_ASU) not in shown.err
@@ -697,6 +895,7 @@ class TestTheRequestDryRunUnderTheGate:
         # the request (JSON) and the printed defaults script each carry both
         # derivation lines with the marker
         assert shown.out.count(FLEET_SALT_REDACTED) >= 4
+        assert shown.out.count(FLEET_SECRET_MARKER) >= 2, "the script says what it carries"
         assert "cache_key=<withheld" in shown.out, "the cache key is a hash over the salt"
         assert ("WARNING: " in shown.err) is not own
 

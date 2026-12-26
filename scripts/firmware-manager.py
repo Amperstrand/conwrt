@@ -29,7 +29,7 @@ from model_loader import resolve_model_any as _resolve_registry_model
 from config import load_config as _load_config
 from flash.context import sha256_file
 from profile.builder import build_plan
-from profile.plan import FLEET_SALT_IN_SCRIPT, fleet_secret_steps
+from profile.plan import fleet_secret_steps, undeclared_fleet_secret
 from profile.render import names_a_secret, print_plan, without_secrets
 from profile.target import bundle_releases, newest_release, track_parts
 
@@ -359,7 +359,8 @@ def check_fleet_secrets(
 
     Asked of a request whose ``defaults`` would carry fleet-wide secret
     material: a step of *plan* that ``profile.plan.fleet_secret_steps`` names,
-    or a v1 fleet derivation line in the finished *defaults_script* (the text
+    or — in the finished *defaults_script* itself — the marker line the plan
+    layer writes first or a v1 fleet derivation line (the text
     is checked too, so nothing reaches the builder on the strength of a plan
     that did not declare it). Nothing of the kind, or a builder that is
     self-hosted (:func:`asu_is_self_hosted`): not asked. Otherwise refused —
@@ -370,14 +371,12 @@ def check_fleet_secrets(
     error propagates and nothing is sent.
     """
     steps = fleet_secret_steps(plan)
-    by_shape = FLEET_SALT_IN_SCRIPT.search(defaults_script or "") is not None
-    if not steps and not by_shape:
+    undeclared = undeclared_fleet_secret(defaults_script or "")
+    if not steps and not undeclared:
         return "", ""
     if asu_is_self_hosted(base, env):
         return "", ""
-    labels = ", ".join(dict.fromkeys(step.label for step in steps)) or (
-        "the defaults script (a v1 fleet derivation line no step of the plan declared)"
-    )
+    labels = ", ".join(dict.fromkeys(step.label for step in steps)) or undeclared
     environ = os.environ if env is None else env
     if str(environ.get(ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU, "")).strip() == "1":
         return "", fleet_secret_warning(labels, base)

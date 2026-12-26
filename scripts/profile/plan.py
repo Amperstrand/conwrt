@@ -38,12 +38,22 @@ ProfileMode = Literal["asu_build", "post_install", "preview"]
 FLEET_DOMAIN_VERSION = "conwrt-fleet-v1"
 
 # `<version>:root:<salt>:$_m` and `<version>:wifi:<network>:<salt>:$_m`. The
-# salt is what `fleet_secrets.SALT_RE` admits: 8-128 of [A-Za-z0-9_-] (a test
-# keeps the two aligned), written where the unit's MAC is still `$_m`.
+# salt is what `fleet_secrets.SALT_RE` admits: 8-128 of [A-Za-z0-9_-], written
+# where the unit's MAC is still `$_m`. A test holds the salt class of this
+# pattern equal to SALT_RE's over every ASCII character, at both length ends.
 FLEET_SALT_IN_SCRIPT = re.compile(
     rf"(?P<head>{re.escape(FLEET_DOMAIN_VERSION)}:(?:root|wifi:[a-z0-9-]{{1,16}}):)"
     r"(?P<salt>[A-Za-z0-9_-]{8,128})(?=:\$_m)"
 )
+
+# The first line of a generated defaults script that carries fleet-wide
+# secret material (`ProfilePlan.asu_defaults_script`). It is what tells a
+# reader that has no plan — `conwrt image --defaults <file>` in Rust, whose
+# `conwrt_image::fleet_gate::FLEET_SECRET_MARKER` a test holds equal to this
+# without compiling — that the file is refused for a public image builder.
+# A comment to the shell that runs the script; the reader takes it on any
+# line of its own, since a file may be concatenated.
+FLEET_SECRET_MARKER = "# conwrt-fleet-secret: yes"
 
 
 class StepKind(Enum):
@@ -109,6 +119,34 @@ def carries_fleet_secret(step: ProfileStep) -> bool:
     return declared or FLEET_SALT_IN_SCRIPT.search(script) is not None
 
 
+def has_marker_line(script: str) -> bool:
+    """Whether *script* carries :data:`FLEET_SECRET_MARKER` on a line of its
+    own — the line ``asu_defaults_script`` writes first into a script that
+    has a fleet-wide step, wherever it is found."""
+    return any(line.strip() == FLEET_SECRET_MARKER for line in script.splitlines())
+
+
+def undeclared_fleet_secret(script: str) -> str:
+    """What says a finished *defaults* text carries fleet-wide secret material
+    when no step of a plan declared it: the label the refusal names it by,
+    ``""`` when nothing does.
+
+    Read from the text itself, so nothing reaches a builder on the strength
+    of a plan that did not declare it: the marker line, or a v1 derivation
+    line with the salt in place (a net for a salt no plan declared). The Rust
+    gate reads the same two things of a ``--defaults`` file
+    (``conwrt_image::fleet_gate::defaults_carry_fleet_secret``);
+    ``crates/conwrt-image/tests/fixtures/fleet_gate.json`` holds the cases
+    both are held to.
+    """
+    script = script or ""
+    if FLEET_SALT_IN_SCRIPT.search(script) is not None:
+        return "the defaults script (a v1 fleet derivation line no step of the plan declared)"
+    if has_marker_line(script):
+        return f"the defaults script (it carries the marker line {FLEET_SECRET_MARKER}; no step of the plan declared it)"
+    return ""
+
+
 @dataclass
 class ProfilePlan:
     mode: ProfileMode
@@ -148,7 +186,13 @@ class ProfilePlan:
             # keeps the file for retry instead of consuming a half-applied
             # boot (e.g. key write failed but a later block succeeded).
             blocks.append(f"(\n{step.firstboot_script.strip()}\n) || exit 1")
-        return "\n\n".join(blocks).strip()
+        script = "\n\n".join(blocks).strip()
+        if fleet_secret_steps(self):
+            # It says what it carries, where every reader finds it: a file
+            # saved from this text is refused for a public image builder by
+            # the Rust CLI too (`conwrt image --defaults`), which has no plan.
+            script = f"{FLEET_SECRET_MARKER}\n{script}"
+        return script
 
 
 def fleet_secret_steps(plan: ProfilePlan) -> list[ProfileStep]:
