@@ -126,9 +126,7 @@ fn split_url(url: &str) -> Option<Split> {
     if scheme != "http" && scheme != "https" {
         return None;
     }
-    let authority_end = after
-        .find(|c: char| matches!(c, '/' | '?' | '#'))
-        .unwrap_or(after.len());
+    let authority_end = after.find(['/', '?', '#']).unwrap_or(after.len());
     let authority = &after[..authority_end];
     let rest = &after[authority_end..];
     if authority.contains('@') {
@@ -252,7 +250,7 @@ fn listed_origin(entry: &str) -> Option<Origin> {
 
 /// The entries of a `CONWRT_SELF_HOSTED_ASU` value: one or several,
 /// comma- or whitespace-separated.
-fn listed<'a>(self_hosted_asu: Option<&'a str>) -> Vec<&'a str> {
+fn listed(self_hosted_asu: Option<&str>) -> Vec<&str> {
     self_hosted_asu
         .unwrap_or("")
         .split(|c: char| c == ',' || c.is_whitespace())
@@ -409,10 +407,7 @@ fn shown_base(base: &str) -> String {
     let Some(split) = split_url(base) else {
         return String::from("<not a plain http(s) URL>");
     };
-    let path_end = split
-        .rest
-        .find(|c: char| matches!(c, '?' | '#'))
-        .unwrap_or(split.rest.len());
+    let path_end = split.rest.find(['?', '#']).unwrap_or(split.rest.len());
     let path = split.rest[..path_end].to_string();
     match origin_from(split) {
         Some(origin) => format!("{origin}{path}"),
