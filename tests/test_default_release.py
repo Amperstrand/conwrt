@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from unittest.mock import patch
 
@@ -208,6 +209,19 @@ def test_source_image_refuses_the_recorded_pins_and_sources_the_rest() -> None:
         else:
             with patch.dict(os.environ, _NO_ENV_OVERRIDE):
                 require_supported_release(release, warn=lambda text: None)
+
+
+def test_every_release_url_a_model_names_is_supported() -> None:
+    """An image URL inside a model — the NOR recovery firmware today — is an
+    image a tool downloads and writes, so it is judged like a pin: at or
+    above the minimum. (The tool gates it too; this keeps the corpus from
+    carrying an old one in the first place.)"""
+    strays = []
+    for path in sorted(MODELS.glob("*.json")):
+        for release in re.findall(r"/releases/([^/]+)/", path.read_text()):
+            if release_standing(release) != "supported":
+                strays.append(f"{path.name}: /releases/{release}/")
+    assert not strays, "\n".join(strays)
 
 
 def test_model_census_is_loaded_from_every_file() -> None:
