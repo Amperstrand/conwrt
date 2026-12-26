@@ -11,7 +11,8 @@ a wire or a device (every network seam of firmware-manager is stubbed at
 module level):
 
 * the predicate — ``profile.plan.carries_fleet_secret`` names exactly the
-  steps whose ASU first-boot script carries such a value;
+  steps whose ASU first-boot script carries such a value, and a generated
+  script says so itself: ``FLEET_SECRET_MARKER`` is its first line;
 * the display — every renderer that shows a plan (``configure --dry-run``
   included) replaces the salt with a marker, and a script that carries it
   counts as a secret where a cache key would be shown;
@@ -20,9 +21,17 @@ module level):
   own in ``CONWRT_SELF_HOSTED_ASU``, and warns under
   ``CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU=1``; the flash path and the
   offline preview inherit both;
+* "self-hosted" is an exact origin whose host a socket dials as written: a
+  look-alike of a public instance, listed as itself, is no origin at all;
 * the cache — a build's ``build.metadata.json`` holds the sha256 of its
   first-boot script where it used to hold the script, and what the flash
   and the inventory take from that file is unchanged.
+
+The Rust gate (``conwrt image --defaults <file>``, crates/conwrt-image
+``fleet_gate``) is this one's twin; ``crates/conwrt-image/tests/
+fixtures/fleet_gate.json`` is one table of cases both are held to, and a few
+tests read its source as text to hold the spellings equal — nothing is
+compiled here.
 
 Placeholders only, never a real salt, password or key.
 """
@@ -554,6 +563,27 @@ class TestTheDisplayNeverShowsTheSalt:
 # ---------------------------------------------------------------------------
 
 
+def _table_params(*ids: str) -> list:
+    """Rows of the shared origin table as parametrize entries — every row,
+    or the named ones."""
+    return [
+        pytest.param(case["base"], case["listed"], case["self_hosted"], id=case["id"])
+        for case in _gate_table("origins")
+        if not ids or case["id"] in ids
+    ]
+
+
+# The spellings the #1453 independent review ran past the gate: a public
+# instance written as a look-alike of itself and listed as itself.
+_LOOKALIKES = (
+    "public-soft-hyphen",
+    "public-ideographic-dot",
+    "public-fullwidth-letter",
+    "public-percent-encoded-dot",
+    "public-percent-encoded-trailing-dot",
+)
+
+
 @pytest.mark.parametrize(
     "base,listed,self_hosted",
     [
@@ -593,10 +623,102 @@ class TestTheDisplayNeverShowsTheSalt:
         ("asu.example.org", "asu.example.org", False),
         ("https://operator:placeholder@asu.example.org", OWN_ASU, False),
         ("https://./", "https://./", False),
+        # A host is compared only when a socket dials it as written. The
+        # review's look-alikes of the public instance, listed as themselves —
+        # a soft hyphen is IDNA-encoded to the public host by the client, an
+        # ideographic dot and a full-width letter read as it, `%2e` is a dot
+        # to a decoder — are no origin at all; so is one's own builder
+        # spelled that way, and a look-alike listing lists nothing. These and
+        # the rest of the shared table (which the Rust gate is held to too):
+        *_table_params(),
     ],
 )
 def test_self_hosted_is_an_exact_origin_match(base, listed, self_hosted):
     assert fm.asu_is_self_hosted(base, {fm.ENV_SELF_HOSTED_ASU: listed}) is self_hosted
+
+
+def test_the_review_spellings_are_in_the_list():
+    """Every spelling the #1453 review ran past the gate is a named case of
+    the shared table, so it is run against both gates."""
+    ids = {case["id"] for case in _gate_table("origins")}
+    assert set(_LOOKALIKES) <= ids
+
+
+class TestALookalikeHostIsNoOrigin:
+    """The message says which host was written and why it counts for
+    nothing — a soft hyphen is invisible, so it is shown as an escape."""
+
+    @pytest.mark.parametrize(
+        "base,fault",
+        [
+            ("https://sysupgrade.openwrt\u00ad.org", "not plain ASCII"),
+            ("https://sysupgrade\u3002openwrt.org", "not plain ASCII"),
+            ("https://\uff53ysupgrade.openwrt.org", "not plain ASCII"),
+            ("https://sysupgrade%2eopenwrt.org", "percent-encoded"),
+            ("https://sysupgrade.openwrt.org%2e", "percent-encoded"),
+            ("https://sysupgrade.openwrt.org\\.evil.example", "built of characters no host name has"),
+            ("https://sysupgrade.openwrt.org .evil.example", "built of characters no host name has"),
+            ("http://[fe80::1%25eth0]:8000", "percent-encoded"),
+        ],
+    )
+    def test_the_fault_of_a_host(self, base, fault):
+        assert fm._origin_of_url(base) is None
+        assert fm._host_fault_of(base) == (fault, fm._host_of(fm._split_url(base)[0]))
+
+    def test_the_refusal_for_a_lookalike_public_host(self, monkeypatch, tmp_path, capsys):
+        base = "https://sysupgrade.openwrt\u00ad.org"
+        monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
+        monkeypatch.setattr(fm, "ASU_BASE", base)
+        monkeypatch.setenv(fm.ENV_SELF_HOSTED_ASU, base)
+        posts, gets, _ = _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(_args()) == 1
+
+        assert not posts and not gets
+        err = capsys.readouterr().err
+        assert "public image builder (<not a plain http(s) URL>)." in err
+        assert (
+            "  CONWRT_ASU_BASE's host is not a valid origin: it is not plain ASCII "
+            "(sysupgrade.openwrt\\xad.org). A host is a name in plain ASCII"
+        ) in err
+        assert err.rstrip().endswith("a look-alike of a public instance is never self-hosted.")
+        assert "https://<your-asu-host>" in err, "way (a) is still an own ASU to name"
+        assert fm.ENV_SELF_HOSTED_ASU + "=https://sysupgrade" not in err, "never: list this one"
+        assert SALT not in err
+
+    def test_a_lookalike_listing_is_named_and_counts_for_nothing(self):
+        listed = "https://other.example.org, https://asu%2eexample.org, https://asu\u00ad.example.org"
+        monkey = {fm.ENV_SELF_HOSTED_ASU: listed}
+        assert not fm.asu_is_self_hosted(OWN_ASU, monkey)
+        assert fm._host_notes(OWN_ASU, monkey) == [
+            "CONWRT_SELF_HOSTED_ASU lists a host that is not a valid origin: it is percent-encoded "
+            "(asu%2eexample.org). The entry lists nothing.",
+            "CONWRT_SELF_HOSTED_ASU lists a host that is not a valid origin: it is not plain ASCII "
+            "(asu\\xad.example.org). The entry lists nothing.",
+        ]
+        text = fm.fleet_secret_refusal("use case: fleet_identity", OWN_ASU, fm._host_notes(OWN_ASU, monkey))
+        assert fm.ENV_SELF_HOSTED_ASU + "=" + OWN_ASU in text, "the valid listing is still what to set"
+        assert text.count("lists a host that is not a valid origin") == 2
+
+    def test_valid_hosts_draw_no_note_and_userinfo_is_never_repeated(self):
+        assert fm._host_notes(OWN_ASU, {fm.ENV_SELF_HOSTED_ASU: OWN_ASU + ", http://[::1]:8000"}) == []
+        secret = "https://operator:placeholder-password@asu\u00ad.example.org"
+        assert fm._host_notes(secret, {fm.ENV_SELF_HOSTED_ASU: secret}) == []
+        assert fm._host_fault_of("https://./") is None, "no host is no look-alike"
+
+    def test_the_warning_under_the_override_carries_the_notes_too(self):
+        notes = fm._host_notes("https://sysupgrade.openwrt\u00ad.org", {})
+        text = fm.fleet_secret_warning("use case: fleet_identity", "https://sysupgrade.openwrt\u00ad.org", notes)
+        assert text.rstrip().endswith("a look-alike of a public instance is never self-hosted.")
+        assert fm.fleet_secret_warning("use case: fleet_identity", fm.DEFAULT_ASU_BASE).count("\n") == 2, "no note, the three lines as ever"
+
+    def test_the_rust_gate_holds_the_same_rule(self):
+        """Its tests read the same table; its code reads the host the same
+        way. The rule's words are there, so a change on one side is seen on
+        the other."""
+        rust = FLEET_GATE_RS.read_text()
+        for phrase in ("is_ascii()", "contains('%')", "is_ascii_alphanumeric()"):
+            assert phrase in rust, phrase
 
 
 def test_self_hosted_reads_the_environment_by_default(monkeypatch):

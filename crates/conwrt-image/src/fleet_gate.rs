@@ -445,15 +445,21 @@ fn host_fault_of(url: &str) -> Option<(String, HostFault)> {
 /// is not looked at).
 fn host_notes(base: &str, self_hosted_asu: Option<&str>) -> Vec<String> {
     let mut notes = Vec::new();
-    if let Some((host, fault)) = host_fault_of(base) {
+    let said_of_base = host_fault_of(base);
+    if let Some((host, fault)) = &said_of_base {
         notes.push(format!(
             "CONWRT_ASU_BASE's host is not a valid origin: it is {} ({}). {HOST_RULE}",
             fault.text(),
-            escaped(&host)
+            escaped(host)
         ));
     }
     for entry in listed(self_hosted_asu) {
-        if let Some((host, fault)) = host_fault_of(entry) {
+        // the base's own host, listed as itself, is already said
+        let said = host_fault_of(entry);
+        if let Some((host, fault)) = said {
+            if said_of_base.as_ref() == Some(&(host.clone(), fault)) {
+                continue;
+            }
             notes.push(format!(
                 "{ENV_SELF_HOSTED_ASU} lists a host that is not a valid origin: it is {} ({}). \
                  The entry lists nothing.",

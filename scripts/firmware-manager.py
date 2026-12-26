@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from model_loader import load_model
 from model_loader import resolve_model_any as _resolve_registry_model
@@ -62,7 +62,16 @@ LATEST_VERSIONS_URL = f"{ASU_BASE}/json/v1/latest.json"
 #
 # "Your own ASU" is a statement, not a guess: the operator lists its origin
 # in CONWRT_SELF_HOSTED_ASU. The public instances are never anyone's own,
-# listed or not.
+# listed or not; and an origin is compared only when its host is one a
+# socket dials as written (`_host_fault`) — a look-alike spelling of a
+# public instance is no origin at all.
+#
+# The Rust gate (`conwrt image --defaults <file>`: crates/conwrt-image,
+# `fleet_gate`) is this one's twin for the one ASU path that passes no plan.
+# It reads the marker line the plan layer writes first into a generated
+# script (`profile.plan.FLEET_SECRET_MARKER`), holds the same host rule, and
+# `crates/conwrt-image/tests/fixtures/fleet_gate.json` holds both gates to
+# the same cases.
 
 ENV_SELF_HOSTED_ASU = "CONWRT_SELF_HOSTED_ASU"
 ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU = "CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU"
@@ -226,17 +235,108 @@ def _origin_of_url(url: str) -> Optional[tuple[str, str, int]]:
     port made explicit. ``https://HOST`` and ``https://host:443`` are one
     origin; ``http://HOST`` is another; so are ``HOST`` and ``HOST.`` (the
     DNS root's dot names the same host). None when *url* is no plain http(s)
-    URL."""
+    URL — or when its host is not one a socket dials as written
+    (:func:`_host_fault`)."""
     split = _split_url(url)
     if split is None:
         return None
     parts, port = split
-    host = parts.hostname.lower()
-    host = host[:-1] if host.endswith(".") else host
-    if not host:
+    host = _host_of(parts)
+    if not host or _host_fault(host, bracketed="[" in parts.netloc) is not None:
         return None
     scheme = parts.scheme.lower()
     return scheme, host, port if port is not None else _DEFAULT_PORT[scheme]
+
+
+# A host as the socket layer dials it. A name: ASCII letters, digits, '.',
+# '_' and '-' (an internationalised name is written in punycode). An IPv6
+# literal, in brackets: hex digits, ':' and '.'. Nothing else is compared —
+# see `_host_fault` for why.
+_NAME_HOST_RE = re.compile(r"[a-z0-9._-]+")
+_IPV6_LITERAL_RE = re.compile(r"[0-9a-f:.]+")
+
+# Said once, after the reason a host is no host of a valid origin.
+_HOST_RULE = (
+    "A host is a name in plain ASCII — letters, digits, dots, underscores and hyphens, "
+    "an internationalised name in punycode (xn--…) — or an IPv6 literal in brackets; "
+    "a look-alike of a public instance is never self-hosted."
+)
+
+
+def _host_of(parts: urllib.parse.SplitResult) -> str:
+    """The host of parsed *parts* as an origin compares it: lower-cased, the
+    DNS root's dot dropped."""
+    host = (parts.hostname or "").lower()
+    return host[:-1] if host.endswith(".") else host
+
+
+def _host_fault(host: str, *, bracketed: bool) -> Optional[str]:
+    """Why *host* is no host of a valid origin, ``None`` when it is one — or
+    when there is none at all, which is "no plain URL", not a look-alike.
+
+    The host used to be compared as ``urlsplit`` returns it, and that let a
+    look-alike of a public instance count as self-hosted when an operator
+    listed exactly that string (#1453 review): the socket layer IDNA-encodes
+    ``sysupgrade.openwrt\\u00ad.org`` — a soft hyphen — into the public host,
+    so the request really went there; ``\\u3002`` and a full-width letter
+    read as the public host to a person; ``%2e`` is a dot to a decoder. A
+    backslash is a slash to a URL parser, and a space or a control character
+    is nothing a host name has. So only a host that means one thing to
+    every reader is an origin anyone can list. The Rust gate
+    (``conwrt_image::fleet_gate``) holds the same rule;
+    ``crates/conwrt-image/tests/fixtures/fleet_gate.json`` holds both to it.
+    """
+    if not host:
+        return None
+    if not host.isascii():
+        return "not plain ASCII"
+    if "%" in host:
+        return "percent-encoded"
+    if not (_IPV6_LITERAL_RE if bracketed else _NAME_HOST_RE).fullmatch(host):
+        return "built of characters no host name has"
+    return None
+
+
+def _host_fault_of(url: str) -> Optional[tuple[str, str]]:
+    """The host of *url* and the reason it is no host of a valid origin;
+    ``None`` when it is one, or when *url* is no plain http(s) URL at all
+    (userinfo included: such a URL is not looked at, and never repeated)."""
+    split = _split_url(url)
+    if split is None:
+        return None
+    parts, _port = split
+    fault = _host_fault(_host_of(parts), bracketed="[" in parts.netloc)
+    return None if fault is None else (fault, _host_of(parts))
+
+
+def _shown_host(host: str) -> str:
+    """A host for a message: every character that is not plain printable
+    ASCII written as an escape, so a look-alike shows what it is made of."""
+    return host.encode("unicode_escape").decode("ascii")
+
+
+def _host_notes(base: str, env: Optional[Mapping[str, str]]) -> list[str]:
+    """Lines for the gate's messages when the host of the base or of a listed
+    entry is no host of a valid origin: what was written, and that it counts
+    for nothing."""
+    notes: list[str] = []
+    problem = _host_fault_of(base)
+    if problem is not None:
+        fault, host = problem
+        notes.append(
+            f"CONWRT_ASU_BASE's host is not a valid origin: it is {fault} "
+            f"({_shown_host(host)}). {_HOST_RULE}"
+        )
+    for entry in _listed_entries(env):
+        # the base's own host, listed as itself, is already said
+        said = _host_fault_of(entry)
+        if said is not None and said != problem:
+            fault, host = said
+            notes.append(
+                f"{ENV_SELF_HOSTED_ASU} lists a host that is not a valid origin: it is {fault} "
+                f"({_shown_host(host)}). The entry lists nothing."
+            )
+    return notes
 
 
 def _origin_text(origin: tuple[str, str, int]) -> str:
@@ -272,6 +372,13 @@ def _is_public(origin: Optional[tuple[str, str, int]]) -> bool:
     return origin is None or origin in _PUBLIC_ORIGINS or origin[1] in _PUBLIC_HOSTS
 
 
+def _listed_entries(env: Optional[Mapping[str, str]]) -> list[str]:
+    """The entries of ``CONWRT_SELF_HOSTED_ASU`` in *env* (the process
+    environment by default): comma- or whitespace-separated."""
+    environ = os.environ if env is None else env
+    return [entry for entry in re.split(r"[,\s]+", str(environ.get(ENV_SELF_HOSTED_ASU, "")).strip()) if entry]
+
+
 def asu_is_self_hosted(base: str, env: Optional[Mapping[str, str]] = None) -> bool:
     """Whether *base* (``ASU_BASE``) names an ASU the operator declared their
     own: its origin is listed in ``CONWRT_SELF_HOSTED_ASU`` in *env* (the
@@ -281,15 +388,13 @@ def asu_is_self_hosted(base: str, env: Optional[Mapping[str, str]] = None) -> bo
     The match is on the exact origin, scheme, host and port; the base itself
     may carry a path. The public instances are never self-hosted, listed or
     not — on any scheme or port (:func:`_is_public`). A base or an entry that
-    is not a plain http(s) origin counts for nothing: nothing is guessed from
-    a host name alone.
+    is not a valid origin counts for nothing: nothing is guessed from a
+    host name alone.
     """
     origin = _origin_of_url(base)
     if _is_public(origin):
         return False
-    environ = os.environ if env is None else env
-    listed = re.split(r"[,\s]+", str(environ.get(ENV_SELF_HOSTED_ASU, "")).strip())
-    return any(_listed_origin(entry) == origin for entry in listed if entry)
+    return any(_listed_origin(entry) == origin for entry in _listed_entries(env))
 
 
 def _shown_base(base: str) -> str:
@@ -301,9 +406,12 @@ def _shown_base(base: str) -> str:
     return _origin_text(origin) + split[0].path
 
 
-def fleet_secret_refusal(labels: str, base: str) -> str:
+def fleet_secret_refusal(
+    labels: str, base: str, notes: Sequence[str] = ()
+) -> str:
     """The refusal as the operator reads it: what carries the secret, why it
-    stops here, and the ways out. No value of any secret is in it."""
+    stops here, and the ways out. No value of any secret is in it. *notes*
+    (:func:`_host_notes`) are said after the ways out."""
     origin = _origin_of_url(base)
     if origin is None or _is_public(origin):
         own = "https://<your-asu-host>"
@@ -332,11 +440,14 @@ def fleet_secret_refusal(labels: str, base: str) -> str:
             "        that one unit.",
             f"  To accept the exposure knowingly: {ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU}=1 "
             "(the request is sent, with a warning).",
+            *(f"  {note}" for note in notes),
         ]
     )
 
 
-def fleet_secret_warning(labels: str, base: str) -> str:
+def fleet_secret_warning(
+    labels: str, base: str, notes: Sequence[str] = ()
+) -> str:
     """The warning under ``CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU=1``."""
     return "\n".join(
         [
@@ -344,6 +455,7 @@ def fleet_secret_warning(labels: str, base: str) -> str:
             f"  step(s) carrying it: {labels}",
             f"  {ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU} is set, so it is sent on your word: "
             "one leak yields every unit's credentials.",
+            *(f"  {note}" for note in notes),
         ]
     )
 
@@ -360,12 +472,12 @@ def check_fleet_secrets(
     Asked of a request whose ``defaults`` would carry fleet-wide secret
     material: a step of *plan* that ``profile.plan.fleet_secret_steps`` names,
     or — in the finished *defaults_script* itself — the marker line the plan
-    layer writes first or a v1 fleet derivation line (the text
-    is checked too, so nothing reaches the builder on the strength of a plan
-    that did not declare it). Nothing of the kind, or a builder that is
-    self-hosted (:func:`asu_is_self_hosted`): not asked. Otherwise refused —
-    unless ``CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU`` is exactly ``1`` in
-    *env*, which sends it with a warning.
+    layer writes first or a v1 fleet derivation line (the text is checked
+    too, so nothing reaches the builder on the strength of a plan that did
+    not declare it). Nothing of the kind, or a builder that is self-hosted
+    (:func:`asu_is_self_hosted`): not asked. Otherwise refused — unless
+    ``CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU`` is exactly ``1`` in *env*,
+    which sends it with a warning.
 
     A plan without ``steps`` is not a plan this can vouch for: the attribute
     error propagates and nothing is sent.
@@ -378,9 +490,10 @@ def check_fleet_secrets(
         return "", ""
     labels = ", ".join(dict.fromkeys(step.label for step in steps)) or undeclared
     environ = os.environ if env is None else env
+    notes = _host_notes(base, env)
     if str(environ.get(ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU, "")).strip() == "1":
-        return "", fleet_secret_warning(labels, base)
-    return fleet_secret_refusal(labels, base), ""
+        return "", fleet_secret_warning(labels, base, notes)
+    return fleet_secret_refusal(labels, base, notes), ""
 
 
 def loud_line(level: str, text: str) -> str:
