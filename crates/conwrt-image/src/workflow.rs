@@ -474,8 +474,9 @@ mod tests {
             &crate::cache::request_cache_key(&with_defaults),
         );
         let text = std::fs::read_to_string(file).expect("metadata");
+        // hashlib.sha256(script.encode()).hexdigest()
         assert!(
-            text.contains("\"defaults_sha256\": \"9bb62d9581a9"),
+            text.contains("\"defaults_sha256\": \"9bb62d9581a9bbd1bff80d52acd57ee066d0bf58017e850075924fa88308a86e\""),
             "{text}"
         );
         assert!(!text.contains("hostname='probe'"), "{text}");

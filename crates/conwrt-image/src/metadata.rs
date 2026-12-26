@@ -437,7 +437,7 @@ mod tests {
         let path = write_metadata(root.path(), &metadata).expect("write");
         let text = fs::read_to_string(&path).expect("text");
         assert!(
-            text.contains("\"defaults_sha256\": \"a53a2f037c49\""),
+            text.contains(&format!("\"defaults_sha256\": \"{digest}\"")),
             "{text}"
         );
         assert!(!text.contains("hostname='probe'") && !text.contains("\"defaults\""));

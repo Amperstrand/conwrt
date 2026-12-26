@@ -260,6 +260,12 @@
       "self_hosted": false
     },
     {
+      "id": "own-port-with-a-plus-sign",
+      "base": "https://asu.example.org:+80/",
+      "listed": "https://asu.example.org",
+      "self_hosted": false
+    },
+    {
       "id": "own-port-out-of-range",
       "base": "https://asu.example.org:99999",
       "listed": "https://asu.example.org:99999",

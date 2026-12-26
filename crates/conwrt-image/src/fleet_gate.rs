@@ -152,11 +152,14 @@ fn split_url(url: &str) -> Option<Split> {
     if host.ends_with('.') {
         host.pop();
     }
-    // Digits only, 0-65535: what `SplitResult.port` admits.
+    // Digits only, 0-65535: what `SplitResult.port` admits. (`u16::from_str`
+    // would take a leading `+`; urlsplit refuses it, and so does this.)
     let port = if port.is_empty() {
         None
-    } else {
+    } else if port.bytes().all(|byte| byte.is_ascii_digit()) {
         Some(port.parse::<u16>().ok()?)
+    } else {
+        return None;
     };
     Some(Split {
         scheme,
