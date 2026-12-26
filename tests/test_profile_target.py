@@ -631,17 +631,30 @@ def test_where_the_listing_names_two_a_record_that_is_neither_is_not_used(tmp_pa
     assert live.firmware_image(model, version="25.12.7") == (RPI_DIR + RPI, True)
 
 
-def test_a_caller_that_renders_no_firmware_asks_for_none(monkeypatch):
+def test_a_caller_that_renders_no_firmware_reads_no_listing(monkeypatch, capsys):
     """The image is a read of the network, and offline it is a wait; the LAN
-    move (conwrt lan-migrate) needs the gateway and the subnet alone."""
+    move (conwrt lan-migrate) needs the gateway and the subnet alone — and no
+    image listing is read for it. The release is judged as for any caller
+    (#1448, review round 6: "nothing is asked" was said of a call that read
+    the release index): a track is still resolved, from the index when it can
+    be read and otherwise from the bundle's record, with a note on stderr."""
     asked = _live_module(images="live")
     monkeypatch.setattr(asked, "firmware_image", lambda *a, **kw: pytest.fail("asked for an image"))
+    monkeypatch.setattr(asked, "release_images", lambda *a, **kw: pytest.fail("read an image listing"))
     model = load_model("raspberrypi-4b")
     profile = asked.derive_target_profile(model, version="25.12.7", firmware=False)
     assert (profile["firmware_url"], profile["firmware_checked"]) == ("", False)
     the_rest = _live_module().derive_target_profile(model, version="25.12.7")
     assert {k: v for k, v in profile.items() if not k.startswith("firmware")} == {
         k: v for k, v in the_rest.items() if not k.startswith("firmware")}
+    # …a track is still resolved: the release index is asked once — unreadable
+    # here, so the bundle's record answers and says so
+    asked_the_index = []
+    monkeypatch.setattr(asked, "openwrt_releases", lambda: asked_the_index.append("releases") or [])
+    tracked = asked.derive_target_profile(model, version="25", firmware=False)
+    assert tracked["version"] == target.newest_release(target.bundle_releases(), "25")
+    assert asked_the_index == ["releases"]
+    assert "could not be read" in capsys.readouterr().err
 
 
 def test_a_recorded_file_that_is_not_the_model_s_target_s_is_not_used(tmp_path, monkeypatch):
@@ -692,7 +705,10 @@ _NONE_LINE = "none — downloads.openwrt.org publishes no 25.12.7 sysupgrade ima
     f"# firmware: {_A_FILE}\n# firmware: {_NONE_LINE}\n",
     f"# firmware: {_A_FILE}\n# firmware: {_A_FILE.replace('.bin', '.itb')}\n",
     f"# firmware: {_A_FILE}\r\n",
-], ids=["a file and none", "none and a file", "two files", "a file with a carriage return on it"])
+    f"# firmware: {_A_FILE}\n# firmware: {_NONE_LINE}\r\n",
+    f"# firmware: {_NONE_LINE}\r\n",
+], ids=["a file and none", "none and a file", "two files", "a file with a carriage return on it",
+        "a file, and none with a carriage return on it", "none with a carriage return on it"])
 def test_a_render_that_says_two_things_of_its_firmware_records_nothing(tmp_path, said):
     """The renderer writes one line. A header that says more — both a file
     and none, two files, a file with a CR on it (#1448, review round 5) —
@@ -721,6 +737,111 @@ def test_what_a_render_says_of_its_firmware_is_what_the_record_and_the_gate_read
     assert target.FIRMWARE_UNCHECKED_IN_SHELL.search(f"# firmware: {url} {target.FIRMWARE_UNCHECKED}\n").group(1) == url
     assert target.FIRMWARE_UNCHECKED_IN_MARKDOWN.search(f"> Firmware: `{url}` {target.FIRMWARE_UNCHECKED}\n").group(1) == url
     assert target.FIRMWARE_UNCHECKED_IN_SHELL.search(f"# firmware: {said}\n") is None
+
+
+def test_the_none_line_is_seen_whatever_ends_the_line():
+    """The gate reads a render whatever its line ends (LF, or CRLF). A "none"
+    line that ended in CR was invisible to both readers: a render that named
+    a file AND said none passed the gate, and one that said none alone was
+    refused as missing its firmware line (#1448, review round 6)."""
+    for ended in ("\n", "\r\n"):
+        shell = f"#!/bin/sh\n# firmware: {_NONE_LINE}{ended}set -e{ended}"
+        assert target.FIRMWARE_NONE_IN_SHELL.search(shell).group(1) == "25.12.7", ended
+        assert target.FIRMWARE_NONE_IN_MARKDOWN.search(f"> Firmware: {_NONE_LINE}{ended}").group(1) == "25.12.7", ended
+        assert target.FIRMWARE_NONE_IN_SHELL.search(shell.replace(_NONE_LINE, _A_FILE)) is None, ended
+
+
+_HEAD = "#!/bin/sh\n# conwrt flow: a-flow on a-model\n# OpenWrt 25.12.7 · a · m\n"
+_FILE = _A_FILE.rsplit("/", 1)[-1]
+_OTHER = _A_FILE.replace(".bin", ".itb")
+
+
+@pytest.mark.parametrize("render, recorded", [
+    (_HEAD + f"# {'x' * 500}\n# firmware: {_A_FILE}\nset -e\n", _FILE),
+    (_HEAD + f"# firmware: {_A_FILE}\nset -e\n# firmware: {_OTHER}\n", _FILE),
+    (_HEAD + f"# {'x' * 500}\n", None),
+    ("set -e\n" + _HEAD + f"# firmware: {_A_FILE}\n", None),
+    (_HEAD + "".join(f"# line {n}\n" for n in range(60)) + f"# firmware: {_A_FILE}\nset -e\n", None),
+    (_HEAD + f"# firmware: {_A_FILE}\n" + "".join(f"# line {n}\n" for n in range(60)), _FILE),
+], ids=["the line lies past the 400th character", "the body names another file",
+        "a header that says nothing of a firmware", "a render that opens on a command",
+        "the line lies past the 50th line", "the line comes first, and the header runs long"])
+def test_the_header_is_what_a_render_opens_with_read_whole(tmp_path, render, recorded):
+    """The header is the comment block a render opens with — its shebang and
+    the comment lines after it — read whole, and fifty lines at most. The
+    first 400 characters used to be it (#1448, review round 6: 127 characters
+    of margin), and a comment in the body was read as the header's word."""
+    path = tmp_path / "wizard-bundle.json"
+    path.write_text(json.dumps({"rendered": {"a-model": {"a-flow": {"25": {"shell": render, "markdown": ""}}}}}))
+    assert target.bundle_images(path) == ({} if recorded is None else {("a-model", "25.12.7"): recorded})
+
+
+def _write_flows(path: Path, flows: dict[str, str]) -> None:
+    """A bundle of one model: flow → what its render's `# firmware:` line
+    says, in a render of one option."""
+    path.write_text(json.dumps({"rendered": {"a-model": {
+        flow: {"25": {"shell": _HEAD + f"# firmware: {said}\nset -e\n", "markdown": ""}}
+        for flow, said in flows.items()}}}))
+
+
+@pytest.mark.parametrize("flows", [
+    {"a": _A_FILE, "b": _OTHER},
+    {"a": _A_FILE, "b": _A_FILE, "c": _OTHER},
+    {"a": _A_FILE, "b": _NONE_LINE},
+    {"a": f"{_A_FILE} {target.FIRMWARE_UNCHECKED}", "b": _A_FILE},
+], ids=["two files", "two say one file, a third another", "a file, and none", "one marked unchecked, one a file"])
+def test_flows_that_do_not_agree_record_nothing_for_the_model_and_release(tmp_path, flows):
+    """The record is one thing said for a (model, release) — by every flow
+    that renders it. The last flow read used to win (#1448, review round 6):
+    offline, what a render published for a model then depended on the order
+    of the bundle's flows."""
+    path = tmp_path / "wizard-bundle.json"
+    _write_flows(path, flows)
+    assert target.bundle_images(path) == {}
+    # …and flows that agree are the one thing they say
+    _write_flows(path, {"a": _A_FILE, "b": _A_FILE, "c": _A_FILE})
+    assert target.bundle_images(path) == {("a-model", "25.12.7"): _FILE}
+
+
+def test_offline_the_record_is_a_sysupgrade_s(tmp_path, monkeypatch):
+    """The record is what a sysupgrade render's header said. Asked for a
+    factory image, the listing unreadable, it is no answer: the file is the
+    old rule's factory name, unchecked (#1448, review round 6)."""
+    live = _live_module()
+    path = tmp_path / "wizard-bundle.json"
+    _write_firmware_bundle(path, {"25": ("25.12.7", RPI_DIR + RPI)})
+    read = live.bundle_images
+    monkeypatch.setattr(live, "bundle_images", lambda: read(path))
+    model = {"id": "a-model", "openwrt": load_model("raspberrypi-4b")["openwrt"]}
+    factory = "openwrt-25.12.7-bcm27xx-bcm2711-rpi-4-squashfs-factory.bin"
+    assert live.firmware_image(model, version="25.12.7", kind="factory") == (RPI_DIR + factory, False)
+    assert live.firmware_image(model, version="25.12.7") == (RPI_DIR + RPI, True)
+
+
+@pytest.mark.parametrize("images", [
+    [{"name": 7, "type": "sysupgrade"}], [{"name": None, "type": "sysupgrade"}],
+    [{"name": "", "type": "sysupgrade"}], [7, None]])
+def test_an_entry_whose_name_is_not_text_is_no_candidate(images):
+    """What the docstring promises, kept: an entry with no name — or a name
+    that is not text — is skipped, not crashed on (#1448, review round 6)."""
+    assert target.candidate_images(images) == []
+    assert target.candidate_images([{"name": "a-squashfs-sysupgrade.bin", "type": "sysupgrade"}, *images]) == ["a-squashfs-sysupgrade.bin"]
+
+
+def test_a_line_no_source_named_is_marked_unchecked_whatever_else_it_is():
+    """Unchecked is said before the render reads whether the URL is empty
+    (flows.render._firmware): unchecked and empty is still unchecked — not
+    "the release publishes none", which is a checked statement (#1448,
+    review round 6)."""
+    from flows.render import _firmware
+
+    model = load_model("raspberrypi-4b")
+    url = RPI_DIR + RPI
+    unchecked = {"firmware_url": url, "firmware_checked": False, "version": "25.12.7",
+                 "image_kind": "sysupgrade", "target": "bcm27xx/bcm2711"}
+    mark = " " + target.FIRMWARE_UNCHECKED
+    assert _firmware(unchecked, model) == (url + mark, f"`{url}`" + mark)
+    assert _firmware({**unchecked, "firmware_url": ""}, model) == (mark, f"``{mark}")
 
 
 def test_the_committed_bundle_records_a_firmware_answer_for_every_model_and_release():

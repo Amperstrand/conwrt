@@ -18,10 +18,11 @@ def _args(**kw):
 
 
 @patch("subprocess.run")
-def test_the_lan_move_names_no_image_and_asks_for_none(mock_run):
+def test_the_lan_move_names_no_image_and_reads_no_listing(mock_run):
     """It needs the gateway and the subnet; the image is a read of the
     network, and offline it is a wait — once per invocation (#1448, review
-    round 5). Nothing in the move resolves a firmware file."""
+    round 5). Nothing in the move resolves a firmware file or reads a
+    listing of them; the release is still judged, as for every caller."""
     import profile.target as target
 
     mock_run.return_value = SimpleNamespace(returncode=0, stdout="10.89.4.1\n", stderr="")

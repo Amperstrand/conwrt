@@ -592,14 +592,16 @@ def _firmware(target: dict[str, str], model: dict[str, Any]) -> tuple[str, str]:
     bake refuses to publish the render (generate_site._render_problem).
     """
     url = target["firmware_url"]
+    if not target["firmware_checked"]:
+        # said first: "none" is a checked statement — the release was asked,
+        # and publishes no image — never made of a URL no source named
+        remark = " " + FIRMWARE_UNCHECKED
+        return url + remark, f"`{url}`" + remark
     if not url:
         said = FIRMWARE_NONE.format(release=target["version"], kind=target["image_kind"],
                                     profile=model["openwrt"]["profile"], target=target["target"])
         return said, said
-    if target["firmware_checked"]:
-        return url, f"`{url}`"
-    remark = " " + FIRMWARE_UNCHECKED
-    return url + remark, f"`{url}`" + remark
+    return url, f"`{url}`"
 
 
 def render_flow_shell(flow: Flow, model: dict[str, Any], params: dict[str, Any],

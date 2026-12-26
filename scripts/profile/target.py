@@ -46,8 +46,11 @@ _RELEASE_IN_LISTING = re.compile(r'href="([0-9]+\.[0-9]+\.[0-9]+)/"')
 # What a release and a target directory are shaped like: what is put into a
 # listing's URL is checked against them before it is asked for.
 _TARGET_DIR = re.compile(r"^[a-z0-9_-]+/[a-z0-9_-]+$")
-# No \r: a file name read with a carriage return on it names no file.
-_FIRMWARE_IN_HEADER = re.compile(r"^# firmware: ([^\r\n]+)$", re.MULTILINE)
+# Read whole, a carriage return included: what carries one is refused where
+# it is read (a file name with a CR on it names no file) — not left unseen,
+# as a CR-terminated "none" line was by the readers of it (#1448, review
+# round 6).
+_FIRMWARE_IN_HEADER = re.compile(r"^# firmware: ([^\n]+)$", re.MULTILINE)
 # What a render says of its firmware when the release publishes no image for
 # the model's profile (flows/render.py writes it, generate_site.py checks
 # it, bundle_images reads it), and how it marks a URL that no source named.
@@ -55,7 +58,8 @@ FIRMWARE_NONE = (
     "none — downloads.openwrt.org publishes no {release} {kind} image for profile {profile} on {target}")
 FIRMWARE_UNCHECKED = (
     "(unchecked — built from the model's target and profile; the release's own listing did not name it)")
-_NONE_FIRMWARE = r"none — downloads\.openwrt\.org publishes no (\S+) \S+ image for profile \S+ on \S+$"
+# `\r?$`: the gate reads a render whatever its line ends (LF, or CRLF).
+_NONE_FIRMWARE = r"none — downloads\.openwrt\.org publishes no (\S+) \S+ image for profile \S+ on \S+\r?$"
 FIRMWARE_NONE_IN_SHELL = re.compile(rf"^# firmware: {_NONE_FIRMWARE}", re.MULTILINE)
 FIRMWARE_NONE_IN_MARKDOWN = re.compile(rf"^> Firmware: {_NONE_FIRMWARE}", re.MULTILINE)
 FIRMWARE_UNCHECKED_IN_SHELL = re.compile(r"^# firmware: (\S+) \(unchecked — ", re.MULTILINE)
@@ -472,14 +476,16 @@ def candidate_images(images: list[dict], kind: str = "sysupgrade") -> list[str]:
     >>> candidate_images([{"name": "a-squashfs-sysupgrade.bin", "type": "sysupgrade"}], "factory")
     []
 
-    [] when the profile has no such image — or an entry with no name, or no
-    type; more than one when upstream publishes two the rule cannot tell
-    apart — never seen; the caller then reads what the bundle recorded.
+    [] when the profile has no such image — or an entry with no name, a name
+    that is not text, or no type; more than one when upstream publishes two
+    the rule cannot tell apart — never seen; the caller then reads what the
+    bundle recorded.
     """
     types = [kind] + (["combined-efi", "combined"] if kind == "sysupgrade" else [])
     for image_type in types:
         names = [image["name"] for image in (images or [])
-                 if isinstance(image, dict) and image.get("type") == image_type and image.get("name")]
+                 if isinstance(image, dict) and image.get("type") == image_type
+                 and isinstance(image.get("name"), str) and image["name"]]
         squashfs = [name for name in names if "squashfs" in name]
         if squashfs or names:
             return squashfs or names
@@ -487,7 +493,7 @@ def candidate_images(images: list[dict], kind: str = "sysupgrade") -> list[str]:
 
 
 def release_images(release: str, target_dir: str) -> dict[str, list[dict]] | None:
-    """The images each profile of *target_dir* has in *release*: profile → its images, each with a name and a type.
+    """The images each profile of *target_dir* has in *release*: profile → its images, each with a name.
 
     Read from the release's own ``targets/<target>/profiles.json``. The name
     of an image file is upstream's to decide — ``.img.gz`` on bcm27xx,
@@ -627,16 +633,50 @@ def bundle_releases(path: Path = WIZARD_BUNDLE) -> list[str]:
     _bundle_cache[path] = (stamp, releases)
     return releases
 
+
+def _header(shell: object) -> str:
+    """What a shell render opens with: the comment block its first line
+    starts — the shebang, and the comment lines after it — up to the first
+    line that is not one (flows/render.py writes four: the shebang, the
+    flow, ``# OpenWrt <release> ·``, ``# firmware:``). Fifty lines at most,
+    so a render of nothing but comments is not read whole. "" when the first
+    line is not a comment."""
+    head: list[str] = []
+    for line in str(shell).split("\n")[:50]:
+        if not line.startswith("#"):
+            break
+        head.append(line)
+    return "\n".join(head)
+
+
+def _what_the_header_says(head: str) -> str | None:
+    """What a header says of its firmware: "" — that the release publishes
+    none for the model's profile — or the file its URL names. None when it
+    says neither: a line marked unchecked (a URL no source named), two
+    things (a file and none, two files — the renderer writes one line), or
+    a line with a carriage return on it, which names no file a router
+    reads (#1448, review rounds 5 and 6)."""
+    said = _FIRMWARE_IN_HEADER.findall(head)
+    if len(set(said)) != 1 or "\r" in said[0]:
+        return None
+    if FIRMWARE_NONE_IN_SHELL.search(head):
+        return ""
+    return None if " " in said[0] else said[0].rsplit("/", 1)[-1]
+
+
 def bundle_images(path: Path = WIZARD_BUNDLE) -> dict[tuple[str, str], str]:
     """The firmware file the wizard bundle at *path* names for each (model, release).
 
-    Read from the ``# firmware:`` line under the ``# OpenWrt <release> ·``
-    header of every shell render the bundle holds, as
+    Read from the ``# firmware:`` line of the header — the comment block a
+    render opens with (``_header``) — under its ``# OpenWrt <release> ·``
+    line, of every shell render the bundle holds, as
     ``profile.target.firmware_image`` wrote it — so it is what the bundle
     publishes and not a note about it. "" for a (model, release) where the
     line says the release publishes none; a line that is neither — a URL no
-    source named, marked unchecked — records nothing. {} when the file is
-    missing, unreadable, or not a bundle.
+    source named, marked unchecked — records nothing, and so does a (model,
+    release) whose flows do not all say one thing: the record is one thing
+    said, not the last flow read. {} when the file is missing, unreadable,
+    or not a bundle.
     """
     try:
         stat = path.stat()
@@ -647,28 +687,27 @@ def bundle_images(path: Path = WIZARD_BUNDLE) -> dict[tuple[str, str], str]:
     if hit and hit[0] == stamp:
         return hit[1]
     recorded: dict[tuple[str, str], str] = {}
+    at_odds: set[tuple[str, str]] = set()
     try:
         bundle = json.loads(path.read_text())
         for model_id, flows in bundle["rendered"].items():
             for tracks in flows.values():
                 for render in tracks.values():
-                    # the header: the firmware line is the fourth line of a render
-                    head = str(render["shell"])[:400]
+                    head = _header(render["shell"])
                     release = _RELEASE_IN_HEADER.search(head)
                     if not release:
                         continue
-                    said = _FIRMWARE_IN_HEADER.findall(head)
-                    # one thing said, as the renderer writes it: a render
-                    # that says both a file and none — or two files —
-                    # records nothing
-                    if len(set(said)) != 1:
+                    said = _what_the_header_says(head)
+                    key = (str(model_id), release.group(1))
+                    # one thing said for a (model, release), by every flow of it
+                    if said is None or (key in recorded and recorded[key] != said):
+                        at_odds.add(key)
                         continue
-                    if FIRMWARE_NONE_IN_SHELL.search(head):
-                        recorded[(str(model_id), release.group(1))] = ""
-                    elif " " not in said[0]:
-                        recorded[(str(model_id), release.group(1))] = said[0].rsplit("/", 1)[-1]
+                    recorded[key] = said
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
         return {}
+    for key in at_odds:
+        recorded.pop(key, None)
     _bundle_images_cache[path] = (stamp, recorded)
     return recorded
 
@@ -730,7 +769,9 @@ def firmware_image(
     - ``(url, True)``: the release lists one such image for the model's
       profile — or, the listing unreadable or naming two for the profile,
       the committed wizard bundle recorded one for the model in that release
-      (``bundle_images``): one of the two, where it named two.
+      (``bundle_images``): one of the two, where it named two. The record is
+      read for a sysupgrade; another kind has none, and an unreadable
+      listing is the third answer.
     - ``("", True)``: the release publishes none — a profile it does not
       list (renamed, snapshot-only, a custom build), or a kind it has no
       image of.
@@ -752,11 +793,14 @@ def firmware_image(
         return (directory + names[0], True) if names else ("", True)
     # the listing could not be read, or named two: what the bundle recorded
     # for the model in that release, if it is an image of this target — and,
-    # where the listing named two, one of the two
-    recorded = bundle_images().get((model.get("id", ""), release))
-    if recorded is not None and (recorded == "" or f"-{target_dir.replace('/', '-')}-" in recorded):
-        if names is None or recorded in names:
-            return (directory + recorded, True) if recorded else ("", True)
+    # where the listing named two, one of the two. For a sysupgrade only:
+    # the record is a sysupgrade render's, not the release's answer about a
+    # factory image
+    if kind == "sysupgrade":
+        recorded = bundle_images().get((model.get("id", ""), release))
+        if recorded is not None and (recorded == "" or f"-{target_dir.replace('/', '-')}-" in recorded):
+            if names is None or recorded in names:
+                return (directory + recorded, True) if recorded else ("", True)
     return directory + _image_name_by_rule(release, target_dir, profile, kind), False
 
 
@@ -794,7 +838,10 @@ def derive_target_profile(
 
     ``firmware=False`` is for a caller that renders no firmware — the image
     is a read of the network, and offline it is a wait: ``firmware_url`` is
-    then "" and ``firmware_checked`` False, and nothing is asked.
+    then "" and ``firmware_checked`` False, and no image listing is read.
+    The rest is as for any caller: a track is resolved — the release index,
+    or the bundle's record where that cannot be read — and the minimum
+    release is judged.
     """
     import ipaddress
 
