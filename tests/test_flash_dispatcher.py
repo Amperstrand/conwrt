@@ -1771,6 +1771,28 @@ class TestRunStateMachine(TestCase):
         self.assertEqual(result, 1)
 
     @patch("conwrt.flash_dispatcher._restore_port_isolation")
+    @patch("conwrt.flash_dispatcher._load_config")
+    @patch("conwrt.flash_dispatcher._apply_profile_post_flash")
+    @patch("conwrt.flash_dispatcher._print_timeline")
+    @patch("conwrt.flash_dispatcher.log")
+    def test_postflash_profile_refusal_is_one_line_not_a_traceback(self, mock_log, mock_timeline,
+                                                                   mock_apply, mock_config, mock_restore):
+        """A `secret://kms/` value in the profile that is not a reference
+        raises out of build_plan — after a flash that succeeded. One line,
+        the isolation restored, the chain aborted with 1: no traceback."""
+        from profile.plan import KmsReferenceError
+
+        mock_config.return_value = MagicMock()
+        mock_apply.side_effect = KmsReferenceError("[network.ap] key: a value that contains a reference")
+        ctx = _make_ctx(state=State.COMPLETE)
+        result = self.runner(ctx, queue.Queue(), None, None)
+        self.assertEqual(result, 1)
+        mock_restore.assert_called_once_with(ctx)
+        said = " ".join(str(call.args[0]) for call in mock_log.call_args_list)
+        self.assertIn("[network.ap] key: a value that contains a reference", said)
+        self.assertIn("Aborting post-flash chain", said)
+
+    @patch("conwrt.flash_dispatcher._restore_port_isolation")
     @patch("conwrt.flash_dispatcher._record_inventory")
     @patch("conwrt.flash_dispatcher._deploy_tollgate_post_flash")
     @patch("conwrt.flash_dispatcher._register_wireguard_post_flash")

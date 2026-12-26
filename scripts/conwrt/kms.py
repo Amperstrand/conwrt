@@ -256,7 +256,15 @@ def load_endpoint(kms_config: Any = None, environ: Mapping[str, str] | None = No
     if _SSH_TARGET_RE.fullmatch(target) is None:
         raise KmsUsageError(f"{ENV_SSH_TARGET} must be user@host (no whitespace); it is not")
     identity = os.path.expanduser(identity)
-    if not Path(identity).is_file():
+    try:
+        is_file = Path(identity).is_file()
+    except OSError as exc:
+        # A path the host will not even stat (a directory it may not
+        # search, a name too long): still one usage error, never a traceback.
+        raise KmsUsageError(
+            f"{ENV_IDENTITY}: cannot be read: {exc.strerror or exc}"
+        ) from None
+    if not is_file:
         raise KmsUsageError(f"{ENV_IDENTITY}: no such file: {identity}")
     return KmsEndpoint(ssh_target=target, identity=identity)
 
@@ -440,6 +448,11 @@ class ReferenceResolver:
                 )
         except KmsError as exc:
             return SecretResolution(text, (), str(exc))
+        except Exception as exc:
+            # A failure of the transport that is not the client's own type.
+            # The applier's boundary is crossed by no exception — and by no
+            # word of what the transport said: its type names it.
+            return SecretResolution(text, (), f"the key service client failed: {type(exc).__name__}")
         return SecretResolution(
             resolved,
             tuple(self._values[reference] for reference in references),

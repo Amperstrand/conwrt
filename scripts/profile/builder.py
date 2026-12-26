@@ -378,8 +378,22 @@ def _record_kms_references(step: ProfileStep) -> ProfileStep:
                 found.append(reference)
     step.kms_references = tuple(found)
     if step.firstboot_script and carries_kms_reference(step.firstboot_script):
+        baked = kms_references(step.firstboot_script)
         step.firstboot_script = ""
         step.include_in_asu = bool(step.opkg_packages)
+        if not step.skipped_reason and (
+            not step.include_in_post_install or not set(baked) <= set(found)
+        ):
+            # Fail closed. With the first-boot script gone, nothing would
+            # ever put this key on the unit — and the run would read as
+            # configured. No use case delivers by first boot only today;
+            # one that does is refused here, where the plan is built.
+            raise KmsReferenceError(
+                f"step {step.label!r}: its first-boot script carries a key service reference "
+                f"({KMS_REFERENCE_PREFIX}<id>/<purpose>) and nothing of it is applied after "
+                "install, so no key would reach the unit; give it a configure script delivered "
+                "over ssh, or the value another way"
+            )
     return step
 
 
@@ -685,6 +699,18 @@ def build_plan(
             # leave password login alone: off would leave nobody a way in, and
             # on would give a key-only unit its password login back (#155).
             resolved = {**resolved, "disable_password_auth": None}
+        if uc.configure_via == "firstboot" and kms_references(repr(resolved)):
+            # Fail closed: this use case configures at first boot only, where
+            # no host can ask the key service, and nothing of it runs after
+            # install — a reference in its parameters could never reach the
+            # unit, and the run would read as configured. (The parameters as
+            # text: a reference spells the same inside a repr. No use case
+            # delivers by first boot only today.)
+            raise KmsReferenceError(
+                f"use case '{uc.name}': it configures at first boot only, and nothing of it is applied "
+                f"after install, so a key service reference ({KMS_REFERENCE_PREFIX}<id>/<purpose>) in its "
+                "parameters could never reach the unit"
+            )
         pkgs, remove = _uc_packages_for_mode(uc, mode)
         fb = _firstboot_for_mode(uc, resolved, mode)
         cfg_script = _configure_script_for_mode(uc, resolved, mode)

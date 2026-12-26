@@ -487,6 +487,15 @@ class TestTheEndpoint:
         with pytest.raises(kms.KmsUsageError, match="no such file"):
             kms.load_endpoint(environ={kms.ENV_SSH_TARGET: "kms@example.org", kms.ENV_IDENTITY: "/nowhere/example"})
 
+    def test_an_identity_path_the_host_cannot_stat_is_one_line_too(self, tmp_path):
+        # A name past the host's limit, under a directory that exists: the
+        # lookup fails before there is a "missing file" to report. Still the
+        # client's one type and one line.
+        with pytest.raises(kms.KmsUsageError, match="cannot be read") as raised:
+            kms.load_endpoint(environ={kms.ENV_SSH_TARGET: "kms@example.org",
+                                       kms.ENV_IDENTITY: str(tmp_path / ("x" * 300))})
+        assert kms.ENV_IDENTITY in str(raised.value) and "\n" not in str(raised.value)
+
     def test_the_identity_may_be_written_with_a_tilde(self, tmp_path, monkeypatch):
         home = tmp_path / "home"
         (home / ".ssh").mkdir(parents=True)
@@ -590,6 +599,23 @@ class TestTheResolver:
         resolver = kms.ReferenceResolver(transport_factory=lambda: stub)
         assert resolver.resolve(REF_WG).error == "ssh could not reach the key service (exit 255)"
 
+    def test_a_failure_of_no_known_type_crosses_the_boundary_as_one_line(self):
+        # Whatever a transport or an endpoint lookup raises that is not the
+        # client's own type: the applier gets the one line, not the
+        # exception — and not a word of what the transport said.
+        class Broken(StubTransport):
+            def request(self, request):
+                raise RuntimeError(f"the transport said {STUB_WG}")
+
+        def lookup():
+            raise ValueError("embedded null byte")
+
+        for factory, kind in ((lambda: Broken({}), "RuntimeError"), (lookup, "ValueError")):
+            resolver = kms.ReferenceResolver(transport_factory=factory)
+            resolution = resolver.resolve(f"key='{REF_WG}'")
+            assert resolution == (f"key='{REF_WG}'", (), f"the key service client failed: {kind}")
+            assert STUB_WG not in resolution.error and resolver.requests == []
+
     def test_an_endpoint_that_is_not_configured_is_a_usage_error_at_resolution(self, monkeypatch):
         monkeypatch.delenv(kms.ENV_SSH_TARGET, raising=False)
         monkeypatch.delenv(kms.ENV_IDENTITY, raising=False)
@@ -599,14 +625,15 @@ class TestTheResolver:
         assert resolution.text == REF_WG and resolution.secrets == ()
 
     @pytest.mark.parametrize("value", [
-        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n",
+        "the first line of a key file\nits second line\nits last line\n",
         "it's a quote", 'say "hi"', "back\\slash", "a;b", "$(whoami)", "line one\nline two", "", "x" * 600,
         "has:colon", "has space", "tab\there",
     ])
     def test_a_value_that_cannot_be_written_inline_is_refused(self, value):
         # Whatever quotes or lines a value has, none of it is spliced into a
         # script: the purpose is refused by name, and the value is in no
-        # message. (ssh_hostkey is an OpenSSH key file today.)
+        # message. (ssh_hostkey is an OpenSSH key file today: several
+        # lines — no key-shaped text stands in for one here.)
         stub = StubTransport({"ssh_hostkey": value})
         resolver = kms.ReferenceResolver(transport_factory=lambda: stub)
         resolution = resolver.resolve(f"secret://kms/{ID}/ssh_hostkey")

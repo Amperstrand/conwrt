@@ -53,6 +53,7 @@ from platform_utils import (
 from flash.preflight import run_preflight_checks
 
 from conwrt.device_credentials import ensure_root_password
+from profile.plan import KmsReferenceError
 from conwrt.extreme import (
     _cleanup_extreme_tftp_assets,
     _setup_interface_ips,
@@ -354,16 +355,24 @@ def _run_state_machine(
         # tollgate, the blank-password guard) still run: they add, they do
         # not rewrite.
         keep = bool(getattr(ctx, "keep_config", False))
-        openwrt_ip = _apply_profile_post_flash(
-            device_ip,
-            ssh_key=ctx.ssh_key_path,
-            cfg=cfg,
-            model_id=ctx.profile.name,
-            interface=ctx.interface,
-            old_client_ip=ctx.profile.openwrt_client_ip or ctx.profile.client_ip,
-            lan_ip_mode="keep" if keep else "",
-            disable_dhcp=False if keep else None,
-        )
+        try:
+            openwrt_ip = _apply_profile_post_flash(
+                device_ip,
+                ssh_key=ctx.ssh_key_path,
+                cfg=cfg,
+                model_id=ctx.profile.name,
+                interface=ctx.interface,
+                old_client_ip=ctx.profile.openwrt_client_ip or ctx.profile.client_ip,
+                lan_ip_mode="keep" if keep else "",
+                disable_dhcp=False if keep else None,
+            )
+        except KmsReferenceError as exc:
+            # A `secret://kms/` value in the profile that is not a
+            # reference: said in one line, as `conwrt configure` says it —
+            # never a traceback after a flash that succeeded. The chain
+            # then aborts by the failure path below.
+            log(f"  ✗ {exc}")
+            openwrt_ip = ""
         if not openwrt_ip:
             log("  ⚠ Post-flash profile application failed (no IP). Aborting post-flash chain.")
             _restore_port_isolation(ctx)

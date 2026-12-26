@@ -226,6 +226,65 @@ class TestThePlannerAcceptsTheReference:
         with pytest.raises(ValueError, match="a first-boot script cannot carry a key service reference"):
             plan.asu_defaults_script()
 
+    def test_a_reference_only_a_first_boot_script_carries_is_refused_not_dropped(self):
+        # Dropped from the image, a reference that nothing applies after
+        # install would leave the unit without its key, and the run reading
+        # as configured. No use case delivers by first boot only today; one
+        # that does is refused where the plan is built, by the step's name.
+        from profile.builder import _record_kms_references
+
+        def first_boot_only() -> ProfileStep:
+            return ProfileStep(
+                kind=StepKind.USE_CASE, label="use case: first-boot only", use_case_name="example",
+                firstboot_script=f"printf '%s' '{REF_WG}' > /etc/example/key\n",
+                configure_script="", include_in_post_install=False,
+            )
+
+        with pytest.raises(KmsReferenceError, match=r"use case: first-boot only.*no key would reach the unit"):
+            _record_kms_references(first_boot_only())
+
+        # Named the step and the rule — not the reference.
+        try:
+            _record_kms_references(first_boot_only())
+        except KmsReferenceError as raised:
+            assert REF_WG not in str(raised)
+        else:
+            raise AssertionError("not refused")
+
+        # The same step WITH a configure script delivered after install
+        # keeps the reference there, and loses the first-boot script.
+        both = ProfileStep(**{**vars(first_boot_only()),
+                             "configure_script": f"printf '%s' '{REF_WG}' > /etc/example/key\n",
+                             "include_in_post_install": True})
+        kept = _record_kms_references(both)
+        assert kept.firstboot_script == "" and kept.kms_references == (REF_WG,)
+        assert REF_WG in kept.configure_script
+
+    def test_a_use_case_that_configures_at_first_boot_only_cannot_take_one(self):
+        # Through the builder, in every mode: such a use case has nothing
+        # applied after install, so the reference is refused where the plan
+        # is built — by the use case's name, never silently carried.
+        import use_cases as use_cases_pkg
+        from use_cases import ParamDef, UseCase
+
+        name = "first-boot-only-example"
+        use_cases_pkg.register(UseCase(
+            name=name, description="a stand-in: configures at first boot only",
+            params={"key": ParamDef(required=True)}, configure_via="firstboot",
+            build_configure=lambda p: f"printf '%s' '{p['key']}' > /etc/example/key\n",
+        ))
+        try:
+            for mode in ("asu_build", "preview", "post_install"):
+                cfg = ConwrtConfig(use_cases=[UseCaseConfig(name=name, params={"key": REF_WG})])
+                with pytest.raises(KmsReferenceError, match="use case 'first-boot-only-example'.*could never reach the unit"):
+                    build_plan(cfg, model_id=MODEL, mode=mode)
+            # A value that is no reference builds as before.
+            cfg = ConwrtConfig(use_cases=[UseCaseConfig(name=name, params={"key": "example-value"})])
+            step = [s for s in build_plan(cfg, model_id=MODEL, mode="asu_build").steps if s.use_case_name == name]
+            assert step and step[0].kms_references == () and step[0].firstboot_script
+        finally:
+            use_cases_pkg._registry.pop(name, None)
+
     def test_a_wifi_key_that_is_a_reference(self):
         cfg = ConwrtConfig(wifi_aps=[WifiAPConfig(ssid="example", key=REF_WIFI)],
                            wifi_sta=WifiSTAConfig(ssid="upstream-example", key=REF_WIFI))
