@@ -282,7 +282,9 @@ pub fn asu_is_self_hosted(base: &str, self_hosted_asu: Option<&str>) -> bool {
     if is_public(&origin) {
         return false;
     }
-    listed(self_hosted_asu).any(|entry| listed_origin(entry) == Some(origin.clone()))
+    listed(self_hosted_asu)
+        .into_iter()
+        .any(|entry| listed_origin(entry).is_some_and(|listed| listed == origin))
 }
 
 /// Whether a defaults script carries a v1 fleet derivation line with the salt
@@ -411,7 +413,7 @@ fn shown_base(base: &str) -> String {
         .rest
         .find(|c: char| matches!(c, '?' | '#'))
         .unwrap_or(split.rest.len());
-    let path = &split.rest[..path_end];
+    let path = split.rest[..path_end].to_string();
     match origin_from(split) {
         Some(origin) => format!("{origin}{path}"),
         None => String::from("<not a plain http(s) URL>"),
@@ -557,7 +559,7 @@ mod tests {
 
     fn shown(text: &str) -> String {
         origin_of_url(text)
-            .map(Origin::to_string)
+            .map(|origin| origin.to_string())
             .expect("an origin")
     }
 
