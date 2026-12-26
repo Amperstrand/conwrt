@@ -82,13 +82,17 @@
 #   - the stamp: stamps/<name> records the commit, url and configure arguments a
 #     component was built with. `build` rebuilds on any difference; the gate then
 #     verifies every stamp against the pin again and prints the interpreter's commit.
-#   - the controls: each must behave as expected or the gate refuses to run. Strict
-#     mode is in force; imports are resolved at compile time; every module the pin
-#     builds resolves and no other does; and two fingerprint programs bound the
-#     interpreter by what it compiles (gate_fingerprints in the pin file) — one the
-#     previous floor could not compile, one only newer upstream builds can. A stale
-#     binary, a cache restored from another key or a hand-copied interpreter in the
-#     prefix fails one of them.
+#   - the controls, in this order: each must behave as expected or the gate refuses
+#     to run. Strict mode is in force; imports are resolved at compile time; two
+#     fingerprint programs bound the interpreter by what it compiles
+#     (gate_fingerprints in the pin file) — one an earlier release cannot compile, one
+#     only a newer upstream build can; and the modules are held to the pin: every one
+#     it builds resolves, and no other does. The fingerprints come first because they
+#     say which build stands in the prefix: a newer host build copied in resolves
+#     modules through the path compiled into it, and asked about modules first it is
+#     reported as a wrong pin (seen by hand, 2026-12-26). A stale binary, a cache
+#     restored from another key or a hand-copied interpreter in the prefix fails one
+#     of them, and nothing is compiled.
 #
 # Exit: 0 ok · 1 a gate failure or a control · 2 usage, or a pin file that does not
 #       parse or hold together · 3 a build step failed, or the toolchain does not
@@ -540,8 +544,9 @@ PY
 # Controls that give the gate's "compiles" a meaning. Each must behave as expected or
 # the gate refuses to run: an interpreter that did not enforce strict mode, or did not
 # resolve imports at compile time, would pass every file for the wrong reason — and so
-# would one that is not the pinned build. 1 to 4 say the gate can see what it claims to
-# see; 5 and 6 bound the interpreter by what it compiles, which no stamp can vouch for.
+# would one that is not the pinned build. 1 and 2 say the gate can see what it claims to
+# see; 3 and 4 bound the interpreter by what it compiles, which no stamp can vouch for;
+# 5 and 6 hold the modules to the pin.
 controls() { # controls <dir>
 	local dir=$1 mod arg
 	local pin=${PIN_COMMIT[ucode]} version=${FLOOR[package_version]:-unknown}
@@ -558,14 +563,32 @@ controls() { # controls <dir>
 	if compile "$dir/import-control.uc"; then
 		die 1 "control failed: the pinned interpreter compiled an import of a module that does not exist, so the gate cannot see imports"
 	fi
-	# 3. every module the pin builds resolves: the floor (fs, ubus, uci, uloop), and
+	# 3 and 4 come before the module controls on purpose: they say WHICH BUILD stands in the
+	# prefix, which no stamp can vouch for. A newer host build copied in resolves modules
+	# through the path compiled into it, so asked about modules first it would be reported
+	# as importing one the pin does not build — true, and the wrong diagnosis (seen by
+	# hand, 2026-12-26).
+	# 3. not older than the pin. The interpreter of 25.12.0 to 25.12.6 (85922056) rejects
+	#    this program — a function forward declaration; the pinned one compiles it.
+	# 4. not newer. `throw` is not a statement at the floor — neither 25.12.7's
+	#    interpreter nor any earlier one has it (upstream added it 2026-10-19) — so this
+	#    is the control the gate has had from the start: a program using `throw` must be
+	#    rejected. A later build compiles it.
+	write_fingerprints "$dir"
+	if ! compile "$dir/at-floor.uc"; then
+		die 1 "control failed: the interpreter in $PREFIX did not compile gate_fingerprints.compiles_at_the_floor, so it is OLDER than the pinned commit $pin (a build of an earlier release left in the cache?): $REPLY"
+	fi
+	if compile "$dir/newer-than-floor.uc"; then
+		die 1 "control failed: the interpreter in $PREFIX compiled gate_fingerprints.newer_than_the_floor, so it is NEWER than the pinned commit $pin (a host build copied into the prefix?)"
+	fi
+	# 5. every module the pin builds resolves: the floor (fs, ubus, uci, uloop), and
 	#    any gate_extra_module.
 	while IFS= read -r mod; do
 		printf "import * as m from '%s';\n" "$mod" > "$dir/module-$mod.uc"
 		compile "$dir/module-$mod.uc" \
 			|| die 1 "control failed: the pinned interpreter cannot import the '$mod' module (ucode $version): $REPLY"
 	done < <(modules_on)
-	# 4. and no other module does: each *_SUPPORT=OFF in the pin file. A gate that
+	# 6. and no other module does: each *_SUPPORT=OFF in the pin file. A gate that
 	#    resolved more than a unit can would pass a file no image can load.
 	while IFS= read -r arg; do
 		case "$arg" in
@@ -582,20 +605,7 @@ controls() { # controls <dir>
 			;;
 		esac
 	done < <(cmake_args_of ucode)
-	# 5. not older than the pin. The interpreter of 25.12.0 to 25.12.6 (85922056) rejects
-	#    this program — a function forward declaration; the pinned one compiles it.
-	# 6. not newer. `throw` is not a statement at the floor — neither 25.12.7's
-	#    interpreter nor any earlier one has it (upstream added it 2026-10-19) — so this
-	#    is the control the gate has had from the start: a program using `throw` must be
-	#    rejected. A later build compiles it.
-	write_fingerprints "$dir"
-	if ! compile "$dir/at-floor.uc"; then
-		die 1 "control failed: the interpreter in $PREFIX did not compile gate_fingerprints.compiles_at_the_floor, so it is OLDER than the pinned commit $pin (a build of an earlier release left in the cache?): $REPLY"
-	fi
-	if compile "$dir/newer-than-floor.uc"; then
-		die 1 "control failed: the interpreter in $PREFIX compiled gate_fingerprints.newer_than_the_floor, so it is NEWER than the pinned commit $pin (a host build copied into the prefix?)"
-	fi
-	log "gate: controls hold — strict, imports resolved at compile time, modules $(modules_on | tr '\n' ' ')resolve and no other does, fingerprints: the pinned commit compiles what an earlier release cannot, and cannot compile what a later build can"
+	log "gate: controls hold — strict, imports resolved at compile time, fingerprints: the pinned commit compiles what an earlier release cannot and cannot compile what a later build can, modules $(modules_on | tr '\n' ' ')resolve and no other does"
 	return 0
 }
 
