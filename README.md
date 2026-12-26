@@ -540,7 +540,9 @@ An image request that would put fleet-wide secret material into the `defaults` i
 
 A cached build's `build.metadata.json` no longer holds the first-boot script (any password or key baked into it included); it holds `defaults_sha256` instead. Dry runs show the fleet salt as `<redacted: fleet salt>` and withhold a cache key derived from it.
 
-This closes the door to the builder only. An image built with the preset still carries the salt inside, on every unit it is flashed to — the v1 derivation computes the password on the device. Treat a salt that was ever baked into an image as exposed.
+A cache entry written before 2026-12-25 still holds the whole script in clear (`images/<profile>/<cache key>/build.metadata.json`). `show`, `find`, `list` and the flash say so whenever they meet one, and `python3 scripts/firmware-manager.py scrub` lists them; `scrub --apply` replaces each script with its digest — nothing else in the entry is touched, nothing is sent anywhere. **A fleet salt that was ever requested from a public image builder — before the gate, or under the override — or that sits in an old cache entry, or is baked into any image, must be treated as exposed: rotate it.** Put a new `salt` in `config.toml` and apply the preset to every unit again (`conwrt configure`, or a new image): each unit's password and management key derive from the salt, so a unit keeps the old credentials until it is reconfigured.
+
+This closes the door to the builder only. An image built with the preset still carries the salt inside, on every unit it is flashed to — the v1 derivation computes the password on the device.
 
 ## Data Model
 

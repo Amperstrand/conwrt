@@ -43,6 +43,7 @@ import hashlib
 import importlib
 import json
 import re
+import stat
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -219,10 +220,12 @@ def _build_dir(capsys) -> Path:
 def _public_builder(monkeypatch):
     """Every test starts from the default — the public ASU, nothing declared
     self-hosted, no override — whatever the host running the tests has in
-    its environment."""
+    its environment; and from a process that has announced no cache entry
+    yet."""
     monkeypatch.setattr(fm, "ASU_BASE", fm.DEFAULT_ASU_BASE)
     monkeypatch.delenv(fm.ENV_SELF_HOSTED_ASU, raising=False)
     monkeypatch.delenv(fm.ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU, raising=False)
+    monkeypatch.setattr(fm, "_warned_plaintext_defaults", set())
 
 
 # ---------------------------------------------------------------------------
@@ -1212,6 +1215,234 @@ class TestTheCacheHoldsNoSecret:
         dry = firmware.build_asu_request_args(MODEL, key, None, False, "sysupgrade", dry_run=True)
         assert fm.cmd_request(dry) == 0
         assert metadata["defaults_sha256"] == dry.dry_run_summary["defaults_sha256"]
+
+
+# ---------------------------------------------------------------------------
+# An entry written before still holds its script in clear
+# ---------------------------------------------------------------------------
+
+# What a build cached before 2026-12-25 keeps under ``defaults``: the whole
+# first-boot script, the root password in it.
+OLD_SCRIPT = "(\nprintf '%s\\n%s\\n' \"$(echo 'cGxhY2Vob2xkZXI=' | base64 -d)\" x | passwd root\n) || exit 1"
+OLD_SECRET_PARTS = ("passwd root", "cGxhY2Vob2xkZXI", OLD_SCRIPT)
+OLD_KEY = "a" * 64
+NEW_KEY = "b" * 64
+
+
+def _old_entry(tmp_path: Path, monkeypatch, profile: str = PROFILE, cache_key: str = OLD_KEY,
+               name: str = "build.metadata.json", **fields) -> Path:
+    """A cache entry as firmware-manager wrote it before 2026-12-25, with an
+    image beside it so `find` and the flash have something to return."""
+    monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
+    monkeypatch.setattr(firmware, "IMAGES_DIR", tmp_path / "images")
+    build = tmp_path / "images" / profile / cache_key
+    build.mkdir(parents=True, exist_ok=True)
+    (build / "fw-sysupgrade.bin").write_bytes(IMG_BYTES)
+    meta = {"cache_key": cache_key, "version": "24.10.2", "defaults": OLD_SCRIPT, "images": [
+        {"type": "sysupgrade", "name": "fw-sysupgrade.bin", "sha256": IMG_SHA, "size_bytes": len(IMG_BYTES), "verified": True},
+    ]}
+    meta.update(fields)
+    entry = build / name
+    entry.write_text(json.dumps(meta, indent=2) + "\n")
+    return entry
+
+
+def _new_entry(tmp_path: Path, profile: str = PROFILE, cache_key: str = NEW_KEY) -> Path:
+    build = tmp_path / "images" / profile / cache_key
+    build.mkdir(parents=True, exist_ok=True)
+    entry = build / "build.metadata.json"
+    entry.write_text(json.dumps({"cache_key": cache_key, "version": "25.12.6", "defaults_sha256": "c" * 64, "images": []}, indent=2) + "\n")
+    return entry
+
+
+ANNOUNCED = "WARNING: a cached build still holds its first-boot script in clear: "
+
+
+class TestAnEntryWrittenBeforeIsAnnounced:
+    def test_show_says_so_and_shows_only_the_digest(self, monkeypatch, tmp_path, capsys):
+        entry = _old_entry(tmp_path, monkeypatch)
+
+        assert fm.cmd_show(SimpleNamespace(profile=PROFILE, hash=OLD_KEY)) == 0
+
+        shown = capsys.readouterr()
+        assert shown.err.startswith(ANNOUNCED + f"images/{PROFILE}/{OLD_KEY}/build.metadata.json\n")
+        assert "written before 2026-12-25" in shown.err
+        assert "`firmware-manager.py scrub --apply`" in shown.err and "rotate it" in shown.err
+        assert shown.err.count("WARNING") == 1
+        for part in OLD_SECRET_PARTS:
+            assert part not in shown.err and part not in shown.out, part
+        meta = json.loads(shown.out)
+        assert "defaults" not in meta
+        assert meta["defaults_sha256"] == hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+        assert json.loads(entry.read_text())["defaults"] == OLD_SCRIPT, "a read rewrites nothing"
+
+    def test_it_is_said_once_per_file_however_often_the_entry_is_read(self, monkeypatch, tmp_path, capsys):
+        _old_entry(tmp_path, monkeypatch)
+
+        for _ in range(3):
+            assert fm._read_metadata(PROFILE, OLD_KEY)["defaults"] == OLD_SCRIPT
+
+        shown = capsys.readouterr()
+        assert shown.err.count(ANNOUNCED) == 1
+
+    def test_find_says_so_and_still_prints_the_image(self, monkeypatch, tmp_path, capsys):
+        _old_entry(tmp_path, monkeypatch)
+
+        assert fm.cmd_find(SimpleNamespace(profile=PROFILE, type=None)) == 0
+
+        shown = capsys.readouterr()
+        assert shown.out.strip().endswith("fw-sysupgrade.bin")
+        assert shown.err.count(ANNOUNCED) == 1
+
+    def test_the_flash_path_hears_it(self, monkeypatch, tmp_path, capsys):
+        """The flash picks the cached image through `select_cached_image`:
+        the one door every reader of a cache entry passes."""
+        _old_entry(tmp_path, monkeypatch)
+
+        choice = firmware.select_cached_image(PROFILE, "sysupgrade", cache_key=OLD_KEY)
+
+        assert choice.path and choice.path.endswith("fw-sysupgrade.bin")
+        shown = capsys.readouterr()
+        assert shown.err.count(ANNOUNCED) == 1
+        assert "passwd root" not in shown.err
+
+    def test_the_legacy_file_name_is_announced_by_its_own_name(self, monkeypatch, tmp_path, capsys):
+        _old_entry(tmp_path, monkeypatch, name=f"{OLD_KEY}.metadata.json")
+
+        assert fm._read_metadata(PROFILE, OLD_KEY)["defaults"] == OLD_SCRIPT
+
+        assert ANNOUNCED + f"images/{PROFILE}/{OLD_KEY}/{OLD_KEY}.metadata.json\n" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "fields", [{}, {"defaults": None}, {"defaults": ""}, {"defaults_sha256": "c" * 64}]
+    )
+    def test_an_entry_without_a_script_is_not(self, monkeypatch, tmp_path, capsys, fields):
+        """What is written since 2026-12-25: a digest, or nothing — and a
+        null or empty script is no script."""
+        monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
+        build = tmp_path / "images" / PROFILE / OLD_KEY
+        build.mkdir(parents=True)
+        entry = {"cache_key": OLD_KEY, "version": "25.12.6", "images": [], **fields}
+        (build / "build.metadata.json").write_text(json.dumps(entry))
+
+        assert fm._read_metadata(PROFILE, OLD_KEY) == entry
+
+        assert capsys.readouterr().err == ""
+
+
+class TestScrub:
+    def test_it_lists_and_changes_nothing(self, monkeypatch, tmp_path, capsys):
+        old = _old_entry(tmp_path, monkeypatch)
+        _new_entry(tmp_path)
+        posts, gets, downloads = _stub_network(monkeypatch, tmp_path)
+        before = old.read_bytes()
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=False)) == 0
+
+        out = capsys.readouterr().out
+        assert f"images/{PROFILE}/{OLD_KEY}/build.metadata.json  first-boot script in clear: {len(OLD_SCRIPT.encode())} bytes\n" in out
+        assert NEW_KEY not in out, "an entry written since is not one of them"
+        assert "1 cached build(s) hold their first-boot script in clear." in out
+        assert "`firmware-manager.py scrub --apply` replaces each script with its sha256 digest" in out
+        assert "rotate it" in out
+        for part in OLD_SECRET_PARTS:
+            assert part not in out, part
+        assert old.read_bytes() == before
+        assert not posts and not gets and not downloads
+        assert sorted(p.name for p in old.parent.iterdir()) == ["build.metadata.json", "fw-sysupgrade.bin"]
+
+    def test_apply_replaces_the_script_with_its_digest(self, monkeypatch, tmp_path, capsys):
+        entry = _old_entry(
+            tmp_path, monkeypatch, cache_key=OLD_KEY, request_hash="rq1", enqueued_at="2026-12-01T00:00:00+00:00",
+        )
+        new = _new_entry(tmp_path)
+        new_before = new.read_bytes()
+        entry.chmod(0o640)
+        posts, gets, downloads = _stub_network(monkeypatch, tmp_path)
+        digest = hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 0
+
+        out = capsys.readouterr().out
+        assert f"images/{PROFILE}/{OLD_KEY}/build.metadata.json  scrubbed: first-boot script ({len(OLD_SCRIPT.encode())} bytes) -> defaults_sha256 {digest}\n" in out
+        assert "scrubbed 1 of 1 cached build(s)" in out
+        assert NEW_KEY not in out
+        text = entry.read_text()
+        on_disk = json.loads(text)
+        assert "defaults" not in on_disk and on_disk["defaults_sha256"] == digest
+        # the digest stands where the script was; the rest is as it was
+        assert list(on_disk) == ["cache_key", "version", "defaults_sha256", "images", "request_hash", "enqueued_at"]
+        assert on_disk["request_hash"] == "rq1" and on_disk["images"][0]["verified"] is True
+        assert text == json.dumps(on_disk, indent=2) + "\n"
+        for part in OLD_SECRET_PARTS:
+            assert part not in text and part not in out, part
+        assert stat.S_IMODE(entry.stat().st_mode) == 0o640, "the file's mode is kept"
+        assert new.read_bytes() == new_before
+        assert sorted(p.name for p in entry.parent.iterdir()) == ["build.metadata.json", "fw-sysupgrade.bin"], "no temporary file is left"
+        assert not posts and not gets and not downloads
+
+    def test_after_a_scrub_the_readers_agree_and_nothing_is_announced(self, monkeypatch, tmp_path, capsys):
+        entry = _old_entry(tmp_path, monkeypatch)
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 0
+        capsys.readouterr()
+        digest = hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+
+        assert fm._read_metadata(PROFILE, OLD_KEY)["defaults_sha256"] == digest
+        assert firmware.defaults_digest(fm._read_metadata(PROFILE, OLD_KEY)) == digest
+        assert fm._find_cached_firmware(PROFILE, OLD_KEY) == entry.parent, "still the file the cache answers from"
+        assert fm.cmd_show(SimpleNamespace(profile=PROFILE, hash=OLD_KEY)) == 0
+
+        shown = capsys.readouterr()
+        assert shown.err == ""
+        assert json.loads(shown.out)["defaults_sha256"] == digest
+
+    def test_an_entry_whose_digest_disagrees_is_left_as_it_is(self, monkeypatch, tmp_path, capsys):
+        entry = _old_entry(tmp_path, monkeypatch, defaults_sha256="f" * 64)
+        before = entry.read_bytes()
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 1
+
+        out = capsys.readouterr().out
+        assert "NOT scrubbed: it carries a defaults_sha256 that is not its script's" in out
+        assert "scrubbed 0 of 1 cached build(s)" in out
+        assert entry.read_bytes() == before
+
+    def test_the_legacy_file_name_is_rewritten_in_place(self, monkeypatch, tmp_path, capsys):
+        entry = _old_entry(tmp_path, monkeypatch, name=f"{OLD_KEY}.metadata.json")
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 0
+
+        assert sorted(p.name for p in entry.parent.iterdir()) == [f"{OLD_KEY}.metadata.json", "fw-sysupgrade.bin"]
+        on_disk = json.loads(entry.read_text())
+        assert "defaults" not in on_disk
+        assert on_disk["defaults_sha256"] == hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+
+    def test_the_profile_filter(self, monkeypatch, tmp_path, capsys):
+        _old_entry(tmp_path, monkeypatch, profile=PROFILE)
+        _old_entry(tmp_path, monkeypatch, profile="other_prof", cache_key="e" * 64)
+
+        assert fm.cmd_scrub(SimpleNamespace(profile="other_prof", apply=True)) == 0
+
+        out = capsys.readouterr().out
+        assert "images/other_prof/" in out and f"images/{PROFILE}/" not in out
+
+    def test_nothing_to_do(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 0
+
+        assert "no cached build holds its first-boot script in clear." in capsys.readouterr().out
+
+    def test_an_undeclared_flag_is_no_apply(self, monkeypatch, tmp_path, capsys):
+        """`main` always sets both; a caller that hands a bare namespace
+        gets the listing, never a rewrite."""
+        old = _old_entry(tmp_path, monkeypatch)
+        before = old.read_bytes()
+
+        assert fm.cmd_scrub(SimpleNamespace()) == 0
+
+        assert "first-boot script in clear" in capsys.readouterr().out
+        assert old.read_bytes() == before
 
 
 # ---------------------------------------------------------------------------

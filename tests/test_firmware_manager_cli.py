@@ -91,6 +91,8 @@ class TestMain:
         (["list"], "cmd_list"),
         (["show", "--profile", "p", "--hash", "h"], "cmd_show"),
         (["find", "--profile", "p"], "cmd_find"),
+        (["scrub"], "cmd_scrub"),
+        (["scrub", "--apply", "--profile", "p"], "cmd_scrub"),
     ])
     def test_dispatch(self, monkeypatch, argv, cmd):
         called = {}
@@ -104,6 +106,23 @@ class TestMain:
         monkeypatch.setattr(fm, "_ensure_gitignore", lambda: None)  # never touch the real gitignore
         assert fm.main() == 0
         assert cmd in called
+
+    def test_scrub_lists_unless_told_to_apply(self, monkeypatch):
+        """A rewrite is never the default: `scrub` lists, `--apply` acts."""
+        seen = {}
+
+        def fake_scrub(args):
+            seen.update(apply=args.apply, profile=args.profile)
+            return 0
+
+        monkeypatch.setattr(fm, "cmd_scrub", fake_scrub)
+        monkeypatch.setattr(fm, "_ensure_gitignore", lambda: None)
+        monkeypatch.setattr("sys.argv", ["firmware-manager.py", "scrub"])
+        assert fm.main() == 0
+        assert seen == {"apply": False, "profile": None}
+        monkeypatch.setattr("sys.argv", ["firmware-manager.py", "scrub", "--apply", "--profile", "p"])
+        assert fm.main() == 0
+        assert seen == {"apply": True, "profile": "p"}
 
     def test_unknown_command_exits_via_argparse(self, monkeypatch):
         monkeypatch.setattr("sys.argv", ["firmware-manager.py", "bogus"])

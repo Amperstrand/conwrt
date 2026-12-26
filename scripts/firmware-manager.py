@@ -7,6 +7,8 @@ Subcommands:
     list      Show all cached firmware images.
     show      Display full metadata for a specific firmware.
     find      Print the path to the latest cached firmware (for scripting).
+    scrub     Replace the first-boot script an old cache entry still holds in
+              clear with its sha256 digest (lists them first; --apply acts).
 """
 
 import argparse
@@ -15,6 +17,7 @@ import json
 import logging
 import os
 import re
+import stat
 import sys
 import time
 import urllib.error
@@ -152,6 +155,29 @@ def _metadata_path(profile: str, request_hash: str) -> Path:
     return IMAGES_DIR / profile / request_hash / "build.metadata.json"
 
 
+# Cache entries already announced as holding their script in clear (once
+# per file and process: `find` and the flash read the same entry repeatedly).
+_warned_plaintext_defaults: set[Path] = set()
+
+
+def _plaintext_defaults_warning(path: Path) -> str:
+    """What is said of a cache entry that still holds its first-boot script
+    in clear — one written before 2026-12-25. No part of the script is in it."""
+    shown = path
+    if path.is_relative_to(IMAGES_DIR):
+        shown = Path("images") / path.relative_to(IMAGES_DIR)
+    return "\n".join(
+        [
+            f"a cached build still holds its first-boot script in clear: {shown}",
+            "  It was written before 2026-12-25; since then a build's metadata keeps the sha256 of that script only.",
+            "  The script carries every secret baked into the image — the root password, a PSK,",
+            "  and the fleet salt when the fleet_identity preset was enabled.",
+            "  `firmware-manager.py scrub` lists such entries; `firmware-manager.py scrub --apply` replaces each script with its digest.",
+            "  A fleet salt that was ever requested from a public image builder, or sits in such an entry, is exposed: rotate it.",
+        ]
+    )
+
+
 def _read_metadata(profile: str, request_hash: str) -> Optional[dict[str, Any]]:
     path = _metadata_path(profile, request_hash)
     if not path.exists():
@@ -160,9 +186,75 @@ def _read_metadata(profile: str, request_hash: str) -> Optional[dict[str, Any]]:
             return None
         path = legacy_path
     try:
-        return json.loads(path.read_text())
+        meta = json.loads(path.read_text())
     except (json.JSONDecodeError, OSError):
         return None
+    if not isinstance(meta, dict):
+        return None
+    if meta.get("defaults") and path not in _warned_plaintext_defaults:
+        # Said on stderr whatever the logging configuration is: the `conwrt`
+        # CLI configures none. The file itself is not rewritten by a read.
+        _warned_plaintext_defaults.add(path)
+        loud("WARNING", _plaintext_defaults_warning(path))
+    return meta
+
+
+def _scrubbed_entry(meta: Mapping[str, Any]) -> dict[str, Any]:
+    """A cache entry with the first-boot script it still holds replaced by
+    its sha256 — what an entry written since 2026-12-25 holds instead. The
+    other keys are kept, in the entry's own order, the digest standing where
+    the script was; a digest the entry already carries is kept as it is."""
+    if not meta.get("defaults"):
+        return dict(meta)
+    scrubbed: dict[str, Any] = {}
+    for key, value in meta.items():
+        if key == "defaults":
+            scrubbed.setdefault("defaults_sha256", defaults_sha256(str(value)))
+        else:
+            scrubbed[key] = value
+    return scrubbed
+
+
+def _replace_file(path: Path, text: str) -> None:
+    """Write *text* to *path* through a temporary file beside it: a reader
+    sees the old file or the new one, never a half-written one. The file's
+    mode is kept."""
+    mode = stat.S_IMODE(path.stat().st_mode)
+    tmp = path.with_name(path.name + ".scrub-tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _cache_metadata_files(profile_filter: Optional[str]) -> list[tuple[Path, str]]:
+    """Every cache entry's metadata file with its profile: ``build.metadata.json``,
+    or the legacy ``<cache key>.metadata.json`` where only that exists."""
+    if not IMAGES_DIR.exists():
+        return []
+    found: list[tuple[Path, str]] = []
+    for profile_dir in sorted(IMAGES_DIR.iterdir()):
+        if not profile_dir.is_dir():
+            continue
+        if profile_filter and profile_dir.name != profile_filter:
+            continue
+        for hash_dir in sorted(profile_dir.iterdir()):
+            if not hash_dir.is_dir():
+                continue
+            canonical = hash_dir / "build.metadata.json"
+            legacy = hash_dir / f"{hash_dir.name}.metadata.json"
+            if canonical.is_file():
+                found.append((canonical, profile_dir.name))
+            elif legacy.is_file():
+                found.append((legacy, profile_dir.name))
+    return found
 
 
 def _find_cached_firmware(profile: str, request_hash: str) -> Optional[Path]:
@@ -1119,25 +1211,8 @@ def cmd_show(args: argparse.Namespace) -> int:
         )
         return 1
 
-    print(json.dumps(_shown_metadata(meta), indent=2))
+    print(json.dumps(_scrubbed_entry(meta), indent=2))
     return 0
-
-
-def _shown_metadata(meta: dict[str, Any]) -> dict[str, Any]:
-    """A cache entry the way it may be shown. An entry written before
-    2026-12-25 carries the first-boot script under ``defaults``; it is shown
-    as its digest, the way entries written since are stored. The file itself
-    is not rewritten."""
-    script = meta.get("defaults")
-    if not script:
-        return meta
-    shown: dict[str, Any] = {}
-    for key, value in meta.items():
-        if key == "defaults":
-            shown.setdefault("defaults_sha256", defaults_sha256(str(script)))
-        else:
-            shown[key] = value
-    return shown
 
 
 # ---------------------------------------------------------------------------
@@ -1205,6 +1280,83 @@ def cmd_find(args: argparse.Namespace) -> int:
 
     logger.error("metadata found but image files missing for profile='%s'", profile)
     return 1
+
+
+# ---------------------------------------------------------------------------
+# scrub subcommand
+# ---------------------------------------------------------------------------
+
+
+def cmd_scrub(args: argparse.Namespace) -> int:
+    """Replace the first-boot script an old cache entry still holds in clear
+    with its sha256 digest.
+
+    Without ``--apply`` this only lists them. Local files only: nothing is
+    sent anywhere, and nothing else in an entry is touched. An entry that
+    carries a ``defaults_sha256`` which is not its script's is left as it is
+    and reported — two facts disagree there, and this picks neither.
+    """
+    profile_filter: Optional[str] = getattr(args, "profile", None)
+    act: bool = bool(getattr(args, "apply", False))
+    held: list[Path] = []
+    left: list[Path] = []
+    for path, _profile in _cache_metadata_files(profile_filter):
+        try:
+            meta = json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError) as exc:
+            logger.error("cannot read %s: %s", path, exc)
+            return 1
+        if not isinstance(meta, dict) or not meta.get("defaults"):
+            continue
+        held.append(path)
+        shown = Path("images") / path.relative_to(IMAGES_DIR)
+        text = str(meta["defaults"])
+        if not act:
+            print(f"{shown}  first-boot script in clear: {len(text.encode())} bytes")
+            continue
+        digest = defaults_sha256(text)
+        stored = str(meta.get("defaults_sha256") or "")
+        if stored and stored != digest:
+            print(
+                f"{shown}  NOT scrubbed: it carries a defaults_sha256 that is not its script's "
+                f"({stored[:16]}... is not {digest[:16]}...); left as it is"
+            )
+            left.append(path)
+            continue
+        try:
+            _replace_file(path, json.dumps(_scrubbed_entry(meta), indent=2) + "\n")
+        except OSError as exc:
+            logger.error("cannot rewrite %s: %s", path, exc)
+            return 1
+        # A write is not done until it is read back.
+        try:
+            back = json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError) as exc:
+            logger.error("scrubbed %s cannot be read back: %s", path, exc)
+            return 1
+        if "defaults" in back or back.get("defaults_sha256") != digest:
+            logger.error("scrub of %s did not take", path)
+            return 1
+        _warned_plaintext_defaults.discard(path)
+        print(f"{shown}  scrubbed: first-boot script ({len(text.encode())} bytes) -> defaults_sha256 {digest}")
+
+    if not held:
+        print("no cached build holds its first-boot script in clear.")
+        return 0
+    if not act:
+        print()
+        print(
+            f"{len(held)} cached build(s) hold their first-boot script in clear. "
+            "`firmware-manager.py scrub --apply` replaces each script with its sha256 digest; "
+            "nothing else in the entry is touched, and nothing is sent anywhere."
+        )
+        print(
+            "A fleet salt that was ever requested from a public image builder, or sits in such an entry, "
+            "is exposed: rotate it (README, \"Fleet-wide secrets never go to a public image builder\")."
+        )
+        return 0
+    print(f"scrubbed {len(held) - len(left)} of {len(held)} cached build(s) that held their first-boot script in clear.")
+    return 1 if left else 0
 
 
 # ---------------------------------------------------------------------------
@@ -1345,6 +1497,22 @@ def main() -> int:
         help="Filter by image type",
     )
     p_find.set_defaults(func=cmd_find)
+
+    # -- scrub --
+    p_scrub = subparsers.add_parser(
+        "scrub",
+        help="Replace the first-boot script an old cache entry still holds in clear "
+             "with its sha256 digest (lists them first; --apply acts)",
+    )
+    p_scrub.add_argument(
+        "--profile", default=None,
+        help="Only this device profile's cache entries",
+    )
+    p_scrub.add_argument(
+        "--apply", action="store_true",
+        help="Rewrite the entries (without it, only list them). Local files only; nothing is sent",
+    )
+    p_scrub.set_defaults(func=cmd_scrub)
 
     args = parser.parse_args()
 
