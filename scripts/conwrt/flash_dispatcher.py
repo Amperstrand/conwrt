@@ -53,7 +53,7 @@ from platform_utils import (
 from flash.preflight import run_preflight_checks
 
 from conwrt.device_credentials import ensure_root_password
-from profile.plan import KmsReferenceError
+from profile.plan import KMS_REFERENCE_PREFIX, KmsReferenceError, is_secret_reference
 from conwrt.extreme import (
     _cleanup_extreme_tftp_assets,
     _setup_interface_ips,
@@ -776,9 +776,19 @@ def cmd_flash(args: argparse.Namespace) -> int:
             log(f"WARNING: missing dependencies: {', '.join(missing)}")
             log("Install via: opkg update && opkg install " + " ".join(missing))
 
-    # The profile is read before anything is flashed, on every path (the
-    # request-image branch reads it, the key lookup always does).
+    # Nothing that spells a `secret://` value where the root password is
+    # wanted gets past this point — the --password flag, the request-image
+    # branch's profile read, the key lookup's — so it is said in one line
+    # before any device contact, as `conwrt configure` says it: never a
+    # traceback, and never a flash that ends with the password audit
+    # refusing what was asked for.
     try:
+        if getattr(args, "password", None) and is_secret_reference(args.password):
+            raise KmsReferenceError(
+                "--password: the root password cannot be a key service reference yet "
+                f"({KMS_REFERENCE_PREFIX}<id>/root_pw is fleet identity v3, not built), nor a "
+                "value of any other secret:// scheme; give the password itself, or --no-password"
+            )
         if args.request_image and not args.ssh_key:
             cfg = _load_config()
             if cfg.ssh_public_key_path:
@@ -790,10 +800,6 @@ def cmd_flash(args: argparse.Namespace) -> int:
 
         ssh_key_path = _detect_ssh_key_path()
     except KmsReferenceError as exc:
-        # The profile spells a `secret://` value where the root password is
-        # wanted: not a profile this run can use. Said in one line before
-        # any device contact — as `conwrt configure` says it — never a
-        # traceback.
         log(f"  ✗ {exc}")
         return 2
 

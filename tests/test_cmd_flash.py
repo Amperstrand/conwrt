@@ -304,6 +304,35 @@ class TestCmdFlashRefusesAProfileItCannotRead(CmdFlashTestCase):
         self._assert_refused_before_anything(
             rc, out.getvalue() + err.getvalue(), "cannot be a key service reference yet", "root_pw")
 
+    def test_a_reference_as_the_password_flag(self):
+        # A prebuilt --image flash would carry the flag to the password
+        # audit after the flash: a unit flashed, and not with the password
+        # that was asked for. Refused here, before anything.
+        from contextlib import redirect_stderr
+
+        for value in ("secret://kms/mac:020000000001/root_pw", "secret://env/ROOT_PW"):
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                rc = self.run_cmd_flash(_make_args(password=value))
+            self._assert_refused_before_anything(
+                rc, out.getvalue() + err.getvalue(), "--password: the root password cannot be",
+                value.removeprefix("secret://"))
+        # With --request-image too: before any image is requested.
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            rc = self.run_cmd_flash(_make_args(password="secret://kms/mac:020000000001/root_pw",
+                                               request_image=True, ssh_key="/tmp/key"))
+        self._assert_refused_before_anything(
+            rc, out.getvalue() + err.getvalue(), "--password: the root password cannot be",
+            "mac:020000000001")
+        # A password that spells no reference goes on as before: past the
+        # refusal, into the key lookup and the (stand-in) state machine.
+        lookups = self.mocks["_detect_ssh_key_path"].call_count
+        self.assertEqual(self.mocks["_run_state_machine"].call_count, 0)
+        with redirect_stdout(io.StringIO()):
+            rc = self.run_cmd_flash(_make_args(password="example-password"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.mocks["_detect_ssh_key_path"].call_count, lookups + 1)
+        self.assertEqual(self.mocks["_run_state_machine"].call_count, 1)
+
 
 class TestCmdFlashModelAutoDetect(CmdFlashTestCase):
     def test_board_fingerprint_autodetects_model(self):
