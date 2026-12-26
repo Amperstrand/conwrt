@@ -162,14 +162,15 @@ _warned_plaintext_defaults: set[Path] = set()
 
 def _plaintext_defaults_warning(path: Path) -> str:
     """What is said of a cache entry that still holds its first-boot script
-    in clear — one written before 2026-12-25. No part of the script is in it."""
+    in clear — one written before 2026-12-26, when #1453 merged. No part of
+    the script is in it."""
     shown = path
     if path.is_relative_to(IMAGES_DIR):
         shown = Path("images") / path.relative_to(IMAGES_DIR)
     return "\n".join(
         [
             f"a cached build still holds its first-boot script in clear: {shown}",
-            "  It was written before 2026-12-25; since then a build's metadata keeps the sha256 of that script only.",
+            "  It was written before 2026-12-26; since then a build's metadata keeps the sha256 of that script only.",
             "  The script carries every secret baked into the image — the root password, a PSK,",
             "  and the fleet salt when the fleet_identity preset was enabled.",
             "  `firmware-manager.py scrub` lists such entries; `firmware-manager.py scrub --apply` replaces each script with its digest.",

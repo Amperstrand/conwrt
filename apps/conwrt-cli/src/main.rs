@@ -442,7 +442,9 @@ enum Command {
         /// Comma-separated extra packages baked into the image.
         #[arg(long, value_delimiter = ',')]
         packages: Vec<String>,
-        /// First-boot defaults script file (uci commands), baked in.
+        /// First-boot defaults script file (uci commands), baked in. Handed
+        /// to the builder as it is — see `--asu-base` for the one thing that
+        /// is refused.
         #[arg(long)]
         defaults: Option<PathBuf>,
         /// Images cache root (default: `images/`).
@@ -450,10 +452,13 @@ enum Command {
         images_root: PathBuf,
         /// ASU base URL (default: the public instance; env
         /// CONWRT_ASU_BASE overrides; tests point this at a mock). A
-        /// `--defaults` file that carries fleet-wide secret material is
-        /// refused for a builder whose exact origin is not listed in
-        /// CONWRT_SELF_HOSTED_ASU (CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU=1
-        /// sends it, with a warning).
+        /// `--defaults` file conwrt rendered with a fleet-wide secret in it
+        /// (its first line is `# conwrt-fleet-secret: yes`), or one that
+        /// carries a v1 fleet derivation line, is refused for a builder
+        /// whose exact origin is not listed in CONWRT_SELF_HOSTED_ASU
+        /// (CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU=1 sends it, with a
+        /// warning). A salt written any other way, with neither of those
+        /// two marks, is not recognised: the file is sent.
         #[arg(long, env = "CONWRT_ASU_BASE")]
         asu_base: Option<String>,
         /// Directory containing `*.json` model files.

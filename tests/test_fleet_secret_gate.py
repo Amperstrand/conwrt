@@ -1366,7 +1366,7 @@ class TestTheCacheHoldsNoSecret:
 # An entry written before still holds its script in clear
 # ---------------------------------------------------------------------------
 
-# What a build cached before 2026-12-25 keeps under ``defaults``: the whole
+# What a build cached before 2026-12-26 (#1453) keeps under ``defaults``: the whole
 # first-boot script, the root password in it.
 OLD_SCRIPT = "(\nprintf '%s\\n%s\\n' \"$(echo 'cGxhY2Vob2xkZXI=' | base64 -d)\" x | passwd root\n) || exit 1"
 OLD_SECRET_PARTS = ("passwd root", "cGxhY2Vob2xkZXI", OLD_SCRIPT)
@@ -1376,7 +1376,7 @@ NEW_KEY = "b" * 64
 
 def _old_entry(tmp_path: Path, monkeypatch, profile: str = PROFILE, cache_key: str = OLD_KEY,
                name: str = "build.metadata.json", **fields) -> Path:
-    """A cache entry as firmware-manager wrote it before 2026-12-25, with an
+    """A cache entry as firmware-manager wrote it before 2026-12-26, with an
     image beside it so `find` and the flash have something to return."""
     monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
     monkeypatch.setattr(firmware, "IMAGES_DIR", tmp_path / "images")
@@ -1411,7 +1411,7 @@ class TestAnEntryWrittenBeforeIsAnnounced:
 
         shown = capsys.readouterr()
         assert shown.err.startswith(ANNOUNCED + f"images/{PROFILE}/{OLD_KEY}/build.metadata.json\n")
-        assert "written before 2026-12-25" in shown.err
+        assert "written before 2026-12-26" in shown.err
         assert "`firmware-manager.py scrub --apply`" in shown.err and "rotate it" in shown.err
         assert shown.err.count("WARNING") == 1
         for part in OLD_SECRET_PARTS:
@@ -1462,7 +1462,7 @@ class TestAnEntryWrittenBeforeIsAnnounced:
         "fields", [{}, {"defaults": None}, {"defaults": ""}, {"defaults_sha256": "c" * 64}]
     )
     def test_an_entry_without_a_script_is_not(self, monkeypatch, tmp_path, capsys, fields):
-        """What is written since 2026-12-25: a digest, or nothing — and a
+        """What is written since 2026-12-26: a digest, or nothing — and a
         null or empty script is no script."""
         monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
         build = tmp_path / "images" / PROFILE / OLD_KEY
