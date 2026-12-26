@@ -21,6 +21,7 @@ from profile.plan import (
     StepKind,
     carries_kms_reference,
     check_kms_reference,
+    is_secret_reference,
     kms_references,
 )
 from profile.wifi import (
@@ -365,7 +366,8 @@ def _record_kms_references(step: ProfileStep) -> ProfileStep:
     the key of a Wi-Fi step — so the applier needs no pattern of its own.
     A first-boot script has no host to ask the key service, so one that
     carries a reference is dropped and the step is applied after install only
-    (`profile.apply.apply_plan`); nothing is baked in its place.
+    (`profile.apply.apply_plan`); nothing is baked in its place. A
+    ``secret://`` that is no reference is refused, whatever route it took.
     """
     texts = [step.configure_script, render_shell(step.ops) if step.ops else ""]
     key = step.wifi_params.get("key")
@@ -377,6 +379,22 @@ def _record_kms_references(step: ProfileStep) -> ProfileStep:
             if reference not in found:
                 found.append(reference)
     step.kms_references = tuple(found)
+    # Fail closed, whatever route it took: a `secret://` in what the step
+    # sends that is not one whole reference — a value of another scheme,
+    # one that text was glued to — would reach the unit (or an image) as
+    # if it were the key. A parameter that spells one is refused where it
+    # is read (`use_cases._validate_param`); this holds for a step put
+    # together any other way.
+    for text in [*texts, step.firstboot_script]:
+        leftover = text
+        for reference in kms_references(text):
+            leftover = leftover.replace(reference, "")
+        if is_secret_reference(leftover):
+            raise KmsReferenceError(
+                f"step {step.label!r}: what it would send carries a \"secret://\" value that is not "
+                f"one key service reference ({KMS_REFERENCE_PREFIX}<id>/<purpose>) — nothing "
+                "resolves it here; give the value itself"
+            )
     if step.firstboot_script and carries_kms_reference(step.firstboot_script):
         baked = kms_references(step.firstboot_script)
         step.firstboot_script = ""
@@ -419,15 +437,16 @@ def build_plan(
     plan = ProfilePlan(mode=mode, model_capabilities=caps)
     steps: list[ProfileStep] = []
 
-    if password and KMS_REFERENCE_PREFIX in password:
-        # Not this layer's to resolve yet: a root password from the key
-        # service is fleet identity v3, where the value reaches the unit
-        # through one setter that records it first. Left alone, the reference
-        # would be baked into an image as the literal password.
+    if password and is_secret_reference(password):
+        # Not this layer's to resolve: a root password from the key service
+        # is fleet identity v3, where the value reaches the unit through one
+        # setter that records it first; a reference of another scheme is
+        # resolved nowhere here. Left alone, either would be baked into an
+        # image as the literal password.
         raise KmsReferenceError(
             "password: the root password cannot be a key service reference yet "
-            f"({KMS_REFERENCE_PREFIX}<id>/root_pw is fleet identity v3, not built); "
-            "give the password itself, or none"
+            f"({KMS_REFERENCE_PREFIX}<id>/root_pw is fleet identity v3, not built), nor a "
+            "value of any other secret:// scheme; give the password itself, or none"
         )
     if cfg.wifi_sta:
         check_kms_reference(cfg.wifi_sta.key, "[network.sta] key")

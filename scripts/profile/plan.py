@@ -86,7 +86,15 @@ FLEET_SECRET_MARKER = "# conwrt-fleet-secret: yes"
 # `wifi:<net>`. The Rust planner holds the same two patterns as literals
 # (`conwrt_profiles::secrets::KMS_ID_PATTERN` and `KMS_PURPOSE_PATTERN`); a
 # test reads them as text and holds them equal to these — nothing is compiled.
+#
+# A value spelled with any other `secret://` scheme (`secret://env/…`,
+# `secret://file/…` — ADR-0006, resolved on the Rust apply paths) is refused
+# where the plan is built, as a malformed reference is
+# (`check_kms_reference`): nothing on this path resolves it, and sent as
+# written it would reach the unit as if it were the key.
 
+#: How a reference of every `secret://` scheme begins.
+SECRET_SCHEME_PREFIX = "secret://"
 KMS_REFERENCE_PREFIX = "secret://kms/"
 KMS_ID_PATTERN = r"mac:[0-9a-f]{12}(?:#[1-9][0-9]*)?"
 KMS_PURPOSE_PATTERN = (
@@ -105,9 +113,10 @@ KMS_REFERENCE_IN_TEXT_RE = re.compile(
 
 
 class KmsReferenceError(ValueError):
-    """A value that tries to name a key of the key service and is not one
-    well-formed reference. Raised where the plan is built, so a typo is
-    caught by the dry run — not written to a unit as if it were the key.
+    """A value that spells a ``secret://`` reference and is not one
+    well-formed key service reference. Raised where the plan is built, so
+    a typo — or a reference of a scheme nothing resolves here — is caught
+    by the dry run, not written to a unit as if it were the key.
     The message names the field and the rule, never the value."""
 
 
@@ -126,23 +135,37 @@ def carries_kms_reference(text: str) -> bool:
     return KMS_REFERENCE_IN_TEXT_RE.search(text or "") is not None
 
 
+def is_secret_reference(value: str) -> bool:
+    """Whether *value* spells a reference of a ``secret://`` scheme — the
+    key service's or another's. Every field that may carry a key asks this
+    first (`check_kms_reference`, the root password's guards), so a value
+    that is no key service reference is refused everywhere alike."""
+    return SECRET_SCHEME_PREFIX in value
+
+
 def check_kms_reference(value: str, where: str) -> str:
     """*value* as a field that may name a key of the key service.
 
-    A value with no `secret://kms/` in it is returned as it is. One with it
-    must be exactly one reference: anything else — a bad identifier or
-    purpose, a reference glued to other text — is refused, because it would
-    otherwise travel into a script unresolved and reach the unit written as
-    if it were the key.
+    A value that spells no ``secret://`` reference is returned as it is.
+    One that does must be exactly one key service reference: anything
+    else — a value of another ``secret://`` scheme (``secret://env/…``,
+    ``secret://file/…``), a bad identifier or purpose, a reference glued
+    to other text — is refused, because it would otherwise travel into a
+    script unresolved and reach the unit written as if it were the key.
+
+    The other schemes belong to the Rust apply paths (ADR-0006): their
+    planner accepts them and their store resolves them. Nothing on this
+    path does — the only resolver here is the key service's.
     """
-    if KMS_REFERENCE_PREFIX not in value:
+    if not is_secret_reference(value):
         return value
     if KMS_REFERENCE_RE.fullmatch(value) is None:
         raise KmsReferenceError(
-            f"{where}: a value that contains \"{KMS_REFERENCE_PREFIX}\" must be exactly one key service "
+            f"{where}: a value that contains \"secret://\" must be exactly one key service "
             f"reference, {KMS_REFERENCE_PREFIX}<id>/<purpose>, with <id> = mac:<12 lowercase hex> "
             "optionally followed by #n, and <purpose> one of root_pw, ssh_hostkey, wg, wg_psk, "
-            "nostr, provision_key, age, wifi:<net>"
+            "nostr, provision_key, age, wifi:<net> — no other secret:// scheme is resolved where "
+            "this plan is applied"
         )
     return value
 

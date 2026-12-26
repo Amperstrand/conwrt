@@ -46,11 +46,13 @@ from profile.plan import (  # noqa: E402
     KMS_ID_PATTERN,
     KMS_PURPOSE_PATTERN,
     KMS_REFERENCE_PREFIX,
+    SECRET_SCHEME_PREFIX,
     KmsReferenceError,
     ProfilePlan,
     ProfileStep,
     StepKind,
     check_kms_reference,
+    is_secret_reference,
     kms_reference_steps,
     kms_references,
 )
@@ -185,21 +187,36 @@ class TestTheReferenceGrammar:
         assert check_kms_reference("example-password", "[network.ap] key") == "example-password"
         assert check_kms_reference(REF_WIFI, "[network.ap] key") == REF_WIFI
 
+    def test_the_scheme_prefix_is_what_every_guard_asks_of_a_value(self):
+        # One predicate behind the parameter check and the root password's
+        # guards: a value of ANY `secret://` scheme is looked at, and only a
+        # well-formed key service reference passes.
+        assert SECRET_SCHEME_PREFIX == "secret://"
+        assert KMS_REFERENCE_PREFIX == SECRET_SCHEME_PREFIX + "kms/"
+        assert is_secret_reference(REF_WG) and is_secret_reference("prefix secret://env/X suffix")
+        assert not is_secret_reference("example-password") and not is_secret_reference("")
+
     @pytest.mark.parametrize("value", [
         "secret://kms/bad", f"secret://kms/{ID}", f"secret://kms/{ID}/", f"secret://kms/{ID}/nope",
         f"prefix-{REF_WG}", f"{REF_WG}-suffix", f"{REF_WG} {REF_WIFI}", "secret://kms/", "secret://kms//",
         "secret://kms/mac:020000000001/wifi:has.dot", "secret://kms/mac:020000000001/wifi:",
+        # A reference of another scheme (the Rust apply paths', ADR-0006):
+        # nothing on this path resolves it, so it is refused the same way.
+        "secret://env/EXAMPLE_PSK", "secret://file/etc/example.psk", "secret://", "secret://kms",
+        "secret://other/x", "https://example.org/secret://kms/x",
     ])
-    def test_anything_else_with_the_prefix_is_refused_by_name_not_by_value(self, value):
+    def test_anything_else_that_spells_a_secret_is_refused_by_name_not_by_value(self, value):
         with pytest.raises(KmsReferenceError) as raised:
             check_kms_reference(value, "[network.ap] key")
         message = str(raised.value)
         assert isinstance(raised.value, ValueError)
-        assert message.startswith("[network.ap] key: a value that contains \"secret://kms/\" must be exactly one")
+        assert message.startswith('[network.ap] key: a value that contains "secret://" must be exactly one')
         assert "mac:<12 lowercase hex>" in message and "wifi:<net>" in message
-        # The prefix appears as often as the rule itself names it, and the
+        assert "no other secret:// scheme is resolved where this plan is applied" in message
+        # The scheme appears as often as the rule itself names it, and the
         # value that broke it no further time.
-        assert message.count(KMS_REFERENCE_PREFIX) == 2, message
+        assert message.count(SECRET_SCHEME_PREFIX) == 3, message
+        assert message.count(KMS_REFERENCE_PREFIX) == 1, message
 
 
 class TestThePlannerAcceptsTheReference:
@@ -328,7 +345,8 @@ class TestThePlannerAcceptsTheReference:
 
     def test_no_use_case_is_broken_by_the_check(self):
         # Every preset still builds its plan with its generic placeholders:
-        # the reference check refuses a value only when it carries the prefix.
+        # the reference check refuses a value only when it spells a
+        # `secret://` reference — and no preset's defaults do.
         from model_loader import list_models
         from use_cases import registry
         ids = [m["id"] for m in list_models()]
@@ -344,6 +362,138 @@ class TestThePlannerAcceptsTheReference:
             assert kms_reference_steps(plan) == [], name
             built += 1
         assert built >= 20
+
+
+# ---------------------------------------------------------------------------
+# A value of another `secret://` scheme is refused where the plan is built
+# ---------------------------------------------------------------------------
+
+
+class TestAValueOfAnotherSecretSchemeIsRefused:
+    """``secret://env/…`` and ``secret://file/…`` are references of the Rust
+    apply paths (ADR-0006). Nothing on this path resolves them: written to
+    a unit as given, they would BE the "key", and the run would read as
+    configured. So they are refused where the plan is built, exactly as a
+    malformed reference is, on every field that may carry a key."""
+
+    OTHER = ["secret://env/EXAMPLE_PSK", "secret://file/etc/example.psk", "secret://", "secret://other/x"]
+
+    @pytest.mark.parametrize("value", OTHER)
+    def test_in_a_use_case_parameter(self, value):
+        with pytest.raises(KmsReferenceError) as raised:
+            apply_defaults("wireguard-client", {"private_key": value})
+        assert str(raised.value).startswith(
+            "use case 'wireguard-client' param 'private_key': a value that contains \"secret://\"")
+        # Of the value, nothing beyond the scheme the rule itself names.
+        rest = value.removeprefix(SECRET_SCHEME_PREFIX)
+        assert rest == "" or rest not in str(raised.value)
+        # And so by the plan, in every mode.
+        for mode in ("asu_build", "preview", "post_install"):
+            with pytest.raises(KmsReferenceError, match="use case 'wireguard-client' param 'private_key'"):
+                _plan(_wireguard_cfg(private_key=value), mode=mode)
+
+    @pytest.mark.parametrize("value", OTHER)
+    def test_in_a_wifi_key(self, value):
+        with pytest.raises(KmsReferenceError, match=r"\[\[network\.ap\]\] key"):
+            build_plan(ConwrtConfig(wifi_aps=[WifiAPConfig(ssid="example", key=value)]), model_id=MODEL)
+        with pytest.raises(KmsReferenceError, match=r"\[network\.sta\] key"):
+            build_plan(ConwrtConfig(wifi_sta=WifiSTAConfig(ssid="example", key=value)), model_id=MODEL)
+
+    def test_inside_a_list_parameter_the_way_net_roles_takes_its_uplinks(self):
+        # A list parameter is a list of tables with a key in each
+        # (`uplinks[i].key`): the check reaches it and names the element.
+        for bad in ["secret://kms/bad", "secret://file/etc/example.psk", f"prefix-{REF_WIFI}"]:
+            with pytest.raises(KmsReferenceError) as raised:
+                apply_defaults("net-roles", {"uplinks": [
+                    {"type": "ethernet", "vlan": 10},
+                    {"type": "wifi", "ssid": "example-upstream", "key": bad},
+                ]})
+            message = str(raised.value)
+            assert message.startswith("use case 'net-roles' param 'uplinks[1]': a value that contains \"secret://\"")
+            assert bad.replace("secret://", "") not in message
+
+    def test_a_reference_inside_a_list_parameter_is_carried_as_one(self):
+        plan = _plan(ConwrtConfig(use_cases=[UseCaseConfig(name="net-roles", params={
+            "uplinks": [{"type": "wifi", "ssid": "example-upstream", "key": REF_WIFI}]})]))
+        step = next(s for s in plan.steps if s.use_case_name == "net-roles")
+        assert step.kms_references == (REF_WIFI,)
+        assert REF_WIFI in render_shell(step.ops) or REF_WIFI in step.configure_script
+        assert step.firstboot_script == "" and step.include_in_asu is False
+
+    def test_a_table_key_that_spells_one_is_refused_without_being_repeated(self):
+        # The keys of a table are checked like its values; a key is never
+        # repeated in the message, so the message stays free of the value.
+        import use_cases as use_cases_pkg
+        from use_cases import ParamDef, UseCase
+
+        name = "tables-example"
+        use_cases_pkg.register(UseCase(
+            name=name, description="a stand-in: takes a list of tables",
+            params={"tables": ParamDef(type=list, default=[])},
+            build_configure=lambda p: "".join(f"printf '%s' '{v}' >> /etc/example/keys\n"
+                                              for t in p["tables"] for v in t.values()),
+        ))
+        try:
+            for table in ({"key": "secret://kms/bad"}, {"secret://kms/bad": "example"}):
+                with pytest.raises(KmsReferenceError) as raised:
+                    apply_defaults(name, {"tables": [{"note": "plain"}, table]})
+                message = str(raised.value)
+                assert message.startswith(f"use case '{name}' param 'tables[1]': a value that contains \"secret://\"")
+                assert "secret://kms/bad" not in message
+            # A well-formed reference in a table is carried as one.
+            step = next(s for s in _plan(ConwrtConfig(use_cases=[UseCaseConfig(
+                name=name, params={"tables": [{"key": REF_WG}]})])).steps if s.use_case_name == name)
+            assert step.kms_references == (REF_WG,) and REF_WG in step.configure_script
+            assert step.firstboot_script == ""
+        finally:
+            use_cases_pkg._registry.pop(name, None)
+
+    def test_a_step_that_comes_to_carry_one_by_another_route_is_refused_by_its_name(self):
+        # Fail closed whatever route it took. A parameter is refused where
+        # it is read; a step whose script carries a `secret://` that is not
+        # one whole reference — a builder having glued text to one, or having
+        # written a value of another scheme — is refused where the plan is
+        # built, by the step's name.
+        import use_cases as use_cases_pkg
+        from profile.builder import _record_kms_references
+        from use_cases import ParamDef, UseCase
+
+        def step(script: str, firstboot: str = "") -> ProfileStep:
+            return ProfileStep(kind=StepKind.USE_CASE, label="use case: glued", use_case_name="glued",
+                               configure_script=script, firstboot_script=firstboot)
+
+        for script in (f"key='{REF_WG}-suffix'\n", "key='secret://file/etc/example.psk'\n",
+                       f"key='{REF_WG}' && key2='secret://kms'\n"):
+            with pytest.raises(KmsReferenceError) as raised:
+                _record_kms_references(step(script))
+            message = str(raised.value)
+            assert message.startswith(
+                "step 'use case: glued': what it would send carries a \"secret://\" value that is not "
+                "one key service reference")
+            assert script.strip() not in message and "example.psk" not in message
+        # In a first-boot script too: nothing there could resolve it either.
+        with pytest.raises(KmsReferenceError, match="what it would send carries"):
+            _record_kms_references(step("", firstboot="key='secret://env/EXAMPLE_PSK'\n"))
+        # A reference whole — in either script — and a plain script pass.
+        kept = _record_kms_references(step(f"key='{REF_WG}' && echo done\n", firstboot=f"key='{REF_WG}'\n"))
+        assert kept.kms_references == (REF_WG,) and kept.firstboot_script == ""
+        assert _record_kms_references(step("uci commit network\n")).kms_references == ()
+
+        # And through the builder: a use case that glues text to a reference
+        # its parameter honestly passed.
+        name = "glued-example"
+        use_cases_pkg.register(UseCase(
+            name=name, description="a stand-in: glues text to its key",
+            params={"key": ParamDef(required=True)},
+            build_configure=lambda p: f"key='{p['key']}-suffix'\n", configure_via="ssh",
+        ))
+        try:
+            with pytest.raises(KmsReferenceError, match="step 'use case: glued-example': what it would send carries"):
+                _plan(ConwrtConfig(use_cases=[UseCaseConfig(name=name, params={"key": REF_WG})]))
+            plain = _plan(ConwrtConfig(use_cases=[UseCaseConfig(name=name, params={"key": "example-value"})]))
+            assert next(s for s in plain.steps if s.use_case_name == name).kms_references == ()
+        finally:
+            use_cases_pkg._registry.pop(name, None)
 
 
 # ---------------------------------------------------------------------------
@@ -932,6 +1082,29 @@ class TestTheRootPasswordIsNotAReferenceYet:
         assert "cannot be a key service reference yet" in out and "Traceback" not in out + err
         assert f"secret://kms/{ID}/root_pw" not in out
 
+    @pytest.mark.parametrize("value", [
+        "secret://env/ROOT_PW", "secret://file/etc/example.pw", "secret://",
+    ])
+    def test_a_value_of_another_secret_scheme_is_refused_by_every_guard_too(self, value, tmp_path, monkeypatch):
+        # Set as given, the unit's root password would be that literal —
+        # a spelling anyone who knows the convention can type.
+        from config import load_config
+        from conwrt import device_credentials
+
+        def forbidden(*args, **kwargs):
+            raise AssertionError("the audit dialled the unit")
+
+        with pytest.raises(KmsReferenceError, match="nor a value of any other secret:// scheme"):
+            build_plan(_wireguard_cfg(), model_id=MODEL, password=value)
+        audit = device_credentials.ensure_root_password(IP, None, provided=value, log_fn=Log(), runner=forbidden)
+        assert audit.ok is False and audit.changed is False
+        assert "nor can a value of any other secret:// scheme" in audit.reason
+        config = tmp_path / "config.toml"
+        config.write_text(f'[password]\nmode = "{value}"\n')
+        monkeypatch.setenv("CONWRT_CONFIG", str(config))
+        with pytest.raises(KmsReferenceError, match="nor a value of any other secret:// scheme"):
+            load_config()
+
     def test_configure_with_a_reference_as_the_password_flag_fails_by_name(self, monkeypatch, capsys):
         from conwrt import commands_configure
         monkeypatch.setattr(commands_configure, "_load_config", lambda: ConwrtConfig())
@@ -943,8 +1116,10 @@ class TestTheRootPasswordIsNotAReferenceYet:
         assert "cannot be the root password yet (fleet identity v3)" in out
         assert "password hardening incomplete" in out
 
-    def test_the_two_spellings_of_the_prefix_agree(self):
+    def test_the_two_spellings_of_the_scheme_prefix_agree(self):
+        # `conwrt.device_credentials` takes no import from the plan layer;
+        # its own literal is held equal to the plan's.
         from conwrt import device_credentials
-        assert device_credentials._KMS_REFERENCE_PREFIX == KMS_REFERENCE_PREFIX
+        assert device_credentials._SECRET_SCHEME_PREFIX == SECRET_SCHEME_PREFIX
 
 

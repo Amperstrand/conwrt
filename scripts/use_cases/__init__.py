@@ -132,9 +132,30 @@ def _validate_param(name: str, pname: str, pdef: ParamDef, value: Any) -> Any:
         # key service (profile/plan.py, "Per-device keys from the fleet key
         # service"). A well-formed one is an ordinary string from here on —
         # each builder writes it into its script as any value, and the
-        # applier resolves it; one that is not well-formed is refused now.
+        # applier resolves it; one that is not well-formed, or of another
+        # `secret://` scheme, is refused now.
         check_kms_reference(value, f"use case '{name}' param '{pname}'")
+    elif isinstance(value, (list, tuple, dict)):
+        _check_nested(name, pname, value)
     return value
+
+
+def _check_nested(name: str, pname: str, value: Any, path: str = "") -> None:
+    """`check_kms_reference` on every string inside a list or a table
+    parameter — a list of uplinks is a list of tables with a key in each.
+    A list index is added to the param's name (it is no operator's text);
+    a table's keys are not: a key that spells a reference is refused like
+    any other string, under its table's own name, so that no key is
+    repeated in a message."""
+    if isinstance(value, str):
+        check_kms_reference(value, f"use case '{name}' param '{pname}{path}'")
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _check_nested(name, pname, item, f"{path}[{index}]")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            _check_nested(name, pname, key, path)
+            _check_nested(name, pname, item, path)
 
 
 def _discover() -> None:

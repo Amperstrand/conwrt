@@ -418,17 +418,18 @@ def load_config(path: Optional[Path] = None) -> ConwrtConfig:
         hostname_pattern=raw.get("device", {}).get("hostname_pattern", "static"),
     )
     literal = cfg.password_literal
-    if literal and "secret://kms/" in literal:
-        # One guard for every path that reads the profile: a key service
-        # reference is not a password, and the root password does not come
-        # from the key service yet (fleet identity v3). Read as a password,
-        # the reference would be baked into an image, or set on the unit and
-        # written to the credentials file.
-        from profile.plan import KmsReferenceError
+    from profile.plan import KmsReferenceError, is_secret_reference
+    if literal and is_secret_reference(literal):
+        # One guard for every path that reads the profile: a `secret://`
+        # reference is not a password — the root password does not come
+        # from the key service yet (fleet identity v3), and a reference of
+        # another scheme is resolved nowhere here. Read as a password, it
+        # would be baked into an image, or set on the unit and written to
+        # the credentials file.
         raise KmsReferenceError(
             "[password] mode: the root password cannot be a key service reference yet "
-            "(secret://kms/<id>/root_pw is fleet identity v3, not built); give the password "
-            "itself, or `random` or `key-only`"
+            "(secret://kms/<id>/root_pw is fleet identity v3, not built), nor a value of "
+            "any other secret:// scheme; give the password itself, or `random` or `key-only`"
         )
     if cfg.password_is_key_only and cfg.password_mode != "key-only":
         # Said once, where the file is read: the word was a root password once.
