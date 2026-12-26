@@ -619,9 +619,10 @@ def apply_plan(
             if problem:
                 _log(f"  ✗ apply refused: {problem} — nothing was sent")
                 return ""
-            resolved = _resolve_references(plan, resolve_secret, _log)
-            if resolved is None:
+            step_resolutions = _resolve_references(plan, resolve_secret, _log)
+            if step_resolutions is None:
                 return ""
+            resolved = step_resolutions
         return _apply_over_ssh(plan, ip, ssh_key, _log, resolved)
     finally:
         # However the run ended, no value this run fetched outlives it.
