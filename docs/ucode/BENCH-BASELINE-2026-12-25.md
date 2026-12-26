@@ -195,6 +195,14 @@ interpreters in the host harness.
 | modules | `uci fs ubus uloop` + `digest html log math nl80211 rtnl uclient lucihttp` | same; `jq` absent, `jsonfilter` present |
 | templates, `%J`, `??`, ternary, `for (let k, v in …)`, `switch` | compile and run | compile and run |
 
+The regexp row, reproduced off the unit on 2026-12-26: the snippets of that measurement
+were run again on host builds of all three interpreters — `85922056`, `b885dd0f` (the
+pin) and a 2026-11-14 build — with the unit's results and its byte offsets (28, 15, 51
+and 34).
+`re.test()`, `re.find()` and `regexp(…).find()` fail with the same `Reference error`
+(exit 254); `replace()`, `split()` and `match()` work. It is a property of these
+interpreters, not of 25.12.7 alone. So it is a rule, not an open discrepancy.
+
 ### Does a flag on the command line reach `ARGV`?
 
 **Yes, on 25.12.7.** `ucode - --dry-run` gives `[ "--dry-run" ]`; `ucode - --dry-run

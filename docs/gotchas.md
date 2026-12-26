@@ -30,6 +30,9 @@ Vendor-recovery flashes write kernel+squashfs but not rootfs_data. The surviving
 **Fix (code):** lockout-critical uci-defaults must exit non-zero on failure (the script is retained and retried next boot) and must verify their effect before disabling password auth — see `_ssh_key_firstboot` in `scripts/profile/builder.py` and the mount-namespace sandbox test in `tests/test_builder_helpers.py`.
 **Fix (ops):** after a recovery flash, `ls /etc/uci-defaults/` is the first thing to check (serial/failsafe); a wiped overlay (`firstboot`) is the only sure cure for stale-overlay shadows.
 
+### A keep-config sysupgrade keeps the conffiles, not the packages
+`sysupgrade` with the config kept restores what is on the keep list (`/etc/config`, keys, the password) and nothing else of the overlay: on that image layout (a jffs2 overlay) the overlay is rebuilt from the kept-file set, every package installed on top of the old image is gone, and the image's own defaults return. A keep-config release upgrade is therefore not "the unit, plus a new release" — a package a recipe installed has to be installed again. Measured 2026-12-25 on a WS-AP3915i going 25.12.6 → 25.12.7 (`docs/ucode/BENCH-BASELINE-2026-12-25.md`, "The upgrade itself").
+
 ## ASU (Attended Sysupgrade) API
 
 ### User-Agent blocking

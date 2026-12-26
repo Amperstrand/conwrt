@@ -110,9 +110,11 @@ usage error. A dry run never discards anything.
   refused, commit means a changed file, names checked, the flag renamed) have run on the
   host only.
 - The exit-4 branch "changes were staged but the file is byte-identical". No valid plan
-  reaches it: libuci records no delta for a set to the value already in the file, and a
-  plan that would stage a net-zero change fails its own readback first. It is a safety
-  net, verified by reading.
+  reaches it (tried 2026-12-26): libuci records no delta for a set to the value already
+  in the file, and a plan that would stage a net-zero change - an option deleted and set
+  back, or set to another value and back - fails its own readback first, exit 2. It is a
+  safety net for the case a review found, names that libuci accepts through its API but
+  never writes; the name checks stop those before anything is staged.
 - Creating a config file that does not exist yet, making a rerun a no-op (it is refused
   today; upsert and set semantics for lists are U3), values other than strings and lists
   of strings, and a per-op timeout (the host enforces one).
