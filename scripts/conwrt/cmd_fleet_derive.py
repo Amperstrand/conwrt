@@ -19,13 +19,16 @@ config.toml — the environment wins. Without both the command exits 2 and
 names them.
 
 What comes back is the service's response, on stdout — or in ``--out``, a
-new file created 0600 and refused when it exists. A value is written
+new file created 0600, refused before the service is asked when its name
+is taken (a file, a symbolic link, a directory). A value is written
 nowhere else: not to stderr, not to a log. ``--check`` prints the request
-and sends nothing, and reads no endpoint.
+and sends nothing, and reads no endpoint; its one note goes to stdout as
+well — stderr carries errors only.
 
 Exit codes: 0 served; 1 the service refused, could not be reached, or the
 output file exists; 2 usage — a bad identifier or purpose, the endpoint not
-configured, a flag that does not combine. Every error is one line.
+configured, a timeout that is not a positive finite number, a flag that
+does not combine. Every error is one line.
 
 Not in this command: the Rust apply paths (``conwrt profile apply
 --execute``, ``conwrt apply``) do not resolve a ``secret://kms/…``
@@ -38,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -112,14 +116,37 @@ def _endpoint() -> kms.KmsEndpoint:
     return kms.load_endpoint(section)
 
 
+def _out_refusal(path: Path) -> str:
+    """Why *path* cannot hold the response — one line, or ``""`` when it
+    can. Looked at before the service is asked (a derivation is audited
+    there, and one whose answer cannot be written is a needless one) and
+    again when the file is made."""
+    if os.path.lexists(path):
+        # lexists: a dangling symbolic link is a name that is taken too.
+        if path.is_dir() and not os.path.islink(path):
+            return "it is a directory"
+        return "the file exists; it is never overwritten"
+    if not path.parent.is_dir():
+        return "the directory it would sit in is not there"
+    return ""
+
+
+def _say_out_refusal(path: Path, why: str) -> int:
+    print(f"{_NAME}: error: --out {path}: {why}", file=sys.stderr)
+    return 1
+
+
 def _write_response(response: dict, out: str) -> int:
     """The response into a new file, 0600; an existing one is never touched."""
     path = Path(out).expanduser()
+    why = _out_refusal(path)
+    if why:
+        return _say_out_refusal(path, why)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
-        print(f"{_NAME}: error: --out {path}: the file exists; it is never overwritten", file=sys.stderr)
-        return 1
+        # A name that was taken between the look and the create.
+        return _say_out_refusal(path, "the file exists; it is never overwritten")
     except OSError as exc:
         print(f"{_NAME}: error: --out {path}: {exc.strerror or exc}", file=sys.stderr)
         return 1
@@ -149,13 +176,21 @@ def cmd_fleet_derive(args: argparse.Namespace) -> int:
             print(f"{_NAME}: error: --check sends nothing, so --out has nothing to hold; "
                   "the request is printed", file=sys.stderr)
             return 2
-        # Exactly the bytes ssh would be given, as one line.
+        # Exactly the bytes ssh would be given, as one line — then the note
+        # that it was only printed, on stdout too: stderr carries errors.
         sys.stdout.write(kms.serialize_request(request).decode("utf-8") + "\n")
-        print(f"{_NAME}: check only — nothing was sent and no endpoint was read", file=sys.stderr)
+        sys.stdout.write(f"{_NAME}: check only — nothing was sent and no endpoint was read\n")
         return 0
     try:
-        if args.timeout <= 0 or args.connect_timeout <= 0:
-            raise kms.KmsUsageError("--timeout and --connect-timeout must be positive")
+        if not (args.timeout > 0) or math.isinf(args.timeout) or args.connect_timeout <= 0:
+            # `not (x > 0)`, not `x <= 0`: a NaN fails the first and passes
+            # the second — and is a deadline that never expires.
+            raise kms.KmsUsageError("--timeout and --connect-timeout must be positive seconds")
+        out_path = Path(args.out).expanduser() if args.out else None
+        if out_path is not None:
+            why = _out_refusal(out_path)
+            if why:
+                return _say_out_refusal(out_path, why)
         transport = SshKmsTransport(
             _endpoint(), connect_timeout=args.connect_timeout, timeout=args.timeout,
         )

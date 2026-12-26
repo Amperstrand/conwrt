@@ -349,6 +349,16 @@ class TestEveryOutcomeIsOneErrorTypeWithOneLine:
             (RecordingRunner(1, stderr=b""), kms.KmsRefused, "(no reason given)"),
             (RecordingRunner(1, stderr=b"bip85kms: error: line one\nsecond line of one reason\n"),
              kms.KmsRefused, "second line of one reason"),
+            # The reason was lost and the audit line is what is left: it is
+            # never taken for the reason (it names the identifier, the
+            # purposes and key fingerprints — the operator's to read on the
+            # host). A generic refusal instead.
+            (RecordingRunner(1, stderr=(
+                b"bip85kms-fleet-audit v=1 event=derive result=refused id=mac:020000000001 "
+                b"purposes=wg key=stub-fingerprint\n")),
+             kms.KmsRefused, "(no reason given)"),
+            (RecordingRunner(255, stderr=b"bip85kms-fleet-audit v=1 event=derive result=ok id=mac:020000000001\n"),
+             kms.KmsUnreachable, "exit 255"),
             # exit 2: the service's own argument or pin is malformed.
             (RecordingRunner(2, stderr=b"bip85kms: error: --expect-root must be exactly 8 hex digits\n"),
              kms.KmsUnreachable, "status 2"),
@@ -382,6 +392,7 @@ class TestEveryOutcomeIsOneErrorTypeWithOneLine:
         assert "\n" not in message and "\r" not in message, "one line"
         assert message.strip() == message and message
         assert STUB_WG not in message
+        assert "bip85kms-fleet-audit" not in message and "stub-fingerprint" not in message, "no audit line as a reason"
 
     def test_a_refusal_carries_the_services_reason_and_not_the_request(self, tmp_path):
         runner = RecordingRunner(1, stderr=b"bip85kms: error: request is not valid JSON\n")
@@ -705,6 +716,49 @@ class TestTheResolver:
         assert kms.ENV_SSH_TARGET in resolution.error and kms.ENV_IDENTITY in resolution.error
         assert resolution.text == REF_WG and resolution.secrets == ()
 
+    def test_check_says_a_configured_endpoint_is_ready_and_asks_for_nothing(self):
+        stub = StubTransport({"wg": STUB_WG})
+        built: list[str] = []
+
+        def factory():
+            built.append("transport")
+            return stub
+
+        resolver = kms.ReferenceResolver(transport_factory=factory)
+        # What the applier asks before anything is sent: configuration
+        # only — the transport is made (the endpoint is read), nothing is
+        # requested of it.
+        assert resolver.check() == ""
+        assert resolver.check() == "" and built == ["transport"]
+        assert stub.requests == [] and resolver.requests == []
+        assert resolver.resolve(REF_WG).secrets == (STUB_WG,) and len(stub.requests) == 1
+
+    @pytest.mark.parametrize("target,identity,needle", [
+        ("", "/example/key", "not configured"),
+        ("kms@192.0.2.10", "", "not configured"),
+        ("kms@192.0.2.10 -o ProxyCommand=stub", "/example/key", "must be user@host"),
+        ("kms@192.0.2.10", "/example/not-there", "no such file"),
+        ("kms@192.0.2.10", "/example", "no such file"),
+    ])
+    def test_check_names_an_endpoint_that_is_missing_or_malformed_in_one_line(self, monkeypatch, target, identity, needle):
+        monkeypatch.delenv(kms.ENV_SSH_TARGET, raising=False)
+        monkeypatch.delenv(kms.ENV_IDENTITY, raising=False)
+        resolver = kms.ReferenceResolver.for_config(None, environ={
+            kms.ENV_SSH_TARGET: target, kms.ENV_IDENTITY: identity})
+        problem = resolver.check()
+        assert problem and needle in problem and "\n" not in problem
+        if needle == "not configured":
+            # Both settings named when either is missing.
+            assert kms.ENV_SSH_TARGET in problem and kms.ENV_IDENTITY in problem
+        assert resolver.requests == []
+
+    def test_check_turns_a_failure_of_no_known_type_into_one_line(self):
+        def lookup():
+            raise ValueError("embedded null byte")
+
+        resolver = kms.ReferenceResolver(transport_factory=lookup)
+        assert resolver.check() == "the key service client failed: ValueError"
+
     @pytest.mark.parametrize("value", [
         "the first line of a key file\nits second line\nits last line\n",
         "it's a quote", 'say "hi"', "back\\slash", "a;b", "$(whoami)", "line one\nline two", "", "x" * 600,
@@ -782,9 +836,14 @@ class TestFleetDeriveCommandLine:
         self._no_transport(monkeypatch)
         assert cmd_fleet_derive.cmd_fleet_derive(_args(purposes=["root_pw", "wg"], public_only=True, check=True)) == 0
         out, err = capsys.readouterr()
-        assert out == (
-            '{"scheme":"conwrt-bip85-v1","id":"mac:020000000001","purposes":["root_pw","wg"],"public_only":true}\n')
-        assert "nothing was sent" in err
+        # The request is the first line of stdout, as it would be sent;
+        # the note that nothing was sent follows it there — stderr is for
+        # errors, and this is not one.
+        assert out.splitlines() == [
+            '{"scheme":"conwrt-bip85-v1","id":"mac:020000000001","purposes":["root_pw","wg"],"public_only":true}',
+            "fleet-derive: check only — nothing was sent and no endpoint was read",
+        ]
+        assert err == ""
 
     def test_check_needs_no_endpoint_and_refuses_out(self, monkeypatch, capsys, tmp_path):
         self._no_transport(monkeypatch)
@@ -885,6 +944,15 @@ class TestFleetDeriveCommandLine:
         assert cmd_fleet_derive.cmd_fleet_derive(_args(connect_timeout=-1)) == 2
         assert "must be positive" in capsys.readouterr().err
 
+    @pytest.mark.parametrize("timeout", [float("nan"), float("inf"), float("-inf"), -1.5])
+    def test_a_timeout_that_is_no_finite_positive_number_is_a_usage_error(self, monkeypatch, capsys, timeout):
+        # `nan <= 0` is false, so a NaN once passed the check and became
+        # subprocess's deadline — one that never expires.
+        self._no_transport(monkeypatch)
+        assert cmd_fleet_derive.cmd_fleet_derive(_args(timeout=timeout)) == 2
+        err = capsys.readouterr().err
+        assert err.startswith("fleet-derive: error: ") and "must be positive" in err and err.count("\n") == 1
+
 
 @NO_DIAL
 class TestOut:
@@ -909,6 +977,46 @@ class TestOut:
         out, err = capsys.readouterr()
         assert out == "" and "never overwritten" in err and STUB_WG not in err
         assert target.read_text() == "the operator's own file\n" and target.stat().st_mtime_ns == before
+
+    @pytest.mark.parametrize("shape", ["file", "directory", "symlink", "dangling symlink", "symlink to a directory"])
+    def test_a_taken_out_name_is_refused_before_the_service_is_asked(self, tmp_path, monkeypatch, capsys, shape):
+        # A derivation is audited at the service; one whose answer cannot
+        # be written is a needless one — so the name is looked at first,
+        # and the transport is never built.
+        def forbidden(*args, **kwargs):
+            raise AssertionError("a transport was built although --out cannot be written")
+
+        monkeypatch.setattr(cmd_fleet_derive, "SshKmsTransport", forbidden)
+        monkeypatch.setattr(cmd_fleet_derive, "_endpoint", forbidden)
+        target = tmp_path / "answer.json"
+        if shape == "file":
+            target.write_text("the operator's own file\n")
+        elif shape == "directory":
+            target.mkdir()
+        elif shape == "symlink":
+            (tmp_path / "elsewhere").write_text("something else\n")
+            target.symlink_to(tmp_path / "elsewhere")
+        elif shape == "dangling symlink":
+            target.symlink_to(tmp_path / "not-there")
+        elif shape == "symlink to a directory":
+            (tmp_path / "adir").mkdir()
+            target.symlink_to(tmp_path / "adir")
+
+        assert cmd_fleet_derive.cmd_fleet_derive(_args(out=str(target))) == 1
+
+        out, err = capsys.readouterr()
+        assert out == "" and err.startswith(f"fleet-derive: error: --out {target}: ") and err.count("\n") == 1
+        assert ("it is a directory" in err) == (shape == "directory")
+        assert target.is_dir() == (shape in ("directory", "symlink to a directory")) and target.is_symlink() == (
+            shape in ("symlink", "dangling symlink", "symlink to a directory"))
+
+    def test_a_missing_directory_is_refused_before_the_service_is_asked(self, tmp_path, monkeypatch, capsys):
+        stub = StubTransport({"wg": STUB_WG})
+        _stub_the_service(monkeypatch, stub)
+        assert self._run(tmp_path, monkeypatch, out=str(tmp_path / "nowhere" / "answer.json")) == 1
+        err = capsys.readouterr().err
+        assert err.startswith("fleet-derive: error: --out ") and "is not there" in err and err.count("\n") == 1
+        assert stub.requests == []
 
     def test_out_is_not_widened_by_a_loose_umask(self, tmp_path, monkeypatch, capsys):
         old = os.umask(0)
@@ -938,7 +1046,8 @@ class TestTheCommandIsRegistered:
         monkeypatch.setattr(sys, "argv", ["conwrt", "fleet-derive", "--id", ID, "--purpose", "wg", "--check"])
         assert conwrt.main() == 0
         # `fleet-derive` is a command of its own — not read as a flash of one.
-        assert json.loads(capsys.readouterr().out)["purposes"] == ["wg"]
+        # (The request is stdout's first line; its note follows.)
+        assert json.loads(capsys.readouterr().out.splitlines()[0])["purposes"] == ["wg"]
 
     def test_dry_run_spells_check(self):
         import conwrt

@@ -93,6 +93,9 @@ _SSH_TARGET_RE = re.compile(r"[A-Za-z0-9._-]+@[A-Za-z0-9._:\[\]-]+")
 _INLINE_SAFE_RE = re.compile(r"[A-Za-z0-9+/=._@-]{1,512}")
 # How the service begins the one line it writes on a refusal.
 _SERVICE_ERROR_PREFIX = "bip85kms: error: "
+# How it begins the audit line it writes to stderr on every request,
+# success included, when no audit file is configured.
+_SERVICE_AUDIT_PREFIX = "bip85kms-fleet-audit"
 
 _REFERENCE_RULE = (
     f"{KMS_REFERENCE_PREFIX}<id>/<purpose>, with <id> = mac:<12 lowercase hex> optionally "
@@ -315,11 +318,26 @@ def _last_line(stream: bytes | str) -> str:
     return lines[-1][:300] if lines else ""
 
 
+def _reason_of(stream: bytes | str) -> str:
+    """The service's reason in what it wrote to stderr: its last line
+    without the error prefix — and ``""`` when that line is its audit
+    line. The service writes the audit line first and its reason after
+    it; if the reason is lost, the audit line is what is left, and it
+    names the identifier, the purposes and key fingerprints — the
+    operator's to read on the host, not this client's to repeat as a
+    refusal."""
+    line = _last_line(stream)
+    if line.startswith(_SERVICE_AUDIT_PREFIX):
+        return ""
+    return line.removeprefix(_SERVICE_ERROR_PREFIX)
+
+
 def parse_answer(returncode: int, stdout: bytes | str, stderr: bytes | str) -> dict[str, Any]:
     """The response object from what the round trip brought back, or the
     error that says what happened instead. What is kept of stderr is its
     last line — the service writes its reason there, after its audit line
-    when that goes to the client — and never more."""
+    when that goes to the client — and never more; an audit line is never
+    taken for the reason."""
     if returncode == 0:
         try:
             answer = json.loads(stdout)
@@ -334,7 +352,7 @@ def parse_answer(returncode: int, stdout: bytes | str, stderr: bytes | str) -> d
                 "the key service answered, but not with a response of scheme " + SCHEME
             )
         return answer
-    reason = _last_line(stderr).removeprefix(_SERVICE_ERROR_PREFIX)
+    reason = _reason_of(stderr)
     if returncode == 1:
         raise KmsRefused(f"the key service refused the request: {reason or '(no reason given)'}")
     if returncode == 255:
@@ -432,14 +450,35 @@ class ReferenceResolver:
         """Drop every value this run fetched."""
         self._values.clear()
 
-    def _fetch(self, reference: str) -> str:
-        key = parse_reference(reference)
+    def check(self) -> str:
+        """Whether a reference can be asked for in this run, seen from
+        configuration alone: ``""``, or the one line that says why not.
+
+        Reads the endpoint — the environment, ``[kms]``, whether the
+        identity is a file — and dials nothing. The applier asks this
+        before anything is sent, so a run that could not resolve a key
+        touches no unit; as at :meth:`resolve`, no exception and no value
+        crosses the boundary."""
+        try:
+            self._require_transport()
+        except KmsError as exc:
+            return str(exc)
+        except Exception as exc:
+            return f"the key service client failed: {type(exc).__name__}"
+        return ""
+
+    def _require_transport(self) -> KmsTransport:
         if self._transport is None:
             if self.transport_factory is None:
                 raise KmsUsageError("no key service transport was given")
             self._transport = self.transport_factory()
+        return self._transport
+
+    def _fetch(self, reference: str) -> str:
+        key = parse_reference(reference)
+        transport = self._require_transport()
         request = build_request(key.id, [key.purpose], public_only=False)
-        answer = self._transport.request(request)
+        answer = transport.request(request)
         self.requests.append(request)
         return value_of(answer, key.purpose)
 
