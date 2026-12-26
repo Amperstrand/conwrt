@@ -151,7 +151,16 @@ A value that starts with `secret://` is a reference, resolved on the
 **host** at apply time:
 
 - `secret://env/NAME` — a process environment variable;
-- `secret://file/abs/path` — a host file readable by its owner only.
+- `secret://file/abs/path` — a host file readable by its owner only;
+- `secret://kms/<id>/<purpose>` — a key of one device, derived by the fleet
+  key service (Amperstrand/BIP85KMS): `<id>` is `mac:<12 lowercase hex>`
+  with the optional collision suffix `#n`, `<purpose>` one of `root_pw`,
+  `ssh_hostkey`, `wg`, `wg_psk`, `nostr`, `provision_key`, `age`,
+  `wifi:<net>`. The planner accepts this shape so `conwrt plan` and the
+  apply paths carry it like any reference, and **no Rust path resolves
+  it**: `apply --execute` refuses it by name before anything is sent. The
+  Python applier behind `conwrt configure` is the path that fetches it
+  (README, "Per-device keys from the key service").
 
 The value never enters a plan, a log or an error: the plan carries the
 reference, the apply script carries the value (and is not printed), and

@@ -328,6 +328,29 @@ wan_ssh = false
 # #   { npub = "npub1...", bt_mac = "AA:BB:CC:DD:EE:FF" },
 # # ]
 
+# --- Fleet key service (conwrt fleet-derive; secret://kms/<id>/<purpose>) ---
+# Where conwrt asks the fleet key service (Amperstrand/BIP85KMS) for a
+# device's keys. The service is reached over ssh as a forced command; the
+# private key below is the one its authorized_keys names — a path, never the
+# key itself, and the key never belongs in this file or in a repository.
+# The environment wins over this section, one setting at a time:
+#   CONWRT_KMS_SSH_TARGET (user@host)   CONWRT_KMS_IDENTITY (the key's path)
+# The service host's key must be in your known_hosts (StrictHostKeyChecking=yes).
+# With neither set, `conwrt fleet-derive` exits 2 and names both.
+#
+# [kms]
+# ssh_target = "kms@example.org"
+# identity = "~/.ssh/conwrt-kms"
+
+# A plan names a key by reference, never by value; it is fetched only when
+# `conwrt configure` applies the step, and shown as the reference everywhere
+# else (README: "Per-device keys from the key service"):
+#
+# [use_cases.wireguard-client]
+# private_key = "secret://kms/mac:<12 lowercase hex>/wg"
+# [[network.ap]]
+# key = "secret://kms/mac:<12 lowercase hex>/wifi:guest"
+
 # --- Optional labgrid bench integration ---
 # Persistent form of the bench-backend switch for scripts/bench_session.py.
 # The direct backend (switch SSH + ubus PoE + dbclient jumps) is the default

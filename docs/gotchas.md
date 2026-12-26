@@ -768,6 +768,24 @@ miss — both are upstream mesh11sd 7.3.1 issues.
 
 **Fix:** set `CONWRT_SELF_HOSTED_ASU` to the exact origin the refusal prints, or deliver the preset at adoption with `conwrt configure`. For the warning: `python3 scripts/firmware-manager.py scrub` lists such entries and `scrub --apply` replaces the script with its digest; a salt that was ever requested from a public builder, or sits in such an entry, is exposed — rotate it. Details: README, "Fleet-wide secrets never go to a public image builder".
 
+## Per-device keys from the key service (2026-12-26)
+
+### A reused ssh session proves no key
+
+**Rule:** the client of the fleet key service (`scripts/conwrt/kms.py`) calls `ssh` with `-o IdentitiesOnly=yes -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o RequestTTY=no -o ClearAllForwardings=yes -o StrictHostKeyChecking=yes`. Never drop one to "make it connect", and never test whether the service accepts a key on a connection that may be multiplexed.
+
+**Why:** an operator's `~/.ssh/config` can carry `ControlMaster auto` and `ControlPersist` for the lab host. The first `ssh` then leaves an authenticated master connection behind, and the next one — even with a key the service does not accept — rides it and reaches the service: the key check passes because no authentication happened. It was observed during the service's deployment proof, with a key that is not authorized. The same config can carry a `LocalForward` whose port is taken ("bind … Address already in use").
+
+**When it bites:** a hand-run `ssh -i other.key user@host` that answers where it should say `Permission denied`. **Fix:** `ssh -O exit` on that master's socket (or wait for `ControlPersist` to expire) and test on a fresh connection; in conwrt the transport pins all of it, so nothing in the config can change what the connection proves.
+
+### A host-only module cannot be imported from a shipped package — not even inside a function
+
+**Rule:** `tests/test_build_ipk.py` walks every `import` and every `importlib.import_module("…")` literal of every file the router ipk ships, wherever in the file it stands. A top-level `scripts/*.py` module that is not in `RUNTIME_TOP_SCRIPTS` (and a `conwrt/*.py` module in the strip list) must not be named by any of them.
+
+**Why:** the router would fail at the call, with an `ImportError` nobody saw in a test on the workstation.
+
+**When it bites:** adding a client that only makes sense on the host (the fleet key service's) and reaching for it from `profile/apply.py`. **Fix:** inject it. `apply_plan(resolve_secret=…)` takes a callable and `profile/apply.py` imports nothing of the client; `conwrt/postflash.py` looks it up with `importlib.util.find_spec("conwrt.kms")`, the way `conwrt/cli.py` registers `cmd_flow`, and passes `None` where it is not installed — the applier then refuses a plan that carries a reference before anything is sent.
+
 ## OpenWrt below 25.12.7 is refused, with one way out (2026-12-26)
 
 The minimum supported release is **25.12.7** (owner ruling 2026-12-25;

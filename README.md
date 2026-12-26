@@ -561,6 +561,62 @@ A cache entry written before 2026-12-26 still holds the whole script in clear (`
 
 This closes the door to the builder only. An image built with the preset still carries the salt inside, on every unit it is flashed to — the v1 derivation computes the password on the device.
 
+### Per-device keys from the key service
+
+The replacement for that salt is per-device material derived off-device: the fleet key service ([Amperstrand/BIP85KMS](https://github.com/Amperstrand/BIP85KMS), scheme `conwrt-bip85-v1`) derives any device's key from one master mnemonic, the device's identifier and a purpose, and stores nothing. conwrt holds no fleet-wide secret for it — it asks. The service is reachable only through `ssh`, as a forced command behind sshd; whoever holds the client key can ask for any identifier's keys, so the key belongs on the operator's workstation and nowhere else. (The switch of `fleet_identity` to it is not done yet: until it is, the preset above is what a unit's password derives from.)
+
+**Where the service is** is configuration, never a default and never a flag:
+
+| setting | meaning |
+|---|---|
+| `CONWRT_KMS_SSH_TARGET` | `user@host` of the service account |
+| `CONWRT_KMS_IDENTITY` | path of the private key the service's `authorized_keys` names |
+
+or `[kms] ssh_target = …` and `identity = …` in `config.toml` — the environment wins, one setting at a time. With either missing, a command that needs the service exits 2 and names both. The service host's key must be in your `known_hosts`: the connection is `StrictHostKeyChecking=yes`, and it takes no multiplexed session (see [docs/gotchas.md](docs/gotchas.md), "A reused ssh session proves no key").
+
+**From the command line:**
+
+```bash
+conwrt fleet-derive --id mac:020000000001 --purpose wg            # the response, as JSON, on stdout
+conwrt fleet-derive --id mac:020000000001 --purpose root_pw --purpose wifi:guest
+conwrt fleet-derive --id mac:020000000001 --purpose wg --public-only   # public halves only: no value
+conwrt fleet-derive --id mac:020000000001 --purpose root_pw --out root-pw.json   # a NEW file, 0600
+conwrt fleet-derive --id mac:020000000001 --purpose wg --check     # the request it would send; sends nothing
+```
+
+`--id` is the device's identifier as the service takes it — `mac:` followed by twelve lowercase hex digits, optionally the collision suffix `#n` — and is used as given. `--purpose` repeats: `root_pw`, `ssh_hostkey`, `wg`, `wg_psk`, `nostr`, `provision_key`, `age`, or `wifi:<net>` with `<net>` = `[a-z0-9_-]{1,16}`. `--derivation bip85` is the default and, today, the only derivation; the flag exists so another can be added without a breaking change. A value is written to stdout, or to `--out` (created 0600; an existing file is refused, never overwritten), and nowhere else — not to stderr, not to a log. `--check` (also `--dry-run`) prints exactly the request that would go to the service's stdin and reads no endpoint. Exit codes: 0 served, 1 refused or unreachable, 2 usage. Every error is one line. The identifier above is the service's own published test one, on no unit.
+
+**In a plan:** a secret-valued field can be a reference instead of a value, `secret://kms/<id>/<purpose>`:
+
+```toml
+[use_cases]
+enabled = ["wireguard-client"]
+
+[use_cases.wireguard-client]
+private_key = "secret://kms/mac:020000000001/wg"   # this unit's WireGuard key
+peer_public_key = "…"                               # the server's public key: no secret, a value
+endpoint_host = "vpn.example.org"
+
+[[network.ap]]
+ssid = "example"
+encryption = "psk2"
+key = "secret://kms/mac:020000000001/wifi:guest"   # the guest PSK of this unit
+```
+
+The identifier and the purpose are no secret — the service's index is unkeyed and its audit line names both — so the reference may be shown, hashed and written into a plan. The value it names is resolved at apply time only:
+
+| where | what you see |
+|---|---|
+| `conwrt configure --dry-run`, `conwrt profile plan`, any plan print or preview | the reference, as written — never a value |
+| an image request (`--request-image`, `asu-preview`) | nothing: a step that carries a reference is never baked (a first-boot script has no host to ask); it is applied after install |
+| `conwrt configure` (the ssh transport) | each reference is fetched just before the script that carries it is sent, once per distinct reference; the value goes to the unit on stdin, in no command line, and in no log line |
+| `conwrt configure --transport ubus` | the step is not sent; the run fails by name |
+| `conwrt plan`, the Rust apply paths | the planner accepts the shape; no Rust path resolves one — the apply refuses it by name, before anything is sent |
+
+A value with `secret://kms/` in it that is not exactly one reference is refused where the plan is built, naming the field and the rule and never the value. Without the endpoint configured, or when the service refuses, the step is not sent and `conwrt configure` fails by name — a unit meant to carry a key and not carrying it never reads as configured.
+
+**Not in this yet:** the root password cannot come from the service (fleet identity v3); a use case whose own grammar checks a key (`ap-nostr-id`, `ddns`, `mesh11sd`, …) still refuses the reference string — `wireguard-client` (`private_key`, `peer_psk`) and the Wi-Fi keys take one today; a value that is not one line of plain characters (`ssh_hostkey` is a key file) is refused for inline use; registry identity blocks are separate work. `conwrt fleet-derive --help` says the same.
+
 ## Data Model
 
 `models/` holds **species-level** data: what a COVR-X1860 is, how to flash it, what its boot signatures look like. Static, checked into git.
