@@ -27,6 +27,7 @@ def _run(argv: list[str], **kwargs) -> subprocess.CompletedProcess[str]:
     )
 
 
+@pytest.mark.usefixtures("no_dial_leaves")
 def test_the_subcommand_execs_the_module_and_passes_arguments_through():
     """`--help` is argparse's: the module behind the subcommand answered."""
     proc = _run(["sh", str(GATES), "preflight", "--help"])
@@ -52,11 +53,13 @@ def test_the_verdict_exit_status_is_propagated(stubbed_dials):
     assert "VERDICT: BLOCKED" in proc.stdout
     assert "do not spend an activation code" in proc.stdout
     dials = stubbed_dials()
-    if dials is not None:      # the real-network tier has no stub to ask
-        assert dials, "the verdict did not come from a dial that failed"
-        assert all("root@unit.invalid" in dial for dial in dials), dials
+    if dials is None:
+        pytest.skip("this tier has no stub — the dials this test means to fail would go out for real")
+    assert dials, "the verdict did not come from a dial that failed"
+    assert all("root@unit.invalid" in dial for dial in dials), dials
 
 
+@pytest.mark.usefixtures("no_dial_leaves")
 def test_streamed_to_a_unit_it_refuses_instead_of_hanging():
     """`sh -s -- preflight` (the streaming form) has no checkout to resolve.
 
