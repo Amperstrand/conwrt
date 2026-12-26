@@ -10,11 +10,14 @@ its own file). This file is about the plan and the applier:
 * every dry run, plan print and preview shows it AS THE REFERENCE: what a
   renderer hides is a value, and a reference holds none;
 * the Python applier behind ``conwrt configure`` is the ONE consumer path:
-  each reference is resolved just before the script that carries it is
-  sent, once per distinct reference, the value travels on stdin and in no
-  command line, and no log line carries it;
-* without a resolver (a router ipk), or when the service refuses, the step
-  is not sent and the run fails by name.
+  every reference of the plan is resolved BEFORE anything is sent — the
+  endpoint read first, then one request per distinct reference — the
+  value travels on stdin and in no command line, and no log line carries
+  it;
+* without a resolver (a router ipk), or when the endpoint is not
+  configured, or the service refuses or is down, nothing is sent and the
+  run fails with one line; a step that carried a key and then fails on
+  the unit fails the run too, by its name.
 
 Nothing here dials and nothing is derived: the "transport" is a stub with
 plain words for answers, and the assertions are about the REQUESTS it
@@ -111,16 +114,20 @@ def _wifi_step(plan: ProfilePlan) -> ProfileStep:
 
 class FakeSsh:
     """Stands where ``subprocess.run`` stands for the applier: records each
-    call's argv and stdin, and answers by what the command says."""
+    call's argv and stdin, and answers by what the command says. Given
+    *events*, notes ``"unit"`` there on every call — to be read in order
+    against what the key service stub notes."""
 
     def __init__(self, by_substring: dict[str, tuple[str, int, str]] | None = None,
-                 default: tuple[str, int, str] = ("", 0, "")) -> None:
+                 default: tuple[str, int, str] = ("", 0, ""), events: list | None = None) -> None:
         # answers are (stdout, returncode, stderr)
-        self.by_substring, self.default = by_substring or {}, default
+        self.by_substring, self.default, self.events = by_substring or {}, default, events
         self.calls: list[tuple[list[str], str | None]] = []
 
     def __call__(self, argv, **kwargs):
         self.calls.append((argv, kwargs.get("input")))
+        if self.events is not None:
+            self.events.append("unit")
         command = " ".join(str(argument) for argument in argv)
         stdout, returncode, stderr = next(
             (answer for needle, answer in self.by_substring.items() if needle in command), self.default)
@@ -428,10 +435,36 @@ PLAIN_STEP = ProfileStep(
     kind=StepKind.WAN_SSH, label="Plain step",
     configure_script="uci set system.@system[0].hostname='example' && uci commit system",
 )
+OTHER_PLAIN_STEP = ProfileStep(
+    kind=StepKind.HOSTNAME, label="Another plain step",
+    configure_script="uci set system.@system[0].timezone='UTC' && uci commit system",
+)
+LATE_KEY_STEP = ProfileStep(
+    kind=StepKind.MGMT_WIFI, label="Later key",
+    configure_script=f"uci set network.wg0.private_key='{REF_WG}' && uci commit network",
+    kms_references=(REF_WG,),
+)
+FAILED = "carries a key service key and did not take on the unit"
 
 
 def _small_plan(*steps: ProfileStep) -> ProfilePlan:
     return ProfilePlan(mode="post_install", steps=list(steps))
+
+
+def _resolving(**values):
+    """A resolver over a stub asked in order; ``events`` notes ``"kms"``
+    on every request, to be read against the unit's ``"unit"``."""
+    from conwrt.kms import ReferenceResolver
+    stub = StubTransport(values)
+    events: list[str] = []
+    ask = stub.request
+
+    def request(request: dict) -> dict:
+        events.append("kms")
+        return ask(request)
+
+    stub.request = request  # type: ignore[method-assign]
+    return ReferenceResolver(transport_factory=lambda: stub), stub, events
 
 
 class TestTheApplierResolvesInOnePlace:
@@ -495,7 +528,7 @@ class TestTheApplierResolvesInOnePlace:
         ssh = FakeSsh(default=("", 1, f"uci: set wireless.guest.key='{STUB_WIFI}': Invalid argument\n"))
         monkeypatch.setattr(profile_apply.subprocess, "run", ssh)
         log = Log()
-        apply_plan(_small_plan(KEY_STEP), IP, log=log, resolve_secret=resolver)
+        assert apply_plan(_small_plan(KEY_STEP), IP, log=log, resolve_secret=resolver) == ""
         stderr_lines = [line for line in log if line.strip().startswith("stderr:")]
         assert stderr_lines == ["    stderr: uci: set wireless.guest.key='<redacted>': Invalid argument"]
         assert not any(STUB_WIFI in line for line in log)
@@ -503,9 +536,11 @@ class TestTheApplierResolvesInOnePlace:
     @pytest.mark.parametrize("failure", [
         "the key service refused the request: no such purpose wifi:guest",
         "ssh could not reach the key service (exit 255)",
-        "CONWRT_KMS_SSH_TARGET: the endpoint is not configured",
     ])
-    def test_a_reference_that_is_not_resolved_means_its_step_is_not_sent(self, monkeypatch, failure):
+    def test_a_reference_that_is_not_resolved_sends_nothing_at_all(self, monkeypatch, failure):
+        # A refusing or an unreachable service: the refusal comes before
+        # the first write, with one line — not after an earlier step was
+        # committed, with later ones still going.
         from conwrt.kms import KmsRefused
         resolver, stub = _resolver()
         stub.fail = KmsRefused(failure)
@@ -513,13 +548,117 @@ class TestTheApplierResolvesInOnePlace:
         monkeypatch.setattr(profile_apply.subprocess, "run", ssh)
         log = Log()
 
-        assert apply_plan(_small_plan(KEY_STEP, PLAIN_STEP), IP, log=log, resolve_secret=resolver) == ""
+        assert apply_plan(_small_plan(PLAIN_STEP, KEY_STEP, OTHER_PLAIN_STEP), IP, log=log, resolve_secret=resolver) == ""
 
-        assert ssh.sent() == ["uci set system.@system[0].hostname='example' && uci commit system"]
-        said = "\n".join(log)
-        assert f"✗ Guest key: {failure} — nothing was sent" in said
-        assert "apply failed: a key service reference was not resolved for: Guest key" in said
+        assert ssh.calls == []
+        assert f"✗ apply refused: Guest key: {failure} — nothing was sent" in "\n".join(log)
+        assert sum("✗" in line for line in log) == 1, log
         assert resolver._values == {}
+
+    def test_an_endpoint_that_is_not_configured_refuses_before_anything_is_sent(self, monkeypatch):
+        # The likeliest misconfiguration, found from configuration alone:
+        # the transport is made (the endpoint read) and asked nothing.
+        from conwrt import kms
+        monkeypatch.delenv(kms.ENV_SSH_TARGET, raising=False)
+        monkeypatch.delenv(kms.ENV_IDENTITY, raising=False)
+        ssh = FakeSsh()
+        monkeypatch.setattr(profile_apply.subprocess, "run", ssh)
+        log = Log()
+        resolver = kms.ReferenceResolver.for_config(None, environ={})
+
+        assert apply_plan(_small_plan(PLAIN_STEP, KEY_STEP), IP, log=log, resolve_secret=resolver) == ""
+
+        assert ssh.calls == []
+        assert "✗ apply refused: the key service's endpoint is not configured: " in "\n".join(log)
+        assert "nothing was sent" in "\n".join(log) and sum("✗" in line for line in log) == 1, log
+
+    @pytest.mark.parametrize("target,identity,needle", [
+        ("kms@192.0.2.10", "", "not configured"),
+        ("kms@192.0.2.10 -o ProxyCommand=stub", str(ROOT / "example-not-a-key"), "must be user@host"),
+        ("kms@192.0.2.10", str(ROOT / "example-not-a-key"), "no such file"),
+    ])
+    def test_a_malformed_endpoint_refuses_before_anything_is_sent(self, monkeypatch, target, identity, needle):
+        from conwrt import kms
+        monkeypatch.delenv(kms.ENV_SSH_TARGET, raising=False)
+        monkeypatch.delenv(kms.ENV_IDENTITY, raising=False)
+        ssh = FakeSsh()
+        monkeypatch.setattr(profile_apply.subprocess, "run", ssh)
+        log = Log()
+        resolver = kms.ReferenceResolver.for_config(None, environ={
+            kms.ENV_SSH_TARGET: target, kms.ENV_IDENTITY: identity})
+
+        assert apply_plan(_small_plan(KEY_STEP), IP, log=log, resolve_secret=resolver) == ""
+        assert ssh.calls == []
+        assert any(line.startswith("  ✗ apply refused: ") and needle in line and line.endswith("— nothing was sent")
+                   for line in log), log
+
+    def test_a_later_reference_that_does_not_resolve_means_no_earlier_step_is_applied(self, monkeypatch):
+        from conwrt.kms import KmsRefused
+        resolver, stub = _resolver(**{"wifi:guest": STUB_WIFI})
+        ask = stub.request
+
+        def refusing(request):
+            if "wg" in request["purposes"]:
+                raise KmsRefused("the key service refused the request: no such purpose wg")
+            return ask(request)
+
+        stub.request = refusing  # type: ignore[method-assign]
+        ssh = FakeSsh()
+        monkeypatch.setattr(profile_apply.subprocess, "run", ssh)
+        log = Log()
+
+        assert apply_plan(_small_plan(KEY_STEP, PLAIN_STEP, LATE_KEY_STEP, OTHER_PLAIN_STEP), IP,
+                          log=log, resolve_secret=resolver) == ""
+
+        # The first reference WAS asked for and answered; the value fetched
+        # for it was dropped with the run, and nothing reached the unit.
+        assert [request["purposes"] for request in stub.requests] == [["wifi:guest"]]
+        assert ssh.calls == []
+        assert ("✗ apply refused: Later key: the key service refused the request: no such purpose wg "
+                "— nothing was sent") in "\n".join(log)
+        assert resolver._values == {}
+
+    def test_a_reference_the_step_does_not_send_is_refused(self, monkeypatch):
+        # The plan records a reference on the step; the text the applier
+        # sends does not carry it: the key would never be placed while the
+        # step read as configured.
+        resolver, stub = _resolver(**{"wifi:guest": STUB_WIFI})
+        ssh = FakeSsh()
+        monkeypatch.setattr(profile_apply.subprocess, "run", ssh)
+        log = Log()
+        stray = ProfileStep(kind=StepKind.MGMT_WIFI, label="Stray", configure_script="uci commit wireless",
+                            kms_references=(REF_WIFI,))
+
+        assert apply_plan(_small_plan(stray), IP, log=log, resolve_secret=resolver) == ""
+
+        assert ssh.calls == [] and stub.requests == []
+        assert (f"✗ apply refused: Stray carries {REF_WIFI} outside the text this run would send it in "
+                "— nothing was sent") in "\n".join(log)
+
+    def test_a_prefix_that_is_no_reference_is_refused_before_anything_is_sent(self, monkeypatch):
+        # A plan put together elsewhere than by the builder: the prefix in
+        # the text, no well-formed reference. The resolver's own fail-closed
+        # answer, had before the first write.
+        resolver, stub = _resolver(**{"wifi:guest": STUB_WIFI})
+        ssh = FakeSsh()
+        monkeypatch.setattr(profile_apply.subprocess, "run", ssh)
+        log = Log()
+        bad = ProfileStep(kind=StepKind.MGMT_WIFI, label="Bad",
+                          configure_script=f"uci set x.key='secret://kms/{ID}/wgx' && uci commit wireless")
+
+        assert apply_plan(_small_plan(PLAIN_STEP, bad), IP, log=log, resolve_secret=resolver) == ""
+
+        assert ssh.calls == [] and stub.requests == []
+        assert any("is not a reference" in line and "— nothing was sent" in line for line in log), log
+
+    def test_without_a_resolver_no_prefix_text_reaches_the_unit_either(self, monkeypatch):
+        ssh = FakeSsh()
+        monkeypatch.setattr(profile_apply.subprocess, "run", ssh)
+        log = Log()
+        bad = ProfileStep(kind=StepKind.MGMT_WIFI, label="Bad", configure_script=f"uci set x.key='{REF_WIFI}x'")
+        assert apply_plan(_small_plan(bad), IP, log=log, resolve_secret=None) == ""
+        assert ssh.calls == []
+        assert "apply refused: the plan carries a key service reference" in "\n".join(log)
 
     def test_without_a_resolver_nothing_at_all_is_sent(self, monkeypatch):
         # A router ipk: the client is not installed there.
@@ -538,12 +677,15 @@ class TestTheApplierResolvesInOnePlace:
         assert apply_plan(_small_plan(PLAIN_STEP), IP, log=Log(), resolve_secret=resolver) == IP
         assert stub.requests == []
 
-    def test_a_wifi_key_is_asked_for_only_once_the_radio_is_found(self, monkeypatch):
+    def test_a_wifi_key_is_resolved_before_the_unit_is_touched(self, monkeypatch):
         plan = _plan(ConwrtConfig(wifi_aps=[WifiAPConfig(ssid="example", key=REF_WIFI)], lan_ip_mode="keep"))
-        resolver, stub = _resolver(**{"wifi:guest": STUB_WIFI})
-        ssh = FakeSsh({"uci -q get": ("radio1\n", 0, "")})
+        resolver, stub, events = _resolving(**{"wifi:guest": STUB_WIFI})
+        ssh = FakeSsh({"uci -q get": ("radio1\n", 0, "")}, events=events)
         monkeypatch.setattr(profile_apply.subprocess, "run", ssh)
         assert apply_plan(plan, IP, log=Log(), resolve_secret=resolver) == IP
+        # Asked once, and before the first call to the unit — not after the
+        # radio was found.
+        assert events[0] == "kms" and events.count("kms") == 1 and "unit" in events
         [request] = stub.requests
         assert request["purposes"] == ["wifi:guest"]
         argv, stdin = ssh.calls[-1]
@@ -558,31 +700,98 @@ class TestTheApplierResolvesInOnePlace:
                          "uci set wireless.default_radio1.network='lan' && uci commit wireless && wifi reload\n")
         assert argv[-2:] == [f"root@{IP}", "sh -s"]
 
-    def test_a_wifi_key_that_is_not_resolved_configures_no_ap(self, monkeypatch):
+    def test_a_wifi_key_that_is_not_resolved_touches_nothing_not_even_a_radio_lookup(self, monkeypatch):
         from conwrt.kms import KmsRefused
         plan = _plan(ConwrtConfig(wifi_aps=[WifiAPConfig(ssid="example", key=REF_WIFI)], lan_ip_mode="keep"))
         resolver, stub = _resolver()
         stub.fail = KmsRefused("the key service refused the request: no such purpose wifi:guest")
         ssh = FakeSsh({"uci -q get": ("radio0\n", 0, "")})
         monkeypatch.setattr(profile_apply.subprocess, "run", ssh)
-        assert apply_plan(plan, IP, log=Log(), resolve_secret=resolver) == ""
-        # The radio was looked for; the key chain was never sent.
-        assert len(ssh.calls) == 1 and ssh.calls[0][1] is None
+        log = Log()
+        assert apply_plan(plan, IP, log=log, resolve_secret=resolver) == ""
+        # Not even the radio was looked for on a unit that gets no key.
+        assert ssh.calls == []
+        assert any("no such purpose wifi:guest" in line and "nothing was sent" in line for line in log), log
 
-    def test_the_resolver_sees_the_script_just_before_it_is_sent(self, monkeypatch):
-        seen = []
+    def test_the_resolver_is_asked_once_for_what_is_sent_and_before_anything_is(self, monkeypatch):
+        seen, events = [], []
 
         def resolve(text):
             seen.append(text)
+            events.append("kms")
             return SecretResolution(text.replace(REF_WIFI, STUB_WIFI), (STUB_WIFI,))
 
-        ssh = FakeSsh()
+        ssh = FakeSsh(events=events)
         monkeypatch.setattr(profile_apply.subprocess, "run", ssh)
-        apply_plan(_small_plan(KEY_STEP), IP, log=Log(), resolve_secret=resolve)
-        # Asked for the script the step is about to send — as the applier
-        # would have sent it, reference in place — and for nothing else.
+        assert apply_plan(_small_plan(PLAIN_STEP, KEY_STEP), IP, log=Log(), resolve_secret=resolve) == IP
+        # Asked for the script the step sends — as the applier sends it,
+        # reference in place — once, and before anything went to the unit.
+        # (A plain function has no `check`: nothing is asked of it then.)
         assert seen == [f"uci set wireless.guest.key='{REF_WIFI}' && uci commit wireless"]
-        assert ssh.calls[0][1] == f"uci set wireless.guest.key='{STUB_WIFI}' && uci commit wireless\n"
+        assert events == ["kms", "unit", "unit"]
+        assert ssh.calls[0][1] is None
+        assert ssh.calls[1][1] == f"uci set wireless.guest.key='{STUB_WIFI}' && uci commit wireless\n"
+
+    # --- a step that carried a key and failed on the unit fails the run ---
+
+    def test_a_key_step_that_fails_on_the_unit_fails_the_run_and_stops_it(self, monkeypatch):
+        resolver, _ = _resolver(**{"wifi:guest": STUB_WIFI})
+        ssh = FakeSsh(default=("", 1, ""))
+        monkeypatch.setattr(profile_apply.subprocess, "run", ssh)
+        log = Log()
+        assert apply_plan(_small_plan(KEY_STEP, PLAIN_STEP, OTHER_PLAIN_STEP), IP, log=log, resolve_secret=resolver) == ""
+        # One line, naming the step; and nothing after the step was applied.
+        assert f"✗ apply failed: Guest key {FAILED}" in "\n".join(log)
+        assert len(ssh.calls) == 1
+
+    @pytest.mark.parametrize("radio,chain_status", [("radio1\n", 1), ("", 0)],
+                             ids=["the chain fails on the unit", "no radio for the band"])
+    def test_a_wifi_ap_that_carries_a_key_and_fails_fails_the_run(self, monkeypatch, radio, chain_status):
+        plan = _plan(ConwrtConfig(wifi_aps=[WifiAPConfig(ssid="example", key=REF_WIFI)], lan_ip_mode="keep"))
+        for step in plan.steps:  # no package phase: this is about the step
+            step.opkg_packages = []
+        label = next(step.label for step in plan.steps if step.kind == StepKind.WIFI_AP)
+        resolver, _ = _resolver(**{"wifi:guest": STUB_WIFI})
+        ssh = FakeSsh({"uci -q get": (radio, 0, "")}, default=("", chain_status, ""))
+        monkeypatch.setattr(profile_apply.subprocess, "run", ssh)
+        log = Log()
+        assert apply_plan(plan, IP, log=log, resolve_secret=resolver) == ""
+        assert f"✗ apply failed: {label} {FAILED}" in "\n".join(log)
+
+    def test_a_use_case_that_carries_a_key_and_fails_fails_the_run_by_its_name(self, monkeypatch):
+        plan = _plan()
+        for step in plan.steps:
+            step.opkg_packages = []
+        resolver, _ = _resolver(wg=STUB_WG)
+        ssh = FakeSsh(default=("", 1, ""))
+        monkeypatch.setattr(profile_apply.subprocess, "run", ssh)
+        log = Log()
+        assert apply_plan(plan, IP, log=log, resolve_secret=resolver) == ""
+        assert f"✗ apply failed: use case 'wireguard-client' {FAILED}" in "\n".join(log)
+
+    def test_a_plain_step_that_fails_on_the_unit_does_not_fail_the_run(self, monkeypatch):
+        # As before this change: an infrastructure step or a Wi-Fi AP step
+        # that carries no key service key and fails is logged (or its
+        # stderr is) and the run goes on.
+        ssh = FakeSsh(default=("", 1, ""))
+        monkeypatch.setattr(profile_apply.subprocess, "run", ssh)
+        log = Log()
+        assert apply_plan(_small_plan(PLAIN_STEP, OTHER_PLAIN_STEP), IP, log=log) == IP
+        plan = _plan(ConwrtConfig(wifi_aps=[WifiAPConfig(ssid="example", key="example-literal-psk")], lan_ip_mode="keep"))
+        for step in plan.steps:
+            step.opkg_packages = []
+        log = Log()
+        assert apply_plan(plan, IP, log=log) == IP
+        assert not any("✗" in line for line in log), log
+
+    def test_a_resolution_shows_no_value_in_its_repr(self):
+        resolution = SecretResolution(f"uci set x.key='{STUB_WIFI}'", (STUB_WIFI,), "")
+        assert STUB_WIFI not in repr(resolution) and STUB_WIFI not in str(resolution)
+        assert "<script with 1 key service value(s)>" in repr(resolution)
+        # With no value in it — refused, or nothing to resolve — the text
+        # is the script as it was given, reference included.
+        assert repr(SecretResolution(f"uci set x.key='{REF_WIFI}'", (), "refused")) == (
+            f"SecretResolution(text=\"uci set x.key='{REF_WIFI}'\", secrets=(), error='refused')")
 
 
 class TestTheUbusTransportSendsNoReference:

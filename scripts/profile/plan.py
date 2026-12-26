@@ -68,7 +68,9 @@ FLEET_SECRET_MARKER = "# conwrt-fleet-secret: yes"
 #   (`profile.render.without_named_secrets` leaves it where it is);
 # * it is resolved at apply time only, by the Python applier behind
 #   `conwrt configure` (`profile.apply.apply_plan`, given the resolver of
-#   `conwrt.kms`), each one just before the script that carries it is sent;
+#   `conwrt.kms`) — every reference of the plan BEFORE anything is sent to
+#   the unit, once per distinct reference, so a run that cannot resolve one
+#   touches nothing;
 # * it is never baked into an image — a first-boot script has no host to ask —
 #   so the plan builder keeps such a step out of the ASU defaults
 #   (`profile.builder.build_plan`).

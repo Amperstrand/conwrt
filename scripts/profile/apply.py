@@ -24,7 +24,7 @@ import urllib.request
 import urllib.error
 from typing import Callable, NamedTuple, Optional
 
-from profile.plan import KMS_REFERENCE_PREFIX, ProfilePlan, ProfileStep, StepKind
+from profile.plan import KMS_REFERENCE_PREFIX, ProfilePlan, ProfileStep, StepKind, kms_references
 from profile.ops import render_shell, render_ubus
 from profile.render import opkg_install_script
 from profile.wifi import band_to_uci, wifi_ap_uci_lines, wifi_detect_radio_shell, wifi_sta_uci_lines
@@ -44,12 +44,23 @@ class SecretResolution(NamedTuple):
     when the script must not be sent at all: then ``text`` is the script as
     it was given and ``secrets`` is empty. The resolver is the only place a
     value exists (``conwrt.kms.ReferenceResolver``); the applier never raises
-    across this boundary and keeps no value after the step is sent.
+    across this boundary and keeps no value after the run ends.
     """
 
     text: str
     secrets: tuple[str, ...] = ()
     error: str = ""
+
+    def __repr__(self) -> str:
+        """Without a value: ``text`` holds them whenever ``secrets`` does,
+        so both are withheld together. Nothing logs a resolution today;
+        this is so that nothing that starts to can print one."""
+        if self.secrets:
+            return (
+                f"SecretResolution(text='<script with {len(self.secrets)} key service value(s)>', "
+                f"secrets=<{len(self.secrets)} value(s)>, error={self.error!r})"
+            )
+        return f"SecretResolution(text={self.text!r}, secrets=(), error={self.error!r})"
 
 
 SecretResolver = Callable[[str], SecretResolution]
@@ -408,36 +419,100 @@ def _parse_package_filenames(index_data: str) -> dict[str, str]:
     return result
 
 
-def _resolve_for_unit(
-    script: str,
-    step: ProfileStep,
-    resolve_secret: Optional[SecretResolver],
-    log: LogFn,
-    not_sent: list[str],
-) -> Optional[tuple[str, tuple[str, ...]]]:
-    """The script to send to the unit, and the key service values written
-    into it; ``None`` when it must not be sent (and *not_sent* says which
-    step). The one place a `secret://kms/<id>/<purpose>` reference is
-    resolved: here, just before the script that carries it leaves.
+# Steps this applier sends nothing of: a later phase of the caller applies
+# them (`conwrt/postflash.py`: the LAN address, the ssh key), or they name
+# packages. A key service reference in one would not be resolved here.
+_NOT_SENT_HERE = (StepKind.LAN_IP, StepKind.LAN_IP_MAC_HASH, StepKind.SSH_KEY,
+                  StepKind.OPKG_BATCH)
 
-    A dry run never comes here — it prints the plan, references included.
-    Without a resolver — a router ipk, where the client is not installed —
-    or when the key service refuses, the step is not sent and no value
-    exists; the run then fails by name (`apply_plan`), never silently.
+# How the run ends when a step that carried a key service key did not take
+# on the unit: a unit meant to carry it must not read as configured.
+_KEY_STEP_FAILED = ("carries a key service key and did not take on the unit — a unit meant "
+                    "to carry it must not read as configured")
+
+
+def _is_applied(step: ProfileStep) -> bool:
+    """Whether this run sends something of *step*."""
+    return not step.skipped_reason and step.include_in_post_install
+
+
+def _key_text(step: ProfileStep) -> str:
+    """The text of *step* that may carry a key service reference and that
+    this applier resolves: what it sends the unit — the key of a Wi-Fi
+    step, or its script. ``""`` for a step it sends nothing of."""
+    if step.kind in (StepKind.WIFI_STA, StepKind.WIFI_AP):
+        key = step.wifi_params.get("key")
+        return key if isinstance(key, str) else ""
+    if step.kind in _NOT_SENT_HERE:
+        return ""
+    return render_shell(step.ops) if step.ops else step.configure_script
+
+
+def _carries_reference(plan: ProfilePlan) -> bool:
+    """Whether a step this run sends something of names a key of the key
+    service — by the plan's record, or by the text itself."""
+    return any(
+        step.kms_references or KMS_REFERENCE_PREFIX in _key_text(step)
+        for step in plan.steps if _is_applied(step)
+    )
+
+
+def _resolve_references(
+    plan: ProfilePlan,
+    resolve_secret: SecretResolver,
+    log: LogFn,
+) -> Optional[list[Optional[SecretResolution]]]:
+    """Every key service reference of *plan* resolved, before anything is
+    sent: one entry per step of the plan — the resolution of what the step
+    sends, ``None`` where it carries none — or ``None`` when one was not
+    resolved, said in one line.
+
+    Each step is handed to the resolver exactly as it will later be sent,
+    so what goes to the unit is what was resolved here and nothing is
+    asked for twice (the resolver answers once per distinct reference).
+    The unit is touched only when every reference resolved: a service
+    that is down, refuses or is not configured leaves it as it was, not
+    half-configured. A reference the plan records on a step but that is
+    not in the text this run sends is refused too — the step would read
+    as configured with its key never placed.
     """
-    if resolve_secret is None:
-        if not step.kms_references:
-            return script, ()
-        log(f"  ✗ {step.label}: carries {', '.join(step.kms_references)} and no key service "
-            "client is installed here — nothing was sent")
-        not_sent.append(step.label)
-        return None
-    resolution = resolve_secret(script)
-    if resolution.error:
-        log(f"  ✗ {step.label}: {resolution.error} — nothing was sent")
-        not_sent.append(step.label)
-        return None
+    resolved: list[Optional[SecretResolution]] = []
+    for step in plan.steps:
+        if not _is_applied(step):
+            resolved.append(None)
+            continue
+        text = _key_text(step)
+        found = kms_references(text)
+        stray = [reference for reference in step.kms_references if reference not in found]
+        if stray:
+            log(f"  ✗ apply refused: {step.label} carries {', '.join(stray)} outside the text "
+                "this run would send it in — nothing was sent")
+            return None
+        if not found and KMS_REFERENCE_PREFIX not in text:
+            resolved.append(None)
+            continue
+        resolution = resolve_secret(text)
+        if resolution.error:
+            log(f"  ✗ apply refused: {step.label}: {resolution.error} — nothing was sent")
+            return None
+        resolved.append(resolution)
+    return resolved
+
+
+def _with_values(
+    script: str, resolution: Optional[SecretResolution],
+) -> tuple[str, tuple[str, ...]]:
+    """What is sent for *script*: itself, or — where its key service
+    references were resolved before anything was sent — the resolved text
+    and the values written into it."""
+    if resolution is None:
+        return script, ()
     return resolution.text, resolution.secrets
+
+
+def _carries_key(step: ProfileStep, resolution: Optional[SecretResolution]) -> bool:
+    """Whether what was sent for *step* carried a key service value."""
+    return bool(step.kms_references) or (resolution is not None and bool(resolution.secrets))
 
 
 def _apply_wifi_step(
@@ -446,8 +521,7 @@ def _apply_wifi_step(
     ssh_key: str,
     log: LogFn,
     reload_wifi: bool,
-    resolve_secret: Optional[SecretResolver] = None,
-    not_sent: Optional[list[str]] = None,
+    key_resolution: Optional[SecretResolution] = None,
 ) -> bool:
     detect = wifi_detect_radio_shell(step.wifi_detect_band)
     r = subprocess.run(
@@ -463,16 +537,9 @@ def _apply_wifi_step(
         return False
 
     p = step.wifi_params
-    key = p.get("key", "")
-    secrets: tuple[str, ...] = ()
-    if key:
-        # After the radio is found: a key is asked of the key service only
-        # for a step that can be applied.
-        pending: list[str] = [] if not_sent is None else not_sent
-        to_send = _resolve_for_unit(key, step, resolve_secret, log, pending)
-        if to_send is None:
-            return False
-        key, secrets = to_send
+    # The key as resolved before anything was sent (`_resolve_references`)
+    # where it named the key service; as written otherwise.
+    key, secrets = _with_values(p.get("key", ""), key_resolution)
     if step.wifi_role == "sta":
         cmds = wifi_sta_uci_lines(
             radio, p["ssid"], p["encryption"], key, p.get("network", "wwan"),
@@ -507,13 +574,18 @@ def apply_plan(
 ) -> str:
     """Apply plan steps over SSH. Returns final IP (may change after LAN step).
 
-    ``resolve_secret`` is how a step that carries a key service reference
-    (`secret://kms/<id>/<purpose>`) gets its value: the resolver
-    (`conwrt.kms.ReferenceResolver`) is asked for each script just before it
-    is sent, once per distinct reference, and nothing it returns is logged.
-    Without one — or when it refuses — such a step is not sent and the run
-    answers ``""``. A dry run prints the plan with the references in place
-    and asks nothing.
+    A step that carries a key service reference (`secret://kms/<id>/<purpose>`)
+    gets its value from ``resolve_secret`` (``conwrt.kms.ReferenceResolver``)
+    — all of them BEFORE anything is sent: the endpoint is read (not
+    dialled), then every reference of the plan is resolved, once per
+    distinct reference; the values are held in memory for the run and
+    dropped at its end. A run that cannot resolve one sends nothing and
+    answers ``""`` — the unit is left as it was, not half-configured. A
+    step that carried a key and then failed on the unit fails the run too,
+    by its name. A step without one that fails there is reported as
+    before: logged, and the run goes on (a use case step fails the run).
+    A dry run prints the plan with the references in place and asks
+    nothing.
     """
     from profile.render import print_plan, ssh_steps_preview
 
@@ -528,15 +600,29 @@ def apply_plan(
             print(f"  {line}")
         return ip
 
-    if resolve_secret is None and any(step.kms_references and step.include_in_post_install for step in plan.steps):
-        # Before anything is sent: this run cannot apply every step it holds.
-        _log("  ✗ apply refused: the plan carries a key service reference "
-             f"({KMS_REFERENCE_PREFIX}<id>/<purpose>) and no key service client is installed "
-             "here — `conwrt configure` on the host resolves it; nothing was sent")
-        return ""
-
     try:
-        return _apply_over_ssh(plan, ip, ssh_key, _log, resolve_secret)
+        resolved: list[Optional[SecretResolution]] = [None] * len(plan.steps)
+        if _carries_reference(plan):
+            # Before anything is sent: this run can apply every step it
+            # holds, or it touches nothing. First that a client is
+            # installed at all; then, from configuration alone, that its
+            # endpoint is there; then that the service answers for every
+            # reference. Inside the try: a value fetched for a reference
+            # that resolved before one that did not is dropped too.
+            if resolve_secret is None:
+                _log("  ✗ apply refused: the plan carries a key service reference "
+                     f"({KMS_REFERENCE_PREFIX}<id>/<purpose>) and no key service client is installed "
+                     "here — `conwrt configure` on the host resolves it; nothing was sent")
+                return ""
+            check = getattr(resolve_secret, "check", None)
+            problem = check() if check is not None else ""
+            if problem:
+                _log(f"  ✗ apply refused: {problem} — nothing was sent")
+                return ""
+            resolved = _resolve_references(plan, resolve_secret, _log)
+            if resolved is None:
+                return ""
+        return _apply_over_ssh(plan, ip, ssh_key, _log, resolved)
     finally:
         # However the run ended, no value this run fetched outlives it.
         forget = getattr(resolve_secret, "forget", None)
@@ -549,10 +635,12 @@ def _apply_over_ssh(
     ip: str,
     ssh_key: str,
     _log: LogFn,
-    resolve_secret: Optional[SecretResolver],
+    resolved: list[Optional[SecretResolution]],
 ) -> str:
-    """The phases of a real run (`apply_plan`), with every key service
-    reference resolved by *resolve_secret* where its script is sent."""
+    """The phases of a real run (`apply_plan`). *resolved*, one entry per
+    step of the plan, is what each step's key service references became
+    before anything was sent (`_resolve_references`): what a step sends is
+    read from it, and nothing is resolved here."""
     # Collect opkg packages from use cases (installed after WAN is up)
     opkg_pkgs: list[str] = []
     opkg_remove: list[str] = []
@@ -569,16 +657,12 @@ def _apply_over_ssh(
     _deferred = (StepKind.USE_CASE, StepKind.OPKG_BATCH,
                  StepKind.LAN_IP, StepKind.LAN_IP_MAC_HASH, StepKind.SSH_KEY)
 
-    # Steps not sent because a key service reference of theirs was not
-    # resolved: the run fails by their names at the end.
-    not_sent: list[str] = []
-
     # Phase 1: Infrastructure — hostname, password, WAN SSH, WWAN, WiFi
     wifi_steps = [s for s in plan.steps if s.kind in (StepKind.WIFI_STA, StepKind.WIFI_AP)]
     last_wifi_idx = len(wifi_steps) - 1
     wifi_i = 0
 
-    for step in plan.steps:
+    for index, step in enumerate(plan.steps):
         if step.skipped_reason or not step.include_in_post_install:
             continue
         if step.kind in _deferred:
@@ -588,20 +672,26 @@ def _apply_over_ssh(
             reload = wifi_i >= last_wifi_idx
             wifi_i += 1
             ok = _apply_wifi_step(ip, step, ssh_key, _log, reload_wifi=reload,
-                                  resolve_secret=resolve_secret, not_sent=not_sent)
+                                  key_resolution=resolved[index])
+            if not ok and _carries_key(step, resolved[index]):
+                # It was meant to put a key on the unit and did not: the
+                # run is a failure, here, and nothing after it is applied.
+                _log(f"  ✗ apply failed: {step.label} {_KEY_STEP_FAILED}")
+                return ""
             if not ok and step.kind == StepKind.WIFI_STA:
                 _log("  ⚠ WiFi STA failed — device has no WAN uplink. Aborting apply.")
-                return "" if not_sent else ip
+                return ip
             continue
 
         script = render_shell(step.ops) if step.ops else step.configure_script
         if script:
             _log(f"  {step.label}...")
-            to_send = _resolve_for_unit(script, step, resolve_secret, _log, not_sent)
-            if to_send is None:
-                continue
+            to_send = _with_values(script, resolved[index])
             if _run_step_script(ip, to_send[0], ssh_key, _log, secrets=to_send[1]):
                 _log(f"  ✓ {step.label}")
+            elif _carries_key(step, resolved[index]):
+                _log(f"  ✗ apply failed: {step.label} {_KEY_STEP_FAILED}")
+                return ""
 
     # Phase 2: Install packages (after WWAN_SETUP + WIFI_STA brought WAN up)
     packages_ok = True
@@ -633,7 +723,7 @@ def _apply_over_ssh(
 
     # Phase 3: Use case configure scripts (packages now installed)
     failed_use_cases: list[str] = []
-    for step in plan.steps:
+    for index, step in enumerate(plan.steps):
         if step.skipped_reason or not step.include_in_post_install:
             continue
         if step.kind != StepKind.USE_CASE:
@@ -642,21 +732,17 @@ def _apply_over_ssh(
         script = render_shell(step.ops) if step.ops else step.configure_script
         if script:
             _log(f"  use case '{step.use_case_name}': applying...")
-            to_send = _resolve_for_unit(script, step, resolve_secret, _log, not_sent)
-            if to_send is None:
-                failed_use_cases.append(step.use_case_name)
-                continue
+            to_send = _with_values(script, resolved[index])
             if _run_step_script(ip, to_send[0], ssh_key, _log, secrets=to_send[1]):
                 _log(f"  ✓ use case '{step.use_case_name}': applied")
             else:
                 _log(f"  ⚠ use case '{step.use_case_name}': failed")
                 failed_use_cases.append(step.use_case_name)
-
-    if not_sent:
-        # Named, and the run is a failure: a unit that was meant to carry a
-        # key service key and does not must not read as configured.
-        _log(f"  ✗ apply failed: a key service reference was not resolved for: {', '.join(not_sent)}")
-        return ""
+                if _carries_key(step, resolved[index]):
+                    # As in phase 1: a key was meant for the unit and is
+                    # not there — the run ends here, nothing after it.
+                    _log(f"  ✗ apply failed: use case '{step.use_case_name}' {_KEY_STEP_FAILED}")
+                    return ""
 
     if failed_use_cases:
         _log(f"  ✗ apply aborted: use case(s) failed: {', '.join(failed_use_cases)}")

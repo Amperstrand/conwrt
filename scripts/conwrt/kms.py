@@ -14,7 +14,10 @@ sshd, there is no port — and this module is the whole client:
 * :class:`ReferenceResolver` — what the Python applier behind ``conwrt
   configure`` is given (``profile.apply.apply_plan(resolve_secret=...)``): it
   replaces each ``secret://kms/<id>/<purpose>`` reference in a script with the
-  key it names, once per distinct reference, just before the script is sent.
+  key it names, once per distinct reference. The applier asks it for every
+  reference of a plan BEFORE anything is sent to the unit — after
+  :meth:`~ReferenceResolver.check` has read the endpoint, dialling nothing —
+  so a run that cannot resolve one touches nothing.
 
 Nothing derived is ever written anywhere by this module: no log, no stderr,
 no file. A refusal or a failure is a :class:`KmsError` — one type, one line,
@@ -422,11 +425,13 @@ def value_of(answer: dict[str, Any], purpose: str) -> str:
 class ReferenceResolver:
     """Resolves ``secret://kms/<id>/<purpose>`` references for ONE apply run.
 
-    :meth:`resolve` is the one consumer path: the applier hands it the script
-    it is about to send and gets back that script with each reference
-    replaced by the key it names. Each distinct reference is asked of the
-    service once per run; the values live in this object until :meth:`forget`
-    and go nowhere else — not a log, not stderr, not a file.
+    :meth:`resolve` is the one consumer path: the applier hands it each
+    script a plan will send — all of them before the first write — and gets
+    back that script with each reference replaced by the key it names.
+    :meth:`check` is asked first: whether the endpoint is configured at
+    all, read without a dial. Each distinct reference is asked of the
+    service once per run; the values live in this object until
+    :meth:`forget` and go nowhere else — not a log, not stderr, not a file.
 
     ``requests`` is what was asked, in order: request objects, which carry
     identifiers and purposes and never a value.
