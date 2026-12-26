@@ -365,11 +365,18 @@ class TestTheDisplayNeverShowsTheSalt:
         (fm.DEFAULT_ASU_BASE, fm.DEFAULT_ASU_BASE, False),
         ("https://asu.openwrt.org", "https://asu.openwrt.org", False),
         ("https://ASU.openwrt.org:443", "https://asu.openwrt.org", False),
+        # ... on any scheme or port, and under the DNS root's dot
+        ("http://sysupgrade.openwrt.org", "http://sysupgrade.openwrt.org", False),
+        ("https://sysupgrade.openwrt.org:8443", "https://sysupgrade.openwrt.org:8443", False),
+        ("https://asu.openwrt.org.", "https://asu.openwrt.org.", False),
+        ("https://sysupgrade.openwrt.org.", "http://sysupgrade.openwrt.org:80", False),
         # anything else is public until its origin is listed
         (OWN_ASU, "", False),
         (OWN_ASU, OWN_ASU, True),
         (OWN_ASU, OWN_ASU + "/", True),
         (OWN_ASU, "https://ASU.example.org:443", True),  # case and default port are not the origin's
+        (OWN_ASU + ".", OWN_ASU, True),  # nor is the DNS root's dot
+        (OWN_ASU, "https://asu.example.org.:443/", True),
         (OWN_ASU, "https://other.example.org, " + OWN_ASU, True),  # a list
         (OWN_ASU, "https://other.example.org\n" + OWN_ASU, True),
         ("https://asu.example.org/asu", OWN_ASU, True),  # the base may carry a path
@@ -384,9 +391,11 @@ class TestTheDisplayNeverShowsTheSalt:
         (OWN_ASU, OWN_ASU + "/asu", False),
         (OWN_ASU, "https://operator:placeholder@" + "asu.example.org", False),
         (OWN_ASU, "::", False),
+        (OWN_ASU, "https://./", False),  # a dot is no host
         # nor is a base that is not one trusted
         ("asu.example.org", "asu.example.org", False),
         ("https://operator:placeholder@asu.example.org", OWN_ASU, False),
+        ("https://./", "https://./", False),
     ],
 )
 def test_self_hosted_is_an_exact_origin_match(base, listed, self_hosted):
@@ -405,6 +414,7 @@ def test_the_two_public_instances_are_the_ones_named():
         "https://sysupgrade.openwrt.org",
     ]
     assert fm.DEFAULT_ASU_BASE in fm.PUBLIC_ASU_ORIGINS
+    assert fm._PUBLIC_HOSTS == {"asu.openwrt.org", "sysupgrade.openwrt.org"}
 
 
 class TestTheMessages:
@@ -542,17 +552,41 @@ class TestTheGate:
         assert fm.cmd_request(_args()) == 1
         assert not posts
 
-    @pytest.mark.parametrize("base", sorted(fm.PUBLIC_ASU_ORIGINS))
-    def test_a_public_instance_stays_public_when_listed(self, monkeypatch, tmp_path, base):
+    @pytest.mark.parametrize(
+        "base",
+        sorted(fm.PUBLIC_ASU_ORIGINS)
+        # the same instances, spelled otherwise
+        + ["http://sysupgrade.openwrt.org", "https://asu.openwrt.org:8443", "https://sysupgrade.openwrt.org."],
+    )
+    def test_a_public_instance_stays_public_when_listed(self, monkeypatch, tmp_path, capsys, base):
         """Listing the public instance is a slip, not a statement that it is
-        yours; the loud override is the only way past the gate."""
+        yours — on another scheme or port, or under the DNS root's dot, as
+        well; the loud override is the only way past the gate."""
         monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
         monkeypatch.setattr(fm, "ASU_BASE", base)
         monkeypatch.setenv(fm.ENV_SELF_HOSTED_ASU, base)
         posts, _, _ = _stub_network(monkeypatch, tmp_path)
 
         assert fm.cmd_request(_args()) == 1
+
         assert not posts
+        assert "REFUSED" in capsys.readouterr().err
+
+    def test_the_message_for_a_public_host_names_no_listing_of_it(self, monkeypatch, tmp_path, capsys):
+        """The refusal for a public host on another port offers way (a) as for
+        the default builder: an own ASU to name — never "list this one"."""
+        monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
+        monkeypatch.setattr(fm, "ASU_BASE", "https://sysupgrade.openwrt.org:8443")
+        monkeypatch.setenv(fm.ENV_SELF_HOSTED_ASU, "https://sysupgrade.openwrt.org:8443")
+        posts, _, _ = _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(_args()) == 1
+
+        err = capsys.readouterr().err
+        assert not posts
+        assert "https://<your-asu-host>" in err
+        assert fm.ENV_SELF_HOSTED_ASU + "=https://sysupgrade.openwrt.org" not in err
+        assert "which is not listed as yours" not in err
 
     def test_a_plan_without_fleet_secrets_is_not_asked(self, monkeypatch, tmp_path, capsys):
         """The default flow — a key and a per-image password — is untouched.

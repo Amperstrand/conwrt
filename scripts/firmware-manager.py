@@ -224,14 +224,19 @@ def _split_url(url: str) -> Optional[tuple[urllib.parse.SplitResult, Optional[in
 def _origin_of_url(url: str) -> Optional[tuple[str, str, int]]:
     """The origin of *url*: scheme, host, port — host lower-cased, a default
     port made explicit. ``https://HOST`` and ``https://host:443`` are one
-    origin; ``http://HOST`` is another. None when *url* is no plain http(s)
+    origin; ``http://HOST`` is another; so are ``HOST`` and ``HOST.`` (the
+    DNS root's dot names the same host). None when *url* is no plain http(s)
     URL."""
     split = _split_url(url)
     if split is None:
         return None
     parts, port = split
+    host = parts.hostname.lower()
+    host = host[:-1] if host.endswith(".") else host
+    if not host:
+        return None
     scheme = parts.scheme.lower()
-    return scheme, parts.hostname.lower(), port if port is not None else _DEFAULT_PORT[scheme]
+    return scheme, host, port if port is not None else _DEFAULT_PORT[scheme]
 
 
 def _origin_text(origin: tuple[str, str, int]) -> str:
@@ -254,8 +259,17 @@ def _listed_origin(entry: str) -> Optional[tuple[str, str, int]]:
     return _origin_of_url(entry)
 
 
-# The public instances in origin form — what no listing can make self-hosted.
+# The public instances in origin form, and their hosts — what no listing can
+# make self-hosted.
 _PUBLIC_ORIGINS = frozenset(origin for origin in map(_origin_of_url, PUBLIC_ASU_ORIGINS) if origin is not None)
+_PUBLIC_HOSTS = frozenset(host for _scheme, host, _port in _PUBLIC_ORIGINS)
+
+
+def _is_public(origin: Optional[tuple[str, str, int]]) -> bool:
+    """Whether *origin* is one no listing can make the operator's own: a
+    public instance — on any scheme and port, it is still that instance — or
+    no plain http(s) origin at all."""
+    return origin is None or origin in _PUBLIC_ORIGINS or origin[1] in _PUBLIC_HOSTS
 
 
 def asu_is_self_hosted(base: str, env: Optional[Mapping[str, str]] = None) -> bool:
@@ -266,11 +280,12 @@ def asu_is_self_hosted(base: str, env: Optional[Mapping[str, str]] = None) -> bo
 
     The match is on the exact origin, scheme, host and port; the base itself
     may carry a path. The public instances are never self-hosted, listed or
-    not. A base or an entry that is not a plain http(s) origin counts for
-    nothing: nothing is guessed from a host name alone.
+    not — on any scheme or port (:func:`_is_public`). A base or an entry that
+    is not a plain http(s) origin counts for nothing: nothing is guessed from
+    a host name alone.
     """
     origin = _origin_of_url(base)
-    if origin is None or origin in _PUBLIC_ORIGINS:
+    if _is_public(origin):
         return False
     environ = os.environ if env is None else env
     listed = re.split(r"[,\s]+", str(environ.get(ENV_SELF_HOSTED_ASU, "")).strip())
@@ -280,17 +295,17 @@ def asu_is_self_hosted(base: str, env: Optional[Mapping[str, str]] = None) -> bo
 def _shown_base(base: str) -> str:
     """*base* for a message: origin and path, never userinfo."""
     split = _split_url(base)
-    if split is None:
+    origin = _origin_of_url(base)
+    if split is None or origin is None:
         return "<not a plain http(s) URL>"
-    parts, _port = split
-    return _origin_text(_origin_of_url(base)) + parts.path
+    return _origin_text(origin) + split[0].path
 
 
 def fleet_secret_refusal(labels: str, base: str) -> str:
     """The refusal as the operator reads it: what carries the secret, why it
     stops here, and the ways out. No value of any secret is in it."""
     origin = _origin_of_url(base)
-    if origin is None or origin in _PUBLIC_ORIGINS:
+    if origin is None or _is_public(origin):
         own = "https://<your-asu-host>"
         way_out = (
             f"your own ASU — CONWRT_ASU_BASE={own} (the existing override) and "
