@@ -9,9 +9,10 @@ and the applier matrix, the `ARGV` behaviour and `json_get()` were measured agai
 floor: **section 6 is the floor-level evidence this baseline owed.** The results are the
 same on the two releases.
 
-**What is still host-only:** the guards this change adds after both runs — a rerun is
-refused, names are checked, a commit means a changed file, the dirty-baseline flag is
-renamed — have run on no unit.
+**What was host-only until section 7 (2026-12-26):** the guards this change adds after
+both runs — a rerun is refused, names are checked, a commit means a changed file, the
+dirty-baseline flag is renamed. Sections 1 to 6 predate them; section 7 is a third run on
+the same unit, at the floor, with the hardened applier.
 
 **What the runs changed.**
 
@@ -235,6 +236,68 @@ absent, so the old helper's jq branch is still unmeasured.)
   completes, so such a host needs a packet-socket client, or another vantage, for the
   positive control.
 
+## 7. The applier at `9cfc065d` on the same 25.12.7 unit: the guards, on hardware
+
+The unit of section 6, on the same release and the same interpreter
+(`ucode-2026.07.09~b885dd0f-r5`, `libuci 2025.12.02~66127cd7-r1`), on 2026-12-26. The
+program is the applier as the hardening leaves it — `apply.uc` at `9cfc065d`, sha256
+`77724bc6abf4c205…`, 622 lines — streamed to a bare `ucode -` behind nothing but its
+closing line, the plan and the flags inside that line, exactly as in sections 2, 3 and 6
+and against the same scratch names (`b1system`, `b1dhcp`: no staged delta on the unit uses
+either name). The apply stream's sha256, read at the unit before the first run, equals the
+host's. `CONWRT_INITD` pointed into the scratch tree throughout, so no `service` op could
+reach `/etc/init.d`.
+
+**Every guard the change adds holds on the unit, with the exit codes the README names.**
+22 streamed runs, plus the two that seed debris: zero bytes of interpreter stderr, and
+every report equal byte for byte to the one the pinned host interpreter prints for the
+same stream (the save-dir path aside). The real `/etc/config` (22 files), the real staging
+area and the unit's own 58 staged lines — an uncommitted working set a mesh service keeps
+on a live unit — were the same before, after the matrix and after the clean-up. The
+scratch tree is the only path that was written; it is gone.
+
+| Run | exit | result on the unit |
+|---|---|---|
+| a) dry run | 0 | `committed: []`, 5 values verified, files unchanged, empty delta files only |
+| b) apply | 0 | `committed: [b1system, b1dhcp]`; the values read back from the two files |
+| c) rerun of b) | **2** | **refused**: `ops[1] uci_add: a section named 'b1host' already exists in 'b1dhcp' - already exists, plans must converge`; one `b1host`, one `'bench'`; both files byte-identical to after b) |
+| d) debris in the private save dir (a second ucode process, `save()`d), then b) | 3 | `committed: []`, "carries uncommitted changes"; the debris (34 bytes) still there, not committed |
+| e) the same debris, `--on-dirty=revert-foreign`, on the tree b) left | **2** | `reverted: [b1system]` — the debris is gone — and the plan is then a rerun of b), which is refused |
+| e′) the same, on a fresh scratch tree | 0 | `reverted: [b1system]`, `committed: [b1system, b1dhcp]`; both files byte-identical to after b) |
+| e″) debris, and the old spelling `--on-dirty=revert` | 1 | usage error, "was renamed `--on-dirty=revert-foreign`"; debris untouched |
+| e‴) debris, and a dry run that asks for `revert-foreign` | 3 | `reverted: []`; a dry run never discards |
+| f) a section name with a space; with a quote; an option called `bad option`; a value with `0x01` | 1 · 1 · 1 · 1 | refused at validation, each error naming its rule; files byte-identical, no delta |
+| f) a plan that is already true; already true plus a change on the other config | 0 · 0 | `committed: []`, the file not even rewritten; then `committed: [b1dhcp]` only |
+| f) a net-zero plan: hostname to another value and back | 2 | fails its own readback (`want "b6-tmp", got "b6-scratch"`); nothing committed |
+| g) a list value that is already there; one that is not | 2 · 0 | refused, "already in", no second entry; then one `'v4-only'` added |
+| g) `@system[9]`; an anonymous `uci_add`, addressed as `@host[1]` | 2 · 0 | `Entry not found`, nothing committed; then the unnamed section is written and its `.type` read back as `host` |
+| g) `service`, a command check and two `shell` ops, the last one `exit 3` | 4 | `committed: [b1system]`, `shell_ops: 3`, exits `[0, 0, 0, 3]`; the scratch init script ran |
+
+The controls for f), on the unit's own libuci: a cursor accepts an option called
+`bad option` and a section renamed to `bad-name`
+(`{ "set_bad_option": true, "rename_bad_name": true }` — in memory, nothing saved), and
+`json()` turns `\u0001` into the byte (`byte1=1`), which the applier's check sees.
+
+**Against sections 3 and 6.** Row c) is 2, not 0: the rerun that duplicated is refused,
+and the files are byte-identical. Row e) is no longer 0 either, for the same reason — the
+debris is discarded, and what remains is a rerun; the revert path itself ends in a commit
+on a fresh tree (e′). The old spelling sections 3 and 6 ran is a usage error. Row g) is
+new: the service-operation path, the applier's one `match()` call, runs on the floor
+interpreter.
+
+**Deviations from the README: none.** Two limits, both of them the README's own. The
+exit-4 branch "changes were staged but the file is byte-identical" was not reached on the
+unit either: no valid plan reaches it, and the net-zero plan stops at its readback. And
+`--on-dirty=revert-foreign` ran on scratch names only — with a config name a real delta
+uses it would discard the unit's own staged lines of that config, which is what the README
+warns of and was not tried on the live unit.
+
+Not run on the unit: `hostile_values` (quotes, `$`, backticks and backslash stored
+byte-exact); a `check` with a `uci` expectation that fails after the commit
+(`wrong_expectation_fails_loudly`); `cli_flag_wins`; a plan that is not JSON; twelve of
+the harness's sixteen name-and-control plans; and a rerun of an anonymous `uci_add`, which
+the README says cannot converge.
+
 ## What this proves and does not prove
 
 Proves: the four floor modules are present and load on real units on 25.12.6 and on
@@ -244,10 +307,16 @@ at the floor; an interpreter spawn is cheap next to ash (on 25.12.6); the merged
 cannot run on either interpreter, while the fixed one runs its gate, staging, readback,
 commit, check, dirty refusal and revert paths end to end on both; a rerun duplicates
 instead of being refused on both; and at the floor `throw` is still not a statement, a
-regexp has no method sugar, and a flag on the command line reaches `ARGV`.
+regexp has no method sugar, and a flag on the command line reaches `ARGV`. And, at
+`9cfc065d` on the 25.12.7 unit (section 7), the applier as the hardening leaves it: the
+rerun refusal, the name and control-character checks, "commit means a changed file", the
+renamed flag and its two rules (a dry run never discards, the old spelling is a usage
+error) hold there with the README's exit codes — 0, 1, 2, 3 and 4 all seen — and its
+service, command-check and shell ops run on the floor interpreter.
 
-Does not prove: the applier as this change leaves it, on any unit — the rerun refusal,
-the name checks, "commit means a changed file" and the renamed flag have run on the host
-only; a killed run on hardware; the applier's service-operation path (its one `match()`
-call); other 25.12.x releases or SoCs; the old helper's jq branch; spawn cost under boot
-or hotplug load, or measured on 25.12.7.
+Does not prove: the exit-4 branch "changes were staged but the file is byte-identical"
+(no valid plan reaches it); `--on-dirty=revert-foreign` against a config name a real delta
+uses (deliberately not tried on the live unit); the hardened applier on any release other
+than 25.12.7 — sections 1 to 5 ran an older program; a killed run on hardware; other
+25.12.x releases or SoCs; the old helper's jq branch; spawn cost under boot or hotplug
+load, or measured on 25.12.7.
