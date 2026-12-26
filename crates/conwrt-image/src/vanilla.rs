@@ -491,7 +491,7 @@ mod tests {
             Some(GOLDEN_OVERRIDE.trim_end_matches('\n'))
         );
         assert_eq!(unsupported_release_refusal(DEFAULT_RELEASE), None);
-        assert_eq!(unsupported_release_refusal("23.05.5").is_some(), true);
+        assert!(unsupported_release_refusal("23.05.5").is_some());
         assert!(allow_unsupported_value(Some("1")));
         assert!(!allow_unsupported_value(Some("true")));
         assert!(!allow_unsupported_value(None));
