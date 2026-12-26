@@ -1555,7 +1555,10 @@ def main() -> int:
     p_request.add_argument(
         "--version", default="25",
         help="OpenWrt version: a branch track (default: '25', resolved to the newest "
-             "25.12.x via ASU's latest.json) or a concrete release (25.12.6, SNAPSHOT)",
+             "25.12.x via ASU's latest.json) or a concrete release at or above the minimum "
+             "supported release, 25.12.7 (e.g. 25.12.7). Anything below it, and SNAPSHOT — "
+             "which names no stable release — is refused; CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 "
+             "proceeds with a warning",
     )
     p_request.add_argument(
         "--target", default=None,

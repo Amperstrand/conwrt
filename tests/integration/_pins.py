@@ -14,8 +14,9 @@ docs/version-pins-ssot.md:
 Override for a local run: CONWRT_TEST_OPENWRT_VERSION (full X.Y.Z). The
 QEMU oracle boots the MINIMUM SUPPORTED RELEASE, 25.12.7 (owner ruling
 2026-12-25; docs/version-pins-ssot.md, "Minimum supported release") — the
-oldest image conwrt supports, so what the integration tier proves holds
-for every release it does. Below it the planner refuses
+oldest image conwrt supports: what the integration tier proves holds for
+the oldest release it does (newer ones are not exercised here). Below it
+the planner refuses
 (CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 proceeds with a warning).
 """
 from __future__ import annotations

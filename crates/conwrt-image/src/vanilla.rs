@@ -48,7 +48,15 @@ pub enum ReleaseStanding {
 
 /// The leading numeric components of `version` and what follows them:
 /// `25.12.7` → `([25, 12, 7], "")`, `24.10-SNAPSHOT` → `([24, 10],
-/// "-SNAPSHOT")`. `None` when it starts with no number.
+/// "-SNAPSHOT")`. `None` when it starts with no number, or when a component
+/// is not a `u32`.
+///
+/// THE RULE IS WRITTEN FOUR TIMES, on purpose — here, in `conwrt-core`
+/// (`plan/types.rs`; this crate cannot depend on it), in
+/// `scripts/profile/target.py` (Python) and in
+/// `scripts/lib/openwrt-minimum.sh` (the shell recipes). A change to it is
+/// made in all four, in one commit; `tests/test_version_pins_minimum.py`
+/// holds them to each other case for case and to the same goldens.
 fn leading_release_numbers(version: &str) -> Option<(Vec<u32>, &str)> {
     let mut rest = version.trim();
     let mut numbers = Vec::new();

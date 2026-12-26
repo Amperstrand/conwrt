@@ -126,8 +126,14 @@ def leading_release_numbers(version: Any) -> Optional[tuple[tuple[int, ...], str
     match = _LEADING_NUMBERS.match(text)
     if match is None:
         return None
-    numbers = tuple(int(n) for n in match.group(0).split("."))
-    return numbers, text[match.end():]
+    # A component is a u32, as it is in the two Rust copies (they parse into
+    # u32): anything larger names no release there, and so it does here. The
+    # rule is written four times (this file, conwrt-core, conwrt-image and
+    # scripts/lib/openwrt-minimum.sh) — change it in all of them.
+    parts = tuple(int(n) for n in match.group(0).split("."))
+    if any(n > 0xFFFFFFFF for n in parts):
+        return None
+    return parts, text[match.end():]
 
 
 def release_standing(version: Any) -> ReleaseStanding:

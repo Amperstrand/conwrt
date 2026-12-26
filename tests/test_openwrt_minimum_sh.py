@@ -44,7 +44,9 @@ def _bash(script: str, version: str, env: dict[str, str] | None = None) -> subpr
 
 CASES = ["25.12.7", "25.12.8", "25.12.10", "25.13.0", "26", "26.1.0", "25", "25.12", " 25.12.7 ",
          "25.12.6", "25.12.0", "25.11.9", "24.10.8", "24.10.2", "24.10", "24", "23.05.5", "24.10-SNAPSHOT",
-         "snapshot", "SNAPSHOT", "25.12.7-rc1", "25.12-SNAPSHOT", "r28739-d6b9", "", "25.", "1..2", "08.12.7"]
+         "snapshot", "SNAPSHOT", "25.12.7-rc1", "25.12-SNAPSHOT", "r28739-d6b9", "", "25.", "1..2", "08.12.7",
+         # a component is a u32 on every side
+         "4294967295.0.0", "4294967296.12.7", "0000000025.12.7", "0004294967296.12.7"]
 
 
 @pytest.mark.parametrize("version", CASES)

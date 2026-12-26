@@ -178,6 +178,17 @@ def test_everything_else_is_unsupported(version):
     assert image_source.is_unsupported_release(version) is True, version
 
 
+def test_a_component_is_a_u32_on_every_side():
+    # The two Rust copies parse into u32; Python's ints are unbounded, and
+    # bash arithmetic is 64-bit. The Python and the shell copies refuse what
+    # the Rust ones cannot parse, so all four agree (the shell copy:
+    # tests/test_openwrt_minimum_sh.py runs the same cases).
+    assert release_standing("4294967295.0.0") == "supported"
+    for version in ("4294967296.12.7", "0004294967296.12.7", "99999999999999999999.0.0"):
+        assert release_standing(version) == "no-release", version
+    assert release_standing("0000000025.12.7") == "supported"
+
+
 def test_digits_are_ascii():
     # A model file is JSON written in ASCII, and "٢٥" is not the track "25".
     assert target.release_standing("٢٥.١٢.٧") == "no-release"

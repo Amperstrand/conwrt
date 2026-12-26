@@ -40,6 +40,13 @@ conwrt_openwrt_standing() {
   while :; do
     digits="${rest%%[!0-9]*}"
     [ -n "$digits" ] || break
+    # a component is a u32, as in the two Rust copies and the Python one:
+    # anything larger names no release (checked by length first: bash
+    # arithmetic is 64-bit and would wrap)
+    if [ "${#digits}" -gt 10 ] || [ "$((10#$digits))" -gt 4294967295 ]; then
+      printf 'no-release\n'
+      return 0
+    fi
     numbers+=("$((10#$digits))")
     rest="${rest#"$digits"}"
     case "$rest" in

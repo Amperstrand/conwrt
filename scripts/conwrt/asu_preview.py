@@ -443,10 +443,13 @@ def add_parser(subparsers) -> None:
                         "(default: the model's own default method)")
     p.add_argument("--version", default=None,
                    help="What-if: the OpenWrt version to request instead of the model's "
-                        "openwrt.version (a full release, a branch track or SNAPSHOT). "
-                        "The flash takes a full release only "
-                        "(conwrt flash --request-image --version X.Y.Z); a track or "
-                        "SNAPSHOT is preview-only here.")
+                        "openwrt.version — a full release at or above the minimum supported "
+                        "release (25.12.7), or a branch track such as 25. Anything below the "
+                        "minimum, and SNAPSHOT (it names no stable release), is refused as the "
+                        "model's own old line is; CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 proceeds "
+                        "with a warning. The flash takes a full release only "
+                        "(conwrt flash --request-image --version X.Y.Z); a track is "
+                        "preview-only here.")
     p.add_argument("--router-mac", default="",
                    help="The unit's LAN MAC, to print the mac-hash address it will boot on")
     p.add_argument("--json", action="store_true", dest="json_out",
