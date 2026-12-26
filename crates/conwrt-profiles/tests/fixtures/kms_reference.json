@@ -1,0 +1,229 @@
+{
+  "references": [
+    {
+      "reference": "secret://kms/mac:020000000001/root_pw",
+      "id": "mac:020000000001",
+      "purpose": "root_pw"
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/ssh_hostkey",
+      "id": "mac:020000000001",
+      "purpose": "ssh_hostkey"
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/wg",
+      "id": "mac:020000000001",
+      "purpose": "wg"
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/wg_psk",
+      "id": "mac:020000000001",
+      "purpose": "wg_psk"
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/nostr",
+      "id": "mac:020000000001",
+      "purpose": "nostr"
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/provision_key",
+      "id": "mac:020000000001",
+      "purpose": "provision_key"
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/age",
+      "id": "mac:020000000001",
+      "purpose": "age"
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/wifi:guest",
+      "id": "mac:020000000001",
+      "purpose": "wifi:guest"
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/wifi:a",
+      "id": "mac:020000000001",
+      "purpose": "wifi:a"
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/wifi:0123456789abcdef",
+      "id": "mac:020000000001",
+      "purpose": "wifi:0123456789abcdef"
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/wifi:net_name-1",
+      "id": "mac:020000000001",
+      "purpose": "wifi:net_name-1"
+    },
+    {
+      "reference": "secret://kms/mac:020000000001#1/wg",
+      "id": "mac:020000000001#1",
+      "purpose": "wg"
+    },
+    {
+      "reference": "secret://kms/mac:020000000001#12/root_pw",
+      "id": "mac:020000000001#12",
+      "purpose": "root_pw"
+    },
+    {
+      "reference": "secret://kms/mac:000000000000/wg",
+      "id": "mac:000000000000",
+      "purpose": "wg"
+    },
+    {
+      "reference": "secret://kms/mac:0123456789ab/wg",
+      "id": "mac:0123456789ab",
+      "purpose": "wg"
+    },
+    {
+      "reference": "secret://kms/mac:020000000001#10/wifi:guest",
+      "id": "mac:020000000001#10",
+      "purpose": "wifi:guest"
+    },
+    {
+      "reference": "secret://kms/mac:020000000001#1234567890/wg_psk",
+      "id": "mac:020000000001#1234567890",
+      "purpose": "wg_psk"
+    },
+    {
+      "reference": "secret://kms/mac:02:00:00:00:00:01/wg",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/MAC:020000000001/wg",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:02000000000/wg",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:0200000000001/wg",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:02000000000g/wg",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001#0/wg",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001#01/wg",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001#/wg",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/wg/",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/wg/extra",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms//wg",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/Wifi:guest",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/wifi:",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/wifi:0123456789abcdef0",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/wifi:has.dot",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/unknown",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/age ",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/serial:020000000001/wg",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://env/mac:020000000001/wg",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://file/mac:020000000001/wg",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "mac:020000000001/wg",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/wg ",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/Age",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001#-1/wg",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001#1x/wg",
+      "id": null,
+      "purpose": null
+    },
+    {
+      "reference": "secret://kms/mac:020000000001/wifi:_",
+      "id": "mac:020000000001",
+      "purpose": "wifi:_"
+    }
+  ]
+}
