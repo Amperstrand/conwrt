@@ -26,7 +26,7 @@
 #   --password PASS       Stock SSH password (default: admin — factory default)
 #   --initramfs FILE      Path to initramfs.itb (auto-resolve if omitted)
 #   --sysupgrade FILE     Path to sysupgrade.bin (auto-resolve if omitted)
-#   --openwrt-version VER OpenWrt release (default: 24.10.4)
+#   --openwrt-version VER OpenWrt release (default: 25.12.7)
 #   --backup-dir DIR      Directory for MTD partition backups (default: auto from MAC+fw)
 #   --no-backup           Skip MTD partition backup
 #   --full-backup         Backup ALL MTD partitions (default: critical only)
@@ -41,6 +41,12 @@
 #
 set -euo pipefail
 IFS=$'\n\t'
+#
+# The minimum supported OpenWrt release is 25.12.7 (owner ruling 2026-12-25;
+# docs/version-pins-ssot.md). This recipe's default moved with it on
+# 2026-12-26; the 25.12.7 release publishes every image it names. The last
+# recorded run of this recipe is on the 24.10.x release named in its notes —
+# treat the first 25.12.7 run as a rehearsal (docs/DEPRECATION-24.10.md).
 
 # ─── Defaults ──────────────────────────────────────────────────────
 TARGET_IP=""
@@ -48,7 +54,7 @@ USERNAME="admin"
 PASSWORD="admin"
 INITRAMFS=""
 SYSUPGRADE=""
-OPENWRT_VERSION="24.10.4"
+OPENWRT_VERSION="25.12.7"
 BACKUP_DIR=""
 NO_BACKUP=false
 FULL_BACKUP=false

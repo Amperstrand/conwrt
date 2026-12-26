@@ -2,8 +2,15 @@
 set -euo pipefail
 IFS=$'\n\t'
 
+#
+# The minimum supported OpenWrt release is 25.12.7 (owner ruling 2026-12-25;
+# docs/version-pins-ssot.md). This recipe's default moved with it on
+# 2026-12-26; the 25.12.7 release publishes every image it names. The last
+# recorded run of this recipe is on the 24.10.x release named in its notes —
+# treat the first 25.12.7 run as a rehearsal (docs/DEPRECATION-24.10.md).
+
 TARGET_IP="${1:-192.168.1.1}"
-OPENWRT_VERSION="${2:-24.10.6}"
+OPENWRT_VERSION="${2:-25.12.7}"
 FIRMWARE_FILE="${3:-}"
 INTERFACE="${4:-}"
 
@@ -11,7 +18,7 @@ usage() {
   echo "Usage: $0 [TARGET_IP] [OPENWRT_VERSION] [FIRMWARE_FILE] [INTERFACE]"
   echo ""
   echo "  TARGET_IP       Router IP (default: 192.168.1.1)"
-  echo "  OPENWRT_VERSION OpenWrt release (default: 24.10.6)"
+  echo "  OPENWRT_VERSION OpenWrt release (default: 25.12.7)"
   echo "  FIRMWARE_FILE   Local .bin file (omit to auto-download)"
   echo "  INTERFACE       Wired interface for tcpdump capture (omit to skip)"
   echo ""

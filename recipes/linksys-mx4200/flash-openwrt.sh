@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 IFS=$'\n\t'
+#
+# The minimum supported OpenWrt release is 25.12.7 (owner ruling 2026-12-25;
+# docs/version-pins-ssot.md). This recipe's default moved with it on
+# 2026-12-26; the 25.12.7 release publishes every image it names. The last
+# recorded run of this recipe is on the 24.10.x release named in its notes —
+# treat the first 25.12.7 run as a rehearsal (docs/DEPRECATION-24.10.md).
 
 # flash-openwrt.sh — Automated OpenWrt flash for Linksys Velop MX4200 V1
 #
@@ -9,11 +15,11 @@ IFS=$'\n\t'
 # JNAP endpoint. Flashes both partitions to prevent stock rollback.
 #
 # Usage:
-#   ./flash-openwrt.sh --pin XXXXX [--ip 192.168.1.1] [--version 24.10.0] [--firmware file.bin]
+#   ./flash-openwrt.sh --pin XXXXX [--ip 192.168.1.1] [--version 25.12.7] [--firmware file.bin]
 
 TARGET_IP="192.168.1.1"
 RECOVERY_PIN=""
-OPENWRT_VERSION="24.10.0"
+OPENWRT_VERSION="25.12.7"
 FIRMWARE_FILE=""
 
 # --- Colors (disabled if not a terminal) ---
@@ -36,7 +42,7 @@ Required:
 
 Options:
   --ip IP            Router IP (default: 192.168.1.1)
-  --version VER      OpenWrt version (default: 24.10.0)
+  --version VER      OpenWrt version (default: 25.12.7)
   --firmware FILE    Local .bin file (omit to auto-download)
   --help, -h         Show this message
 
