@@ -26,6 +26,7 @@ from flows.render import render_flow_markdown, render_flow_shell  # noqa: E402
 from generate_nostr_keypair import generate_keypair  # noqa: E402
 from model_loader import list_models  # noqa: E402
 from use_cases import registry as uc_registry  # noqa: E402
+from profile.target import MIN_SUPPORTED_RELEASE as MINIMUM
 
 
 def _flow():
@@ -80,7 +81,7 @@ def test_exposes_the_ap_onboarding_fields():
 # --- The identity is supplied, never minted by the renderer ---
 
 _MODEL = list_models()[0]
-_VERSION = "24.10.5"  # a full version: no live lookup of the latest point release
+_VERSION = MINIMUM  # a full version: no live lookup of the latest point release
 
 
 def _default_placeholders() -> dict[str, str]:
@@ -151,9 +152,3 @@ def test_render_without_a_key_refuses():
     """An empty key is an error at render time, never a key minted on the host."""
     with pytest.raises(ValueError, match="does not generate keys"):
         _render({**_default_placeholders(), "npub": "", "nsec": ""})
-
-
-# These tests render and request 24.10.x only for the test's sake (what they
-# assert does not depend on the release being supported), so they take the
-# product's one way past the minimum supported release — see the fixture.
-pytestmark = pytest.mark.usefixtures("allow_unsupported_openwrt")

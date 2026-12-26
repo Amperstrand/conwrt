@@ -184,16 +184,14 @@ class TestResolveAsuVersion:
             assert resolved == "SNAPSHOT" or len(resolved.split("-")[0].split(".")) >= 3 or resolved == version
 
 
-@pytest.mark.usefixtures("allow_unsupported_openwrt")
 class TestAsuProfileFromRegistry:
     """The ASU profile name is a per-device FACT (openwrt.profile), never
     derivable by separator-swapping the model id — and the swap is NOT
     invertible ('glinet-mt3000' id vs 'glinet_gl-mt3000' profile).
     Whatever spelling the caller passes, the outbound request carries
-    the registry's canonical name (#487/#506 lineage).
-
-    The request is for 24.10.x only for the test's sake: the minimum
-    supported release refuses it by default, so the class takes the override.
+    the registry's canonical name (#487/#506 lineage). The request is for
+    the supported track "25" (it was "24" until 2026-12-26: the minimum
+    supported release refuses that one by default).
     """
 
     def _request_body_for(self, monkeypatch, tmp_path, profile_arg, target=None):
@@ -207,22 +205,23 @@ class TestAsuProfileFromRegistry:
             raise urllib.error.HTTPError(url, 400, "stopped-by-test", None, None)
 
         monkeypatch.setattr(fm, "_http_post_json", fake_post)
-        # The request path READS the network as well: the track "24" resolves
+        # The request path READS the network as well: the track "25" resolves
         # through ASU's latest.json, and an unreachable ASU drops to the
-        # pinned table without a word. Answer it here — with a version only
-        # this stub names, so the last line tells which path was taken.
-        monkeypatch.setattr(fm, "_latest_versions_cache", ["25.12.7", "24.10.9"])
+        # wizard bundle's record without a word. Answer it here — with a 25.x
+        # release only this stub names (the bundle records 25.12.7), so the
+        # last line tells which path was taken.
+        monkeypatch.setattr(fm, "_latest_versions_cache", ["25.12.8", "24.10.9"])
         monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
         monkeypatch.setenv("CONWRT_CONFIG", str(tmp_path / "no-such-config.toml"))
 
         ns = argparse.Namespace(
-            profile=profile_arg, version="24", target=target, packages=None,
+            profile=profile_arg, version="25", target=target, packages=None,
             ssh_key=None, password=None, wan_ssh=False, tofb=False,
             dry_run=False,
         )
         rc = fm.cmd_request(ns)
         assert rc == 1, "the stubbed 400 must stop the request path"
-        assert captured["version"] == "24.10.9", "the track resolved through the stubbed latest.json"
+        assert captured["version"] == "25.12.8", "the track resolved through the stubbed latest.json"
         return captured
 
     def test_mangled_underscore_spelling_gets_registry_profile(self, monkeypatch, tmp_path):

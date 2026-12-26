@@ -16,6 +16,7 @@ import importlib
 import sys
 
 import pytest
+from profile.target import MIN_SUPPORTED_RELEASE as MINIMUM
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -80,7 +81,7 @@ def _stub_network(monkeypatch, tmp_path, *, build_reply=None, poll_replies=None,
 
 
 def _args(**kw):
-    base = dict(profile="virtual-x86-64", version="24.10.0", target=None,
+    base = dict(profile="virtual-x86-64", version=MINIMUM, target=None,
                 packages=None, ssh_key=None, password=None, wan_ssh=False,
                 tofb=False, model_capabilities=None, dry_run=False,
                 netconsole=None)
@@ -124,7 +125,7 @@ class TestCmdRequest:
             poll_replies=[{"status": "pending"}, {"status": "done", "bin_dir": "bd",
                                                   "images": [{"name": "fw-sysupgrade.bin",
                                                               "sha256": IMG_SHA, "size": len(IMG_BYTES)}],
-                                                  "version": "24.10.0", "target": "x86/64",
+                                                  "version": MINIMUM, "target": "x86/64",
                                                   "profile": "virtual"}])
         rc = fm.cmd_request(_args())
         assert rc == 0, capsys.readouterr().out
@@ -322,9 +323,3 @@ class TestLanIpFlag:
     def test_ipv6_rejected(self, monkeypatch, tmp_path):
         self._cfg_stub(monkeypatch)
         assert fm.cmd_request(_args(lan_ip="fd00::1")) == 1
-
-
-# These tests render and request 24.10.x only for the test's sake (what they
-# assert does not depend on the release being supported), so they take the
-# product's one way past the minimum supported release — see the fixture.
-pytestmark = pytest.mark.usefixtures("allow_unsupported_openwrt")
