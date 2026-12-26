@@ -445,6 +445,43 @@ def test_a_read_that_failed_is_asked_again_soon_and_never_cached_for_the_hour(mo
     assert len(calls) == 2
 
 
+@pytest.mark.parametrize("shape, answer", [
+    ("a profile whose images are null", '{"profiles": {"rpi-4": {"images": null}}}'),
+    ("a profile that is a string", '{"profiles": {"rpi-4": "an image"}}'),
+    ("images that are names, not entries",
+     '{"profiles": {"rpi-4": {"images": ["a-squashfs-sysupgrade.img.gz"]}}}'),
+    ("an image with no name", '{"profiles": {"rpi-4": {"images": [{"type": "sysupgrade"}]}}}'),
+])
+def test_a_listing_that_is_json_but_not_a_listing_is_none_and_not_kept(monkeypatch, shape, answer):
+    """It parses — and read as a listing it crashed the render that asked
+    (`None` has no images to iterate), and was kept for the hour as a good
+    read (#1448, review round 5)."""
+    answers = iter([subprocess.CompletedProcess([], 0, stdout=answer),
+                    subprocess.CompletedProcess([], 0, stdout=PROFILES)])
+    calls = _answer_with(monkeypatch, lambda cmd: next(answers))
+    live = _live_module(images="live")
+    key = ("25.12.7", "bcm27xx/bcm2711")
+    assert live.release_images(*key) is None, shape
+    stamp, kept = live._images_cache[key]
+    assert kept is None, "kept as what it is: a read that failed"
+    live._images_cache[key] = (stamp - live._IMAGES_RETRY - 1, kept)
+    assert live.release_images(*key) == LISTED, "asked again soon, and then used"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("release, target_dir", [
+    ("25", "bcm27xx/bcm2711"), ("24.10", "bcm27xx/bcm2711"),
+    ("25.12.7/../25.12.6", "bcm27xx/bcm2711"), ("25.12.7 ?x=1", "bcm27xx/bcm2711"),
+    ("25.12.7", "../25.12.6/targets/x"), ("25.12.7", "bcm27xx/bcm2711 extra")],
+    ids=["a track", "a minor track", "a path in the release", "a query in the release",
+         "a path in the target", "a space in the target"])
+def test_what_is_not_shaped_like_a_release_and_a_target_is_not_asked_for(monkeypatch, release, target_dir):
+    """A URL built of either is not one to send: None, and nothing asked."""
+    calls = _answer_with(monkeypatch, lambda cmd: pytest.fail(f"asked: {cmd}"))
+    assert _live_module(images="live").release_images(release, target_dir) is None
+    assert calls == []
+
+
 def _listing(live, monkeypatch, profiles: dict) -> None:
     """The copy's image listing, readable, saying *profiles* for every target."""
     monkeypatch.setattr(live, "release_images", lambda release, target_dir: profiles)
@@ -460,7 +497,7 @@ def test_the_firmware_url_names_the_file_the_release_lists(monkeypatch):
     _listing(live, monkeypatch, {"rpi-4": [ext4]})
     assert live.firmware_image(load_model("raspberrypi-4b"), version="25.12.7") == (RPI_DIR + ext4["name"], True)
     _listing(live, monkeypatch, LISTED)
-    assert live.firmware_image_url(load_model("raspberrypi-4b"), version="25.12.7") == RPI_DIR + RPI
+    assert live.firmware_image(load_model("raspberrypi-4b"), version="25.12.7") == (RPI_DIR + RPI, True)
 
 
 def test_the_tier_keeps_an_image_lookup_off_the_network(monkeypatch):
@@ -544,6 +581,39 @@ def test_two_images_the_rule_cannot_tell_apart_are_the_bundle_s_to_answer(monkey
     assert checked is False and url.endswith("openwrt-23.05.5-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin")
 
 
+def test_where_the_listing_names_two_a_record_that_is_neither_is_not_used(tmp_path, monkeypatch):
+    """The record stands in for the listing's silence, or picks one of its
+    two. A name of its own is no answer: unchecked, as if nothing was said."""
+    live = _live_module()
+    path = tmp_path / "wizard-bundle.json"
+    third = "openwrt-25.12.7-bcm27xx-bcm2711-rpi-4-squashfs-sysupgrade.bin"
+    _write_firmware_bundle(path, {"25": ("25.12.7", RPI_DIR + third)})
+    read = live.bundle_images
+    monkeypatch.setattr(live, "bundle_images", lambda: read(path))
+    _listing(live, monkeypatch, {"rpi-4": [_image(RPI), _image("openwrt-25.12.7-bcm27xx-bcm2711-rpi-4-squashfs-sysupgrade.itb")]})
+    model = {"id": "a-model", "openwrt": load_model("raspberrypi-4b")["openwrt"]}
+    url, checked = live.firmware_image(model, version="25.12.7")
+    assert checked is False and url.endswith("openwrt-25.12.7-bcm27xx-bcm2711-rpi-4-squashfs-sysupgrade.bin"), (url, checked)
+    # …and one of the two, read again from a bundle that says it
+    _write_firmware_bundle(path, {"25": ("25.12.7", RPI_DIR + RPI)})
+    stamp = path.stat()
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000))
+    assert live.firmware_image(model, version="25.12.7") == (RPI_DIR + RPI, True)
+
+
+def test_a_caller_that_renders_no_firmware_asks_for_none(monkeypatch):
+    """The image is a read of the network, and offline it is a wait; the LAN
+    move (conwrt lan-migrate) needs the gateway and the subnet alone."""
+    asked = _live_module(images="live")
+    monkeypatch.setattr(asked, "firmware_image", lambda *a, **kw: pytest.fail("asked for an image"))
+    model = load_model("raspberrypi-4b")
+    profile = asked.derive_target_profile(model, version="25.12.7", firmware=False)
+    assert (profile["firmware_url"], profile["firmware_checked"]) == ("", False)
+    the_rest = _live_module().derive_target_profile(model, version="25.12.7")
+    assert {k: v for k, v in profile.items() if not k.startswith("firmware")} == {
+        k: v for k, v in the_rest.items() if not k.startswith("firmware")}
+
+
 def test_a_recorded_file_that_is_not_the_model_s_target_s_is_not_used(tmp_path, monkeypatch):
     """The record is keyed by model and release; a model moved to another
     target after the bake would be handed the old target's file in the new
@@ -581,6 +651,31 @@ def test_the_bundle_records_the_firmware_file_of_each_model_and_release(tmp_path
     os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000))
     assert target.bundle_images(path) == {}, "a URL no source named records nothing; a rebaked bundle is read again"
     assert target.bundle_images(tmp_path / "missing.json") == {}
+
+
+_A_FILE = f"{DOWNLOADS}25.12.7/targets/a/b/openwrt-25.12.7-a-b-p-squashfs-sysupgrade.bin"
+_NONE_LINE = "none — downloads.openwrt.org publishes no 25.12.7 sysupgrade image for profile p on a/b"
+
+
+@pytest.mark.parametrize("said", [
+    f"# firmware: {_NONE_LINE}\n# firmware: {_A_FILE}\n",
+    f"# firmware: {_A_FILE}\n# firmware: {_NONE_LINE}\n",
+    f"# firmware: {_A_FILE}\n# firmware: {_A_FILE.replace('.bin', '.itb')}\n",
+    f"# firmware: {_A_FILE}\r\n",
+], ids=["a file and none", "none and a file", "two files", "a file with a carriage return on it"])
+def test_a_render_that_says_two_things_of_its_firmware_records_nothing(tmp_path, said):
+    """The renderer writes one line. A header that says more — both a file
+    and none, two files, a file with a CR on it (#1448, review round 5) —
+    is no answer to record: offline, that (model, release) then reads as
+    unchecked, and a bake of it is refused."""
+    path = tmp_path / "wizard-bundle.json"
+    path.write_text(json.dumps({"rendered": {"a-model": {"a-flow": {"25": {
+        "shell": f"#!/bin/sh\n# OpenWrt 25.12.7 · a · m\n{said}set -e\n", "markdown": ""}}}}}))
+    assert target.bundle_images(path) == {}
+    # …while the same file, said once, is the record
+    path.write_text(json.dumps({"rendered": {"a-model": {"a-flow": {"25": {
+        "shell": f"#!/bin/sh\n# OpenWrt 25.12.7 · a · m\n# firmware: {_A_FILE}\nset -e\n", "markdown": ""}}}}}))
+    assert target.bundle_images(path) == {("a-model", "25.12.7"): "openwrt-25.12.7-a-b-p-squashfs-sysupgrade.bin"}
 
 
 def test_what_a_render_says_of_its_firmware_is_what_the_record_and_the_gate_read():

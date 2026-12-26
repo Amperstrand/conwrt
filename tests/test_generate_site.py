@@ -353,6 +353,15 @@ MUST_FLAG = [
     ("the markdown firmware line says none, naming another release",
      _bundle(markdown=MARKDOWN.replace(f"> Firmware: `{GOOD}`\n", f"> Firmware: {NONE.replace('24.10.8', '25.12.7')}\n")),
      ROW + "markdown firmware line says 25.12.7, not 24.10.8"),
+    ("the render names a file and says the release publishes none",
+     _bundle(SHELL.replace(GOOD, GOOD + "\n# firmware: " + NONE)),
+     ROW + f"shell firmware line names a file and says the release publishes none: {GOOD}"),
+    ("the markdown names a file and says the release publishes none",
+     _bundle(markdown=MARKDOWN.replace(f"> Firmware: `{GOOD}`\n", f"> Firmware: `{GOOD}`\n> Firmware: {NONE}\n")),
+     ROW + f"markdown firmware line names a file and says the release publishes none: {GOOD}"),
+    ("the shell is not text",
+     _bundle(shell=7),
+     ROW + "shell header missing"),
 ]
 
 

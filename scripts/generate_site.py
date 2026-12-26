@@ -237,7 +237,8 @@ def _render_problem(render: dict) -> str:
     versions: dict[str, str] = {}
     urls: list[tuple[str, str]] = []
     for required, kind, pattern, what, is_url in _NAMED:
-        rendered = render.get(kind) or ""
+        rendered = render.get(kind)
+        rendered = rendered if isinstance(rendered, str) else ""
         found = pattern.findall(rendered)
         if is_url:
             unchecked = _UNCHECKED[kind].findall(rendered)
@@ -249,6 +250,8 @@ def _render_problem(render: dict) -> str:
                 found = _NO_IMAGE[kind].findall(rendered)
                 if found:
                     what, is_url = "firmware line", False
+            elif _NO_IMAGE[kind].search(rendered):
+                return f"{kind} firmware line names a file and says the release publishes none: {found[0]}"
         if not found:
             if required:
                 return f"{kind} {what} missing"

@@ -41,7 +41,11 @@ _TRACK = re.compile(r"^([0-9]+(?:\.[0-9]+)?)$")
 _STABLE_RELEASE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 _RELEASE_IN_HEADER = re.compile(r"^# OpenWrt ([0-9]+\.[0-9]+\.[0-9]+) · ", re.MULTILINE)
 _RELEASE_IN_LISTING = re.compile(r'href="([0-9]+\.[0-9]+\.[0-9]+)/"')
-_FIRMWARE_IN_HEADER = re.compile(r"^# firmware: (.+)$", re.MULTILINE)
+# What a release and a target directory are shaped like: what is put into a
+# listing's URL is checked against them before it is asked for.
+_TARGET_DIR = re.compile(r"^[a-z0-9_-]+/[a-z0-9_-]+$")
+# No \r: a file name read with a carriage return on it names no file.
+_FIRMWARE_IN_HEADER = re.compile(r"^# firmware: ([^\r\n]+)$", re.MULTILINE)
 # What a render says of its firmware when the release publishes no image for
 # the model's profile (flows/render.py writes it, generate_site.py checks
 # it, bundle_images reads it), and how it marks a URL that no source named.
@@ -182,8 +186,8 @@ def candidate_images(images: list[dict], kind: str = "sysupgrade") -> list[str]:
     """
     types = [kind] + (["combined-efi", "combined"] if kind == "sysupgrade" else [])
     for image_type in types:
-        names = [image["name"] for image in images
-                 if image.get("type") == image_type and image.get("name")]
+        names = [image["name"] for image in (images or [])
+                 if isinstance(image, dict) and image.get("type") == image_type and image.get("name")]
         squashfs = [name for name in names if "squashfs" in name]
         if squashfs or names:
             return squashfs or names
@@ -199,15 +203,28 @@ def release_images(release: str, target_dir: str) -> dict[str, list[dict]] | Non
     releases — so it is read here and never built (#1413: 16 of the URLs the
     bundle published named no file). Cached for an hour — a read that
     succeeded. None when the file could not be read: curl failed, was cut
-    short, or answered something that is not the listing; asked again after
+    short, or answered something that is not the listing — an entry whose
+    images are not a list of images with a name; asked again after
     ``_IMAGES_RETRY``, so neither an offline render waits out a timeout per
-    line nor a network that came back stays hidden for the hour.
+    line nor a network that came back stays hidden for the hour. None, and
+    nothing asked, when *release* or *target_dir* is not shaped like one (a
+    track, a path, a query string).
     """
-    key = (str(release), str(target_dir))
+    release, target_dir = str(release), str(target_dir)
+    key = (release, target_dir)
     hit = _images_cache.get(key)
     if hit and time.time() - hit[0] < (_IMAGES_TTL if hit[1] is not None else _IMAGES_RETRY):
         return hit[1]
 
+    if _STABLE_RELEASE.fullmatch(release) and _TARGET_DIR.fullmatch(target_dir):
+        images = _ask_listing(release, target_dir)
+    else:
+        images = None
+    _images_cache[key] = (time.time(), images)
+    return images
+
+
+def _ask_listing(release: str, target_dir: str) -> dict[str, list[dict]] | None:
     import subprocess
 
     try:
@@ -215,12 +232,33 @@ def release_images(release: str, target_dir: str) -> dict[str, list[dict]] | Non
             ["curl", "-s", "--max-time", "10", f"{RELEASES_URL}{release}/targets/{target_dir}/profiles.json"],
             capture_output=True, text=True, timeout=15,
         )
-        listed = json.loads(result.stdout)["profiles"] if result.returncode == 0 else {}
-        # an empty answer is not a listing: every profile would read as "no image"
-        images = {str(profile): entry["images"] for profile, entry in listed.items()} or None
+        document = json.loads(result.stdout) if result.returncode == 0 else None
     except Exception:
-        images = None
-    _images_cache[key] = (time.time(), images)
+        return None
+    return _listing_images(document.get("profiles") if isinstance(document, dict) else None)
+
+
+def _listing_images(profiles: object) -> dict[str, list[dict]] | None:
+    """What the listing says each profile's images are — or None when the
+    answer is not a listing.
+
+    An empty answer is not one: read as an answer, it would say of every
+    profile that the release publishes no image for it. Neither is a profile
+    whose images are not a list of images with a name — a page behind the
+    URL, a file cut short inside its JSON. Read as one, such an answer
+    crashed the render that asked, and stayed cached for the hour as a good
+    read (#1448, review round 5).
+    """
+    if not isinstance(profiles, dict) or not profiles:
+        return None
+    images: dict[str, list[dict]] = {}
+    for profile, entry in profiles.items():
+        listed = entry.get("images") if isinstance(entry, dict) else None
+        if not isinstance(listed, list) or not all(
+                isinstance(image, dict) and isinstance(image.get("name"), str) and image["name"]
+                for image in listed):
+            return None
+        images[str(profile)] = listed
     return images
 
 
@@ -327,12 +365,16 @@ def bundle_images(path: Path = WIZARD_BUNDLE) -> dict[tuple[str, str], str]:
                     release = _RELEASE_IN_HEADER.search(head)
                     if not release:
                         continue
+                    said = _FIRMWARE_IN_HEADER.findall(head)
+                    # one thing said, as the renderer writes it: a render
+                    # that says both a file and none — or two files —
+                    # records nothing
+                    if len(set(said)) != 1:
+                        continue
                     if FIRMWARE_NONE_IN_SHELL.search(head):
                         recorded[(str(model_id), release.group(1))] = ""
-                        continue
-                    firmware = _FIRMWARE_IN_HEADER.search(head)
-                    if firmware and " " not in firmware.group(1):
-                        recorded[(str(model_id), release.group(1))] = firmware.group(1).rsplit("/", 1)[-1]
+                    elif " " not in said[0]:
+                        recorded[(str(model_id), release.group(1))] = said[0].rsplit("/", 1)[-1]
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError):
         return {}
     _bundle_images_cache[path] = (stamp, recorded)
@@ -394,8 +436,9 @@ def firmware_image(
     built. Three answers:
 
     - ``(url, True)``: the release lists one such image for the model's
-      profile — or, the listing unreadable, the committed wizard bundle
-      recorded one for the model in that release (``bundle_images``).
+      profile — or, the listing unreadable or naming two for the profile,
+      the committed wizard bundle recorded one for the model in that release
+      (``bundle_images``): one of the two, where it named two.
     - ``("", True)``: the release publishes none — a profile it does not
       list (renamed, snapshot-only, a custom build), or a kind it has no
       image of.
@@ -412,15 +455,16 @@ def firmware_image(
     target_dir, profile = ow["target"], ow["profile"]
     directory = f"{RELEASES_URL}{release}/targets/{target_dir}/"
     images = release_images(release, target_dir)
-    if images is not None:
-        names = candidate_images(images.get(profile, []), kind)
-        if len(names) <= 1:
-            return (directory + names[0], True) if names else ("", True)
+    names = candidate_images(images.get(profile, []), kind) if images is not None else None
+    if names is not None and len(names) <= 1:
+        return (directory + names[0], True) if names else ("", True)
     # the listing could not be read, or named two: what the bundle recorded
-    # for the model in that release, if it is an image of this target
+    # for the model in that release, if it is an image of this target — and,
+    # where the listing named two, one of the two
     recorded = bundle_images().get((model.get("id", ""), release))
     if recorded is not None and (recorded == "" or f"-{target_dir.replace('/', '-')}-" in recorded):
-        return (directory + recorded, True) if recorded else ("", True)
+        if names is None or recorded in names:
+            return (directory + recorded, True) if recorded else ("", True)
     return directory + _image_name_by_rule(release, target_dir, profile, kind), False
 
 
@@ -431,19 +475,11 @@ def _image_name_by_rule(release: str, target_dir: str, profile: str, kind: str) 
     return f"openwrt-{release}-{target_dir.replace('/', '-')}-{profile}-squashfs-{kind}.bin"
 
 
-def firmware_image_url(
-    model: dict[str, Any],
-    version: str | None = None,
-    kind: str = "sysupgrade",
-) -> str:
-    """``firmware_image``'s URL: "" when the release publishes no image for the model."""
-    return firmware_image(model, version, kind)[0]
-
-
 def derive_target_profile(
     model: dict[str, Any],
     version: str | None = None,
     image_kind: str = "sysupgrade",
+    firmware: bool = True,
 ) -> dict[str, Any]:
     """Bundle every per-router derivative a renderer/deployer needs.
 
@@ -460,6 +496,10 @@ def derive_target_profile(
     used to move the LAN off the OpenWrt default 192.168.1.1 so a freshly
     flashed router doesn't collide with neighbour devices (e.g. a peer router
     sitting in U-Boot recovery at 192.168.1.1).
+
+    ``firmware=False`` is for a caller that renders no firmware — the image
+    is a read of the network, and offline it is a wait: ``firmware_url`` is
+    then "" and ``firmware_checked`` False, and nothing is asked.
     """
     import ipaddress
 
@@ -480,7 +520,7 @@ def derive_target_profile(
             lan_gateway = str(net.network_address + 1)
         except ValueError:
             lan_gateway = ""
-    url, checked = firmware_image(model, ver, image_kind)
+    url, checked = firmware_image(model, ver, image_kind) if firmware else ("", False)
     return {
         "model_id": model.get("id", ""),
         "target": ow["target"],
