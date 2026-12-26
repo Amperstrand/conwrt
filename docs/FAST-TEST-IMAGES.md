@@ -93,6 +93,15 @@ Consequences that matter on a bench:
   (`asu/config.py`). conwrt warns when the script is over the limit.
 - A build that carries `defaults` is kept by ASU for 30 minutes only
   (`build_defaults_ttl`), against 7 days for a plain package build.
+- **Fleet-wide secret material never goes to a public image builder.** With
+  the `fleet_identity` preset enabled the script carries the fleet salt, and
+  the request is refused before anything is sent — exit 1, `ERROR: REFUSED:
+  this image request carries fleet-wide secret material to a public image
+  builder`. Your own ASU listed in `CONWRT_SELF_HOSTED_ASU`, the preset
+  applied at adoption instead of baked, or
+  `CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU=1` knowingly: README,
+  "Fleet-wide secrets never go to a public image builder". The offline
+  preview in the next section is refused the same way.
 
 ## 3. Preview first — offline, no build request
 
