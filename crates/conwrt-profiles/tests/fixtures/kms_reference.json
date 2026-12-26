@@ -1,4 +1,5 @@
 {
+  "_comment": "The key service reference against two parsers: crates/conwrt-profiles/tests/kms_reference.rs (the Rust planner's SecretRef::parse) and tests/test_kms_client.py (the Python client's conwrt.kms.parse_reference). `references`: rows both answer ALIKE — a row names the identifier and the purpose a reference parses to, or null twice for one both refuse. Only a `secret://kms/` reference, or a string neither parser knows as any reference, can be a row here. `other_schemes`: a reference of a scheme the Rust planner knows and the Python plan layer does not (it has no env or file scheme); `rust` is the URI SecretRef::parse makes of it, or null for a refusal — the Python parser refuses every one of them, because none is a key service reference. Placeholders only: the identifier is the service's published test one, and no row carries a value.",
   "references": [
     {
       "reference": "secret://kms/mac:020000000001/root_pw",
@@ -191,11 +192,6 @@
       "purpose": null
     },
     {
-      "reference": "secret://file/mac:020000000001/wg",
-      "id": null,
-      "purpose": null
-    },
-    {
       "reference": "mac:020000000001/wg",
       "id": null,
       "purpose": null
@@ -224,6 +220,16 @@
       "reference": "secret://kms/mac:020000000001/wifi:_",
       "id": "mac:020000000001",
       "purpose": "wifi:_"
+    }
+  ],
+  "other_schemes": [
+    {
+      "reference": "secret://file/mac:020000000001/wg",
+      "rust": "secret://file/mac:020000000001/wg"
+    },
+    {
+      "reference": "secret://file//mac:020000000001/wg",
+      "rust": null
     }
   ]
 }

@@ -138,6 +138,12 @@ def _reference_table() -> list[dict]:
     return json.loads(REFERENCE_TABLE.read_text())["references"]
 
 
+def _other_schemes() -> list[dict]:
+    """The rows the two parsers answer differently by design: a reference
+    of a scheme the Rust planner knows and this layer does not."""
+    return json.loads(REFERENCE_TABLE.read_text())["other_schemes"]
+
+
 # ---------------------------------------------------------------------------
 # The transport: the exact command line, and what goes on stdin
 # ---------------------------------------------------------------------------
@@ -387,6 +393,20 @@ class TestTheRequest:
             key = kms.parse_reference(case["reference"])
             assert (key.id, key.purpose, key.uri) == (case["id"], case["purpose"], case["reference"])
 
+    @pytest.mark.parametrize("case", _other_schemes(), ids=lambda case: case["reference"])
+    def test_another_schemes_reference_is_no_key_service_reference_here(self, case):
+        """A row of ``other_schemes``. ``secret://file/<path>`` is the Rust
+        planner's own scheme (ADR-0006: a path is a path, whatever its
+        components look like) and this layer has no file scheme, so the two
+        parsers answer it differently — the Rust test holds its side to the
+        row's ``rust``. Here it is what every row of the section is: no key
+        service reference, refused by name and not by value."""
+        assert "secret://kms/" not in case["reference"]
+        with pytest.raises(kms.KmsUsageError) as raised:
+            kms.parse_reference(case["reference"])
+        assert "a key service reference is" in str(raised.value)
+        assert case["reference"] not in str(raised.value)
+
     def test_the_rust_planner_holds_the_same_two_patterns(self):
         """The way #1454 ties its marker and env names: the Rust literals,
         read as text — nothing is compiled here — equal the Python spelling."""
@@ -409,6 +429,15 @@ class TestTheRequest:
         assert sum(1 for row in rows if row["id"] is None) >= 20
         # A refused row names neither; an accepted one names both.
         assert all((row["id"] is None) == (row["purpose"] is None) for row in rows)
+        # A reference of another scheme the Rust planner knows is no row of
+        # `references`: there the two parsers answer alike, and a
+        # `secret://file/<path>` they answer differently, by design — it is
+        # a row of `other_schemes`, which the Rust test reads too.
+        assert not any(row["reference"].startswith("secret://file/") for row in rows)
+        other = _other_schemes()
+        assert other, "the table names no other scheme"
+        assert all(set(row) == {"reference", "rust"} for row in other)
+        assert 'table["other_schemes"]' in rust_tests
 
     def test_the_rust_planner_refuses_to_resolve_and_says_so_in_code(self):
         rust = SECRETS_RS.read_text()
