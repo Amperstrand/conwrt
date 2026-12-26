@@ -9,7 +9,7 @@
     "default_ip": "192.168.1.1",
     "profile": "dlink_covr-x1860-a1",
     "version": "25",
-    "release": "25.12.6",
+    "release": "25.12.7",
     "image_suffix": "squashfs-factory.bin"
   },
   "hardware": {

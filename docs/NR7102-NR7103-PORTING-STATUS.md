@@ -9,6 +9,15 @@ promoted example of that final step.
 
 ---
 
+**The floor, for the conwrt side of these ports:** a rehearsal image
+(`nr7102-R0-*.bin`, a first-booted route-1 userland) reports no stable
+release, and the minimum supported OpenWrt release — 25.12.7
+(`docs/version-pins-ssot.md`) — refuses what it cannot order. `conwrt apply`,
+`profile run`, `plan` and `flow` refuse such a unit until it is on a stable
+release; during bring-up the door is `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`
+(it proceeds, with a warning naming the reason). The rehearsal ladder's own
+checkers are not conwrt plans and are unaffected.
+
 ## 1. Where each port stands
 
 *Updated 2026-12-19: §7 carries the S4-0 freeze outcome and the approved reset-hypothesis experiments (NR7102), and the native-RAM feasibility with its QEMU rehearsal (NR7103); the table below is the 2026-12-18 picture.*

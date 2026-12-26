@@ -9,7 +9,7 @@
     "default_ip": "192.168.1.1",
     "profile": "zyxel_ex5700-telenor",
     "version": "25",
-    "release": "25.12.6"
+    "release": "25.12.7"
   },
   "hardware": {
     "soc": "MT7986B (Filogic 830) quad-core Cortex-A53",

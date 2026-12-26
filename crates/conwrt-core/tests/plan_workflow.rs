@@ -14,7 +14,7 @@ fn model() -> conwrt_types::DeviceModel {
     serde_json::from_str(
         "{\"id\":\"glinet-gl-ar150\",\"vendor\":\"GL.iNet\",\"description\":\"AR150\",\
           \"openwrt\":{\"target\":\"ath79/generic\",\"device\":\"glinet,gl-ar150\",\
-          \"profile\":\"glinet_gl-ar150\",\"version\":\"24\",\"default_ip\":\"192.168.8.1\"},\
+          \"profile\":\"glinet_gl-ar150\",\"version\":\"25.12.7\",\"default_ip\":\"192.168.8.1\"},\
           \"mac_oui\":[\"94:83:C4\"],\"capabilities\":[\"ethernet\",\"wifi\",\"usb\"]}",
     )
     .expect("fixture model parses")

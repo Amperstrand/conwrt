@@ -6,20 +6,14 @@
     "releases": {
       "apk": {
         "series": "25.12",
-        "release": "25.12.6",
+        "release": "25.12.7",
         "target": "ramips-mt7621",
-        "digest": "sha256:0d28e4f80933a32cef954e8e476ca258582283984771b952d8f9d9bea1bd789f"
-      },
-      "ipk": {
-        "series": "24.10",
-        "release": "24.10.8",
-        "target": "ramips-mt7621",
-        "digest": "sha256:40a1aae0021865b2b9d74bcedae17ad84d64760f8a16bbc0e71604002e962120"
+        "digest": "sha256:d430fcc538dd6519ed76668ce16a482c3759f7262c84015db7ab97af5353bdbe"
       }
     },
     "rust_per_release": {
-      "25.12": "1.96.0",
-      "24.10": "1.94.1"
-    }
+      "25.12": "1.96.0"
+    },
+    "_minimum": "One era only: the minimum supported release is 25.12.7 (owner ruling 2026-12-25; docs/version-pins-ssot.md), so the 24.10 (ipk) era and its rust pin were removed 2026-12-26 (U0b). The digest is the manifest-list digest of openwrt/sdk:ramips-mt7621-25.12.7, read from the registry on 2026-12-26. tests/test_version_pins_minimum.py holds releases.apk.release to scripts/profile/target.py MIN_SUPPORTED_RELEASE."
   }
 }

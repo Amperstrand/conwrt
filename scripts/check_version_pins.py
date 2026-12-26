@@ -4,11 +4,15 @@
 Checks (exit 1 on any failure):
   1. tests/integration pins are single-sourced — no `OPENWRT_VERSION =
      "…"` literal outside tests/integration/_pins.py.
-  2. every models/*.json `openwrt.version` parses (major[.minor]); lists
-     the 24.x models that now carry the plan-time deprecation warning, and
-     how many species pin `openwrt.release` (the vanilla-image pin —
-     docs/DEPRECATION-24.10.md) instead of inheriting the repo default.
-  3. cross-repo agreement (informational when the peer checkouts exist;
+  2. the minimum supported release (docs/version-pins-ssot.md): every
+     models/*.json resolves (openwrt.release, else DEFAULT_RELEASE) to a
+     release at or above it, and `openwrt.version` stands at or above it —
+     except the species that carry `openwrt.below_minimum` with the reason.
+     A missing note (below the minimum and not recorded) and a stale one
+     (a supported species still marked) both fail. Prints the census: who
+     pins `openwrt.release`, who is below the minimum and why.
+  3. the harness pin (tests/integration/_pins.py) is at or above the minimum.
+  4. cross-repo agreement (informational when the peer checkouts exist;
      path overrides: CONWRT_BENCH_REGISTRY, PRTA_REPO):
        - prta lib/fresh_flash.py bench image family
        - conwrt-bench registry/inventory.jsonl specimen firmwares
@@ -22,6 +26,11 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "scripts"))
+
+from conwrt.image_source import DEFAULT_RELEASE, is_unsupported_release  # noqa: E402
+from profile.target import MIN_SUPPORTED_RELEASE, release_standing  # noqa: E402
+
 failures: list[str] = []
 notes: list[str] = []
 
@@ -44,10 +53,14 @@ def main() -> int:
     else:
         notes.append("integration pin single-sourced in tests/integration/_pins.py ✓")
 
-    # 2. model versions parse; count the warned family
+    # 2. the minimum, over the whole corpus
+    if is_unsupported_release(DEFAULT_RELEASE):
+        fail(f"DEFAULT_RELEASE {DEFAULT_RELEASE} is below the minimum supported release {MIN_SUPPORTED_RELEASE}")
     by_version: dict[str, int] = {}
     pinned = 0
-    pinned_2410 = 0
+    below_image: dict[str, str] = {}
+    below_qualification: dict[str, str] = {}
+    noted: dict[str, str] = {}
     for mf in sorted((REPO / "models").glob("*.json")):
         try:
             openwrt = json.loads(mf.read_text())["openwrt"]
@@ -58,25 +71,54 @@ def main() -> int:
         if not re.fullmatch(r"\d+(\.\d+)*|snapshot", version):
             fail(f"{mf.name}: unparseable version {version!r}")
         by_version[version] = by_version.get(version, 0) + 1
-        # `openwrt.release` is the vanilla-image pin: a 24.x species without
-        # one would follow the repo default (docs/DEPRECATION-24.10.md).
         release = openwrt.get("release")
         if release:
             pinned += 1
-            if release.startswith("24.10."):
-                pinned_2410 += 1
-    warned = sum(n for v, n in by_version.items() if v.startswith("24"))
-    notes.append(
-        f"models: {dict(sorted(by_version.items()))} — {warned} species on 24.x "
-        f"(carry the plan-time deprecation warning; #607)"
-    )
-    notes.append(
-        f"vanilla-image pins: {pinned} species pin openwrt.release, {pinned_2410} of "
-        f"them to deprecated 24.10.x; the other {sum(by_version.values()) - pinned} "
-        f"inherit the repo default (docs/DEPRECATION-24.10.md)"
-    )
+        resolved = release or DEFAULT_RELEASE
+        if release_standing(resolved) != "supported":
+            below_image[mf.stem] = resolved
+        if release_standing(version) != "supported":
+            below_qualification[mf.stem] = version
+        note = openwrt.get("below_minimum")
+        if note is not None:
+            if not isinstance(note, str) or not note.strip():
+                fail(f"{mf.name}: openwrt.below_minimum must be a non-empty string")
+            noted[mf.stem] = note
+    owed = set(below_image) | set(below_qualification)
+    for stem in sorted(owed - set(noted)):
+        which = []
+        if stem in below_image:
+            which.append(f"openwrt.release {below_image[stem]!r}")
+        if stem in below_qualification:
+            which.append(f"openwrt.version {below_qualification[stem]!r}")
+        fail(f"models/{stem}.json is below the minimum supported release {MIN_SUPPORTED_RELEASE} "
+             f"({' and '.join(which)}) and carries no openwrt.below_minimum note — record the reason")
+    for stem in sorted(set(noted) - owed):
+        fail(f"models/{stem}.json carries openwrt.below_minimum but stands at or above "
+             f"{MIN_SUPPORTED_RELEASE} — the note is stale; remove it")
+    notes.append(f"minimum supported release: {MIN_SUPPORTED_RELEASE} — DEFAULT_RELEASE {DEFAULT_RELEASE}")
+    notes.append(f"models: {dict(sorted(by_version.items()))} — {pinned} species pin openwrt.release, "
+                 f"the other {sum(by_version.values()) - pinned} inherit the default")
+    if below_image:
+        notes.append("below the minimum by image pin (source-image refuses them): "
+                     + ", ".join(f"{k} ({v})" for k, v in sorted(below_image.items())))
+    if below_qualification:
+        notes.append(f"below the minimum by qualification (refused by the planner and the ASU path; "
+                     f"docs/DEPRECATION-24.10.md): {', '.join(sorted(below_qualification))}")
+    notes.append(f"at or above the minimum in both fields: "
+                 f"{sum(by_version.values()) - len(owed)} of {sum(by_version.values())} species")
 
-    # 3. cross-repo (informational; skips silently when not checked out)
+    # 3. the harness pin
+    pins_py = REPO / "tests" / "integration" / "_pins.py"
+    m = re.search(r'"(\d+\.\d+\.\d+)"', pins_py.read_text())
+    if not m:
+        fail(f"{pins_py.relative_to(REPO)}: no OPENWRT_VERSION literal")
+    elif release_standing(m.group(1)) != "supported":
+        fail(f"{pins_py.relative_to(REPO)}: oracle {m.group(1)} is below the minimum {MIN_SUPPORTED_RELEASE}")
+    else:
+        notes.append(f"QEMU oracle: {m.group(1)} (at or above the minimum)")
+
+    # 4. cross-repo (informational; skips silently when not checked out)
     prta = Path(os.environ.get("PRTA_REPO", str(Path.home() / "src" / "prta-scenario-poc")))
     ff = prta / "lib" / "fresh_flash.py"
     if ff.is_file():

@@ -1,6 +1,14 @@
 # OpenWrt Version Testing Strategy
 
-## Current Releases (read 2026-12-11)
+## Current Releases (read 2026-12-11; the minimum added 2026-12-26)
+
+> **Since 2026-12-26, OpenWrt 25.12.7 is the minimum supported release**
+> (owner ruling 2026-12-25; `docs/version-pins-ssot.md`). Anything below it is
+> refused by every path that plans, renders or builds for a version — the
+> 24.10 line below is history, kept for reading an old unit. The one way
+> past the floor is `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`
+> (`docs/DEPRECATION-24.10.md`).
+
 
 The patch releases named here are what was newest on that date (ASU's
 `latest.json`, `docs/DEPRECATION-24.10.md`). They are a dated reading, not a
@@ -11,10 +19,12 @@ and which versions conwrt itself pins and tests against is governed by
 | Version | Package Manager | Kernel | MPTCP | Status | Use For |
 |---------|----------------|--------|-------|--------|---------|
 | **24.10.x** (24.10.8, the last release of the line) | `opkg` | 6.6 | `CONFIG_MPTCP=n` | EOL Sept 2026 | Legacy production, migration testing |
-| **25.12.x** (25.12.6) | `apk` | 6.12 | `CONFIG_MPTCP=y` | Current stable | Production, MPTCP bonding, all use cases |
+| **25.12.x** (25.12.7, the minimum) | `apk` | 6.12 | `CONFIG_MPTCP=y` | Current stable | Production, MPTCP bonding, all use cases |
 | **SNAPSHOT** | `apk` | 6.18+ | `CONFIG_MPTCP=y` | Bleeding edge | Catch breaking changes, latest packages |
 
-> **OpenWrt 24.10 goes end-of-life September 2026.** Migrate to 25.12 before then.
+> **OpenWrt 24.10 is unsupported in conwrt** — past end-of-life (September 2026)
+> and below the minimum. A unit on it is upgraded under the boot-media
+> envelope (`docs/UPGRADE-TO-25.12.md`), or recorded as below-minimum.
 
 ## Key Changes from 24.10 to 25.12
 
@@ -118,7 +128,7 @@ For automated CI on SHC:
 
 1. **Always test 25.12** — current stable, all use cases including MPTCP
 2. **Weekly SNAPSHOT test** — catch breaking changes early
-3. **24.10 only for migration testing** — EOL Sept 2026, sunset after
+3. **24.10 is not a target** — below the minimum since 2026-12-26, refused by every path; the 24.10 column below is the migration record. It was "migration testing only" after
 
 ```bash
 for version in 25 snapshot; do

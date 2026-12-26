@@ -2,12 +2,19 @@
 
 Reference for flow and use-case authors targeting both OpenWRT release lines.
 
+> **Since 2026-12-26, OpenWrt 25.12.7 is the minimum supported release**
+> (owner ruling 2026-12-25; `docs/version-pins-ssot.md`). Anything below it is
+> refused by every path that plans, renders or builds for a version — the
+> 24.10 line below is history, kept for reading an old unit. The one way
+> past the floor is `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`
+> (`docs/DEPRECATION-24.10.md`).
+
 ## Version Map
 
 | Release line | Newest on 2026-12-11 | Package manager | Package format |
 |---|---|---|---|
 | 24.10.x | 24.10.8 (the last release of the line) | opkg | `.ipk` |
-| 25.12.x | 25.12.6 | apk (apk-tools) | `.apk` |
+| 25.12.x | 25.12.6 (25.12.7 since 2026-12-26: the minimum) | apk (apk-tools) | `.apk` |
 
 The versions are a dated reading (ASU's `latest.json`, `docs/DEPRECATION-24.10.md`),
 not a standing fact: the current patch release is on

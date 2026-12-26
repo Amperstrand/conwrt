@@ -19,7 +19,7 @@ const MODEL_JSON: &str = r#"{
   "id": "test-model",
   "vendor": "Test",
   "description": "the fixture unit",
-  "openwrt": {"target": "x/y", "device": "t,d", "profile": "t_d", "version": "25.12.6"},
+  "openwrt": {"target": "x/y", "device": "t,d", "profile": "t_d", "version": "25.12.7"},
   "mac_oui": [],
   "flash_methods": {
     "sysupgrade": {
@@ -134,7 +134,7 @@ fn unit_answering(
 ) -> String {
     fixture.put_file(
         "/etc/openwrt_release",
-        "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.6'\nDISTRIB_TARGET='x/y'\n",
+        "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.7'\nDISTRIB_TARGET='x/y'\n",
     );
     fixture.put_file("/tmp/sysinfo/board_name", &format!("{board}\n"));
     fixture.put_file("/proc/sys/kernel/hostname", "OpenWrt\n");
@@ -145,7 +145,7 @@ fn unit_answering(
         0,
         &format!(
             "@conwrt begin\n\
-             @release 25.12.6\n\
+             @release 25.12.7\n\
              @packages\n\
              @init\n\
              @services\n\
@@ -317,7 +317,7 @@ async fn a_staged_change_is_counted_by_config_and_its_live_value_shown_as_any_ot
         0,
         &format!(
             "@conwrt begin\n\
-             @release 25.12.6\n\
+             @release 25.12.7\n\
              @packages\n\
              @init\n\
              @services\n\

@@ -26,6 +26,7 @@ from flows.render import render_flow_markdown, render_flow_shell  # noqa: E402
 from generate_nostr_keypair import generate_keypair  # noqa: E402
 from model_loader import list_models  # noqa: E402
 from use_cases import registry as uc_registry  # noqa: E402
+from profile.target import MIN_SUPPORTED_RELEASE as MINIMUM
 
 
 def _flow():
@@ -80,7 +81,7 @@ def test_exposes_the_ap_onboarding_fields():
 # --- The identity is supplied, never minted by the renderer ---
 
 _MODEL = list_models()[0]
-_VERSION = "24.10.5"  # a full version: no live lookup of the latest point release
+_VERSION = MINIMUM  # a full version: no live lookup of the latest point release
 
 
 def _default_placeholders() -> dict[str, str]:

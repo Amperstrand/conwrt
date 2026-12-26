@@ -33,6 +33,7 @@ fm = importlib.import_module("firmware-manager")
 from conwrt import asu_preview, firmware  # noqa: E402
 import profile.target as target
 from conwrt import asu_preview as ap  # noqa: E402
+from profile.target import MIN_SUPPORTED_RELEASE as MINIMUM
 
 IMG_BYTES = b"IMAGEDATA-0123456789"
 IMG_SHA = hashlib.sha256(IMG_BYTES).hexdigest()
@@ -259,7 +260,7 @@ class TestResolveAsuVersionOffline:
 
     def test_offline_without_dry_run_refuses_before_any_request(self, tmp_path, monkeypatch):
         posts, gets = _stub_network(monkeypatch, tmp_path / "images")
-        ns = SimpleNamespace(profile=PROFILE, version="25.12.6", target="ramips/mt7621",
+        ns = SimpleNamespace(profile=PROFILE, version=MINIMUM, target="ramips/mt7621",
                              packages=None, ssh_key=None, password=None, wan_ssh=False,
                              tofb=False, model_capabilities=[], dry_run=False,
                              netconsole=None, offline=True)
@@ -338,7 +339,7 @@ class TestFlashSeam:
             ssh_public_key_path=None, ssh_all_keys=[], extra_packages=["htop"],
             wan_ssh=False, tofb=False, disable_lan_dhcp=True))
         posts, _ = _stub_network(monkeypatch, tmp_path / "images")
-        base = dict(profile=PROFILE, version="25.12.6", target="ramips/mt7621",
+        base = dict(profile=PROFILE, version=MINIMUM, target="ramips/mt7621",
                     packages="tcpdump", ssh_key=None, password=None, wan_ssh=False,
                     tofb=False, model_capabilities=[], netconsole="192.168.77.9",
                     offline=False)
@@ -540,12 +541,13 @@ class TestCli:
         monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
         monkeypatch.setattr(firmware, "IMAGES_DIR", tmp_path / "images")
         ns = SimpleNamespace(all=False, model_id=MODEL, ssh_key=_key(tmp_path), password=None,
-                             no_password=True, wan_ssh=False, flash_method=None, version="23",
+                             no_password=True, wan_ssh=False, flash_method=None, version="26",
                              router_mac="00:11:22:33:44:55", json_out=False, script=True)
         assert ap.cmd_asu_preview(ns) == 0
         out = capsys.readouterr().out
         assert attempts == []
-        assert "OFFLINE" in out and "!! a branch track left as asked" in out   # unresolved track is loud
+        # "26" is a track at or above the minimum that no record resolves: loud
+        assert "OFFLINE" in out and "!! a branch track left as asked" in out
         assert "10.62.54.1" in out                                   # mac-hash for --router-mac
         assert "--- defaults script" in out and "uci set dhcp.lan.ignore='1'" in out
 
@@ -556,10 +558,15 @@ class TestCli:
             "lan_ip_mode": "mac-hash", "address": "10.<mac-hash>.<mac-hash>.1/24",
             "for_this_unit": "10.62.54.1", "lan_dhcp_disabled": True}
 
+    @pytest.mark.usefixtures("allow_unsupported_openwrt")
     def test_a_species_off_the_offered_line_is_not_said_to_be_rejected_by_asu(self, tmp_path, monkeypatch, capsys):
         """#1433: the wizard bundle records the 25.x line only, so offline it
         resolves nothing for a species qualified on 24.10. ASU does build
-        24.10.x; the note used to say it rejects the track."""
+        24.10.x; the note used to say it rejects the track.
+
+        About the old line itself: a 24-qualified species is refused by the
+        minimum unless the override is set, so this test takes it — and
+        reads what the preview says about the track once past the floor."""
         _defaults(tmp_path, monkeypatch)
         _stub_network(monkeypatch, tmp_path / "images")
         attempts = _block_every_socket(monkeypatch)
@@ -602,7 +609,7 @@ class TestCli:
 # 5. --version X.Y.Z: the flash's override and the preview's what-if
 # ---------------------------------------------------------------------------
 
-VERSION = "24.10.8"      # a full release; MODEL pins the branch track "25"
+VERSION = "25.12.8"      # a full release at or above the minimum; MODEL pins the track "25"
 
 
 def _flat(text: str) -> str:
@@ -743,7 +750,12 @@ class TestVersionOverrideParity:
         assert p["version_override"] == VERSION and p["flash_command_requests_this"] is True
         assert attempts == []
 
+    @pytest.mark.usefixtures("allow_unsupported_openwrt")
     def test_preview_only_version_says_the_flash_refuses_it(self, tmp_path, monkeypatch):
+        """About versions the flash will not take: a pre-release and the
+        SNAPSHOT alias are also below the floor's judgement (refused by the
+        minimum unless the override is set), so this test takes it and reads
+        what the preview says about them."""
         _defaults(tmp_path, monkeypatch)
         attempts = _block_every_socket(monkeypatch)
         monkeypatch.setattr(firmware, "IMAGES_DIR", tmp_path / "images")

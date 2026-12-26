@@ -48,7 +48,7 @@ register(UseCase(name={PROBE!r}, description="probe",
                  build_configure_ops=ops, configure_via="ssh"))
 
 model = {{"id": "test-model", "vendor": "Test", "description": "d",
-          "openwrt": {{"target": "x/y", "device": "t,d", "profile": "t_d", "version": "25.12.6"}},
+          "openwrt": {{"target": "x/y", "device": "t,d", "profile": "t_d", "version": "25.12.7"}},
           "capabilities": ["ethernet", "wifi"], "mac_oui": []}}
 flow = Flow(name="probe-flow", description="", params={{}},
             steps=[Step(kind="apply_use_case", title="apply", detail="",

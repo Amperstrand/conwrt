@@ -767,3 +767,56 @@ miss — both are upstream mesh11sd 7.3.1 issues.
 **When it bites:** with the preset enabled in `config.toml` on the default builder; after pointing `CONWRT_ASU_BASE` at your own ASU without listing its origin; or when the listing names another port or scheme, or carries a path (`https://asu.example.org/asu` is not an origin — list `https://asu.example.org`). Also when the host is not written the way a socket dials it: an internationalised name has to be in punycode (`xn--…`), and a look-alike of a public instance — a soft hyphen, an ideographic dot, a percent-encoded dot, `host\.` — is no origin at all; the refusal says which host it saw and why it counts for nothing. `conwrt asu-preview` and `--dry-run` are refused the same way, so it shows up before anything is flashed. A line `WARNING: a cached build still holds its first-boot script in clear` means a cache entry was written before 2026-12-26.
 
 **Fix:** set `CONWRT_SELF_HOSTED_ASU` to the exact origin the refusal prints, or deliver the preset at adoption with `conwrt configure`. For the warning: `python3 scripts/firmware-manager.py scrub` lists such entries and `scrub --apply` replaces the script with its digest; a salt that was ever requested from a public builder, or sits in such an entry, is exposed — rotate it. Details: README, "Fleet-wide secrets never go to a public image builder".
+
+## OpenWrt below 25.12.7 is refused, with one way out (2026-12-26)
+
+The minimum supported release is **25.12.7** (owner ruling 2026-12-25;
+`docs/version-pins-ssot.md`). Every path that plans, renders or builds for a
+version refuses it — `conwrt plan`/`apply`, `conwrt profile …`, `conwrt flow`,
+`conwrt source-image`, `conwrt flash` (both `--source-image` and
+`--request-image`), the ASU request — in Rust and in Python, with the same line:
+
+```
+OpenWrt 24.10.2 is below the minimum supported release 25.12.7 (owner ruling 2026-12-25: earlier releases lack its security updates and are not supported here). Refusing. To proceed anyway, set CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1: it warns and continues.
+```
+
+- **The override is exactly `1`.** `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=true`, `yes` or
+  `0` is not the operator saying so; only `1` proceeds, with the same sentence
+  as a `WARNING:` first.
+- **"It names no stable release" is a refusal too.** `snapshot`, `SNAPSHOT`,
+  `25.12.7-rc1`, a git-describe string (what a local build reports in
+  `DISTRIB_RELEASE`) cannot be shown to be at the minimum. A bare track is its
+  newest stable release: `25` and `25.12` are fine.
+- **A unit reporting something odd is judged by what it reports.** `conwrt apply`
+  used to fall back to the model's `openwrt.version` when the fingerprint's
+  release did not parse; it now refuses, because the device is what runs.
+- **A species qualified on 24.x is refused even though its image pin is
+  25.12.7.** The pin is the image the upgrade path flashes; `openwrt.version`
+  is the qualification and moves only after a 25.12.7 flash and apply on
+  hardware. `openwrt.below_minimum` in the model says so, and `make check-pins`
+  lists them.
+- **In tests**, a fixture that merely stands for "a version" names
+  `MIN_SUPPORTED_RELEASE`; the override is per test
+  (`@pytest.mark.usefixtures("allow_unsupported_openwrt")`), never a
+  module-wide mark, and only in a test about the old line itself. A test
+  about the floor passes `environ={}` instead.
+- **A species is refused on its own line, by name.** `conwrt flow` (without
+  `--version`), `lan-migrate`, `request-image` and `conwrt plan` judge the
+  model's `openwrt.version`; while it still says `24`, the refusal is
+  `<species> is qualified on OpenWrt 24, below the minimum … A 25.12.7 image
+  is published for its profile … Requalification pending: see
+  docs/UPGRADE-TO-25.12.md. To go on now: --version 25.12.7 targets the
+  species unqualified …, or set CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 …`. **A
+  unit of that species that already runs 25.12.7 is served through those
+  doors until the record moves** — `--version 25.12.7` on `flow`,
+  `lan-migrate`, `plan` and `flash --request-image`; the override on the
+  commands without the flag (`profile …`, and its refusal says so).
+- **`conwrt flow run` reads the unit before it runs anything.** The unit's
+  `DISTRIB_RELEASE` is read over SSH (your own ssh configuration) and
+  judged: below the minimum → refused, nothing run; no OpenWrt release
+  reported (stock or other firmware) → proceeds, there is no version to
+  judge; the read fails → nothing runs, whatever the override says (the
+  override lifts the floor for a release that was *read*, not the reading):
+  the message says why, and `flow script` prints what `run` would have
+  executed.
+

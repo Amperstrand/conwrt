@@ -9,7 +9,8 @@
     "default_ip": "192.168.1.1",
     "profile": "glinet_gl-ar300m-nand",
     "version": "24",
-    "release": "24.10.2"
+    "below_minimum": "openwrt.version is the qualification claim and stays on 24.x until a 25.12.7 flash and apply is recorded on hardware (docs/DEPRECATION-24.10.md, How a species leaves 24.10). Below the minimum supported release (docs/version-pins-ssot.md) the planner, the flow render and the ASU path refuse this species until then; CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 proceeds with a warning. The vanilla image pin is 25.12.7: the release publishes this profile's image. How it leaves 24.10: `conwrt setup-nor-recovery` now writes the 25.12.7 image for profile glinet_gl-ar300m-nor (the minimum supported release, judged before anything is downloaded or flashed), then a 25.12.7 flash and apply on the NAND side is recorded and `openwrt.version` moves.",
+    "release": "25.12.7"
   },
   "hardware": {
     "soc": "QCA9533 v2 (MIPS 24Kc) @ 650MHz",
@@ -209,11 +210,11 @@
       "reboot_reason": "U-Boot is loaded at boot time; new version takes effect after reboot"
     },
     "nor_firmware": {
-      "url": "https://downloads.openwrt.org/releases/24.10.2/targets/ath79/nand/openwrt-24.10.2-ath79-nand-glinet_gl-ar300m-nor-squashfs-sysupgrade.bin",
-      "sha256": "0d38524166f2602e327e03203425f65595c9331ebe4b9955b377c0de3c1b2f88",
+      "url": "https://downloads.openwrt.org/releases/25.12.7/targets/ath79/nand/openwrt-25.12.7-ath79-nand-glinet_gl-ar300m-nor-squashfs-sysupgrade.bin",
+      "sha256": "3636aadceffe9cb74fb96801edcc6faef9de0059434312d76be2a0ccbc45b22c",
       "mtd_partition": "nor_firmware",
       "mtd_index": 2,
-      "description": "Stock OpenWrt for NOR recovery partition. Minimal, clean, always boots fresh — no custom config that could be corrupted."
+      "description": "Stock OpenWrt for NOR recovery partition. Minimal, clean, always boots fresh — no custom config that could be corrupted. The minimum supported release (25.12.7, 2026-12-26): sha256 from the release's own sha256sums; the 24.10.2 image it replaces was the one the 2026-05-17 NOR runs used, so a first run at 25.12.7 is a rehearsal."
     },
     "recovery_hostname": "ar300-nor-recovery",
     "bootargs_fix": "console=ttyS0,115200 rootfstype=squashfs,jffs2 noinitrd",

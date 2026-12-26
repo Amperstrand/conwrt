@@ -44,10 +44,12 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # ── Toolchain pin (bump these three together) ────────────────────────
-TOOLCHAIN_URL="https://downloads.openwrt.org/releases/25.12.5/targets/ramips/mt7621/openwrt-toolchain-25.12.5-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
-TOOLCHAIN_SHA256="04316e081dcaea0394d3a8eca761500c91d7d54e9d49ccb8f855ae257ea4f995"
+# The minimum supported release (docs/version-pins-ssot.md): sha256 from the
+# release's own sha256sums on downloads.openwrt.org.
+TOOLCHAIN_URL="https://downloads.openwrt.org/releases/25.12.7/targets/ramips/mt7621/openwrt-toolchain-25.12.7-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
+TOOLCHAIN_SHA256="dcedd8bae6d73a4ae46530097cb97789a711a1b598473545c2fbb7521301a0e7"
 TOOLCHAIN_TARBALL="${TOOLCHAIN_URL##*/}"
-TOOLCHAIN_TOPDIR="openwrt-toolchain-25.12.5-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64"
+TOOLCHAIN_TOPDIR="openwrt-toolchain-25.12.7-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64"
 TOOLCHAIN_INNER="toolchain-mipsel_24kc_gcc-14.3.0_musl"
 
 TARGET=mipsel-unknown-linux-musl

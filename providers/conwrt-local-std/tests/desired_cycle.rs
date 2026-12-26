@@ -70,7 +70,7 @@ fn model() -> DeviceModel {
     serde_json::from_str(
         "{\"id\":\"test-model\",\"vendor\":\"Test\",\"description\":\"d\",\
           \"openwrt\":{\"target\":\"x/y\",\"device\":\"t,d\",\"profile\":\"t_d\",\
-          \"version\":\"25.12.6\"},\"mac_oui\":[],\"capabilities\":[]}",
+          \"version\":\"25.12.7\"},\"mac_oui\":[],\"capabilities\":[]}",
     )
     .expect("fixture model parses")
 }
@@ -80,7 +80,7 @@ fn model() -> DeviceModel {
 fn collector(ssid: &str, key: &str, channel: &str, staged: &[&str]) -> String {
     let mut text = format!(
         "@conwrt begin\n\
-         @release 25.12.6\n\
+         @release 25.12.7\n\
          @packages\n\
          base-files\n\
          @init\n\
@@ -169,7 +169,7 @@ fn unit_confirms_the_cancel(fixture: &Fixture) {
 fn openwrt_unit(fixture: &Fixture) {
     fixture.put_file(
         "/etc/openwrt_release",
-        "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.6'\nDISTRIB_TARGET='x/y'\n",
+        "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.7'\nDISTRIB_TARGET='x/y'\n",
     );
     fixture.put_file("/tmp/sysinfo/board_name", "t,d\n");
     fixture.put_file("/proc/sys/kernel/hostname", "OpenWrt\n");
@@ -703,7 +703,7 @@ async fn inspect_reports_drift_without_sending_any_write() {
     let look: ProfileInspection = inspect(&session, &profile(), &model(), &store)
         .await
         .expect("inspect");
-    assert_eq!(look.identity.release.as_deref(), Some("25.12.6"));
+    assert_eq!(look.identity.release.as_deref(), Some("25.12.7"));
     assert_eq!(look.identity.board_name.as_deref(), Some("t,d"));
     assert!(look.compiled.unresolved.is_empty());
     // the secret compares as a digest, and the drift says so without values

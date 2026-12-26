@@ -17,7 +17,9 @@ channel ships it. The pins in scripts/openwrt-toolchain.json
 this guard fails when the feed moves and the manifest has not been updated.
 A pin that silently rots is how rust-toolchain.toml ended up claiming the
 OpenWrt lane would be "1.94.x" (the 24.10 line, and 1.94.0 exactly) while
-the NR7101's line (25.12) was already on 1.96.0.
+the NR7101's line (25.12) was already on 1.96.0. Since 2026-12-26 the
+manifest carries the 25.12 line alone: 25.12.7 is the minimum supported
+release (docs/version-pins-ssot.md) and the 24.10 era is gone.
 
 Modes:
   check          (default) verify every rust_per_release pin against its
@@ -182,8 +184,8 @@ def run_print(series: str, fetch: Fetch) -> int:
 def run_self_test(manifest_path: Path) -> int:
     """Prove the detector on seeded-drift fixture copies (stubbed feed, no network)."""
     # The stub feed mirrors THIS manifest's pins (a perfect feed), never a
-    # frozen snapshot of the live one: hardcoding live values (e.g. 24.10=
-    # 1.94.0) makes step 0 false-fail the moment the real feed moves and the
+    # frozen snapshot of the live one: hardcoding live values (e.g. 25.12=
+    # 1.96.0) makes step 0 false-fail the moment the real feed moves and the
     # manifest is legitimately updated (hit 2026-11-21: feed bumped to
     # 1.94.1, `update` synced, control case broke).
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -226,19 +228,22 @@ def run_self_test(manifest_path: Path) -> int:
             ("unreachable feed branch is detected", True, bool(check_failures(load_manifest(manifest_path), stub_dead)))
         )
 
-        # Step 3 — an SDK era whose series has no rust pin is detected.
+        # Step 3 — an SDK era whose series has no rust pin is detected. The
+        # era of the manifest itself: a step keyed on a series by name broke
+        # when the 24.10 era left (2026-12-26).
+        era = era_series_list(data)[0]
         missing = variant(
-            "missing-era.json", lambda d: d["openwrt_sdk"]["rust_per_release"].pop("24.10")
+            "missing-era.json", lambda d: d["openwrt_sdk"]["rust_per_release"].pop(era)
         )
         steps.append(
             ("era series missing from rust_per_release is detected", True, bool(check_failures(load_manifest(missing), stub)))
         )
 
         # Step 4 — update() repairs a drifted manifest back to the live value.
-        repaired = variant("repair.json", lambda d: d["openwrt_sdk"]["rust_per_release"].__setitem__("24.10", "0.0.1"))
+        repaired = variant("repair.json", lambda d: d["openwrt_sdk"]["rust_per_release"].__setitem__(era, "0.0.1"))
         run_update(repaired, stub)
-        after = json.loads(repaired.read_text(encoding="utf-8"))["openwrt_sdk"]["rust_per_release"]["24.10"]
-        steps.append((f"update() repairs a drifted pin (got {after})", True, after != "0.0.1" and after == known["24.10"]))
+        after = json.loads(repaired.read_text(encoding="utf-8"))["openwrt_sdk"]["rust_per_release"][era]
+        steps.append((f"update() repairs a drifted pin (got {after})", True, after != "0.0.1" and after == known[era]))
 
     ok = True
     for i, (name, want_fail, got_fail) in enumerate(steps):

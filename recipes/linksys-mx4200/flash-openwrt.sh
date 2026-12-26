@@ -2,6 +2,25 @@
 set -euo pipefail
 IFS=$'\n\t'
 
+# The minimum supported OpenWrt release (docs/version-pins-ssot.md): the
+# release this recipe flashes is judged before anything is downloaded.
+# shellcheck source=scripts/lib/openwrt-minimum.sh
+_conwrt_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+while [ -n "$_conwrt_root" ] && [ ! -f "$_conwrt_root/scripts/lib/openwrt-minimum.sh" ]; do
+  _conwrt_root="${_conwrt_root%/*}"
+done
+if [ -z "$_conwrt_root" ]; then
+  echo "ERROR: scripts/lib/openwrt-minimum.sh not found above this recipe — run it from the conwrt checkout" >&2
+  exit 1
+fi
+. "$_conwrt_root/scripts/lib/openwrt-minimum.sh"
+#
+# The minimum supported OpenWrt release is 25.12.7 (owner ruling 2026-12-25;
+# docs/version-pins-ssot.md). This recipe's default moved with it on
+# 2026-12-26; the 25.12.7 release publishes every image it names. The last
+# recorded run of this recipe is on the 24.10.x release named in its notes —
+# treat the first 25.12.7 run as a rehearsal (docs/DEPRECATION-24.10.md).
+
 # flash-openwrt.sh — Automated OpenWrt flash for Linksys Velop MX4200 V1
 #
 # Uses CVE-2019-16340 to bypass the "Download the Linksys App" blocking page
@@ -9,11 +28,11 @@ IFS=$'\n\t'
 # JNAP endpoint. Flashes both partitions to prevent stock rollback.
 #
 # Usage:
-#   ./flash-openwrt.sh --pin XXXXX [--ip 192.168.1.1] [--version 24.10.0] [--firmware file.bin]
+#   ./flash-openwrt.sh --pin XXXXX [--ip 192.168.1.1] [--version 25.12.7] [--firmware file.bin]
 
 TARGET_IP="192.168.1.1"
 RECOVERY_PIN=""
-OPENWRT_VERSION="24.10.0"
+OPENWRT_VERSION="25.12.7"
 FIRMWARE_FILE=""
 
 # --- Colors (disabled if not a terminal) ---
@@ -36,7 +55,7 @@ Required:
 
 Options:
   --ip IP            Router IP (default: 192.168.1.1)
-  --version VER      OpenWrt version (default: 24.10.0)
+  --version VER      OpenWrt version (default: 25.12.7)
   --firmware FILE    Local .bin file (omit to auto-download)
   --help, -h         Show this message
 
@@ -66,6 +85,8 @@ done
 
 [[ -n "$RECOVERY_PIN" ]] || die "Recovery pin is required. Use --pin XXXXX."
 [[ "$RECOVERY_PIN" =~ ^[0-9]{5}$ ]] || die "Recovery pin must be exactly 5 digits. Got: ${RECOVERY_PIN}"
+
+conwrt_require_supported_openwrt "$OPENWRT_VERSION" || exit 1
 
 step "Linksys MX4200 V1 — OpenWrt Flash Script"
 step "Target: ${TARGET_IP}  |  OpenWrt: ${OPENWRT_VERSION}  |  Pin: ${RECOVERY_PIN:0:2}***"

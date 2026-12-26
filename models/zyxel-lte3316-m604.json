@@ -12,6 +12,7 @@
     "device": "zyxel,lte3316-m604",
     "profile": "zyxel_lte3316-m604",
     "version": "25",
+    "below_minimum": "openwrt.release stays 25.12.6, below the minimum supported release: 25.12.7 publishes no image for profile zyxel_lte3316-m604 on ramips/mt7620 (25.12.6 none either), so `source-image` refuses the pin until an image exists (docs/version-pins-ssot.md).",
     "_comment": "The working image is a CUSTOM build from OpenWrt main + the community MT7620 NFC NAND driver patch (not yet mainline; see the recipe). The release pin records the line the ASU fallback resolves \u2014 a vanilla 25.12.6 image will NOT boot usefully on this species (no NAND support in mainline mt7620); flash only the custom-built artifacts from recipes/zyxel/lte3316-m604/recovery-kit/.",
     "default_ip": "192.168.1.1",
     "release": "25.12.6"

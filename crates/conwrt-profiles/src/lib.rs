@@ -41,7 +41,7 @@ pub mod secrets;
 pub use bssid::{BssidCheck, BssidFinding, DeclaredAp, Neighbours, Scan, ScanBss, ScanError};
 pub use compile::{
     CompileError, Compiled, DIGEST_PLACEHOLDER, DriftItem, DriftKind, Shown, carries_placeholders,
-    compile, staged_the_apply_would_commit,
+    compile, compile_with, staged_the_apply_would_commit,
 };
 pub use desired::{
     DesiredProfile, Hooks, Module, ProfileError, ProfileHeader, ProfileValue, SCHEMA_VERSION,

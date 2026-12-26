@@ -413,7 +413,7 @@ automatically when neither `--image` nor `--request-image` is given.
 
 ```bash
 cargo run -q -p conwrt-cli -- source-image --model-id glinet-mt3000
-cargo run -q -p conwrt-cli -- source-image --model-id glinet-mt3000 --release 25.12.6
+cargo run -q -p conwrt-cli -- source-image --model-id glinet-mt3000 --release 25.12.7
 cargo run -q -p conwrt-cli -- source-image --model-id dlink-covr-x1860-a1   # model's image_suffix (factory)
 cargo run -q -p conwrt-cli -- source-image --model-id glinet-mt3000 --image-suffix squashfs-factory.bin
 
@@ -424,14 +424,26 @@ queue #3; `conwrt source-image` is the cache-compatible successor.)
 The **release** comes from `openwrt.release` in the model (falling back to the
 repo default); override with `--release` / `CONWRT_OPENWRT_RELEASE`.
 
-**The default line is OpenWrt 25.12** (`DEFAULT_RELEASE` in
-`scripts/conwrt/image_source.py`, mirrored by
-`crates/conwrt-image/src/vanilla.rs`). **OpenWrt 24.10 is deprecated**: a
-24.10.x image still downloads, with a warning on every path that sources
-one. Species not yet requalified on 25.x carry an explicit
-`openwrt.release` pin so they keep the image they had; the list, what the
-warning looks like, and how a species moves are in
-[`docs/DEPRECATION-24.10.md`](docs/DEPRECATION-24.10.md).
+**The minimum supported OpenWrt is 25.12.7** (owner ruling 2026-12-25: it
+"has important security updates in effect making any previous version no
+longer interesting"), and the default line is the newest 25.12.x that is at
+or above it (`DEFAULT_RELEASE` in `scripts/conwrt/image_source.py`,
+mirrored by `crates/conwrt-image/src/vanilla.rs`). Anything below it — every
+24.10.x, 25.12.0 to 25.12.6, older — is **refused**, at plan time and at
+build time, by the Rust and the Python side with one message: the version
+found, the minimum, and the way out, `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`,
+which proceeds with a warning. A version that names no stable release
+(`snapshot`, an `-rc`, a git-describe string) is refused the same way: a
+security floor cannot be verified against it. `flow run` reads the unit's
+own release over SSH before anything runs. A species still qualified below
+the minimum (`openwrt.version` 24.x, recorded in its model as
+`openwrt.below_minimum`) is refused **by name** on the paths that judge the
+label, with the doors in the message: `--version 25.12.7` where the command
+has it (`flow`, `lan-migrate`, `plan`, `flash --request-image`), the
+override, and "requalification pending" — a unit already on 25.12.7 of such
+a species is served through those doors until the record moves. The queue:
+[`docs/UPGRADE-TO-25.12.md`](docs/UPGRADE-TO-25.12.md); the record of the
+line: [`docs/DEPRECATION-24.10.md`](docs/DEPRECATION-24.10.md).
 
 The **image flavour** comes from `openwrt.image_suffix` in the model (e.g.
 `squashfs-factory.bin` for OEM web recovery, `initramfs-kernel.bin`,
@@ -491,7 +503,7 @@ python3 scripts/router-fingerprint.py --ip 192.168.1.1 --output fingerprint.json
 | `--image PATH` | Path to firmware image |
 | `--request-image` | Request custom image from ASU with baked-in settings |
 | `--source-image` / `--no-source-image` | Download the vanilla OpenWrt image for the model when neither `--image` nor `--request-image` is given (default: on) |
-| `--release VERSION` | OpenWrt release for `--source-image` (e.g. `25.12.6`); defaults to `openwrt.release` in the model, then the repo default. A 24.10.x release is deprecated and warns |
+| `--release VERSION` | OpenWrt release for `--source-image` (e.g. `25.12.7`); defaults to `openwrt.release` in the model, then the repo default. Below the minimum (25.12.7) it is refused unless `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` is set |
 | `--version X.Y.Z` | With `--request-image`: ask ASU for this full OpenWrt release instead of the model's `openwrt.version`. Only the request's version field changes; announced before any request. Refused for a branch track or SNAPSHOT, without `--request-image`, or with `--source-image` (docs/FAST-TEST-IMAGES.md §4) |
 | `--image-suffix SUFFIX` | Vanilla image flavour for `--source-image` (e.g. `squashfs-factory.bin`); defaults to `openwrt.image_suffix`, then `squashfs-sysupgrade.bin` |
 | `--suspend-wifi` | Temporarily disable host WiFi during U-Boot recovery to avoid subnet collisions (restored afterwards) |
@@ -577,15 +589,16 @@ Each model JSON contains vendor info, OpenWrt target/device/arch, hardware specs
 
 conwrt doesn't just install OpenWrt — it installs OpenWrt **pre-configured for a specific use case**. Instead of flashing a stock image and then reading wiki docs to manually configure your router, you declare what you want in `config.toml` and the firmware arrives ready to go.
 
-**Status:** test status is declared per preset (`test_status` in `scripts/use_cases/*.py`) and summarized in the generated block below; per-device evidence is in the [support matrix](docs/index.html), with live runs at [tests.tollgate.me](https://tests.tollgate.me/) (conwrt tab). Use cases requiring WiFi (guest-wifi, travelmate, ap-nostr-id) need physical hardware. MPTCP bonding requires OpenWrt 25.12+ or SNAPSHOT.
+**Status:** test status is declared per preset (`test_status` in `scripts/use_cases/*.py`) and summarized in the generated block below; per-device evidence is in the [support matrix](docs/index.html), with live runs at [tests.tollgate.me](https://tests.tollgate.me/) (conwrt tab). Use cases requiring WiFi (guest-wifi, travelmate, ap-nostr-id) need physical hardware. MPTCP bonding requires OpenWrt 25.12+ — and 25.12.7, the minimum, is what conwrt plans for; a SNAPSHOT names no stable release and is refused by the floor (`CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` for a deliberate run).
 
 <!-- BEGIN generated:test-status -->
-**Test status (generated — do not edit; sources: `tests/integration/_pins.py`, `docs/roadmap/parity-matrix.md`, `DEFAULT_RELEASE` (Python and Rust), the use-case registry; refresh: `make gen-status`):**
-- QEMU/oracle image: OpenWrt **25.12.5** (single pin: `tests/integration/_pins.py`)
+**Test status (generated — do not edit; sources: `tests/integration/_pins.py`, `docs/roadmap/parity-matrix.md`, `DEFAULT_RELEASE` (Python and Rust), `MIN_SUPPORTED_RELEASE`, the use-case registry; refresh: `make gen-status`):**
+- **Minimum supported OpenWrt: 25.12.7** (owner ruling 2026-12-25; `docs/version-pins-ssot.md`) — anything below it is refused at plan time and build time, in Rust and in Python, unless `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` is set (it warns and continues)
+- QEMU/oracle image: OpenWrt **25.12.7** (single pin: `tests/integration/_pins.py`)
 - §4 typed-ops: **44 of 44** presets ported with golden parity
 - 1.x registry: **51** presets, **17** still 1.x-untested (ap-nostr-id, ddns, fleet_identity, iot, ipv6-wan, maas-portable-lab, openperf_client, openperf_server, radius-nas, rescue-watchdog, vpn-ivpn, vpn-mullvad, vpn-node, vpn-nordvpn-ikev2, vpn-openvpn, vpn-pia-openvpn, vpn-surfshark)
-- Vanilla image default (`conwrt flash --source-image`, `make source-image`): OpenWrt **25.12.6**, one literal in Python and Rust; OpenWrt 24.10 is deprecated — species not yet requalified pin `openwrt.release` (`docs/DEPRECATION-24.10.md`)
-- Policy: 24.x models plan with a deprecation warning (CVE-2026-98432 / EoS — #607); mptcp-bonding requires ≥ 25.12 and a kernel ≥ 6.12.113
+- Vanilla image default (`conwrt flash --source-image`, `make source-image`): OpenWrt **25.12.7**, one literal in Python and Rust; `openwrt.release` pins below the minimum are refused — a species not requalified on 25.12.7 is recorded in its model (`openwrt.below_minimum`; `docs/DEPRECATION-24.10.md`)
+- Policy: mptcp-bonding requires ≥ 25.12 and a kernel ≥ 6.12.113; 24.10 is unsupported (past end-of-support, CVE-2026-98432 — #607)
 <!-- END generated:test-status -->
 
 ### Security & platform floors (2026-10-31)
@@ -599,13 +612,16 @@ conwrt doesn't just install OpenWrt — it installs OpenWrt **pre-configured for
   for TCP listeners, any Go service on an unpatched kernel — including
   tollgate-wrt and BSBF's xray — may expose an MPTCP listener without
   anyone asking for one.
-- **conwrt 2.x enforces this at three layers**: profiles declare hard
-  OpenWrt floors (`mptcp-bonding` refuses to plan below **25.12**), every
-  apply against a 24.x model carries a **deprecation warning** (24.10's
-  6.6 kernels are past end-of-support with unpatched CVEs — warn and
-  plan the upgrade, not silent refusal), and the mptcp-bonding
-  verification refuses to report a healthy apply on a kernel below
-  6.12.113.
+- **conwrt 2.x enforces this at three layers**: the repo-wide minimum
+  supported release, **25.12.7** (owner ruling 2026-12-25) — every plan,
+  flow render, vanilla image and ASU request below it is refused in Rust
+  and in Python, with `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` as the one
+  named way past it (24.10's 6.6 kernels are past end-of-support with
+  unpatched CVEs; the 24.x plan-time *warning* became this refusal on
+  2026-12-26); profiles declare hard floors of their own
+  (`mptcp-bonding` refuses to plan below **25.12**); and the
+  mptcp-bonding verification refuses to report a healthy apply on a kernel
+  below 6.12.113.
 - **Server side (your VPS)**: patch the kernel (≥ 6.12.113 / distro
   equivalent) — disabling MPTCP alone is NOT sufficient (the UAF fires
   through ordinary TCP; it merely removes the proven root path).

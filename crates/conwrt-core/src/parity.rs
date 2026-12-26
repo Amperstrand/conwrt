@@ -39,7 +39,9 @@ use conwrt_types::DeviceModel;
 pub const PARITY_MODEL_ID: &str = "parity-fixture";
 
 /// The fixture model, with optional per-fixture OpenWrt version
-/// (`model_version` — mptcp-bonding's 25.12 floor) and extra capabilities
+/// (`model_version` — mptcp-bonding's 25.12 floor) and extra capabilities. A
+/// fixture that names none is planned on the minimum supported release: the
+/// model only labels the plan, and below the minimum nothing is planned.
 /// (`model_capabilities` — fips-bluetooth-rfcomm needs `bluetooth`).
 fn parity_model_for(version: &str, extra_caps: &[&str]) -> DeviceModel {
     let mut caps = vec!["ethernet", "wifi", "usb"];
@@ -971,7 +973,7 @@ pub fn render_fixture(fixture: &serde_json::Value) -> Result<String, String> {
         fixture
             .get("model_version")
             .and_then(|v| v.as_str())
-            .unwrap_or("24"),
+            .unwrap_or("25.12.7"),
         &extra_caps,
     );
     let plan = crate::plan::plan_profile(&DeviceState::OpenWrt, &model, &profile)
