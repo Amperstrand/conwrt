@@ -201,25 +201,62 @@ def _read_metadata(profile: str, request_hash: str) -> Optional[dict[str, Any]]:
 
 def _scrubbed_entry(meta: Mapping[str, Any]) -> dict[str, Any]:
     """A cache entry with the first-boot script it still holds replaced by
-    its sha256 — what an entry written since 2026-12-25 holds instead. The
+    its sha256 — what an entry written since 2026-12-26 holds instead. The
     other keys are kept, in the entry's own order, the digest standing where
-    the script was; a digest the entry already carries is kept as it is."""
-    if not meta.get("defaults"):
+    the script was. A digest the entry already carries is kept as it is; an
+    empty one is no digest (the Rust ``digested()`` fills it too)."""
+    script = meta.get("defaults")
+    if not script:
         return dict(meta)
+    digest = str(meta.get("defaults_sha256") or "") or defaults_sha256(str(script))
     scrubbed: dict[str, Any] = {}
     for key, value in meta.items():
         if key == "defaults":
-            scrubbed.setdefault("defaults_sha256", defaults_sha256(str(value)))
+            scrubbed.setdefault("defaults_sha256", digest)
+        elif key == "defaults_sha256":
+            scrubbed["defaults_sha256"] = digest
         else:
             scrubbed[key] = value
     return scrubbed
 
 
-def _replace_file(path: Path, text: str) -> None:
-    """Write *text* to *path* through a temporary file beside it: a reader
-    sees the old file or the new one, never a half-written one. The file's
-    mode is kept."""
-    mode = stat.S_IMODE(path.stat().st_mode)
+def _scrub_target(path: Path) -> tuple[Optional[Path], str, str]:
+    """The file ``scrub --apply`` rewrites for the cache entry read at
+    *path*, how to announce it, and — when it is ``None`` — why nothing can
+    be done.
+
+    A cache entry's metadata is read by its name, and that name may be a
+    symbolic link: the script is in the file it points at, so THAT file is
+    what gets scrubbed, and the link leads to the scrubbed file. Replacing
+    the link by a new file (what a plain rename does) would leave the whole
+    script in the target, where no later scrub looks."""
+    if not path.is_symlink():
+        return path, "", ""
+    link = f" -> {os.readlink(path)}"
+    target = path.resolve()
+    if not target.is_file():
+        return None, link, "the symbolic link leads to something that is not a file"
+    return target, link, ""
+
+
+def _rewrite_file(path: Path, text: str) -> str:
+    """Write *text* over the file at *path* so that no name of it keeps the
+    old content; says how ("", or ``" in place (N names)"``).
+
+    A file with one name is replaced through a temporary file beside it: a
+    reader sees the old file or the new one, never a half-written one. A
+    file with several names — a hard link — cannot be replaced that way
+    without leaving the old content under its other names, so its one inode
+    is rewritten in place. The file's mode is kept either way."""
+    info = path.stat()
+    if info.st_nlink > 1:
+        fd = os.open(path, os.O_WRONLY | os.O_TRUNC)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        return f" in place ({info.st_nlink} names)"
+    mode = stat.S_IMODE(info.st_mode)
     tmp = path.with_name(path.name + ".scrub-tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -232,6 +269,7 @@ def _replace_file(path: Path, text: str) -> None:
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+    return ""
 
 
 def _cache_metadata_files(profile_filter: Optional[str]) -> list[tuple[Path, str]]:
@@ -1301,27 +1339,40 @@ def cmd_scrub(args: argparse.Namespace) -> int:
     with its sha256 digest.
 
     Without ``--apply`` this only lists them. Local files only: nothing is
-    sent anywhere, and nothing else in an entry is touched. An entry that
-    carries a ``defaults_sha256`` which is not its script's is left as it is
-    and reported — two facts disagree there, and this picks neither.
+    sent anywhere, and nothing else in an entry is touched. A symbolic link
+    is followed: the file it leads to is scrubbed. A file with several names
+    is scrubbed under every name. An entry that carries a
+    ``defaults_sha256`` which is not its script's is left as it is and
+    reported — two facts disagree there, and this picks neither.
+
+    One entry that cannot be scrubbed — unreadable, a stale temporary file
+    in its way — does not end the sweep: the rest are scrubbed, each failure
+    is said, the end says how many of how many, and the exit is 1 if any was
+    left.
     """
     profile_filter: Optional[str] = getattr(args, "profile", None)
     act: bool = bool(getattr(args, "apply", False))
-    held: list[Path] = []
-    left: list[Path] = []
+    held = scrubbed = left = 0
     for path, _profile in _cache_metadata_files(profile_filter):
+        shown = Path("images") / path.relative_to(IMAGES_DIR)
         try:
             meta = json.loads(path.read_text())
         except (json.JSONDecodeError, OSError) as exc:
-            logger.error("cannot read %s: %s", path, exc)
-            return 1
+            if act:
+                print(f"{shown}  NOT scrubbed: cannot be read ({exc})")
+                left += 1
+            else:
+                print(f"{shown}  cannot be read: {exc}")
+            continue
         if not isinstance(meta, dict) or not meta.get("defaults"):
             continue
-        held.append(path)
-        shown = Path("images") / path.relative_to(IMAGES_DIR)
+        held += 1
         text = str(meta["defaults"])
+        size = len(text.encode())
+        target, link, problem = _scrub_target(path)
+        shown = f"{shown}{link}"
         if not act:
-            print(f"{shown}  first-boot script in clear: {len(text.encode())} bytes")
+            print(f"{shown}  first-boot script in clear: {size} bytes")
             continue
         digest = defaults_sha256(text)
         stored = str(meta.get("defaults_sha256") or "")
@@ -1330,32 +1381,48 @@ def cmd_scrub(args: argparse.Namespace) -> int:
                 f"{shown}  NOT scrubbed: it carries a defaults_sha256 that is not its script's "
                 f"({stored[:16]}... is not {digest[:16]}...); left as it is"
             )
-            left.append(path)
+            left += 1
+            continue
+        if target is None:
+            print(f"{shown}  NOT scrubbed: {problem}")
+            left += 1
             continue
         try:
-            _replace_file(path, json.dumps(_scrubbed_entry(meta), indent=2) + "\n")
+            how = _rewrite_file(target, json.dumps(_scrubbed_entry(meta), indent=2) + "\n")
+        except FileExistsError:
+            stale = target.with_name(target.name + ".scrub-tmp")
+            print(f"{shown}  NOT scrubbed: a stale temporary file is in the way ({stale}); remove it and run again")
+            left += 1
+            continue
         except OSError as exc:
-            logger.error("cannot rewrite %s: %s", path, exc)
-            return 1
-        # A write is not done until it is read back.
+            print(f"{shown}  NOT scrubbed: cannot be rewritten ({exc})")
+            left += 1
+            continue
+        # A write is not done until it is read back — through the name the
+        # cache reads, link or not.
         try:
             back = json.loads(path.read_text())
         except (json.JSONDecodeError, OSError) as exc:
-            logger.error("scrubbed %s cannot be read back: %s", path, exc)
-            return 1
-        if "defaults" in back or back.get("defaults_sha256") != digest:
-            logger.error("scrub of %s did not take", path)
-            return 1
+            print(f"{shown}  NOT scrubbed: cannot be read back after the write ({exc})")
+            left += 1
+            continue
+        if "defaults" in back or back.get("defaults_sha256") != (stored or digest):
+            print(f"{shown}  NOT scrubbed: the write did not take")
+            left += 1
+            continue
         _warned_plaintext_defaults.discard(path)
-        print(f"{shown}  scrubbed: first-boot script ({len(text.encode())} bytes) -> defaults_sha256 {digest}")
+        scrubbed += 1
+        print(
+            f"{shown}  scrubbed{how}: first-boot script ({size} bytes) -> defaults_sha256 {stored or digest}"
+        )
 
-    if not held:
+    if not held and not left:
         print("no cached build holds its first-boot script in clear.")
         return 0
     if not act:
         print()
         print(
-            f"{len(held)} cached build(s) hold their first-boot script in clear. "
+            f"{held} cached build(s) hold their first-boot script in clear. "
             "`firmware-manager.py scrub --apply` replaces each script with its sha256 digest; "
             "nothing else in the entry is touched, and nothing is sent anywhere."
         )
@@ -1364,7 +1431,11 @@ def cmd_scrub(args: argparse.Namespace) -> int:
             "is exposed: rotate it (README, \"Fleet-wide secrets never go to a public image builder\")."
         )
         return 0
-    print(f"scrubbed {len(held) - len(left)} of {len(held)} cached build(s) that held their first-boot script in clear.")
+    print(
+        f"scrubbed {scrubbed} of {held} cached build(s) that held their first-boot script in clear"
+        + (f"; {left} not scrubbed, each said above" if left else "")
+        + "."
+    )
     return 1 if left else 0
 
 

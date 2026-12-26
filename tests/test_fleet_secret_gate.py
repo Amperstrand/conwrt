@@ -42,6 +42,7 @@ import base64
 import hashlib
 import importlib
 import json
+import os
 import re
 import stat
 import sys
@@ -1585,6 +1586,128 @@ class TestScrub:
 
         assert "first-boot script in clear" in capsys.readouterr().out
         assert old.read_bytes() == before
+
+    # --- a link is no way around it ---
+
+    def test_apply_follows_a_symbolic_link_to_the_file_it_leads_to(self, monkeypatch, tmp_path, capsys):
+        """Replacing the link with a new file — what a plain rename does —
+        printed "scrubbed" and left the whole script in the target, where no
+        later scrub looks."""
+        entry = _old_entry(tmp_path, monkeypatch)
+        real = tmp_path / "elsewhere" / "real.json"
+        real.parent.mkdir()
+        real.write_bytes(entry.read_bytes())
+        entry.unlink()
+        entry.symlink_to(os.path.relpath(real, entry.parent))
+        digest = hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 0
+
+        out = capsys.readouterr().out
+        link = f"images/{PROFILE}/{OLD_KEY}/build.metadata.json -> {os.path.relpath(real, entry.parent)}"
+        assert f"{link}  scrubbed: first-boot script ({len(OLD_SCRIPT.encode())} bytes) -> defaults_sha256 {digest}" in out
+        assert "scrubbed 1 of 1 cached build(s)" in out
+        on_disk = json.loads(real.read_text())
+        assert "defaults" not in on_disk and on_disk["defaults_sha256"] == digest
+        assert entry.is_symlink() and entry.resolve() == real.resolve(), "the link leads to the scrubbed file"
+        assert fm._read_metadata(PROFILE, OLD_KEY)["defaults_sha256"] == digest
+        for part in OLD_SECRET_PARTS:
+            assert part not in out and part not in real.read_text(), part
+
+    def test_apply_scrubs_a_hard_linked_file_under_every_name(self, monkeypatch, tmp_path, capsys):
+        entry = _old_entry(tmp_path, monkeypatch)
+        other = tmp_path / "snapshot" / "other-name.json"
+        other.parent.mkdir()
+        os.link(entry, other)
+        inode = entry.stat().st_ino
+        digest = hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 0
+
+        out = capsys.readouterr().out
+        assert f"images/{PROFILE}/{OLD_KEY}/build.metadata.json  scrubbed in place (2 names): " in out
+        for name in (entry, other):
+            on_disk = json.loads(name.read_text())
+            assert "defaults" not in on_disk and on_disk["defaults_sha256"] == digest
+            assert OLD_SCRIPT not in name.read_text(), "no name keeps the script"
+        assert entry.stat().st_ino == other.stat().st_ino == inode, "the one inode, rewritten"
+
+    def test_the_listing_says_which_file_a_link_leads_to(self, monkeypatch, tmp_path, capsys):
+        entry = _old_entry(tmp_path, monkeypatch)
+        real = tmp_path / "real.json"
+        real.write_bytes(entry.read_bytes())
+        entry.unlink()
+        entry.symlink_to(os.path.relpath(real, entry.parent))
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=False)) == 0
+
+        out = capsys.readouterr().out
+        assert f"images/{PROFILE}/{OLD_KEY}/build.metadata.json -> {os.path.relpath(real, entry.parent)}  first-boot script in clear:" in out
+        assert real.read_bytes() == entry.read_bytes(), "a listing rewrites nothing"
+
+    def test_a_link_to_something_that_is_not_a_file_scrubs_nothing(self, monkeypatch, tmp_path):
+        (tmp_path / "adir").mkdir()
+        link = tmp_path / "link.json"
+        link.symlink_to(tmp_path / "adir")
+
+        target, note, problem = fm._scrub_target(link)
+
+        assert target is None and note.startswith(" -> ") and "not a file" in problem
+        assert (tmp_path / "adir").is_dir(), "scrubbed nothing: there was nothing to scrub"
+
+    def test_one_bad_entry_does_not_stop_the_sweep(self, monkeypatch, tmp_path, capsys):
+        """A stale temporary file in one entry's way, an unreadable one,
+        then a good one: the sweep goes on, each failure is said, the end
+        says how many of how many, and the exit is 1."""
+        stale = _old_entry(tmp_path, monkeypatch, profile="aaa_stale", cache_key=OLD_KEY)
+        leftover = stale.parent / "build.metadata.json.scrub-tmp"
+        leftover.write_text("left by an interrupted scrub")
+        unreadable = _old_entry(tmp_path, monkeypatch, profile="bbb_unreadable", cache_key=OLD_KEY)
+        unreadable.write_text("{not json")
+        good = _old_entry(tmp_path, monkeypatch, profile=PROFILE, cache_key=OLD_KEY)
+        untouched = {p: p.read_bytes() for p in (stale, unreadable, leftover)}
+        digest = hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 1
+
+        out = capsys.readouterr().out
+        assert "images/aaa_stale/" in out and "NOT scrubbed: a stale temporary file is in the way" in out
+        assert "images/bbb_unreadable/" in out and "NOT scrubbed: cannot be read" in out
+        assert f"images/{PROFILE}/{OLD_KEY}/build.metadata.json  scrubbed:" in out, "the sweep went on"
+        assert "scrubbed 1 of 2 cached build(s) that held their first-boot script in clear; 2 not scrubbed, each said above." in out
+        for path, content in untouched.items():
+            assert path.read_bytes() == content, path
+        on_disk = json.loads(good.read_text())
+        assert "defaults" not in on_disk and on_disk["defaults_sha256"] == digest
+
+    @pytest.mark.parametrize("digest_first", [False, True], ids=["script-then-empty-digest", "empty-digest-then-script"])
+    def test_an_empty_digest_is_no_digest_and_the_scripts_takes_its_place(self, monkeypatch, tmp_path, capsys, digest_first):
+        """``defaults`` and an EMPTY ``defaults_sha256`` is no shape conwrt
+        writes — but ``show`` used to print ``""`` and a scrub dropped the
+        script while keeping ``""`` (the digest lost). The Rust
+        ``digested()`` fills an empty digest; so does this now, whichever
+        key comes first."""
+        digest = hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+        entry = _old_entry(tmp_path, monkeypatch, cache_key=OLD_KEY, defaults_sha256="")
+        if digest_first:
+            meta = json.loads(entry.read_text())
+            reordered = {k: meta[k] for k in ("cache_key", "defaults_sha256", "version", "defaults", "images")}
+            entry.write_text(json.dumps(reordered))
+        meta = json.loads(entry.read_text())
+        assert meta["defaults_sha256"] == ""
+        shown = fm._scrubbed_entry(meta)
+        assert shown["defaults_sha256"] == digest and "defaults" not in shown
+        # the entry's own keys, the script gone, one digest in the earlier of the two places
+        assert sorted(shown) == sorted(key for key in meta if key != "defaults")
+
+        assert fm.cmd_show(SimpleNamespace(profile=PROFILE, hash=OLD_KEY)) == 0
+        assert json.loads(capsys.readouterr().out)["defaults_sha256"] == digest
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 0
+
+        on_disk = json.loads(entry.read_text())
+        assert "defaults" not in on_disk and on_disk["defaults_sha256"] == digest
+        assert "scrubbed 1 of 1 cached build(s) that held their first-boot script in clear." in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
