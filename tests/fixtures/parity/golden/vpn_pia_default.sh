@@ -7,7 +7,7 @@ fi
 json_get() {
     # $1 = key name; reads JSON from stdin; prints the value, nothing for null/false/missing.
     # ucode ships in every 25.x image and json() is a real parser.
-    ucode -e 'let d = json(require("fs").readfile("/dev/stdin")); let v = d[ARGV[0]]; if (v == null || v == false) exit(0); let t = type(v); if (t == "object" || t == "array") printf("%J\n", v); else if (v == true) print("true\n"); else print(v, "\n");' "$1"
+    ucode -e 'let d = json(require("fs").readfile("/dev/stdin")); let v = d[ARGV[0]]; if (v == null || v === false) exit(0); let t = type(v); if (t == "object" || t == "array") printf("%J\n", v); else if (v === true) print("true\n"); else print(v, "\n");' "$1"
 }
 
 # Generate WireGuard keypair

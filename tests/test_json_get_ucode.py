@@ -4,8 +4,12 @@ The helper is a string in scripts/use_cases/vpn_providers/base.py (JSON_HELPER_S
 every provider script embeds. Its jq-less branch — the one a router takes when jq
 cannot be installed — returned an empty string for every string value: its
 ``sed 's/[,"].*//'`` cut from the opening quote of the value. On 25.12 it is ``json()``
-in ucode, which every image has. The text was verified on a 25.12.6 unit
-(docs/ucode/BENCH-BASELINE-2026-12-25.md) and is held to here character for character.
+in ucode, which every image has. The text was verified on a real unit running 25.12.6 —
+below the supported minimum, 25.12.7, so on the older of the two interpreters 25.12
+ships (docs/ucode/BENCH-BASELINE-2026-12-25.md, section 5) — and at the floor, on a unit
+running 25.12.7, for six cases (section 6); it is held to here character for character.
+Every expectation below is the bytes the 25.12.6 unit printed, except where a docstring
+says the case was measured on the host only.
 
 The function is read from the source with a regex and ``ast.literal_eval`` — base.py is
 not imported, so nothing in it runs — then defined in /bin/sh and fed JSON on stdin, in
@@ -42,10 +46,15 @@ SPIKE_FIXTURES = REPO / "spikes" / "ucode" / "fixtures"
 # interpreter's printf() and print() turn into a newline. Do not edit this to match
 # base.py: a change to the helper is agreed first (it was verified on hardware), then
 # both move.
+#
+# `v === false` and `v === true` are strict on purpose. ucode's `==` coerces: with it,
+# on both interpreters 25.12 ships (85922056 and b885dd0f), `{"k": 1}` printed `true`
+# and `0`, `"0"`, `"00"` and `"0.0"` printed nothing, where the jq branch printed `1`,
+# `0`, `0`, `00` and `0.0`.
 JSON_GET = r"""json_get() {
     # $1 = key name; reads JSON from stdin; prints the value, nothing for null/false/missing.
     # ucode ships in every 25.x image and json() is a real parser.
-    ucode -e 'let d = json(require("fs").readfile("/dev/stdin")); let v = d[ARGV[0]]; if (v == null || v == false) exit(0); let t = type(v); if (t == "object" || t == "array") printf("%J\n", v); else if (v == true) print("true\n"); else print(v, "\n");' "$1"
+    ucode -e 'let d = json(require("fs").readfile("/dev/stdin")); let v = d[ARGV[0]]; if (v == null || v === false) exit(0); let t = type(v); if (t == "object" || t == "array") printf("%J\n", v); else if (v === true) print("true\n"); else print(v, "\n");' "$1"
 }
 """
 
@@ -163,16 +172,29 @@ def json_get(ucode_env: Interpreter, tmp_path: Path, document: str, key: str) ->
     )
 
 
+# (label, document, key, stdout). The unit's 15 cases are c01–c15 in
+# docs/ucode/BENCH-BASELINE-2026-12-25.md; the three that read the spike's fixtures
+# are the parametrisation further down.
 CASES = [
     ("string", '{"token": "wg-lease"}', "token", "wg-lease\n"),
-    ("missing-key", '{"token": "x"}', "nope", ""),
+    ("missing-key", '{"token": "x"}', "nope", ""),  # c14
     ("nested-repeats-the-key-top-level-wins", '{"name": "outer", "nested": {"name": "inner"}}', "name", "outer\n"),
     ("comma-quotes-non-ascii", '{"city": "Stockholm, \\"SE\\" — café"}', "city", 'Stockholm, "SE" — café\n'),
-    ("null", '{"k": null}', "k", ""),
-    ("false", '{"k": false}', "k", ""),
-    ("true", '{"k": true}', "k", "true\n"),
+    ("null", '{"k": null}', "k", ""),  # c04
+    ("false", '{"k": false}', "k", ""),  # c05
+    ("true", '{"k": true}', "k", "true\n"),  # c06
     ("number", '{"port": 51820}', "port", "51820\n"),
-    ("empty-string", '{"k": ""}', "k", ""),
+    # Strict equality is what makes these five the unit's bytes: with `==` the first
+    # printed `true` and the other four printed nothing.
+    ("number-one", '{"k": 1}', "k", "1\n"),  # c07
+    ("number-zero", '{"k": 0}', "k", "0\n"),  # c08
+    ("string-zero", '{"k": "0"}', "k", "0\n"),  # c09
+    ("string-double-zero", '{"k": "00"}', "k", "00\n"),  # c10
+    ("string-zero-point-zero", '{"k": "0.0"}', "k", "0.0\n"),  # c11
+    ("quotes-comma-non-ascii", '{"k": "a, \\"b\\" é"}', "k", 'a, "b" é\n'),  # c12
+    # Not one of the unit's 15; measured on the host on the pinned interpreter. An
+    # empty string is a value, and it prints as an empty line — as `jq -r` printed it.
+    ("empty-string", '{"k": ""}', "k", "\n"),
 ]
 
 
@@ -188,18 +210,22 @@ def test_json_get_prints_the_top_level_value(
 
 
 @pytest.mark.parametrize(
-    "document, value",
-    [({"k": {"a": 1}}, {"a": 1}), ({"k": [1, 2]}, [1, 2])],
+    "document, expected",
+    [({"k": {"a": 1}}, '{ "a": 1 }\n'), ({"k": [1, 2]}, "[ 1, 2 ]\n")],
     ids=["object", "array"],
 )
 def test_json_get_prints_a_compound_value_as_one_json_line(
-    ucode_env: Interpreter, tmp_path: Path, document: dict, value: object
+    ucode_env: Interpreter, tmp_path: Path, document: dict, expected: str
 ) -> None:
-    """`jq -r` printed these as JSON too. One line, so that `$(...)` carries it whole."""
+    """A compound value comes back as one line of JSON, so that `$(...)` carries it whole.
+
+    ucode's `%J` puts a space after the colon and the comma; `jq -r` (and `jq -c`) did not.
+    The expectation is the unit's bytes (case c13), not the compact form. No caller
+    passes an object or array today; the array is measured on the host only."""
     result = json_get(ucode_env, tmp_path, json.dumps(document), "k")
     assert (result.returncode, result.stderr) == (0, "")
-    assert result.stdout.count("\n") == 1 and result.stdout.endswith("\n"), result.stdout
-    assert json.loads(result.stdout) == value
+    assert result.stdout == expected, result.stdout
+    assert json.loads(result.stdout) == document["k"]
 
 
 @pytest.mark.parametrize(
@@ -220,9 +246,10 @@ def test_the_spikes_api_fixtures_return_their_top_level_values(
 
 def test_a_document_that_is_not_json_prints_nothing(ucode_env: Interpreter, tmp_path: Path) -> None:
     """What an API error page does. The old branch scraped `null}` and `false}` out of
-    such input; this prints nothing, and exits non-zero — as the jq branch did on a
-    parse error."""
+    such input; this prints nothing — no partial value — and exits 254, the code of an
+    uncaught ucode exception, with the parser's message on stderr (unit case c15)."""
     for document in ("<html>503</html>", "", "{not json"):
         result = json_get(ucode_env, tmp_path, document, "token")
         assert result.stdout == "", document
-        assert result.returncode != 0, document
+        assert result.returncode == 254, (document, result.returncode)
+        assert "Syntax error" in result.stderr, document

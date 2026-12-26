@@ -31,6 +31,12 @@ from profile.uci_helpers import uci_cleanup_sections
 # top-level lookup cannot express. crates/conwrt-core/src/plan/planners.rs
 # (VPN_JSON_HELPER_SH) is a byte-for-byte copy of this string, and both golden sets
 # embed it.
+#
+# Why `===` and not `==`: ucode's `==` coerces, so with it `1` printed `true` and `0`,
+# `"0"`, `"00"` and `"0.0"` printed nothing (measured on units on both interpreters 25.12
+# ships). The comparisons are strict and the helper's text is not to be varied.
+# An object or array value prints through `%J`, which puts a space after each colon and
+# comma - `{ "a": 1 }`, not jq's compact `{"a":1}`. No caller passes one today.
 JSON_HELPER_SH = """# jq, which the server-selection filters of some providers need: install via apk (OpenWrt >=25.x) or opkg (<=24.x)
 if ! command -v jq >/dev/null 2>&1; then
     apk add jq >/dev/null 2>&1 || { opkg update >/dev/null 2>&1 && opkg install jq >/dev/null 2>&1; }
@@ -38,7 +44,7 @@ fi
 json_get() {
     # $1 = key name; reads JSON from stdin; prints the value, nothing for null/false/missing.
     # ucode ships in every 25.x image and json() is a real parser.
-    ucode -e 'let d = json(require("fs").readfile("/dev/stdin")); let v = d[ARGV[0]]; if (v == null || v == false) exit(0); let t = type(v); if (t == "object" || t == "array") printf("%J\\n", v); else if (v == true) print("true\\n"); else print(v, "\\n");' "$1"
+    ucode -e 'let d = json(require("fs").readfile("/dev/stdin")); let v = d[ARGV[0]]; if (v == null || v === false) exit(0); let t = type(v); if (t == "object" || t == "array") printf("%J\\n", v); else if (v === true) print("true\\n"); else print(v, "\\n");' "$1"
 }
 """
 

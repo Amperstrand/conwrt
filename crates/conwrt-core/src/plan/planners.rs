@@ -4317,6 +4317,11 @@ pub(super) fn plan_vpn_pia_openvpn(
 /// authoritative — `tests/test_json_get_ucode.py` reads this literal and holds the two
 /// equal without compiling. json_get() is ucode, not jq (ADR-0017); jq stays installed
 /// for the server-selection filters of surfshark, mullvad and ivpn.
+///
+/// The helper compares with `===`: ucode's `==` coerces, and with it `1` printed
+/// `true` while `0`, `"0"`, `"00"` and `"0.0"` printed nothing (measured on units).
+/// An object or array value prints through `%J` with a space after each colon and
+/// comma - `{ "a": 1 }`, not jq's compact form. No caller passes one today.
 pub(super) const VPN_JSON_HELPER_SH: &str = concat!(
     "# jq, which the server-selection filters of some providers need: install via apk (OpenWrt >=25.x) or opkg (<=24.x)\n",
     "if ! command -v jq >/dev/null 2>&1; then\n",
@@ -4325,7 +4330,7 @@ pub(super) const VPN_JSON_HELPER_SH: &str = concat!(
     "json_get() {\n",
     "    # $1 = key name; reads JSON from stdin; prints the value, nothing for null/false/missing.\n",
     "    # ucode ships in every 25.x image and json() is a real parser.\n",
-    "    ucode -e 'let d = json(require(\"fs\").readfile(\"/dev/stdin\")); let v = d[ARGV[0]]; if (v == null || v == false) exit(0); let t = type(v); if (t == \"object\" || t == \"array\") printf(\"%J\\n\", v); else if (v == true) print(\"true\\n\"); else print(v, \"\\n\");' \"$1\"\n",
+    "    ucode -e 'let d = json(require(\"fs\").readfile(\"/dev/stdin\")); let v = d[ARGV[0]]; if (v == null || v === false) exit(0); let t = type(v); if (t == \"object\" || t == \"array\") printf(\"%J\\n\", v); else if (v === true) print(\"true\\n\"); else print(v, \"\\n\");' \"$1\"\n",
     "}\n",
     "\n",
 );
