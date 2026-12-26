@@ -60,8 +60,9 @@ def _host_iface_to(ip: str) -> str:
 
 def cmd_lan_migrate(args: SimpleNamespace) -> int:
     model = load_model(args.model_id)
-    target = derive_target_profile(model)["lan_gateway"]
-    subnet = derive_target_profile(model)["lan_subnet"]
+    # the LAN move names no image: no listing is read for it (offline, a wait)
+    profile = derive_target_profile(model, firmware=False)
+    target, subnet = profile["lan_gateway"], profile["lan_subnet"]
     if not target:
         print(f"model {args.model_id} has no lan_subnet — nothing to migrate to", file=sys.stderr)
         return 1
