@@ -360,3 +360,39 @@ written for a bare name cannot match the right answer. The launch was never type
 verified gone, the attempt not consumed; a fix of two glob characters passed live at the next dispatch. (2) *A
 pre-registered negative branch fires as written* — the negative was recorded as evidence, nothing
 reinterpreted.
+
+## 11. 2026-12-26 — the build half, offline: the lost rehearsal repository re-created, and the fed image rebuilt byte for byte
+No unit was touched in this session. Its subject was the build: the repository behind the RAM-boot rehearsal
+lived only on one disk and was lost in a cleanup on 2026-12-24, which left the rehearsal tree without a history
+and blocked every further image (the time-coded ladder of §10's "next instrument" needs a commit to build from).
+
+**The repository was re-created, and the image of record came back byte for byte.** The pushed base plus the
+difference still on disk — 15 files: the eight rehearsal kernel patches, four target files, three first-boot
+files — gives a new commit with new hashes and the same content. Rebuilt through it with the lane's own build
+scripts, the "fed" image of §10 reproduces exactly (`dec845bd…e22c`, kernel, device tree, initramfs and the
+unstripped kernel file included), in two independent runs from two different new commits — **once three values
+derived from git are pinned**: the revision string, the build date and the base-files release counter.
+
+**Three things any rebuild must know.** (1) *The image carries its repository's identity.* The commit's short
+hash, its commit time and its distance from the base are written into the version files, the package database,
+every initramfs timestamp and the kernel banner; a repository with new hashes cannot reproduce an old image
+without pinning them. Pinned, the unpinned rebuild differs in exactly those places — 7 of 1,069 initramfs files,
+1 of 67 packages — and in nothing else. (2) *Environment variables do not pin them.* The build system honours
+`REVISION` and `SOURCE_DATE_EPOCH` from the environment only in recursive makes and recomputes both from git at
+the top level; the pins have to travel as make command-line variables (`MAKEFLAGS`). A branch must also not be
+given an upstream: the revision string names the merge-base with it when one exists. (3) *A build tree cannot
+be copied to another path and rebuilt there.* Host tools record absolute paths in their stamps, so a relocated
+copy rebuilds them all — and, on the build machine in its present state, fails at the package tool: a
+from-scratch build is at risk there until that is understood. The tools staged on 2026-12-15 are what the image
+reproduces with; they are to be preserved.
+
+**What it changes, and what not.** Repeatability — gate E0 — is shown, in isolation. It is not yet applied to
+the tree of record: that is the coordinator's and the owner's decision (re-create the repository in place, or
+wait for the owner's restore of the lost history from an off-host backup). Nothing moved on E1–E3; the next
+instrument is still unbuilt, and its build is now a matter of minutes once that decision is taken.
+
+**A source audit on the side.** Upstream OpenWrt has no EN7580 subtarget in its main branch; the draft pull
+request that adds one carries no board description for this model. The timer initialisation fix the rehearsal
+found in emulation — an out-of-bounds write in the EN7580 clock-event driver on a single-processor kernel — is
+still absent from the kernel source the port builds from. The port's vehicle is a main-lineage snapshot: newer
+than the 25.12 release line by ancestry, but not a release.
