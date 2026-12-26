@@ -104,11 +104,12 @@ usage error. A dry run never discards anything.
 
 ## Not covered by this spike
 
-- The applier as it is now, on any unit. It has run on one unit on 25.12.6 and at the
-  floor, on 25.12.7, with the same results
-  (`docs/ucode/BENCH-BASELINE-2026-12-25.md`). The guards added after those runs (rerun
-  refused, commit means a changed file, names checked, the flag renamed) have run on the
-  host only.
+- On a unit: `--on-dirty=revert-foreign` against a config with a real delta (it ran on
+  scratch names only), and the checks the hardware run skipped (`hostile_values`,
+  `wrong_expectation_fails_loudly`, `cli_flag_wins`, a non-JSON plan, 12 of the 16
+  name/control plans, a rerun of an anonymous add). Everything else has run at the floor,
+  on 25.12.7 — 22 runs, no deviation (`docs/ucode/BENCH-BASELINE-2026-12-25.md`,
+  section 7), and the same matrix ran on 25.12.6 before the guards existed.
 - The exit-4 branch "changes were staged but the file is byte-identical". No valid plan
   reaches it (tried 2026-12-26): libuci records no delta for a set to the value already
   in the file, and a plan that would stage a net-zero change - an option deleted and set

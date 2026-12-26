@@ -34,5 +34,6 @@ PASS  names_and_control_chars_refused  libuci itself accepts both: {'set_bad_opt
 # on 25.12.7, and does not on 25.12.0 to 25.12.6 - there each character is an "invalid option", `--on-dirty=...` becomes `-o n-dirty=...` (a bytecode file in the cwd), and
 # the applier applies for real with exit 0. The flags travel inside the streamed line.
 # The checks below the first fourteen are the applier's guards: rerun_refused, nothing_staged_is_not_committed and names_and_control_chars_refused, and
-# dirty_baseline_revert_foreign (renamed from dirty_baseline_revert). None of them has run on hardware yet; the hardware runs predate them
-# (docs/ucode/BENCH-BASELINE-2026-12-25.md, sections 3 and 6: the same matrix on a unit on 25.12.6 and, at the floor, on 25.12.7).
+# dirty_baseline_revert_foreign (renamed from dirty_baseline_revert). rerun_refused, nothing_staged_is_not_committed and four of the name/control
+# refusals have also run at the floor, on a unit on 25.12.7, with no deviation (docs/ucode/BENCH-BASELINE-2026-12-25.md, section 7);
+# dirty_baseline_revert_foreign ran there on scratch names only. Sections 3 and 6 predate the guards: the same matrix on 25.12.6 and on 25.12.7.
