@@ -24,6 +24,17 @@ species pin moves in its own per-model PR, after a real 25.x flash and apply
   25.12.7 tree (their `openwrt.release` pins are there; table below). None
   is waiting for an image. What is missing is a verified 25.12.7 flash and
   apply, per species — which is exactly what moves `openwrt.version`.
+- **A unit already on 25.12.7 of a species still labelled 24 is served
+  through the doors** until the record moves: `--version 25.12.7` on `flow`,
+  `lan-migrate`, `conwrt plan` and `flash --request-image`, or
+  `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` (`docs/DEPRECATION-24.10.md`, "A
+  species refused on its own line").
+- **A unit below the minimum is refused by what runs against it**: `conwrt
+  apply` and `profile run` judge the release the device reports, and
+  `flow run` reads it over SSH first. The NR7101 fleet on 25.12.4 is
+  refused by `profile run` until each unit is upgraded to 25.12.7 (its
+  ansible assets are pinned to 25.12.4 as well — the artifact and the unit
+  move together).
 - Two moves get confused. The **species pin** is `openwrt.version` in
   `models/*.json`, and it is a claim that the species was qualified on that
   release. The **specimen** is one physical unit; its actual firmware lives

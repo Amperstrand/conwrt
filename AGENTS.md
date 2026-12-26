@@ -332,10 +332,15 @@ to keep working. The floor is stated once (`docs/version-pins-ssot.md`,
 `tests/test_version_pins_minimum.py`.
 
 1. **It is refused, not warned.** Plan time (`conwrt plan`, `conwrt apply`,
-   `conwrt profile …`, `conwrt flow`) and build time (`conwrt source-image`,
-   `conwrt flash --source-image`, the ASU request) refuse anything below the
-   minimum, in Rust and in Python, with one message: the version found, the
+   `conwrt profile …`, `conwrt flow`), build time (`conwrt source-image`,
+   `conwrt flash --source-image`, the ASU request, `conwrt setup-nor-recovery`,
+   the three `flash-openwrt.sh` recipes) refuse anything below the minimum,
+   in Rust, in Python and in shell, with one message: the version found, the
    minimum, and the way out. The 24.x plan-time warning became this refusal.
+   `apply` and `profile run` judge the release the device reports; `flow run`
+   reads it over SSH before anything runs (a unit that reports no OpenWrt
+   release has none to judge; a unit whose release cannot be read is not run
+   against, whatever the override says).
 2. **The way out is one environment variable.** `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`
    — exactly `1` — proceeds with the same sentence said as a warning. No
    flag, no model field: a deliberate exception is visible in the shell
@@ -351,16 +356,34 @@ to keep working. The floor is stated once (`docs/version-pins-ssot.md`,
    what the planner judges offline): it is **not** moved without a 25.12.7
    flash and apply on hardware. A species below the minimum in either field
    carries `openwrt.below_minimum` with the reason; `make check-pins` fails
-   on a missing or a stale one. The queue is `docs/DEPRECATION-24.10.md`.
-5. **Tests that pin an older release only for the test's sake** take the
-   `allow_unsupported_openwrt` fixture (`tests/conftest.py`) — an explicit
-   opt-in. A fixture that stands for a default (the QEMU oracle, a model the
-   wizard bakes) is moved to the minimum instead.
-6. **The defaults sit at or above it**: `DEFAULT_RELEASE`, the QEMU oracle
+   on a missing or a stale one. The queue — one PR per species, after the
+   flash and apply — is `docs/UPGRADE-TO-25.12.md`; the record of the 24.10
+   line (what is refused where, and how a species leaves) is
+   `docs/DEPRECATION-24.10.md`.
+5. **A species is refused on its own line, by name.** A species whose
+   `openwrt.version` is still `24` (or `snapshot`) is refused by default —
+   as its record, with the line, the image published for it, the doors and
+   "requalification pending" — on `flow` without `--version`, `lan-migrate`,
+   `request-image` and Rust `plan`. **A unit of that species that already
+   runs 25.12.7 is served only through the doors until the species' record
+   moves**: `--version 25.12.7` (`flow`, `lan-migrate`, `plan`,
+   `flash --request-image` — it targets the species unqualified), or
+   `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`; commands without `--version`
+   (`profile …`) name the override as the door. The record moves with a
+   flash-and-apply on hardware, never by editing the label.
+6. **In tests, a fixture that merely stands for "a version" names
+   `MIN_SUPPORTED_RELEASE`.** The override is per test
+   (`@pytest.mark.usefixtures("allow_unsupported_openwrt")` on the function
+   or its class), never a module-wide mark, and only in a test that is
+   about the old line itself (what a 24.10 flow rendered, what a resolver
+   does with a track no record names); a test about the floor passes
+   `environ={}` instead. A fixture that stands for a default (the QEMU
+   oracle, a model the wizard bakes) is moved to the minimum.
+7. **The defaults sit at or above it**: `DEFAULT_RELEASE`, the QEMU oracle
    (`tests/integration/_pins.py`), the SDK image (`scripts/openwrt-toolchain.json`,
    one era — the 24.10 one is gone), the mipsel toolchain tarball
    (`scripts/cross-mipsel.sh`), the example profiles' `min_openwrt`.
-7. **Hardware** follows the boot-media envelope (AGENTS.md above): a unit
+8. **Hardware** follows the boot-media envelope (AGENTS.md above): a unit
    below the minimum is upgraded with backups, counted doors and the TFTP
    lifeline armed, or recorded as below-minimum in the bench registry until
    it is.
@@ -381,8 +404,10 @@ ssh root@<router-ip> "cat /etc/openwrt_release; command -v apk >/dev/null && ech
   files do not install.
 - **OpenWrt 24.10 — unsupported, below the minimum — uses `opkg` and
   `.ipk` files.** That procedure is kept for *reading* a unit that still
-  runs it; conwrt refuses to deploy onto one
-  (`docs/DEPRECATION-24.10.md`), so check before choosing a procedure.
+  runs it; conwrt refuses to deploy onto one (`docs/DEPRECATION-24.10.md`):
+  `flow run` reads the unit's release over SSH before anything runs, and
+  `apply`/`profile run` judge the fingerprinted release. Check before
+  choosing a procedure.
 
 The layout below the version is the same on both lines:
 `releases/<version>/packages/<arch>/<feed>/` for ordinary packages, and

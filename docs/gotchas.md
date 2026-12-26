@@ -795,8 +795,28 @@ OpenWrt 24.10.2 is below the minimum supported release 25.12.7 (owner ruling 202
   is the qualification and moves only after a 25.12.7 flash and apply on
   hardware. `openwrt.below_minimum` in the model says so, and `make check-pins`
   lists them.
-- **In tests**, a fixture that pins an old release only for the test's sake
-  takes `allow_unsupported_openwrt` (`tests/conftest.py`); one that stands for
-  a default is moved to the minimum. A test about the floor itself never takes
-  the fixture.
+- **In tests**, a fixture that merely stands for "a version" names
+  `MIN_SUPPORTED_RELEASE`; the override is per test
+  (`@pytest.mark.usefixtures("allow_unsupported_openwrt")`), never a
+  module-wide mark, and only in a test about the old line itself. A test
+  about the floor passes `environ={}` instead.
+- **A species is refused on its own line, by name.** `conwrt flow` (without
+  `--version`), `lan-migrate`, `request-image` and `conwrt plan` judge the
+  model's `openwrt.version`; while it still says `24`, the refusal is
+  `<species> is qualified on OpenWrt 24, below the minimum … A 25.12.7 image
+  is published for its profile … Requalification pending: see
+  docs/UPGRADE-TO-25.12.md. To go on now: --version 25.12.7 targets the
+  species unqualified …, or set CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 …`. **A
+  unit of that species that already runs 25.12.7 is served through those
+  doors until the record moves** — `--version 25.12.7` on `flow`,
+  `lan-migrate`, `plan` and `flash --request-image`; the override on the
+  commands without the flag (`profile …`, and its refusal says so).
+- **`conwrt flow run` reads the unit before it runs anything.** The unit's
+  `DISTRIB_RELEASE` is read over SSH (your own ssh configuration) and
+  judged: below the minimum → refused, nothing run; no OpenWrt release
+  reported (stock or other firmware) → proceeds, there is no version to
+  judge; the read fails → nothing runs, whatever the override says (the
+  override lifts the floor for a release that was *read*, not the reading):
+  the message says why, and `flow script` prints what `run` would have
+  executed.
 

@@ -434,9 +434,16 @@ build time, by the Rust and the Python side with one message: the version
 found, the minimum, and the way out, `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`,
 which proceeds with a warning. A version that names no stable release
 (`snapshot`, an `-rc`, a git-describe string) is refused the same way: a
-security floor cannot be verified against it. Species still qualified below
-the minimum are recorded in their model (`openwrt.below_minimum`) and are
-the migration queue: [`docs/DEPRECATION-24.10.md`](docs/DEPRECATION-24.10.md).
+security floor cannot be verified against it. `flow run` reads the unit's
+own release over SSH before anything runs. A species still qualified below
+the minimum (`openwrt.version` 24.x, recorded in its model as
+`openwrt.below_minimum`) is refused **by name** on the paths that judge the
+label, with the doors in the message: `--version 25.12.7` where the command
+has it (`flow`, `lan-migrate`, `plan`, `flash --request-image`), the
+override, and "requalification pending" — a unit already on 25.12.7 of such
+a species is served through those doors until the record moves. The queue:
+[`docs/UPGRADE-TO-25.12.md`](docs/UPGRADE-TO-25.12.md); the record of the
+line: [`docs/DEPRECATION-24.10.md`](docs/DEPRECATION-24.10.md).
 
 The **image flavour** comes from `openwrt.image_suffix` in the model (e.g.
 `squashfs-factory.bin` for OEM web recovery, `initramfs-kernel.bin`,
@@ -582,7 +589,7 @@ Each model JSON contains vendor info, OpenWrt target/device/arch, hardware specs
 
 conwrt doesn't just install OpenWrt — it installs OpenWrt **pre-configured for a specific use case**. Instead of flashing a stock image and then reading wiki docs to manually configure your router, you declare what you want in `config.toml` and the firmware arrives ready to go.
 
-**Status:** test status is declared per preset (`test_status` in `scripts/use_cases/*.py`) and summarized in the generated block below; per-device evidence is in the [support matrix](docs/index.html), with live runs at [tests.tollgate.me](https://tests.tollgate.me/) (conwrt tab). Use cases requiring WiFi (guest-wifi, travelmate, ap-nostr-id) need physical hardware. MPTCP bonding requires OpenWrt 25.12+ or SNAPSHOT.
+**Status:** test status is declared per preset (`test_status` in `scripts/use_cases/*.py`) and summarized in the generated block below; per-device evidence is in the [support matrix](docs/index.html), with live runs at [tests.tollgate.me](https://tests.tollgate.me/) (conwrt tab). Use cases requiring WiFi (guest-wifi, travelmate, ap-nostr-id) need physical hardware. MPTCP bonding requires OpenWrt 25.12+ — and 25.12.7, the minimum, is what conwrt plans for; a SNAPSHOT names no stable release and is refused by the floor (`CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` for a deliberate run).
 
 <!-- BEGIN generated:test-status -->
 **Test status (generated — do not edit; sources: `tests/integration/_pins.py`, `docs/roadmap/parity-matrix.md`, `DEFAULT_RELEASE` (Python and Rust), `MIN_SUPPORTED_RELEASE`, the use-case registry; refresh: `make gen-status`):**
