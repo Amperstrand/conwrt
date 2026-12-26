@@ -16,7 +16,7 @@
     "htop": "3.3.0-r1",
     "wireguard-tools": "1.0.20210914-r1"
   },
-  "defaults": null,
+  "defaults_sha256": "",
   "ssh_key_source": "~/.ssh/id_ed25519.pub",
   "images": [
     {

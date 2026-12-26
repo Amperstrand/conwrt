@@ -96,9 +96,21 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn run_image(server: &MockServer, images_root: &std::path::Path) -> std::process::Output {
-    conwrt()
+    image_command(server, images_root)
+        .output()
+        .expect("run conwrt image")
+}
+
+/// `conwrt image` against *server*, from an environment that says nothing
+/// about self-hosted builders or about the override — whatever the host
+/// running the tests has in its own.
+fn image_command(server: &MockServer, images_root: &std::path::Path) -> Command {
+    let mut command = conwrt();
+    command
         .env("CONWRT_ASU_BASE", server.base_url())
         .env("CONWRT_ASU_POLL_MS", "10")
+        .env_remove("CONWRT_SELF_HOSTED_ASU")
+        .env_remove("CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU")
         .args([
             "image",
             "--model-id",
@@ -109,9 +121,264 @@ fn run_image(server: &MockServer, images_root: &std::path::Path) -> std::process
             images_root.to_str().unwrap(),
             "--dir",
             repo("../../models").to_str().unwrap(),
-        ])
+        ]);
+    command
+}
+
+/// The one cache directory of a profile: `images/<ASU profile>/<cache key>/`.
+fn only_cache_dir(images_root: &std::path::Path) -> PathBuf {
+    let profile_dir = images_root.join(model_coords().profile);
+    std::fs::read_dir(&profile_dir)
+        .expect("profile dir")
+        .next()
+        .expect("one cache dir")
+        .expect("entry")
+        .path()
+}
+
+fn stderr_of(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+// --- the fleet-secret gate ---------------------------------------------------
+//
+// A defaults file generated with a fleet-wide secret in it carries the
+// profile pipeline's marker line (scripts/profile/plan.py). The real CLI
+// must refuse it for a builder that was not declared self-hosted, before
+// anything is sent; the mock counts.
+
+/// The first line the profile pipeline writes into a generated defaults
+/// script that carries fleet-wide secret material.
+const MARKED_DEFAULTS: &str =
+    "# conwrt-fleet-secret: yes\nuci set system.@system[0].hostname='probe'\n";
+const PLAIN_DEFAULTS: &str = "uci set system.@system[0].hostname='probe'\n";
+// A v1 fleet derivation line with the salt in place, and no marker.
+const SHAPED_DEFAULTS: &str =
+    "_pw=$(printf '%s' \"conwrt-fleet-v1:root:salthatismorethan8:$_m\" | sha256sum)\n";
+
+fn defaults_file(dir: &std::path::Path, text: &str) -> PathBuf {
+    let path = dir.join("defaults.sh");
+    std::fs::write(&path, text).expect("write defaults");
+    path
+}
+
+/// Every request the mock ASU received, whatever it was.
+fn any_request_mock(server: &MockServer) -> httpmock::Mock<'_> {
+    server.mock(|when, then| {
+        when.any_request();
+        then.status(500);
+    })
+}
+
+#[test]
+fn a_marked_defaults_file_is_refused_and_nothing_is_sent() {
+    let server = MockServer::start();
+    let submit = mount_asu(&server);
+    let anything = any_request_mock(&server);
+    let root = tempfile::tempdir().expect("tempdir");
+    let marked = defaults_file(root.path(), MARKED_DEFAULTS);
+
+    let out = image_command(&server, root.path())
+        .arg("--defaults")
+        .arg(marked)
         .output()
-        .expect("run conwrt image")
+        .expect("run conwrt image");
+
+    let stderr = stderr_of(&out);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("ERROR: REFUSED: this image request carries fleet-wide secret material"),
+        "{stderr}"
+    );
+    assert!(
+        stderr
+            .contains("step(s) carrying it: the defaults file carries fleet-wide secret material"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("CONWRT_SELF_HOSTED_ASU=")
+            && stderr.contains("CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU=1"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("REFUSED").count(),
+        1,
+        "one message: {stderr}"
+    );
+    assert!(
+        !stderr.contains("hostname='probe'"),
+        "no script text: {stderr}"
+    );
+    assert_eq!(
+        submit.hits(),
+        0,
+        "a refused request must not reach the builder"
+    );
+    assert_eq!(anything.hits(), 0, "nothing at all is sent");
+    assert!(
+        !root.path().join(model_coords().profile).exists(),
+        "nothing is cached for a refused request"
+    );
+}
+
+#[test]
+fn a_v1_derivation_line_is_refused_with_no_marker_at_all() {
+    let server = MockServer::start();
+    let submit = mount_asu(&server);
+    let root = tempfile::tempdir().expect("tempdir");
+    let shaped = defaults_file(root.path(), SHAPED_DEFAULTS);
+
+    let out = image_command(&server, root.path())
+        .arg("--defaults")
+        .arg(shaped)
+        .output()
+        .expect("run conwrt image");
+
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr_of(&out));
+    assert!(
+        stderr_of(&out).contains("ERROR: REFUSED"),
+        "{}",
+        stderr_of(&out)
+    );
+    assert_eq!(submit.hits(), 0);
+    assert!(
+        !stderr_of(&out).contains("salthatismorethan8"),
+        "no salt on stderr"
+    );
+}
+
+#[test]
+fn a_marked_defaults_file_goes_to_a_builder_listed_as_self_hosted() {
+    let server = MockServer::start();
+    let submit = mount_asu(&server);
+    let root = tempfile::tempdir().expect("tempdir");
+    let marked = defaults_file(root.path(), MARKED_DEFAULTS);
+
+    let out = image_command(&server, root.path())
+        .env("CONWRT_SELF_HOSTED_ASU", server.base_url())
+        .arg("--defaults")
+        .arg(marked)
+        .output()
+        .expect("run conwrt image");
+
+    let stderr = stderr_of(&out);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert_eq!(
+        submit.hits(),
+        1,
+        "the builder the operator declared their own is asked"
+    );
+    assert!(
+        !stderr.contains("REFUSED") && !stderr.contains("WARNING"),
+        "{stderr}"
+    );
+
+    // The cache holds the digest of that script — never the script.
+    let metadata = std::fs::read_to_string(only_cache_dir(root.path()).join("build.metadata.json"))
+        .expect("metadata");
+    assert!(
+        metadata.contains(&format!(
+            "\"defaults_sha256\": \"{}\"",
+            sha256_hex(MARKED_DEFAULTS.as_bytes())
+        )),
+        "{metadata}"
+    );
+    assert!(
+        !metadata.contains("conwrt-fleet-secret") && !metadata.contains("hostname='probe'"),
+        "{metadata}"
+    );
+}
+
+#[test]
+fn the_override_sends_a_marked_defaults_file_and_warns_once() {
+    let server = MockServer::start();
+    let submit = mount_asu(&server);
+    let root = tempfile::tempdir().expect("tempdir");
+    let marked = defaults_file(root.path(), MARKED_DEFAULTS);
+
+    let out = image_command(&server, root.path())
+        .env("CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU", "1")
+        .arg("--defaults")
+        .arg(marked)
+        .output()
+        .expect("run conwrt image");
+
+    let stderr = stderr_of(&out);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert_eq!(submit.hits(), 1);
+    assert!(
+        stderr.contains(&format!(
+            "WARNING: fleet-wide secret material is going to a PUBLIC image builder ({}).",
+            server.base_url()
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr
+            .contains("step(s) carrying it: the defaults file carries fleet-wide secret material"),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.matches("WARNING").count(),
+        1,
+        "loud, and said once: {stderr}"
+    );
+    assert!(!stderr.contains("REFUSED"), "{stderr}");
+}
+
+#[test]
+fn nothing_but_1_is_the_override() {
+    for value in ["true", "yes", "on", "0", "11", ""] {
+        let server = MockServer::start();
+        let submit = mount_asu(&server);
+        let root = tempfile::tempdir().expect("tempdir");
+        let marked = defaults_file(root.path(), MARKED_DEFAULTS);
+
+        let out = image_command(&server, root.path())
+            .env("CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU", value)
+            .arg("--defaults")
+            .arg(marked)
+            .output()
+            .expect("run conwrt image");
+
+        assert_eq!(out.status.code(), Some(1), "{value:?}: {}", stderr_of(&out));
+        assert_eq!(submit.hits(), 0, "{value:?}");
+    }
+}
+
+#[test]
+fn an_unmarked_defaults_file_goes_as_before() {
+    let server = MockServer::start();
+    let submit = mount_asu(&server);
+    let root = tempfile::tempdir().expect("tempdir");
+    let plain = defaults_file(root.path(), PLAIN_DEFAULTS);
+
+    let out = image_command(&server, root.path())
+        .arg("--defaults")
+        .arg(plain)
+        .output()
+        .expect("run conwrt image");
+
+    let stderr = stderr_of(&out);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert_eq!(submit.hits(), 1);
+    assert!(
+        !stderr.contains("REFUSED") && !stderr.contains("WARNING"),
+        "{stderr}"
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("defaults: first-boot script attached"));
+
+    // and what it cached is the digest of that file's text, not the text
+    let metadata = std::fs::read_to_string(only_cache_dir(root.path()).join("build.metadata.json"))
+        .expect("metadata");
+    assert!(
+        metadata.contains(&format!(
+            "\"defaults_sha256\": \"{}\"",
+            sha256_hex(PLAIN_DEFAULTS.as_bytes())
+        )),
+        "{metadata}"
+    );
+    assert!(!metadata.contains("hostname='probe'"), "{metadata}");
 }
 
 #[test]

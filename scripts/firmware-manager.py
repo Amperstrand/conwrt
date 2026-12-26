@@ -7,6 +7,8 @@ Subcommands:
     list      Show all cached firmware images.
     show      Display full metadata for a specific firmware.
     find      Print the path to the latest cached firmware (for scripting).
+    scrub     Replace the first-boot script an old cache entry still holds in
+              clear with its sha256 digest (lists them first; --apply acts).
 """
 
 import argparse
@@ -15,6 +17,7 @@ import json
 import logging
 import os
 import re
+import stat
 import sys
 import time
 import urllib.error
@@ -22,14 +25,14 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 
 from model_loader import load_model
 from model_loader import resolve_model_any as _resolve_registry_model
 from config import load_config as _load_config
 from flash.context import sha256_file
 from profile.builder import build_plan
-from profile.plan import FLEET_SALT_IN_SCRIPT, fleet_secret_steps
+from profile.plan import fleet_secret_steps, undeclared_fleet_secret
 from profile.render import names_a_secret, print_plan, without_secrets
 from profile.target import bundle_releases, newest_release, track_parts
 
@@ -62,7 +65,16 @@ LATEST_VERSIONS_URL = f"{ASU_BASE}/json/v1/latest.json"
 #
 # "Your own ASU" is a statement, not a guess: the operator lists its origin
 # in CONWRT_SELF_HOSTED_ASU. The public instances are never anyone's own,
-# listed or not.
+# listed or not; and an origin is compared only when its host is one a
+# socket dials as written (`_host_fault`) — a look-alike spelling of a
+# public instance is no origin at all.
+#
+# The Rust gate (`conwrt image --defaults <file>`: crates/conwrt-image,
+# `fleet_gate`) is this one's twin for the one ASU path that passes no plan.
+# It reads the marker line the plan layer writes first into a generated
+# script (`profile.plan.FLEET_SECRET_MARKER`), holds the same host rule, and
+# `crates/conwrt-image/tests/fixtures/fleet_gate.json` holds both gates to
+# the same cases.
 
 ENV_SELF_HOSTED_ASU = "CONWRT_SELF_HOSTED_ASU"
 ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU = "CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU"
@@ -143,6 +155,30 @@ def _metadata_path(profile: str, request_hash: str) -> Path:
     return IMAGES_DIR / profile / request_hash / "build.metadata.json"
 
 
+# Cache entries already announced as holding their script in clear (once
+# per file and process: `find` and the flash read the same entry repeatedly).
+_warned_plaintext_defaults: set[Path] = set()
+
+
+def _plaintext_defaults_warning(path: Path) -> str:
+    """What is said of a cache entry that still holds its first-boot script
+    in clear — one written before 2026-12-26, when #1453 merged. No part of
+    the script is in it."""
+    shown = path
+    if path.is_relative_to(IMAGES_DIR):
+        shown = Path("images") / path.relative_to(IMAGES_DIR)
+    return "\n".join(
+        [
+            f"a cached build still holds its first-boot script in clear: {shown}",
+            "  It was written before 2026-12-26; since then a build's metadata keeps the sha256 of that script only.",
+            "  The script carries every secret baked into the image — the root password, a PSK,",
+            "  and the fleet salt when the fleet_identity preset was enabled.",
+            "  `firmware-manager.py scrub` lists such entries; `firmware-manager.py scrub --apply` replaces each script with its digest.",
+            "  A fleet salt that was ever requested from a public image builder, or sits in such an entry, is exposed: rotate it.",
+        ]
+    )
+
+
 def _read_metadata(profile: str, request_hash: str) -> Optional[dict[str, Any]]:
     path = _metadata_path(profile, request_hash)
     if not path.exists():
@@ -151,9 +187,113 @@ def _read_metadata(profile: str, request_hash: str) -> Optional[dict[str, Any]]:
             return None
         path = legacy_path
     try:
-        return json.loads(path.read_text())
+        meta = json.loads(path.read_text())
     except (json.JSONDecodeError, OSError):
         return None
+    if not isinstance(meta, dict):
+        return None
+    if meta.get("defaults") and path not in _warned_plaintext_defaults:
+        # Said on stderr whatever the logging configuration is: the `conwrt`
+        # CLI configures none. The file itself is not rewritten by a read.
+        _warned_plaintext_defaults.add(path)
+        loud("WARNING", _plaintext_defaults_warning(path))
+    return meta
+
+
+def _scrubbed_entry(meta: Mapping[str, Any]) -> dict[str, Any]:
+    """A cache entry with the first-boot script it still holds replaced by
+    its sha256 — what an entry written since 2026-12-26 holds instead. The
+    other keys are kept, in the entry's own order, the digest standing where
+    the script was. A digest the entry already carries is kept as it is; an
+    empty one is no digest (the Rust ``digested()`` fills it too)."""
+    script = meta.get("defaults")
+    if not script:
+        return dict(meta)
+    digest = str(meta.get("defaults_sha256") or "") or defaults_sha256(str(script))
+    scrubbed: dict[str, Any] = {}
+    for key, value in meta.items():
+        if key == "defaults":
+            scrubbed.setdefault("defaults_sha256", digest)
+        elif key == "defaults_sha256":
+            scrubbed["defaults_sha256"] = digest
+        else:
+            scrubbed[key] = value
+    return scrubbed
+
+
+def _scrub_target(path: Path) -> tuple[Optional[Path], str, str]:
+    """The file ``scrub --apply`` rewrites for the cache entry read at
+    *path*, how to announce it, and — when it is ``None`` — why nothing can
+    be done.
+
+    A cache entry's metadata is read by its name, and that name may be a
+    symbolic link: the script is in the file it points at, so THAT file is
+    what gets scrubbed, and the link leads to the scrubbed file. Replacing
+    the link by a new file (what a plain rename does) would leave the whole
+    script in the target, where no later scrub looks."""
+    if not path.is_symlink():
+        return path, "", ""
+    link = f" -> {os.readlink(path)}"
+    target = path.resolve()
+    if not target.is_file():
+        return None, link, "the symbolic link leads to something that is not a file"
+    return target, link, ""
+
+
+def _rewrite_file(path: Path, text: str) -> str:
+    """Write *text* over the file at *path* so that no name of it keeps the
+    old content; says how ("", or ``" in place (N names)"``).
+
+    A file with one name is replaced through a temporary file beside it: a
+    reader sees the old file or the new one, never a half-written one. A
+    file with several names — a hard link — cannot be replaced that way
+    without leaving the old content under its other names, so its one inode
+    is rewritten in place. The file's mode is kept either way."""
+    info = path.stat()
+    if info.st_nlink > 1:
+        fd = os.open(path, os.O_WRONLY | os.O_TRUNC)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        return f" in place ({info.st_nlink} names)"
+    mode = stat.S_IMODE(info.st_mode)
+    tmp = path.with_name(path.name + ".scrub-tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return ""
+
+
+def _cache_metadata_files(profile_filter: Optional[str]) -> list[tuple[Path, str]]:
+    """Every cache entry's metadata file with its profile: ``build.metadata.json``,
+    or the legacy ``<cache key>.metadata.json`` where only that exists."""
+    if not IMAGES_DIR.exists():
+        return []
+    found: list[tuple[Path, str]] = []
+    for profile_dir in sorted(IMAGES_DIR.iterdir()):
+        if not profile_dir.is_dir():
+            continue
+        if profile_filter and profile_dir.name != profile_filter:
+            continue
+        for hash_dir in sorted(profile_dir.iterdir()):
+            if not hash_dir.is_dir():
+                continue
+            canonical = hash_dir / "build.metadata.json"
+            legacy = hash_dir / f"{hash_dir.name}.metadata.json"
+            if canonical.is_file():
+                found.append((canonical, profile_dir.name))
+            elif legacy.is_file():
+                found.append((legacy, profile_dir.name))
+    return found
 
 
 def _find_cached_firmware(profile: str, request_hash: str) -> Optional[Path]:
@@ -205,12 +345,27 @@ def defaults_sha256(defaults_script: Optional[str]) -> str:
 _DEFAULT_PORT = {"http": 80, "https": 443}
 
 
+# What stands at the ends of a URL is no part of it: urlsplit drops leading
+# C0 controls itself, the URL parser reqwest uses does the same, and a shell
+# hands a trailing newline or an environment's stray control character
+# along. Both gates trim whitespace and C0 controls at both ends alike — the
+# Rust gate used to trim Unicode whitespace only, so `https://HOST\x1c` was
+# self-hosted here and no origin there (#1454 review). What remains of the
+# host is then held to `_host_fault`.
+_EDGE_CHARS_RE = re.compile(r"^[\s\x00-\x1f]+|[\s\x00-\x1f]+$")
+
+
+def _trim_ends(url: str) -> str:
+    """*url* without its leading and trailing whitespace and C0 controls."""
+    return _EDGE_CHARS_RE.sub("", str(url))
+
+
 def _split_url(url: str) -> Optional[tuple[urllib.parse.SplitResult, Optional[int]]]:
     """*url* as (parts, port) when it is a plain http(s) URL with a host — no
     userinfo, a port that parses (None when none is written). None otherwise:
     no scheme, a bare host name, a bad port."""
     try:
-        parts = urllib.parse.urlsplit(str(url).strip())
+        parts = urllib.parse.urlsplit(_trim_ends(url))
         if parts.scheme.lower() not in _DEFAULT_PORT or not parts.hostname:
             return None
         if parts.username is not None or parts.password is not None:
@@ -226,17 +381,108 @@ def _origin_of_url(url: str) -> Optional[tuple[str, str, int]]:
     port made explicit. ``https://HOST`` and ``https://host:443`` are one
     origin; ``http://HOST`` is another; so are ``HOST`` and ``HOST.`` (the
     DNS root's dot names the same host). None when *url* is no plain http(s)
-    URL."""
+    URL — or when its host is not one a socket dials as written
+    (:func:`_host_fault`)."""
     split = _split_url(url)
     if split is None:
         return None
     parts, port = split
-    host = parts.hostname.lower()
-    host = host[:-1] if host.endswith(".") else host
-    if not host:
+    host = _host_of(parts)
+    if not host or _host_fault(host, bracketed="[" in parts.netloc) is not None:
         return None
     scheme = parts.scheme.lower()
     return scheme, host, port if port is not None else _DEFAULT_PORT[scheme]
+
+
+# A host as the socket layer dials it. A name: ASCII letters, digits, '.',
+# '_' and '-' (an internationalised name is written in punycode). An IPv6
+# literal, in brackets: hex digits, ':' and '.'. Nothing else is compared —
+# see `_host_fault` for why.
+_NAME_HOST_RE = re.compile(r"[a-z0-9._-]+")
+_IPV6_LITERAL_RE = re.compile(r"[0-9a-f:.]+")
+
+# Said once, after the reason a host is no host of a valid origin.
+_HOST_RULE = (
+    "A host is a name in plain ASCII — letters, digits, dots, underscores and hyphens, "
+    "an internationalised name in punycode (xn--…) — or an IPv6 literal in brackets; "
+    "a look-alike of a public instance is never self-hosted."
+)
+
+
+def _host_of(parts: urllib.parse.SplitResult) -> str:
+    """The host of parsed *parts* as an origin compares it: lower-cased, the
+    DNS root's dot dropped."""
+    host = (parts.hostname or "").lower()
+    return host[:-1] if host.endswith(".") else host
+
+
+def _host_fault(host: str, *, bracketed: bool) -> Optional[str]:
+    """Why *host* is no host of a valid origin, ``None`` when it is one — or
+    when there is none at all, which is "no plain URL", not a look-alike.
+
+    The host used to be compared as ``urlsplit`` returns it, and that let a
+    look-alike of a public instance count as self-hosted when an operator
+    listed exactly that string (#1453 review): the socket layer IDNA-encodes
+    ``sysupgrade.openwrt\\u00ad.org`` — a soft hyphen — into the public host,
+    so the request really went there; ``\\u3002`` and a full-width letter
+    read as the public host to a person; ``%2e`` is a dot to a decoder. A
+    backslash is a slash to a URL parser, and a space or a control character
+    is nothing a host name has. So only a host that means one thing to
+    every reader is an origin anyone can list. The Rust gate
+    (``conwrt_image::fleet_gate``) holds the same rule;
+    ``crates/conwrt-image/tests/fixtures/fleet_gate.json`` holds both to it.
+    """
+    if not host:
+        return None
+    if not host.isascii():
+        return "not plain ASCII"
+    if "%" in host:
+        return "percent-encoded"
+    if not (_IPV6_LITERAL_RE if bracketed else _NAME_HOST_RE).fullmatch(host):
+        return "built of characters no host name has"
+    return None
+
+
+def _host_fault_of(url: str) -> Optional[tuple[str, str]]:
+    """The host of *url* and the reason it is no host of a valid origin;
+    ``None`` when it is one, or when *url* is no plain http(s) URL at all
+    (userinfo included: such a URL is not looked at, and never repeated)."""
+    split = _split_url(url)
+    if split is None:
+        return None
+    parts, _port = split
+    fault = _host_fault(_host_of(parts), bracketed="[" in parts.netloc)
+    return None if fault is None else (fault, _host_of(parts))
+
+
+def _shown_host(host: str) -> str:
+    """A host for a message: every character that is not plain printable
+    ASCII written as an escape, so a look-alike shows what it is made of."""
+    return host.encode("unicode_escape").decode("ascii")
+
+
+def _host_notes(base: str, env: Optional[Mapping[str, str]]) -> list[str]:
+    """Lines for the gate's messages when the host of the base or of a listed
+    entry is no host of a valid origin: what was written, and that it counts
+    for nothing."""
+    notes: list[str] = []
+    problem = _host_fault_of(base)
+    if problem is not None:
+        fault, host = problem
+        notes.append(
+            f"CONWRT_ASU_BASE's host is not a valid origin: it is {fault} "
+            f"({_shown_host(host)}). {_HOST_RULE}"
+        )
+    for entry in _listed_entries(env):
+        # the base's own host, listed as itself, is already said
+        said = _host_fault_of(entry)
+        if said is not None and said != problem:
+            fault, host = said
+            notes.append(
+                f"{ENV_SELF_HOSTED_ASU} lists a host that is not a valid origin: it is {fault} "
+                f"({_shown_host(host)}). The entry lists nothing."
+            )
+    return notes
 
 
 def _origin_text(origin: tuple[str, str, int]) -> str:
@@ -272,6 +518,14 @@ def _is_public(origin: Optional[tuple[str, str, int]]) -> bool:
     return origin is None or origin in _PUBLIC_ORIGINS or origin[1] in _PUBLIC_HOSTS
 
 
+def _listed_entries(env: Optional[Mapping[str, str]]) -> list[str]:
+    """The entries of ``CONWRT_SELF_HOSTED_ASU`` in *env* (the process
+    environment by default): comma-, whitespace- or C0-control-separated —
+    the same three the Rust gate separates on."""
+    environ = os.environ if env is None else env
+    return [entry for entry in re.split(r"[,\s\x00-\x1f]+", str(environ.get(ENV_SELF_HOSTED_ASU, ""))) if entry]
+
+
 def asu_is_self_hosted(base: str, env: Optional[Mapping[str, str]] = None) -> bool:
     """Whether *base* (``ASU_BASE``) names an ASU the operator declared their
     own: its origin is listed in ``CONWRT_SELF_HOSTED_ASU`` in *env* (the
@@ -281,15 +535,13 @@ def asu_is_self_hosted(base: str, env: Optional[Mapping[str, str]] = None) -> bo
     The match is on the exact origin, scheme, host and port; the base itself
     may carry a path. The public instances are never self-hosted, listed or
     not — on any scheme or port (:func:`_is_public`). A base or an entry that
-    is not a plain http(s) origin counts for nothing: nothing is guessed from
-    a host name alone.
+    is not a valid origin counts for nothing: nothing is guessed from a
+    host name alone.
     """
     origin = _origin_of_url(base)
     if _is_public(origin):
         return False
-    environ = os.environ if env is None else env
-    listed = re.split(r"[,\s]+", str(environ.get(ENV_SELF_HOSTED_ASU, "")).strip())
-    return any(_listed_origin(entry) == origin for entry in listed if entry)
+    return any(_listed_origin(entry) == origin for entry in _listed_entries(env))
 
 
 def _shown_base(base: str) -> str:
@@ -301,9 +553,12 @@ def _shown_base(base: str) -> str:
     return _origin_text(origin) + split[0].path
 
 
-def fleet_secret_refusal(labels: str, base: str) -> str:
+def fleet_secret_refusal(
+    labels: str, base: str, notes: Sequence[str] = ()
+) -> str:
     """The refusal as the operator reads it: what carries the secret, why it
-    stops here, and the ways out. No value of any secret is in it."""
+    stops here, and the ways out. No value of any secret is in it. *notes*
+    (:func:`_host_notes`) are said after the ways out."""
     origin = _origin_of_url(base)
     if origin is None or _is_public(origin):
         own = "https://<your-asu-host>"
@@ -332,11 +587,14 @@ def fleet_secret_refusal(labels: str, base: str) -> str:
             "        that one unit.",
             f"  To accept the exposure knowingly: {ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU}=1 "
             "(the request is sent, with a warning).",
+            *(f"  {note}" for note in notes),
         ]
     )
 
 
-def fleet_secret_warning(labels: str, base: str) -> str:
+def fleet_secret_warning(
+    labels: str, base: str, notes: Sequence[str] = ()
+) -> str:
     """The warning under ``CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU=1``."""
     return "\n".join(
         [
@@ -344,6 +602,7 @@ def fleet_secret_warning(labels: str, base: str) -> str:
             f"  step(s) carrying it: {labels}",
             f"  {ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU} is set, so it is sent on your word: "
             "one leak yields every unit's credentials.",
+            *(f"  {note}" for note in notes),
         ]
     )
 
@@ -359,29 +618,29 @@ def check_fleet_secrets(
 
     Asked of a request whose ``defaults`` would carry fleet-wide secret
     material: a step of *plan* that ``profile.plan.fleet_secret_steps`` names,
-    or a v1 fleet derivation line in the finished *defaults_script* (the text
-    is checked too, so nothing reaches the builder on the strength of a plan
-    that did not declare it). Nothing of the kind, or a builder that is
-    self-hosted (:func:`asu_is_self_hosted`): not asked. Otherwise refused —
-    unless ``CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU`` is exactly ``1`` in
-    *env*, which sends it with a warning.
+    or — in the finished *defaults_script* itself — the marker line the plan
+    layer writes first or a v1 fleet derivation line (the text is checked
+    too, so nothing reaches the builder on the strength of a plan that did
+    not declare it). Nothing of the kind, or a builder that is self-hosted
+    (:func:`asu_is_self_hosted`): not asked. Otherwise refused — unless
+    ``CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU`` is exactly ``1`` in *env*,
+    which sends it with a warning.
 
     A plan without ``steps`` is not a plan this can vouch for: the attribute
     error propagates and nothing is sent.
     """
     steps = fleet_secret_steps(plan)
-    by_shape = FLEET_SALT_IN_SCRIPT.search(defaults_script or "") is not None
-    if not steps and not by_shape:
+    undeclared = undeclared_fleet_secret(defaults_script or "")
+    if not steps and not undeclared:
         return "", ""
     if asu_is_self_hosted(base, env):
         return "", ""
-    labels = ", ".join(dict.fromkeys(step.label for step in steps)) or (
-        "the defaults script (a v1 fleet derivation line no step of the plan declared)"
-    )
+    labels = ", ".join(dict.fromkeys(step.label for step in steps)) or undeclared
     environ = os.environ if env is None else env
+    notes = _host_notes(base, env)
     if str(environ.get(ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU, "")).strip() == "1":
-        return "", fleet_secret_warning(labels, base)
-    return fleet_secret_refusal(labels, base), ""
+        return "", fleet_secret_warning(labels, base, notes)
+    return fleet_secret_refusal(labels, base, notes), ""
 
 
 def loud_line(level: str, text: str) -> str:
@@ -574,6 +833,15 @@ def cmd_request(args: argparse.Namespace) -> int:
         if asu_profile != profile:
             logger.info("ASU profile '%s' (registry; arg was '%s')", asu_profile, profile)
 
+    # Rendered as for a live request, before the gate — in a dry run too,
+    # because the dry run is the operator's look at this plan. Some presets
+    # contact their OWN provider's API while rendering: the NordVPN presets
+    # with an access token exchange it there, tollgate reads an exchange
+    # rate. That is the operator's own credentials going to their own
+    # provider, not to the builder. (Until #1454's revert of the same day,
+    # a dry run rendered inside the offline guard and could not show such a
+    # plan at all.) What never leaves for a public builder is the gate's
+    # business, and it is asked below — before any request to the builder.
     plan = build_plan(
         cfg,
         mode="asu_build",
@@ -1007,25 +1275,8 @@ def cmd_show(args: argparse.Namespace) -> int:
         )
         return 1
 
-    print(json.dumps(_shown_metadata(meta), indent=2))
+    print(json.dumps(_scrubbed_entry(meta), indent=2))
     return 0
-
-
-def _shown_metadata(meta: dict[str, Any]) -> dict[str, Any]:
-    """A cache entry the way it may be shown. An entry written before
-    2026-12-25 carries the first-boot script under ``defaults``; it is shown
-    as its digest, the way entries written since are stored. The file itself
-    is not rewritten."""
-    script = meta.get("defaults")
-    if not script:
-        return meta
-    shown: dict[str, Any] = {}
-    for key, value in meta.items():
-        if key == "defaults":
-            shown.setdefault("defaults_sha256", defaults_sha256(str(script)))
-        else:
-            shown[key] = value
-    return shown
 
 
 # ---------------------------------------------------------------------------
@@ -1093,6 +1344,116 @@ def cmd_find(args: argparse.Namespace) -> int:
 
     logger.error("metadata found but image files missing for profile='%s'", profile)
     return 1
+
+
+# ---------------------------------------------------------------------------
+# scrub subcommand
+# ---------------------------------------------------------------------------
+
+
+def cmd_scrub(args: argparse.Namespace) -> int:
+    """Replace the first-boot script an old cache entry still holds in clear
+    with its sha256 digest.
+
+    Without ``--apply`` this only lists them. Local files only: nothing is
+    sent anywhere, and nothing else in an entry is touched. A symbolic link
+    is followed: the file it leads to is scrubbed. A file with several names
+    is scrubbed under every name. An entry that carries a
+    ``defaults_sha256`` which is not its script's is left as it is and
+    reported — two facts disagree there, and this picks neither.
+
+    One entry that cannot be scrubbed — unreadable, a stale temporary file
+    in its way — does not end the sweep: the rest are scrubbed, each failure
+    is said, the end says how many of how many, and the exit is 1 if any was
+    left.
+    """
+    profile_filter: Optional[str] = getattr(args, "profile", None)
+    act: bool = bool(getattr(args, "apply", False))
+    held = scrubbed = left = 0
+    for path, _profile in _cache_metadata_files(profile_filter):
+        shown = Path("images") / path.relative_to(IMAGES_DIR)
+        try:
+            meta = json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError) as exc:
+            if act:
+                print(f"{shown}  NOT scrubbed: cannot be read ({exc})")
+                left += 1
+            else:
+                print(f"{shown}  cannot be read: {exc}")
+            continue
+        if not isinstance(meta, dict) or not meta.get("defaults"):
+            continue
+        held += 1
+        text = str(meta["defaults"])
+        size = len(text.encode())
+        target, link, problem = _scrub_target(path)
+        shown = f"{shown}{link}"
+        if not act:
+            print(f"{shown}  first-boot script in clear: {size} bytes")
+            continue
+        digest = defaults_sha256(text)
+        stored = str(meta.get("defaults_sha256") or "")
+        if stored and stored != digest:
+            print(
+                f"{shown}  NOT scrubbed: it carries a defaults_sha256 that is not its script's "
+                f"({stored[:16]}... is not {digest[:16]}...); left as it is"
+            )
+            left += 1
+            continue
+        if target is None:
+            print(f"{shown}  NOT scrubbed: {problem}")
+            left += 1
+            continue
+        try:
+            how = _rewrite_file(target, json.dumps(_scrubbed_entry(meta), indent=2) + "\n")
+        except FileExistsError:
+            stale = target.with_name(target.name + ".scrub-tmp")
+            print(f"{shown}  NOT scrubbed: a stale temporary file is in the way ({stale}); remove it and run again")
+            left += 1
+            continue
+        except OSError as exc:
+            print(f"{shown}  NOT scrubbed: cannot be rewritten ({exc})")
+            left += 1
+            continue
+        # A write is not done until it is read back — through the name the
+        # cache reads, link or not.
+        try:
+            back = json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError) as exc:
+            print(f"{shown}  NOT scrubbed: cannot be read back after the write ({exc})")
+            left += 1
+            continue
+        if "defaults" in back or back.get("defaults_sha256") != (stored or digest):
+            print(f"{shown}  NOT scrubbed: the write did not take")
+            left += 1
+            continue
+        _warned_plaintext_defaults.discard(path)
+        scrubbed += 1
+        print(
+            f"{shown}  scrubbed{how}: first-boot script ({size} bytes) -> defaults_sha256 {stored or digest}"
+        )
+
+    if not held and not left:
+        print("no cached build holds its first-boot script in clear.")
+        return 0
+    if not act:
+        print()
+        print(
+            f"{held} cached build(s) hold their first-boot script in clear. "
+            "`firmware-manager.py scrub --apply` replaces each script with its sha256 digest; "
+            "nothing else in the entry is touched, and nothing is sent anywhere."
+        )
+        print(
+            "A fleet salt that was ever requested from a public image builder, or sits in such an entry, "
+            "is exposed: rotate it (README, \"Fleet-wide secrets never go to a public image builder\")."
+        )
+        return 0
+    print(
+        f"scrubbed {scrubbed} of {held} cached build(s) that held their first-boot script in clear"
+        + (f"; {left} not scrubbed, each said above" if left else "")
+        + "."
+    )
+    return 1 if left else 0
 
 
 # ---------------------------------------------------------------------------
@@ -1183,7 +1544,10 @@ def main() -> int:
     )
     p_request.add_argument(
         "--dry-run", action="store_true",
-        help="Print ASU payload and defaults script without submitting a build",
+        help="Print ASU payload and defaults script without submitting a build: no build request "
+             "reaches the builder. The plan is rendered as for a live request (a use case may "
+             "contact its own provider's API while rendering), and a branch track is still "
+             "resolved from ASU's latest.json unless --offline",
     )
     p_request.add_argument(
         "--offline", action="store_true",
@@ -1233,6 +1597,22 @@ def main() -> int:
         help="Filter by image type",
     )
     p_find.set_defaults(func=cmd_find)
+
+    # -- scrub --
+    p_scrub = subparsers.add_parser(
+        "scrub",
+        help="Replace the first-boot script an old cache entry still holds in clear "
+             "with its sha256 digest (lists them first; --apply acts)",
+    )
+    p_scrub.add_argument(
+        "--profile", default=None,
+        help="Only this device profile's cache entries",
+    )
+    p_scrub.add_argument(
+        "--apply", action="store_true",
+        help="Rewrite the entries (without it, only list them). Local files only; nothing is sent",
+    )
+    p_scrub.set_defaults(func=cmd_scrub)
 
     args = parser.parse_args()
 

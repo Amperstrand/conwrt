@@ -11,7 +11,8 @@ a wire or a device (every network seam of firmware-manager is stubbed at
 module level):
 
 * the predicate — ``profile.plan.carries_fleet_secret`` names exactly the
-  steps whose ASU first-boot script carries such a value;
+  steps whose ASU first-boot script carries such a value, and a generated
+  script says so itself: ``FLEET_SECRET_MARKER`` is its first line;
 * the display — every renderer that shows a plan (``configure --dry-run``
   included) replaces the salt with a marker, and a script that carries it
   counts as a secret where a cache key would be shown;
@@ -20,9 +21,17 @@ module level):
   own in ``CONWRT_SELF_HOSTED_ASU``, and warns under
   ``CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU=1``; the flash path and the
   offline preview inherit both;
+* "self-hosted" is an exact origin whose host a socket dials as written: a
+  look-alike of a public instance, listed as itself, is no origin at all;
 * the cache — a build's ``build.metadata.json`` holds the sha256 of its
   first-boot script where it used to hold the script, and what the flash
   and the inventory take from that file is unchanged.
+
+The Rust gate (``conwrt image --defaults <file>``, crates/conwrt-image
+``fleet_gate``) is this one's twin; ``crates/conwrt-image/tests/
+fixtures/fleet_gate.json`` is one table of cases both are held to, and a few
+tests read its source as text to hold the spellings equal — nothing is
+compiled here.
 
 Placeholders only, never a real salt, password or key.
 """
@@ -33,6 +42,9 @@ import base64
 import hashlib
 import importlib
 import json
+import os
+import re
+import stat
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,10 +65,14 @@ from flash.context import RecoveryContext, State, Timeline  # noqa: E402
 from profile import build_plan, print_plan, ssh_steps_preview  # noqa: E402
 from profile.plan import (  # noqa: E402
     FLEET_DOMAIN_VERSION,
+    FLEET_SALT_IN_SCRIPT,
+    FLEET_SECRET_MARKER,
     ProfileStep,
     StepKind,
     carries_fleet_secret,
     fleet_secret_steps,
+    has_marker_line,
+    undeclared_fleet_secret,
 )
 from profile.render import (  # noqa: E402
     FLEET_SALT_REDACTED,
@@ -76,6 +92,18 @@ KEY_TEXT = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIUnitTestUnitTestUnitTestUnitTes
 
 IMG_BYTES = b"IMAGEDATA-0123456789"
 IMG_SHA = hashlib.sha256(IMG_BYTES).hexdigest()
+
+# The Rust gate (`conwrt image --defaults <file>`, crates/conwrt-image
+# `fleet_gate`) is this gate's twin for the one ASU path that passes no plan.
+# Its tests and these read ONE table of cases, and a few tests below read its
+# source as text to hold the spellings equal — nothing is compiled.
+CRATES = ROOT / "crates" / "conwrt-image"
+GATE_TABLE = CRATES / "tests" / "fixtures" / "fleet_gate.json"
+FLEET_GATE_RS = CRATES / "src" / "fleet_gate.rs"
+
+
+def _gate_table(section: str) -> list[dict]:
+    return json.loads(GATE_TABLE.read_text())[section]
 
 
 # ---------------------------------------------------------------------------
@@ -193,10 +221,12 @@ def _build_dir(capsys) -> Path:
 def _public_builder(monkeypatch):
     """Every test starts from the default — the public ASU, nothing declared
     self-hosted, no override — whatever the host running the tests has in
-    its environment."""
+    its environment; and from a process that has announced no cache entry
+    yet."""
     monkeypatch.setattr(fm, "ASU_BASE", fm.DEFAULT_ASU_BASE)
     monkeypatch.delenv(fm.ENV_SELF_HOSTED_ASU, raising=False)
     monkeypatch.delenv(fm.ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU, raising=False)
+    monkeypatch.setattr(fm, "_warned_plaintext_defaults", set())
 
 
 # ---------------------------------------------------------------------------
@@ -306,6 +336,188 @@ class TestCarriesFleetSecret:
         assert FLEET_DOMAIN_VERSION == fleet_secrets.DOMAIN_VERSION
 
 
+class TestTheShapeIsTheSaltClassOverEveryCharacter:
+    """``FLEET_SALT_IN_SCRIPT``'s salt is ``fleet_secrets.SALT_RE``'s — 8 to
+    128 of ``[A-Za-z0-9_-]`` — so a legal salt is never missed and nothing
+    else is taken for one. Held together character by character and at both
+    length ends, not by two samples."""
+
+    @staticmethod
+    def _admits(salt: str) -> tuple[bool, bool]:
+        import fleet_secrets
+
+        by_rule = fleet_secrets.SALT_RE.match(salt) is not None
+        by_shape = carries_fleet_secret(
+            ProfileStep(
+                kind=StepKind.USE_CASE,
+                label="by shape",
+                firstboot_script=f"_pw=$(printf '%s' \"conwrt-fleet-v1:root:{salt}:$_m\" | sha256sum)",
+            )
+        )
+        return by_rule, by_shape
+
+    @pytest.mark.parametrize("code", range(32, 127))
+    def test_every_printable_ascii_character(self, code):
+        rule, shape = self._admits("aaaaaaa" + chr(code))
+        assert rule is shape, repr(chr(code))
+
+    @pytest.mark.parametrize("character", ["é", "­s", "ｓ", "。", " ü", "π"])
+    def test_nothing_outside_ascii(self, character):
+        rule, shape = self._admits("aaaaaaa" + character)
+        assert rule is shape is False
+
+    @pytest.mark.parametrize("length,admitted", [(1, False), (7, False), (8, True), (64, True), (128, True), (129, False)])
+    def test_both_length_ends(self, length, admitted):
+        rule, shape = self._admits("a" * length)
+        assert rule is shape is admitted
+
+    def test_the_classes_are_the_same_characters_in_the_same_order(self):
+        """And as text, so neither spelling moves without the other."""
+        import fleet_secrets
+
+        assert fleet_secrets.SALT_RE.pattern == r"^[A-Za-z0-9_-]{8,128}$"
+        assert r"(?P<salt>[A-Za-z0-9_-]{8,128})(?=:\$_m)" in FLEET_SALT_IN_SCRIPT.pattern
+
+
+# ---------------------------------------------------------------------------
+# A generated script says what it carries
+# ---------------------------------------------------------------------------
+
+
+class TestTheMarker:
+    """``asu_defaults_script`` writes :data:`FLEET_SECRET_MARKER` first when
+    the plan has a fleet-wide step. It is what a reader that has no plan —
+    the Rust ``conwrt image --defaults <file>`` — refuses on."""
+
+    @pytest.mark.parametrize("mode", ["asu_build", "preview"])
+    def test_a_script_with_a_fleet_step_starts_with_it(self, mode):
+        script = build_plan(_fleet_cfg(), mode=mode).asu_defaults_script()
+        assert script.splitlines()[0] == FLEET_SECRET_MARKER
+        assert script.startswith(FLEET_SECRET_MARKER + "\n("), "then the first block, as ever"
+        assert SALT in script and has_marker_line(script)
+
+    def test_nothing_but_that_line_is_added(self):
+        plan = build_plan(_fleet_cfg(), mode="asu_build")
+        blocks = "\n\n".join(
+            f"(\n{step.firstboot_script.strip()}\n) || exit 1"
+            for step in plan.steps
+            if step.include_in_asu and step.firstboot_script
+        )
+        assert plan.asu_defaults_script() == FLEET_SECRET_MARKER + "\n" + blocks
+
+    def test_the_script_of_a_plan_without_a_fleet_step_carries_no_marker(self):
+        """A root password is per image, not per fleet; a step delivered over
+        SSH alone is not in the script at all."""
+        for plan in (
+            build_plan(ConwrtConfig(), mode="asu_build", password=PASSWORD),
+            build_plan(_fleet_cfg(), mode="post_install"),
+        ):
+            script = plan.asu_defaults_script()
+            assert not has_marker_line(script), "written only for a fleet-wide step"
+            assert undeclared_fleet_secret(script) == ""
+
+    def test_it_is_no_secret_and_the_renderers_leave_it_alone(self):
+        assert not names_a_secret(FLEET_SECRET_MARKER)
+        assert without_secrets(FLEET_SECRET_MARKER) == FLEET_SECRET_MARKER
+        assert without_named_secrets(FLEET_SECRET_MARKER) == FLEET_SECRET_MARKER
+        script = FLEET_SECRET_MARKER + "\nuci set network.guest.key='placeholder-psk'\n"
+        assert without_secrets(script) == FLEET_SECRET_MARKER + "\nuci set network.guest.key='<redacted>'\n"
+
+    def test_it_counts_on_a_line_of_its_own_only(self):
+        indented = "uci set x=y\n  # conwrt-fleet-secret: yes  \r\nuci set z=w\r\n"
+        assert has_marker_line(FLEET_SECRET_MARKER) and has_marker_line(indented)
+        # a byte-order mark in front of it (an editor's) is no other line
+        assert has_marker_line("\ufeff" + FLEET_SECRET_MARKER + "\nuci set x=y\n")
+        for text in ("", "uci set x=y\n", "# conwrt-fleet-secret: no\n", FLEET_SECRET_MARKER + ", really\n",
+                     f'echo "{FLEET_SECRET_MARKER}"\n', f"# see {FLEET_SECRET_MARKER} above\n"):
+            assert not has_marker_line(text), text
+            assert undeclared_fleet_secret(text) == "", text
+
+    def test_undeclared_names_the_line_that_carries_it(self):
+        v1 = f"(\nprintf '%s' \"conwrt-fleet-v1:root:{SALT}:$_m\" | sha256sum\n) || exit 1"
+        assert undeclared_fleet_secret(v1) == "the defaults script (a v1 fleet derivation line no step of the plan declared)"
+        marked = undeclared_fleet_secret(FLEET_SECRET_MARKER + "\nuci set x=y\n")
+        assert marked == f"the defaults script (it carries the marker line {FLEET_SECRET_MARKER}; no step of the plan declared it)"
+        assert undeclared_fleet_secret("") == ""
+
+    def test_the_text_is_checked_for_it_too_not_only_the_plan(self, monkeypatch, tmp_path, capsys):
+        """The POST body is what leaves. A defaults script that says it
+        carries fleet-wide secret material is refused even when no step of
+        the plan was there to name it."""
+        monkeypatch.setattr(fm, "_load_config", lambda: ConwrtConfig())
+        monkeypatch.setattr(
+            fm,
+            "build_plan",
+            lambda *a, **kw: SimpleNamespace(
+                steps=[],
+                asu_defaults_script=lambda: FLEET_SECRET_MARKER + "\nuci set x=y\n",
+                all_packages=lambda: [],
+                all_packages_remove=lambda: [],
+                ssh_key_cleaned="",
+                ssh_key_source="none",
+            ),
+        )
+        posts, _, _ = _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(_args()) == 1
+        assert not posts
+        err = capsys.readouterr().err
+        assert "step(s) carrying it: the defaults script" in err and FLEET_SECRET_MARKER in err
+
+
+def test_the_gate_table_is_the_rust_gates_table_too():
+    """One file two test suites read; no production module does."""
+    assert sorted(_gate_table("origins")[0]) == ["base", "id", "listed", "self_hosted"]
+    assert sorted(_gate_table("scripts")[0]) == ["carries", "id", "text"]
+    rust_tests = (CRATES / "tests" / "fleet_gate.rs").read_text()
+    assert 'include_str!("fixtures/fleet_gate.json")' in rust_tests
+
+
+@pytest.mark.parametrize("case", _gate_table("scripts"), ids=lambda case: case["id"])
+def test_a_defaults_text_says_whether_it_carries_fleet_secret_material(case):
+    """Every script case of the shared table, through the reader of a defaults
+    text. The Rust gate's own tests hold its
+    ``conwrt_image::fleet_gate::defaults_carry_fleet_secret`` to the same rows."""
+    assert (undeclared_fleet_secret(case["text"]) != "") is case["carries"], case["id"]
+
+
+# ---------------------------------------------------------------------------
+# The Rust gate spells the marker and the two variables the same
+# ---------------------------------------------------------------------------
+
+
+def _rust_string_const(path: Path, declaration: str) -> str:
+    """The string a ``pub const <declaration> = "...";`` holds in a Rust
+    source file, read as text (nothing is compiled — the way
+    tests/test_json_get_ucode.py reads the planner's copy of json_get)."""
+    match = re.search(rf'^pub const {re.escape(declaration)}.*? = ("[^"\n]*");$', path.read_text(), re.M)
+    assert match, f"{declaration} not found in {path.relative_to(ROOT)}"
+    return json.loads(match.group(1))
+
+
+@pytest.mark.parametrize(
+    "ours,declaration",
+    [
+        (FLEET_SECRET_MARKER, "FLEET_SECRET_MARKER: &str"),
+        (fm.ENV_SELF_HOSTED_ASU, "ENV_SELF_HOSTED_ASU: &str"),
+        (fm.ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU, "ENV_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU: &str"),
+    ],
+)
+def test_the_rust_gate_spells_the_marker_and_the_two_variables_the_same(ours, declaration):
+    assert _rust_string_const(FLEET_GATE_RS, declaration) == ours
+
+
+def test_the_rust_gate_knows_the_same_public_instances():
+    assert _rust_string_const(CRATES / "src" / "client.rs", "DEFAULT_ASU_BASE: &str") == fm.DEFAULT_ASU_BASE
+    match = re.search(
+        r'^pub const PUBLIC_ASU_ORIGINS: \[&str; 2\] = \[DEFAULT_ASU_BASE, ("[^"\n]*")\];$',
+        FLEET_GATE_RS.read_text(),
+        re.M,
+    )
+    assert match, "PUBLIC_ASU_ORIGINS not found in fleet_gate.rs"
+    assert sorted([fm.DEFAULT_ASU_BASE, json.loads(match.group(1))]) == sorted(fm.PUBLIC_ASU_ORIGINS)
+
+
 # ---------------------------------------------------------------------------
 # The display: no dry run prints the salt
 # ---------------------------------------------------------------------------
@@ -357,6 +569,27 @@ class TestTheDisplayNeverShowsTheSalt:
 # ---------------------------------------------------------------------------
 
 
+def _table_params(*ids: str) -> list:
+    """Rows of the shared origin table as parametrize entries — every row,
+    or the named ones."""
+    return [
+        pytest.param(case["base"], case["listed"], case["self_hosted"], id=case["id"])
+        for case in _gate_table("origins")
+        if not ids or case["id"] in ids
+    ]
+
+
+# The spellings the #1453 independent review ran past the gate: a public
+# instance written as a look-alike of itself and listed as itself.
+_LOOKALIKES = (
+    "public-soft-hyphen",
+    "public-ideographic-dot",
+    "public-fullwidth-letter",
+    "public-percent-encoded-dot",
+    "public-percent-encoded-trailing-dot",
+)
+
+
 @pytest.mark.parametrize(
     "base,listed,self_hosted",
     [
@@ -396,10 +629,102 @@ class TestTheDisplayNeverShowsTheSalt:
         ("asu.example.org", "asu.example.org", False),
         ("https://operator:placeholder@asu.example.org", OWN_ASU, False),
         ("https://./", "https://./", False),
+        # A host is compared only when a socket dials it as written. The
+        # review's look-alikes of the public instance, listed as themselves —
+        # a soft hyphen is IDNA-encoded to the public host by the client, an
+        # ideographic dot and a full-width letter read as it, `%2e` is a dot
+        # to a decoder — are no origin at all; so is one's own builder
+        # spelled that way, and a look-alike listing lists nothing. These and
+        # the rest of the shared table (which the Rust gate is held to too):
+        *_table_params(),
     ],
 )
 def test_self_hosted_is_an_exact_origin_match(base, listed, self_hosted):
     assert fm.asu_is_self_hosted(base, {fm.ENV_SELF_HOSTED_ASU: listed}) is self_hosted
+
+
+def test_the_review_spellings_are_in_the_list():
+    """Every spelling the #1453 review ran past the gate is a named case of
+    the shared table, so it is run against both gates."""
+    ids = {case["id"] for case in _gate_table("origins")}
+    assert set(_LOOKALIKES) <= ids
+
+
+class TestALookalikeHostIsNoOrigin:
+    """The message says which host was written and why it counts for
+    nothing — a soft hyphen is invisible, so it is shown as an escape."""
+
+    @pytest.mark.parametrize(
+        "base,fault",
+        [
+            ("https://sysupgrade.openwrt\u00ad.org", "not plain ASCII"),
+            ("https://sysupgrade\u3002openwrt.org", "not plain ASCII"),
+            ("https://\uff53ysupgrade.openwrt.org", "not plain ASCII"),
+            ("https://sysupgrade%2eopenwrt.org", "percent-encoded"),
+            ("https://sysupgrade.openwrt.org%2e", "percent-encoded"),
+            ("https://sysupgrade.openwrt.org\\.evil.example", "built of characters no host name has"),
+            ("https://sysupgrade.openwrt.org .evil.example", "built of characters no host name has"),
+            ("http://[fe80::1%25eth0]:8000", "percent-encoded"),
+        ],
+    )
+    def test_the_fault_of_a_host(self, base, fault):
+        assert fm._origin_of_url(base) is None
+        assert fm._host_fault_of(base) == (fault, fm._host_of(fm._split_url(base)[0]))
+
+    def test_the_refusal_for_a_lookalike_public_host(self, monkeypatch, tmp_path, capsys):
+        base = "https://sysupgrade.openwrt\u00ad.org"
+        monkeypatch.setattr(fm, "_load_config", _fleet_cfg)
+        monkeypatch.setattr(fm, "ASU_BASE", base)
+        monkeypatch.setenv(fm.ENV_SELF_HOSTED_ASU, base)
+        posts, gets, _ = _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(_args()) == 1
+
+        assert not posts and not gets
+        err = capsys.readouterr().err
+        assert "public image builder (<not a plain http(s) URL>)." in err
+        assert (
+            "  CONWRT_ASU_BASE's host is not a valid origin: it is not plain ASCII "
+            "(sysupgrade.openwrt\\xad.org). A host is a name in plain ASCII"
+        ) in err
+        assert err.rstrip().endswith("a look-alike of a public instance is never self-hosted.")
+        assert "https://<your-asu-host>" in err, "way (a) is still an own ASU to name"
+        assert fm.ENV_SELF_HOSTED_ASU + "=https://sysupgrade" not in err, "never: list this one"
+        assert SALT not in err
+
+    def test_a_lookalike_listing_is_named_and_counts_for_nothing(self):
+        listed = "https://other.example.org, https://asu%2eexample.org, https://asu\u00ad.example.org"
+        monkey = {fm.ENV_SELF_HOSTED_ASU: listed}
+        assert not fm.asu_is_self_hosted(OWN_ASU, monkey)
+        assert fm._host_notes(OWN_ASU, monkey) == [
+            "CONWRT_SELF_HOSTED_ASU lists a host that is not a valid origin: it is percent-encoded "
+            "(asu%2eexample.org). The entry lists nothing.",
+            "CONWRT_SELF_HOSTED_ASU lists a host that is not a valid origin: it is not plain ASCII "
+            "(asu\\xad.example.org). The entry lists nothing.",
+        ]
+        text = fm.fleet_secret_refusal("use case: fleet_identity", OWN_ASU, fm._host_notes(OWN_ASU, monkey))
+        assert fm.ENV_SELF_HOSTED_ASU + "=" + OWN_ASU in text, "the valid listing is still what to set"
+        assert text.count("lists a host that is not a valid origin") == 2
+
+    def test_valid_hosts_draw_no_note_and_userinfo_is_never_repeated(self):
+        assert fm._host_notes(OWN_ASU, {fm.ENV_SELF_HOSTED_ASU: OWN_ASU + ", http://[::1]:8000"}) == []
+        secret = "https://operator:placeholder-password@asu\u00ad.example.org"
+        assert fm._host_notes(secret, {fm.ENV_SELF_HOSTED_ASU: secret}) == []
+        assert fm._host_fault_of("https://./") is None, "no host is no look-alike"
+
+    def test_the_warning_under_the_override_carries_the_notes_too(self):
+        notes = fm._host_notes("https://sysupgrade.openwrt\u00ad.org", {})
+        text = fm.fleet_secret_warning("use case: fleet_identity", "https://sysupgrade.openwrt\u00ad.org", notes)
+        assert text.rstrip().endswith("a look-alike of a public instance is never self-hosted.")
+        assert fm.fleet_secret_warning("use case: fleet_identity", fm.DEFAULT_ASU_BASE).count("\n") == 2, "no note, the three lines as ever"
+
+    def test_the_rust_gate_holds_the_same_rule(self):
+        """Its tests read the same table; its code reads the host the same
+        way. The rule's words are there, so a change on one side is seen on
+        the other."""
+        rust = FLEET_GATE_RS.read_text()
+        for phrase in ("is_ascii()", "contains('%')", "is_ascii_alphanumeric()"):
+            assert phrase in rust, phrase
 
 
 def test_self_hosted_reads_the_environment_by_default(monkeypatch):
@@ -522,6 +847,7 @@ class TestTheGate:
 
         assert rc == 0
         assert len(posts) == 1 and SALT in posts[0][1]["defaults"]
+        assert posts[0][1]["defaults"].startswith(FLEET_SECRET_MARKER + "\n"), "the builder is told what the script carries"
         shown = capsys.readouterr()
         assert "REFUSED" not in shown.err
         assert fm.fleet_secret_warning("use case: fleet_identity", OWN_ASU) not in shown.err
@@ -697,8 +1023,151 @@ class TestTheRequestDryRunUnderTheGate:
         # the request (JSON) and the printed defaults script each carry both
         # derivation lines with the marker
         assert shown.out.count(FLEET_SALT_REDACTED) >= 4
+        assert shown.out.count(FLEET_SECRET_MARKER) >= 2, "the script says what it carries"
         assert "cache_key=<withheld" in shown.out, "the cache key is a hash over the salt"
         assert ("WARNING: " in shown.err) is not own
+
+
+# ---------------------------------------------------------------------------
+# A dry run renders as a live request does, and sends nothing to the builder
+# ---------------------------------------------------------------------------
+
+
+def _stub_provider_apis(monkeypatch) -> dict[str, int]:
+    """The APIs two presets contact while they render, stubbed the way the
+    parity tests stub them (tests/test_parity_rust_plan.py: a fixture must
+    never touch a live API) — and counted."""
+    calls = {"credentials": 0, "endpoint": 0, "fx": 0}
+    nordvpn = importlib.import_module("use_cases.vpn_providers.nordvpn")
+    monkeypatch.setattr(
+        nordvpn,
+        "_fetch_credentials",
+        lambda basic: calls.__setitem__("credentials", calls["credentials"] + 1)
+        or {
+            "username": "svcuser1234",
+            "password": "svcpass5678abcd",
+            "nordlynx_private_key": "STUBPRIVKEYbase64filledfortestonly0000=",
+            "nordlynx_public_key": "STUBPUBKEYbase64filledfortestonly0000=",
+        },
+    )
+    monkeypatch.setattr(
+        nordvpn,
+        "_resolve_endpoint",
+        lambda value, token, tech="wireguard_udp": calls.__setitem__("endpoint", calls["endpoint"] + 1)
+        or ("193.29.107.10", "51820", "STUBPUBKEYbase64filledfortestonly0000="),
+    )
+    tollgate = importlib.import_module("use_cases.tollgate")
+    monkeypatch.setattr(tollgate, "_fetch_fx_sats_per_usd", lambda: calls.__setitem__("fx", calls["fx"] + 1) or 2000)
+    return calls
+
+
+@pytest.fixture()
+def _no_real_socket(monkeypatch):
+    """No test here may reach the network: outside a guard a socket call
+    fails the test instead."""
+
+    def never(*_args, **_kwargs):
+        raise AssertionError("a test reached the socket layer")
+
+    monkeypatch.setattr(fm.socket, "getaddrinfo", never)
+    monkeypatch.setattr(fm.socket, "create_connection", never)
+
+
+TOKEN_NORDVPN = UseCaseConfig(name="vpn-nordvpn", params={"access_token": "placeholder-token"})
+DERIVED_TOLLGATE = UseCaseConfig(name="tollgate", params={"upstream_usd_per_gb": 1.0})
+
+
+class TestADryRunRendersAsALiveRequestDoes:
+    """The guarantee, accurately: a dry run submits no build request, and the
+    gate refuses before any request to the builder. The plan itself is
+    rendered as for a live request — a preset that contacts its OWN
+    provider's API while rendering does so in a dry run too, because the dry
+    run is the operator's look at that plan.
+
+    For one day (#1454, before its revert) every dry run rendered inside the
+    offline guard, and a token-mode NordVPN or a price-deriving tollgate plan
+    could not be previewed at all: ``request --dry-run``, ``configure
+    --dry-run`` and ``profile plan`` all stopped with exit 1. Blocking the
+    operator's safety step made those users less safe, and the fetch it
+    blocked — their own token going to its own provider — is outside the
+    exposure the gate is for. Master's behaviour is pinned here."""
+
+    @pytest.mark.parametrize(
+        "use_case,asked",
+        [
+            pytest.param(TOKEN_NORDVPN, {"credentials", "endpoint"}, id="vpn-nordvpn-token"),
+            pytest.param(DERIVED_TOLLGATE, {"fx"}, id="tollgate-derived-price"),
+        ],
+    )
+    def test_the_plan_is_shown_and_nothing_goes_to_the_builder(self, monkeypatch, tmp_path, capsys, use_case, asked):
+        monkeypatch.setattr(fm, "_load_config", lambda: ConwrtConfig(use_cases=[use_case]))
+        calls = _stub_provider_apis(monkeypatch)
+        posts, gets, downloads = _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(_args(dry_run=True, version="24.10.0")) == 0
+
+        shown = capsys.readouterr()
+        assert "ASU build request (dry run):" in shown.out
+        assert f"use case: {use_case.name}" in shown.out, "the plan is the operator's to see"
+        assert "placeholder-token" not in shown.out + shown.err
+        assert not posts and not gets and not downloads, "a dry run sends nothing to the builder"
+        # (the builder renders a use case's script more than once per plan:
+        # which APIs were asked is the fact, not how often)
+        assert {name for name, n in calls.items() if n} == asked, "rendered through the provider's own API, as a live request is"
+
+    def test_configure_and_profile_plan_show_it_too(self, monkeypatch, tmp_path, capsys):
+        cfg = tmp_path / "config.toml"
+        cfg.write_text(
+            '[use_cases]\nenabled = ["vpn-nordvpn"]\n\n[use_cases.vpn-nordvpn]\naccess_token = "placeholder-token"\n'
+        )
+        monkeypatch.setenv("CONWRT_CONFIG", str(cfg))
+        calls = _stub_provider_apis(monkeypatch)
+        from conwrt import commands_configure, commands_profile, postflash
+
+        assert commands_profile.cmd_profile_plan(SimpleNamespace(model_id=None)) == 0
+        assert "use case: vpn-nordvpn" in capsys.readouterr().out
+
+        seen = {}
+        monkeypatch.setattr(commands_configure, "_resolve_configure_options", lambda args, cfg: ("", "", "", "", False))
+        monkeypatch.setattr(commands_configure, "auto_detect_interface", lambda: "")
+        monkeypatch.setattr(
+            commands_configure,
+            "_apply_profile_post_flash",
+            lambda *a, **kw: seen.update(kw) or postflash._apply_profile_post_flash(*a, **kw),
+        )
+        args = SimpleNamespace(
+            ip="192.0.2.1", model_id=None, interface=None, ssh_key=None, password=None, no_password=False,
+            wan_ssh=False, hostname=None, wifi_disable=False, verify=False, lan_ip_mode=None,
+            hostname_pattern=None, serial=None, dry_run=True, transport="ssh", ubus_user="root",
+            ubus_password="", sta_ssid=None, sta_key=None, sta_band=None, sta_encryption=None,
+        )
+
+        assert commands_configure.cmd_configure(args) == 0
+        assert seen.get("dry_run") is True
+        assert "use case: vpn-nordvpn" in capsys.readouterr().out
+        assert calls["credentials"] == calls["endpoint"] > 0 and calls["fx"] == 0
+
+    def test_the_offline_preview_stays_offline_as_it_always_was(self, tmp_path, monkeypatch, capsys):
+        """`conwrt asu-preview` promises that nothing is fetched, and master
+        guarded its whole request for that: a plan that cannot render without
+        a fetch cannot be previewed there. Unchanged here — the one dry run
+        for which that holds, and the only place the guard lives."""
+        cfg = tmp_path / "config.toml"
+        cfg.write_text(
+            '[use_cases]\nenabled = ["vpn-nordvpn"]\n\n[use_cases.vpn-nordvpn]\naccess_token = "placeholder-token"\n'
+        )
+        monkeypatch.setenv("CONWRT_CONFIG", str(cfg))
+
+        def no_builder_request(*_args, **_kwargs):
+            raise AssertionError("the preview reached the builder")
+
+        monkeypatch.setattr(fm, "_http_post_json", no_builder_request)
+        monkeypatch.setattr(fm, "_http_get_json", no_builder_request)
+
+        with pytest.raises(ap.PreviewError, match="the offline preview stayed offline"):
+            ap.build_preview(MODEL, ssh_key_path=_key(tmp_path), no_password=True, flash_method="sysupgrade")
+
+        assert "placeholder-token" not in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
@@ -891,6 +1360,356 @@ class TestTheCacheHoldsNoSecret:
         dry = firmware.build_asu_request_args(MODEL, key, None, False, "sysupgrade", dry_run=True)
         assert fm.cmd_request(dry) == 0
         assert metadata["defaults_sha256"] == dry.dry_run_summary["defaults_sha256"]
+
+
+# ---------------------------------------------------------------------------
+# An entry written before still holds its script in clear
+# ---------------------------------------------------------------------------
+
+# What a build cached before 2026-12-26 (#1453) keeps under ``defaults``: the whole
+# first-boot script, the root password in it.
+OLD_SCRIPT = "(\nprintf '%s\\n%s\\n' \"$(echo 'cGxhY2Vob2xkZXI=' | base64 -d)\" x | passwd root\n) || exit 1"
+OLD_SECRET_PARTS = ("passwd root", "cGxhY2Vob2xkZXI", OLD_SCRIPT)
+OLD_KEY = "a" * 64
+NEW_KEY = "b" * 64
+
+
+def _old_entry(tmp_path: Path, monkeypatch, profile: str = PROFILE, cache_key: str = OLD_KEY,
+               name: str = "build.metadata.json", **fields) -> Path:
+    """A cache entry as firmware-manager wrote it before 2026-12-26, with an
+    image beside it so `find` and the flash have something to return."""
+    monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
+    monkeypatch.setattr(firmware, "IMAGES_DIR", tmp_path / "images")
+    build = tmp_path / "images" / profile / cache_key
+    build.mkdir(parents=True, exist_ok=True)
+    (build / "fw-sysupgrade.bin").write_bytes(IMG_BYTES)
+    meta = {"cache_key": cache_key, "version": "24.10.2", "defaults": OLD_SCRIPT, "images": [
+        {"type": "sysupgrade", "name": "fw-sysupgrade.bin", "sha256": IMG_SHA, "size_bytes": len(IMG_BYTES), "verified": True},
+    ]}
+    meta.update(fields)
+    entry = build / name
+    entry.write_text(json.dumps(meta, indent=2) + "\n")
+    return entry
+
+
+def _new_entry(tmp_path: Path, profile: str = PROFILE, cache_key: str = NEW_KEY) -> Path:
+    build = tmp_path / "images" / profile / cache_key
+    build.mkdir(parents=True, exist_ok=True)
+    entry = build / "build.metadata.json"
+    entry.write_text(json.dumps({"cache_key": cache_key, "version": "25.12.6", "defaults_sha256": "c" * 64, "images": []}, indent=2) + "\n")
+    return entry
+
+
+ANNOUNCED = "WARNING: a cached build still holds its first-boot script in clear: "
+
+
+class TestAnEntryWrittenBeforeIsAnnounced:
+    def test_show_says_so_and_shows_only_the_digest(self, monkeypatch, tmp_path, capsys):
+        entry = _old_entry(tmp_path, monkeypatch)
+
+        assert fm.cmd_show(SimpleNamespace(profile=PROFILE, hash=OLD_KEY)) == 0
+
+        shown = capsys.readouterr()
+        assert shown.err.startswith(ANNOUNCED + f"images/{PROFILE}/{OLD_KEY}/build.metadata.json\n")
+        assert "written before 2026-12-26" in shown.err
+        assert "`firmware-manager.py scrub --apply`" in shown.err and "rotate it" in shown.err
+        assert shown.err.count("WARNING") == 1
+        for part in OLD_SECRET_PARTS:
+            assert part not in shown.err and part not in shown.out, part
+        meta = json.loads(shown.out)
+        assert "defaults" not in meta
+        assert meta["defaults_sha256"] == hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+        assert json.loads(entry.read_text())["defaults"] == OLD_SCRIPT, "a read rewrites nothing"
+
+    def test_it_is_said_once_per_file_however_often_the_entry_is_read(self, monkeypatch, tmp_path, capsys):
+        _old_entry(tmp_path, monkeypatch)
+
+        for _ in range(3):
+            assert fm._read_metadata(PROFILE, OLD_KEY)["defaults"] == OLD_SCRIPT
+
+        shown = capsys.readouterr()
+        assert shown.err.count(ANNOUNCED) == 1
+
+    def test_find_says_so_and_still_prints_the_image(self, monkeypatch, tmp_path, capsys):
+        _old_entry(tmp_path, monkeypatch)
+
+        assert fm.cmd_find(SimpleNamespace(profile=PROFILE, type=None)) == 0
+
+        shown = capsys.readouterr()
+        assert shown.out.strip().endswith("fw-sysupgrade.bin")
+        assert shown.err.count(ANNOUNCED) == 1
+
+    def test_the_flash_path_hears_it(self, monkeypatch, tmp_path, capsys):
+        """The flash picks the cached image through `select_cached_image`:
+        the one door every reader of a cache entry passes."""
+        _old_entry(tmp_path, monkeypatch)
+
+        choice = firmware.select_cached_image(PROFILE, "sysupgrade", cache_key=OLD_KEY)
+
+        assert choice.path and choice.path.endswith("fw-sysupgrade.bin")
+        shown = capsys.readouterr()
+        assert shown.err.count(ANNOUNCED) == 1
+        assert "passwd root" not in shown.err
+
+    def test_the_legacy_file_name_is_announced_by_its_own_name(self, monkeypatch, tmp_path, capsys):
+        _old_entry(tmp_path, monkeypatch, name=f"{OLD_KEY}.metadata.json")
+
+        assert fm._read_metadata(PROFILE, OLD_KEY)["defaults"] == OLD_SCRIPT
+
+        assert ANNOUNCED + f"images/{PROFILE}/{OLD_KEY}/{OLD_KEY}.metadata.json\n" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "fields", [{}, {"defaults": None}, {"defaults": ""}, {"defaults_sha256": "c" * 64}]
+    )
+    def test_an_entry_without_a_script_is_not(self, monkeypatch, tmp_path, capsys, fields):
+        """What is written since 2026-12-26: a digest, or nothing — and a
+        null or empty script is no script."""
+        monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
+        build = tmp_path / "images" / PROFILE / OLD_KEY
+        build.mkdir(parents=True)
+        entry = {"cache_key": OLD_KEY, "version": "25.12.6", "images": [], **fields}
+        (build / "build.metadata.json").write_text(json.dumps(entry))
+
+        assert fm._read_metadata(PROFILE, OLD_KEY) == entry
+
+        assert capsys.readouterr().err == ""
+
+
+class TestScrub:
+    def test_it_lists_and_changes_nothing(self, monkeypatch, tmp_path, capsys):
+        old = _old_entry(tmp_path, monkeypatch)
+        _new_entry(tmp_path)
+        posts, gets, downloads = _stub_network(monkeypatch, tmp_path)
+        before = old.read_bytes()
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=False)) == 0
+
+        out = capsys.readouterr().out
+        assert f"images/{PROFILE}/{OLD_KEY}/build.metadata.json  first-boot script in clear: {len(OLD_SCRIPT.encode())} bytes\n" in out
+        assert NEW_KEY not in out, "an entry written since is not one of them"
+        assert "1 cached build(s) hold their first-boot script in clear." in out
+        assert "`firmware-manager.py scrub --apply` replaces each script with its sha256 digest" in out
+        assert "rotate it" in out
+        for part in OLD_SECRET_PARTS:
+            assert part not in out, part
+        assert old.read_bytes() == before
+        assert not posts and not gets and not downloads
+        assert sorted(p.name for p in old.parent.iterdir()) == ["build.metadata.json", "fw-sysupgrade.bin"]
+
+    def test_apply_replaces_the_script_with_its_digest(self, monkeypatch, tmp_path, capsys):
+        entry = _old_entry(
+            tmp_path, monkeypatch, cache_key=OLD_KEY, request_hash="rq1", enqueued_at="2026-12-01T00:00:00+00:00",
+        )
+        new = _new_entry(tmp_path)
+        new_before = new.read_bytes()
+        entry.chmod(0o640)
+        posts, gets, downloads = _stub_network(monkeypatch, tmp_path)
+        digest = hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 0
+
+        out = capsys.readouterr().out
+        assert f"images/{PROFILE}/{OLD_KEY}/build.metadata.json  scrubbed: first-boot script ({len(OLD_SCRIPT.encode())} bytes) -> defaults_sha256 {digest}\n" in out
+        assert "scrubbed 1 of 1 cached build(s)" in out
+        assert NEW_KEY not in out
+        text = entry.read_text()
+        on_disk = json.loads(text)
+        assert "defaults" not in on_disk and on_disk["defaults_sha256"] == digest
+        # the digest stands where the script was; the rest is as it was
+        assert list(on_disk) == ["cache_key", "version", "defaults_sha256", "images", "request_hash", "enqueued_at"]
+        assert on_disk["request_hash"] == "rq1" and on_disk["images"][0]["verified"] is True
+        assert text == json.dumps(on_disk, indent=2) + "\n"
+        for part in OLD_SECRET_PARTS:
+            assert part not in text and part not in out, part
+        assert stat.S_IMODE(entry.stat().st_mode) == 0o640, "the file's mode is kept"
+        assert new.read_bytes() == new_before
+        assert sorted(p.name for p in entry.parent.iterdir()) == ["build.metadata.json", "fw-sysupgrade.bin"], "no temporary file is left"
+        assert not posts and not gets and not downloads
+
+    def test_after_a_scrub_the_readers_agree_and_nothing_is_announced(self, monkeypatch, tmp_path, capsys):
+        entry = _old_entry(tmp_path, monkeypatch)
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 0
+        capsys.readouterr()
+        digest = hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+
+        assert fm._read_metadata(PROFILE, OLD_KEY)["defaults_sha256"] == digest
+        assert firmware.defaults_digest(fm._read_metadata(PROFILE, OLD_KEY)) == digest
+        assert fm._find_cached_firmware(PROFILE, OLD_KEY) == entry.parent, "still the file the cache answers from"
+        assert fm.cmd_show(SimpleNamespace(profile=PROFILE, hash=OLD_KEY)) == 0
+
+        shown = capsys.readouterr()
+        assert shown.err == ""
+        assert json.loads(shown.out)["defaults_sha256"] == digest
+
+    def test_an_entry_whose_digest_disagrees_is_left_as_it_is(self, monkeypatch, tmp_path, capsys):
+        entry = _old_entry(tmp_path, monkeypatch, defaults_sha256="f" * 64)
+        before = entry.read_bytes()
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 1
+
+        out = capsys.readouterr().out
+        assert "NOT scrubbed: it carries a defaults_sha256 that is not its script's" in out
+        assert "scrubbed 0 of 1 cached build(s)" in out
+        assert entry.read_bytes() == before
+
+    def test_the_legacy_file_name_is_rewritten_in_place(self, monkeypatch, tmp_path, capsys):
+        entry = _old_entry(tmp_path, monkeypatch, name=f"{OLD_KEY}.metadata.json")
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 0
+
+        assert sorted(p.name for p in entry.parent.iterdir()) == [f"{OLD_KEY}.metadata.json", "fw-sysupgrade.bin"]
+        on_disk = json.loads(entry.read_text())
+        assert "defaults" not in on_disk
+        assert on_disk["defaults_sha256"] == hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+
+    def test_the_profile_filter(self, monkeypatch, tmp_path, capsys):
+        _old_entry(tmp_path, monkeypatch, profile=PROFILE)
+        _old_entry(tmp_path, monkeypatch, profile="other_prof", cache_key="e" * 64)
+
+        assert fm.cmd_scrub(SimpleNamespace(profile="other_prof", apply=True)) == 0
+
+        out = capsys.readouterr().out
+        assert "images/other_prof/" in out and f"images/{PROFILE}/" not in out
+
+    def test_nothing_to_do(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(fm, "IMAGES_DIR", tmp_path / "images")
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 0
+
+        assert "no cached build holds its first-boot script in clear." in capsys.readouterr().out
+
+    def test_an_undeclared_flag_is_no_apply(self, monkeypatch, tmp_path, capsys):
+        """`main` always sets both; a caller that hands a bare namespace
+        gets the listing, never a rewrite."""
+        old = _old_entry(tmp_path, monkeypatch)
+        before = old.read_bytes()
+
+        assert fm.cmd_scrub(SimpleNamespace()) == 0
+
+        assert "first-boot script in clear" in capsys.readouterr().out
+        assert old.read_bytes() == before
+
+    # --- a link is no way around it ---
+
+    def test_apply_follows_a_symbolic_link_to_the_file_it_leads_to(self, monkeypatch, tmp_path, capsys):
+        """Replacing the link with a new file — what a plain rename does —
+        printed "scrubbed" and left the whole script in the target, where no
+        later scrub looks."""
+        entry = _old_entry(tmp_path, monkeypatch)
+        real = tmp_path / "elsewhere" / "real.json"
+        real.parent.mkdir()
+        real.write_bytes(entry.read_bytes())
+        entry.unlink()
+        entry.symlink_to(os.path.relpath(real, entry.parent))
+        digest = hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 0
+
+        out = capsys.readouterr().out
+        link = f"images/{PROFILE}/{OLD_KEY}/build.metadata.json -> {os.path.relpath(real, entry.parent)}"
+        assert f"{link}  scrubbed: first-boot script ({len(OLD_SCRIPT.encode())} bytes) -> defaults_sha256 {digest}" in out
+        assert "scrubbed 1 of 1 cached build(s)" in out
+        on_disk = json.loads(real.read_text())
+        assert "defaults" not in on_disk and on_disk["defaults_sha256"] == digest
+        assert entry.is_symlink() and entry.resolve() == real.resolve(), "the link leads to the scrubbed file"
+        assert fm._read_metadata(PROFILE, OLD_KEY)["defaults_sha256"] == digest
+        for part in OLD_SECRET_PARTS:
+            assert part not in out and part not in real.read_text(), part
+
+    def test_apply_scrubs_a_hard_linked_file_under_every_name(self, monkeypatch, tmp_path, capsys):
+        entry = _old_entry(tmp_path, monkeypatch)
+        other = tmp_path / "snapshot" / "other-name.json"
+        other.parent.mkdir()
+        os.link(entry, other)
+        inode = entry.stat().st_ino
+        digest = hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 0
+
+        out = capsys.readouterr().out
+        assert f"images/{PROFILE}/{OLD_KEY}/build.metadata.json  scrubbed in place (2 names): " in out
+        for name in (entry, other):
+            on_disk = json.loads(name.read_text())
+            assert "defaults" not in on_disk and on_disk["defaults_sha256"] == digest
+            assert OLD_SCRIPT not in name.read_text(), "no name keeps the script"
+        assert entry.stat().st_ino == other.stat().st_ino == inode, "the one inode, rewritten"
+
+    def test_the_listing_says_which_file_a_link_leads_to(self, monkeypatch, tmp_path, capsys):
+        entry = _old_entry(tmp_path, monkeypatch)
+        real = tmp_path / "real.json"
+        real.write_bytes(entry.read_bytes())
+        entry.unlink()
+        entry.symlink_to(os.path.relpath(real, entry.parent))
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=False)) == 0
+
+        out = capsys.readouterr().out
+        assert f"images/{PROFILE}/{OLD_KEY}/build.metadata.json -> {os.path.relpath(real, entry.parent)}  first-boot script in clear:" in out
+        assert real.read_bytes() == entry.read_bytes(), "a listing rewrites nothing"
+
+    def test_a_link_to_something_that_is_not_a_file_scrubs_nothing(self, monkeypatch, tmp_path):
+        (tmp_path / "adir").mkdir()
+        link = tmp_path / "link.json"
+        link.symlink_to(tmp_path / "adir")
+
+        target, note, problem = fm._scrub_target(link)
+
+        assert target is None and note.startswith(" -> ") and "not a file" in problem
+        assert (tmp_path / "adir").is_dir(), "scrubbed nothing: there was nothing to scrub"
+
+    def test_one_bad_entry_does_not_stop_the_sweep(self, monkeypatch, tmp_path, capsys):
+        """A stale temporary file in one entry's way, an unreadable one,
+        then a good one: the sweep goes on, each failure is said, the end
+        says how many of how many, and the exit is 1."""
+        stale = _old_entry(tmp_path, monkeypatch, profile="aaa_stale", cache_key=OLD_KEY)
+        leftover = stale.parent / "build.metadata.json.scrub-tmp"
+        leftover.write_text("left by an interrupted scrub")
+        unreadable = _old_entry(tmp_path, monkeypatch, profile="bbb_unreadable", cache_key=OLD_KEY)
+        unreadable.write_text("{not json")
+        good = _old_entry(tmp_path, monkeypatch, profile=PROFILE, cache_key=OLD_KEY)
+        untouched = {p: p.read_bytes() for p in (stale, unreadable, leftover)}
+        digest = hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 1
+
+        out = capsys.readouterr().out
+        assert "images/aaa_stale/" in out and "NOT scrubbed: a stale temporary file is in the way" in out
+        assert "images/bbb_unreadable/" in out and "NOT scrubbed: cannot be read" in out
+        assert f"images/{PROFILE}/{OLD_KEY}/build.metadata.json  scrubbed:" in out, "the sweep went on"
+        assert "scrubbed 1 of 2 cached build(s) that held their first-boot script in clear; 2 not scrubbed, each said above." in out
+        for path, content in untouched.items():
+            assert path.read_bytes() == content, path
+        on_disk = json.loads(good.read_text())
+        assert "defaults" not in on_disk and on_disk["defaults_sha256"] == digest
+
+    @pytest.mark.parametrize("digest_first", [False, True], ids=["script-then-empty-digest", "empty-digest-then-script"])
+    def test_an_empty_digest_is_no_digest_and_the_scripts_takes_its_place(self, monkeypatch, tmp_path, capsys, digest_first):
+        """``defaults`` and an EMPTY ``defaults_sha256`` is no shape conwrt
+        writes — but ``show`` used to print ``""`` and a scrub dropped the
+        script while keeping ``""`` (the digest lost). The Rust
+        ``digested()`` fills an empty digest; so does this now, whichever
+        key comes first."""
+        digest = hashlib.sha256(OLD_SCRIPT.encode()).hexdigest()
+        entry = _old_entry(tmp_path, monkeypatch, cache_key=OLD_KEY, defaults_sha256="")
+        if digest_first:
+            meta = json.loads(entry.read_text())
+            reordered = {k: meta[k] for k in ("cache_key", "defaults_sha256", "version", "defaults", "images")}
+            entry.write_text(json.dumps(reordered))
+        meta = json.loads(entry.read_text())
+        assert meta["defaults_sha256"] == ""
+        shown = fm._scrubbed_entry(meta)
+        assert shown["defaults_sha256"] == digest and "defaults" not in shown
+        # the entry's own keys, the script gone, one digest in the earlier of the two places
+        assert sorted(shown) == sorted(key for key in meta if key != "defaults")
+
+        assert fm.cmd_show(SimpleNamespace(profile=PROFILE, hash=OLD_KEY)) == 0
+        assert json.loads(capsys.readouterr().out)["defaults_sha256"] == digest
+
+        assert fm.cmd_scrub(SimpleNamespace(profile=None, apply=True)) == 0
+
+        on_disk = json.loads(entry.read_text())
+        assert "defaults" not in on_disk and on_disk["defaults_sha256"] == digest
+        assert "scrubbed 1 of 1 cached build(s) that held their first-boot script in clear." in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------

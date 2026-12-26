@@ -146,12 +146,39 @@ PYTHONPATH=scripts python3 scripts/firmware-manager.py \
 #   (verified 2026-11-25: 25.12.6, 7.3 MB, 47-line defaults script)
 ```
 
+**One thing the public builder must not receive.** The defaults script is
+handed to whoever builds the image. A script that carries fleet-wide secret
+material — the `fleet_identity` preset's salt, from which every unit's root
+password and management key derives, or anything else a preset declares
+fleet-wide — is **refused** for a public image builder before anything is
+sent, `--dry-run` included: `ERROR: REFUSED: this image request carries
+fleet-wide secret material to a public image builder`. Three ways out:
+
+- **Your own ASU**: `CONWRT_ASU_BASE=https://<your-asu-host>` and
+  `CONWRT_SELF_HOSTED_ASU` set to that same exact origin. The public
+  instances are never self-hosted, however they are spelled.
+- **Deliver the secret at adoption**: leave the preset out of the image
+  (not in `[use_cases].enabled` when the image is requested) and apply it to
+  each unit afterwards — `conwrt configure` sends it over SSH to that one
+  unit.
+- **Accept the exposure knowingly**: `CONWRT_ALLOW_FLEET_SECRET_IN_PUBLIC_ASU=1`
+  sends the request, with a warning.
+
+The rule and its reasons: README, "Fleet-wide secrets never go to a public
+image builder". (An SSH public key and a root password drawn per image are
+not fleet-wide material; they travel in the script, as ever.)
+
 The default LAN-IP mode is **mac-hash**: the first-boot script derives
 `10.x.y.1` from the unit's own MAC — every unit gets a unique, collision-free
 address with *no per-unit images* (the pattern the whole industry converges
 on). Set `lan_ip_mode = "static"` + `lan_ip` in your config for a fixed
-address. `--dry-run` prints the exact payload and defaults script without
-submitting.
+address. `--dry-run` prints the exact payload and defaults script and
+submits nothing: no build request reaches the builder, and the refusal above
+comes before any request to the builder. The plan is rendered as for a live
+request — a use case may contact its own provider's API while it renders
+(the NordVPN presets with an access token, tollgate's price derivation) —
+and a branch track is still resolved from ASU's `latest.json` unless
+`--offline`.
 
 ### P2 — Boot-then-apply: stage-2 overlay at sysupgrade
 
