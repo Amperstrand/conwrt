@@ -26,7 +26,7 @@ import time
 from types import SimpleNamespace
 
 from model_loader import load_model
-from profile.target import derive_target_profile
+from profile.target import UnsupportedRelease, derive_target_profile
 
 
 def _run(cmd: list[str], timeout: int = 20) -> subprocess.CompletedProcess:
@@ -60,8 +60,14 @@ def _host_iface_to(ip: str) -> str:
 
 def cmd_lan_migrate(args: SimpleNamespace) -> int:
     model = load_model(args.model_id)
-    # the LAN move names no image: no listing is read for it (offline, a wait)
-    profile = derive_target_profile(model, firmware=False)
+    # the LAN move names no image: no listing is read for it (offline, a
+    # wait). A model below the minimum supported release is refused here as
+    # everywhere: the version found, the minimum, the way out.
+    try:
+        profile = derive_target_profile(model, firmware=False)
+    except UnsupportedRelease as refusal:
+        print(str(refusal), file=sys.stderr)
+        return 1
     target, subnet = profile["lan_gateway"], profile["lan_subnet"]
     if not target:
         print(f"model {args.model_id} has no lan_subnet — nothing to migrate to", file=sys.stderr)

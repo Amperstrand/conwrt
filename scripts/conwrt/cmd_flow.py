@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from flows import registry as flow_registry
 from flows.render import render_flow_markdown, render_flow_shell, with_default_password_step
 from model_loader import load_model
-from profile.target import UnresolvedTrack
+from profile.target import UnresolvedTrack, UnsupportedRelease
 
 
 def _parse_overrides(items: list[str]) -> dict[str, str]:
@@ -102,5 +102,10 @@ def cmd_flow(args: SimpleNamespace) -> int:
     except UnresolvedTrack as e:
         # a track that names no release is not rendered as itself
         # (releases/26/ is a 404): one line, nothing on stdout, exit 1
+        raise SystemExit(str(e)) from None
+    except UnsupportedRelease as e:
+        # a version below the minimum supported release (25.12.7), or one
+        # that names no stable release, is not rendered: the refusal — the
+        # version found, the minimum, the way out — one line, exit 1
         raise SystemExit(str(e)) from None
     return 0
