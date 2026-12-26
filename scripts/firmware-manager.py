@@ -778,6 +778,15 @@ def cmd_request(args: argparse.Namespace) -> int:
         if asu_profile != profile:
             logger.info("ASU profile '%s' (registry; arg was '%s')", asu_profile, profile)
 
+    # Rendered as for a live request, before the gate — in a dry run too,
+    # because the dry run is the operator's look at this plan. Some presets
+    # contact their OWN provider's API while rendering: the NordVPN presets
+    # with an access token exchange it there, tollgate reads an exchange
+    # rate. That is the operator's own credentials going to their own
+    # provider, not to the builder. (Until #1454's revert of the same day,
+    # a dry run rendered inside the offline guard and could not show such a
+    # plan at all.) What never leaves for a public builder is the gate's
+    # business, and it is asked below — before any request to the builder.
     plan = build_plan(
         cfg,
         mode="asu_build",
@@ -1447,7 +1456,10 @@ def main() -> int:
     )
     p_request.add_argument(
         "--dry-run", action="store_true",
-        help="Print ASU payload and defaults script without submitting a build",
+        help="Print ASU payload and defaults script without submitting a build: no build request "
+             "reaches the builder. The plan is rendered as for a live request (a use case may "
+             "contact its own provider's API while rendering), and a branch track is still "
+             "resolved from ASU's latest.json unless --offline",
     )
     p_request.add_argument(
         "--offline", action="store_true",

@@ -1026,6 +1026,148 @@ class TestTheRequestDryRunUnderTheGate:
 
 
 # ---------------------------------------------------------------------------
+# A dry run renders as a live request does, and sends nothing to the builder
+# ---------------------------------------------------------------------------
+
+
+def _stub_provider_apis(monkeypatch) -> dict[str, int]:
+    """The APIs two presets contact while they render, stubbed the way the
+    parity tests stub them (tests/test_parity_rust_plan.py: a fixture must
+    never touch a live API) — and counted."""
+    calls = {"credentials": 0, "endpoint": 0, "fx": 0}
+    nordvpn = importlib.import_module("use_cases.vpn_providers.nordvpn")
+    monkeypatch.setattr(
+        nordvpn,
+        "_fetch_credentials",
+        lambda basic: calls.__setitem__("credentials", calls["credentials"] + 1)
+        or {
+            "username": "svcuser1234",
+            "password": "svcpass5678abcd",
+            "nordlynx_private_key": "STUBPRIVKEYbase64filledfortestonly0000=",
+            "nordlynx_public_key": "STUBPUBKEYbase64filledfortestonly0000=",
+        },
+    )
+    monkeypatch.setattr(
+        nordvpn,
+        "_resolve_endpoint",
+        lambda value, token, tech="wireguard_udp": calls.__setitem__("endpoint", calls["endpoint"] + 1)
+        or ("193.29.107.10", "51820", "STUBPUBKEYbase64filledfortestonly0000="),
+    )
+    tollgate = importlib.import_module("use_cases.tollgate")
+    monkeypatch.setattr(tollgate, "_fetch_fx_sats_per_usd", lambda: calls.__setitem__("fx", calls["fx"] + 1) or 2000)
+    return calls
+
+
+@pytest.fixture()
+def _no_real_socket(monkeypatch):
+    """No test here may reach the network: outside a guard a socket call
+    fails the test instead."""
+
+    def never(*_args, **_kwargs):
+        raise AssertionError("a test reached the socket layer")
+
+    monkeypatch.setattr(fm.socket, "getaddrinfo", never)
+    monkeypatch.setattr(fm.socket, "create_connection", never)
+
+
+TOKEN_NORDVPN = UseCaseConfig(name="vpn-nordvpn", params={"access_token": "placeholder-token"})
+DERIVED_TOLLGATE = UseCaseConfig(name="tollgate", params={"upstream_usd_per_gb": 1.0})
+
+
+class TestADryRunRendersAsALiveRequestDoes:
+    """The guarantee, accurately: a dry run submits no build request, and the
+    gate refuses before any request to the builder. The plan itself is
+    rendered as for a live request — a preset that contacts its OWN
+    provider's API while rendering does so in a dry run too, because the dry
+    run is the operator's look at that plan.
+
+    For one day (#1454, before its revert) every dry run rendered inside the
+    offline guard, and a token-mode NordVPN or a price-deriving tollgate plan
+    could not be previewed at all: ``request --dry-run``, ``configure
+    --dry-run`` and ``profile plan`` all stopped with exit 1. Blocking the
+    operator's safety step made those users less safe, and the fetch it
+    blocked — their own token going to its own provider — is outside the
+    exposure the gate is for. Master's behaviour is pinned here."""
+
+    @pytest.mark.parametrize(
+        "use_case,asked",
+        [
+            pytest.param(TOKEN_NORDVPN, {"credentials", "endpoint"}, id="vpn-nordvpn-token"),
+            pytest.param(DERIVED_TOLLGATE, {"fx"}, id="tollgate-derived-price"),
+        ],
+    )
+    def test_the_plan_is_shown_and_nothing_goes_to_the_builder(self, monkeypatch, tmp_path, capsys, use_case, asked):
+        monkeypatch.setattr(fm, "_load_config", lambda: ConwrtConfig(use_cases=[use_case]))
+        calls = _stub_provider_apis(monkeypatch)
+        posts, gets, downloads = _stub_network(monkeypatch, tmp_path)
+
+        assert fm.cmd_request(_args(dry_run=True, version="24.10.0")) == 0
+
+        shown = capsys.readouterr()
+        assert "ASU build request (dry run):" in shown.out
+        assert f"use case: {use_case.name}" in shown.out, "the plan is the operator's to see"
+        assert "placeholder-token" not in shown.out + shown.err
+        assert not posts and not gets and not downloads, "a dry run sends nothing to the builder"
+        # (the builder renders a use case's script more than once per plan:
+        # which APIs were asked is the fact, not how often)
+        assert {name for name, n in calls.items() if n} == asked, "rendered through the provider's own API, as a live request is"
+
+    def test_configure_and_profile_plan_show_it_too(self, monkeypatch, tmp_path, capsys):
+        cfg = tmp_path / "config.toml"
+        cfg.write_text(
+            '[use_cases]\nenabled = ["vpn-nordvpn"]\n\n[use_cases.vpn-nordvpn]\naccess_token = "placeholder-token"\n'
+        )
+        monkeypatch.setenv("CONWRT_CONFIG", str(cfg))
+        calls = _stub_provider_apis(monkeypatch)
+        from conwrt import commands_configure, commands_profile, postflash
+
+        assert commands_profile.cmd_profile_plan(SimpleNamespace(model_id=None)) == 0
+        assert "use case: vpn-nordvpn" in capsys.readouterr().out
+
+        seen = {}
+        monkeypatch.setattr(commands_configure, "_resolve_configure_options", lambda args, cfg: ("", "", "", "", False))
+        monkeypatch.setattr(commands_configure, "auto_detect_interface", lambda: "")
+        monkeypatch.setattr(
+            commands_configure,
+            "_apply_profile_post_flash",
+            lambda *a, **kw: seen.update(kw) or postflash._apply_profile_post_flash(*a, **kw),
+        )
+        args = SimpleNamespace(
+            ip="192.0.2.1", model_id=None, interface=None, ssh_key=None, password=None, no_password=False,
+            wan_ssh=False, hostname=None, wifi_disable=False, verify=False, lan_ip_mode=None,
+            hostname_pattern=None, serial=None, dry_run=True, transport="ssh", ubus_user="root",
+            ubus_password="", sta_ssid=None, sta_key=None, sta_band=None, sta_encryption=None,
+        )
+
+        assert commands_configure.cmd_configure(args) == 0
+        assert seen.get("dry_run") is True
+        assert "use case: vpn-nordvpn" in capsys.readouterr().out
+        assert calls["credentials"] == calls["endpoint"] > 0 and calls["fx"] == 0
+
+    def test_the_offline_preview_stays_offline_as_it_always_was(self, tmp_path, monkeypatch, capsys):
+        """`conwrt asu-preview` promises that nothing is fetched, and master
+        guarded its whole request for that: a plan that cannot render without
+        a fetch cannot be previewed there. Unchanged here — the one dry run
+        for which that holds, and the only place the guard lives."""
+        cfg = tmp_path / "config.toml"
+        cfg.write_text(
+            '[use_cases]\nenabled = ["vpn-nordvpn"]\n\n[use_cases.vpn-nordvpn]\naccess_token = "placeholder-token"\n'
+        )
+        monkeypatch.setenv("CONWRT_CONFIG", str(cfg))
+
+        def no_builder_request(*_args, **_kwargs):
+            raise AssertionError("the preview reached the builder")
+
+        monkeypatch.setattr(fm, "_http_post_json", no_builder_request)
+        monkeypatch.setattr(fm, "_http_get_json", no_builder_request)
+
+        with pytest.raises(ap.PreviewError, match="the offline preview stayed offline"):
+            ap.build_preview(MODEL, ssh_key_path=_key(tmp_path), no_password=True, flash_method="sysupgrade")
+
+        assert "placeholder-token" not in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
 # The offline preview
 # ---------------------------------------------------------------------------
 

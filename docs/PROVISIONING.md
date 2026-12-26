@@ -172,11 +172,13 @@ The default LAN-IP mode is **mac-hash**: the first-boot script derives
 `10.x.y.1` from the unit's own MAC — every unit gets a unique, collision-free
 address with *no per-unit images* (the pattern the whole industry converges
 on). Set `lan_ip_mode = "static"` + `lan_ip` in your config for a fixed
-address. `--dry-run` prints the exact payload and defaults script without
-submitting, and renders the plan offline: a use case that has to fetch in
-order to render (the NordVPN presets with an access token, tollgate's price
-derivation) stops the dry run instead of fetching. A branch track is still
-resolved from ASU's `latest.json` unless `--offline`.
+address. `--dry-run` prints the exact payload and defaults script and
+submits nothing: no build request reaches the builder, and the refusal above
+comes before any request to the builder. The plan is rendered as for a live
+request — a use case may contact its own provider's API while it renders
+(the NordVPN presets with an access token, tollgate's price derivation) —
+and a branch track is still resolved from ASU's `latest.json` unless
+`--offline`.
 
 ### P2 — Boot-then-apply: stage-2 overlay at sysupgrade
 
