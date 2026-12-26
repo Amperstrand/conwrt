@@ -1802,6 +1802,7 @@ class TestWhatTheFlashTakesFromTheFileIsUnchanged:
         assert entry["defaults_script_hash"] == digest[:16]
 
 # The request these tests send is for the minimum supported release (it was
-# 24.10.0 until 2026-12-26): the minimum is refused before anything else in
-# `cmd_request`, so a 24.10.x default would have answered every test with the
-# wrong refusal. tests/test_version_pins_minimum.py has that gate.
+# 24.10.0 until 2026-12-26): in `cmd_request` a version BELOW the minimum is
+# refused before anything else (the minimum itself is what passes), so a
+# 24.10.x default would have answered every test with the wrong refusal.
+# tests/test_version_pins_minimum.py has that gate.
