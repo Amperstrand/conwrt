@@ -333,8 +333,9 @@ to keep working. The floor is stated once (`docs/version-pins-ssot.md`,
 
 1. **It is refused, not warned.** Plan time (`conwrt plan`, `conwrt apply`,
    `conwrt profile …`, `conwrt flow`), build time (`conwrt source-image`,
-   `conwrt flash --source-image`, the ASU request, `conwrt setup-nor-recovery`,
-   the three `flash-openwrt.sh` recipes) refuse anything below the minimum,
+   `conwrt flash --source-image`, the ASU request (Python's and the Rust
+   `conwrt image`), `conwrt setup-nor-recovery`, the three
+   `flash-openwrt.sh` recipes) refuse anything below the minimum,
    in Rust, in Python and in shell, with one message: the version found, the
    minimum, and the way out. The 24.x plan-time warning became this refusal.
    `apply` and `profile run` judge the release the device reports; `flow run`
@@ -364,11 +365,12 @@ to keep working. The floor is stated once (`docs/version-pins-ssot.md`,
    `openwrt.version` is still `24` (or `snapshot`) is refused by default —
    as its record, with the line, the image published for it, the doors and
    "requalification pending" — on `flow` without `--version`, `lan-migrate`,
-   `request-image` and Rust `plan`. **A unit of that species that already
-   runs 25.12.7 is served only through the doors until the species' record
-   moves**: `--version 25.12.7` (`flow`, `lan-migrate`, `plan`,
-   `flash --request-image` — it targets the species unqualified), or
-   `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`; commands without `--version`
+   `request-image`, Rust `plan` and `conwrt image` without `--release`.
+   **A unit of that species that already runs 25.12.7 is served only through
+   the doors until the species' record moves**: `--version 25.12.7`
+   (`flow`, `lan-migrate`, `plan`, `flash --request-image` — it targets the
+   species unqualified), `--release 25.12.7` (`conwrt image`), or
+   `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`; commands without such a flag
    (`profile …`) name the override as the door. The record moves with a
    flash-and-apply on hardware, never by editing the label.
 6. **In tests, a fixture that merely stands for "a version" names

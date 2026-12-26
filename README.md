@@ -439,8 +439,9 @@ own release over SSH before anything runs. A species still qualified below
 the minimum (`openwrt.version` 24.x, recorded in its model as
 `openwrt.below_minimum`) is refused **by name** on the paths that judge the
 label, with the doors in the message: `--version 25.12.7` where the command
-has it (`flow`, `lan-migrate`, `plan`, `flash --request-image`), the
-override, and "requalification pending" — a unit already on 25.12.7 of such
+has it (`flow`, `lan-migrate`, `plan`, `flash --request-image`;
+`--release 25.12.7` for `conwrt image`), the override, and "requalification
+pending" — a unit already on 25.12.7 of such
 a species is served through those doors until the record moves. The queue:
 [`docs/UPGRADE-TO-25.12.md`](docs/UPGRADE-TO-25.12.md); the record of the
 line: [`docs/DEPRECATION-24.10.md`](docs/DEPRECATION-24.10.md).

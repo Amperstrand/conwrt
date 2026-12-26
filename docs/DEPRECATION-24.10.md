@@ -24,6 +24,7 @@ how a species leaves. The statement of the floor is
 | `conwrt flow run` | **the unit is read first**: its `DISTRIB_RELEASE` over SSH is judged before anything runs. Below the minimum: refused, nothing run. No OpenWrt release reported (stock or other firmware): proceeds — there is no OpenWrt version to judge. The read fails: nothing runs, whatever the override says |
 | `conwrt source-image`, `conwrt flash --source-image`, `make source-image` | **refused** before anything is fetched — pin, env or `--release`, alike |
 | `conwrt flash --request-image`, `firmware-manager.py request`, `conwrt asu-preview` | **refused** before the config is loaded, the cache consulted or ASU asked — and a track is judged again by the release it resolves to |
+| `conwrt image` (the Rust CLI's own request to a builder) | **refused** before the defaults file is read, the cache consulted or the builder asked. An explicit `--release` is any release (the generic refusal); without one, the species' own line by name. A branch track is sent as asked — the builder resolves it |
 | `conwrt setup-nor-recovery` | **refused** before the NOR firmware is downloaded, hashed or written (also under `--dry-run`); its pin is the 25.12.7 image |
 | the three `recipes/*/flash-openwrt.sh` (ASUS Lyra, Linksys WHW03, Linksys MX4200) | an old `--version` (or positional release) is **refused** before the first download, through the shell copy of the rule (`scripts/lib/openwrt-minimum.sh`) |
 
@@ -56,8 +57,9 @@ any side fails all of them.
 `openwrt.version` is a species' qualification claim. When that line is still
 `24`, `24.10` or `snapshot`, the species is refused **as its record** — not
 as whatever its track resolves to — on every path that judges the model's
-label: `flow` without `--version`, `lan-migrate`, `request-image` and Rust
-`plan`. The refusal says what is known about it:
+label: `flow` without `--version`, `lan-migrate`, `request-image`, Rust
+`plan` and `conwrt image` without `--release`. The refusal says what is known
+about it:
 
 ```
 glinet-gl-ar150 is qualified on OpenWrt 24, below the minimum supported release 25.12.7 (owner ruling 2026-12-25: earlier releases lack its security updates and are not supported here): conwrt does not plan, render or build for it on that line. A 25.12.7 image is published for its profile (its openwrt.release pin). Requalification pending: see docs/UPGRADE-TO-25.12.md. To go on now: `--version 25.12.7` targets the species unqualified (what it runs is then your call), or set CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 to proceed on the qualified line, with a warning.
@@ -67,7 +69,8 @@ glinet-gl-ar150 is qualified on OpenWrt 24, below the minimum supported release 
 the doors until the species' record moves:**
 
 - `--version 25.12.7` — on `flow`, `lan-migrate`, `conwrt plan` and
-  `flash --request-image`. It targets the species *unqualified*: the plan is
+  `flash --request-image`; `--release 25.12.7` on `conwrt image`, whose flag
+  is named as the door. It targets the species *unqualified*: the plan is
   for the release named, and what the unit runs is then the operator's call.
   (`apply` and `profile run` judge the release the device reports and need
   no flag; `profile …` has none.)
@@ -156,7 +159,8 @@ the three `opkg`-only package steps needs #1109 first):
 
 1. Flash and apply on a unit, and record it. Until then the species is
    served on a unit that already runs 25.12.7 through `--version 25.12.7`
-   (`flow`, `lan-migrate`, `plan`, `request-image`) or the override.
+   (`flow`, `lan-migrate`, `plan`, `request-image`), `--release 25.12.7`
+   (`conwrt image`), or the override.
 2. In `models/<species>.json`, set `openwrt.version` to `25` and remove
    `openwrt.below_minimum`. Keep `openwrt.release` at 25.12.7 or remove the
    pin (the species follows the default): both fields are then on one line.
@@ -210,6 +214,12 @@ alike). `conwrt asu-preview --all` marks such a row `below`; the live
   against a mocked download server — a pinned model, an unpinned one, an
   explicit override, an older release refused before anything is fetched,
   and the override fetching it with the warning.
+- `apps/conwrt-cli/tests/cli_image_minimum.rs` and the unit test of
+  `conwrt_core::plan::unsupported_version_with` in
+  `crates/conwrt-core/src/plan/tests.rs`: `conwrt image` — a species on its
+  own line refused by name, `--release 25.12.7` its door; an explicit old
+  `--release` the generic refusal; nothing sent for either; the override with
+  its warning; the minimum judged before the fleet-secret gate.
 - `scripts/check_version_pins.py` (`make check-pins`): the census, and a
   failing exit on a missing or a stale `below_minimum` note.
 - `tests/test_generate_site.py`: the bundle offers the default's line only.

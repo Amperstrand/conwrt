@@ -116,7 +116,8 @@ The latest-release layer is enforced by the unit tier, not by the checker:
     `conwrt-profiles` compile gate) and in Python (`derive_target_profile` — every flow
     render and deploy); build time in `conwrt source-image` and
     `conwrt.image_source.fetch_image`; the ASU request (`firmware-manager.py
-    cmd_request`, which also judges the release a track resolves to);
+    cmd_request`, which also judges the release a track resolves to; the Rust
+    `conwrt image`, which sends a track as asked);
     `conwrt setup-nor-recovery` (the NOR firmware it writes); the three
     `flash-openwrt.sh` recipes (the rule's shell copy,
     `scripts/lib/openwrt-minimum.sh`). `flow run` reads the unit's own
@@ -125,8 +126,9 @@ The latest-release layer is enforced by the unit tier, not by the checker:
   - *A species on its own line.* When the version judged is the model's own
     `openwrt.version` and that line is below the minimum, the refusal is the
     model-label one: the species, its line, the image published for it, the
-    doors (`--version 25.12.7` where the command has it; otherwise the
-    override is named as the door) and "requalification pending". A unit of
+    doors (`--version 25.12.7` where the command has it, `--release 25.12.7`
+    for `conwrt image`; otherwise the override is named as the door) and
+    "requalification pending". A unit of
     the species that already runs 25.12.7 is served through those doors
     until the record moves (`docs/DEPRECATION-24.10.md`).
   - *The way out.* `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` (exactly `1`) proceeds with the
