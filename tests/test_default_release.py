@@ -219,6 +219,8 @@ def test_every_release_url_a_model_names_is_supported() -> None:
     strays = []
     for path in sorted(MODELS.glob("*.json")):
         for release in re.findall(r"/releases/([^/]+)/", path.read_text()):
+            if "<" in release:
+                continue  # a placeholder in a template, not a release
             if release_standing(release) != "supported":
                 strays.append(f"{path.name}: /releases/{release}/")
     assert not strays, "\n".join(strays)
