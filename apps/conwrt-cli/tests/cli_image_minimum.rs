@@ -62,7 +62,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// The mock ASU: a build that answers for *model_id*, and a submit mock that
 /// matches only a request for *version*. A request for any other version
 /// matches nothing, gets no answer, and the test fails with it.
-fn mount_asu(server: &MockServer, model_id: &str, version: &str) -> httpmock::Mock<'_> {
+fn mount_asu<'a>(server: &'a MockServer, model_id: &str, version: &str) -> httpmock::Mock<'a> {
     let m = coords(model_id);
     // The submit mock counts hits across every run against this server.
     let submit = server.mock(|when, then| {
