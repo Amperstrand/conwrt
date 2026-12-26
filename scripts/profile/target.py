@@ -20,6 +20,7 @@ import os
 import re
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
@@ -241,6 +242,121 @@ def require_supported_release(
 
 def _warn_stderr(text: str) -> None:
     print(f"WARNING: {text}", file=sys.stderr)
+
+
+# --- The model-label refusal ----------------------------------------------
+#
+# A species' ``openwrt.version`` is its qualification claim. When that line is
+# below the minimum (or names no stable release), the generic refusal — "OpenWrt
+# 24.10.8 is below …" for whatever the track resolved to, or "names no release"
+# offline — says less than is known. This one names the line the species is
+# qualified on, whether an image at or above the minimum is published for its
+# profile, and the doors. A unit of the species that already runs the minimum
+# is served through those doors until the species' record moves
+# (docs/UPGRADE-TO-25.12.md). One wording in both languages, held to
+# tests/fixtures/parity/unsupported_model_label*.txt.
+
+
+@dataclass(frozen=True)
+class ModelLabelRefusal:
+    """The refusal for a species whose own qualified line is refused: the
+    reason (the line, the image, the requalification record) and the doors
+    (which depend on whether the caller has ``--version``)."""
+
+    #: The species (``models/<species>.json``).
+    species: str
+    #: The line the species is qualified on, the image, the record.
+    reason: str
+    #: How to go on now.
+    doors: str
+
+    @property
+    def refusal(self) -> str:
+        """The refusal: the reason, then the doors."""
+        return f"{self.reason}{self.doors}"
+
+    @property
+    def warning(self) -> str:
+        """What is said under the override: the same reason, announced."""
+        return f"{ALLOW_UNSUPPORTED_OPENWRT_ENV}=1 is set: proceeding anyway. {self.reason}"
+
+
+class ModelLabelUnsupported(UnsupportedRelease):
+    """A model-label refusal: the species' own qualified line is below the
+    minimum or names no stable release. The text is
+    :attr:`ModelLabelRefusal.refusal`."""
+
+
+def unsupported_model_label(model: Any, *, has_version_flag: bool) -> Optional[ModelLabelRefusal]:
+    """The model-label refusal for *model*, or ``None`` when the line its
+    ``openwrt.version`` names stands (``25``, ``25.12``, ``25.12.7`` or later).
+
+    *has_version_flag*: whether the caller takes ``--version`` — then
+    ``--version <minimum>`` is the first door (it targets the species
+    unqualified); otherwise the override is the only door and the text says so.
+    """
+    ow = model.get("openwrt", {}) or {}
+    label = str(ow.get("version", ""))
+    standing = release_standing(label)
+    if standing == "supported":
+        return None
+    species = str(model.get("id", ""))
+    if standing == "older":
+        why = (
+            f"below the minimum supported release {MIN_SUPPORTED_RELEASE} (owner ruling 2026-12-25: "
+            f"earlier releases lack its security updates and are not supported here)"
+        )
+    else:
+        why = (
+            f"on a version that names no stable release (the minimum supported release is "
+            f"{MIN_SUPPORTED_RELEASE}, and a security floor cannot be verified against a version "
+            f"that names none)"
+        )
+    pin = ow.get("release")
+    if pin and release_standing(pin) == "supported":
+        image = f"A {pin} image is published for its profile (its openwrt.release pin)."
+    elif pin:
+        image = (
+            f"No image at or above the minimum is published for its profile "
+            f"(its openwrt.release pin stays at {pin})."
+        )
+    else:
+        image = "It has no openwrt.release pin: its image follows the repo default."
+    reason = (
+        f"{species} is qualified on OpenWrt {label}, {why}: conwrt does not plan, render or "
+        f"build for it on that line. {image} Requalification pending: see docs/UPGRADE-TO-25.12.md."
+    )
+    if has_version_flag:
+        doors = (
+            f" To go on now: `--version {MIN_SUPPORTED_RELEASE}` targets the species unqualified "
+            f"(what it runs is then your call), or set {ALLOW_UNSUPPORTED_OPENWRT_ENV}=1 to proceed "
+            f"on the qualified line, with a warning."
+        )
+    else:
+        doors = (
+            f" To go on now: this command has no --version, so {ALLOW_UNSUPPORTED_OPENWRT_ENV}=1 is "
+            f"the door (it proceeds on the qualified line, with a warning)."
+        )
+    return ModelLabelRefusal(species=species, reason=reason, doors=doors)
+
+
+def require_supported_model_label(
+    model: Any,
+    *,
+    has_version_flag: bool,
+    environ: Optional[Mapping[str, str]] = None,
+    warn: Optional[Callable[[str], None]] = None,
+) -> None:
+    """Refuse a species on its own qualified line (:class:`ModelLabelUnsupported`)
+    unless the override is set, in which case the warning is said through
+    *warn* and the caller proceeds."""
+    refusal = unsupported_model_label(model, has_version_flag=has_version_flag)
+    if refusal is None:
+        return
+    if allow_unsupported_openwrt(environ):
+        (warn or _warn_stderr)(refusal.warning)
+        return
+    raise ModelLabelUnsupported(refusal.refusal)
 
 
 def track_parts(version) -> tuple[int, ...] | None:
@@ -677,6 +793,14 @@ def derive_target_profile(
     import ipaddress
 
     ow = model["openwrt"]
+    # The species' own qualified line, when no --version was given and that
+    # line is below the minimum: refused as what it is — the species' record,
+    # with the image, the doors and the requalification named — rather than as
+    # whatever its track resolves to (or fails to, offline).
+    label_warned = False
+    if not version and release_standing(ow.get("version", "")) != "supported":
+        label_warned = allow_unsupported_openwrt()
+        require_supported_model_label(model, has_version_flag=True)
     ver = version or ow["version"]
     # A track ("24", "24.10") is always the latest stable release that
     # carries its numbers (newest_release) — it is never rendered as itself:
@@ -685,8 +809,10 @@ def derive_target_profile(
     # render the track as given; a track no source can name is refused now.
     if track_parts(ver):
         ver = _resolve_track(ver)
-    # the plan-time floor: a render names a release conwrt supports
-    require_supported_release(ver)
+    # the plan-time floor: a render names a release conwrt supports. (Under
+    # the override the species' own line has just been announced: the
+    # release its track resolved to is not announced a second time.)
+    require_supported_release(ver, warn=(lambda _text: None) if label_warned else None)
     lan_subnet = model.get("lan_subnet", "")
     lan_gateway = ""
     if lan_subnet:

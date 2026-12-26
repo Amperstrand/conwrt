@@ -380,6 +380,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="Host ethernet interface (auto-detected if omitted)")
     mig_parser.add_argument("--rollback-secs", type=int, default=60,
                          help="Seconds before the router auto-reverts if the new IP doesn't verify (default 60)")
+    mig_parser.add_argument("--version", default=None, metavar="X.Y.Z",
+                        help="OpenWrt release the unit runs, in place of the model's openwrt.version. A species "
+                             "still qualified below the minimum supported release (25.12.7) is refused without "
+                             "this; name the release the unit runs (e.g. 25.12.7) to migrate it")
 
     doctor_parser = subparsers.add_parser("bench-doctor",
         help="Validate the optional labgrid bench stack (read-only; ABSENT=healthy standalone)")

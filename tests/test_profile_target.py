@@ -134,7 +134,10 @@ def test_an_n_m_track_renders_as_its_release(monkeypatch):
     profile = live.derive_target_profile(pi, version="25.12")
     assert profile["version"] == "25.12.7"
     assert "/releases/25.12.7/" in profile["firmware_url"], profile["firmware_url"]
-    with pytest.raises(live.UnsupportedRelease, match="OpenWrt 24.10.8 is below the minimum"):
+    # without --version that is the species' own line: the model-label
+    # refusal names it (and needs no lookup); an explicit "24.10" is
+    # resolved to 24.10.8 first and then judged like any release
+    with pytest.raises(live.ModelLabelUnsupported, match=r"raspberrypi-4b is qualified on OpenWrt 24\.10, below the minimum"):
         live.derive_target_profile(pi)
     with pytest.raises(live.UnsupportedRelease, match="OpenWrt 24.10.8 is below the minimum"):
         live.derive_target_profile(pi, version="24.10")
@@ -199,14 +202,18 @@ def test_an_unreadable_listing_is_answered_from_the_bundles_record(monkeypatch, 
 def test_offline_a_line_the_bundle_does_not_record_is_refused(monkeypatch, capsys):
     """What #1433 costs offline. The wizard bundle used to stand in for a
     24.x track when the listing could not be read; it records the 25.x line
-    only now. `conwrt flow` on a species qualified on 24.10, without
-    --version and without the listing, is refused — with what was asked,
-    why, and the way out — and the release still renders when it is named."""
+    only now. An explicit 24.10 track, without the listing, is refused — with
+    what was asked, why, and the way out — and the release still renders when
+    it is named. Without --version the species' own line is refused before
+    any lookup, as the species' record (the model-label refusal)."""
     live = _live_module()
     monkeypatch.setattr(live, "openwrt_releases", lambda: [])
     pi = load_model("raspberrypi-4b")
-    with pytest.raises(live.UnresolvedTrack) as refused:
+    with pytest.raises(live.ModelLabelUnsupported, match="raspberrypi-4b is qualified on OpenWrt 24.10") as own_line:
         live.derive_target_profile(pi)
+    assert "could not be read" not in str(own_line.value), "nothing was looked up"
+    with pytest.raises(live.UnresolvedTrack) as refused:
+        live.derive_target_profile(pi, version="24.10")
     assert str(refused.value) == (
         f'track "24.10" names no release — {DOWNLOADS} could not be read, and '
         "wizard-bundle.json records no 24.10.x release. Pass a full release (--version N.M.K).")

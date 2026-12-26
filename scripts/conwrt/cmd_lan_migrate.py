@@ -64,7 +64,9 @@ def cmd_lan_migrate(args: SimpleNamespace) -> int:
     # wait). A model below the minimum supported release is refused here as
     # everywhere: the version found, the minimum, the way out.
     try:
-        profile = derive_target_profile(model, firmware=False)
+        # --version names the release the unit runs: the door for a species
+        # still qualified below the minimum (its label is refused as it is)
+        profile = derive_target_profile(model, version=getattr(args, "version", None), firmware=False)
     except UnsupportedRelease as refusal:
         print(str(refusal), file=sys.stderr)
         return 1

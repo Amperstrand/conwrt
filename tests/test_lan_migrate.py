@@ -7,6 +7,7 @@ from unittest.mock import patch, MagicMock
 
 
 from conwrt import cmd_lan_migrate as M
+from model_loader import load_model
 
 
 def _args(**kw):
@@ -78,3 +79,44 @@ def test_migrate_fails_when_model_has_no_lan_subnet(mock_load):
     mock_load.return_value = {"id": "test", "openwrt": {"target": "ramips/mt7621", "version": "25.12.7", "profile": "test_profile"}, "lan_subnet": ""}
     rc = M.cmd_lan_migrate(_args())
     assert rc == 1
+
+
+# --- a species still qualified below the minimum: --version is the door ----
+
+AR150_LABEL = "glinet-gl-ar150 is qualified on OpenWrt 24, below the minimum supported release 25.12.7"
+
+
+@patch.object(M, "_ssh")
+@patch("conwrt.cmd_lan_migrate.load_model")
+def test_a_species_on_its_own_line_is_refused_by_name_and_nothing_is_run(mock_load, mock_ssh, capsys):
+    """lan-migrate used to have no --version, so the override was the only
+    door for a species still qualified on 24. The refusal names the line, the
+    image published for it, and --version as the first door."""
+    mock_load.return_value = load_model("glinet-gl-ar150")
+    rc = M.cmd_lan_migrate(_args(model_id="glinet-gl-ar150"))
+    assert rc == 1 and not mock_ssh.called
+    err = capsys.readouterr().err
+    assert err.startswith(AR150_LABEL)
+    assert "A 25.12.7 image is published for its profile (its openwrt.release pin)." in err
+    assert "`--version 25.12.7` targets the species unqualified" in err
+    assert "Requalification pending: see docs/UPGRADE-TO-25.12.md" in err
+
+
+@patch.object(M, "_ssh")
+@patch("conwrt.cmd_lan_migrate.load_model")
+def test_version_names_what_the_unit_runs_and_is_the_door(mock_load, mock_ssh):
+    mock_load.return_value = load_model("glinet-gl-ar150")
+    mock_ssh.return_value = SimpleNamespace(returncode=0, stdout="192.168.1.1\n", stderr="")
+    with patch.object(M, "_run", return_value=SimpleNamespace(returncode=0, stdout="10.96.58.1\n", stderr="")):
+        rc = M.cmd_lan_migrate(_args(model_id="glinet-gl-ar150", ip="10.96.58.1", version="25.12.7"))
+    assert rc == 0, "already on the target: the door let it through"
+
+
+@patch("conwrt.cmd_lan_migrate.load_model")
+def test_an_explicit_old_version_on_lan_migrate_is_the_generic_refusal(mock_load, capsys):
+    mock_load.return_value = load_model("glinet-gl-ar150")
+    rc = M.cmd_lan_migrate(_args(model_id="glinet-gl-ar150", version="25.12.6"))
+    assert rc == 1
+    assert capsys.readouterr().err.startswith(
+        "OpenWrt 25.12.6 is below the minimum supported release 25.12.7")
+

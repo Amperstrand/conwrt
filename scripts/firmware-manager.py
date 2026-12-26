@@ -36,11 +36,13 @@ from profile.plan import fleet_secret_steps, undeclared_fleet_secret
 from profile.render import names_a_secret, print_plan, without_secrets
 from profile.target import (
     UnsupportedRelease,
+    allow_unsupported_openwrt,
     bundle_releases,
     newest_release,
     release_standing,
     require_supported_release,
     track_parts,
+    unsupported_model_label,
 )
 
 # ---------------------------------------------------------------------------
@@ -782,12 +784,31 @@ def cmd_request(args: argparse.Namespace) -> int:
     # prints, before the POST — so a dry run answers what the live path
     # would do: the same refusal. CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1
     # proceeds, with the warning said here.
-    try:
-        require_supported_release(requested_version,
-                                  warn=lambda text: loud("WARNING", text))
-    except UnsupportedRelease as refusal:
-        loud("ERROR", str(refusal))
-        return 1
+    #
+    # A species' own qualified line is refused as what it is: when the asked
+    # version is the registry model's openwrt.version and that line is below
+    # the minimum, the refusal names the species, its line, the image
+    # published for it and the doors (--version names what the unit runs).
+    registry_model = _resolve_registry_model(profile)
+    label = (
+        unsupported_model_label(registry_model, has_version_flag=True)
+        if registry_model is not None
+        and str(registry_model.get("openwrt", {}).get("version", "")) == requested_version.strip()
+        else None
+    )
+    if label is not None:
+        if allow_unsupported_openwrt():
+            loud("WARNING", label.warning)
+        else:
+            loud("ERROR", label.refusal)
+            return 1
+    else:
+        try:
+            require_supported_release(requested_version,
+                                      warn=lambda text: loud("WARNING", text))
+        except UnsupportedRelease as refusal:
+            loud("ERROR", str(refusal))
+            return 1
     target: Optional[str] = args.target
     packages_str: Optional[str] = args.packages
     ssh_key_path: Optional[str] = args.ssh_key

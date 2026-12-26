@@ -284,15 +284,13 @@ def _freeze(live, releases):
     live.release_images = lambda release, target_dir: None
 
 
-def test_a_track_is_judged_by_the_release_it_resolves_to():
+def test_an_explicit_track_is_judged_by_the_release_it_resolves_to():
     live = _live_module()
     _freeze(live, ["24.10.8", "25.12.7"])
-    pi = load_model("raspberrypi-4b")  # on the "24.10" track
+    pi = load_model("raspberrypi-4b")  # qualified on "24.10"
     with pytest.raises(live.UnsupportedRelease) as caught:
-        live.derive_target_profile(pi, firmware=False)
-    assert "OpenWrt 24.10.8 is below the minimum" in str(caught.value)
-    with pytest.raises(live.UnsupportedRelease):
         live.derive_target_profile(pi, version="24", firmware=False)
+    assert "OpenWrt 24.10.8 is below the minimum" in str(caught.value)
     # the same model on the supported track renders
     profile = live.derive_target_profile(pi, version="25.12.7", firmware=False)
     assert profile["version"] == "25.12.7" and profile["pkg_manager"] == "apk"
@@ -319,7 +317,14 @@ def test_plan_time_refuses_a_version_that_names_no_release(monkeypatch):
     gs1920 = load_model("zyxel-gs1920-24")  # openwrt.version: "snapshot"
     with pytest.raises(live.UnsupportedRelease) as caught:
         live.derive_target_profile(gs1920, firmware=False)
-    assert str(caught.value) == target.unsupported_release_refusal("snapshot")
+    # its own label: the model-label refusal, which says it names no release
+    assert isinstance(caught.value, live.ModelLabelUnsupported)
+    assert str(caught.value).startswith(
+        "zyxel-gs1920-24 is qualified on OpenWrt snapshot, on a version that names no stable release")
+    # an explicit version that names none: the generic wording
+    with pytest.raises(live.UnsupportedRelease) as explicit:
+        live.derive_target_profile(gs1920, version="snapshot", firmware=False)
+    assert str(explicit.value) == target.unsupported_release_refusal("snapshot")
     # a model file's own release string with a suffix is not a stable release either
     with pytest.raises(live.UnsupportedRelease):
         live.derive_target_profile(gs1920, version="25.12.7-rc1", firmware=False)
@@ -417,7 +422,7 @@ class _PastTheGate(Exception):
     """Raised by the config stub: the request cleared every gate before it."""
 
 
-def _cmd_request(version: str, env=None):
+def _cmd_request(version: str, env=None, profile="glinet-mt3000"):
     """``firmware-manager.py request`` up to ``_load_config``: the exit code,
     what was said on stderr, and whether the request got that far — the
     gate under test is the first thing the command decides, so a request
@@ -430,7 +435,7 @@ def _cmd_request(version: str, env=None):
     import contextlib
     import io
 
-    args = argparse.Namespace(profile="glinet-mt3000", version=version, dry_run=True, offline=True,
+    args = argparse.Namespace(profile=profile, version=version, dry_run=True, offline=True,
                               target=None, packages=None, ssh_key=None)
     err = io.StringIO()
     reached = []
@@ -439,10 +444,12 @@ def _cmd_request(version: str, env=None):
         raise _PastTheGate
 
     code = None
-    with patch.dict("os.environ", env or {}, clear=False), \
+    with patch.dict("os.environ", {}, clear=False), \
          contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()), \
          patch.object(fm, "_load_config", side_effect=config), \
-         patch.object(fm, "_http_post_json", side_effect=AssertionError("the wire is never reached")):
+          patch.object(fm, "_http_post_json", side_effect=AssertionError("the wire is never reached")):
+        os.environ.pop(ALLOW_UNSUPPORTED_OPENWRT_ENV, None)   # the shell never answers
+        os.environ.update(env or {})
         try:
             code = fm.cmd_request(args)
         except _PastTheGate:
@@ -479,3 +486,124 @@ def test_asu_override_passes_the_gate_and_warns():
     assert reached, "the override lets the request through"
     assert code is None
     assert lines == [f"WARNING: {target.unsupported_release_warning('24.10.2')}"], lines
+
+
+# --- the model-label refusal ------------------------------------------------
+
+#: The species the goldens are written for: qualified on 24, its image pin at
+#: the minimum. The Rust tests build the same model.
+FIXTURE_SPECIES = {"id": "fixture-species",
+                   "openwrt": {"target": "x/y", "device": "t,d", "profile": "t_d",
+                               "version": "24", "release": "25.12.7"}}
+GOLDEN_MODEL_LABEL = PARITY / "unsupported_model_label.txt"
+GOLDEN_MODEL_LABEL_NO_FLAG = PARITY / "unsupported_model_label_no_flag.txt"
+
+
+def test_the_model_label_refusal_is_the_shared_golden_in_both_of_its_shapes():
+    with_flag = target.unsupported_model_label(FIXTURE_SPECIES, has_version_flag=True)
+    without = target.unsupported_model_label(FIXTURE_SPECIES, has_version_flag=False)
+    assert with_flag.refusal == _golden(GOLDEN_MODEL_LABEL)
+    assert without.refusal == _golden(GOLDEN_MODEL_LABEL_NO_FLAG)
+    # one reason, two doors: the first sentence of the doors differs only
+    assert with_flag.reason == without.reason
+    assert with_flag.doors != without.doors
+    assert with_flag.refusal.replace(with_flag.doors, without.doors) == without.refusal
+    # and what the override says is the reason, announced
+    assert with_flag.warning == f"{ALLOW_UNSUPPORTED_OPENWRT_ENV}=1 is set: proceeding anyway. {with_flag.reason}"
+    for text in (with_flag.refusal, without.refusal):
+        assert "OpenWrt 24" in text and MIN_SUPPORTED_RELEASE in text
+        assert "docs/UPGRADE-TO-25.12.md" in text and ALLOW_UNSUPPORTED_OPENWRT_ENV in text
+    assert "`--version 25.12.7` targets the species unqualified" in with_flag.refusal
+    assert "this command has no --version" in without.refusal and "--version 25.12.7" not in without.refusal
+
+
+def test_the_model_label_refusal_says_what_is_known_about_the_species():
+    # a species on a track below the minimum whose pin is the minimum's image
+    ar150 = target.unsupported_model_label(load_model("glinet-gl-ar150"), has_version_flag=True)
+    assert ar150.reason.startswith("glinet-gl-ar150 is qualified on OpenWrt 24, below the minimum supported release")
+    assert "A 25.12.7 image is published for its profile (its openwrt.release pin)." in ar150.reason
+    # one whose pin is below the minimum too: no image is claimed
+    blocked = target.unsupported_model_label(dict(FIXTURE_SPECIES, openwrt=dict(
+        FIXTURE_SPECIES["openwrt"], release="24.10.2")), has_version_flag=True)
+    assert ("No image at or above the minimum is published for its profile "
+            "(its openwrt.release pin stays at 24.10.2).") in blocked.reason
+    # one with no pin at all: the default is named, not an image
+    unpinned = target.unsupported_model_label(dict(FIXTURE_SPECIES, openwrt=dict(
+        FIXTURE_SPECIES["openwrt"], release=None)), has_version_flag=True)
+    assert "It has no openwrt.release pin: its image follows the repo default." in unpinned.reason
+    # a label that names no stable release
+    snapshot = target.unsupported_model_label(load_model("zyxel-gs1920-24"), has_version_flag=True)
+    assert snapshot.reason.startswith(
+        "zyxel-gs1920-24 is qualified on OpenWrt snapshot, on a version that names no stable release")
+
+
+@pytest.mark.parametrize("version", AT_OR_ABOVE)
+def test_a_species_on_a_supported_line_has_no_model_label_refusal(version):
+    species = dict(FIXTURE_SPECIES, openwrt=dict(FIXTURE_SPECIES["openwrt"], version=version))
+    assert target.unsupported_model_label(species, has_version_flag=True) is None
+    target.require_supported_model_label(species, has_version_flag=True, environ={}, warn=lambda text: None)
+
+
+def test_the_whole_corpus_is_either_supported_or_carries_a_model_label_refusal():
+    # ties the refusal to the recorded set: exactly the species in
+    # BELOW_MINIMUM_QUALIFICATION (tests/test_default_release.py) get one
+    from model_loader import list_models
+    refused = {m["id"] for m in list_models() if target.unsupported_model_label(m, has_version_flag=True)}
+    assert refused == {
+        "asus-lyra-map-ac2200", "extreme-networks-ws-ap3915i", "glinet-gl-ar150", "glinet-gl-ar300m-lite",
+        "glinet-gl-ar300m-nand", "glinet-gl-ar300m-nor", "glinet-mt6000", "linksys-mx4200-v1",
+        "linksys-whw03-v1", "linksys-whw03-v2", "raspberrypi-4b", "ubnt-edgerouter-x", "virtual-x86-64",
+        "zyxel-wx5600-t0", "zyxel-gs1920-24",
+    }
+
+
+def test_plan_time_refuses_a_species_on_its_own_line_by_name_and_names_the_doors(monkeypatch, capsys):
+    monkeypatch.delenv(ALLOW_UNSUPPORTED_OPENWRT_ENV, raising=False)
+    ar150 = load_model("glinet-gl-ar150")
+    expected = target.unsupported_model_label(ar150, has_version_flag=True).refusal
+    # without --version: the species' record is refused, with its doors
+    with pytest.raises(target.ModelLabelUnsupported) as caught:
+        target.derive_target_profile(ar150, firmware=False)
+    assert str(caught.value) == expected
+    # --version at the minimum: the door — it renders (the species unqualified)
+    assert target.derive_target_profile(ar150, version="25.12.7", firmware=False)["version"] == "25.12.7"
+    # an explicit old --version is the generic refusal, as for any release
+    with pytest.raises(target.UnsupportedRelease) as explicit:
+        target.derive_target_profile(ar150, version="24.10.2", firmware=False)
+    assert str(explicit.value) == target.unsupported_release_refusal("24.10.2")
+    # the override: the same reason, announced, and the species' own track
+    # renders (the listing is the test's own: the tier's freeze records 25.x only)
+    monkeypatch.setenv(ALLOW_UNSUPPORTED_OPENWRT_ENV, "1")
+    live = _live_module()
+    _freeze(live, ["24.10.8", "25.12.7"])
+    assert live.derive_target_profile(ar150, firmware=False)["version"] == "24.10.8"
+    assert capsys.readouterr().err == (
+        "WARNING: "
+        + target.unsupported_model_label(ar150, has_version_flag=True).warning + "\n")
+
+
+def test_the_asu_request_refuses_a_species_on_its_own_line_by_name():
+    # the model's own version is what `flash --request-image` asks for when
+    # --version is not given: refused as the species' record, with --version
+    # as the first door — before the config, the plan, the cache or ASU
+    code, lines, reached = _cmd_request("24", profile="glinet-gl-ar150")
+    assert code == 1 and not reached
+    assert lines == [f"ERROR: {target.unsupported_model_label(load_model('glinet-gl-ar150'), has_version_flag=True).refusal}"]
+    # ... and --version at the minimum is that door
+    code, _lines, reached = _cmd_request(MIN_SUPPORTED_RELEASE, profile="glinet-gl-ar150")
+    assert reached, "past the gate"
+    # an explicit old --version is the generic refusal
+    code, lines, reached = _cmd_request("24.10.2", profile="glinet-gl-ar150")
+    assert code == 1 and not reached
+    assert lines == [f"ERROR: {target.unsupported_release_refusal('24.10.2')}"]
+
+
+def test_the_asu_override_warns_the_model_label_reason():
+    code, lines, reached = _cmd_request("24", profile="glinet-gl-ar150",
+                                        env={ALLOW_UNSUPPORTED_OPENWRT_ENV: "1"})
+    assert reached, "the override lets the request past the gate"
+    assert code is None
+    assert lines == [
+        "WARNING: "
+        + target.unsupported_model_label(load_model("glinet-gl-ar150"), has_version_flag=True).warning]
+
