@@ -124,7 +124,7 @@ Any shell script that modifies device state (uci set, network config, IP changes
 
 conwrt targets OpenWrt 25.x only (owner ruling 2026-12-25; ADR-0017, `docs/adr/ADR-0017-ucode-on-device-layer.md`), and the ucode floor is set by the minimum supported release, 25.12.7 (owner ruling the same day: focus on 25.12.7 or later, for its security updates). On 25.12 ucode is a platform primitive, with rules of its own:
 
-- **The floor is the interpreter shipped by the MINIMUM SUPPORTED release** — today `ucode-2026.07.09~b885dd0f-r5` on 25.12.7 — pinned in `scripts/ucode-toolchain.json`. A newer point release does not move it, and neither does a branch snapshot: it moves only when the minimum supported release moves, which is an owner call. So neither a branch build nor a newer host build says anything about a unit. (Raising conwrt's own plan-time minimum to 25.12.7 everywhere is roadmap item U0b; until then this is a statement about the ucode floor only)
+- **The floor is the interpreter shipped by the MINIMUM SUPPORTED release** — today `ucode-2026.07.09~b885dd0f-r5` on 25.12.7 — pinned in `scripts/ucode-toolchain.json`. A newer point release does not move it, and neither does a branch snapshot: it moves only when the minimum supported release moves, which is an owner call. So neither a branch build nor a newer host build says anything about a unit. (conwrt's own minimum is the same 25.12.7 on every path since U0b, 2026-12-26 — "OpenWrt 25.12.7 is the minimum, everywhere" below — so the two floors move together, in one commit)
 - **The interpreter and its `fs`, `ubus`, `uci` and `uloop` modules may be used on-device like BusyBox applets** — `netifd` depends on them, so every image has them. Declare them in the package anyway. The gate resolves exactly these four and nothing more
 - **Any other `ucode-mod-*` is a declared package dependency**, never a hand-copied `.so` (`docs/nr7101/PINNED-STACK.md`: 32 files under `/usr/share/ucode/wwand/` belonged to no package). `struct` and `math` are in that class: a 25.12.7 image may carry `math`, but nothing guarantees either
 - **Every `.uc` file opens with `'use strict';`** as its first statement: the pragma takes effect where it is written, so a function declared above it is not strict
@@ -320,6 +320,51 @@ write/destructive goform):
 - **realtek-poe fork**: [Amperstrand/realtek-poe](https://github.com/Amperstrand/realtek-poe) — AI experimentation workspace for PoE research on OpenWrt switches. All AI work happens on the `ai-experiments` branch. `main` is a pristine upstream mirror. **Never interact with the upstream `Hurricos/realtek-poe` repo** — only humans may create issues or submit PRs there.
 - **Test hardware**: Two GS1900-8HP A1 devices — one running OpenWrt (SSH), one running ZyXEL stock V2.90 (HTTP). Both accessible via USB ethernet.
 
+## OpenWrt 25.12.7 is the minimum, everywhere (2026-12-26)
+
+Owner ruling, 2026-12-25: *"we should focus on 25.12.7 or later since it has
+important security updates in effect making any previous version no longer
+interesting"* and *"set 25.12.7 as a minimum version across all amperstrand
+projects because of the security issue"*. Anything below it — 25.12.0 to
+25.12.6, every 24.10.x, older — is not a target, not a test leg, not something
+to keep working. The floor is stated once (`docs/version-pins-ssot.md`,
+"Minimum supported release") and held to one literal everywhere by
+`tests/test_version_pins_minimum.py`.
+
+1. **It is refused, not warned.** Plan time (`conwrt plan`, `conwrt apply`,
+   `conwrt profile …`, `conwrt flow`) and build time (`conwrt source-image`,
+   `conwrt flash --source-image`, the ASU request) refuse anything below the
+   minimum, in Rust and in Python, with one message: the version found, the
+   minimum, and the way out. The 24.x plan-time warning became this refusal.
+2. **The way out is one environment variable.** `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`
+   — exactly `1` — proceeds with the same sentence said as a warning. No
+   flag, no model field: a deliberate exception is visible in the shell
+   history and the transcript.
+3. **A version that names no stable release is refused the same way.**
+   `snapshot`, `SNAPSHOT`, an `-rc`, a git-describe string (what a local build
+   reports): a security floor cannot be verified against it. A bare track is
+   its newest stable release — `25` and `25.12` stand.
+4. **A model has two version fields, and they are not the same claim.**
+   `openwrt.release` is the vanilla image pin (what `source-image` downloads):
+   it is 25.12.7 wherever that release publishes the profile's image.
+   `openwrt.version` is the qualification claim (what the ASU path bakes, and
+   what the planner judges offline): it is **not** moved without a 25.12.7
+   flash and apply on hardware. A species below the minimum in either field
+   carries `openwrt.below_minimum` with the reason; `make check-pins` fails
+   on a missing or a stale one. The queue is `docs/DEPRECATION-24.10.md`.
+5. **Tests that pin an older release only for the test's sake** take the
+   `allow_unsupported_openwrt` fixture (`tests/conftest.py`) — an explicit
+   opt-in. A fixture that stands for a default (the QEMU oracle, a model the
+   wizard bakes) is moved to the minimum instead.
+6. **The defaults sit at or above it**: `DEFAULT_RELEASE`, the QEMU oracle
+   (`tests/integration/_pins.py`), the SDK image (`scripts/openwrt-toolchain.json`,
+   one era — the 24.10 one is gone), the mipsel toolchain tarball
+   (`scripts/cross-mipsel.sh`), the example profiles' `min_openwrt`.
+7. **Hardware** follows the boot-media envelope (AGENTS.md above): a unit
+   below the minimum is upgraded with backups, counted doors and the TFTP
+   lifeline armed, or recorded as below-minimum in the bench registry until
+   it is.
+
 ## Offline Device Package Installation
 
 When a router has no internet access (no WAN uplink yet), installing from the
@@ -331,26 +376,28 @@ the unit first:**
 ssh root@<router-ip> "cat /etc/openwrt_release; command -v apk >/dev/null && echo apk || echo opkg"
 ```
 
-- **OpenWrt 25.12 — the default line — uses `apk` and `.apk` files.** `opkg`
-  became `apk`: there is no `opkg` on it, and `.ipk` files do not install.
-- **OpenWrt 24.10 — deprecated — uses `opkg` and `.ipk` files.** It is not
-  gone: 17 species are still pinned to it (`docs/DEPRECATION-24.10.md`), so
-  check before choosing a procedure.
+- **OpenWrt 25.12 — at or above the minimum, 25.12.7 — uses `apk` and
+  `.apk` files.** `opkg` became `apk`: there is no `opkg` on it, and `.ipk`
+  files do not install.
+- **OpenWrt 24.10 — unsupported, below the minimum — uses `opkg` and
+  `.ipk` files.** That procedure is kept for *reading* a unit that still
+  runs it; conwrt refuses to deploy onto one
+  (`docs/DEPRECATION-24.10.md`), so check before choosing a procedure.
 
 The layout below the version is the same on both lines:
 `releases/<version>/packages/<arch>/<feed>/` for ordinary packages, and
 `releases/<version>/targets/<target>/<subtarget>/kmods/<kernel-dir>/` for
 `kmod-*` — NOT the arch feed. The unit names its own feeds:
 `cat /etc/apk/repositories.d/distfeeds.list` (25.12) or `cat
-/etc/opkg/distfeeds.conf` (24.10). The example paths are for OpenWrt 25.12.6 /
-24.10.2, `aarch64_cortex-a53`, `mediatek/filogic`; use what the unit reports.
+/etc/opkg/distfeeds.conf` (24.10). The example paths are for OpenWrt 25.12.7,
+`aarch64_cortex-a53`, `mediatek/filogic`; use what the unit reports.
 
 ### 25.12 units: `apk`
 
 ```bash
 # 1. Feed directories on the host
-REPO_BASE="https://downloads.openwrt.org/releases/25.12.6/targets/mediatek/filogic"
-PACKAGES_BASE="https://downloads.openwrt.org/releases/25.12.6/packages/aarch64_cortex-a53"
+REPO_BASE="https://downloads.openwrt.org/releases/25.12.7/targets/mediatek/filogic"
+PACKAGES_BASE="https://downloads.openwrt.org/releases/25.12.7/packages/aarch64_cortex-a53"
 # kmod-* : one directory under the TARGET, named after the running kernel
 #          (`uname -r` plus a hash — read the name from the index)
 KMODS_BASE="${REPO_BASE}/kmods/<kernel-dir>"     # e.g. kmods/6.12.112-1-<hash>/
