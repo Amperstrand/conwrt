@@ -35,25 +35,54 @@ const GOLDEN_REFUSAL_SNAPSHOT: &str =
     include_str!("../../../../tests/fixtures/parity/unsupported_openwrt_snapshot.txt");
 const GOLDEN_OVERRIDE_2410: &str =
     include_str!("../../../../tests/fixtures/parity/unsupported_openwrt_override_24.10.2.txt");
+/// The model-label refusal's goldens, for the species the Python side
+/// writes them for (`FIXTURE_SPECIES` there).
+const GOLDEN_MODEL_LABEL: &str =
+    include_str!("../../../../tests/fixtures/parity/unsupported_model_label.txt");
+const GOLDEN_MODEL_LABEL_NO_FLAG: &str =
+    include_str!("../../../../tests/fixtures/parity/unsupported_model_label_no_flag.txt");
 
-fn refused(version: &str) -> Unsupported {
+/// What a DEVICE reports below the minimum: the generic refusal.
+fn device_refused(release: &str) -> Unsupported {
+    plan_profile_for_device_with(
+        &DeviceState::OpenWrt,
+        &model_with_version("25.12.7"),
+        &Profile::Sqm(test_sqm_defaults()),
+        Some(release),
+        false,
+    )
+    .expect_err("below the minimum is refused")
+}
+
+/// A species whose own line is below the minimum, planned offline: refused
+/// as its record.
+fn label_refused(version: &str) -> Unsupported {
     plan_profile_with(
         &DeviceState::OpenWrt,
         &model_with_version(version),
         &Profile::Sqm(test_sqm_defaults()),
         false,
     )
-    .expect_err("below the minimum is refused")
+    .expect_err("a species on an old line is refused")
+}
+
+/// A species built from the `openwrt` block the goldens' fixture names.
+fn species(openwrt: &str) -> DeviceModel {
+    let json = format!(
+        "{{\"id\":\"fixture-species\",\"vendor\":\"Fixture\",\"description\":\"d\",\
+          \"openwrt\":{openwrt},\"mac_oui\":[]}}"
+    );
+    serde_json::from_str(&json).expect("fixture species parses")
 }
 
 #[test]
-fn below_the_minimum_is_refused_not_warned() {
+fn a_device_release_below_the_minimum_is_refused_with_the_shared_golden() {
     // Owner ruling 2026-12-25: the 24.x advisory that used to be a plan
     // warning is a refusal now, and it covers 25.12.0 to 25.12.6 as well.
     for version in [
         "24.10.2", "24.10.8", "25.12.6", "25.12.0", "24", "24.10", "23.05.5",
     ] {
-        match refused(version) {
+        match device_refused(version) {
             Unsupported::OpenWrtUnsupported { have, no_release } => {
                 assert_eq!((have.as_str(), no_release), (version, false), "{version}");
             }
@@ -61,14 +90,14 @@ fn below_the_minimum_is_refused_not_warned() {
         }
     }
     // the refusal is the shared golden, and there is no plan to render
-    let text = refused("24.10.2").to_string();
+    let text = device_refused("24.10.2").to_string();
     assert_eq!(text, GOLDEN_REFUSAL_2410.trim_end_matches('\n'));
     assert!(text.contains(MIN_SUPPORTED_OPENWRT));
     assert!(text.contains(ALLOW_UNSUPPORTED_OPENWRT_ENV));
 }
 
 #[test]
-fn a_version_that_names_no_release_is_refused() {
+fn a_device_release_that_names_no_release_is_refused() {
     // A security floor cannot be verified against `snapshot`, an -rc or a
     // git-describe string: refused like an older one, with its own wording.
     for version in [
@@ -79,7 +108,7 @@ fn a_version_that_names_no_release_is_refused() {
         "r28739-d6b9",
         "",
     ] {
-        match refused(version) {
+        match device_refused(version) {
             Unsupported::OpenWrtUnsupported { have, no_release } => {
                 assert!(no_release, "{version}: {have}");
                 assert_eq!(have, version);
@@ -88,7 +117,7 @@ fn a_version_that_names_no_release_is_refused() {
         }
     }
     assert_eq!(
-        refused("snapshot").to_string(),
+        device_refused("snapshot").to_string(),
         GOLDEN_REFUSAL_SNAPSHOT.trim_end_matches('\n')
     );
     // a line that names a below-minimum family is "older", whatever follows it
@@ -100,15 +129,104 @@ fn a_version_that_names_no_release_is_refused() {
 }
 
 #[test]
-fn at_or_above_the_minimum_plans_without_a_warning() {
+fn a_species_on_an_old_line_is_refused_as_its_record() {
+    // Offline the model's claim is the species' record. It is refused with
+    // the model-label refusal — the line, the image, the doors, the
+    // requalification — never as whatever its track resolves to.
+    for version in ["24", "24.10", "24.10.2", "25.12.6", "snapshot"] {
+        match label_refused(version) {
+            Unsupported::ModelLabelUnsupported { text } => {
+                assert!(
+                    text.starts_with(&format!("test-model is qualified on OpenWrt {version},")),
+                    "{version}: {text}"
+                );
+                assert!(
+                    text.contains("Requalification pending: see docs/UPGRADE-TO-25.12.md"),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("`--version 25.12.7` targets the species unqualified"),
+                    "{text}"
+                );
+                assert!(!text.contains("this command has no --version"), "{text}");
+            }
+            other => panic!("{version} must be refused as its record, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn the_model_label_refusal_is_the_shared_golden_in_both_of_its_shapes() {
+    let qualified = species(
+        "{\"target\":\"x/y\",\"device\":\"t,d\",\"profile\":\"t_d\",\"version\":\"24\",\
+          \"release\":\"25.12.7\"}",
+    );
+    let with_flag = unsupported_model_label(&qualified, true).expect("qualified on 24");
+    assert_eq!(
+        with_flag.to_string(),
+        GOLDEN_MODEL_LABEL.trim_end_matches('\n')
+    );
+    let without = unsupported_model_label(&qualified, false).expect("qualified on 24");
+    assert_eq!(
+        without.to_string(),
+        GOLDEN_MODEL_LABEL_NO_FLAG.trim_end_matches('\n')
+    );
+    // one reason, two doors
+    assert_eq!(with_flag.reason, without.reason);
+    assert_ne!(with_flag.doors, without.doors);
+    assert_eq!(
+        with_flag.warning(),
+        format!(
+            "{ALLOW_UNSUPPORTED_OPENWRT_ENV}=1 is set: proceeding anyway. {}",
+            with_flag.reason
+        )
+    );
+    // what is known about the species: a pin below the minimum, no pin at
+    // all, a line that names no release
+    let blocked = species(
+        "{\"target\":\"x/y\",\"device\":\"t,d\",\"profile\":\"t_d\",\"version\":\"24\",\
+          \"release\":\"24.10.2\"}",
+    );
+    assert!(
+        unsupported_model_label(&blocked, true)
+            .expect("qualified on 24")
+            .reason
+            .contains("its openwrt.release pin stays at 24.10.2")
+    );
+    let unpinned =
+        species("{\"target\":\"x/y\",\"device\":\"t,d\",\"profile\":\"t_d\",\"version\":\"24\"}");
+    assert!(
+        unsupported_model_label(&unpinned, true)
+            .expect("qualified on 24")
+            .reason
+            .contains("It has no openwrt.release pin: its image follows the repo default.")
+    );
+    let snapshot = species(
+        "{\"target\":\"x/y\",\"device\":\"t,d\",\"profile\":\"t_d\",\"version\":\"snapshot\"}",
+    );
+    assert!(
+        unsupported_model_label(&snapshot, true)
+            .expect("names no release")
+            .reason
+            .starts_with(
+                "fixture-species is qualified on OpenWrt snapshot, on a version that names no \
+                 stable release"
+            )
+    );
+}
+
+#[test]
+fn a_species_on_a_supported_line_has_no_model_label_refusal() {
     // A track is its newest stable release: `25` and `25.12` are supported
     // while the newest 25.x is at least 25.12.7.
     for version in [
         "25.12.7", "25.12.10", "25.13.0", "26", "26.1.0", "25", "25.12",
     ] {
+        let model = model_with_version(version);
+        assert!(unsupported_model_label(&model, true).is_none(), "{version}");
         let plan = plan_profile_with(
             &DeviceState::OpenWrt,
-            &model_with_version(version),
+            &model,
             &Profile::Sqm(test_sqm_defaults()),
             false,
         )
@@ -119,10 +237,12 @@ fn at_or_above_the_minimum_plans_without_a_warning() {
 
 #[test]
 fn the_override_plans_with_the_warning_as_a_comment() {
-    let plan = plan_profile_with(
+    // what a device reports: the generic warning, the shared golden
+    let plan = plan_profile_for_device_with(
         &DeviceState::OpenWrt,
-        &model_with_version("24.10.2"),
+        &model_with_version("25.12.7"),
         &Profile::Sqm(test_sqm_defaults()),
+        Some("24.10.2"),
         true,
     )
     .expect("the override plans an unsupported release");
@@ -141,6 +261,23 @@ fn the_override_plans_with_the_warning_as_a_comment() {
         command.is_none(),
         "warning must render as a comment line only"
     );
+    // the species' own line: the model-label warning — the same reason
+    let qualified = species(
+        "{\"target\":\"x/y\",\"device\":\"t,d\",\"profile\":\"t_d\",\"version\":\"24\",\
+          \"release\":\"25.12.7\"}",
+    );
+    let plan = plan_profile_with(
+        &DeviceState::OpenWrt,
+        &qualified,
+        &Profile::Sqm(test_sqm_defaults()),
+        true,
+    )
+    .expect("the override plans a species on its own line");
+    assert_eq!(plan.warnings.len(), 1);
+    assert!(plan.warnings[0].starts_with(
+        "CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 is set: proceeding anyway. fixture-species is \
+         qualified on OpenWrt 24, below the minimum supported release 25.12.7"
+    ));
     // a supported release with the override set says nothing
     let clean = plan_profile_with(
         &DeviceState::OpenWrt,

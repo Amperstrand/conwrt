@@ -395,6 +395,106 @@ pub fn unsupported_openwrt_warning(version: &str) -> Option<String> {
     }
 }
 
+/// The refusal for a species whose OWN qualified line — `openwrt.version` as
+/// the model writes it — is below [`MIN_SUPPORTED_OPENWRT`] or names no
+/// stable release. The generic refusal says "OpenWrt 24.10.8 is below …" for
+/// whatever the track resolved to, or "names no release" offline; this one
+/// says what is known about the species: the line it is qualified on, whether
+/// an image at or above the minimum is published for its profile, and the
+/// doors. A unit of the species that already runs the minimum is served
+/// through those doors until the species' record moves
+/// (docs/UPGRADE-TO-25.12.md). One wording with `profile/target.py`, held to
+/// `tests/fixtures/parity/unsupported_model_label*.txt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelLabelRefusal {
+    /// The line the species is qualified on, the image, the record.
+    pub reason: String,
+    /// How to go on now: `--version` where the caller has it, the override.
+    pub doors: String,
+}
+
+impl ModelLabelRefusal {
+    /// What is said under the override: the same reason, announced.
+    #[must_use]
+    pub fn warning(&self) -> String {
+        format!(
+            "{ALLOW_UNSUPPORTED_OPENWRT_ENV}=1 is set: proceeding anyway. {}",
+            self.reason
+        )
+    }
+}
+
+impl fmt::Display for ModelLabelRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}", self.reason, self.doors)
+    }
+}
+
+/// The model-label refusal for `model`: [`None`] when the line its
+/// `openwrt.version` names stands (`25`, `25.12`, `25.12.7` or later).
+///
+/// `has_version_flag`: whether the caller takes `--version` — then
+/// `--version <minimum>` is the first door (it targets the species
+/// unqualified); otherwise the override is the only door and the text says
+/// so.
+#[must_use]
+pub fn unsupported_model_label(
+    model: &DeviceModel,
+    has_version_flag: bool,
+) -> Option<ModelLabelRefusal> {
+    let label = model.openwrt.version.as_str();
+    let standing = release_standing(label);
+    if standing == ReleaseStanding::Supported {
+        return None;
+    }
+    let species = model.id.as_str();
+    let why = if standing == ReleaseStanding::Older {
+        format!(
+            "below the minimum supported release {MIN_SUPPORTED_OPENWRT} (owner ruling \
+             2026-12-25: earlier releases lack its security updates and are not supported here)"
+        )
+    } else {
+        format!(
+            "on a version that names no stable release (the minimum supported release is \
+             {MIN_SUPPORTED_OPENWRT}, and a security floor cannot be verified against a version \
+             that names none)"
+        )
+    };
+    let pin = model
+        .openwrt
+        .extras
+        .get("release")
+        .and_then(|value| value.as_str());
+    let image = match pin {
+        Some(pin) if release_standing(pin) == ReleaseStanding::Supported => {
+            format!("A {pin} image is published for its profile (its openwrt.release pin).")
+        }
+        Some(pin) => format!(
+            "No image at or above the minimum is published for its profile (its \
+             openwrt.release pin stays at {pin})."
+        ),
+        None => "It has no openwrt.release pin: its image follows the repo default.".to_string(),
+    };
+    let reason = format!(
+        "{species} is qualified on OpenWrt {label}, {why}: conwrt does not plan, render or \
+         build for it on that line. {image} Requalification pending: see \
+         docs/UPGRADE-TO-25.12.md."
+    );
+    let doors = if has_version_flag {
+        format!(
+            " To go on now: `--version {MIN_SUPPORTED_OPENWRT}` targets the species unqualified \
+             (what it runs is then your call), or set {ALLOW_UNSUPPORTED_OPENWRT_ENV}=1 to proceed \
+             on the qualified line, with a warning."
+        )
+    } else {
+        format!(
+            " To go on now: this command has no --version, so {ALLOW_UNSUPPORTED_OPENWRT_ENV}=1 is \
+             the door (it proceeds on the qualified line, with a warning)."
+        )
+    };
+    Some(ModelLabelRefusal { reason, doors })
+}
+
 /// Whether a value of [`ALLOW_UNSUPPORTED_OPENWRT_ENV`] is the operator
 /// saying so: exactly `1`.
 #[must_use]
@@ -887,6 +987,15 @@ pub enum Unsupported {
         /// string) rather than ordering below the minimum.
         no_release: bool,
     },
+    /// The species' own qualified line (`openwrt.version`) is below the
+    /// minimum supported release, or names no stable release. `text` is
+    /// [`unsupported_model_label`]'s refusal for the model: the line, the
+    /// image, the doors and the requalification record. The override turns
+    /// it into the plan's warning.
+    ModelLabelUnsupported {
+        /// The refusal as [`ModelLabelRefusal`]'s `Display` writes it.
+        text: String,
+    },
 }
 
 impl fmt::Display for Unsupported {
@@ -907,6 +1016,7 @@ impl fmt::Display for Unsupported {
             Unsupported::OpenWrtUnsupported { have, no_release } => {
                 write!(f, "{}", unsupported_openwrt_refusal_text(have, *no_release))
             }
+            Unsupported::ModelLabelUnsupported { text } => write!(f, "{text}"),
         }
     }
 }

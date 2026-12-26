@@ -41,12 +41,12 @@ pub use fingerprint::{FingerprintReport, OpenwrtRelease, confirm, parse_openwrt_
 pub use identify::{MatchKind, ModelMatch, identify_by_mac};
 pub use mock::MockProber;
 pub use plan::{
-    ALLOW_UNSUPPORTED_OPENWRT_ENV, MIN_SUPPORTED_OPENWRT, NotReverted, Plan, PlanOp, Profile,
-    ReleaseStanding, RollbackLimits, ServiceAction, SqmProfile, UciValue, Unsupported,
-    VerificationCheck, parse_openwrt_version, plan_profile, plan_profile_for_device,
+    ALLOW_UNSUPPORTED_OPENWRT_ENV, MIN_SUPPORTED_OPENWRT, ModelLabelRefusal, NotReverted, Plan,
+    PlanOp, Profile, ReleaseStanding, RollbackLimits, ServiceAction, SqmProfile, UciValue,
+    Unsupported, VerificationCheck, parse_openwrt_version, plan_profile, plan_profile_for_device,
     plan_profile_for_device_with, plan_profile_with, release_standing, render_shell,
-    unsupported_openwrt, unsupported_openwrt_allowed, unsupported_openwrt_refusal_text,
-    unsupported_openwrt_warning,
+    unsupported_model_label, unsupported_openwrt, unsupported_openwrt_allowed,
+    unsupported_openwrt_refusal_text, unsupported_openwrt_warning,
 };
 pub use ssh::{
     HostKeyView, MemoryTrustStore, Refusal, RefusalReason, TrustDecision, TrustMode, TrustedHow,

@@ -39,12 +39,24 @@ pub use profiles::*;
 pub use render::render_shell;
 use types::*;
 pub use types::{
-    ALLOW_UNSUPPORTED_OPENWRT_ENV, MIN_SUPPORTED_OPENWRT, NotReverted, Plan, PlanOp, Profile,
-    ReleaseStanding, RollbackLimits, ServiceAction, UciValue, Unsupported, VerificationCheck,
-    allow_unsupported_value, leading_release_numbers, parse_openwrt_version, release_standing,
-    unsupported_openwrt, unsupported_openwrt_allowed, unsupported_openwrt_refusal_text,
-    unsupported_openwrt_warning,
+    ALLOW_UNSUPPORTED_OPENWRT_ENV, MIN_SUPPORTED_OPENWRT, ModelLabelRefusal, NotReverted, Plan,
+    PlanOp, Profile, ReleaseStanding, RollbackLimits, ServiceAction, UciValue, Unsupported,
+    VerificationCheck, allow_unsupported_value, leading_release_numbers, parse_openwrt_version,
+    release_standing, unsupported_model_label, unsupported_openwrt, unsupported_openwrt_allowed,
+    unsupported_openwrt_refusal_text, unsupported_openwrt_warning,
 };
+
+/// What a plan's version gate judges: the species' own qualified line
+/// (`openwrt.version`, offline planning), or the release a device reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Judged {
+    /// The model's claim: refused, when below the minimum, as the species'
+    /// record ([`unsupported_model_label`]).
+    ModelLabel,
+    /// What the device runs: refused, when below the minimum, as any release
+    /// ([`unsupported_openwrt`]).
+    DeviceRelease,
+}
 
 #[cfg(test)]
 mod tests;
@@ -88,7 +100,13 @@ pub fn plan_profile_for_device_with(
     if let Some(live) = live_release.map(str::trim).filter(|live| !live.is_empty()) {
         let mut live_model = model.clone();
         live_model.openwrt.version = live.to_string();
-        return plan_profile_with(state, &live_model, profile, allow_unsupported);
+        return plan_judged(
+            state,
+            &live_model,
+            profile,
+            Judged::DeviceRelease,
+            allow_unsupported,
+        );
     }
     plan_profile_with(state, model, profile, allow_unsupported)
 }
@@ -97,11 +115,16 @@ pub fn plan_profile_for_device_with(
 /// against the species-level model claim (offline planning — prefer
 /// [`plan_profile_for_device`] when the live release is known).
 ///
-/// Refuses a version below [`MIN_SUPPORTED_OPENWRT`], or one that names no
-/// stable release ([`unsupported_openwrt`]), unless
-/// [`ALLOW_UNSUPPORTED_OPENWRT_ENV`] is set — then the refusal is the
-/// plan's warning instead. [`plan_profile_with`] takes the override as a
-/// value; this wrapper's is the only environment read.
+/// Refuses the species' own line when it is below [`MIN_SUPPORTED_OPENWRT`]
+/// or names no stable release — as the species' record
+/// ([`unsupported_model_label`]: the line, the image published for it, the
+/// doors, the requalification), unless [`ALLOW_UNSUPPORTED_OPENWRT_ENV`] is
+/// set, and then that refusal is the plan's warning instead. What a device
+/// reports is judged instead by [`plan_profile_for_device`]. An operator who
+/// wants a plan for another release than the label puts that release in the
+/// model's `openwrt.version` (`conwrt plan --version`). [`plan_profile_with`]
+/// takes the override as a value; this wrapper's is the only environment
+/// read.
 ///
 /// Pure otherwise: consumes the already-classified state, model facts, and
 /// the profile; performs no I/O and touches no provider.
@@ -119,6 +142,18 @@ pub fn plan_profile_with(
     state: &DeviceState,
     model: &DeviceModel,
     profile: &Profile,
+    allow_unsupported: bool,
+) -> Result<Plan, Unsupported> {
+    plan_judged(state, model, profile, Judged::ModelLabel, allow_unsupported)
+}
+
+/// The planner under both judgements: everything but the version gate is
+/// the same for the species' claim and for a device's release.
+fn plan_judged(
+    state: &DeviceState,
+    model: &DeviceModel,
+    profile: &Profile,
+    judged: Judged,
     allow_unsupported: bool,
 ) -> Result<Plan, Unsupported> {
     if *state != DeviceState::OpenWrt {
@@ -191,12 +226,28 @@ pub fn plan_profile_with(
     // older, and a version that names no stable release are not planned.
     // With the override the same sentence is the plan's warning: every
     // caller prints it, and the render writes it as a comment.
-    match unsupported_openwrt(&model.openwrt.version) {
-        None => {}
-        Some(_) if allow_unsupported => plan
-            .warnings
-            .push(unsupported_openwrt_warning(&model.openwrt.version).unwrap_or_default()),
-        Some(refusal) => return Err(refusal),
+    match judged {
+        // The species' own line: refused as its record — the line it is
+        // qualified on, the image published for it, the doors (`--version`
+        // for a plan), the requalification — never as whatever its track
+        // resolves to.
+        Judged::ModelLabel => match unsupported_model_label(model, true) {
+            None => {}
+            Some(refusal) if allow_unsupported => plan.warnings.push(refusal.warning()),
+            Some(refusal) => {
+                return Err(Unsupported::ModelLabelUnsupported {
+                    text: refusal.to_string(),
+                });
+            }
+        },
+        // What the device runs: any release, judged alike.
+        Judged::DeviceRelease => match unsupported_openwrt(&model.openwrt.version) {
+            None => {}
+            Some(_) if allow_unsupported => plan
+                .warnings
+                .push(unsupported_openwrt_warning(&model.openwrt.version).unwrap_or_default()),
+            Some(refusal) => return Err(refusal),
+        },
     }
     Ok(plan)
 }

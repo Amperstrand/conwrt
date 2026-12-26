@@ -24,8 +24,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use conwrt_core::plan::{
-    Plan, PlanOp, ServiceAction, UciValue, Unsupported, VerificationCheck, unsupported_openwrt,
-    unsupported_openwrt_warning,
+    Plan, PlanOp, ServiceAction, UciValue, Unsupported, VerificationCheck, unsupported_model_label,
+    unsupported_openwrt, unsupported_openwrt_warning,
 };
 use conwrt_core::{DeviceState, parse_openwrt_version};
 use conwrt_types::DeviceModel;
@@ -261,10 +261,11 @@ fn gate(
 /// The minimum supported release (owner ruling 2026-12-25;
 /// `conwrt_core::plan::MIN_SUPPORTED_OPENWRT`): the repo-wide floor, where
 /// `gate_version_floor` is the profile's own. Judged against the release the
-/// device reports when it reported one, else against the model's claim —
-/// the same rule as `conwrt_core::plan::plan_profile`. `Ok(Some(warning))`
-/// when the override is set and the version is unsupported: the sentence the
-/// refusal would have carried.
+/// device reports when it reported one — as any release — else against the
+/// model's own line, as the species' record (`ModelLabelRefusal`: the line,
+/// the image, the doors; `profile` has no `--version`, so the override is
+/// the door it names). `Ok(Some(warning))` when the override is set and the
+/// version is unsupported: the sentence the refusal would have carried.
 fn gate_minimum(
     model: &DeviceModel,
     live: Option<&LiveState>,
@@ -274,16 +275,22 @@ fn gate_minimum(
         .and_then(|live| live.release.as_deref())
         .map(str::trim)
         .filter(|reported| !reported.is_empty());
-    let judged = match reported {
-        Some(reported) => reported,
-        None => model.openwrt.version.as_str(),
-    };
-    match (unsupported_openwrt(judged), allow_unsupported) {
+    if let Some(reported) = reported {
+        return match (unsupported_openwrt(reported), allow_unsupported) {
+            (None, _) => Ok(None),
+            (Some(_), true) => Ok(Some(
+                unsupported_openwrt_warning(reported).unwrap_or_default(),
+            )),
+            (Some(refusal), false) => Err(refusal.into()),
+        };
+    }
+    match (unsupported_model_label(model, false), allow_unsupported) {
         (None, _) => Ok(None),
-        (Some(_), true) => Ok(Some(
-            unsupported_openwrt_warning(judged).unwrap_or_default(),
-        )),
-        (Some(refusal), false) => Err(refusal.into()),
+        (Some(refusal), true) => Ok(Some(refusal.warning())),
+        (Some(refusal), false) => Err(Unsupported::ModelLabelUnsupported {
+            text: refusal.to_string(),
+        }
+        .into()),
     }
 }
 
@@ -1150,10 +1157,13 @@ fn compile_hooks(
 /// [`Compiled::instantiate`]); pass `None` for an offline render.
 ///
 /// A version below the minimum supported release (25.12.7), or one that
-/// names no stable release, fails the gate like a missing capability —
-/// unless `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1` is set, and then the warning
-/// is the plan's. [`compile_with`] takes the override as a value; this
-/// wrapper's is the only environment read.
+/// names no stable release, fails the gate like a missing capability — as
+/// the species' record when it is the model's own line
+/// (`conwrt_core::plan::unsupported_model_label`: `profile` has no
+/// `--version`, so the override is the door it names), as any release when
+/// it is what the device reports — unless `CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1`
+/// is set, and then the warning is the plan's. [`compile_with`] takes the
+/// override as a value; this wrapper's is the only environment read.
 ///
 /// # Errors
 ///

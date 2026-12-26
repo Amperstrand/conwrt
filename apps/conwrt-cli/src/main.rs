@@ -655,6 +655,12 @@ enum Command {
         /// Directory containing `*.json` model files.
         #[arg(long, default_value = "models")]
         dir: PathBuf,
+        /// OpenWrt release to plan for, in place of the model's own
+        /// `openwrt.version`. A species still qualified below the minimum
+        /// supported release (25.12.7) is refused without it; name the
+        /// release the unit runs (e.g. 25.12.7) to plan it.
+        #[arg(long)]
+        version: Option<String>,
     },
 }
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -2004,7 +2010,15 @@ fn main() -> ExitCode {
             ip,
             scenario,
             dir,
-        } => cmd_plan(profile_args, &model_id, ip, scenario, &dir),
+            version,
+        } => cmd_plan(
+            profile_args,
+            &model_id,
+            ip,
+            scenario,
+            &dir,
+            version.as_deref(),
+        ),
         Command::Profile { action } => {
             let (action, target, execute) = action.split();
             desired::cmd_profile(desired::ProfileFileArgs {
@@ -2192,6 +2206,7 @@ fn cmd_plan(
     ip: IpAddr,
     scenario: ScenarioChoice,
     dir: &Path,
+    version: Option<&str>,
 ) -> ExitCode {
     let (registry, _) = load_registry(dir);
     let model = match registry.models().iter().find(|m| m.id == model_id) {
@@ -2200,6 +2215,17 @@ fn cmd_plan(
             eprintln!("unknown model id {model_id:?} (see `conwrt models`)");
             return ExitCode::from(2);
         }
+    };
+    // `--version` plans for the release the operator names — the door for a
+    // species still qualified below the minimum (its own line is refused as
+    // the species' record): judged like any release, not as the label.
+    let model = match version.map(str::trim).filter(|version| !version.is_empty()) {
+        Some(version) => {
+            let mut for_release = model.clone();
+            for_release.openwrt.version = version.to_string();
+            for_release
+        }
+        None => model,
     };
     let mut prober = MockProber::responding(ip, scenario.named());
     let diagnosis = match pollster::block_on(diagnose(&mut prober, ip, registry.models())) {
