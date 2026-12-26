@@ -106,7 +106,6 @@ fn a_device_release_that_names_no_release_is_refused() {
         "25.12.7-rc1",
         "25.12-SNAPSHOT",
         "r28739-d6b9",
-        "",
     ] {
         match device_refused(version) {
             Unsupported::OpenWrtUnsupported { have, no_release } => {
@@ -126,6 +125,19 @@ fn a_device_release_that_names_no_release_is_refused() {
         release_standing("25.12-SNAPSHOT"),
         ReleaseStanding::NoRelease
     );
+    // An empty report is no report, not a release that names none: nothing
+    // was read from the device, so the model's claim governs, as for `None`.
+    // (`release_standing("")` is NoRelease — the planner never sees it.)
+    for nothing in [None, Some(""), Some("  ")] {
+        plan_profile_for_device_with(
+            &DeviceState::OpenWrt,
+            &model_with_version("25.12.7"),
+            &Profile::Sqm(test_sqm_defaults()),
+            nothing,
+            false,
+        )
+        .expect("nothing reported: the model's claim governs");
+    }
 }
 
 #[test]
