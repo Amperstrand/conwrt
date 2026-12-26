@@ -37,9 +37,9 @@ Already ucode and staying so: the one-shot pbr patcher
   +ucode-mod-ubus`. Add it to `packaging/nr7101/config.tollgate`. Deferred to U3:
   until there is a product to ship, the package would carry prototypes only.
 - **U0b — own PR: raise conwrt's minimum OpenWrt to 25.12.7 everywhere** (policy floor
-  in the pins SSOT, plan-time check in Rust and Python, model pins, wizard bundle). The
-  ucode pin already treats 25.12.7 as the minimum supported release; nothing else in
-  conwrt enforces it.
+  in the pins SSOT, plan-time check in Rust and Python, model pins, wizard bundle; 24.10
+  recipes become history). The ucode pin already treats 25.12.7 as the minimum supported
+  release; nothing else in conwrt enforces it.
 
 Done when: a `.uc` file that does not compile on the floor interpreter fails CI; and
 the applier runs on a real unit at or above the minimum supported release.
