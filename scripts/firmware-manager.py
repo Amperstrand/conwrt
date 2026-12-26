@@ -344,12 +344,27 @@ def defaults_sha256(defaults_script: Optional[str]) -> str:
 _DEFAULT_PORT = {"http": 80, "https": 443}
 
 
+# What stands at the ends of a URL is no part of it: urlsplit drops leading
+# C0 controls itself, the URL parser reqwest uses does the same, and a shell
+# hands a trailing newline or an environment's stray control character
+# along. Both gates trim whitespace and C0 controls at both ends alike — the
+# Rust gate used to trim Unicode whitespace only, so `https://HOST\x1c` was
+# self-hosted here and no origin there (#1454 review). What remains of the
+# host is then held to `_host_fault`.
+_EDGE_CHARS_RE = re.compile(r"^[\s\x00-\x1f]+|[\s\x00-\x1f]+$")
+
+
+def _trim_ends(url: str) -> str:
+    """*url* without its leading and trailing whitespace and C0 controls."""
+    return _EDGE_CHARS_RE.sub("", str(url))
+
+
 def _split_url(url: str) -> Optional[tuple[urllib.parse.SplitResult, Optional[int]]]:
     """*url* as (parts, port) when it is a plain http(s) URL with a host — no
     userinfo, a port that parses (None when none is written). None otherwise:
     no scheme, a bare host name, a bad port."""
     try:
-        parts = urllib.parse.urlsplit(str(url).strip())
+        parts = urllib.parse.urlsplit(_trim_ends(url))
         if parts.scheme.lower() not in _DEFAULT_PORT or not parts.hostname:
             return None
         if parts.username is not None or parts.password is not None:
@@ -504,9 +519,10 @@ def _is_public(origin: Optional[tuple[str, str, int]]) -> bool:
 
 def _listed_entries(env: Optional[Mapping[str, str]]) -> list[str]:
     """The entries of ``CONWRT_SELF_HOSTED_ASU`` in *env* (the process
-    environment by default): comma- or whitespace-separated."""
+    environment by default): comma-, whitespace- or C0-control-separated —
+    the same three the Rust gate separates on."""
     environ = os.environ if env is None else env
-    return [entry for entry in re.split(r"[,\s]+", str(environ.get(ENV_SELF_HOSTED_ASU, "")).strip()) if entry]
+    return [entry for entry in re.split(r"[,\s\x00-\x1f]+", str(environ.get(ENV_SELF_HOSTED_ASU, ""))) if entry]
 
 
 def asu_is_self_hosted(base: str, env: Optional[Mapping[str, str]] = None) -> bool:

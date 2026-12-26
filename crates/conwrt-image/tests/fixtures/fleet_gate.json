@@ -260,6 +260,54 @@
       "self_hosted": false
     },
     {
+      "id": "own-trailing-information-separator",
+      "base": "https://asu.example.org\u001c",
+      "listed": "https://asu.example.org",
+      "self_hosted": true
+    },
+    {
+      "id": "own-leading-control",
+      "base": "\u0001https://asu.example.org",
+      "listed": "https://asu.example.org",
+      "self_hosted": true
+    },
+    {
+      "id": "own-trailing-control",
+      "base": "https://asu.example.org\u0001",
+      "listed": "https://asu.example.org",
+      "self_hosted": true
+    },
+    {
+      "id": "own-nbsp-at-the-end",
+      "base": "https://asu.example.org\u00a0",
+      "listed": "https://asu.example.org",
+      "self_hosted": true
+    },
+    {
+      "id": "own-ends-trimmed-on-both-sides",
+      "base": " \u0001\thttps://asu.example.org\n\u001f ",
+      "listed": "https://asu.example.org",
+      "self_hosted": true
+    },
+    {
+      "id": "own-after-a-control-in-the-listing",
+      "base": "https://asu.example.org",
+      "listed": "https://other.example.org\u001chttps://asu.example.org",
+      "self_hosted": true
+    },
+    {
+      "id": "own-control-inside-the-host",
+      "base": "https://asu.example.org\u0001.evil.example",
+      "listed": "https://asu.example.org",
+      "self_hosted": false
+    },
+    {
+      "id": "public-with-a-trailing-control",
+      "base": "https://sysupgrade.openwrt.org\u001c",
+      "listed": "https://sysupgrade.openwrt.org\u001c",
+      "self_hosted": false
+    },
+    {
       "id": "own-port-with-a-plus-sign",
       "base": "https://asu.example.org:+80/",
       "listed": "https://asu.example.org",
@@ -434,6 +482,26 @@
     {
       "id": "secrets-free-marker",
       "text": "printf 'derivation=%s\\nmac=%s\\nhostname=%s-%s\\n' 'conwrt-fleet-v1' '$_mac' 'fleet' '$_m' > /etc/fleet/identity\n",
+      "carries": false
+    },
+    {
+      "id": "marker-behind-a-bom",
+      "text": "\ufeff# conwrt-fleet-secret: yes\nuci set x=y\n",
+      "carries": true
+    },
+    {
+      "id": "marker-behind-a-bom-and-spaces",
+      "text": " \ufeff# conwrt-fleet-secret: yes \r\nuci set z=w\r\n",
+      "carries": true
+    },
+    {
+      "id": "bom-on-another-line",
+      "text": "\ufeffuci set x=y\n# conwrt-fleet-secret: yes\n",
+      "carries": true
+    },
+    {
+      "id": "bom-on-a-line-that-is-not-the-marker",
+      "text": "\ufeff# conwrt-fleet-secret: no\n",
       "carries": false
     }
   ]

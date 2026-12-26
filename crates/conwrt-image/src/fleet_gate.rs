@@ -11,7 +11,9 @@
 //! such material" (`profile.plan.carries_fleet_secret`) — writes
 //! [`FLEET_SECRET_MARKER`] as the first line of every generated defaults
 //! script that does. That line is what this module reads, plus the shape of
-//! a v1 fleet derivation line, as a net for a script no plan declared.
+//! a v1 fleet derivation line, as a net for a script no plan declared. A
+//! salt written in neither form is not recognised: the gate refuses what it
+//! can name.
 //!
 //! "Your own ASU" is the operator's statement: the base's origin — scheme,
 //! host, port — is listed in `CONWRT_SELF_HOSTED_ASU`. A host is compared
@@ -120,7 +122,14 @@ fn split_url(url: &str) -> Option<Split> {
         .chars()
         .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
         .collect();
-    let trimmed = cleaned.trim();
+    // What stands at the ends is no part of a URL: urlsplit drops leading C0
+    // controls itself, the URL parser reqwest uses does the same, and a
+    // shell hands a trailing newline along. Both gates trim whitespace and
+    // C0 controls at both ends alike (this one used to trim Unicode
+    // whitespace only, so `https://HOST\u{1c}` was self-hosted in Python
+    // and no origin here — #1454 review). What remains of the host is then
+    // held to `host_fault`.
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c <= '\u{1f}');
     let (scheme, after) = trimmed.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
@@ -252,11 +261,12 @@ fn listed_origin(entry: &str) -> Option<Origin> {
 }
 
 /// The entries of a `CONWRT_SELF_HOSTED_ASU` value: one or several,
-/// comma- or whitespace-separated.
+/// separated by commas, whitespace or C0 controls — the three Python's
+/// `re.split(r"[,\s\x00-\x1f]+")` separates on.
 fn listed(self_hosted_asu: Option<&str>) -> Vec<&str> {
     self_hosted_asu
         .unwrap_or("")
-        .split(|c: char| c == ',' || c.is_whitespace())
+        .split(|c: char| c == ',' || c.is_whitespace() || c <= '\u{1f}')
         .filter(|entry| !entry.is_empty())
         .collect()
 }
@@ -341,7 +351,9 @@ fn derivation_follows(after: &str) -> bool {
 pub fn defaults_carry_fleet_secret(defaults: &str) -> bool {
     defaults
         .lines()
-        .any(|line| line.trim() == FLEET_SECRET_MARKER)
+        // A byte-order mark in front of the marker (an editor's, on the
+        // first line) is no other line.
+        .any(|line| line.trim().trim_start_matches('\u{feff}').trim() == FLEET_SECRET_MARKER)
         || has_fleet_derivation_line(defaults)
 }
 
@@ -605,6 +617,49 @@ mod tests {
         ] {
             assert_eq!(origin_of_url(text), None, "{text:?}");
         }
+    }
+
+    #[test]
+    fn what_stands_at_the_ends_is_no_part_of_the_url() {
+        for base in [
+            "https://asu.example.org\u{1c}",
+            "\u{1}https://asu.example.org",
+            "https://asu.example.org\u{1}",
+            "https://asu.example.org\u{a0}",
+            " \u{1}\thttps://asu.example.org\n\u{1f} ",
+        ] {
+            assert!(asu_is_self_hosted(base, Some(OWN)), "{base:?}");
+        }
+        // inside the host it stays, and is no character a host name has
+        assert!(!asu_is_self_hosted(
+            "https://asu.example.org\u{1}.evil.example",
+            Some(OWN)
+        ));
+        assert!(!asu_is_self_hosted(
+            "https://sysupgrade.openwrt.org\u{1c}",
+            Some("https://sysupgrade.openwrt.org\u{1c}")
+        ));
+    }
+
+    #[test]
+    fn a_bom_on_the_marker_s_line_is_no_other_line() {
+        assert!(defaults_carry_fleet_secret(
+            "\u{feff}# conwrt-fleet-secret: yes\nuci set x=y\n"
+        ));
+        assert!(defaults_carry_fleet_secret(
+            " \u{feff}# conwrt-fleet-secret: yes \r\nuci set z=w\r\n"
+        ));
+        assert!(!defaults_carry_fleet_secret(
+            "\u{feff}# conwrt-fleet-secret: no\n"
+        ));
+    }
+
+    #[test]
+    fn a_control_between_listed_entries_separates_them() {
+        assert!(asu_is_self_hosted(
+            OWN,
+            Some("https://other.example.org\u{1c}https://asu.example.org")
+        ));
     }
 
     #[test]

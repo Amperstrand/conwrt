@@ -426,6 +426,8 @@ class TestTheMarker:
     def test_it_counts_on_a_line_of_its_own_only(self):
         indented = "uci set x=y\n  # conwrt-fleet-secret: yes  \r\nuci set z=w\r\n"
         assert has_marker_line(FLEET_SECRET_MARKER) and has_marker_line(indented)
+        # a byte-order mark in front of it (an editor's) is no other line
+        assert has_marker_line("\ufeff" + FLEET_SECRET_MARKER + "\nuci set x=y\n")
         for text in ("", "uci set x=y\n", "# conwrt-fleet-secret: no\n", FLEET_SECRET_MARKER + ", really\n",
                      f'echo "{FLEET_SECRET_MARKER}"\n', f"# see {FLEET_SECRET_MARKER} above\n"):
             assert not has_marker_line(text), text

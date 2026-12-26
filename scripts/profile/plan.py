@@ -122,8 +122,9 @@ def carries_fleet_secret(step: ProfileStep) -> bool:
 def has_marker_line(script: str) -> bool:
     """Whether *script* carries :data:`FLEET_SECRET_MARKER` on a line of its
     own — the line ``asu_defaults_script`` writes first into a script that
-    has a fleet-wide step, wherever it is found."""
-    return any(line.strip() == FLEET_SECRET_MARKER for line in script.splitlines())
+    has a fleet-wide step, wherever it is found. A byte-order mark in front
+    of it (an editor's, on the first line) is no other line."""
+    return any(line.strip().lstrip("\ufeff").strip() == FLEET_SECRET_MARKER for line in script.splitlines())
 
 
 def undeclared_fleet_secret(script: str) -> str:
