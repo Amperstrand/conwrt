@@ -6,7 +6,8 @@ libuci, pointed at a scratch config tree via CONWRT_UCI_CONFDIR / CONWRT_UCI_SAV
 so staging, readback, commit and revert carry libuci's real semantics. No device, no
 network, no ubus socket.
 
-    UCODE=~/.local/bin/ucode LD_LIBRARY_PATH=~/.local/lib python3 spikes/ucode/run.py
+    eval "$(scripts/ucode-toolchain.sh build)"        # the pinned interpreter, built if needed
+    python3 spikes/ucode/run.py
 
 The applier is delivered exactly as it would be over SSH: the program is streamed
 through stdin as `apply.uc` + one trailing line that calls run() with the plan.
@@ -29,8 +30,21 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-UCODE = Path(os.environ.get("UCODE", Path.home() / ".local/bin/ucode"))
-LD_LIBRARY_PATH = os.environ.get("LD_LIBRARY_PATH", str(Path.home() / ".local/lib"))
+
+
+def _default_interpreter() -> tuple[Path, str]:
+    """(binary, LD_LIBRARY_PATH): the pinned toolchain when it is built, else the host
+    build in ~/.local. An interpreter named through $UCODE gets the environment's own
+    LD_LIBRARY_PATH, or none: nothing is assumed about an interpreter that was named."""
+    pinned = Path(os.environ.get("CONWRT_UCODE_TOOLCHAIN_DIR", Path.home() / ".cache/conwrt-ucode-toolchain"))
+    if "UCODE" in os.environ:
+        return Path(os.environ["UCODE"]), os.environ.get("LD_LIBRARY_PATH", "")
+    if (pinned / "prefix/bin/ucode").exists():
+        return pinned / "prefix/bin/ucode", str(pinned / "prefix/lib")
+    return Path.home() / ".local/bin/ucode", str(Path.home() / ".local/lib")
+
+
+UCODE, LD_LIBRARY_PATH = _default_interpreter()
 
 # The value class that needs hand-rolled escaping at nine places in the shell path.
 HOSTILE = 'it\'s "$HOME" `id` && rm -rf / \\ ; 10.231.9.$_host'
@@ -101,10 +115,11 @@ def run_ucode(lib: Path, tail: str, args=(), env=None):
 
 def apply(plan: dict, root: Path, args=()):
     # json.dumps twice: a JSON document quoted as a ucode string literal, parsed by json()
-    # The flags travel IN THIS LINE, as an array literal, never on the command line: the
-    # interpreter 25.12.6 ships parses a `--flag` after `-` as interpreter options (each
-    # character an "invalid option", and `--on-dirty=…` as `-o n-dirty=…`, a bytecode file
-    # in the cwd), so ARGV arrives empty and a requested dry run would apply for real.
+    # The flags travel IN THIS LINE, as an array literal, never on the command line. It is
+    # the one form that works on every 25.12 interpreter: 25.12.0 to 25.12.6 parse a
+    # `--flag` after `-` as interpreter options (each character an "invalid option", and
+    # `--on-dirty=…` as `-o n-dirty=…`, a bytecode file in the cwd), so ARGV arrives
+    # empty and a requested dry run applies for real. 25.12.7 does pass it through.
     tail = "exit(main_plan(%s, %s));" % (json.dumps(json.dumps(plan)), json.dumps(list(args)))
     return run_ucode(HERE / "apply.uc", tail, (), ucode_env(root))
 
@@ -228,16 +243,27 @@ def c_dirty_baseline_refused():
     )
 
 
-def c_dirty_baseline_revert():
+def c_dirty_baseline_revert_foreign():
+    """The debris is another process's staged change (leave_debris runs a second ucode
+    process that save()s), and `--on-dirty=revert-foreign` discards it: on a live unit
+    that is a service's working set or LuCI's unsaved edits. The old spelling,
+    `--on-dirty=revert`, is refused as a usage error."""
     root = scratch()
     leave_debris(root)
-    rc, rep, _ = apply(PLAN, root, ("--on-dirty=revert",))
-    return (
+    rc, rep, _ = apply(PLAN, root, ("--on-dirty=revert-foreign",))
+    ok = (
         rc == 0
+        and rep["on_dirty"] == "revert-foreign"
         and rep["reverted"] == ["system"]
-        and "option hostname 'spike-r1'" in (root / "etc/config/system").read_text(),
-        f"exit={rc} reverted={rep['reverted']}",
+        and not (root / "save/system").read_bytes()
+        and "option hostname 'spike-r1'" in (root / "etc/config/system").read_text()
     )
+    detail = f"exit={rc} reverted={rep['reverted']} on_dirty={rep['on_dirty']}, other process's debris gone"
+    leave_debris(root)
+    rc2, rep2, _ = apply(PLAN, root, ("--on-dirty=revert",))
+    ok = ok and rc2 == 1 and rep2["committed"] == [] and "renamed" in rep2["errors"][0]
+    ok = ok and (root / "save/system").stat().st_size > 0
+    return ok, detail + f"; old spelling: exit={rc2}, error={rep2['errors'][0][:58]}..., debris untouched"
 
 
 def c_dry_run():
@@ -407,7 +433,7 @@ def c_malformed_plan_is_a_report():
 def c_dry_run_keeps_debris():
     root = scratch()
     leave_debris(root)
-    rc, rep, _ = apply(PLAN, root, ("--dry-run", "--on-dirty=revert"))
+    rc, rep, _ = apply(PLAN, root, ("--dry-run", "--on-dirty=revert-foreign"))
     return (
         rc == 3 and rep["reverted"] == [] and not no_residue(root),
         f"exit={rc} another run's staged changes kept={not no_residue(root)}",
@@ -417,10 +443,152 @@ def c_dry_run_keeps_debris():
 def c_cli_flag_wins():
     root = scratch()
     leave_debris(root)
-    rc, rep, _ = apply(dict(PLAN, on_dirty="revert"), root, ("--on-dirty=abort",))
+    rc, rep, _ = apply(dict(PLAN, on_dirty="revert-foreign"), root, ("--on-dirty=abort",))
     return (
         rc == 3 and rep["reverted"] == [] and not no_residue(root),
-        f"plan asked revert, flag asked abort: exit={rc} staged changes kept={not no_residue(root)}",
+        f"plan asked revert-foreign, flag asked abort: exit={rc} staged changes kept={not no_residue(root)}",
+    )
+
+
+# --- the applier's own guards (review of 2026-12-25; hardware found the first) ----------
+
+# What hardware re-applied: the uci_add and the uci_add_list of PLAN, on their own.
+ADD_ONLY = {"id": "add-only", "ops": [PLAN["ops"][2], PLAN["ops"][3]]}
+
+
+def c_rerun_refused():
+    """On hardware a rerun exited 0 and wrote a second `tags 'bench'` and a second, empty
+    `config host 'printer'`: libuci adds a section under a name that exists, and appends
+    a list value that is already there. Duplicate named sections are the dnsmasq crash
+    class. A rerun is now refused at stage time and touches nothing."""
+    root = scratch()
+    rc1, _, _ = apply(ADD_ONLY, root)
+    after = snapshot(root)
+    rc2, r2, _ = apply(ADD_ONLY, root)
+    dhcp = (root / "etc/config/dhcp").read_text()
+    refused_by_name = (
+        rc1 == 0
+        and rc2 == 2
+        and r2["committed"] == []
+        and "already exists" in r2["errors"][0]
+        and "'printer'" in r2["errors"][0]
+        and dhcp.count("config host 'printer'") == 1
+        and dhcp.count("'bench'") == 1
+        and snapshot(root) == after
+        and no_residue(root)
+    )
+    list_only = {
+        "id": "list-only",
+        "ops": [
+            {"op": "uci_add_list", "config": "dhcp", "section": "printer", "option": "tags", "values": ["v4-only"]}
+        ],
+    }
+    rc3, r3, _ = apply(list_only, root)
+    list_refused = rc3 == 2 and "already in" in r3["errors"][0] and snapshot(root) == after
+    # the full demo plan stops even earlier: its delete of what is no longer there fails
+    rc4, r4, _ = apply(PLAN, root)
+    plan_refused = rc4 == 2 and r4["committed"] == [] and snapshot(root) == after
+    return (
+        refused_by_name and list_refused and plan_refused,
+        f"add-only: first run exit={rc1}, rerun exit={rc2} committed={r2['committed']}, one printer and one 'bench', "
+        f"error={r2['errors'][0][8:78]}...; list-only rerun exit={rc3}; full plan rerun exit={rc4}; "
+        f"files byte-identical + no residue",
+    )
+
+
+def c_nothing_staged_is_not_committed():
+    """A plan that is already true stages no delta: libuci records none for a set to the
+    value in the file. There is then nothing to commit, the file is not even rewritten,
+    and it is not listed under `committed` - the rerun of a set-only plan is a no-op.
+    (`changes()` answers null for a config without deltas.)"""
+    root = scratch()
+    before = snapshot(root)
+    p = {
+        "id": "already-true",
+        "ops": [
+            {"op": "uci_set", "config": "system", "section": "system", "option": "hostname", "value": "OpenWrt"},
+            {"op": "uci_set", "config": "dhcp", "section": "lan", "option": "ignore", "value": "1"},
+        ],
+    }
+    rc, rep, _ = apply(p, root)
+    # the control: the other config WAS committed, and a commit rewrites a file in
+    # libuci's own layout - so a hand-written file that is byte-identical was not touched
+    return (
+        rc == 0
+        and rep["committed"] == ["dhcp"]
+        and not rep["staged"]["system"]
+        and len(rep["staged"]["dhcp"]) == 1
+        and (root / "etc/config/system").read_bytes() == before["system"]
+        and (root / "etc/config/dhcp").read_bytes() != before["dhcp"],
+        f"exit={rc} committed={rep['committed']} staged: system {len(rep['staged']['system'] or [])}, "
+        f"dhcp {len(rep['staged']['dhcp'])}; system byte-identical (not rewritten), dhcp changed",
+    )
+
+
+def c_names_and_control_chars_refused():
+    """libuci does not check names a program hands to its API: an option called
+    "bad option" is accepted, and a section can be renamed to "bad-name". Written to a
+    config, the first is a line that no longer parses; staged and reverted, it is a
+    delta line that libuci itself cannot read back, so revert()'s filter cannot drop it
+    and it stays in the staging area. The applier checks every name against uci's own
+    identifier rules, and every string field for a control character, before anything
+    is touched. The control runs the same calls and lets the process end: nothing is
+    saved, so nothing is written."""
+    root = scratch()
+    before = snapshot(root)
+    control = (
+        'let c = uci.cursor(getenv("CONWRT_UCI_CONFDIR"), getenv("CONWRT_UCI_SAVEDIR")); c.load("system"); '
+        'let a = c.set("system", "system", "bad option", "x"); '
+        'let b = (c.rename("system", c.add("system", "ntp"), "bad-name") != null); '
+        'printf("%J\\n", { set_bad_option: a, rename_bad_name: b });'
+    )
+    _, ctl, _ = run_ucode(HERE / "apply.uc", control, (), ucode_env(root))
+    set_ = {"op": "uci_set", "config": "system", "section": "system", "option": "hostname", "value": "x"}
+    add = {"op": "uci_add", "config": "dhcp", "type": "host", "options": {"mac": "aa:bb:cc:00:00:02"}}
+
+    def one(op: dict) -> dict:
+        return {"ops": [op]}  # a plan of this one op
+
+    plans = [
+        (one(dict(set_, config="sys.tem")), "package name"),
+        (one(dict(set_, section="@system[0]x")), "anonymous reference"),
+        (one(dict(set_, option="bad option")), "uci name"),
+        (one(dict(set_, option=".type")), "uci name"),
+        (one(dict(set_, option="bad'option")), "uci name"),
+        (one(dict(set_, option='bad"option')), "uci name"),
+        (one(dict(add, name="bad-name")), "uci name"),
+        (one(dict(add, type="nt p")), "section type"),
+        (one(dict(add, options={"bad option": "x"})), "uci name"),
+        (one(dict(set_, value="a\tb")), "control characters"),
+        (one(dict(set_, value="a\x1bb")), "control characters"),
+        (one(dict(set_, value="a\x7fb")), "control characters"),
+        (one(dict(set_, value="a\x00b")), "control characters"),
+        ({"id": "a\nb", "ops": []}, "control characters"),
+        ({"on_dirty": "revert", "ops": []}, "revert-foreign"),
+        (
+            one(
+                {
+                    "op": "check",
+                    "uci": {"config": "system", "section": "system", "option": "hostname", "equals": "x\ny"},
+                }
+            ),
+            "control characters",
+        ),
+    ]
+    runs = [apply({"id": f"invalid-{n}", **plan}, root) for n, (plan, _) in enumerate(plans)]
+    codes = [rc for rc, _, _ in runs]
+    wrong = [
+        n for n, ((_, want), (_, rep, _)) in enumerate(zip(plans, runs, strict=True)) if want not in rep["errors"][0]
+    ]
+    untouched = snapshot(root) == before and no_residue(root)
+    return (
+        ctl == {"set_bad_option": True, "rename_bad_name": True}
+        and codes == [1] * len(plans)
+        and wrong == []
+        and untouched,
+        f"libuci itself accepts both: {ctl}; {len(plans)} plans refused, exit codes all 1: {codes == [1] * len(plans)}, "
+        f"each error names its rule: {not wrong}{'' if not wrong else f' (plan {wrong})'}, "
+        f"files byte-identical + no residue: {untouched}",
     )
 
 
@@ -428,7 +596,7 @@ CHECKS = [
     ("happy_path", c_happy_path),
     ("hostile_values", c_hostile_values),
     ("dirty_baseline_refused", c_dirty_baseline_refused),
-    ("dirty_baseline_revert", c_dirty_baseline_revert),
+    ("dirty_baseline_revert_foreign", c_dirty_baseline_revert_foreign),
     ("dry_run", c_dry_run),
     ("bad_target_never_commits", c_bad_target_never_commits),
     ("wrong_expectation_fails_loudly", c_wrong_expectation_fails_loudly),
@@ -439,6 +607,9 @@ CHECKS = [
     ("malformed_plan_is_a_report", c_malformed_plan_is_a_report),
     ("dry_run_keeps_debris", c_dry_run_keeps_debris),
     ("cli_flag_wins", c_cli_flag_wins),
+    ("rerun_refused", c_rerun_refused),
+    ("nothing_staged_is_not_committed", c_nothing_staged_is_not_committed),
+    ("names_and_control_chars_refused", c_names_and_control_chars_refused),
 ]
 
 

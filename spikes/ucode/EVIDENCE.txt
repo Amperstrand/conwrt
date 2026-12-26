@@ -1,33 +1,38 @@
-# Output of `UCODE=~/.local/bin/ucode LD_LIBRARY_PATH=~/.local/lib python3 spikes/ucode/run.py` on x280, 2026-12-25 (ucode built from jow-/ucode 2026-11-14, ucode's uci module linked against libuci). Regenerate with that command.
+# Output of `eval "$(scripts/ucode-toolchain.sh build)"; python3 spikes/ucode/run.py`, 2026-12-26, on the PINNED interpreter: ucode 2026.07.09~b885dd0f-r5, built from
+# b885dd0fe1e974551fb1233ca5f3aa74d80b74d9 by scripts/ucode-toolchain.sh - the interpreter OpenWrt 25.12.7 ships, the minimum supported release - with its uci module
+# linked against the libuci of the v25.12.7 tag. On a fresh host `build` makes the toolchain and prints its environment; `env` prints it for a host that is built already.
+# Where /tmp is quota-limited, `export TMPDIR=$HOME/.cache/tmp` first. Regenerate with that command.
 
 PASS  happy_path                       exit=0 committed=['system', 'dhcp'] verified=8 created={'2': 'printer'}
 PASS  hostile_values                   value with quotes/$/backticks/&&/backslash stored byte-exact: write exit=0, fresh-process read exit=0
-PASS  dirty_baseline_refused           exit=3 committed=[] error=[baseline] uci 'system' carries uncommitted changes from an earlier run (staging debris in /tmp/...
-PASS  dirty_baseline_revert            exit=0 reverted=['system']
+PASS  dirty_baseline_refused           exit=3 committed=[] error=[baseline] uci 'system' carries uncommitted changes from an earlier run or another process (stag...
+PASS  dirty_baseline_revert_foreign    exit=0 reverted=['system'] on_dirty=revert-foreign, other process's debris gone; old spelling: exit=1, error=[validate] usage: '--on-dirty=revert' was renamed '--on-di..., debris untouched
 PASS  dry_run                          exit=0 committed=[] staged=['dhcp', 'system'] files byte-identical + no residue; then a real run exit=0
 PASS  bad_target_never_commits         exit=2 committed=[] error=[stage] ops[0] uci_set: set: Entry not found; files byte-identical + no residue; next run exit=0
 PASS  wrong_expectation_fails_loudly   exit=4 committed=['system'] observed='spike-r1'
 PASS  service_and_shell_failures       exit=4 shell_ops=2 exits=[7, 0, 3]
 PASS  invalid_plan_refused_untouched   exit codes=[1, 1, 1, 1, 1]; first error: [validate] plan invalid: ops[0].op 'rmrf' is not a known op
 PASS  status_iface_fixtures            ucode: up/br-lan/['192.0.2.1/24'] then pending; shell idioms agree on these fixtures
-PASS  json_get_ab                      api_simple.json 'name': true='wg-lease' ucode='wg-lease' json_get()=''
-      api_nested.json 'name': true='wg-lease' ucode='wg-lease' json_get()=''
-      api_nested.json 'city': true='Stockholm, SE' ucode='Stockholm, SE' json_get()=''
+PASS  json_get_ab                      api_simple.json 'name': true='wg-lease' ucode='wg-lease' json_get('name')='wg-lease\n'
+      api_nested.json 'name': true='wg-lease' ucode='wg-lease' json_get('name')='wg-lease\n'
+      api_nested.json 'city': true='Stockholm, SE' ucode='Stockholm, SE' json_get('city')=''
 PASS  malformed_plan_is_a_report       exit=1 error=[parse] plan is not valid JSON: Failed to parse JSON string: quoted object property name
 PASS  dry_run_keeps_debris             exit=3 another run's staged changes kept=True
-PASS  cli_flag_wins                    plan asked revert, flag asked abort: exit=3 staged changes kept=True
+PASS  cli_flag_wins                    plan asked revert-foreign, flag asked abort: exit=3 staged changes kept=True
+PASS  rerun_refused                    add-only: first run exit=0, rerun exit=2 committed=[], one printer and one 'bench', error=ops[0] uci_add: a section named 'printer' already exists in 'dhcp' - a...; list-only rerun exit=2; full plan rerun exit=2; files byte-identical + no residue
+PASS  nothing_staged_is_not_committed  exit=0 committed=['dhcp'] staged: system 0, dhcp 1; system byte-identical (not rewritten), dhcp changed
+PASS  names_and_control_chars_refused  libuci itself accepts both: {'set_bad_option': True, 'rename_bad_name': True}; 16 plans refused, exit codes all 1: True, each error names its rule: True, files byte-identical + no residue: True
 
-14/14 checks passed
+17/17 checks passed
 
-# The same harness on the interpreter OpenWrt 25.12.6 ships (ucode 2026.01.16~85922056-r2, built from
-# 85922056ef7abeace3cca3ab28bc1ac2d88e31b1 by `scripts/ucode-toolchain.sh build`), 2026-12-25, after
-# `throw` became `die()`, the flags moved into the streamed line, and json_get() became ucode's json()
-# (roadmap U1): 14/14. Identical to the table above except the json_get_ab lines, which now show the
-# helper returning the true value where the sed fallback returned '':
-#   PASS  json_get_ab                      api_simple.json 'name': true='wg-lease' ucode='wg-lease' json_get('name')='wg-lease\n'
-#         api_nested.json 'name': true='wg-lease' ucode='wg-lease' json_get('name')='wg-lease\n'
-#         api_nested.json 'city': true='Stockholm, SE' ucode='Stockholm, SE' json_get('city')=''
-# Regenerate: eval "$(scripts/ucode-toolchain.sh env)"; python3 spikes/ucode/run.py
-# A 2026-11 host build prints the same table. With the flags on the command line instead
-# (`ucode - --dry-run`) the program runs 10/14 on the release interpreter: that interpreter parses a
-# `--flag` after `-` as interpreter options, so no flag reaches ARGV.
+# The same harness prints this table byte for byte (17/17) on two other interpreters:
+#   - the one 25.12.0 to 25.12.6 ship: ucode 2026.01.16~85922056-r2 (85922056ef7abeace3cca3ab28bc1ac2d88e31b1), built by the same script from a scratch copy of the pin
+#     with min_supported_release set to 25.12.6 - `UCODE=<that prefix>/bin/ucode LD_LIBRARY_PATH=<that prefix>/lib python3 spikes/ucode/run.py`;
+#   - a newer host build: ~/.local/bin/ucode (jow-/ucode, 2026-11-14) - `UCODE=~/.local/bin/ucode LD_LIBRARY_PATH=~/.local/lib python3 spikes/ucode/run.py`.
+# No 25.12 interpreter through 25.12.7 has a `throw` statement (upstream added it 2026-10-19): the prototypes raise with die().
+# The interpreters do differ in one thing this table cannot show, because the harness never puts a flag on the command line: `ucode - --dry-run` delivers the flag to ARGV
+# on 25.12.7, and does not on 25.12.0 to 25.12.6 - there each character is an "invalid option", `--on-dirty=...` becomes `-o n-dirty=...` (a bytecode file in the cwd), and
+# the applier applies for real with exit 0. The flags travel inside the streamed line.
+# The checks below the first fourteen are the applier's guards: rerun_refused, nothing_staged_is_not_committed and names_and_control_chars_refused, and
+# dirty_baseline_revert_foreign (renamed from dirty_baseline_revert). None of them has run on hardware yet; the hardware runs predate them
+# (docs/ucode/BENCH-BASELINE-2026-12-25.md, sections 3 and 6: the same matrix on a unit on 25.12.6 and, at the floor, on 25.12.7).

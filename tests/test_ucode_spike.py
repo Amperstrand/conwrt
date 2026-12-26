@@ -6,14 +6,14 @@ skipped when no interpreter is usable (``tests/ucode_interpreter.py`` says which
 and makes an interpreter that does not run a failure rather than a skip). The table it
 prints is the evidence quoted in ``docs/spike-ucode.md`` §4.
 
-Two tests need no interpreter: every tracked ``.uc`` file opens with ``'use strict';``
-as its first statement, and the harness exposes at least the 14 checks its evidence
-quotes.
+Two groups need no interpreter: every tracked ``.uc`` file opens with ``'use strict';``
+as its first statement; and the evidence file lists exactly the harness's checks.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -41,15 +41,23 @@ run = _load_harness()
 @pytest.fixture
 def interpreter_env(ucode_env: Interpreter) -> Interpreter:
     """Point the harness at the interpreter under test: it reads two module globals."""
-    run.UCODE, run.LD_LIBRARY_PATH, _ = ucode_env
+    run.UCODE, run.LD_LIBRARY_PATH = ucode_env
     return ucode_env
 
 
-def test_harness_exposes_at_least_14_checks() -> None:
-    """The evidence in docs/spike-ucode.md quotes 14 checks; there may be more, never fewer."""
+def test_harness_exposes_at_least_17_checks() -> None:
+    """The evidence in docs/spike-ucode.md quotes 17 checks; there may be more, never fewer."""
     names = [name for name, _ in run.CHECKS]
-    assert len(names) >= 14
+    assert len(names) >= 17
     assert len(set(names)) == len(names), "a check name is repeated"
+
+
+def test_the_evidence_file_lists_exactly_the_harness_s_checks() -> None:
+    """spikes/ucode/EVIDENCE.txt is quoted in docs/spike-ucode.md. A check added to the
+    harness without regenerating it, or one renamed or removed, is red here."""
+    listed = re.findall(r"^(PASS|FAIL)  (\S+)", (REPO / "spikes" / "ucode" / "EVIDENCE.txt").read_text(), re.M)
+    assert [status for status, _ in listed] and all(status == "PASS" for status, _ in listed), listed
+    assert [name for _, name in listed] == [name for name, _ in run.CHECKS]
 
 
 @pytest.mark.parametrize("check", [name for name, _ in run.CHECKS])
