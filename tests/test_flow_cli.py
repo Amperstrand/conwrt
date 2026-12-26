@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from conwrt.cmd_flow import cmd_flow
+from profile.target import MIN_SUPPORTED_RELEASE as MINIMUM
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,12 +35,12 @@ def test_flow_list_includes_net4sats(capsys):
 def test_flow_script_renders_with_overrides(capsys):
     rc = cmd_flow(_args(
         flow_command="script", flow="net4sats",
-        model_id="dlink-covr-x1860-a1", version="24.10.7",
+        model_id="dlink-covr-x1860-a1", version=MINIMUM,
         overrides=["upstream_ssid=Acme", "upstream_key=s3cr3t"],
     ))
     out = capsys.readouterr().out
     assert rc == 0
-    assert "OpenWrt 24.10.7" in out
+    assert f"OpenWrt {MINIMUM}" in out
     assert "uci set wireless.sta1.ssid='Acme'" in out
     assert "uci set wireless.sta1.key='s3cr3t'" in out
 
@@ -48,14 +49,14 @@ def test_flow_script_rejects_missing_required_params(capsys):
     with pytest.raises(SystemExit):
         cmd_flow(_args(
             flow_command="script", flow="net4sats",
-            model_id="dlink-covr-x1860-a1", version="24.10.7", overrides=[],
+            model_id="dlink-covr-x1860-a1", version=MINIMUM, overrides=[],
         ))
 
 
 def test_flow_instructions_renders_markdown(capsys):
     rc = cmd_flow(_args(
         flow_command="instructions", flow="net4sats",
-        model_id="glinet-mt3000", version="25.12.0",
+        model_id="glinet-mt3000", version=MINIMUM,
         overrides=["upstream_ssid=Acme", "upstream_key=s3cr3t"],
     ))
     out = capsys.readouterr().out
@@ -72,7 +73,7 @@ def test_flow_unknown_flow_exits(capsys):
 
 def test_flow_script_with_set_password_injects_password_step(capsys):
     rc = cmd_flow(_args(
-        flow_command="script", flow="net4sats", model_id="dlink-covr-x1860-a1", version="24.10.7",
+        flow_command="script", flow="net4sats", model_id="dlink-covr-x1860-a1", version=MINIMUM,
         overrides=["upstream_ssid=A", "upstream_key=B"], set_password=True,
     ))
     out = capsys.readouterr().out
@@ -82,7 +83,7 @@ def test_flow_script_with_set_password_injects_password_step(capsys):
     assert "root password: $PW" in out
 
 
-NET4: dict[str, Any] = dict(flow="net4sats", model_id="dlink-covr-x1860-a1", version="24.10.7",
+NET4: dict[str, Any] = dict(flow="net4sats", model_id="dlink-covr-x1860-a1", version=MINIMUM,
                             overrides=["upstream_ssid=A", "upstream_key=B"])
 ENSURE = "# --- Set a root password if the unit has none ---"
 SET_COMMAND = 'ssh root@"$IP" passwd root'      # the one place a password is set
@@ -175,7 +176,7 @@ def test_flow_explicit_set_password_beats_no_password(capsys):
 
 def test_flow_script_with_addon_hostname(capsys):
     rc = cmd_flow(_args(
-        flow_command="script", flow="net4sats", model_id="glinet-mt3000", version="24.10.7",
+        flow_command="script", flow="net4sats", model_id="glinet-mt3000", version=MINIMUM,
         overrides=["upstream_ssid=A", "upstream_key=B", "hostname=flint"], addon=["hostname"],
     ))
     out = capsys.readouterr().out
@@ -186,7 +187,7 @@ def test_flow_script_with_addon_hostname(capsys):
 def test_flow_addon_requires_its_param(capsys):
     with pytest.raises(SystemExit):
         cmd_flow(_args(
-            flow_command="script", flow="net4sats", model_id="glinet-mt3000", version="24.10.7",
+            flow_command="script", flow="net4sats", model_id="glinet-mt3000", version=MINIMUM,
             overrides=["upstream_ssid=A", "upstream_key=B"], addon=["hostname"],
         ))
 
@@ -194,7 +195,7 @@ def test_flow_addon_requires_its_param(capsys):
 def test_flow_unknown_addon_exits(capsys):
     with pytest.raises(SystemExit):
         cmd_flow(_args(
-            flow_command="script", flow="net4sats", model_id="glinet-mt3000", version="24.10.7",
+            flow_command="script", flow="net4sats", model_id="glinet-mt3000", version=MINIMUM,
             overrides=["upstream_ssid=A", "upstream_key=B"], addon=["nope"],
         ))
 
@@ -292,6 +293,101 @@ def test_a_track_that_names_no_release_is_refused_before_anything_is_printed(mon
         assert capsys.readouterr() == ("", ""), command
 
 
+# --- flow run: the unit's own release is judged before anything runs ------
+
+def _stub_unit(monkeypatch, *, stdout="", returncode=0, stderr="", times_out=False):
+    """Answer `flow run`'s SSH read with a unit of our own, and record every
+    subprocess it starts: the read, then — only if it was let through — the
+    script itself."""
+    started: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        started.append(list(command))
+        if command[0] == "ssh":
+            if times_out:
+                raise subprocess.TimeoutExpired(command, 30)
+            return subprocess.CompletedProcess(command, returncode, stdout, stderr)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return started
+
+
+_RUN = dict(flow_command="run", flow="net4sats", model_id="glinet-mt3000", version=MINIMUM,
+            overrides=_net4sats_placeholders())
+
+
+def test_flow_run_refuses_a_unit_below_the_minimum_and_runs_nothing(monkeypatch, capsys):
+    """`flow run` used to deploy onto whatever answered at --ip. It reads the
+    unit's release first: one below the minimum is refused with the shared
+    message, and the script never starts."""
+    started = _stub_unit(monkeypatch, stdout="DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='24.10.8'\n")
+    with pytest.raises(SystemExit) as stopped:
+        cmd_flow(_args(**_RUN))
+    assert str(stopped.value) == (
+        "OpenWrt 24.10.8 is below the minimum supported release 25.12.7 (owner ruling 2026-12-25: "
+        "earlier releases lack its security updates and are not supported here). Refusing. To proceed "
+        "anyway, set CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1: it warns and continues.")
+    assert [c[0] for c in started] == ["ssh"], "only the read ran"
+    assert started[0][1:4] == ["-o", "ConnectTimeout=8", "root@192.168.1.1"]
+    assert capsys.readouterr().out == ""
+
+
+def test_flow_run_judges_a_names_no_release_unit_too(monkeypatch):
+    started = _stub_unit(monkeypatch, stdout="DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='SNAPSHOT'\n")
+    with pytest.raises(SystemExit, match="names no stable release"):
+        cmd_flow(_args(**_RUN))
+    assert [c[0] for c in started] == ["ssh"]
+
+
+@pytest.mark.parametrize("release_file, said", [
+    ("DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.7'\n", "25.12.7"),
+    ("DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.8'\n", "25.12.8"),
+    # stock or other firmware: there is no OpenWrt version to judge
+    ("NO_OPENWRT_RELEASE", "release not reported"),
+], ids=["at the minimum", "above", "no OpenWrt release"])
+def test_flow_run_proceeds_on_a_supported_or_unversioned_unit(monkeypatch, capsys, release_file, said):
+    started = _stub_unit(monkeypatch, stdout=release_file)
+    assert cmd_flow(_args(**_RUN)) == 0
+    assert [c[0] for c in started] == ["ssh", "sh"]
+    assert started[1][1] == "-c" and "# OpenWrt 25.12.7" in started[1][2]   # the render, then the run
+    assert f"(OpenWrt {said})" in capsys.readouterr().err
+    assert "WARNING" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("answer", [
+    dict(returncode=255, stderr="ssh: connect to host 192.168.1.1 port 22: Connection refused\n"),
+    dict(returncode=1, stderr="sh: can't get hostname - not enough arguments\n"),   # a shell that cannot answer
+    dict(times_out=True),
+], ids=["no session", "cannot answer", "timeout"])
+def test_flow_run_fails_closed_when_the_release_cannot_be_read(monkeypatch, capsys, answer):
+    """An unread unit is an unjudged one: nothing runs, and the message says
+    why and what to do — whatever the override says (it lifts the floor for a
+    release that was read, not the reading)."""
+    monkeypatch.setenv("CONWRT_ALLOW_UNSUPPORTED_OPENWRT", "1")
+    started = _stub_unit(monkeypatch, **answer)
+    with pytest.raises(SystemExit) as stopped:
+        cmd_flow(_args(**_RUN))
+    message = str(stopped.value)
+    assert message.startswith("ssh to 192.168.1.1 ") and " — nothing was run." in message, message
+    assert "minimum supported release is 25.12.7" in message
+    assert "ssh root@192.168.1.1 cat /etc/openwrt_release" in message
+    assert [c[0] for c in started] == ["ssh"]
+    assert capsys.readouterr().out == ""
+
+
+def test_flow_run_override_deploys_onto_an_older_unit_with_the_warning(monkeypatch, capsys):
+    monkeypatch.setenv("CONWRT_ALLOW_UNSUPPORTED_OPENWRT", "1")
+    started = _stub_unit(monkeypatch, stdout="DISTRIB_RELEASE='25.12.6'\n")
+    assert cmd_flow(_args(**_RUN)) == 0
+    assert [c[0] for c in started] == ["ssh", "sh"]
+    err = capsys.readouterr().err
+    assert err.startswith(
+        "WARNING: CONWRT_ALLOW_UNSUPPORTED_OPENWRT=1 is set: proceeding anyway. OpenWrt 25.12.6 is below "
+        "the minimum supported release 25.12.7")
+    assert "(OpenWrt 25.12.6)" in err
+
+
 def _target_as_it_ships():
     """profile.target in a copy of its own: the lookup chain as it ships
     (the tier's freeze replaces it in the module every render calls)."""
@@ -350,10 +446,12 @@ def test_offline_a_release_the_bundle_does_not_record_marks_its_firmware_url_unc
     refuses it (test_generate_site.py); `conwrt flow` still renders."""
     import profile.target as target
 
-    url = ("https://downloads.openwrt.org/releases/23.05.5/targets/mediatek/filogic/"
-           "openwrt-23.05.5-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin")
+    # 26.1.0: at or above the minimum (23.05.5 is refused now), and in no
+    # record the tier can read
+    url = ("https://downloads.openwrt.org/releases/26.1.0/targets/mediatek/filogic/"
+           "openwrt-26.1.0-mediatek-filogic-glinet_gl-mt3000-squashfs-sysupgrade.bin")
     rc = cmd_flow(_args(flow_command="script", flow="net4sats", model_id="glinet-mt3000",
-                        version="23.05.5", overrides=_net4sats_placeholders()))
+                        version="26.1.0", overrides=_net4sats_placeholders()))
     assert rc == 0
     assert f"# firmware: {url} {target.FIRMWARE_UNCHECKED}\n" in capsys.readouterr().out
 
@@ -442,9 +540,3 @@ def test_add_on_records_name_the_selected_model_not_the_sample_one():
         assert sample not in addon["shell"] + addon["markdown"], addon["name"]
     random_password = next(a for a in bundle["addons"] if a["name"] == "random-password")
     assert "'{{model_id}}'" in random_password["shell"], "the record's model argument"
-
-
-# These tests render and request 24.10.x only for the test's sake (what they
-# assert does not depend on the release being supported), so they take the
-# product's one way past the minimum supported release — see the fixture.
-pytestmark = pytest.mark.usefixtures("allow_unsupported_openwrt")
