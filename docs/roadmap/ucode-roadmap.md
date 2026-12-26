@@ -25,20 +25,33 @@ Already ucode and staying so: the one-shot pbr patcher
   ucode's core and its `fs`, `ubus`, `uci` and `uloop` modules are platform
   primitives; every other module is a declared dependency; `.uc` files are strict;
   nothing cryptographic is written in ucode.
-- **U0.2 CI.** Build the interpreter OpenWrt 25.12 **release** images ship on the
-  runner — `ucode-2026.01.16~85922056-r2` on 25.12.6, pinned in
-  `scripts/ucode-toolchain.json`. The branch head (`b885dd0f`) is newer than the
-  release and is not the floor. Compile every tracked `.uc` with it
-  (`make ucode-gate`). Run `spikes/ucode/run.py` as a pytest that skips when the
+- **U0.2 CI.** Build the interpreter of the **minimum supported release** on the runner
+  — `ucode-2026.07.09~b885dd0f-r5` on 25.12.7 (owner ruling 2026-12-25) — pinned in
+  `scripts/ucode-toolchain.json` together with what every other 25.12 release ships.
+  Compile every tracked `.uc` with it (`make ucode-gate`). The gate resolves exactly the
+  floor's four modules, and its controls refuse an interpreter that is not the pinned
+  build, older or newer. Run `spikes/ucode/run.py` as a pytest that skips when the
   interpreter is absent, and make it pyright-clean when it moves under `tests/`.
 - **U0.3 Package skeleton.** `conwrt-ucode`, an arch-independent apk installing
   `/usr/share/conwrt/ucode/*.uc`, `DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-uci
   +ucode-mod-ubus`. Add it to `packaging/nr7101/config.tollgate`. Deferred to U3:
   until there is a product to ship, the package would carry prototypes only.
+- **U0b — own PR: raise conwrt's minimum OpenWrt to 25.12.7 everywhere** (policy floor
+  in the pins SSOT, plan-time check in Rust and Python, model pins, wizard bundle). The
+  ucode pin already treats 25.12.7 as the minimum supported release; nothing else in
+  conwrt enforces it.
 
-Done when: a `.uc` file that does not compile on the release interpreter fails CI;
-the applier runs on a real 25.12 unit; and the applier can be installed on a VM
-from a package.
+Done when: a `.uc` file that does not compile on the floor interpreter fails CI; and
+the applier runs on a real unit at or above the minimum supported release.
+
+Done 2026-12-25: the compile gate, its CI workflow, and the pin with its rule
+(`tests/test_ucode_toolchain.py` holds the pin to the minimum supported release). The
+applier has run its gate, staging, readback, commit and refusal paths on one unit on
+25.12.6 and again at the floor, on 25.12.7, with the same results
+(`docs/ucode/BENCH-BASELINE-2026-12-25.md`, sections 3 and 6). What has not run on any
+unit is the applier as this change leaves it: the rerun it now refuses, the names it now
+checks. Two things an earlier "done when" listed belong elsewhere: the package installing
+on a VM is U3's, with the package skeleton.
 
 ## U1 — Fix `json_get()` (½ day)
 
@@ -52,7 +65,12 @@ true values through the helper, in CI.
 
 Done 2026-12-25: `json_get()` is ucode's `json()`, and `tests/test_json_get_ucode.py`
 executes it for real in the `ucode` CI workflow — those three fixtures are its "done
-when". Left as it was, on purpose: surfshark, mullvad and ivpn still select a server
+when". The comparisons are strict (`===`): with `==`, ucode coerces, and on both
+interpreters 25.12 ships `1` printed `true` while `0`, `"0"`, `"00"` and `"0.0"`
+printed nothing. The strict text was verified on a unit running 25.12.6 (below the
+minimum): 14 of 15 cases byte-identical, the fifteenth differing only in JSON spacing —
+and on 25.12.7, for six cases, equal on every one.
+Left as it was, on purpose: surfshark, mullvad and ivpn still select a server
 with `jq` filters that a top-level lookup cannot express. That is the probe layer's
 (U2) to replace.
 
@@ -90,6 +108,23 @@ Promote `spikes/ucode/apply.uc` from a prototype to the product.
 - Parity: both renderers must produce the same `uci show` on the VM matrix.
 - After two green weeks make ucode the default, then retire the HTTP ubus transport
   or make it fail closed on an op it cannot carry.
+
+Hard requirements, from the review and the hardware runs of 2026-12-25:
+
+- **Plans converge.** The prototype refuses an `uci_add` under a name that exists
+  ("already exists — plans must converge") and a list value that is already there; on
+  hardware a rerun had exited 0 and written a second list entry and a second, empty
+  section with the same name, which is the dnsmasq crash class. The product does
+  upsert on name and set semantics for lists, so that a rerun is a no-op — or is
+  refused; never a duplicate.
+- **The dirty-baseline flag is redesigned.** It is `--on-dirty=revert-foreign` today
+  because that is what it does: libuci's delta search list holds `/tmp/.uci` whatever
+  save directory a cursor is given, so the flag discards every staged change of a
+  config, another process's included.
+- **The foreign-staging rule.** On a unit where a service keeps staged uci state, a
+  plan touching those configs needs that state committed or reverted deliberately
+  first — by the operator, not by the applier.
+- **Commit means a changed file.** A config is `committed` only if its file changed.
 
 Done when: ucode is the default renderer, and every `tests/fixtures/parity/golden/*.sh`
 fixture applied by both renderers in the VM yields the same `uci show`.
@@ -137,14 +172,14 @@ cold boot on hardware shows the service running under procd.
 - netifd protocol handlers in ucode (on main, not 25.12) if conwrt ever needs a
   protocol handler; it has none today.
 - The `provision` package's UBI-backed JSON store for bootstrap data on UBI devices.
-- Watch: issue #1011 (exit-time SIGSEGV), mwan4, and each new 25.12 point release —
-  the floor moves with a release, never with a branch snapshot.
+- Watch: issue #1011 (exit-time SIGSEGV), mwan4, and each new 25.12 point release — the
+  floor moves only when the minimum supported release moves, never with a branch snapshot.
 
 ## Order and gates
 
 | Step | Depends on | Gate |
 |---|---|---|
-| U0 | — | compile gate red on a broken `.uc`; package installs in the VM |
+| U0 | — | compile gate red on a broken `.uc`, and on an interpreter that is not the pinned build; package installs in the VM (U3) |
 | U1 | U0 | helper returns true values in CI |
 | U2 | U0 | VM suite green; probes agree with their shell predecessors |
 | U3 | U2 | same `uci show` from both renderers on the VM matrix; a killed run leaves no residue |
@@ -165,5 +200,6 @@ removing Python from the router.
 - Lines of on-device shell, by the survey's table above (today ~10,600 in files,
   ~2,250 rendered as raw shell).
 - Sites that read JSON as text (today 14).
-- `.uc` files exercised by a host test in CI, over all `.uc` files (today 0 of 3: the
-  spike's harness runs them, but it is not in CI yet).
+- `.uc` files exercised by a host test in CI, over all `.uc` files (today 2 of 3, in the
+  `ucode` workflow: the spike's `apply.uc` and `status.uc`; the nr7101 patcher is compiled
+  by the gate and run by nothing).
