@@ -120,11 +120,11 @@ pub fn plan_profile_for_device_with(
 /// ([`unsupported_model_label`]: the line, the image published for it, the
 /// doors, the requalification), unless [`ALLOW_UNSUPPORTED_OPENWRT_ENV`] is
 /// set, and then that refusal is the plan's warning instead. What a device
-/// reports is judged instead by [`plan_profile_for_device`]. An operator who
-/// wants a plan for another release than the label puts that release in the
-/// model's `openwrt.version` (`conwrt plan --version`). [`plan_profile_with`]
-/// takes the override as a value; this wrapper's is the only environment
-/// read.
+/// reports is judged instead by [`plan_profile_for_device`] — and so is a
+/// release the operator names for a plan (`conwrt plan --version`): judged
+/// like any release, the generic refusal when it is below the minimum.
+/// [`plan_profile_with`] takes the override as a value; this wrapper's is
+/// the only environment read.
 ///
 /// Pure otherwise: consumes the already-classified state, model facts, and
 /// the profile; performs no I/O and touches no provider.

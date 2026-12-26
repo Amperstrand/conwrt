@@ -2218,15 +2218,14 @@ fn cmd_plan(
     };
     // `--version` plans for the release the operator names — the door for a
     // species still qualified below the minimum (its own line is refused as
-    // the species' record): judged like any release, not as the label.
-    let model = match version.map(str::trim).filter(|version| !version.is_empty()) {
-        Some(version) => {
-            let mut for_release = model.clone();
-            for_release.openwrt.version = version.to_string();
-            for_release
-        }
-        None => model,
-    };
+    // the species' record): judged like any release, not as the label. The
+    // named release gets the judgement a device's reported release gets
+    // (`plan_profile_for_device`), so an explicit old `--version` is the
+    // generic refusal; put into the model's `openwrt.version` instead, it
+    // would be refused as the species' record — "qualified on OpenWrt
+    // 24.10.2" for a species qualified on 24. Without the flag the model's
+    // own line is the record.
+    let named = version.map(str::trim).filter(|version| !version.is_empty());
     let mut prober = MockProber::responding(ip, scenario.named());
     let diagnosis = match pollster::block_on(diagnose(&mut prober, ip, registry.models())) {
         Ok(d) => d,
@@ -2242,7 +2241,13 @@ fn cmd_plan(
             return ExitCode::from(2);
         }
     };
-    match plan_profile(&diagnosis.state, &model, &profile) {
+    let planned = match named {
+        Some(named) => {
+            conwrt_core::plan_profile_for_device(&diagnosis.state, &model, &profile, Some(named))
+        }
+        None => plan_profile(&diagnosis.state, &model, &profile),
+    };
+    match planned {
         Ok(plan) => {
             println!("plan:     {} → model {}", plan.profile_id, plan.model_id);
             for warning in &plan.warnings {
