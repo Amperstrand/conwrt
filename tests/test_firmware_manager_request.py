@@ -323,3 +323,46 @@ class TestLanIpFlag:
     def test_ipv6_rejected(self, monkeypatch, tmp_path):
         self._cfg_stub(monkeypatch)
         assert fm.cmd_request(_args(lan_ip="fd00::1")) == 1
+
+
+# --- the minimum supported release: a track is judged by what it resolves to ---
+
+def test_a_track_that_resolves_below_the_minimum_is_refused(monkeypatch, tmp_path, capsys):
+    """The label "25" passes the floor; a lagging ASU latest.json can still
+    name 25.12.3 for it. The ASU path judges the release it would ask for,
+    as the flow path does — refused, once, before any request is built."""
+    _stub_plan(monkeypatch)
+    posts, _gets, _downloads = _stub_network(monkeypatch, tmp_path)
+    monkeypatch.setattr(fm, "_latest_versions_cache", ["25.12.3", "24.10.8"])
+    ns = _args(version="25", dry_run=True)
+    assert fm.cmd_request(ns) == 1
+    assert posts == []
+    err = capsys.readouterr().err
+    assert err.startswith(
+        "ERROR: OpenWrt 25.12.3 is below the minimum supported release 25.12.7 "
+        "(owner ruling 2026-12-25")
+    assert err.count("25.12.3") == 1 and "WARNING" not in err
+
+
+def test_a_track_that_resolves_below_the_minimum_warns_once_under_the_override(monkeypatch, tmp_path, capsys):
+    _stub_plan(monkeypatch)
+    _stub_network(monkeypatch, tmp_path)
+    monkeypatch.setattr(fm, "_latest_versions_cache", ["25.12.3", "24.10.8"])
+    monkeypatch.setenv("CONWRT_ALLOW_UNSUPPORTED_OPENWRT", "1")
+    ns = _args(version="25", dry_run=True)
+    assert fm.cmd_request(ns) == 0
+    err = capsys.readouterr().err
+    assert err.count("WARNING") == 1 and "OpenWrt 25.12.3 is below the minimum" in err, err
+
+
+def test_an_explicit_older_version_warns_once_under_the_override(monkeypatch, tmp_path, capsys):
+    # judged once, by the first gate; the resolved-version gate skips what
+    # the label gate already judged
+    _stub_plan(monkeypatch)
+    _stub_network(monkeypatch, tmp_path)
+    monkeypatch.setenv("CONWRT_ALLOW_UNSUPPORTED_OPENWRT", "1")
+    ns = _args(version="24.10.8", dry_run=True)
+    assert fm.cmd_request(ns) == 0
+    err = capsys.readouterr().err
+    assert err.count("WARNING") == 1 and "OpenWrt 24.10.8 is below the minimum" in err, err
+

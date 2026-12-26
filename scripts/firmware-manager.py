@@ -34,7 +34,14 @@ from flash.context import sha256_file
 from profile.builder import build_plan
 from profile.plan import fleet_secret_steps, undeclared_fleet_secret
 from profile.render import names_a_secret, print_plan, without_secrets
-from profile.target import UnsupportedRelease, bundle_releases, newest_release, require_supported_release, track_parts
+from profile.target import (
+    UnsupportedRelease,
+    bundle_releases,
+    newest_release,
+    release_standing,
+    require_supported_release,
+    track_parts,
+)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -914,6 +921,17 @@ uci commit system
     if version != requested_version:
         logger.info("version %s resolves to %s (%s)", requested_version, version,
                     version_source(requested_version, version, offline=offline))
+    # A track is judged by the release it resolved TO, not by its label: the
+    # label "25" passes the floor above, and a lagging latest.json or a stale
+    # bundle record can still name a release below the minimum. Only when the
+    # label itself was supported — an unsupported explicit version was
+    # already refused, or already warned once, by the gate above.
+    if version != requested_version and release_standing(requested_version) == "supported":
+        try:
+            require_supported_release(version, warn=lambda text: loud("WARNING", text))
+        except UnsupportedRelease as refusal:
+            loud("ERROR", str(refusal))
+            return 1
     build_request: dict[str, Any] = {
         "distro": "openwrt",
         "version": version,
