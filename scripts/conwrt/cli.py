@@ -533,4 +533,15 @@ def _build_parser() -> argparse.ArgumentParser:
     if asu_preview_mod is not None:
         asu_preview_mod.add_parser(subparsers)
 
+    # Host-only module, stripped from the router ipk (scripts/build_ipk.sh)
+    # with conwrt/kms.py, its library: the fleet key service is asked from
+    # where its client key is, never from a unit. The parser must still
+    # build where they are absent.
+    try:
+        from conwrt import cmd_fleet_derive as fleet_derive_mod
+    except ImportError:
+        fleet_derive_mod = None
+    if fleet_derive_mod is not None:
+        fleet_derive_mod.add_parser(subparsers)
+
     return parser

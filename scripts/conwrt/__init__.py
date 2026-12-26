@@ -40,7 +40,7 @@ def main() -> int:
         "auto", "setup-nor-recovery", "configure", "profile", "fingerprint", "reset",
         "probe", "flow", "lan-migrate", "bench-doctor", "recovery-probe", "boot-watch", "listen",
         "sim", "esim", "adopt", "v6door", "discover", "initramfs-bake", "initramfs-splice", "esim-preflight",
-        "overlay", "esim-bundle", "seat", "asu-preview", "multiwan",
+        "overlay", "esim-bundle", "seat", "asu-preview", "multiwan", "fleet-derive",
         "-h", "--help", "--version", "-V",
     ):
         sys.argv.insert(1, "flash")
@@ -120,6 +120,7 @@ def main() -> int:
         "esim-bundle": ("conwrt.cmd_esim_bundle", "cmd_esim_bundle"),
         "asu-preview": ("conwrt.asu_preview", "cmd_asu_preview"),
         "multiwan": ("conwrt.cmd_multiwan", "cmd_multiwan"),
+        "fleet-derive": ("conwrt.cmd_fleet_derive", "cmd_fleet_derive"),
         }
 
     entry = _COMMAND_MAP.get(command)
