@@ -3,48 +3,41 @@
 //! `tests/test_kms_client.py` on that side): one table, two parsers —
 //! `SecretRef::parse` here, `conwrt.kms.parse_reference` there — and the
 //! same answer required of both. A row names the identifier and the purpose
-//! a reference parses to, or null twice for one that is refused.
+//! a reference parses to, or `null` twice for one that is refused.
+//!
+//! Read with `serde_json` alone: this crate's tests take no `serde` of
+//! their own (the way `tests/compile.rs` reads no table).
 
 use conwrt_profiles::SecretRef;
-use serde::Deserialize;
 
-#[derive(Deserialize)]
-struct ReferenceCase {
-    reference: String,
-    id: Option<String>,
-    purpose: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Table {
-    references: Vec<ReferenceCase>,
-}
-
-fn table() -> Table {
-    serde_json::from_str(include_str!("fixtures/kms_reference.json"))
-        .expect("the reference table parses")
+/// Every row as `(reference, id, purpose)`.
+fn cases() -> Vec<(String, Option<String>, Option<String>)> {
+    let table: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/kms_reference.json"))
+            .expect("the reference table parses");
+    table["references"]
+        .as_array()
+        .expect("the table holds a `references` array")
+        .iter()
+        .map(|case| {
+            let field = |name: &str| case[name].as_str().map(str::to_string);
+            (
+                field("reference").expect("a row names its reference"),
+                field("id"),
+                field("purpose"),
+            )
+        })
+        .collect()
 }
 
 #[test]
 fn every_reference_case_agrees_with_the_table() {
-    let cases = table().references;
+    let cases = cases();
     assert!(cases.len() >= 40, "the table shrank: {}", cases.len());
-    for ReferenceCase {
-        reference,
-        id,
-        purpose,
-    } in cases
-    {
+    for (reference, id, purpose) in cases {
         match (SecretRef::parse(&reference), id, purpose) {
             (Ok(parsed @ SecretRef::Kms { .. }), Some(id), Some(purpose)) => {
-                assert_eq!(
-                    parsed,
-                    SecretRef::Kms {
-                        id: id.clone(),
-                        purpose: purpose.clone()
-                    },
-                    "{reference}"
-                );
+                assert_eq!(parsed, SecretRef::Kms { id, purpose }, "{reference}");
                 // The URI form is the reference itself, character for character.
                 assert_eq!(parsed.as_uri(), reference);
                 assert_eq!(parsed.target(), None, "{reference}");

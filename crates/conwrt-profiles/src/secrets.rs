@@ -34,15 +34,15 @@ pub const SECRET_SCHEME: &str = "secret://";
 ///
 /// This literal is held equal to the Python client's
 /// (`scripts/profile/plan.py`, `KMS_ID_PATTERN`) by a test that reads both
-/// as text. The crate has no regex: [`SecretRef::parse`] applies it in code
-/// ([`is_kms_id`]), and `tests/kms_reference.rs` holds that code to a table
+/// as text. The crate has no regex: `SecretRef::parse` applies it in code
+/// (`is_kms_id`), and `tests/kms_reference.rs` holds that code to a table
 /// the Python test reads too.
 pub const KMS_ID_PATTERN: &str = r"mac:[0-9a-f]{12}(?:#[1-9][0-9]*)?";
 
 /// The purpose of a key service reference, as the service's grammar spells
 /// it: one of its fixed purposes, or `wifi:<net>`. Held to the Python
 /// spelling (`KMS_PURPOSE_PATTERN`) the same way; applied by
-/// [`is_kms_purpose`].
+/// `is_kms_purpose`.
 pub const KMS_PURPOSE_PATTERN: &str =
     r"(?:root_pw|ssh_hostkey|wg|wg_psk|nostr|provision_key|age|wifi:[a-z0-9_-]{1,16})";
 
@@ -220,6 +220,7 @@ fn is_kms_purpose(purpose: &str) -> bool {
 
 /// Why no store of this crate resolves a key service reference. One
 /// message, in the refusal and in the test that looks for it.
+#[cfg(feature = "std")]
 fn kms_is_not_resolved_here(reference: &SecretRef) -> SecretError {
     SecretError::Refused(format!(
         "{reference} is a key service reference: `conwrt configure` (the Python applier) resolves \
