@@ -13,10 +13,12 @@ from pathlib import Path
 from conwrt.device_inventory import auto_detect_interface
 from conwrt.device_credentials import ensure_root_password
 from conwrt.postflash import (
+    NetworkAttempt,
     _apply_profile_post_flash,
     _cfg_install_ssh_key,
     _record_configure_inventory,
     _resolve_configure_options,
+    dry_run_needs_the_network,
 )
 import argparse
 from flash.context import log
@@ -118,21 +120,27 @@ def cmd_configure(args: argparse.Namespace) -> int:
 
     if args.dry_run:
         log("  (dry run — no changes will be made)")
-        ip = _apply_profile_post_flash(
-            ip, ssh_key=ssh_key_path, cfg=cfg, model_id=model_id or "",
-            interface=interface, old_client_ip=old_client_ip,
-            password=None,
-            wan_ssh=wan_ssh,
-            ssh_key_path=ssh_pub_path or None,
-            dry_run=True,
-            hostname=effective_hostname,
-            wifi_disable=effective_wifi_disable,
-            lan_ip_mode=effective_lan_ip_mode,
-            hostname_pattern=effective_hostname_pattern,
-            transport=getattr(args, "transport", "ssh"),
-            ubus_user=getattr(args, "ubus_user", "root"),
-            ubus_password=getattr(args, "ubus_password", ""),
-        )
+        try:
+            ip = _apply_profile_post_flash(
+                ip, ssh_key=ssh_key_path, cfg=cfg, model_id=model_id or "",
+                interface=interface, old_client_ip=old_client_ip,
+                password=None,
+                wan_ssh=wan_ssh,
+                ssh_key_path=ssh_pub_path or None,
+                dry_run=True,
+                hostname=effective_hostname,
+                wifi_disable=effective_wifi_disable,
+                lan_ip_mode=effective_lan_ip_mode,
+                hostname_pattern=effective_hostname_pattern,
+                transport=getattr(args, "transport", "ssh"),
+                ubus_user=getattr(args, "ubus_user", "root"),
+                ubus_password=getattr(args, "ubus_password", ""),
+            )
+        except NetworkAttempt as exc:
+            # A dry run renders its plan offline: one a use case cannot
+            # render without fetching stops it here, with nothing fetched and
+            # nothing of the plan printed.
+            return dry_run_needs_the_network(exc)
         if ssh_pub_path or ssh_key_text:
             print("  # SSH key: idempotent install via authorized_keys check")
         log(_PASSWORD_NOTE + (" — and replaced with the password given to this run"

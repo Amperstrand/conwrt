@@ -1,4 +1,5 @@
 from __future__ import annotations
+import importlib
 import sys
 import argparse
 from pathlib import Path
@@ -11,6 +12,10 @@ from config import load_config as _load_config
 from model_loader import load_model
 from profile import build_plan, print_plan
 
+# The offline guard a dry run renders its plan in (firmware-manager, where
+# `request --dry-run` is guarded the same way).
+_fm = importlib.import_module("firmware-manager")
+
 
 def cmd_profile_plan(args: argparse.Namespace) -> int:
     """Print the profile plan from config.toml (dry-run preview)."""
@@ -22,6 +27,12 @@ def cmd_profile_plan(args: argparse.Namespace) -> int:
             model_caps = model.get("capabilities", [])
         except FileNotFoundError as exc:
             print(f"Warning: {exc}", file=sys.stderr)
-    plan = build_plan(cfg, mode="preview", model_capabilities=model_caps)
+    try:
+        # A dry run renders its plan offline: a use case that has to fetch in
+        # order to render stops it, and nothing is fetched.
+        with _fm.no_network():
+            plan = build_plan(cfg, mode="preview", model_capabilities=model_caps)
+    except _fm.NetworkAttempt as exc:
+        return _fm.dry_run_needs_the_network(exc)
     print_plan(plan)
     return 0

@@ -11,6 +11,7 @@ import importlib
 import os
 import subprocess
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Optional
 
@@ -29,6 +30,12 @@ from conwrt.device_inventory import auto_detect_interface
 _router_fingerprint = importlib.import_module("router-fingerprint")
 fingerprint_router = _router_fingerprint.fingerprint_router
 save_fingerprint = _router_fingerprint.save_fingerprint
+# The offline guard a dry run renders its plan in (firmware-manager, where
+# `request --dry-run` is guarded the same way). A use case that has to fetch
+# in order to render raises this out of a dry run; the command says why.
+_fm = importlib.import_module("firmware-manager")
+NetworkAttempt = _fm.NetworkAttempt
+dry_run_needs_the_network = _fm.dry_run_needs_the_network
 
 
 def _apply_profile_post_flash(
@@ -74,20 +81,25 @@ def _apply_profile_post_flash(
             pass
 
     effective_wan_ssh = cfg.wan_ssh if wan_ssh is None else wan_ssh
-    plan = build_plan(
-        cfg,
-        mode="preview" if dry_run else "post_install",
-        model_capabilities=model_caps,
-        ssh_key_path=ssh_key_path,
-        password=password,
-        wan_ssh=effective_wan_ssh,
-        hostname=hostname,
-        wifi_disable=wifi_disable,
-        lan_ip_mode=lan_ip_mode,
-        hostname_pattern=hostname_pattern,
-        model_id=model_id,
-        disable_dhcp=(cfg.disable_lan_dhcp if disable_dhcp is None else disable_dhcp),
-    )
+    # A dry run renders its plan offline (firmware-manager, `no_network`): a
+    # use case that has to fetch in order to render raises NetworkAttempt
+    # out of here, and the command that asked for the dry run says why it
+    # stopped. The live apply renders with the network, as ever.
+    with _fm.no_network() if dry_run else nullcontext():
+        plan = build_plan(
+            cfg,
+            mode="preview" if dry_run else "post_install",
+            model_capabilities=model_caps,
+            ssh_key_path=ssh_key_path,
+            password=password,
+            wan_ssh=effective_wan_ssh,
+            hostname=hostname,
+            wifi_disable=wifi_disable,
+            lan_ip_mode=lan_ip_mode,
+            hostname_pattern=hostname_pattern,
+            model_id=model_id,
+            disable_dhcp=(cfg.disable_lan_dhcp if disable_dhcp is None else disable_dhcp),
+        )
     # Mirrors builder.build_plan's effective-mode resolution: an explicit
     # mode beats the config's; "keep" is exactly the no-address-move shape.
     keep_lan = (lan_ip_mode or getattr(cfg, "lan_ip_mode", "") or "") == "keep"
