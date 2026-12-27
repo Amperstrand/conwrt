@@ -8,6 +8,7 @@ They are deliberately textual: the failure modes here are *shape* failures
 (a bare `wifi`, a policy with no selector, a secret in a file, a gate that
 cannot go red), and a YAML round-trip would hide exactly the text that matters.
 """
+import os
 import pathlib
 import re
 import shutil
@@ -55,15 +56,25 @@ def test_playbook_declares_the_role_statically_so_syntax_check_parses_it():
     assert re.search(r"(?m)^\s*roles:\s*$", body)
 
 
-def test_role_task_arguments_actually_parse():
+def test_role_task_arguments_actually_parse(tmp_path):
     """Run the same syntax check the Makefile gate runs, and require that it
     really parses the role. Hardware-free: --syntax-check contacts nothing."""
     if shutil.which("ansible-playbook") is None:
         pytest.skip("ansible-playbook not installed")
+    # The check itself reads this host's interfaces (`ip link`, `ifconfig -a`)
+    # on its own; answered with stand-ins under tmp_path — the host's are not
+    # the test's to read (tests/host_guard.py).
+    import os
+    stub = tmp_path / "stub"
+    stub.mkdir()
+    for name in ("ip", "ifconfig"):
+        (stub / name).write_text("#!/bin/sh\nexit 1\n")
+        (stub / name).chmod(0o755)
     result = subprocess.run(
         ["ansible-playbook", "-i", "ansible/inventory/nr7101.yml",
          str(PLAYBOOK.relative_to(REPO)), "--syntax-check"],
         cwd=REPO, capture_output=True, text=True,
+        env={**os.environ, "PATH": f"{stub}{os.pathsep}{os.environ['PATH']}"},
     )
     assert result.returncode == 0, result.stderr[-2000:]
     assert "failed at splitting arguments" not in result.stderr
@@ -364,6 +375,20 @@ def _render_sta_task(*, ssid: str = "StarGate", psk: str = "",
     raise AssertionError("the STA vif task is missing from main.yml")
 
 
+#: The node's programs that the rendered tasks name in command position and
+#: that a world does not give a behaviour of its own: answered as "not on a
+#: node" — nothing found, nothing done. The host's own `ip`/`nft`/`ubus` are
+#: not the tests' to run (tests/host_guard.py); the tasks' branches on them
+#: read "absent" the same way they do on a developer's box without root.
+NODE_PROGRAMS = ("ip", "nft", "ubus")
+
+
+def _stub_node_programs(stub: pathlib.Path) -> None:
+    for name in NODE_PROGRAMS:
+        (stub / name).write_text("#!/bin/sh\nexit 1\n")
+        (stub / name).chmod(0o755)
+
+
 def _sta_world(tmp_path, *, ssid: str = "EnterSSID-2.4GHz",
                key: str = "old-network-secret") -> dict:
     import os
@@ -373,6 +398,7 @@ def _sta_world(tmp_path, *, ssid: str = "EnterSSID-2.4GHz",
     stub.mkdir()
     (stub / "uci").write_text(STA_KEY_STUB)
     (stub / "uci").chmod((stub / "uci").stat().st_mode | _stat.S_IEXEC)
+    _stub_node_programs(stub)
     db = tmp_path / "uci.db"
     DB = [
         "wireless.sta=wifi-iface",
@@ -1162,9 +1188,21 @@ def _daemon_stand_in(tmp_path: pathlib.Path, *argv: str) -> subprocess.Popen:
     return proc
 
 
+def _run_state_read(tmp_path: pathlib.Path):
+    """The REAL state-read body under /bin/sh -c on this host, with the node's
+    programs (`ip rule show`, `nft list ruleset`) answered by stand-ins: the
+    body's `---iprule---`/`---nft---` lines are a dump, and the host's own
+    rules are not the test's to read (tests/host_guard.py)."""
+    stub = tmp_path / "stub"
+    stub.mkdir(exist_ok=True)
+    _stub_node_programs(stub)
+    env = {**os.environ, "PATH": f"{stub}:{os.environ['PATH']}"}
+    return subprocess.run(["sh", "-c", _state_read_task()], cwd=tmp_path, env=env,
+                          capture_output=True, text=True, timeout=120)
+
+
 def _daemon_verdict(tmp_path: pathlib.Path) -> str:
-    res = subprocess.run(["sh", "-c", _state_read_task()], cwd=tmp_path,
-                         capture_output=True, text=True, timeout=120)
+    res = _run_state_read(tmp_path)
     verdict = [l for l in res.stdout.splitlines() if l.startswith("daemon=")]
     assert verdict, "no daemon=<verdict> line; got:\n" + res.stdout
     return verdict[-1]
@@ -1222,8 +1260,7 @@ def test_the_running_gate_reports_not_running_on_a_host_with_no_daemon(tmp_path)
         "this host is running an nr7101-failover process; the behavioural test "
         "cannot distinguish the defect"
     )
-    res = subprocess.run(["sh", "-c", _state_read_task()], cwd=tmp_path,
-                         capture_output=True, text=True, timeout=120)
+    res = _run_state_read(tmp_path)
 
     verdict = [l for l in res.stdout.splitlines() if l.startswith("daemon=")]
     assert verdict, (
@@ -1464,6 +1501,7 @@ def _pbr_world(tmp_path, *, config: str = FOREIGN_PBR,
     stub.mkdir()
     (stub / "uci").write_text(STUB_UCI_SECTIONS)
     (stub / "uci").chmod((stub / "uci").stat().st_mode | _stat.S_IEXEC)
+    _stub_node_programs(stub)
     db = tmp_path / "uci.db"
     db.write_text(config)
     state_file = tmp_path / "nr7101-failover.state"

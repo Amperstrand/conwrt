@@ -1051,6 +1051,19 @@ SHIM_LOG_ENV = "CONWRT_HOST_GUARD_LOG"
 _sessions: list[_Session] = []            # a stack: a run started from a test nests
 
 
+def _with_shims(path: str) -> str:
+    """*path* with the shim directory in front — once."""
+    if path.split(os.pathsep, 1)[0] == str(SHIM_DIR):
+        return path
+    return f"{SHIM_DIR}{os.pathsep}{path}" if path else str(SHIM_DIR)
+
+
+def _without_shims(path: str) -> str:
+    """*path* without the shim directory, wherever it sits; everything else —
+    whatever was put there since — stays, in its order."""
+    return os.pathsep.join(entry for entry in path.split(os.pathsep) if entry != str(SHIM_DIR))
+
+
 class _Session:
     def __init__(self, config: pytest.Config) -> None:
         self.config = config
@@ -1061,8 +1074,6 @@ class _Session:
         self.guard = SpawnGuard(mode=self.mode, keep_asked=False)
         self.opted_in: str | None = None
         self.notes: list[str] = []
-        self.path_with_shims: str | None = None
-        self.path_without_shims: str | None = None
         self.shim_log: Path | None = None
         self._shim_lines_seen = 0
         self._shim_consumed: set[int] = set()
@@ -1079,20 +1090,22 @@ class _Session:
         base = Path(factory.getbasetemp()) if factory is not None else Path(tempfile.gettempdir())
         self.shim_log = base / f"conwrt-host-guard.{os.getpid()}.log"
         os.environ[SHIM_LOG_ENV] = str(self.shim_log)
-        self.path_with_shims = f"{SHIM_DIR}{os.pathsep}{os.environ.get('PATH', '')}"
-        self.path_without_shims = os.environ.get("PATH", "")
-        os.environ["PATH"] = self.path_with_shims
+        os.environ["PATH"] = _with_shims(os.environ.get("PATH", ""))
         self._stand_in_roots_before = STAND_IN_ROOTS
         globals()["STAND_IN_ROOTS"] = (base.resolve(),)
         self.guard.start()
 
     def stop(self) -> None:
+        """The guard off, and the shims off PATH — ONLY the shims: whatever
+        else was put on PATH since the start (the ssh stub's own directory,
+        which a nested run's late dial must still reach between the end of the
+        run and process exit) stays where it is. A PATH saved at the start and
+        put back here would take that with it."""
         if self.opted_in is not None:
             self.stand_down()
         self.guard.stop()
         globals()["STAND_IN_ROOTS"] = self._stand_in_roots_before
-        if self.path_without_shims is not None:
-            os.environ["PATH"] = self.path_without_shims
+        os.environ["PATH"] = _without_shims(os.environ.get("PATH", ""))
 
     # -- per test ------------------------------------------------------------
     def opt_in(self, item: pytest.Item) -> None:
@@ -1118,13 +1131,12 @@ class _Session:
         # set, not toggled: the state before is not assumed
         self.guard.active = reason is None
         if reason is not None:
-            os.environ["PATH"] = self.path_without_shims or os.environ.get("PATH", "")
+            os.environ["PATH"] = _without_shims(os.environ.get("PATH", ""))
 
     def stand_down(self) -> None:
         self.opted_in = None
         self.guard.active = True
-        if self.path_with_shims is not None:
-            os.environ["PATH"] = self.path_with_shims
+        os.environ["PATH"] = _with_shims(os.environ.get("PATH", ""))
 
     def report(self, item: pytest.Item, call: pytest.CallInfo, rep: pytest.TestReport) -> None:
         """After pytest made the report for one phase: a refusal that reached
@@ -1379,8 +1391,10 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus) -> None:
 
 
 def _restore_path_at_exit(session: _Session) -> None:
-    if session.path_without_shims is not None:
-        os.environ["PATH"] = session.path_without_shims
+    """At process end — after the late calls were judged: a run that ended
+    without pytest_unconfigure (an internal error) must not leave the shims
+    on the PATH of whatever the process starts next."""
+    os.environ["PATH"] = _without_shims(os.environ.get("PATH", ""))
 
 
 # -- for the guard's own tests ---------------------------------------------

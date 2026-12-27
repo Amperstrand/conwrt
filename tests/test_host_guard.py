@@ -18,6 +18,7 @@ import os
 import shutil
 import subprocess
 import textwrap
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -365,7 +366,7 @@ def _entry_points() -> dict:
 
 
 @pytest.fixture
-def own_guard() -> SpawnGuard:
+def own_guard() -> Iterator[SpawnGuard]:
     guard = SpawnGuard()
     guard.start()
     yield guard
@@ -564,9 +565,7 @@ NESTED_CONFTEST = textwrap.dedent(f"""\
 
 def _nested(pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, *sources: str,
             args: tuple[str, ...] = ()) -> Any:
-    session = host_guard._session()
-    if session is not None and session.path_without_shims is not None:
-        monkeypatch.setenv("PATH", session.path_without_shims)     # the child starts as a fresh run does
+    monkeypatch.setenv("PATH", host_guard._without_shims(os.environ["PATH"]))   # the child starts as a fresh run does
     pytester.path.joinpath("conftest.py").write_text(NESTED_CONFTEST)
     for index, source in enumerate(sources):
         pytester.makepyfile(**{f"test_probe{index}": textwrap.dedent(source)})
@@ -681,7 +680,6 @@ class TestTheHooksAsTheRunSeesThem:
                 session = host_guard._session()
                 assert session.opted_in == "host_command(reason='the test is about what sudo prints')"
                 assert session.guard.active is False
-                assert os.environ["PATH"] == session.path_without_shims
                 assert "host-guard-shims" not in os.environ["PATH"]
                 found = shutil.which("sudo")
                 assert found is None or "host-guard-shims" not in found
@@ -801,7 +799,12 @@ class TestTheHooksAsTheRunSeesThem:
         assert "host shims are not in place" in str(caught.value)
         assert f"{incomplete / SHIM_PROGRAMS[-1]} is missing" in str(caught.value)
 
-    def test_start_and_stop_put_the_path_back(self, monkeypatch):
+    def test_start_and_stop_touch_the_shims_and_nothing_else(self, monkeypatch):
+        """The shims go on at start and come off at stop — and only the shims:
+        whatever was put on PATH in between (the ssh stub's directory, which a
+        nested run's late dial must still reach after the run) stays. A PATH
+        saved at the start and put back at stop took that with it."""
+        monkeypatch.setenv("PATH", host_guard._without_shims(os.environ["PATH"]))   # this session's shims off
         before = os.environ["PATH"]
         had_log = os.environ.get(SHIM_LOG_ENV)
         session = host_guard._Session(SimpleNamespace(getoption=lambda name: False))
@@ -812,13 +815,14 @@ class TestTheHooksAsTheRunSeesThem:
             assert session.guard.active is True
             session.opt_in(SimpleNamespace(get_closest_marker=lambda name: None))
             assert session.opted_in is None and os.environ["PATH"] != before
+            os.environ["PATH"] = f"/tmp/a-stub-of-someone-else{os.pathsep}{os.environ['PATH']}"
         finally:
             session.stop()
             if had_log is None:
                 os.environ.pop(SHIM_LOG_ENV, None)
             else:
                 os.environ[SHIM_LOG_ENV] = had_log
-        assert os.environ["PATH"] == before
+        assert os.environ["PATH"] == f"/tmp/a-stub-of-someone-else{os.pathsep}{before}"
 
 
 # ---------------------------------------------------------------------------

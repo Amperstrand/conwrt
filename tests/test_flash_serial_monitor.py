@@ -519,6 +519,16 @@ def _lifecycle_profile() -> SimpleNamespace:
 class TestMonitorLifecycleSerialWiring(TestCase):
     """No-flag parity + flag wiring + teardown for the serial monitor."""
 
+    def setUp(self) -> None:
+        # monitor_lifecycle always starts a link monitor, which polls
+        # `get_link_state("en6")` — `ifconfig en6` on the machine that runs
+        # the test. Not this class's subject (the serial wiring); answered,
+        # with the poll's sleep, for the whole class (tests/host_guard.py).
+        for patched in (patch("conwrt.monitors.get_link_state", return_value=True),
+                        patch("conwrt.monitors.time.sleep")):
+            patched.start()
+            self.addCleanup(patched.stop)
+
     def test_no_flag_never_constructs_serial_monitor(self):
         from conwrt.monitors import monitor_lifecycle
         _StubSerialMonitor.instances = []

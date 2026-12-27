@@ -357,9 +357,22 @@ class TestJsonMode:
         cfg["payload"]["sha256"] = "1" * 64
         cfg_path = tmp_path / "preflight.json"
         cfg_path.write_text(json.dumps(cfg))
+        # The child reads the host's interfaces (`ip link show`, `ip -4 addr
+        # show`, `ip route get`, `ip neigh`) and its ruleset (`nft list
+        # ruleset`) and link (`ethtool`) with the real programs; the tier's
+        # shims refuse those and fail this test on the line. It is about the
+        # JSON contract, so the child gets stand-ins under tmp_path, first on
+        # its PATH, that answer nothing (tests/host_guard.py).
+        import os
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        for tool in ("ip", "nft", "ethtool"):
+            (fake_bin / tool).write_text("#!/bin/sh\nexit 1\n")
+            (fake_bin / tool).chmod(0o755)
         proc = subprocess.run(
             [sys.executable, str(SCRIPT), "--config", str(cfg_path), "--json"],
-            capture_output=True, text=True, timeout=60, cwd=str(REPO))
+            capture_output=True, text=True, timeout=60, cwd=str(REPO),
+            env={**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"})
         assert proc.returncode == 2
         payload = json.loads(proc.stdout)
         assert payload["rc"] == 2

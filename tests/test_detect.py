@@ -34,13 +34,18 @@ class TestCheckSsh(TestCase):
 
 class TestDetectBootState(TestCase):
     @patch("flash.detect.check_ssh", return_value=True)
-    def test_openwrt_detected(self, mock_ssh):
+    # `_probe_subnet` asks which addresses the interface has; answered with one
+    # in the target /24, it adds nothing to the interface and removes nothing —
+    # the host this runs on is not the test's to change (tests/host_guard.py).
+    @patch("flash.detect.get_interface_ips", return_value=["192.168.1.254"])
+    def test_openwrt_detected(self, mock_ips, mock_ssh):
         profile = SimpleNamespace(
             openwrt_ip="192.168.1.1", recovery_ip="192.168.0.1",
             flash_method="sysupgrade",
         )
         result = detect_boot_state("eth0", profile)
         self.assertEqual(result, "openwrt")
+        mock_ips.assert_called_once_with("eth0")
 
     @patch("flash.detect.check_ssh", return_value=False)
     @patch("flash.detect.subprocess.run")

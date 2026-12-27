@@ -730,8 +730,12 @@ class TestSshKey229LockoutSafety:
         sandbox = tempfile.mkdtemp()
         target = os.path.join(sandbox, "authorized_keys")
         # Neutralize uci for the dry run: the contract under test is the
-        # gate ordering around it, not uci itself.
+        # gate ordering around it, not uci itself. The dropbear DIRECTORY goes
+        # into the sandbox with the key file: the script's `mkdir -p`,
+        # `chmod 700` and `chown 0:0` of it are not this host's to run
+        # (tests/host_guard.py).
         dry = script.replace(DROPBEAR_AUTH_KEYS_PATH, target)
+        dry = dry.replace(DROPBEAR_AUTH_KEYS_PATH.rsplit("/", 1)[0], sandbox)
         dry = "\n".join(
             "true # " + line
             if line.startswith("uci ") or line.startswith('[ "$(uci get')
@@ -770,6 +774,7 @@ class TestSshKey229LockoutSafety:
         sandbox = tempfile.mkdtemp()
         target = os.path.join(sandbox, "authorized_keys")
         dry = script.replace(DROPBEAR_AUTH_KEYS_PATH, target)
+        dry = dry.replace(DROPBEAR_AUTH_KEYS_PATH.rsplit("/", 1)[0], sandbox)   # the directory too
         dry = "\n".join(
             "true # " + line
             if line.startswith("uci ") or line.startswith('[ "$(uci get')
@@ -879,6 +884,10 @@ def _run_defaults_in_sandbox(script: str, dropbear_is_file: bool):
 
 
 @pytest.mark.skipif(not _unshare_available(), reason="unshare -rm unavailable (user namespaces off)")
+@pytest.mark.host_command(
+    reason="the firstboot defaults script runs for real under `unshare -rm` with a fake /etc bind-mounted "
+           "over /etc: the `mount`, and the script's writes under /etc, land in that private mount "
+           "namespace the test builds — never on the host (tests/host_guard.py cannot see a mount namespace)")
 class TestSshDefaultsSandbox229:
     KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIc229test conwrt@test"
 

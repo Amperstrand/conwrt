@@ -44,6 +44,11 @@ def _patched_phases(monkeypatch, *, passive=None, lldp=None, dhcp=None,
         monkeypatch.setattr(ad, name, m)
         spies[name] = m
     monkeypatch.setattr(ad, "arp_scan", MagicMock(return_value=arp or []))
+    # The one phase the host feels: `_ensure_route` reads `ip route show` /
+    # `ip addr show` and, finding no route, puts `192.168.0.2/24` on the
+    # interface (`configure_interface_ip`) — on the machine that runs the
+    # test. Not this module's subject (the pure helpers have their own tests).
+    monkeypatch.setattr(ad, "_ensure_route", MagicMock(return_value=True))
     probed = []
     monkeypatch.setattr(ad, "active_probe", lambda ip: probed.append(ip) or {"ip": ip})
     def _identify(*a, **kw):
