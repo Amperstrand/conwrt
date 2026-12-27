@@ -17,8 +17,13 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
+
+#[cfg(target_has_atomic = "64")]
+use std::sync::atomic::AtomicU64;
+#[cfg(not(target_has_atomic = "64"))]
+use std::sync::atomic::AtomicUsize;
 
 use crate::agent::Ack;
 use serde::{Deserialize, Serialize};
@@ -161,7 +166,18 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// each connection on its own thread, so the pid alone does not make a
 /// temporary name unique: two overlapping posts for one device shared one
 /// staging file.
+///
+/// 64-bit where the target has 64-bit atomics, pointer-wide where it has
+/// none: 32-bit MIPS (OpenWrt's `mipsel_24kc` and `mips_24kc`, the targets
+/// the device agent is cross-built for — `scripts/cross-mipsel.sh`,
+/// checked by `scripts/cross-check-mips.sh`) has no `AtomicU64` at all,
+/// and this module compiles with the crate the agent links. A counter
+/// that only names a temporary file needs to advance, never a width:
+/// `create_new` refuses a number still in use and the next one is taken.
+#[cfg(target_has_atomic = "64")]
 static TEMPORARY_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(target_has_atomic = "64"))]
+static TEMPORARY_SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// [`write_atomically`] with the writing done by `fill`.
 fn write_atomically_with(

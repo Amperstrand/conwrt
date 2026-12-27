@@ -21,6 +21,7 @@ on:
       - "tests/test_model_schema_parity.py"
       - "tests/fixtures/schema-negative/**"
       - "requirements-dev.lock"
+      - "scripts/cross-check-mips.sh"
   push:
     branches: [master]
     paths:
@@ -40,6 +41,7 @@ on:
       - "tests/test_model_schema_parity.py"
       - "tests/fixtures/schema-negative/**"
       - "requirements-dev.lock"
+      - "scripts/cross-check-mips.sh"
 
 permissions:
   contents: read
@@ -88,6 +90,16 @@ jobs:
           # Same cross-check for the executor's embassy-net TcpHttpIo
           # (#226 slice 3) — the F746 app builds it, host CI must too.
           cargo check -p conwrt-executor --no-default-features --features embassy-net --target thumbv7em-none-eabihf
+      # 32-bit MIPS has no 64-bit atomics, and no host target nor the
+      # thumbv7em no_std crates above exercise a std target without them:
+      # the provision agent (cross-built for OpenWrt's mipsel_24kc) failed
+      # with E0432 on the serving store's `AtomicU64` while every host
+      # target compiled it (2026-12-27). Both MIPS targets of the cross
+      # lane, on its pinned nightly (std from source: rustup ships none for
+      # mips/mipsel). `check` links nothing for the target, so no OpenWrt
+      # toolchain is downloaded.
+      - name: MIPS cross-check (provision agent; std targets with no 64-bit atomics)
+        run: scripts/cross-check-mips.sh
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
