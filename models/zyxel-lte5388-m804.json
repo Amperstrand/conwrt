@@ -23,6 +23,13 @@
       "resources_required": ["power", "multicast-l2", "packet-observer"],
       "envelope": ["zycast-kill-plan"],
       "no_password": true
+    },
+    "sysupgrade": {
+      "description": "SSH sysupgrade from the OpenWrt the zycast left in RAM (stage 2) or the installed system; the image is the upstream zyxel_lte5398-m904 sysupgrade, its kernel member re-headered for model id 0x05030808 (scripts/zytrx_repack_sysupgrade.py).",
+      "command": "sysupgrade -n /tmp/firmware.bin",
+      "note": "run on a unit 2026-12-13 on 25.12.6 (docs/zycast/lte5388-m804-report.md; docs/lte5388-m804/LTE5388-M804-BRINGUP.md); not banked in tested_hardware, not timed",
+      "resources_required": ["ssh-service"],
+      "envelope": ["board-name-match"]
     }
   },
   "partition_layout": {
@@ -85,6 +92,38 @@
       "preconditions": {
         "backups": false,
         "notes": ["a bank of Bootloader, Factory and Config exists (dumps plus SHA256SUMS; the model's backup.partitions)", "this species' record has no post_flash; the stage-1 zycast payload is RAM-only by the family's record (zyxel-nr7101 zycast.post_flash)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "multicast",
+          "via": "zycast",
+          "proven": "rumor",
+          "source": "flash_methods.zycast.description: the loader listens on every boot",
+          "note": "a failed write is sent again in the next boot's listen window"
+        },
+        {
+          "door": "vendor-reimage",
+          "via": "zycast",
+          "proven": "rumor",
+          "source": "the model's former backup.rollback",
+          "note": "vendor V1.00(ABSQ.6)C0 is re-sendable via the same zycast sender; its header is verified for this model, not an end-to-end restore"
+        }
+      ]
+    },
+    {
+      "id": "fresh-initramfs-to-fresh.sysupgrade",
+      "layer": "boot",
+      "from": ["fresh", "initramfs"],
+      "to": "fresh",
+      "via": "sysupgrade",
+      "class": "X",
+      "expected_time": {
+        "unknown": true,
+        "resolves_by": "time one sysupgrade on this model from the last byte uploaded to the first SSH answer, and bank it species-level in tested_hardware (docs/STATE-VERDICT.md, what remains); no number is recorded for this model"
+      },
+      "preconditions": {
+        "backups": false,
+        "notes": ["stage 2 of the first flash (the zycast's stage 1 is RAM-only): the image's kernel member is re-headered for model id 0x05030808; board_name reads zyxel,lte5398-m904, the upstream image's device name — not a mismatch"]
       },
       "recovery_ladder": [
         {

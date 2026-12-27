@@ -610,8 +610,10 @@ class TransitionTableTests(TestCase):
             sb.write_model("notx.json", data)
             rc, _out, err = sb.run()
             self.assertEqual(rc, 1)
-            self.assertIn("class B with", err)
-            self.assertIn("reason(s) to refuse it", err)
+            # the count is part of the assertion: three reasons — the unknown
+            # time, the unknown rung, and the method not marked tested (the
+            # review of #1463 added the third; N6 of the second review)
+            self.assertIn("class B with 3 reason(s) to refuse it", err)
             self.assertIn("expected time unknown", err)
 
     def test_the_summary_counts_the_tables_and_is_silent_on_nothing(self):

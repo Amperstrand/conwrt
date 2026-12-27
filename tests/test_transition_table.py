@@ -15,6 +15,11 @@ unknown; a door the record cannot show is a rumor; X only with a reason the
 table names, and a reason never without X; a precondition names only doors
 the model has.
 
+Its follow-up (the second review of PR #1463): R never ends in an installed
+system and a RAM-only boot is R; `via` on an ungrounded door names a vendor
+or recovery method; a serial console marked conditional is named in the
+record and not counted as an escape hatch.
+
 This file starts no process and imports nothing from the flash package.
 """
 from __future__ import annotations
@@ -82,7 +87,7 @@ def test_one_row_per_flash_method_and_one_per_config_verb() -> None:
 def test_the_tables_are_complete_by_count() -> None:
     methods = sum(len(tt.flash_methods(_load(p))) for p in MODELS)
     rows = sum(len(tt.transitions(_load(p))) for p in MODELS)
-    assert (len(MODELS), methods) == (29, 67)
+    assert (len(MODELS), methods) == (29, 68)
     assert rows == methods + 2 * len(MODELS), "one row per method, plus converge and apply-role per model"
 
 
@@ -177,17 +182,19 @@ def test_an_unknown_is_explicit_and_names_its_resolving_read() -> None:
 
 def test_the_census_counts_what_the_tables_hold() -> None:
     counts = tt.census([_load(p) for p in MODELS])
-    assert counts["models"] == 29 and counts["rows"] == 125
+    assert counts["models"] == 29 and counts["rows"] == 126
     # before the review: R 1, C 58, B 22, X 44. B is now earned (a tested
     # method and a proven rung), a config row needs two escape hatches in
-    # the record, and every X has a reason
-    assert counts["by_class"] == {"R": 1, "C": 46, "B": 7, "X": 71}
-    assert counts["refused_for_unattended_use"] == 71
-    assert counts["unknown_times"] == 35, "67 method entries, 32 with a flash_time_seconds"
+    # the record, and every X has a reason; the follow-up moved the
+    # WS-AP3915i's RAM-only TFTP boot from B to R, and gave the LTE5388's
+    # stage-2 sysupgrade its method and row (one more X)
+    assert counts["by_class"] == {"R": 2, "C": 46, "B": 6, "X": 72}
+    assert counts["refused_for_unattended_use"] == 72
+    assert counts["unknown_times"] == 36, "68 method entries, 32 with a flash_time_seconds"
     assert counts["unknown_rungs"] == 14
     why = counts["why_x"]
-    assert (why["unknown time"], why["unknown rung"]) == (35, 14)
-    assert (why["untested method"], why["no proven rung"]) == (45, 33)
+    assert (why["unknown time"], why["unknown rung"]) == (36, 14)
+    assert (why["untested method"], why["no proven rung"]) == (46, 34)
     assert (why["too few escape hatches"], why["known-broken"]) == (12, 1)
     assert counts["per_model"]["dlink-covr-x1860-a1"]["X"] == 2
     assert counts["per_model"]["zyxel-gs1900-8hp-a1"]["unknown_rungs"] == 0
@@ -203,7 +210,7 @@ def test_class_b_is_earned_not_declared() -> None:
     # every B row: a method the record marks tested, at least one proven
     # rung, a time, and nothing unknown — the same evidence on every model
     b_rows = [(m["id"], r) for p in MODELS for m in [_load(p)] for r in tt.transitions(m) if r["class"] == "B"]
-    assert len(b_rows) == 7
+    assert len(b_rows) == 6
     for mid, a_row in b_rows:
         assert tt.method_tested(_load(ROOT / "models" / f"{mid}.json"), a_row["via"]), (mid, a_row["id"])
         assert any(r.get("proven") == "proven" for r in a_row["recovery_ladder"]), (mid, a_row["id"])
@@ -225,6 +232,36 @@ def test_class_b_is_earned_not_declared() -> None:
             assert (a_row["class"] == "B") == earned, f"{path.name}: {a_row['id']}"
 
 
+def test_a_ram_only_boot_is_r() -> None:
+    # the class table's own example of R is "a RAM-only boot". The second
+    # review of PR #1463 (N2) found the WS-AP3915i's TFTP boot of the
+    # initramfs class B: by its destination (the in-RAM system), its method
+    # (no write resource) and its row (no bank), it is R, as the Pi's
+    # netboot-rescue is
+    ap = _model("extreme-networks-ws-ap3915i")
+    tftp = tt.rows_for(ap, "tftp")[0]
+    assert (tftp["id"], tftp["from"], tftp["to"]) == ("bootloader-to-initramfs.tftp", ["bootloader"], "initramfs")
+    assert (tftp["class"], tftp["writes"], tftp["recovery_ladder"]) == ("R", "nothing", [])
+    assert not tt.WRITE_RESOURCES & set(ap["flash_methods"]["tftp"]["resources_required"])
+    assert tftp["preconditions"]["backups"] is False
+    assert not tt.table_problems(ap) and tt.refusal_reasons(ap, tftp) == []
+    # and the rule over the corpus: every R row is a RAM-only boot — it ends
+    # in the in-RAM system, writes nothing, has nothing to recover, and its
+    # method declares no write resource
+    r_rows = [(m["id"], r) for p in MODELS for m in [_load(p)] for r in tt.transitions(m) if r["class"] == "R"]
+    assert sorted(mid for mid, _ in r_rows) == ["extreme-networks-ws-ap3915i", "raspberrypi-4b"]
+    for mid, a_row in r_rows:
+        model = _model(mid)
+        assert a_row["to"] == "initramfs" and tt.writes_nothing(a_row), (mid, a_row["id"])
+        assert a_row["recovery_ladder"] == [], (mid, a_row["id"])
+        assert not tt.WRITE_RESOURCES & set(tt.flash_methods(model)[a_row["via"]]["resources_required"]), (mid, a_row["id"])
+    # the destination alone does not make a boot RAM-only: the NR7101's
+    # zycast also ends in the in-RAM system, but it writes the kernel to
+    # flash (Kernel and Kernel2) and is B on its own evidence
+    zycast = tt.rows_for(_model("zyxel-nr7101"), "zycast")[0]
+    assert (zycast["to"], zycast["class"]) == ("initramfs", "B")
+
+
 def test_no_row_claims_fresh_for_a_method_whose_record_says_ram_only() -> None:
     # a stage-1 payload that runs from RAM ends in initramfs, and the
     # species' route to a durable fresh starts there
@@ -241,6 +278,39 @@ def test_no_row_claims_fresh_for_a_method_whose_record_says_ram_only() -> None:
     assert tt.rows_for(_model("zyxel-lte5388-m804"), "zycast")[0]["to"] == "initramfs"
     assert tt.rows_for(_model("extreme-networks-ws-ap3915i"), "tftp")[0]["to"] == "initramfs"
     assert tt.rows_for(_model("asus-lyra-map-ac2200"), "wifi-sta-flash")[0]["to"] == "initramfs"
+
+
+def test_every_species_that_ends_in_ram_has_its_leg_to_a_durable_system() -> None:
+    # the second review's N4: the LTE5388's zycast ends in the in-RAM system
+    # and the species had no sysupgrade method, so the leg from there to a
+    # durable one had no row. Its record documents it (stock → zycast →
+    # initramfs → sysupgrade, run on a unit 2026-12-13) and the release
+    # publishes the image. The row is X by the rules — time unknown, the run
+    # not banked in tested_hardware, no rung proven — never by choice
+    lte = _model("zyxel-lte5388-m804")
+    assert sorted(tt.flash_methods(lte)) == ["sysupgrade", "zycast"]
+    assert tt.rows_for(lte, "zycast")[0]["to"] == "initramfs"
+    leg = tt.rows_for(lte, "sysupgrade")[0]
+    assert (leg["id"], leg["from"], leg["to"], leg["class"]) == (
+        "fresh-initramfs-to-fresh.sysupgrade", ["fresh", "initramfs"], "fresh", "X"
+    )
+    reasons = tt.refusal_reasons(lte, leg)
+    for needle in ("expected time unknown", "method sysupgrade is not marked tested", "no recovery rung is proven"):
+        assert any(needle in r for r in reasons), needle
+    assert not _schema_errors(lte) and not tt.table_problems(lte)
+    assert not (lte.get("tested_hardware") or {}).get("sysupgrade"), "the 2026-12-13 run is named, not banked as a test"
+    # and over the corpus: every species with a row that ends in the in-RAM
+    # system has a row that goes from there to a durable one
+    for path in MODELS:
+        model = _load(path)
+        boot = [a_row for a_row in tt.transitions(model) if a_row["layer"] == "boot"]
+        if not any(a_row["to"] == "initramfs" for a_row in boot):
+            continue
+        legs = [
+            a_row for a_row in boot
+            if a_row["to"] == "fresh" and ("initramfs" in a_row["from"] or a_row["from"] == ["any"])
+        ]
+        assert legs, f"{path.name}: a row ends in initramfs, none goes from there to fresh"
 
 
 def test_a_door_the_record_cannot_show_is_a_rumor_everywhere() -> None:
@@ -290,6 +360,48 @@ def test_a_stock_web_upload_is_not_a_bootloader_recovery_server() -> None:
     assert not tt._has_door(mx, "recovery-http")
     assert tt.escape_hatches(mx) == ["link-local"]
     assert tt.rows_for(mx, "converge")[0]["class"] == "X"
+
+
+def test_the_vm_names_its_serial_console_and_does_not_count_it() -> None:
+    # the second review's N3: the x86 VM was single-hatch by a record gap —
+    # x86 OpenWrt runs its console on ttyS0. The record names it now, with
+    # its sources; but it is a door only when the VM is started with an
+    # interactive serial backend, and conwrt's own fixture starts it with a
+    # log (`-serial file:`), so it is marked conditional and is not counted
+    vm = _model("virtual-x86-64")
+    console = vm["serial_console"]
+    assert (console["baud"], console["console_device"], console["conditional"]) == (115200, "ttyS0", True)
+    assert "Config-images.in" in console["verified_from"] and "inittab" in console["verified_from"]
+    assert "conftest.py" in console["note"] and "-serial file:" in console["note"]
+    assert "serial" not in vm["capabilities"]
+    assert not _schema_errors(vm)
+    assert not tt._has_door(vm, "serial-console")
+    assert tt.escape_hatches(vm) == ["link-local"]
+    for via in tt.CONFIG_VERBS:
+        assert tt.rows_for(vm, via)[0]["class"] == "X"
+        assert any("only 1 escape hatch" in r for r in tt.refusal_reasons(vm, tt.rows_for(vm, via)[0]))
+    # the condition governs: once the console is a door without condition,
+    # the species holds two hatches, nothing refuses the config rows, and X
+    # is refused — the rows would have to become C
+    unconditional = {**vm, "serial_console": {**console, "conditional": False}}
+    assert tt.escape_hatches(unconditional) == ["link-local", "serial-console"]
+    for via in tt.CONFIG_VERBS:
+        assert tt.refusal_reasons(unconditional, tt.rows_for(unconditional, via)[0]) == []
+    assert sum("class X with no reason" in p for p in tt.table_problems(unconditional)) == 2
+    # and on the fixture (no recovery-http door, no serial capability): a
+    # conditional console is not a hatch either
+    conditional = _fixture()
+    del conditional["flash_methods"]["recovery-http"]
+    conditional["transitions"].pop(1)
+    conditional["capabilities"] = ["ethernet", "ssh"]
+    conditional["tested_hardware"] = {"sysupgrade": {"tested": True}}
+    assert tt.escape_hatches(conditional) == ["link-local"]
+    conditional["serial_console"] = {
+        "baud": 115200, "console_device": "ttyS0", "verified_from": "s", "conditional": True
+    }
+    assert tt.escape_hatches(conditional) == ["link-local"]
+    conditional["serial_console"]["conditional"] = False
+    assert tt.escape_hatches(conditional) == ["link-local", "serial-console"]
 
 
 def test_the_x1860_time_is_the_bound_not_an_expectation() -> None:
@@ -561,21 +673,106 @@ def test_a_door_the_record_cannot_show_is_never_proven() -> None:
         assert any(f"rung '{door}' must name via the flash method" in p for p in tt.table_problems(orphan)), door
 
 
+def test_via_on_an_ungrounded_door_names_a_vendor_or_recovery_method() -> None:
+    # the second review of PR #1463 (N5): `via` was checked for membership
+    # only. The vendor's own image goes through the vendor's loader, and a
+    # slot that stays as it was is left by a write made from outside it, so
+    # the method must reach the unit through the vendor's own machinery
+    import copy
+
+    def with_rung(f: dict, door: str, via: str) -> dict:
+        model = copy.deepcopy(f)
+        row = next(r for r in model["transitions"] if r["via"] == "recovery-http")
+        row["recovery_ladder"].append({"door": door, "via": via, "proven": "rumor", "source": "s"})
+        return model
+
+    # OpenWrt's own shell and a boot medium written on the host are not
+    vendor = _fixture()
+    for name, resources in (
+        ("oem-http", ["stock-web-admin", "recovery-subnet"]),  # the stock web UI
+        ("stock-linux-mtd", ["ssh-service", "stock-ssh"]),  # the stock shell
+        ("zycast", ["power", "multicast-l2"]),  # the vendor's multicast loader
+        ("sd-image", ["power", "sd-card"]),  # a boot medium written on the host
+    ):
+        vendor["flash_methods"][name] = {"description": "z", "resources_required": resources, "envelope": []}
+        vendor["transitions"].append(
+            {"id": f"fresh-to-fresh.{name}", "layer": "boot", "from": ["fresh"], "to": "fresh", "via": name,
+             "class": "X", "expected_time": {"unknown": True, "resolves_by": "time it on a unit"},
+             "preconditions": {"backups": False},
+             "recovery_ladder": [{"door": "unknown", "resolves_by": "a from-flash recovery drill"}]}
+        )
+    assert not tt.table_problems(vendor)
+    for door in ("vendor-reimage", "second-slot"):
+        for via in ("sysupgrade", "sd-image"):
+            problems = tt.table_problems(with_rung(vendor, door, via))
+            assert any(f"rung '{door}' via '{via}': that method is not a vendor or recovery method" in p for p in problems), (door, via)
+        # a stock door, the vendor's multicast loader and the vendor's
+        # bootloader (its recovery server) are
+        for via in ("recovery-http", "oem-http", "stock-linux-mtd", "zycast"):
+            assert not tt.table_problems(with_rung(vendor, door, via)), (door, via)
+    # what the predicate reads: the resources, never the prose
+    assert tt.method_reaches_vendor("zycast", {"resources_required": ["power", "multicast-l2"]})
+    assert not tt.method_reaches_vendor("sysupgrade", {"resources_required": ["ssh-service"], "description": "the vendor's loader"})
+    assert not tt.method_reaches_vendor("sysupgrade", {})
+    # the corpus: every such rung names a vendor or recovery method
+    for path in MODELS:
+        for a_row in tt.transitions(_load(path)):
+            for rung in a_row["recovery_ladder"]:
+                if rung["door"] in tt.UNGROUNDED_DOORS_NEEDING_VIA:
+                    assert tt.method_reaches_vendor(rung["via"], tt.flash_methods(_load(path))[rung["via"]]), (path.name, a_row["id"])
+
+
+def _ram_only_boot(f: dict, **over: object) -> dict:
+    """The fixture with its sysupgrade row made a RAM-only boot: from the
+    bootloader into the in-RAM system, writing nothing (the WS-AP3915i's TFTP
+    boot, the Pi's netboot-rescue)."""
+    return _edited(
+        f, "sysupgrade",
+        **{"id": "bootloader-to-initramfs.sysupgrade", "from": ["bootloader"], "to": "initramfs",
+           "class": "R", "recovery_ladder": [], "writes": "nothing", **over},
+    )
+
+
 def test_a_row_that_writes_nothing_says_so_and_cannot_sit_on_a_method_that_writes() -> None:
-    # R without the proof: the schema refuses; with it: complete
+    # R without the proof: the schema refuses; with it, and ending in the
+    # in-RAM system: complete (R never ends in an installed system — next test)
     bare = _edited(_fixture(), "sysupgrade", **{"class": "R", "recovery_ladder": []})
     assert any("'writes' is a required property" in m for m in _schema_errors(bare))
-    read_only = _edited(_fixture(), "sysupgrade", **{"class": "R", "recovery_ladder": [], "writes": "nothing"})
+    read_only = _ram_only_boot(_fixture())
     assert not _schema_errors(read_only)
     assert not tt.table_problems(read_only)
     assert tt.refusal_reasons(read_only, tt.rows_for(read_only, "sysupgrade")[0]) == []
-    # the proof on a method that writes: a contradiction, refused
+    # the proof on a method that writes: a contradiction, refused wherever
+    # the row says it ends
     writer = _fixture()
     writer["flash_methods"]["sysupgrade"]["resources_required"].append("bootenv-write")
     writer["transitions"][0].update({"class": "R", "recovery_ladder": [], "writes": "nothing"})
     assert any("says writes nothing, but method sysupgrade requires bootenv-write" in p for p in tt.table_problems(writer))
+    assert any("requires bootenv-write" in p for p in tt.table_problems(_ram_only_boot(writer)))
     # and writes on any other class: a contradiction, the schema refuses
     assert any("'R' was expected" in m for m in _schema_errors(_edited(_fixture(), "sysupgrade", writes="nothing")))
+
+
+def test_r_never_ends_in_an_installed_system() -> None:
+    # the second review of PR #1463 (N1): the write-resource rule fired only
+    # on a method that declares one, so `class: R` + `writes: "nothing"` was
+    # accepted on recovery-http, which declares none. A row that ends in an
+    # installed system wrote something, whatever its method declares
+    for via in ("sysupgrade", "recovery-http"):
+        for to in ("fresh", "stock"):
+            planted = _edited(_fixture(), via, to=to, **{"class": "R", "recovery_ladder": [], "writes": "nothing"})
+            problems = tt.table_problems(planted)
+            assert any(f"the row ends in {to}, an installed system" in p for p in problems), (via, to, problems)
+    # the schema admits the shape: the table is the one that refuses it
+    planted = _edited(_fixture(), "recovery-http", **{"class": "R", "recovery_ladder": [], "writes": "nothing"})
+    assert not _schema_errors(planted)
+    assert tt.table_problems(planted)
+    # the same row ending in the in-RAM system is right: a RAM-only boot
+    # writes nothing, and its destination says so
+    ram_only = _edited(
+        planted, "recovery-http", **{"id": "bootloader-to-initramfs.recovery-http", "from": ["bootloader"], "to": "initramfs"}
+    )
+    assert not tt.table_problems(ram_only)
 
 
 @pytest.mark.parametrize(
@@ -613,7 +810,7 @@ def test_an_absent_class_is_reported_once_and_as_itself() -> None:
 
 
 def test_an_r_row_is_complete_with_an_empty_ladder() -> None:
-    read_only = _edited(_fixture(), "sysupgrade", **{"class": "R", "recovery_ladder": [], "writes": "nothing"})
+    read_only = _ram_only_boot(_fixture())
     assert not _schema_errors(read_only)
     assert not tt.table_problems(read_only)
     assert tt.refusal_reasons(read_only, tt.rows_for(read_only, "sysupgrade")[0]) == []

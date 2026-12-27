@@ -145,7 +145,7 @@ states all four (`schemas/model.schema.json`, `definitions.class`).
 
 | Class | Meaning | What it takes |
 |---|---|---|
-| `R` | read-only: writes nothing to the unit — a probe, the verdict, a backup, a RAM-only boot | the row says `writes: "nothing"`, and its method requires no write resource; its ladder is empty, there being nothing to recover; a time |
+| `R` | read-only: writes nothing to the unit — a probe, the verdict, a backup, a RAM-only boot | the row says `writes: "nothing"`, its method requires no write resource and its destination is not an installed system (`fresh` or `stock`: something was written, whatever the method declares — a RAM-only boot ends in `initramfs`); its ladder is empty, there being nothing to recover; a time |
 | `C` | config: writes the config layer only | a deadman's budget, its preconditions stated, and **two escape hatches in the model's record** (`deadman` plus counted escape hatches, D7) |
 | `B` | boot media: writes what the next boot depends on | C's, plus a ladder with no unknown or missing rung, backups stated, **a method the record marks tested, and at least one rung proven** (D7: a recovery ladder with no empty rung, tested observation channels) |
 | `X` | refused for unattended use — **only with a reason the table names** | an unknown time, an unknown or missing rung, an untested method, no proven rung, too few escape hatches, or a method marked known-broken; it stays an owner-timed runbook (D7) |
@@ -172,10 +172,16 @@ In this order, each a bench read banked in the model's own record:
 4. One rung proven through a tested method: a from-flash recovery drill
    that exercised the door, recorded on the method that is the door.
 
-Today seven rows clear the bar: the COVR-X1860's `recovery-http`, the
-WS-AP3915i's `extreme-rdwr-tftp-initramfs` and `tftp`, the Pi 4B's
+Today six rows clear the bar: the COVR-X1860's `recovery-http`, the
+WS-AP3915i's `extreme-rdwr-tftp-initramfs`, the Pi 4B's
 `eeprom-update-netboot`, the GS1900-8HP-A1's `oem-http` and
-`serial-tftp-openwrt`, and the NR7101's `zycast`.
+`serial-tftp-openwrt`, and the NR7101's `zycast`. (The WS-AP3915i's `tftp`
+was the seventh until the second review's follow-up: from the bootloader's
+prompt it is `run boot_net`, a RAM-only boot of the initramfs that writes
+nothing — the class table's R, as the Pi's `netboot-rescue` is. A row's
+destination alone does not make it one: the NR7101's `zycast` also ends in
+`initramfs`, but it writes the kernel to flash and is B on its own
+evidence.)
 
 ### The five doors the record cannot show
 
@@ -194,9 +200,21 @@ what the record says of one lives in its note:
 |---|---|---|---|
 | `deadman` | the apply's self-revert (docs/PROVISION-V1.md) | a rumor on every config row; proved by the QEMU end-to-end test on the VM alone, a physical unit still owed | a `tested_hardware` entry on the model for a config apply whose deadman reverted on a unit |
 | `link-local` | the IPv6 door every OpenWrt unit has from boot (ADR-0018 D3, invariant 6) | a rumor on every config row; AGENTS.md documents it on the AP3915i units, a species-level note and not a test | the same, or a v6 door recorded in the model JSON |
-| `vendor-reimage` | the vendor's own image re-sent through the vendor's loader | a rumor, and only with `via` naming the loader's method (`zycast`, `zte-suf-root-uimage`) — the former `rollback` rungs, never read as tested | the loader's method marked tested |
-| `second-slot` | a fallback slot that stays as it was | a rumor, and only with `via` naming the method whose record shows the slot (the LTE3316's `stock-linux-mtd`) | that method marked tested |
+| `vendor-reimage` | the vendor's own image re-sent through the vendor's loader | a rumor, and only with `via` naming the loader's method (`zycast`, `zte-suf-root-uimage`) — the former `rollback` rungs, never read as tested; the method must reach the unit through the vendor's own machinery (below) | the loader's method marked tested |
+| `second-slot` | a fallback slot that stays as it was | a rumor, and only with `via` naming the method whose record shows the slot (the LTE3316's `stock-linux-mtd`), which must reach the unit through the vendor's own machinery (below) | that method marked tested |
 | `failsafe` | OpenWrt's own failsafe | in no table: no model records a button; the AP3915i has none | a failsafe capability on the model, exercised |
+
+**Through the vendor's own machinery.** The `via` of a `vendor-reimage` or
+`second-slot` rung names a method of the model whose `resources_required`
+carries a stock door (`stock-ssh`, `stock-ftp`, `stock-web-admin`: the
+vendor's running system), the vendor's multicast loader (`multicast-l2`) or
+the vendor's bootloader (`recovery-subnet`, `serial-console`: its recovery
+server, its TFTP, its console). OpenWrt's own shell (`ssh-service` alone —
+`sysupgrade`, `mtd-write`) and a boot medium written on the host are not,
+and are refused; until the second review's follow-up membership alone was
+the rule (`vendor-reimage` via `sysupgrade` was accepted as a rumor). What
+the record cannot show — the slot itself — stays in the rung's note, and
+every such rung is a rumor, so no class changes.
 
 ### The owner's reversible choices
 
@@ -215,7 +233,8 @@ is a rule in the schema or the validator, and each is reversible:
    `proven_by` alone.
 4. **Zycast's stage 1 ends in `initramfs`** — the NR7101's own
    `zycast.post_flash` says the payload is RAM-only by design; the
-   LTE5388's `zycast` is corrected the same way on the family's record.
+   LTE5388's `zycast` is corrected the same way on the family's record (its
+   stage-2 `sysupgrade` row, missing then, was added by the follow-up).
    Two more methods end in `initramfs` by their own record: the
    WS-AP3915i's `tftp` (`run boot_net`, a TFTP boot of the initramfs) and
    the Lyra's `wifi-sta-flash` (its record stops at the initramfs write).
@@ -337,14 +356,20 @@ envelope:
 For the tables, each X names its resolving read in `resolves_by` or its
 note. In summary:
 
-- **A timed `sysupgrade` on each of 26 models.** The figure — from the last
+- **A timed `sysupgrade` on each of 27 models.** The figure — from the last
   byte uploaded to the first SSH answer of the installed system — is timed
   on a unit and banked **species-level in the model's `tested_hardware`**
   (`sysupgrade: {tested: true, date, …}`); the row then carries it with
   `kind: measured` and a `source` that cites `tested_hardware`. The
   specimen detail stays in the private bench registry. The NR7101's record
   already holds `boot_time_seconds: 60`, the boot after the flash; the
-  write itself is untimed.
+  write itself is untimed. The 27th is the LTE5388, whose stage-2 leg (the
+  in-RAM system made durable) had no row until the second review's
+  follow-up: the leg is documented in its own record — run on a unit on
+  2026-12-13, `docs/zycast/lte5388-m804-report.md` — and the release
+  publishes the image (`zyxel_lte5398-m904-squashfs-sysupgrade.bin`, its
+  kernel member re-headered for this model); what the bench lane owes is to
+  bank that run in `tested_hardware` and time one.
 - **The method run on hardware** where the record does not mark it tested
   (45 rows), and **one door exercised end to end** on each model with no
   proven rung (33 rows): a from-flash recovery drill, recorded on the
@@ -356,4 +381,13 @@ note. In summary:
   hold one (the GL-AR150, the MX4200, both WHW03, the EX5700, the VM): a
   serial console, a bootloader network door, or a boot medium written on
   the host. Until then their config transitions are refused for unattended
-  use.
+  use. The VM's record now names its console — `ttyS0`, 115200 8N1, the
+  x86 image's default (`console=ttyS0,115200n8` and a login shell on
+  `ttyS0` in its `inittab`; the sources are in the model) — as
+  **conditional**: a door only when the VM is started with an interactive
+  serial backend, which conwrt's own fixture does not do (`-serial file:`,
+  a log nobody can type into). A conditional console is not counted as a
+  hatch. It becomes the second one when the fixture starts the VM with an
+  interactive console and a lane has logged in through it after a failed
+  config write; `serial_console.conditional` is then set to `false`, and
+  the two rows are C.

@@ -26,6 +26,13 @@
     "ethernet_ports": 1,
     "wifi": false
   },
+  "serial_console": {
+    "baud": 115200,
+    "console_device": "ttyS0",
+    "verified_from": "openwrt-25.12: config/Config-images.in TARGET_SERIAL=ttyS0, GRUB_BAUDRATE=115200; target/linux/x86/image/Makefile console=ttyS0,115200n8; base-files/etc/inittab ttyS0::askfirst; read 2026-12-27",
+    "conditional": true,
+    "note": "a door only with an interactive serial backend (-serial pty:/telnet:/unix:/stdio); conwrt's fixture uses -serial file: (tests/integration/conftest.py), a log — not an escape hatch while conditional (docs/STATE-VERDICT.md)"
+  },
   "capabilities": [
     "ethernet",
     "ssh"

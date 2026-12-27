@@ -449,7 +449,8 @@
    "from": ["bootloader"],
    "to": "initramfs",
    "via": "tftp",
-   "class": "B",
+   "class": "R",
+   "writes": "nothing",
    "expected_time": {
     "seconds": 300,
     "kind": "declared",
@@ -459,15 +460,7 @@
     "backups": false,
     "notes": ["tested_hardware also validated the sysupgrade FIT as bootfile (kernel from TFTP, rootfs from flash): that path boots the installed system, not the initramfs"]
    },
-   "recovery_ladder": [
-    {
-     "door": "serial-console",
-     "via": "tftp",
-     "proven": "proven",
-     "source": "flash_methods.tftp and tested_hardware",
-     "note": "the bootloader's TFTP path (recovery image; image-type-factory in its envelope)"
-    }
-   ]
+   "recovery_ladder": []
   },
   {
    "id": "any-to-safe-base.converge",

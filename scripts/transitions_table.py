@@ -1,34 +1,13 @@
 """The per-model transition table: vocabulary, joins and refusal rules.
 
-ADR-0018 ("Transitions as data, per model") and step S2 of
-docs/roadmap/state-fabric-roadmap.md. Every model carries a `transitions`
-array; schemas/model.schema.json types one row and states the structural
-rules (an unknown time or rung forces class X, a B or C row needs a ladder,
-an R row's ladder is empty and says `writes: "nothing"`, a door the record
-cannot show is a rumor). This module holds what a schema cannot see
-because it needs the whole model:
-
-- the join: one boot-layer row per flash method (`via`), exactly one row per
-  config verb; the method's `resources_required` and `envelope` are that
-  row's resource and envelope preconditions and are not repeated on it;
-- door grounding: a ladder rung of a kind the record can show (serial
-  console, TFTP, recovery HTTP, multicast, netboot, host media, stock
-  SSH/FTP/web) is refused when the model's own record does not carry that
-  door — never through prose: the MF286D's "no-serial entry" must not
-  ground a serial door;
-- what is proven: a rung is `proven` only through a flash method of the
-  model that the record marks tested (`tested_hardware` with `tested:
-  true`; `known_good` is not a test);
-- the bar for class B: a tested method and at least one proven rung;
-- the refusal: `refusal_reasons` says why a row is X, so `make
-  validate-models` fails a row that is X for a reason the table does not
-  name — and a row that is X with no reason at all.
-
-The rules a reader cannot check (what grounds the five doors the record
-cannot show, what moves a row from X to B, and which of these are the
-owner's to reverse) are in docs/STATE-VERDICT.md.
-
-Read-only: nothing here writes a model, and nothing here touches a unit.
+ADR-0018 and step S2 of docs/roadmap/state-fabric-roadmap.md: every model
+carries a `transitions` array (one boot-layer row per flash method, joined
+by `via`; one row per config verb) that the schema types. This module holds
+what a schema cannot see because it needs the whole model — the join, door
+grounding, what is proven, the bar for B, what `writes: "nothing"` cannot
+sit on, the `via` of an ungrounded door, and `refusal_reasons` (a row is X
+exactly when it is non-empty). The rules are in docs/STATE-VERDICT.md, every
+refusal in docs/DEVICE-TRANSITIONS.md §3.1. Read-only: touches no model, no unit.
 """
 from __future__ import annotations
 
@@ -66,6 +45,20 @@ DOORS = GROUNDED_DOORS + UNGROUNDED_DOORS
 #: vendor's own loader, the method whose record shows a fallback slot.
 UNGROUNDED_DOORS_NEEDING_VIA = ("vendor-reimage", "second-slot")
 
+#: What a method requires when it reaches the unit through the vendor's own
+#: machinery (a stock door, the vendor's multicast loader or bootloader) — not
+#: OpenWrt's own shell or a host-written medium. The `via` of a
+#: `vendor-reimage`/`second-slot` rung names such a method: by what it
+#: requires, never its prose.
+VENDOR_OR_RECOVERY_RESOURCES = (
+    "stock-ssh",
+    "stock-ftp",
+    "stock-web-admin",
+    "multicast-l2",
+    "recovery-subnet",
+    "serial-console",
+)
+
 #: The deadman window a config transition is bounded by: `--deadman-window`
 #: on the provision builder, default CONWRT_DEADMAN_WINDOW (docs/PROVISION-V1.md).
 DEADMAN_WINDOW_SECONDS = 300
@@ -77,17 +70,18 @@ BROKEN_ENVELOPE = ("known-broken",)
 #: The envelope element that says a bank must exist before the write.
 BACKUP_ENVELOPE = "partition-backup"
 
-#: Resources that mean the method writes to the unit or to what it boots
-#: from. A row that says `writes: "nothing"` cannot have a method that
-#: requires one of them.
+#: Resources that mean the method writes to the unit or what it boots from:
+#: a row that says `writes: "nothing"` cannot sit on a method requiring one.
 WRITE_RESOURCES = frozenset({"bootenv-write", "usb-storage", "sd-card", "usb-data-link"})
 
+#: The destinations that are an installed system: a row that says
+#: `writes: "nothing"` cannot end in one (a RAM-only boot ends in `initramfs`).
+INSTALLED_STATES = ("fresh", "stock")
+
 #: Doors that reach a unit after a failed config write, beyond the link-local
-#: door every OpenWrt unit has (ADR-0018 D3, invariant 6): a serial console,
-#: a bootloader's network door, a boot medium written on the host. AGENTS.md,
-#: "Escape-Hatch Discipline" rule 1: fewer than two verified doors means
-#: stop — so a config row is refused for unattended use on a species whose
-#: record holds fewer than two.
+#: door every OpenWrt unit has (ADR-0018 D3): AGENTS.md "Escape-Hatch
+#: Discipline" rule 1 — fewer than two verified doors means stop — so a config
+#: row is refused where the record holds fewer than two.
 HATCH_DOORS = ("serial-console", "tftp", "recovery-http", "multicast", "netboot", "host-media")
 
 
@@ -102,11 +96,9 @@ def transitions(model: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def method_tested(model: dict[str, Any], method: str) -> bool:
-    """Whether conwrt's record marks this flash method exercised on a unit:
-    an entry under the model's `tested_hardware` keyed by the method, or a
-    `tested_hardware` on the method itself, and in either case `tested:
-    true`. Nothing else is a test: `known_good` says a method worked, an
-    entry without `tested` is a note, and both read as not tested."""
+    """Whether the record marks this method exercised on a unit:
+    `tested_hardware.<method>` on the model or on the method, with `tested:
+    true`. Nothing else is a test (`known_good`, an entry without `tested`)."""
     record = (model.get("tested_hardware") or {}).get(method)
     if _says_tested(record):
         return True
@@ -168,8 +160,18 @@ def _has_door(model: dict[str, Any], door: str) -> bool:
     if any(_method_shows_door(name, own, door) for name, own in methods.items()):
         return True
     if door == "serial-console":
-        return "serial" in set(model.get("capabilities") or []) or "serial_console" in model
+        if "serial" in set(model.get("capabilities") or []):
+            return True
+        # a console marked `conditional` is a door only under the condition
+        # its note states: named in the record, never counted
+        console = model.get("serial_console")
+        return isinstance(console, dict) and console.get("conditional") is not True
     return False
+
+
+def method_reaches_vendor(name: str, own: dict[str, Any]) -> bool:
+    """Whether a method reaches the unit through the vendor's own machinery."""
+    return bool(set(own.get("resources_required") or []) & set(VENDOR_OR_RECOVERY_RESOURCES))
 
 
 def escape_hatches(model: dict[str, Any]) -> list[str]:
@@ -197,14 +199,9 @@ def refusal_reasons(model: dict[str, Any], row: dict[str, Any]) -> list[str]:
     """Why this row is refused for unattended use; empty when nothing in the
     table refuses it. A row is class X exactly when this is non-empty, and
     `table_problems` holds both directions. Every reason names what is
-    missing and what would resolve it.
-
-    The bar for class B (the conservative reading of ADR-0018 D1 and D7 —
-    unattended only when the envelope is complete, and an unexercised
-    recovery rung is not a rung): a boot-media write needs a time budget, a
-    ladder with no unknown or missing rung, a method the record marks
-    tested, and at least one proven rung. A config transition needs a
-    deadman's budget and two escape hatches in the model's record."""
+    missing and what would resolve it; the bar for B (a time, a ladder with
+    nothing unknown, a tested method, a proven rung) and the two-hatch rule
+    for a config row are stated in docs/STATE-VERDICT.md."""
     reasons: list[str] = []
     via = row.get("via") or ""
     methods = flash_methods(model)
@@ -313,12 +310,19 @@ def table_problems(model: dict[str, Any]) -> list[str]:
                 "missing rung, an untested method, no proven rung, too few escape hatches, or a known-broken envelope"
             )
 
-        # a row that says it writes nothing must not sit on a method that writes
-        if writes_nothing(row) and via in methods:
-            writes = sorted(WRITE_RESOURCES & set(methods[via].get("resources_required") or []))
-            if writes:
+        # a row that says it writes nothing must not sit on a method that
+        # writes, nor end in an installed system (something was written)
+        if writes_nothing(row):
+            if via in methods:
+                writes = sorted(WRITE_RESOURCES & set(methods[via].get("resources_required") or []))
+                if writes:
+                    problems.append(
+                        f"transitions.{rid}: says writes nothing, but method {via} requires {', '.join(writes)}"
+                    )
+            if row.get("to") in INSTALLED_STATES:
                 problems.append(
-                    f"transitions.{rid}: says writes nothing, but method {via} requires {', '.join(writes)}"
+                    f"transitions.{rid}: says writes nothing, but the row ends in {row['to']}, an installed "
+                    "system — something was written"
                 )
 
         for rung in row.get("recovery_ladder") or []:
@@ -338,10 +342,18 @@ def table_problems(model: dict[str, Any]) -> list[str]:
                         f"transitions.{rid}: rung {door!r} names a door this model's record does not carry "
                         "(no capability, resource or method shows it)"
                     )
-            if door in UNGROUNDED_DOORS_NEEDING_VIA and not rung_via:
-                problems.append(
-                    f"transitions.{rid}: rung {door!r} must name via the flash method that is this door"
-                )
+            if door in UNGROUNDED_DOORS_NEEDING_VIA:
+                if not rung_via:
+                    problems.append(
+                        f"transitions.{rid}: rung {door!r} must name via the flash method that is this door"
+                    )
+                elif rung_via in methods and not method_reaches_vendor(rung_via, methods[rung_via]):
+                    # membership is not enough: OpenWrt's own shell is not
+                    # the vendor's loader
+                    problems.append(
+                        f"transitions.{rid}: rung {door!r} via {rung_via!r}: that method is not a vendor or recovery "
+                        "method of this model"
+                    )
             # proven only through a method the record marks tested
             if rung.get("proven") == "proven":
                 if rung_via and rung_via in methods and not method_tested(model, rung_via):

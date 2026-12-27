@@ -272,6 +272,10 @@
         },
         "note": {
           "type": "string"
+        },
+        "conditional": {
+          "type": "boolean",
+          "description": "True when the console is a door only under the condition its note states — a VM's ttyS0 is one only when the VM is started with an interactive serial backend. The record names the console with its coordinates and sources; scripts/transitions_table.py does not count a conditional console as an escape hatch until it is false."
         }
       },
       "required": [
@@ -419,7 +423,7 @@
               "type": "string",
               "enum": ["serial-console", "tftp", "recovery-http", "multicast", "netboot", "host-media", "vendor-reimage", "second-slot", "stock-ssh", "stock-ftp", "stock-web-admin", "deadman", "link-local", "failsafe"]
             },
-            "via": { "type": "string", "minLength": 1, "description": "The flash method of this model that is this door, when one is." },
+            "via": { "type": "string", "minLength": 1, "description": "The flash method of this model that is this door, when one is. Required on vendor-reimage and second-slot, where it must name a method that reaches the unit through the vendor's own machinery — a stock door (stock-ssh, stock-ftp, stock-web-admin), the vendor's multicast loader (multicast-l2) or the vendor's bootloader (recovery-subnet, serial-console) — never OpenWrt's own shell or a boot medium written on the host (scripts/transitions_table.py, VENDOR_OR_RECOVERY_RESOURCES)." },
             "proven": {
               "type": "string",
               "enum": ["proven", "rumor"],
@@ -494,7 +498,7 @@
         "note": { "type": "string" },
         "writes": {
           "const": "nothing",
-          "description": "Class R's proof, in the row: the transition writes nothing to the unit. Required on an R row; on any other row it is a contradiction (scripts/transitions_table.py also refuses it for a method whose resources include a write)."
+          "description": "Class R's proof, in the row: the transition writes nothing to the unit. Required on an R row; on any other row it is a contradiction (scripts/transitions_table.py also refuses it for a method whose resources include a write, and for a row that ends in `fresh` or `stock`: an installed system was written). A RAM-only boot ends in `initramfs`."
         }
       },
       "allOf": [
