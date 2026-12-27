@@ -25,9 +25,9 @@
       "no_password": true
     },
     "sysupgrade": {
-      "description": "SSH sysupgrade from the OpenWrt the zycast left in RAM (stage 2, the in-RAM system made durable) or from the installed system; the image is the upstream zyxel_lte5398-m904 sysupgrade, its kernel member re-headered for model id 0x05030808 (scripts/zytrx_repack_sysupgrade.py).",
+      "description": "SSH sysupgrade from the OpenWrt the zycast left in RAM (stage 2) or the installed system; the image is the upstream zyxel_lte5398-m904 sysupgrade, its kernel member re-headered for model id 0x05030808 (scripts/zytrx_repack_sysupgrade.py).",
       "command": "sysupgrade -n /tmp/firmware.bin",
-      "note": "run on a unit 2026-12-13 on OpenWrt 25.12.6 (docs/zycast/lte5388-m804-report.md; docs/lte5388-m804/LTE5388-M804-BRINGUP.md); not banked in tested_hardware, not timed. /tmp/sysinfo/board_name reads zyxel,lte5398-m904 on this unit: not a mismatch",
+      "note": "run on a unit 2026-12-13 on 25.12.6 (docs/zycast/lte5388-m804-report.md; docs/lte5388-m804/LTE5388-M804-BRINGUP.md); not banked in tested_hardware, not timed",
       "resources_required": ["ssh-service"],
       "envelope": ["board-name-match"]
     }
@@ -123,7 +123,7 @@
       },
       "preconditions": {
         "backups": false,
-        "notes": ["stage 2 of the first flash: the write that makes OpenWrt durable after the zycast's RAM-only stage 1", "the image's kernel member is re-headered for model id 0x05030808 (scripts/zytrx_repack_sysupgrade.py); /tmp/sysinfo/board_name reads zyxel,lte5398-m904 on this unit, the upstream image's device name: not a mismatch"]
+        "notes": ["stage 2 of the first flash (the zycast's stage 1 is RAM-only): the image's kernel member is re-headered for model id 0x05030808; board_name reads zyxel,lte5398-m904, the upstream image's device name — not a mismatch"]
       },
       "recovery_ladder": [
         {

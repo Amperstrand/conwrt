@@ -460,8 +460,7 @@
     "backups": false,
     "notes": ["tested_hardware also validated the sysupgrade FIT as bootfile (kernel from TFTP, rootfs from flash): that path boots the installed system, not the initramfs"]
    },
-   "recovery_ladder": [],
-   "note": "a RAM-only boot, the class table's R: run boot_net fetches the initramfs into RAM and boots it, and nothing is written; the route to a durable fresh is the sysupgrade row, from initramfs (docs/STATE-VERDICT.md)"
+   "recovery_ladder": []
   },
   {
    "id": "any-to-safe-base.converge",
