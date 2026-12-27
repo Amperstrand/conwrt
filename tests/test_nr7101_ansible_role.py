@@ -629,6 +629,13 @@ SH_SHIM = """#!/bin/sh
 exec busybox sh "$@"
 """
 
+HOST_READ_SHIM = """#!/bin/sh
+# ansible-playbook reads the host's interfaces on its own (`ip link`,
+# `ifconfig -a`) before it plays anything: answered with nothing, so the
+# host's are not the test's to read (tests/host_guard.py).
+exit 1
+"""
+
 INVENTORY_TEXT = """all:
   children:
     nr7101:
@@ -647,7 +654,8 @@ class Lab:
         self.tmp = tmp
         self.bin = tmp / "bin"
         self.bin.mkdir()
-        for name, text in (("scp", SCP_SHIM), ("cat", CAT_SHIM), ("sh", SH_SHIM)):
+        for name, text in (("scp", SCP_SHIM), ("cat", CAT_SHIM), ("sh", SH_SHIM),
+                           ("ip", HOST_READ_SHIM), ("ifconfig", HOST_READ_SHIM)):
             (self.bin / name).write_text(text)
             (self.bin / name).chmod(0o755)
         self.inventory = tmp / "inv.yml"
