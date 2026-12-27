@@ -287,7 +287,16 @@
         "console_device",
         "verified_from"
       ],
-      "additionalProperties": true
+      "additionalProperties": true,
+      "if": {
+        "properties": { "conditional": { "const": true } },
+        "required": ["conditional"]
+      },
+      "then": {
+        "required": ["note"],
+        "properties": { "note": { "type": "string", "pattern": "\\S" } },
+        "description": "A console marked conditional carries the note that states its condition — non-empty, as verified_from is: the condition is the only thing that tells an operator when the door is a door."
+      }
     },
     "partition_layout": {
       "type": "object",

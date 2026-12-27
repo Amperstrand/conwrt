@@ -23,7 +23,9 @@ record and not counted as an escape hatch.
 Its second follow-up (the review of the projection lane): class R stands on
 a fact the record states — `ram_only: true` on the method — never on the
 absence of a write resource (the NR7101's `zycast` and the Lyra's
-`wifi-sta-flash` declare none and flash a RAM-only image into flash).
+`wifi-sta-flash` declare none and flash a RAM-only image into flash); and a
+serial console marked conditional carries the note that states its
+condition.
 
 This file starts no process and imports nothing from the flash package.
 """
@@ -926,3 +928,29 @@ def test_census_on_the_fixture() -> None:
     assert counts["rows"] == 4 and counts["by_class"] == {"R": 0, "C": 2, "B": 2, "X": 0}
     assert not any(counts["why_x"].values())
     assert counts["per_model"]["x"]["rows"] == 4
+
+
+def test_a_conditional_console_carries_the_note_that_states_its_condition() -> None:
+    # `_has_door` counts a console unless it is marked conditional: the mark
+    # says "a door only under the condition its note states". Without the
+    # note that is a door nobody can open on purpose — the schema refuses it
+    base = {"baud": 115200, "console_device": "ttyS0", "verified_from": "inittab"}
+
+    def console(**over: object) -> dict:
+        return {**_fixture(), "serial_console": {**base, **over}}
+
+    assert not _schema_errors(console())  # unconditional: a door, no condition to state
+    assert not _schema_errors(console(conditional=False))
+    assert not _schema_errors(console(conditional=True, note="a door only with an interactive serial backend"))
+    missing = console(conditional=True)
+    assert any("'note' is a required property" in m for m in _schema_errors(missing)), _schema_errors(missing)
+    for blank in ("", "   "):
+        assert any("does not match" in m for m in _schema_errors(console(conditional=True, note=blank))), repr(blank)
+    # the corpus: every console marked conditional states its condition
+    conditional = []
+    for path in MODELS:
+        block = _load(path).get("serial_console")
+        if isinstance(block, dict) and block.get("conditional") is True:
+            assert str(block.get("note") or "").strip(), path.name
+            conditional.append(_load(path)["id"])
+    assert conditional == ["virtual-x86-64"]
