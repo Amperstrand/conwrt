@@ -35,8 +35,12 @@ fleet-keys work in `Amperstrand/BIP85KMS` and conwrt. The post-flight is a read-
 check run on the device that reports the safe-base invariants as one JSON document,
 which is the shape U2 builds; this step is its first customer. The root password and
 the management key are derived from the fleet salt, and no device holding the salt
-is a target of that work (ADR-0018, open questions). The invariants and the host
-side can be written while both land. The step cannot finish before they do.
+is a target of that work (ADR-0018, open questions). Their replacement — per-device
+keys from the fleet key service, set at adoption — is proposed in
+[ADR-0019](../adr/ADR-0019-per-device-keys.md), whose decisions are the owner's and
+are still open; the password and management-key invariants of this step wait on
+them. The invariants and the host side can be written while both land. The step
+cannot finish before they do.
 
 - The invariants of ADR-0018 D3 become what every path that produces a configured
   unit ends with: the image bake, the sysupgrade overlay, adoption and the provision
@@ -176,7 +180,7 @@ banked.
 | Step | Depends on | Gate |
 |---|---|---|
 | S0 | the owner interview | ADR-0018 and this roadmap on `master` |
-| S1 | U2 of the ucode roadmap; the fleet-keys work in `Amperstrand/BIP85KMS` and conwrt | post-flight reads `declared` on the VM and on one physical species, from every path; image bake and SSH path render the same configuration |
+| S1 | U2 of the ucode roadmap; the fleet-keys work in `Amperstrand/BIP85KMS` and conwrt; the rulings of [ADR-0019](../adr/ADR-0019-per-device-keys.md) | post-flight reads `declared` on the VM and on one physical species, from every path; image bake and SSH path render the same configuration |
 | S2 | — | every transition table validates; the verdict has been read from a unit in each state it names |
 | S3 | S1, S2, `provision.v1` | converge and return on the COVR-X1860 behind the deadman; an incomplete envelope is refused for unattended use and offered as an owner-timed runbook. Unattended on hardware only when the owner has confirmed D7 and the envelope is mechanical |
 | S4 | the owner's word, per lane | one writable registry; every other copy generated; a hand edit to a copy fails a check |

@@ -563,7 +563,7 @@ This closes the door to the builder only. An image built with the preset still c
 
 ### Per-device keys from the key service
 
-The replacement for that salt is per-device material derived off-device: the fleet key service ([Amperstrand/BIP85KMS](https://github.com/Amperstrand/BIP85KMS), scheme `conwrt-bip85-v1`) derives any device's key from one master mnemonic, the device's identifier and a purpose, and stores nothing. conwrt holds no fleet-wide secret for it — it asks. The service is reachable only through `ssh`, as a forced command behind sshd; whoever holds the client key can ask for any identifier's keys, so the key belongs on the operator's workstation and nowhere else. (The switch of `fleet_identity` to it is not done yet: until it is, the preset above is what a unit's password derives from.)
+The replacement for that salt is per-device material derived off-device: the fleet key service ([Amperstrand/BIP85KMS](https://github.com/Amperstrand/BIP85KMS), scheme `conwrt-bip85-v1`) derives any device's key from one master mnemonic, the device's identifier and a purpose, and stores nothing. conwrt holds no fleet-wide secret for it — it asks. The service is reachable only through `ssh`, as a forced command behind sshd; whoever holds the client key can ask for any identifier's keys, so the key belongs on the operator's workstation and nowhere else. (The switch of `fleet_identity` to it is not done yet: until it is, the preset above is what a unit's password derives from. The design for that switch is [ADR-0019](docs/adr/ADR-0019-per-device-keys.md) — proposed, its decisions open for the owner.)
 
 **Where the service is** is configuration, never a default and never a flag:
 
