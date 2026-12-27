@@ -230,7 +230,9 @@ can go to any builder, the public one included, because there is nothing in
 it to leak.
 
 **What stops travelling.** The fleet salt: v3 has none. The root password:
-it is set at adoption (decision 2), not baked.
+under decision 2's default it is set at adoption, not baked; alternative (b)
+of that decision keeps today's per-device random password in the bake — one
+unit's door, never the fleet's.
 
 **What travels today and needs a ruling.** Three things still go to whatever
 builder `CONWRT_ASU_BASE` names, and the #1453 gate does not refuse them
@@ -254,9 +256,11 @@ with no secret at all.
 
 - **Mode A — a generic image, then adoption** (recommended). One image
   serves every unit of a species; the unit's keys arrive at adoption over the
-  key-authenticated path (§5.5). It works with a public builder. Its cost is
-  the interval between first boot and adoption, in which the unit has no root
-  password and no management key yet (§5.6).
+  key-authenticated path (§5.5), which under decision 2's default is the last
+  step of the chain that flashed the unit. It works with a public builder.
+  Its cost is the interval between first boot and that step, in which the
+  unit has no root password and no management key yet: outside the safe
+  base, for as long as the interval lasts (§5.6).
 - **Mode B — a per-unit image, from a builder the operator declared their
   own.** The operator's host knows the unit's identifier from the registry,
   derives that unit's keys, and bakes them into that one image. No interval.
@@ -346,9 +350,14 @@ endpoint_host = "vpn.example.org"
 (The peer's identifier above is the service's published test one; it is on
 no unit.)
 
-A **private** value of another unit — a WireGuard preshared key, which both
-ends must hold (§5.7) — is the one case where one host legitimately places
-another unit's secret. That is what the override of §5.4 is for.
+A **private** value of another unit — one that has no public half to ask
+for instead — is the case where one host legitimately places another unit's
+secret. There are three: a WireGuard preshared key, which both ends must
+hold (§5.7); a provisioning server sealing an envelope to a unit with that
+unit's `provision_key` (§5.7); and a station that must join another unit's
+access point, since a `wifi:<net>` key is symmetric and has no public half —
+the station's profile asks for the access point's `wifi:<net>` under the
+override. That is what the override of §5.4 is for.
 
 ### 5.4 The binding rule
 
@@ -358,8 +367,9 @@ of an identifier that is not the unit it read in §5.2, it stops before
 anything is sent and names the two identifiers. Public-only asks for a peer
 are always allowed (§5.3). A private ask for another unit needs an explicit
 override on the command — given by the operator's host for a peer's
-preshared key, for a provisioning server sealing to a unit (§5.7) — and the
-run says so in its log: the identifier and the purpose, never a value.
+preshared key, for a provisioning server sealing to a unit, or for a station
+joining another unit's access point (§5.3, §5.7) — and the run says so in
+its log: the identifier and the purpose, never a value.
 
 What the rule protects against is an accident, not the operator: a profile
 written for A, pointed at B, would otherwise put A's keys on B — two units
@@ -372,6 +382,12 @@ name, in the run's log and in the service's audit line.
 
 On top of what #1457 built. "Built" marks a step that exists; the rest is
 proposed.
+
+**Entry.** Through the key door — `conwrt configure`, or the configuration
+the flash chain runs after the flash — for every unit that already has a
+password, which is every unit on v1 or v2 and every re-run. `conwrt adopt`,
+which dials the blank-password door, keeps its place for a unit that is
+still blank (§5.6).
 
 0. **Before anything is dialled.** The unit has a registry record with its
    identity block — identifier, its current derivation, bump (§7) — and a
@@ -396,12 +412,16 @@ proposed.
    from configuration and dials nothing (built, `scripts/conwrt/kms.py`). A
    dry run does not come this far: it prints the plan with its references in
    place and asks nothing (built, `apply_plan`).
-4. **Resolve every reference — before anything is sent.** Once per distinct
-   reference (built: `_resolve_references`, `scripts/profile/apply.py`);
+4. **Resolve every reference — before any plan step is sent.** Once per
+   distinct reference (built: `_resolve_references`, `scripts/profile/apply.py`);
    `self` becomes the identifier of step 1; a peer's reference is asked
    `public_only`; a private foreign ask needs the override of §5.4 and is
-   refused without it. A run that cannot resolve one reference sends
-   nothing: the unit is left as it was. Built, except for `self`, the
+   refused without it. A run that cannot resolve one reference applies no
+   plan step and leaves the unit as it was. "Nothing is sent" is true of
+   the plan's steps, no further: before `apply_plan`, `conwrt configure` has
+   already read the unit's LAN address and installed the operator's key
+   idempotently (`cmd_configure`, `scripts/conwrt/commands_configure.py`) —
+   the #1457 review record notes the same. Built, except for `self`, the
    public-only ask and the override.
 5. **Apply.** The plan's steps, with each value on the unit-bound script's
    stdin, never in a command line (built: `_run_ssh`). The root password goes
@@ -411,7 +431,11 @@ proposed.
    password exists and is the v1 one; that replacement is allowed only
    behind the proof of step 2. A rerun on a unit already on v3 passes
    nothing of the kind and leaves the password alone. Built as the setter;
-   taking its value from a reference is the new part.
+   taking its value from a reference is the new part. The flash chain calls
+   the same setter at its end (`_harden_root_password_post_flash`,
+   `scripts/conwrt/flash_dispatcher.py`: "the LAST step of the chain"), so
+   under decision 2's default this step is where a flashed unit leaves the
+   interval of §5.6.
 6. **Read back, without printing a value.** A uci value is compared and only
    the verdict is logged. Where a key has a public half, the unit proves it
    holds the right private one: `wg show <interface> public-key` and the
@@ -428,37 +452,97 @@ The run is convergent by construction where the steps are: a second run
 finds the password set (`ensure_root_password` leaves an existing password
 alone unless `replace` is asked) and the uci values equal.
 
-### 5.6 First boot without an on-unit password
+### 5.6 First boot without an on-unit password: the flash-to-adoption interval
 
-In mode A a freshly flashed unit comes up with no root password. What it
-has is what the image baked: the operator's public key, verified by the
-first-boot script before it turns password login off; the IPv6 link-local
-address, which answers from boot whatever the IPv4 configuration is; and,
-when the configuration asked for it, the rogue-DHCP triple, so it is not a
-rogue server while it waits. The management SSID comes up encrypted when
-adoption applies its `wifi:<net>` key — or at first boot, in a per-unit
-image (mode B).
+**What a unit is in the interval.** In mode A a freshly flashed unit comes
+up with no root password of its own. What it has is what the image baked:
+the operator's public key — and the first-boot script turns password login
+off once it has verified that key (`_ssh_key_firstboot`,
+`scripts/profile/builder.py`); the rogue-DHCP triple, which the
+configuration asks for by default (`disable_lan_dhcp`,
+`scripts/config.py`); the deterministic LAN address; and the IPv6 link-local
+address, which answers from boot whatever the IPv4 configuration is.
 
-Adoption runs in the order today's adopt ladder runs (`scripts/conwrt/adopt.py`:
-alive, shell, rogue, management IP, key, v4, password), and the root
-password is **the last rung**, for the reason that ladder gives: every
-earlier rung needs the door it closes. It is set behind the key proof, so a
-wrong password cannot lock the operator out — the public key stays valid
-throughout, and so does the management SSID once it is up, because nothing
-in the password step touches either.
+A unit without a root password is **outside the safe base** of ADR-0018: D3
+asks for "a derived root password — not blank", and that ADR's open
+questions say a path that produces a unit without its credentials "reopens
+D3". The missing management key (below) is a second invariant unmet. This
+design produces such a unit for the length of the interval; three ways to
+handle that are decision 2's subject:
 
-The interval is the cost of mode A, and it is bounded by the rule ADR-0018
-already states: an unprovisioned router is never a fresh OpenWrt with a
-blank root password and DHCP on (D3). The chain that flashes a unit ends
-with the password audit, as it does today (README, "Root password after a
-flash"); a unit is not left in the interval on purpose. Two details keep
-the interval short and safe: a v3 image bakes the rogue-DHCP triple — the
-configuration asks for it (`disable_dhcp`, `build_plan`), and for an image
-headed for a shared segment that is part of the recipe — and it does not
-ship a web configuration interface unless asked for one, because on a unit
-with a blank root password such an interface is a remote root login
-(`scripts/conwrt/device_credentials.py`, module docstring). In mode B there
-is no interval.
+- **(a) No password in the bake; adoption as a separate command.** The
+  interval lasts until an operator runs the adoption. Its closing is a rule
+  to remember — the same session as the flash, never a unit left unattended
+  — and a chain that breaks after the flash leaves a keyed, blank unit until
+  someone returns.
+- **(b) Today's per-device random password in the bake**
+  (`[password] mode = "random"`, the default; drawn per request by
+  `resolve_request_auth`, `scripts/conwrt/firmware.py`; recorded in
+  `data/device-credentials.jsonl`). The unit is never blank; adoption
+  **rotates** that password to the derived one through the setter, with
+  `replace=True` behind the key proof. The price is one per-device secret in
+  every image request and every image file — one unit's door, for as long as
+  that password is the unit's — and a value in the recovery record until the
+  rotation.
+- **(c) No password in the bake, and the chain that flashes ends with the
+  adoption** — recommended. The flash chain already ends with the
+  root-password audit: a unit that came up blank gets a password over the
+  key-authenticated path, recorded before it is set
+  (`_harden_root_password_post_flash`, `scripts/conwrt/flash_dispatcher.py`:
+  "the LAST step of the chain"; README, "Root password after a flash"). Under
+  this design that audit's password is the derived `root_pw`, so the
+  interval is the one between the unit's first boot and the chain's last
+  step — minutes, inside one tool run — and it closes with no rule to
+  remember. When the step cannot run, because the key path does not answer,
+  the chain says so, as it does today; under this design it also records the
+  unit as pending adoption, and the registry row keeps its old derivation
+  until an adoption succeeds over the key door.
+
+**Why (c).** Three reasons, each from the code. First, with a key in the
+plan the first-boot script turns password login off once the key has landed,
+so under (b) the baked password is not a second SSH door during the interval
+either: (b) buys the letter of D3 and a recorded value, not a way in.
+Second, (c) keeps every image and every image request free of secrets — the
+builder's log and the image file are then worth no unit at all — where (b)
+puts one unit's door in each. Third, (c) closes the interval with a step
+that exists rather than with a rule to remember, which is (a)'s weakness.
+And it makes the interval what ADR-0018's roadmap asks of key-only: an
+explicit, recorded deviation (S1: "either removes the mode or makes it an
+explicit, recorded deviation"), not a silent one.
+
+**What (c) costs.** The interval exists, and for its length the unit has
+one door, the key, on a species without a console — a species with a serial
+console has a second door throughout — and D3 of ADR-0018 is reopened for
+that length. A chain that breaks after the flash leaves the unit keyed and
+blank until the key path answers again. (c) presumes the public key in the
+bake (safe-base invariant 2) and the chain's audit, which sets no password
+on a unit where no key of the host is proven (`ensure_root_password`): a
+profile that bakes no key cannot use (c) and keeps (b). And an image that
+ships a system-auth service must not use (c) without removing it, because on
+a unit with a blank root password such a service is a remote root login
+(`scripts/conwrt/device_credentials.py`, module docstring).
+
+**The management access point in the interval.** Mode A cannot bake an
+encrypted access point: its key arrives at adoption. What the image can
+carry is the isolated management network with its access point disabled
+(§5.7, `wifi:<net>`; §12), or no management access point at all; the
+management SSID is encrypted from adoption on. In mode B it is encrypted at
+first boot, and there is no interval.
+
+**How adoption is entered.** Two commands adopt today, and they dial
+different doors. `conwrt adopt` dials the blank-password door for its first
+six rungs and closes it with the seventh; it is deliberately not re-runnable
+on a unit that has a password (`scripts/conwrt/adopt.py`: "adopt is not
+re-runnable on a unit it has completed — the door it dials is shut. That is
+the point; use the key (configure) or re-flash"). `conwrt configure` dials
+the key door: it installs the operator's key idempotently, applies the plan,
+and ends with the password audit (`cmd_configure`,
+`scripts/conwrt/commands_configure.py`). Under this design the flow of §5.5
+is entered through the key door for every unit that already has a password —
+every unit on v1 or v2, and every re-run. `conwrt adopt` keeps its place for
+a unit that is still blank: a never-adopted unit, or one left in the
+interval. Both end with the root password as the last step, for the reason
+the adopt ladder gives: an earlier step may need the door it closes.
 
 ### 5.7 The key types
 
@@ -470,13 +554,36 @@ conwrt's grammar lists the same ones (`KMS_PURPOSE_PATTERN`,
 | Purpose | What it is for | Today | Under this design | Who else needs the public half |
 |---|---|---|---|---|
 | `root_pw` | The root password: the login of last resort on the unit | v1 on the unit from the salt; or a random or literal password baked into the image | Derived per unit; set at adoption through the one setter (§5.5) | Nobody |
-| `wifi:<net>` | A WPA pre-shared key — the management SSID, or an SSID the unit serves or joins | v1 for the management SSID; an operator's value or a reference for the others (README) | `wifi:mgmt` per unit for the management SSID; a shared SSID is decision 5 | The stations that join it: they are told this unit's key, as today |
+| `wifi:<net>` | A WPA pre-shared key — for an access point the unit serves (its management access point, or a shared one), or for one it joins as a station | v1 for the `fleet-identity` access point (`wifi:<network>`, `scripts/use_cases/fleet_identity.py`); an operator's value or a reference for the others (README) | A per-device key for every access point the unit offers for its own management — the `fleet-identity` access point's `wifi:<network>` and the isolated management network's `wifi:mgmt`. Which access point that is, and how isolated, is decision 5's subject (below) | The stations that join it. They are told this unit's key by hand (`conwrt fleet-derive`), or a station's profile asks for the access point's `wifi:<net>` under the override of §5.4: the key is symmetric and has no public half |
 | `ssh_hostkey` | The unit's SSH host key (Ed25519, an OpenSSH private key file) | Generated on the unit, as OpenWrt's first boot does and `scripts/tofb-device.sh` does for enrollment; never pinned by the Python applier (`ssh_utils.ssh_cmd`); pinned on the Rust apply path (`--trust-host-key`, `docs/PROFILE-V1.md`) | Derived per unit and installed at adoption; from then on the operator's host dials with a key it knew beforehand — the (g) row of §4. The value is a file of several lines, which the applier today refuses for inline use (`value_of`, `scripts/conwrt/kms.py`: "it needs a consumer that writes a file") | The operator's `known_hosts` and the registry; no peer |
 | `wg` | The unit's WireGuard interface key (X25519) | `wg genkey` on the unit at apply (`private_key` defaults to `generate`, `scripts/use_cases/wireguard_client.py`) or a provider's key; the public half is read back and registered with the server afterwards (`_register_wireguard_post_flash`, `scripts/conwrt/postflash.py`) | Derived; the public half is known before the unit exists, so a peer or a server is configured first and nothing is read back | Every peer, in its own configuration (§5.3) |
 | `wg_psk` | A WireGuard preshared key: 32 bytes, symmetric | Generated or operator-supplied | Derived under one unit's identifier. The other end must hold the same value, so one of the two hosts asks for the other's `wg_psk` under the override (§5.4): a preshared key is shared material by definition | The other end — its private value |
-| `provision_key` | The per-device key `provision.v1` seals an envelope with (`/etc/conwrt/device.key`) | HKDF from a fleet salt, host-side, injected (`docs/PROVISION-V1.md`, "Keys") | From the service instead — a new domain by construction ("rotation is a new `provision.v1` domain"); whether that is in the first cut is decision 16 | The provisioning server, to seal to the unit |
+| `provision_key` | The per-device key `provision.v1` seals an envelope with (`/etc/conwrt/device.key`) | HKDF from a fleet salt, host-side, injected (`docs/PROVISION-V1.md`, "Keys") | From the service instead — a new domain by construction ("rotation is a new `provision.v2` domain"); whether that is in the first cut is decision 16 | The provisioning server, to seal to the unit |
 | `nostr` | A Nostr identity (`nsec`, as NIP-19 bech32) for the role presets that place one | Operator-supplied (`npub` and `nsec` in `ap-nostr-id`, `nsec` in `vpn-node` — both presets untested) or generated at random (`scripts/generate_nostr_keypair.py`) | Derived, if a router carries a Nostr key at all: ADR-0018 D6 says "No Nostr keys on routers" and leaves whether those presets stay on the role list open. The scheme — NIP-06, or the BIP-85 application `128002'` — is decision 8 | Peers that address the unit: the `npub` |
 | `age` | An age identity (X25519): the unit as a recipient of encrypted material | Not placed by conwrt; the purpose exists in the service and in conwrt's grammar | A recipient for material encrypted to the unit — its configuration, or a backup in transit | Whoever encrypts to it: the `age1…` recipient |
+
+**"The management SSID", named.** Two access points answer to that name
+today, and neither is the safe base's (ADR-0018 D3.1: always on, isolated,
+encrypted with a key derived for the unit):
+
+- the **`fleet-identity` access point** — `<prefix>_<mac12>`, WPA2 with the
+  v1 key, attached to `lan` (`_build_ops`,
+  `scripts/use_cases/fleet_identity.py`): per unit and encrypted, but
+  bridged into the LAN, so not isolated;
+- the **image builder's opt-in `mgmt_wifi` access point** — `MGMT-<MAC>` on
+  its own bridge with a subnet and a DHCP server, hidden
+  (`build_mgmt_wifi_script`, `scripts/profile/wifi.py`): isolated, but open
+  (`encryption='none'`).
+
+ADR-0018's roadmap makes one access point of the two — "isolated, as the
+`mgmt_wifi` step's is, and encrypted with a derived key, as
+`fleet-identity`'s is" (S1). This design supplies that access point's key,
+`wifi:mgmt` per unit, and leaves building the access point to S1: the
+isolated network exists in `build_mgmt_wifi_script`; what does not exist yet
+is a step that takes the key by reference and bakes the network without the
+key, so that mode A can carry the network and adoption can bring the access
+point up encrypted (§12). Until then, decision 5's per-device key applies to
+both access points as they are.
 
 ### 5.8 What leaves the unit, and what is logged
 
