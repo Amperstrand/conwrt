@@ -74,6 +74,7 @@
     },
     "wifi-sta-flash": {
       "description": "WiFi STA flash from OpenWrt host: scan for ASUS_* SSID (open/no encryption on 2.4GHz), connect STA interface, CVE chain SSH enable over WiFi, SCP initramfs, mtd-write. No ethernet cable needed. Requires OpenWrt host with 2.4GHz STA-capable radio.",
+      "ram_only": false,
       "stock_wifi_ssid_pattern": "ASUS_*",
       "stock_wifi_encryption": "none",
       "stock_wifi_band": "2.4GHz",

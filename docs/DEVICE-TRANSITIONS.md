@@ -115,11 +115,15 @@ validate-models` refuses:
   `B` or `C` row with an empty ladder, and an `R` row with a rung (nothing to
   recover) or without `writes: "nothing"` (its proof); `writes` on any other
   class; and `writes: "nothing"` on a row whose method requires a write
-  resource (`bootenv-write`, `usb-storage`, `sd-card`, `usb-data-link`) **or
-  whose destination is `fresh` or `stock`** — an installed system was written
-  whatever the method declares (the second review of PR #1463 found `R`
-  accepted on `recovery-http`, which declares no write resource); a RAM-only
-  boot ends in `initramfs`;
+  resource (`bootenv-write`, `usb-storage`, `sd-card`, `usb-data-link`),
+  **whose destination is `fresh` or `stock`** — an installed system was
+  written whatever the method declares (the second review of PR #1463 found `R`
+  accepted on `recovery-http`, which declares no write resource) — **or whose
+  method the record does not mark RAM-only** (`flash_methods.<m>.ram_only:
+  true`; `false` where the record says the method writes): no write resource
+  is not a fact that nothing is written — the NR7101's `zycast` and the
+  Lyra's `wifi-sta-flash` declare none and flash a RAM-only image into
+  Kernel+Kernel2. A RAM-only boot ends in `initramfs`;
 - **a class X row with no reason the table names**, and a row that is not X
   although it has one. The reasons: an unknown time, an unknown or missing
   rung, an untested method, no proven rung, too few escape hatches (a config
@@ -172,7 +176,10 @@ A method whose first stage runs from RAM ends in `initramfs`, not `fresh`:
 the NR7101's `zycast` (`post_flash`: "STAGE-1 IS RAM-ONLY BY DESIGN"), the
 LTE5388's `zycast` (RAM-only by the family's record), the WS-AP3915i's
 `tftp` (`run boot_net` — a RAM-only boot, class R), the Lyra's
-`wifi-sta-flash`. The species' route to a durable `fresh` is then its
+`wifi-sta-flash`, and on the Pi `netboot-rescue` (class R) and
+`rpiboot-usb`. Each of the six states the fact in its record (`ram_only`):
+true for the two that write nothing, false for the four that write. The
+species' route to a durable `fresh` is then its
 `sysupgrade` row with `from: ["fresh", "initramfs"]` — and every species
 with a row that ends in the in-RAM system has one (the LTE5388's was
 missing until the second review's follow-up, N4: the leg is documented in

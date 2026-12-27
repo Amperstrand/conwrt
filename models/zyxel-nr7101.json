@@ -39,6 +39,7 @@
   "flash_methods": {
     "zycast": {
       "description": "Flash via ZyXEL multicast protocol (zycast). Flashes both Kernel and Kernel2 partitions simultaneously. Uses initramfs-recovery image with zytrx header. No password required. TESTED on hardware (2026-05-26, Go binary on MIPS OpenWrt switch, NR7101 Telenor).",
+      "ram_only": false,
       "resources_required": [
         "power",
         "multicast-l2",

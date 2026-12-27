@@ -145,7 +145,7 @@ states all four (`schemas/model.schema.json`, `definitions.class`).
 
 | Class | Meaning | What it takes |
 |---|---|---|
-| `R` | read-only: writes nothing to the unit — a probe, the verdict, a backup, a RAM-only boot | the row says `writes: "nothing"`, its method requires no write resource and its destination is not an installed system (`fresh` or `stock`: something was written, whatever the method declares — a RAM-only boot ends in `initramfs`); its ladder is empty, there being nothing to recover; a time |
+| `R` | read-only: writes nothing to the unit — a probe, the verdict, a backup, a RAM-only boot | the row says `writes: "nothing"`, the record says its method is RAM-only (`flash_methods.<m>.ram_only: true` — no write resource is not a fact that nothing is written), its method requires no write resource and its destination is not an installed system (`fresh` or `stock`: something was written, whatever the method declares — a RAM-only boot ends in `initramfs`); its ladder is empty, there being nothing to recover; a time |
 | `C` | config: writes the config layer only | a deadman's budget, its preconditions stated, and **two escape hatches in the model's record** (`deadman` plus counted escape hatches, D7) |
 | `B` | boot media: writes what the next boot depends on | C's, plus a ladder with no unknown or missing rung, backups stated, **a method the record marks tested, and at least one rung proven** (D7: a recovery ladder with no empty rung, tested observation channels) |
 | `X` | refused for unattended use — **only with a reason the table names** | an unknown time, an unknown or missing rung, an untested method, no proven rung, too few escape hatches, or a method marked known-broken; it stays an owner-timed runbook (D7) |
