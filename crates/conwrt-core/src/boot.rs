@@ -424,10 +424,13 @@ mod tests {
 
     // ---- each state, from the evidence that names it ----------------------
 
+    /// One case: the state it names, and the facts that name it.
+    type Case = (BootState, fn(&mut BootEvidence));
+
     #[test]
     fn each_of_the_six_is_named_by_its_own_evidence() {
         // the state a case names, and the facts that name it
-        let cases: &[(BootState, fn(&mut BootEvidence))] = &[
+        let cases: &[Case] = &[
             (BootState::Stock, |e| e.vendor_firmware = Some(true)),
             (BootState::Stock, |e| e.vendor_ui = Some(true)),
             (BootState::Fresh, |e| {
