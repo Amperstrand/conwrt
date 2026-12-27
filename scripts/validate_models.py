@@ -65,7 +65,7 @@ def main() -> int:
             if untested:
                 print(f"  note: {path.name}: flash methods without tested_hardware: {', '.join(sorted(untested))}")
             print(f"OK: {path.name}")
-    if not failed:
+    if not failed and loaded:
         counts = transitions_table.census(loaded)
         by_class = counts["by_class"]
         print(

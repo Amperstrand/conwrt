@@ -88,6 +88,8 @@ mkdir -p "$CTRL_DIR"
 #   ssh_utils.py           — conwrt/*, flash/*, profile/*, use_cases/*, auto_detect.py, ...
 #   sticker_creds.py       — conwrt/postflash.py
 #   tftp-server.py         — subprocess in conwrt/infrastructure.py (TFTPServerManager)
+#   transitions_table.py   — flash/device_profile.py (backup_required, read from the model's
+#                            transition table: the row's envelope carrying partition-backup)
 #   ubus_utils.py          — profile/apply.py
 #   zycast.py              — conwrt/handlers_zycast.py
 RUNTIME_TOP_SCRIPTS="
@@ -118,6 +120,7 @@ shell_safe.py
 ssh_utils.py
 sticker_creds.py
 tftp-server.py
+transitions_table.py
 ubus_utils.py
 zycast.py
 "
