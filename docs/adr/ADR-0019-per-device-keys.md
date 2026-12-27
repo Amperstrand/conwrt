@@ -526,15 +526,16 @@ a unit with a blank root password such a service is a remote root login
 encrypted access point: its key arrives at adoption. What the image can
 carry is the isolated management network with its access point disabled
 (§5.7, `wifi:<net>`; §12), or no management access point at all; the
-management SSID is encrypted from adoption on. In mode B it is encrypted at
-first boot, and there is no interval.
+management access point is encrypted from adoption on. In mode B it is
+encrypted at first boot, and there is no interval.
 
 **How adoption is entered.** Two commands adopt today, and they dial
-different doors. `conwrt adopt` dials the blank-password door for its first
-six rungs and closes it with the seventh; it is deliberately not re-runnable
-on a unit that has a password (`scripts/conwrt/adopt.py`: "adopt is not
-re-runnable on a unit it has completed — the door it dials is shut. That is
-the point; use the key (configure) or re-flash"). `conwrt configure` dials
+different doors. `conwrt adopt` reaches the unit through the blank-password
+door for every rung but the last, and closes that door with the last; it is
+deliberately not re-runnable on a unit that has a password
+(`scripts/conwrt/adopt.py`: "adopt is not re-runnable on a unit it has
+completed — the door it dials is shut. That is the point; use the key
+(configure) or re-flash"). `conwrt configure` dials
 the key door: it installs the operator's key idempotently, applies the plan,
 and ends with the password audit (`cmd_configure`,
 `scripts/conwrt/commands_configure.py`). Under this design the flow of §5.5
@@ -716,12 +717,13 @@ provisioned from a record only through the same gate.
 **Audit attribution.** The service's audit line has a `key=` field — the
 fingerprint of the key that authenticated — only when the host's sshd sets
 `ExposeAuthInfo yes`; without it the field is `-` (SCHEME.md §7;
-`callerKeyFingerprint`, `src/fleet/node/serve.ts`). The deployment on record
-does not set it, so today's trail says what was asked, and from which
-address, but not which client key asked. With one client key that is one
-name short of nothing; with one key per operator's host it is the difference
-between "someone asked for every key of unit X" and "that workstation did".
-Three ways to close it, as options (decision 12):
+`callerKeyFingerprint`, `src/fleet/node/serve.ts`). This document assumes
+nothing about any deployment's sshd configuration. Where it is not set, the
+trail says what was asked, and from which address, but not which client key
+asked. With one client key that is one name short of nothing; with one key
+per operator's host it is the difference between "someone asked for every key
+of unit X" and "that workstation did". Three ways to close it, as options
+(decision 12):
 
 1. **One `authorized_keys` line and one audit file per client key.** Each
    client's line carries the same forced command with its own `--audit-file`;
@@ -749,33 +751,35 @@ restriction (`from=`) where the host's address is stable (README,
 
 One row per open decision: the ones left on the review records of #1453,
 #1454, #1457 and BIP85KMS#25–#28 that bear on this design, and the ones this
-design raises (the records' remaining items are in §11). "Default" is what
-this document recommends; ruling "default" on a row accepts it. A row marked
-*reversible* names what would reopen it.
+design raises. (Those records' follow-ups that were not decisions were
+landed in #1454; the items that lose their object under this design are in
+§11.) "Default" is what this document recommends; ruling "default" on a row
+accepts it. Every row says whether it is reversible and, if so, what would
+reopen it (ADR-0000).
 
 | # | Decision | Recommended default | What the default costs | What the alternative costs | Reversible |
 |---|---|---|---|---|---|
-| 1 | **Bind a reference's identifier to the unit** being configured (§5.4) | Yes. A private reference for another unit is refused before anything is sent; a peer is asked for its public half only; an explicit override serves the deliberate case | A run that places a peer's private value (a preshared key, a provisioning seal) passes the override flag, and its name is in the run's log and the service's audit line | Not bound (today): a profile written for A and pointed at B puts A's keys on B silently — two units with one WireGuard key, one host key, one root password | Yes — a client rule. Reopens if a role needs foreign private asks routinely |
-| 2 | **Root passwords: at adoption, or in the bake** (§5.1, §5.6) | At adoption: the derived `root_pw`, through the one setter, behind the key proof | The interval between first boot and adoption, in which the unit has a blank root password; a chain that flashes must end with the password audit; `key-only` stays an explicit, recorded deviation | Today (a per-device random password baked per request): no interval, but one more secret in the image and the request, a leaked request is one unit's door, and a clear-text password list on the operator's host | Yes |
-| 3 | **Is a literal root password fleet-wide material?** | Yes: declare it so, and the #1453 gate refuses it for a public builder | A configuration with a literal password and the public builder is refused — move to at-adoption or random, or declare the builder your own | Per-image (today): a literal password reaches any builder ungated, and one leaked request is every unit built from that configuration | Yes |
-| 4 | **Other use cases' shared account and PSK parameters** (ddns, iot, mesh11sd, the VPN providers, wireguard-client, cashu-vpn-client) | Declare them fleet-wide (`ParamDef.fleet_wide`), so the gate refuses them for a public builder; deliver them at adoption where a reference fits | A bake that carries one is refused for the public builder — the use case is left out of the image and applied afterwards, which the refusal already names as its way out | Today: they travel ungated, and one leaked request is every unit's account | Yes |
-| 5 | **Per-device or per-fleet Wi-Fi PSK** | Per device for the management SSID (`wifi:mgmt`; the SSID is already per unit). A shared SSID keeps an operator-chosen value, declared fleet-wide | A client joining a unit's management SSID needs that unit's key — as today, since the v1 key is per unit already | Per device on a shared SSID: no roaming between units, each access point with its own key. Per fleet on the management SSID: one PSK on every unit's management door — fleet-wide material again | Yes — a `wifi:<net>` value per unit |
-| 6 | **A key-service outage before or during a flash** | Require a reachable service before the first write, when the profile carries references: the endpoint check plus one public-only request for the unit's identifier. In the post-flash chain the applier already sends nothing while a reference does not resolve (built) | A flash is refused while the service is down — the unit waits; one more audited request per flash | Accept the outage: a unit can be flashed and then sit without its keys until the service returns — reachable by its public key, without its role | Yes |
-| 7 | **Which `fleet-derive` to rename.** Two commands carry the name: the Python CLI's (`--id`, `--purpose`: the service) and the Rust binary's (`--mac`, `--salt`: v1/v2) | The Rust salt command takes a new name (`fleet-salt-derive`), with `fleet-derive` kept as a deprecated alias for one release; the service's command keeps the name | A deprecation cycle, and documentation in two CLIs | Rename the service's command instead: the forward-looking command carries a workaround name for good | Yes |
-| 8 | **The Nostr scheme** | NIP-06, as implemented: the fleet index is the account; `nsec` and `npub` | Nostr is the one purpose outside the BIP-85 applications, on the path NIP-06 specifies | The BIP-85 application `128002'`: one hardened-only scheme for every purpose, but every Nostr key moves, index 0 needs a rule (reserved there), and it is a new scheme name (BIP85KMS#25) | **No**, once units hold Nostr keys |
-| 9 | **Retiring the exposed salt** | A date after which no profile may reference `fleet_identity.salt` (the preset refuses to build with it). The order of re-adoption: the bench first — units in hand, the most exposed — then the rest at their next touch | Until a unit is re-adopted it is reachable with the old salt by anyone holding it; a date puts the remaining units on a schedule | No date: the exposure has no end, and the salt's holders keep every unit not yet moved | Yes — the date and the order |
-| 10 | **The bump policy** | A bump is a registry edit with a recorded reason, made only for a lost unit, a leaked value, or a collision `fleet check` names; it moves all of the unit's purposes at once; the old index is never re-used | No narrow rotation: a leaked Wi-Fi key moves the root password, the host key and the WireGuard key too, and every peer's copy of a public half is updated | Per-purpose bumps: narrower rotations, at the price of a scheme change (a new scheme name) and more registry state | The policy, yes. A bump that was applied, no — the unit's old keys are gone |
-| 11 | **A unit with no vendor address** (a virtual machine) | The identifier is the address the machine's definition pins, recorded in the registry; a unit whose only address is locally administered and unpinned is refused | Such a unit cannot be keyed until its definition pins an address | Serial or UUID identifiers: a later version of the scheme (reserved in SCHEME.md §2) | Yes |
-| 12 | **Audit attribution** (§7) | One `authorized_keys` line and one audit file per client key now; `ExposeAuthInfo yes` when the service host's sshd is next changed deliberately | One trail per client to read | Change the host's sshd now: one trail, at the price of a change to the SSH configuration of a shared host — the owner's hands | Yes |
-| 13 | **The exact-match stderr scrubbing** (§5.8) | For a step that carries a value, the unit's stderr is not logged unless asked; when asked, it is scrubbed by exact match as today | A failing key step is harder to diagnose — its stderr is seen only on request | Today: the diagnostic is always shown, and a tool that echoes part of a value puts that part in the log | Yes |
-| 14 | **Generic image then adoption (mode A), or per-unit images (mode B)** (§5.1) | Mode A | The interval of §5.6; the management SSID is encrypted only from adoption on | Mode B: no interval and an encrypted SSID at first boot, at the price of a self-hosted builder, one image per unit, and an image file that is one unit's credentials | Yes — the two modes can coexist |
-| 15 | **Pin the unit's host key on the Python applier** (§4, row g) | Once a unit's derived host key is installed, the Python applier requires it on every dial — the model of the Rust path's `--trust-host-key` — learning a key only on an explicit first-contact flag | A reflash regenerates the host key, so it needs the explicit relearn step; a unit on v1/v2 keeps today's behaviour | Today (`StrictHostKeyChecking=no`): no friction, and an impostor at the unit's address is handed every value the run places | Yes |
-| 16 | **`provision_key`: now or later** (§5.7) | Later: the first cut leaves `provision.v1`'s envelope key as it is | The envelope key still derives from a fleet salt; if that is the exposed value, envelopes sealed with it are open to a holder | Now: the envelope key's source changes in the same step as identity v3, and the agent and the server move together | Yes — a new domain by construction |
-| 17 | **What the local recovery record stores for a v3 unit** (§5.5) | The identifier, the derivation and the bump — not the value | Recovering a unit's password needs the service or the mnemonic; a unit and a dead service leave the key door only | Today: the value, in a clear-text list of root passwords on the operator's host | Yes |
+| 1 | **Bind a reference's identifier to the unit** being configured (§5.4) | Yes. A private reference for another unit is refused before anything is sent; a peer is asked for its public half only; an explicit override serves the deliberate case — a peer's preshared key, a provisioning seal, a station joining another unit's access point | A run that places another unit's private value passes the override flag, and its name is in the run's log and the service's audit line | Not bound (today): a profile written for A and pointed at B puts A's keys on B silently — two units with one WireGuard key, one host key, one root password | Yes — a client rule. Reopens if a role needs foreign private asks routinely |
+| 2 | **Root passwords: where a unit gets one between the flash and its adoption** (§5.6) | (c): no password in the bake, and the chain that flashes ends with the adoption — its existing last step, the root-password audit, sets the derived `root_pw` through the one setter behind the key proof. A unit a broken chain left in the interval is recorded as pending adoption | The interval: for its length the unit is keyed and has no root password — outside the safe base of ADR-0018 (D3 reopened) — with one door on a species without a console. A chain that breaks after the flash leaves it so until the key path answers. It presumes the public key in the bake | (a) Adoption as a separate command: the same interval, closed only by a rule to remember. (b) Today's per-device random password in the bake, rotated at adoption: never blank, at the price of one per-device secret in every image request and image file — one unit's door until the rotation — and a value in the recovery record | Yes — reopens when a species' flash chain cannot end with the adoption, or on the first unit found waiting in the interval |
+| 3 | **Is a literal root password fleet-wide material?** | Yes: declare it so, and the #1453 gate refuses it for a public builder | A configuration with a literal password and the public builder is refused — move to at-adoption or random, or declare the builder your own | Per-image (today): a literal password reaches any builder ungated, and one leaked request is every unit built from that configuration | Yes — reopens when an operator must use a literal password with a public builder and accepts the exposure knowingly |
+| 4 | **Other use cases' shared account and PSK parameters** (ddns, iot, mesh11sd, the VPN providers, wireguard-client, cashu-vpn-client) | Declare them fleet-wide (`ParamDef.fleet_wide`), so the gate refuses them for a public builder; deliver them at adoption where a reference fits | A bake that carries one is refused for the public builder — the use case is left out of the image and applied afterwards, which the refusal already names as its way out | Today: they travel ungated, and one leaked request is every unit's account | Yes — reopens when one of them turns out to be per-image after all |
+| 5 | **Per-device or per-fleet Wi-Fi PSK — and for which access point** (§5.7) | Per device, for every access point a unit offers for its own management: the `fleet-identity` access point (`<prefix>_<mac12>`, on `lan` today) keyed `wifi:<network>`, and the isolated management network keyed `wifi:mgmt` — the access point ADR-0018 D3.1 asks for, which its roadmap's S1 builds and this design keys. A shared SSID keeps an operator-chosen value, declared fleet-wide | A station joining a unit's access point needs that unit's key — as today, since the v1 key is per unit. The isolated access point does not exist as an encrypted one yet (§12) | Per device on a shared SSID: no roaming between units, each access point with its own key. Per fleet on a management access point: one PSK on every unit's management door — fleet-wide material again | Yes — a `wifi:<net>` value per unit. Reopens when S1's single access point replaces the two |
+| 6 | **A key-service outage before or during a flash** | Require a reachable service before the first write, when the profile carries references: the endpoint check plus one public-only request for the unit's identifier. In the post-flash chain the applier already applies no plan step while a reference does not resolve (built) | A flash is refused while the service is down — the unit waits; one more audited request per flash | Accept the outage: a unit can be flashed and then sit without its keys until the service returns — reachable by its public key, without its role | Yes — reopens when a unit must be flashed while the service is down and wait for it |
+| 7 | **Which `fleet-derive` to rename.** Two commands carry the name: the Python CLI's (`--id`, `--purpose`: the service) and the Rust binary's (`--mac`, `--salt`: v1/v2) | The Rust salt command takes a new name (`fleet-salt-derive`), with `fleet-derive` kept as a deprecated alias for one release; the service's command keeps the name | A deprecation cycle, and documentation in two CLIs | Rename the service's command instead: the forward-looking command carries a workaround name for good | Yes — reopens when the v1/v2 salt command is retired, and the alias goes with it |
+| 8 | **The Nostr scheme** | NIP-06, as implemented: the fleet index is the account; `nsec` and `npub` | Nostr is the one purpose outside the BIP-85 applications, on the path NIP-06 specifies | The BIP-85 application `128002'`: one hardened-only scheme for every purpose, but every Nostr key moves, index 0 needs a rule (reserved there), and it is a new scheme name (BIP85KMS#25) | **No**, once a unit has been given a Nostr key: the `npub` is an identity others address, and another scheme changes every one. While ADR-0018 D6 keeps Nostr keys off routers no unit holds one, and the choice is free |
+| 9 | **Retiring the exposed salt** | One date, by which every row must have moved; the order of re-adoption is the bench first — units in hand, the most exposed — then the rest at their next touch. Until the date the salt, the v1/v2 code paths and rollback stay as they are. On the date three things happen together: the preset refuses the salt, the salt is destroyed, and the v1/v2 code paths are retired. The registry's validator does not pass while a row reads `v1` or `v2` on or after the date | Until a unit is re-adopted it is reachable with the old salt by anyone holding it — the cost of waiting. After the date there is no way back to v1: a unit that must leave v3 gets a random per-device password (decision 2, alternative (b)) or a reflash | No date: the exposure has no end, and the salt's holders keep every unit not yet moved | Yes — the date and the order, until the salt is destroyed. Reopens if a unit cannot be re-adopted in time: then the date moves, not the unit |
+| 10 | **The bump policy** | A bump is a registry edit with a recorded reason, made only for a lost unit, a leaked value, or a collision `fleet check` names; it moves all of the unit's purposes at once; the old index is never re-used | No narrow rotation: a leaked Wi-Fi key moves the root password, the host key and the WireGuard key too, and every peer's copy of a public half is updated | Per-purpose bumps: narrower rotations, at the price of a scheme change (a new scheme name) and more registry state | Yes — the edit: the old index still derives the old keys, so a unit can be moved back. What no edit undoes is the leak that caused the bump. Reopens when a rotation needs to move one purpose alone |
+| 11 | **A unit with no vendor address** (a virtual machine) | The identifier is the address the machine's definition pins, recorded in the registry; a unit whose only address is locally administered and unpinned is refused | Such a unit cannot be keyed until its definition pins an address | Serial or UUID identifiers: a later version of the scheme (reserved in SCHEME.md §2) | Yes — reopens when a unit with no vendor address must be keyed, and the scheme gains an identifier form |
+| 12 | **Audit attribution** (§7) | One `authorized_keys` line and one audit file per client key now; `ExposeAuthInfo yes` when the service host's sshd is next changed deliberately | One trail per client to read | Change the host's sshd now: one trail, at the price of a change to the SSH configuration of a shared host — the owner's hands | Yes — reopens when the service host's sshd is changed for another reason |
+| 13 | **The exact-match stderr scrubbing** (§5.8) | For a step that carries a value, the unit's stderr is not logged unless asked; when asked, it is scrubbed by exact match as today | A failing key step is harder to diagnose — its stderr is seen only on request | Today: the diagnostic is always shown, and a tool that echoes part of a value puts that part in the log | Yes — reopens when a key step fails on hardware and its stderr is needed |
+| 14 | **Generic image then adoption (mode A), or per-unit images (mode B)** (§5.1) | Mode A, with decision 2's (c): the chain that flashes ends with the adoption | The interval of §5.6; the management access point is encrypted only from adoption on — a generic image can carry the isolated network with its access point disabled, or none | Mode B: no interval and an encrypted access point at first boot, at the price of a self-hosted builder, one image per unit, and an image file that is one unit's credentials | Yes — the two modes coexist. Reopens if the interval proves too long on hardware |
+| 15 | **Pin the unit's host key on the Python applier** (§4, row g) | Once a unit's derived host key is installed, the Python applier requires it on every dial — the model of the Rust path's `--trust-host-key` — learning a key only on an explicit first-contact flag | A reflash regenerates the host key, so it needs the explicit relearn step; a unit on v1/v2 keeps today's behaviour | Today (`StrictHostKeyChecking=no`): no friction, and an impostor at the unit's address is handed every value the run places | Yes — reopens when first contact can be verified another way (TOFB, a console-recorded host key) |
+| 16 | **`provision_key`: now or later** (§5.7) | Later: the first cut leaves `provision.v1`'s envelope key as it is | The envelope key still derives from a fleet salt; if that is the exposed value, envelopes sealed with it are open to a holder | Now: the envelope key's source changes in the same step as identity v3, and the agent and the server move together | Yes — a new domain by construction. Reopens when the envelope key's salt is found exposed |
+| 17 | **What the local recovery record stores for a v3 unit** (§5.5) | The identifier, the derivation and the bump — not the value | Recovering a unit's password needs the service or the mnemonic; a unit and a dead service leave the key door only | Today: the value, in a clear-text list of root passwords on the operator's host | Yes — reopens when a recovery needs the value while the service is down |
 
 Rows 1, 2, 9 and 12 decide whether the design is worth building as drawn:
 without 1 a profile is still pointed at a unit rather than written for a
-role; without 2 an image still carries a secret; without 9 the exposure that
+role; without 2 the interval has no mechanical end; without 9 the exposure that
 motivates this document has no end; without 12 a leak of a client key cannot
 be attributed to a host.
 
@@ -790,7 +794,8 @@ this order.
 **Count the doors before anything is knocked down.** The rule is AGENTS,
 "Escape-Hatch Discipline", rule 1: enumerate the independent ways in that
 will still work *after* the change; fewer than two verified doors means stop.
-Each door here is exercised before the first write, not assumed:
+The doors here are four, where the species has them, and each is exercised
+before the first write, not assumed:
 
 1. **Key SSH.** A key of the operator's host is on the unit as a bare line,
    and the proof of it cannot come from the password: log in once with a
@@ -799,16 +804,22 @@ Each door here is exercised before the first write, not assumed:
 2. **Password SSH.** The unit's v1 root password, taken decrypted from the
    bench's secret store (the bench rule: never send a secret you have not
    decrypted), proven by one login.
-3. **The management SSID**, with its v1 key, where the species has a radio:
-   the operator's station is joined to it.
-4. **The serial console**, where the species has one: attached, and showing a
-   shell prompt, before the first write.
-5. **The IPv6 link-local address**, which answers from boot whatever the
-   IPv4 configuration is (ADR-0018 D3; `conwrt adopt` dials it first).
+3. **The unit's management access point**, where the species has a radio —
+   for a unit on v1 today that is the `fleet-identity` access point with
+   its v1 key (§5.7): the operator's station is joined to it.
+4. **The serial console**, where the species has one: attached, and showing
+   a shell prompt, before the first write.
 
-The public key and the management SSID stay valid throughout the proof — no
-step touches the key, and the SSID's key changes only to one the operator
-holds — so a wrong password can never lock the operator out.
+The IPv6 link-local address is not a fifth door. It is the path by which the
+first two are reached when the IPv4 address is unknown or wrong (`conwrt
+adopt` dials it first; ADR-0018 D3, invariant 6): it counts toward
+reachability, never toward the two verified doors — on a species with neither
+a radio nor a console there is one door, and the proof stops there.
+
+The public key and the management access point stay valid throughout the
+proof — no step touches the key, and the access point's key changes only to
+one the operator holds — so a wrong password can never lock the operator
+out.
 
 **Proven on the service side before the first write.** The endpoint is
 configured on the operator's host and one `conwrt fleet-derive --id <unit>
@@ -828,8 +839,9 @@ a shared segment (AGENTS, "Rogue-DHCP Discipline").
 
 **The deadman.** A unit reached only over the network gets a self-reboot
 armed before the first commit, cancelled once reachability is verified again
-(AGENTS, "Network-Gear Config Discipline", rule 1) — detached with `setsid`,
-since this BusyBox has no `nohup` applet.
+(AGENTS, "Network-Gear Config Discipline", rule 1) — detached with
+`setsid cmd &`, because `nohup cmd &` over ssh dies when the session closes
+(AGENTS, "Reset Failsafe Discipline", rule 8).
 
 **Backup and undo, written before the write that needs them** (AGENTS,
 "Irreversible Write Discipline", rule 5: pair a destructive write with its
@@ -877,8 +889,9 @@ variable name):
 `uci commit` syncs, a host key file does not, and regular file writes sit in
 write-back cache on a UBIFS overlay (`verify_persistence`,
 `scripts/profile/apply.py`). After the reboot, every readback of step 2
-again, plus key login, password login, the management SSID on its new key,
-and the rogue-DHCP triple. A value that did not survive was never committed.
+again, plus key login, password login, the management access point on its
+new key, and the rogue-DHCP triple. A value that did not survive was never
+committed.
 
 **Step 4 — know the undo, and prove one.** Every undo was written before its
 write. One is run, the cheapest to reverse: the old root password is put
@@ -919,28 +932,34 @@ identifiers go nowhere public (AGENTS: conwrt is species-level).
 **Rollout.**
 
 - **v1 and v2 are frozen.** Their code paths stay as they are, with no
-  behaviour change, until the last unit has moved (`derive_v1`: "Never
-  change it: devices in the field derive their root password with it").
+  behaviour change, until the date of decision 9 (`derive_v1`: "Never change
+  it: devices in the field derive their root password with it").
 - **New adoptions go to v3 once the proof passes** (§9): from then on a unit
   adopted gets its keys from the service, and a registry row reading
-  `derivation: bip85-v1`.
+  `derivation: bip85-v1`. Under decision 2's default the adoption is the
+  last step of the chain that flashed the unit; a unit that already has a
+  password — every unit on v1 or v2 — is adopted over the key door
+  (§5.6), by `conwrt configure`.
 - **Existing units are re-adopted in the order the owner sets** (decision
   9). Recommended: the bench first — units in hand are the most exposed
   (§4, row b) and the cheapest to re-adopt — then every unit at its next
-  touch, and a date for the rest.
+  touch, and one date by which the last of them has moved.
 - **A unit's old credentials stop at its re-adoption**, not before: the v1
   root password and the v1 management key are replaced on that day, and
   whoever holds the salt loses that unit then.
-- **The salt is retired, not destroyed, until the last row has moved** —
-  rollback needs it (below). After the date of decision 9 no profile may
-  reference it.
+- **The salt, the v1/v2 paths and rollback stay until that date**, and go
+  together on it: the preset refuses the salt, the salt is destroyed, and
+  the v1/v2 code paths are retired. A row that has not moved by then moves
+  the date — the registry's validator does not pass while one reads `v1` or
+  `v2` on or after it — never the unit.
 
-**Rollback is re-adoption with v1/v2.** A unit that must go back is
-configured again with the salt in its profile, delivered over SSH to that one
-unit — the refusal's way out (b), `conwrt configure` — and its registry row
-returns to `derivation: v1`. The cost is stated plainly: the unit is again
-reachable by anyone who holds the salt. The v1 paths stay in the tree for
-exactly this, until the last row has moved and the owner retires them.
+**Rollback is re-adoption with v1/v2 — until that date.** A unit that must
+go back is configured again with the salt in its profile, delivered over SSH
+to that one unit — the refusal's way out (b), `conwrt configure` — and its
+registry row returns to `derivation: v1`. The cost is stated plainly: the
+unit is again reachable by anyone who holds the salt. After the date there is
+no way back to the salt: a unit that must leave v3 gets a random per-device
+password (decision 2, alternative (b)) through the one setter, or a reflash.
 
 **What does not roll back.** Public halves the unit placed on peers while on
 v3 — a WireGuard server's peer list, a peer's configuration, the operator's
@@ -953,14 +972,19 @@ identifier's key until the identifier is bumped (§6).
 - **The BIP85KMS housekeeping** carried on BIP85KMS#25–#28: the LICENSE line,
   the Workers policy in that repository's `AGENTS.md`, the `vitest` major
   bump. The owner's, on those PRs.
-- **Two items on the #1453 and #1454 records that lose their object here.**
-  Whether a cached build may be reused via `--request-image` under a public
-  builder while it carries fleet-wide material: a v3 request carries none,
-  so there is nothing to gate — the rule stands as it is for any request
-  that still carries the salt. And the gate recognises a salt in only two
-  spellings, while `scripts/conwrt/initramfs_bake.py` writes the preset's
-  script — salt included — into an image on disk: under this design there is
-  no salt to spell or to write.
+- **#1453's three P3 follow-ups** — a no-network guard for dry runs,
+  `docs/PROVISIONING.md`, and one comment that claimed more than its test
+  checked. They were landed in #1454 (the dry-run guard was reverted there,
+  by ruling); they were follow-ups, not decisions, and they are none here.
+- **Three items on the #1453 and #1454 records that lose their object
+  here.** Whether a cached build may be reused via `--request-image` under a
+  public builder while it carries fleet-wide material: a v3 request carries
+  none, so there is nothing to gate — the rule stands as it is for any
+  request that still carries the salt. The gate recognises a salt in only
+  two spellings: under this design there is no salt to spell. And
+  `scripts/conwrt/initramfs_bake.py` writes the preset's script — salt
+  included — into an image on disk: under this design there is no salt to
+  write.
 - **Where the mnemonic lives in the long run.** A hardware-signer project is
   the recorded direction, and the service's key source is its extension
   point. Not designed here.
@@ -971,7 +995,7 @@ identifier's key until the identifier is bumped (§6).
   point per species, the artifact channel — except the two this document
   answers: where the fleet salt lives and how it rotates (it is replaced),
   and how a unit's credentials reach it once the salt stops travelling (at
-  adoption, §5.5).
+  adoption — the chain's last step, §5.6).
 - **The species refused by default on the minimum OpenWrt version** until
   requalified, and the unattended-transition envelope: the owner's, on
   record elsewhere.
@@ -987,8 +1011,10 @@ in §8 turns down is skipped, not adapted.
 1. **The registry's identity blocks** (K7, the private repositories): `id`,
    `derivation`, `idx_bump`, `public` and `adopted_at` on every unit's
    record, each existing row reading `v1` or `v2`; the export `fleet check`
-   reads; the gate in the validator. Nothing else moves before this lands —
-   step 2 needs the bump and step 9 needs the gate.
+   reads; the gate in the validator; and the date of decision 9, from which
+   the validator does not pass while a row reads `v1` or `v2`. Nothing else
+   moves before this lands — step 2 needs the bump and step 10 needs the
+   gate.
 2. **`self` in the reference grammar**: `scripts/profile/plan.py`
    (`KMS_ID_PATTERN`, `kms_references`), the Rust planner's two literals
    (`crates/conwrt-profiles/src/secrets.rs`, held to the Python ones by
@@ -1005,13 +1031,16 @@ in §8 turns down is skipped, not adapted.
    of §5.5, step 7. The refusals that `build_plan` and
    `ensure_root_password` raise today for a reference in the password's
    place ("fleet identity v3, not built") lift for `self/root_pw` and stay
-   for everything else.
+   for everything else. And the flash chain's last step
+   (`_harden_root_password_post_flash`, `scripts/conwrt/flash_dispatcher.py`)
+   takes the derived password as its own, and records a unit it could not
+   finish as pending adoption (decision 2).
 5. **File consumers and public-half readbacks**: `ssh_hostkey` to
    `/etc/dropbear/dropbear_ed25519_host_key` — 0600, root, dropbear restarted
    from a session that stays open; `wg show … public-key` and `dropbearkey
    -y` compared with the service's `public`; verdicts only in the log.
 6. **The preset on v3**: `fleet_identity` without a salt — the root password
-   and the management key from `self`, the hostname, the SSID, the
+   and its access point's key from `self`, the hostname, the SSID, the
    rogue-DHCP disarm and the marker as today
    (`scripts/use_cases/fleet_identity.py`); the marker reading
    `derivation=bip85-v1` and carrying the identifier and its bump, which are
@@ -1020,30 +1049,39 @@ in §8 turns down is skipped, not adapted.
    an image on its own (`_record_kms_references`,
    `scripts/profile/builder.py`); the non-secret parts may still be. This is
    mode A.
-7. **The use cases that take a key**: `wireguard-client` and
+7. **The isolated management access point, keyed by reference** (decision 5):
+   the network `build_mgmt_wifi_script` already makes (`scripts/profile/wifi.py`:
+   `br-mgmt`, its subnet, its DHCP server, its firewall zone) baked with the
+   access point disabled, and enabled at adoption with `wifi:mgmt` — the
+   state-fabric roadmap's S1 item, "one management SSID replaces the two
+   access points". Until it lands, decision 5's key applies to the two
+   access points as they are.
+8. **The use cases that take a key**: `wireguard-client` and
    `wireguard-server` (`private_key` as `self/wg`; a peer's key as a
    public-only ask; a preshared key under the override); the Wi-Fi keys,
    which accept a reference already (README); and, if ADR-0018 keeps them on
    the role list, `ap-nostr-id` and `vpn-node`. A reference where a value was
    required, one use case per pull request.
-8. **The image side** (decisions 2–4): the literal password and the shared
-   parameters declared `fleet_wide` when so ruled; the random password out of
-   the bake when so ruled; README ("Root password after a flash", "Per-device
-   keys from the key service"), `docs/PROVISIONING.md`, `docs/PROFILE-V1.md`
-   and `config.example.toml` to match.
-9. **The proof of §9** on one bench unit the owner names, then the three runs
-   of its step 5.
-10. **Host-key pinning on the Python applier** (decision 15), if ruled.
-11. **The smaller rulings**: the `fleet-derive` rename (7), the recovery
+9. **The image side** (decisions 2–4): the random password out of the bake
+   when decision 2's default is ruled; the literal password and the shared
+   parameters declared `fleet_wide` when so ruled; README ("Root password
+   after a flash", "Per-device keys from the key service"),
+   `docs/PROVISIONING.md`, `docs/PROFILE-V1.md` and `config.example.toml` to
+   match.
+10. **The proof of §9** on one bench unit the owner names, then the three runs
+    of its step 5.
+11. **Host-key pinning on the Python applier** (decision 15), if ruled.
+12. **The smaller rulings**: the `fleet-derive` rename (7), the recovery
     record (17), the stderr rule (13), and the outage rule (6) in
     `conwrt flash`.
-12. **Audit attribution** (decision 12): a line and an audit file per client
+13. **Audit attribution** (decision 12): a line and an audit file per client
     key, or the sshd change — the owner's hands for the second.
-13. **Then the re-adoption in the owner's order** (decision 9), the date,
-    and, after the last row: the retirement of the v1/v2 code paths —
-    `scripts/fleet_secrets.py`, the salt command's alias, the salt parameter
-    — in one last pull request.
+14. **Then the re-adoption in the owner's order** (decision 9), and, on the
+    date — by which every row has moved — three things in one last pull
+    request: the preset refuses the salt, the v1/v2 code paths are retired
+    (`scripts/fleet_secrets.py`, the salt command's alias, the salt
+    parameter), and the salt itself is destroyed by the owner's hand.
 
 The state-fabric roadmap's S1 — the safe base as the default, whose root
 password and management key it records as "derived from the fleet salt" today
-— waits on steps 4 and 6.
+— waits on steps 4, 6 and 7.
