@@ -43,6 +43,10 @@ warnings. Without the flag the text is as it was.
 {
   "schema": "conwrt.profile-check.v1",
   "verdict": "declared | differs | refused | error",
+  "layers": {
+    "config": {"verdict": "declared | differs | refused | unknown", "observed": null, "reason": "… | null"},
+    "boot": {"verdict": "declared | differs | refused | unknown", "observed": "fresh | initramfs | null", "reason": "… | null"}
+  },
   "refusal": {"kind": "…", "message": "…"} | null,
   "drift": [{"target": "…", "kind": "…", "detail": "…",
              "declared": {"state": "value", "value": "…"} | null,
@@ -57,6 +61,18 @@ warnings. Without the flag the text is as it was.
 
 - `verdict` follows the exit code: `declared` is 0, `differs` is 1 with
   no refusal, `refused` is 1 with one, `error` is 2.
+- `layers` is the state verdict of [ADR-0018](adr/ADR-0018-router-states-and-safe-base.md)
+  on both of a router's layers, each in the ADR's four names — `declared`
+  (read, and every declared value matches), `differs` (read, and one does
+  not), `refused` (not compared, for the reason named), `unknown` (not
+  read, with the missing read named). `layers.config` is the comparison
+  `verdict` reports, reworded (`error` is v1's word for `unknown`). The
+  boot layer asks one question — is this unit `fresh`, OpenWrt from the
+  model's pinned image — and answers `differs` naming `initramfs` when the
+  root runs from RAM, or another release when the model pins one
+  (`openwrt.release`). A fact the run did not read is `unknown`, never a
+  guess: with no read of where the root is mounted, the boot layer says so.
+  The spec is [STATE-VERDICT.md](STATE-VERDICT.md).
 - `refusal.kind` names the gate — `staged`, `board_mismatch`,
   `not_openwrt`, `model_mismatch`, `release_disagreement`,
   `unresolved`, `placeholders`, `compile`; for a run that could not

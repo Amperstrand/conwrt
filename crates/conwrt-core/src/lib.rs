@@ -22,6 +22,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub mod boot;
 pub mod capability;
 pub mod fingerprint;
 pub mod identify;
