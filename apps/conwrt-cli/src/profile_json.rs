@@ -997,6 +997,83 @@ wifi = true
 
     // ---- the boot layer (ADR-0018): the four answers on fixtures ---------
 
+    #[test]
+    fn the_config_layer_is_each_of_the_four_from_uci_text() {
+        // a profile with no secret and no hook: what it declares is two
+        // things, a package and one option
+        let plain = conwrt_profiles::parse_profile(&format!(
+            "schema_version = \"profile.v1\"\nid = \"plain\"\ndescription = \"d\"\n\
+             model = \"{MODEL_ID}\"\npackages = [\"ip-bridge\"]\n\n\
+             [uci.\"wireless.ap\"]\nsection_type = \"wifi-iface\"\nssid = \"home\"\n"
+        ))
+        .expect("a profile");
+        let device = |ssid: &str| {
+            LiveState::parse(&format!(
+                "@conwrt begin\n@packages\nip-bridge\n@uci\n@config wireless\n\
+                 package wireless\n\nconfig wifi-iface 'ap'\n\x20option ssid '{ssid}'\n\n\
+                 @changes\n@conwrt end\n"
+            ))
+        };
+
+        // declared: the device holds exactly what the profile declares. The
+        // exit code is the command's rule (`desired::in_sync`: nothing
+        // differs and nothing is unresolved) — one rule for both.
+        let in_sync = |look: &ProfileInspection| {
+            look.compiled.drift.is_empty() && look.compiled.unresolved.is_empty()
+        };
+        let look = inspection_of(&plain, device("home"), None);
+        let code = u8::from(!in_sync(&look));
+        let report = for_inspection_with_boot(&look, host(), None, code, None);
+        assert_eq!(
+            code, 0,
+            "the fixture should be in sync; drift: {:?}",
+            report.drift
+        );
+        assert_eq!(
+            report.layers.config,
+            LayerVerdict {
+                verdict: boot::DECLARED,
+                observed: None,
+                reason: None,
+            }
+        );
+        assert_eq!(report.verdict, "declared");
+
+        // differs: one value is another; the drift names it
+        let look = inspection_of(&plain, device("elsewhere"), None);
+        assert_eq!(look.compiled.drift.len(), 1, "{:?}", look.compiled.drift);
+        let report = for_inspection_with_boot(&look, host(), None, u8::from(!in_sync(&look)), None);
+        assert_eq!(report.layers.config.verdict, boot::DIFFERS);
+        assert_eq!(report.layers.config.observed, None);
+        assert_eq!(report.drift.as_ref().map(Vec::len), Some(1));
+
+        // refused: an unresolved secret reference — nothing would be sent
+        let mut refused_look = inspection_of(&plain, LiveState::parse(""), None);
+        refused_look
+            .compiled
+            .unresolved
+            .push("secret://env/MISSING".into());
+        let report = for_inspection_with_boot(&refused_look, host(), None, 1, None);
+        assert_eq!(report.layers.config.verdict, boot::REFUSED);
+        assert!(
+            report
+                .layers
+                .config
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("secret://env/MISSING"))
+        );
+
+        // unknown: the run could not read the device
+        let failure = ProfileRunError::Collector("exit 127".into());
+        let unread = for_error(&failure, None, 2);
+        assert_eq!(unread.layers.config.verdict, boot::UNKNOWN);
+        assert_eq!(
+            unread.layers.config.reason.as_deref(),
+            Some(format!("collector: {failure}").as_str())
+        );
+    }
+
     /// The layers for a device whose collector output is `output`, read
     /// over a session the identity gate passed (`identity` says OpenWrt
     /// unless a test clears it).
