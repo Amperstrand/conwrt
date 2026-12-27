@@ -118,8 +118,14 @@ def _hotplug_loop_body(awk_path: Path) -> str:
     return body + "\n"
 
 
-def _run_hotplug(mode: str, timeout_s: float = 10.0) -> dict:
-    tmp = Path(tempfile.mkdtemp(prefix="adb-harness-"))
+def _run_hotplug(mode: str, timeout_s: float = 10.0, tmp: Path | None = None) -> dict:
+    """*tmp*: the harness's directory — under pytest's temp dir when a test
+    passes one, so the stubs it puts first on the child's PATH are the test's
+    own stand-ins where the unit tier's host guard looks for them
+    (tests/host_guard.py); a scratch directory otherwise."""
+    if tmp is None:
+        tmp = Path(tempfile.mkdtemp(prefix="adb-harness-"))
+    tmp.mkdir(parents=True, exist_ok=True)
     stubs = tmp / "stubs"
     state = tmp / "state"
     stubs.mkdir()
@@ -168,10 +174,10 @@ def _run_hotplug(mode: str, timeout_s: float = 10.0) -> dict:
 
 
 class TestHotplugLoop:
-    def test_android15_ui_toggle_path(self):
+    def test_android15_ui_toggle_path(self, tmp_path):
         # Unchecked switch -> parser returns the real switch center (980 702);
         # the tap enables usb0.
-        r = _run_hotplug("ui")
+        r = _run_hotplug("ui", tmp=tmp_path)
         assert r["rc"] == 0, r["stderr"]
         assert r["tethered"] == "enabled"
         assert r["taps"] == "980 702", r["taps"]
@@ -180,18 +186,18 @@ class TestHotplugLoop:
         assert "svc usb setFunctions" not in r["calls"]
         assert "adb: -d shell uiautomator dump /sdcard/mt3000_ui.xml" in r["calls"]
 
-    def test_checked_switch_is_not_tapped(self):
+    def test_checked_switch_is_not_tapped(self, tmp_path):
         # Switch already checked=true -> ALREADY, no tap; usb0 comes up and
         # the loop exits cleanly.
-        r = _run_hotplug("checked")
+        r = _run_hotplug("checked", tmp=tmp_path)
         assert r["rc"] == 0, r["stderr"]
         assert r["tethered"] == "enabled"
         assert r["taps"] == ""
         assert "USB tethering already enabled (attempt 1)" in r["log"]
         assert "gave up" not in r["log"]
 
-    def test_missing_row_never_taps_and_gives_up(self):
-        r = _run_hotplug("norow")
+    def test_missing_row_never_taps_and_gives_up(self, tmp_path):
+        r = _run_hotplug("norow", tmp=tmp_path)
         assert r["rc"] == 0, r["stderr"]
         assert r["tethered"] == ""
         assert r["taps"] == ""
@@ -201,9 +207,9 @@ class TestHotplugLoop:
         assert not [c for c in calls if "input tap" in c], calls
         assert len([c for c in calls if "uiautomator dump" in c]) == 7, calls
 
-    def test_dead_or_unauthorized_adb_never_taps_and_gives_up(self):
+    def test_dead_or_unauthorized_adb_never_taps_and_gives_up(self, tmp_path):
         for mode in ("dead", "unauthorized"):
-            r = _run_hotplug(mode)
+            r = _run_hotplug(mode, tmp=tmp_path / mode)       # one harness per mode
             assert r["rc"] == 0, (mode, r["stderr"])
             assert r["taps"] == "", mode
             assert "gave up after 7 attempts" in r["log"], mode
