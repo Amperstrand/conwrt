@@ -321,12 +321,10 @@ pub(crate) fn for_error(error: &ProfileRunError, host_key: Option<HostKey>, exit
     not_compared(host_key, kind_of(error), error.to_string(), exit)
 }
 
-/// The report for a device that was read and compared.
-///
-/// `exit` is the code the text path exits with: 0 when nothing differs
-/// and nothing is unresolved, 1 otherwise. The verdict follows that rule
-/// exactly — an unresolved secret reference is a refusal (an apply would
-/// send nothing), and it outranks the drift listed beside it.
+/// The report for a device that was read and compared, with no pinned
+/// release on the boot layer. The tests pin this form; the command itself
+/// always has the model and passes its pin ([`for_inspection_with_boot`]).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn for_inspection(
     look: &ProfileInspection,
@@ -337,9 +335,16 @@ pub(crate) fn for_inspection(
     for_inspection_with_boot(look, host_key, bssid, exit, None)
 }
 
-/// [`for_inspection`], with the model's pinned release as the declared
-/// value of the boot layer (`model.openwrt.release`, when the model has
-/// one): a unit in `fresh` on another release then `differs`.
+/// The report for a device that was read and compared.
+///
+/// `exit` is the code the text path exits with: 0 when nothing differs
+/// and nothing is unresolved, 1 otherwise. The verdict follows that rule
+/// exactly — an unresolved secret reference is a refusal (an apply would
+/// send nothing), and it outranks the drift listed beside it.
+///
+/// `pinned_release` is the model's pinned release as the declared value of
+/// the boot layer (`model.openwrt.release`, when the model has one): a unit
+/// in `fresh` on another release then `differs`.
 #[must_use]
 pub(crate) fn for_inspection_with_boot(
     look: &ProfileInspection,
@@ -996,7 +1001,7 @@ wifi = true
     /// over a session the identity gate passed (`identity` says OpenWrt
     /// unless a test clears it).
     fn layers_of(output: &str, pinned: Option<&str>) -> Value {
-        let mut look = inspection_of(&profile(), LiveState::parse(output), None);
+        let look = inspection_of(&profile(), LiveState::parse(output), None);
         for_inspection_with_boot(&look, host(), None, 0, pinned).to_json()["layers"].clone()
     }
 
