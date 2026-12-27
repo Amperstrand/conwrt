@@ -1047,8 +1047,21 @@ wifi = true
         assert_eq!(report.layers.config.observed, None);
         assert_eq!(report.drift.as_ref().map(Vec::len), Some(1));
 
-        // refused: an unresolved secret reference — nothing would be sent
-        let mut refused_look = inspection_of(&plain, LiveState::parse(""), None);
+        // refused: an unresolved secret reference — nothing would be sent.
+        // Compiled with no live state, as the command's own refused case
+        // is: an empty collector output is a refusal of its own.
+        let mut refused_look = ProfileInspection {
+            identity: identity(),
+            live: LiveState::parse(""),
+            compiled: compile(
+                &plain,
+                None,
+                &conwrt_core::DeviceState::OpenWrt,
+                &model(),
+                None,
+            )
+            .expect("compiles"),
+        };
         refused_look
             .compiled
             .unresolved
