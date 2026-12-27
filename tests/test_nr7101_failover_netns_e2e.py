@@ -306,6 +306,10 @@ class Topology:
 
         self.lock = tmp_path / "daemon.lock"
         self.state = tmp_path / "daemon.state"
+        # Receipts already delivered by the primer. Every counted phase measures
+        # its own delta, and the run's total is compared against this baseline
+        # rather than against a literal (conwrt#1443).
+        self.primed = 0
 
     # -- lifecycle ---------------------------------------------------------
     def build(self) -> None:
@@ -410,16 +414,54 @@ class Topology:
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
         )
         deadline = time.time() + 15
+        bound = False
         while time.time() < deadline:
             if self.received_file.read_text().strip() == "0":
-                return
+                bound = True
+                break
             if self.sink.poll() is not None:
                 raise AssertionError(
                     "the UDP sink in ns W never bound: "
                     + (self.sink.stderr.read() if self.sink.stderr else "")
                 )
             time.sleep(0.05)
-        raise AssertionError(f"UDP sink in ns W never bound {SINK_PORT}")  # pragma: no cover
+        if not bound:  # pragma: no cover
+            raise AssertionError(f"UDP sink in ns W never bound {SINK_PORT}")
+        self.prime_path()
+
+    def prime_path(self) -> None:
+        """Resolve the path once, before any phase counts a datagram.
+
+        conwrt#1443: the first burst on a COLD topology loses a datagram to
+        neighbour resolution — `ip neigh` at the moment of the miss shows the
+        return-path entry in DELAY on one side and freshly REACHABLE on the
+        other, while the router's forward counter had already counted all four.
+        The loss is therefore *after* the thing the gate measures, and it hit a
+        forward phase about 1 run in 5.
+
+        Priming does not loosen anything: the primer must be SEEN to arrive and
+        its receipt becomes the baseline; every phase below still demands all of
+        its own datagrams. What it removes is a red on setup noise.
+
+        It retries because the very first datagram is the one that finds the
+        neighbour entry unresolved — sending once would make the primer itself
+        the loser of the race it exists to lose harmlessly. The retry budget is
+        bounded: an unresolvable path fails here, loudly, instead of being
+        retried until something green falls out.
+        """
+        deadline = time.time() + 20
+        start = self.received()
+        attempts = 0
+        while time.time() < deadline:
+            attempts += 1
+            self.send(1)
+            if self.wait_for_receipts(start + 1, timeout=2.0) >= start + 1:
+                self.primed = self.received()
+                return
+        raise AssertionError(
+            f"the primer never reached the world in {attempts} attempts: the path is "
+            "not known-good, so no phase below could prove anything"
+        )
 
     def close(self) -> None:
         if self.sink is not None:
@@ -668,10 +710,15 @@ def test_failover_moves_real_client_traffic_and_keeps_the_world_receiving(topo, 
 
     # The receipt count is the counter's witness: every datagram the test sent
     # was received. If the counter moved but the world did not receive, the
-    # counter would be measuring something else. (This is the total across all
-    # phases, and it is derived from BURST rather than written twice — an earlier
-    # form of this line asserted `before_rx + 16` on a phase that sends 8.)
-    assert topo.received() == 3 * BURST, topo.received()
+    # counter would be measuring something else. (This is the total across the
+    # three counted phases, derived from BURST rather than written twice — an
+    # earlier form of this line asserted `before_rx + 16` on a phase that sends
+    # 8. It is measured from the PRIMED baseline, because the primer's datagram
+    # is not one of the phases: comparing to a literal would only be true on a
+    # cold path, i.e. only while the flake was possible, conwrt#1443.)
+    assert topo.received() - topo.primed == 3 * BURST, (
+        topo.received() - topo.primed
+    )
 
 
 def test_a_selection_that_never_reaches_nft_leaves_the_world_silent(topo_frozen_init, tmp_path):
