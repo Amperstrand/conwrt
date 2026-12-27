@@ -988,7 +988,12 @@ class SpawnGuard:
             if getattr(guard._inflight, "args", None) is not args:
                 guard._asked("subprocess.Popen", args, kwargs.get("shell", False), kwargs.get("executable"),
                              kwargs.get("env"))
-            real_init(popen_self, args, *more, **kwargs)
+            # Popen's own exec (os.posix_spawn on Python 3.13) is not a second ask
+            guard._inflight.popen = True
+            try:
+                real_init(popen_self, args, *more, **kwargs)
+            finally:
+                guard._inflight.popen = False
 
         return init
 
@@ -1022,7 +1027,11 @@ class SpawnGuard:
         def spawn(*args, **kwargs):
             # keyword arguments pass through: Python 3.13's Popen calls
             # os.posix_spawn(…, setsigdef=…); path, argv and env stay positional
-            guard._asked(f"os.{name}", argv_of(args))
+            # (env third, where the entry point takes one). Popen's own exec is
+            # not a second ask — Popen.__init__ was asked.
+            if not getattr(guard._inflight, "popen", False):
+                env = args[2] if len(args) > 2 else None
+                guard._asked(f"os.{name}", argv_of(args), env=env)
             return real(*args, **kwargs)
 
         return spawn

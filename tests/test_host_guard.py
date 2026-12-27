@@ -418,6 +418,19 @@ class TestEveryEntryPointIsAsked:
             assert subprocess.Popen(["/bin/true"]).wait() == 0
 
     @pytest.mark.usefixtures("session_guard_aside", "own_shim_log")
+    def test_popens_own_exec_is_not_a_second_ask(self, own_guard):
+        """Python 3.13's Popen execs through os.posix_spawn: asked once, at Popen —
+        not again at the exec inside it (CI's 3.13 leg counted a stand-in twice).
+        Nothing runs here: the path does not exist, and the real call says so."""
+        own_guard._inflight.popen = True
+        try:
+            with pytest.raises(OSError):
+                os.execv("/nonexistent/conwrt-no-such-program", ["sudo", "-n", "reboot"])
+        finally:
+            own_guard._inflight.popen = False
+        assert (own_guard.refusals, own_guard.stand_ins) == ([], 0)
+
+    @pytest.mark.usefixtures("session_guard_aside", "own_shim_log")
     def test_a_command_that_may_run_goes_on(self, own_guard):
         assert subprocess.run(["true"]).returncode == 0
         assert subprocess.run(["sh", "-c", "exit 3"]).returncode == 3
