@@ -352,12 +352,27 @@
     "config-state": {
       "type": "string",
       "enum": ["safe-base", "role", "any"],
-      "description": "The config layer's states: safe-base (ADR-0018 D3), role (safe-base plus one role delta; the caller names the delta), any. The config layer exists only on a unit that runs OpenWrt."
+      "description": "The config layer's states, as origins: safe-base (ADR-0018 D3), role (safe-base plus one role delta; the caller names the delta), any. The config layer exists only on a unit that runs OpenWrt."
+    },
+    "boot-state-name": {
+      "type": "string",
+      "enum": ["stock", "fresh", "initramfs", "bootloader", "wedged", "dark"],
+      "description": "A firmware and boot layer state as a destination: the six names, without `any`."
+    },
+    "config-state-name": {
+      "type": "string",
+      "enum": ["safe-base", "role"],
+      "description": "A config layer state as a destination."
+    },
+    "non-placeholder": {
+      "type": "string",
+      "pattern": "^(?!(?:TODO|TBD|todo|tbd|FIXME|fixme|XXX|xxx|\\?+)\\s*$)\\S",
+      "description": "A non-empty text that is not a placeholder (TODO, TBD, FIXME, X, question marks): a citation of the record, or a sentence."
     },
     "class": {
       "type": "string",
       "enum": ["R", "C", "B", "X"],
-      "description": "R — read-only: writes nothing to the unit (a probe, the verdict, a backup, a RAM-only boot); its ladder is empty because there is nothing to recover. C — config: writes the config layer only; envelope a deadman plus counted escape hatches (ADR-0018 D7). B — boot media: writes what the next boot depends on; envelope C's plus a recovery ladder with no empty rung, backups, tested observation channels and auto-reboot watchers killed (D7). X — refused for unattended use: the row is incomplete (an unknown time, an unknown or missing rung) or its method is known-broken; it stays an owner-timed runbook. ADR-0018 fixes C and B; the meaning of R and X is fixed here (docs/STATE-VERDICT.md)."
+      "description": "R — read-only: writes nothing to the unit (a probe, the verdict, a backup, a RAM-only boot); it says so with `writes: \"nothing\"`, and its ladder is empty because there is nothing to recover. C — config: writes the config layer only; envelope a deadman plus counted escape hatches (ADR-0018 D7). B — boot media: writes what the next boot depends on; envelope C's plus a recovery ladder with no empty rung, backups, tested observation channels and auto-reboot watchers killed (D7). B is earned, not declared: the row's method must be marked tested in the model's tested_hardware, and at least one rung of its ladder must be proven — a rung is proven only through a flash method of the model that the record marks tested. X — refused for unattended use, and only with a reason the table names: an unknown time, an unknown or missing rung, an untested method, no proven rung, too few escape hatches (config), or a method marked known-broken. It stays an owner-timed runbook. ADR-0018 fixes C and B; the bar for B and the meaning of R and X are fixed by docs/STATE-VERDICT.md (reversible by the owner)."
     },
     "expected-time": {
       "oneOf": [
@@ -370,10 +385,16 @@
             "kind": {
               "type": "string",
               "enum": ["measured", "declared", "upper-bound"],
-              "description": "measured — timed on a unit; declared — the model file states it; upper-bound — a budget the transition must fit (the deadman window), not an expectation."
+              "description": "measured — timed on a unit, and banked species-level in the model's tested_hardware, which source must then cite; declared — the model file states it; upper-bound — a budget the transition must fit, not an expectation."
             },
-            "source": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Where in conwrt's record the number comes from." }
-          }
+            "source": { "$ref": "#/definitions/non-placeholder" }
+          },
+          "allOf": [
+            {
+              "if": { "required": ["kind"], "properties": { "kind": { "const": "measured" } } },
+              "then": { "properties": { "source": { "type": "string", "pattern": "tested_hardware" } } }
+            }
+          ]
         },
         {
           "type": "object",
@@ -381,7 +402,7 @@
           "required": ["unknown", "resolves_by"],
           "properties": {
             "unknown": { "const": true },
-            "resolves_by": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "The bench read that would resolve it: what to time, on which state, through which door." }
+            "resolves_by": { "$ref": "#/definitions/non-placeholder" }
           }
         }
       ],
@@ -404,14 +425,21 @@
               "enum": ["proven", "rumor"],
               "description": "PROVEN — exercised end to end, under the identity that will use it; RUMOR — exists in the record, not exercised (docs/DEVICE-ONBOARDING-PLAYBOOK.md P2)."
             },
-            "proven_by": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "What proves the door, when no flash method of this model does." },
-            "source": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "Where in conwrt's record this door is shown to exist for THIS model." },
+            "proven_by": {
+              "$ref": "#/definitions/non-placeholder"
+            },
+            "source": { "$ref": "#/definitions/non-placeholder" },
             "note": { "type": "string", "description": "What the door does for this transition, in a line." }
           },
           "allOf": [
             {
-              "if": { "properties": { "proven": { "const": "proven" } }, "not": { "required": ["via"] } },
+              "if": { "required": ["proven"], "properties": { "proven": { "const": "proven" } }, "not": { "required": ["via"] } },
               "then": { "required": ["proven_by"] }
+            },
+            {
+              "description": "A door the record cannot show is a rumor in the table: what the record says of it lives in its note (docs/STATE-VERDICT.md).",
+              "if": { "required": ["door"], "properties": { "door": { "enum": ["vendor-reimage", "second-slot", "deadman", "link-local", "failsafe"] } } },
+              "then": { "properties": { "proven": { "const": "rumor" } } }
             }
           ]
         },
@@ -439,9 +467,12 @@
           "minItems": 1,
           "uniqueItems": true,
           "items": { "type": "string" },
-          "description": "The states the transition starts from (one or more; `any` alone)."
+          "description": "The states the transition starts from (one or more; `any` stands alone)."
         },
-        "to": { "type": "string", "description": "The state it ends in." },
+        "to": {
+          "type": "string",
+          "description": "The state it ends in — a state of the row's layer, never `any`: a transition whose destination cannot be named is not declared."
+        },
         "via": { "type": "string", "minLength": 1, "description": "A flash method of this model (a boot-layer row: exactly one row per method), or `converge` / `apply-role` (a config-layer row)." },
         "class": { "$ref": "#/definitions/class" },
         "expected_time": { "$ref": "#/definitions/expected-time" },
@@ -460,33 +491,62 @@
           "items": { "$ref": "#/definitions/rung" },
           "description": "Ordered, the surest rung first. Every rung names a door that exists for THIS model; an empty ladder is right only for class R."
         },
-        "note": { "type": "string" }
+        "note": { "type": "string" },
+        "writes": {
+          "const": "nothing",
+          "description": "Class R's proof, in the row: the transition writes nothing to the unit. Required on an R row; on any other row it is a contradiction (scripts/transitions_table.py also refuses it for a method whose resources include a write)."
+        }
       },
       "allOf": [
         {
-          "if": { "properties": { "layer": { "const": "boot" } } },
-          "then": { "properties": { "from": { "items": { "$ref": "#/definitions/boot-state" } }, "to": { "$ref": "#/definitions/boot-state" } } },
-          "else": { "properties": { "from": { "items": { "$ref": "#/definitions/config-state" } }, "to": { "$ref": "#/definitions/config-state" } } }
+          "if": { "required": ["layer"], "properties": { "layer": { "const": "boot" } } },
+          "then": {
+            "properties": {
+              "from": { "items": { "$ref": "#/definitions/boot-state" } },
+              "to": { "$ref": "#/definitions/boot-state-name" }
+            }
+          },
+          "else": {
+            "if": { "required": ["layer"] },
+            "then": {
+              "properties": {
+                "from": { "items": { "$ref": "#/definitions/config-state" } },
+                "to": { "$ref": "#/definitions/config-state-name" }
+              }
+            }
+          }
         },
         {
-          "if": { "properties": { "layer": { "const": "boot" } } },
+          "if": { "required": ["from"], "properties": { "from": { "contains": { "const": "any" } } } },
+          "then": { "properties": { "from": { "maxItems": 1 } } }
+        },
+        {
+          "if": { "required": ["layer"], "properties": { "layer": { "const": "boot" } } },
           "then": { "properties": { "preconditions": { "required": ["backups"] } } }
         },
         {
-          "if": { "properties": { "expected_time": { "required": ["unknown"] } } },
-          "then": { "properties": { "class": { "const": "X" } } }
+          "if": { "required": ["layer"], "properties": { "layer": { "const": "config" } } },
+          "then": { "properties": { "preconditions": { "required": ["notes"] } } }
         },
         {
-          "if": { "properties": { "recovery_ladder": { "contains": { "properties": { "door": { "const": "unknown" } } } } } },
-          "then": { "properties": { "class": { "const": "X" } } }
+          "if": { "required": ["expected_time"], "properties": { "expected_time": { "required": ["unknown"] } } },
+          "then": { "required": ["class"], "properties": { "class": { "const": "X" } } }
         },
         {
-          "if": { "properties": { "class": { "enum": ["B", "C"] } } },
+          "if": { "required": ["recovery_ladder"], "properties": { "recovery_ladder": { "contains": { "required": ["door"], "properties": { "door": { "const": "unknown" } } } } } },
+          "then": { "required": ["class"], "properties": { "class": { "const": "X" } } }
+        },
+        {
+          "if": { "required": ["class"], "properties": { "class": { "enum": ["B", "C"] } } },
           "then": { "properties": { "recovery_ladder": { "minItems": 1 } } }
         },
         {
-          "if": { "properties": { "class": { "const": "R" } } },
-          "then": { "properties": { "recovery_ladder": { "maxItems": 0 } } }
+          "if": { "required": ["class"], "properties": { "class": { "const": "R" } } },
+          "then": { "required": ["writes"], "properties": { "recovery_ladder": { "maxItems": 0 } } }
+        },
+        {
+          "if": { "required": ["writes"] },
+          "then": { "required": ["class"], "properties": { "class": { "const": "R" } } }
         }
       ]
     }

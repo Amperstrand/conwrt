@@ -249,7 +249,8 @@
         "backups": false,
         "notes": ["the rescue server is armed on a bench router, which is another unit: that write is not this transition's, and the unit itself is only booted from RAM", "the unit must already be a network-fallback boot (BOOT_ORDER) for the rescue boot to be reached"]
       },
-      "recovery_ladder": []
+      "recovery_ladder": [],
+      "writes": "nothing"
     },
     {
       "id": "fresh-to-fresh.usb-image",
@@ -260,7 +261,7 @@
       "class": "X",
       "expected_time": {
         "unknown": true,
-        "resolves_by": "time one usb-image on this model end to end, from the arming step to the first answer of the installed system"
+        "resolves_by": "time one sysupgrade on this model from the last byte uploaded to the first SSH answer, and bank it species-level in tested_hardware (docs/STATE-VERDICT.md, what remains); no number is recorded for this model"
       },
       "preconditions": {
         "backups": false
@@ -289,10 +290,10 @@
       ]
     },
     {
-      "id": "any-to-any.eeprom-update-netboot",
+      "id": "fresh-to-fresh.eeprom-update-netboot",
       "layer": "boot",
-      "from": ["any"],
-      "to": "any",
+      "from": ["fresh"],
+      "to": "fresh",
       "via": "eeprom-update-netboot",
       "class": "B",
       "expected_time": {
@@ -302,7 +303,7 @@
       },
       "preconditions": {
         "backups": false,
-        "notes": ["writes the bootloader EEPROM; the booted system's state is unchanged, so from and to are both any"]
+        "notes": ["writes the bootloader EEPROM; OpenWrt is what boots before and after, so the row is fresh to fresh; from another system it is the same write, which the six names do not distinguish"]
       },
       "recovery_ladder": [
         {
@@ -336,7 +337,7 @@
       "class": "X",
       "expected_time": {
         "unknown": true,
-        "resolves_by": "time one rpiboot-usb on this model end to end, from the arming step to the first answer of the installed system"
+        "resolves_by": "time one sysupgrade on this model from the last byte uploaded to the first SSH answer, and bank it species-level in tested_hardware (docs/STATE-VERDICT.md, what remains); no number is recorded for this model"
       },
       "preconditions": {
         "backups": false,
@@ -375,7 +376,7 @@
       "class": "X",
       "expected_time": {
         "unknown": true,
-        "resolves_by": "time one sd-image on this model end to end, from the arming step to the first answer of the installed system"
+        "resolves_by": "time one sysupgrade on this model from the last byte uploaded to the first SSH answer, and bank it species-level in tested_hardware (docs/STATE-VERDICT.md, what remains); no number is recorded for this model"
       },
       "preconditions": {
         "backups": false
@@ -402,36 +403,36 @@
       "from": ["any"],
       "to": "safe-base",
       "via": "converge",
-      "class": "C",
       "expected_time": {
         "seconds": 300,
         "kind": "upper-bound",
         "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
       },
       "preconditions": {
-        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1)", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)", "from fresh this is adoption: a known root password, our key pushed, a TFTP lifeline armed and a detached aliveness recorder exist BEFORE the first write (docs/DEVICE-TRANSITIONS.md section 3, the adopt row; AGENTS.md, Reset Failsafe Discipline rule 1)"]
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1): the IPv6 link-local door, a serial console, a TFTP door, a network-fallback boot, a boot medium written on the host are what this species' record holds", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)", "from fresh this is adoption: a known root password, our key pushed, a detached aliveness recorder and a TFTP lifeline armed (this species has a TFTP door) exist BEFORE the first write (docs/DEVICE-TRANSITIONS.md section 3, the adopt row; AGENTS.md, Reset Failsafe Discipline rule 1)"]
       },
       "recovery_ladder": [
         {
           "door": "deadman",
           "proven": "rumor",
-          "source": "docs/PROVISION-V1.md: the deadman is armed by every apply that touches the network",
-          "note": "restores the committed uci state before the apply; proven by the QEMU end-to-end test; a physical unit is still owed (ADR-0018, open questions)"
+          "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s",
+          "note": "restores the committed uci state before the apply (docs/PROVISION-V1.md); proved by the QEMU end-to-end test on the VM only; a physical unit is still owed (ADR-0018, open questions)"
         },
         {
           "door": "link-local",
           "proven": "rumor",
           "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
-          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is: dbclient from the on-link host"
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is (dbclient from the on-link host); recorded for no species as exercised"
         },
         {
           "door": "serial-console",
           "proven": "rumor",
-          "source": "capabilities.serial",
+          "source": "capabilities.serial; no serial_console block in the record",
           "note": "a root shell on the console: uci revert, a key, an address"
         }
       ],
-      "note": "the safe base is a set of checked invariants, not a procedure (ADR-0018 D3); whatever a test did, the run ends here (D2)"
+      "note": "the safe base is a set of checked invariants, not a procedure (ADR-0018 D3); whatever a test did, the run ends here (D2)",
+      "class": "C"
     },
     {
       "id": "safe-base-to-role.apply-role",
@@ -439,36 +440,36 @@
       "from": ["safe-base"],
       "to": "role",
       "via": "apply-role",
-      "class": "C",
       "expected_time": {
         "seconds": 300,
         "kind": "upper-bound",
         "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
       },
       "preconditions": {
-        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1)", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)"]
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1): the IPv6 link-local door, a serial console, a TFTP door, a network-fallback boot, a boot medium written on the host are what this species' record holds", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)"]
       },
       "recovery_ladder": [
         {
           "door": "deadman",
           "proven": "rumor",
-          "source": "docs/PROVISION-V1.md: the deadman is armed by every apply that touches the network",
-          "note": "restores the committed uci state before the apply; proven by the QEMU end-to-end test; a physical unit is still owed (ADR-0018, open questions)"
+          "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s",
+          "note": "restores the committed uci state before the apply (docs/PROVISION-V1.md); proved by the QEMU end-to-end test on the VM only; a physical unit is still owed (ADR-0018, open questions)"
         },
         {
           "door": "link-local",
           "proven": "rumor",
           "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
-          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is: dbclient from the on-link host"
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is (dbclient from the on-link host); recorded for no species as exercised"
         },
         {
           "door": "serial-console",
           "proven": "rumor",
-          "source": "capabilities.serial",
+          "source": "capabilities.serial; no serial_console block in the record",
           "note": "a root shell on the console: uci revert, a key, an address"
         }
       ],
-      "note": "role is safe-base plus one role delta; the caller names the delta, and no delta removes the public key or the root password (ADR-0018)"
+      "note": "role is safe-base plus one role delta; the caller names the delta, and no delta removes the public key or the root password (ADR-0018)",
+      "class": "C"
     }
   ]
 }

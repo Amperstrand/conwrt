@@ -100,7 +100,9 @@ def _valid_model(model_id: str) -> dict:
             "version": "24.10.2",
         },
         "flash_methods": {},
-        "capabilities": ["ethernet"],
+        # a serial console: with the link-local door, the two escape hatches a
+        # config row needs in the record (the fixture's config rows are C)
+        "capabilities": ["ethernet", "serial"],
         "transitions": _config_rows(),
     }
     _add_flash_method(model, "sysupgrade", "SSH sysupgrade")
@@ -570,6 +572,36 @@ class TransitionTableTests(TestCase):
             self.assertIn("flash method recovery-http has no row", err)
             self.assertIn("via 'recovery-http'", err)
 
+    def test_an_x_row_with_no_reason_fails(self):
+        # X only with a reason the table names (the review's F2): a row with a
+        # time and a ladder, marked X, is refused
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = _Sandbox(Path(tmp))
+            data = _valid_model("reasonless")
+            # a config row: a deadman's budget, a ladder, two escape hatches
+            # in the record (the link-local door and the serial console) —
+            # nothing the table can name refuses it
+            row = data["transitions"][0]
+            assert row["via"] == "converge"
+            row["class"] = "X"
+            sb.write_model("reasonless.json", data)
+            rc, _out, err = sb.run()
+            self.assertEqual(rc, 1)
+            self.assertIn("class X with no reason the table names", err)
+
+    def test_the_hint_says_what_a_oneof_wanted(self):
+        # "not valid under any of the given schemas" says nothing of what was
+        # wanted: the validator adds the hint
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = _Sandbox(Path(tmp))
+            data = _valid_model("opaque")
+            data["transitions"][2]["expected_time"] = {"seconds": 90, "kind": "declared"}
+            sb.write_model("opaque.json", data)
+            rc, _out, err = sb.run()
+            self.assertEqual(rc, 1)
+            self.assertIn("is not valid under any of the given schemas", err)
+            self.assertIn("an expected_time is {seconds, kind, source}", err)
+
     def test_a_row_with_a_reason_to_refuse_it_must_be_class_x(self):
         with tempfile.TemporaryDirectory() as tmp:
             sb = _Sandbox(Path(tmp))
@@ -578,7 +610,8 @@ class TransitionTableTests(TestCase):
             sb.write_model("notx.json", data)
             rc, _out, err = sb.run()
             self.assertEqual(rc, 1)
-            self.assertIn("class B with 2 reason(s) to refuse it", err)
+            self.assertIn("class B with", err)
+            self.assertIn("reason(s) to refuse it", err)
             self.assertIn("expected time unknown", err)
 
     def test_the_summary_counts_the_tables_and_is_silent_on_nothing(self):
@@ -590,7 +623,8 @@ class TransitionTableTests(TestCase):
             # one model: three rows — the two config rows and one X
             self.assertIn(
                 "transition tables: 1 models, 3 rows (R 0, C 2, B 0, X 1); 1 unknown times, "
-                "1 unknown rungs",
+                "1 unknown rungs; X because: 1 unknown time, 1 unknown rung, 0 empty ladder, "
+                "1 untested method, 0 no proven rung, 0 too few escape hatches, 0 known-broken",
                 out,
             )
             # the summary is on stdout, after the OK line, and never on stderr

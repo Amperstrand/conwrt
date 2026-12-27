@@ -56,6 +56,11 @@ def main() -> int:
             for error in errors:
                 location = ".".join(str(p) for p in error.path) or "<root>"
                 print(f"  {location}: {error.message}", file=sys.stderr)
+                # a oneOf says "not valid under any of the given schemas" and
+                # nothing of what was wanted: say it here
+                hint = _HINTS.get(str(error.path[-1]) if error.path else "", "")
+                if hint and "is not valid under any of the given schemas" in error.message:
+                    print(f"    {hint}", file=sys.stderr)
             for problem in table:
                 print(f"  {problem}", file=sys.stderr)
         else:
@@ -68,12 +73,26 @@ def main() -> int:
     if not failed and loaded:
         counts = transitions_table.census(loaded)
         by_class = counts["by_class"]
+        why = counts["why_x"]
         print(
             f"transition tables: {counts['models']} models, {counts['rows']} rows "
             f"(R {by_class['R']}, C {by_class['C']}, B {by_class['B']}, X {by_class['X']}); "
-            f"{counts['unknown_times']} unknown times, {counts['unknown_rungs']} unknown rungs"
+            f"{counts['unknown_times']} unknown times, {counts['unknown_rungs']} unknown rungs; "
+            f"X because: {why['unknown time']} unknown time, {why['unknown rung']} unknown rung, "
+            f"{why['empty ladder']} empty ladder, {why['untested method']} untested method, "
+            f"{why['no proven rung']} no proven rung, {why['too few escape hatches']} too few escape hatches, "
+            f"{why['known-broken']} known-broken (a row may have more than one reason)"
         )
     return 1 if failed else 0
+
+
+#: What a `oneOf` wanted, for the two places it hides it.
+_HINTS = {
+    "expected_time": "an expected_time is {seconds, kind, source} or {unknown: true, resolves_by}; "
+    "a source or resolves_by is no placeholder, and a measured time cites tested_hardware",
+    "recovery_ladder": "a rung is {door, proven, source[, via, proven_by, note]} or {door: 'unknown', resolves_by}; "
+    "a door the record cannot show is never proven",
+}
 
 
 if __name__ == "__main__":
