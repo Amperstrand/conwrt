@@ -149,7 +149,13 @@ validate-models` refuses:
   `second-slot`, `deadman`, `link-local` and `failsafe` are rumors in the
   table, and `vendor-reimage` and `second-slot` must name `via` the method
   that is the door (the vendor's loader; the method whose record shows the
-  slot). What would ground each is in STATE-VERDICT.md.
+  slot) — a method of the model that reaches the unit through the vendor's
+  own machinery, by what it requires: a stock door (`stock-ssh`,
+  `stock-ftp`, `stock-web-admin`), the vendor's multicast loader
+  (`multicast-l2`) or the vendor's bootloader (`recovery-subnet`,
+  `serial-console`). Membership alone is not enough: `via: sysupgrade`
+  (OpenWrt's own shell) or a boot medium written on the host is refused.
+  What would ground each is in STATE-VERDICT.md.
 
 When adding a flash method: add its row in the same change, with the four
 parts. An honest `{unknown: true, resolves_by: "…"}` for a time or a rung is

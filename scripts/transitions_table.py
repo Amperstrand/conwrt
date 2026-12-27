@@ -71,6 +71,25 @@ DOORS = GROUNDED_DOORS + UNGROUNDED_DOORS
 #: vendor's own loader, the method whose record shows a fallback slot.
 UNGROUNDED_DOORS_NEEDING_VIA = ("vendor-reimage", "second-slot")
 
+#: What a flash method requires when it reaches the unit through the
+#: vendor's own machinery, as opposed to OpenWrt's own shell (`ssh-service`
+#: alone) or a boot medium written on the host: a stock door (the vendor's
+#: running system), the vendor's multicast loader, or the vendor's
+#: bootloader (its recovery server, its TFTP, its console). The `via` of a
+#: `vendor-reimage` or `second-slot` rung must name such a method: the
+#: vendor's own image goes through the vendor's loader, and a slot that
+#: stays as it was is left by a write made from outside it. Membership
+#: alone accepted `vendor-reimage` via `sysupgrade` (second review of
+#: PR #1463, N5). Never a method's prose: what it requires.
+VENDOR_OR_RECOVERY_RESOURCES = (
+    "stock-ssh",
+    "stock-ftp",
+    "stock-web-admin",
+    "multicast-l2",
+    "recovery-subnet",
+    "serial-console",
+)
+
 #: The deadman window a config transition is bounded by: `--deadman-window`
 #: on the provision builder, default CONWRT_DEADMAN_WINDOW (docs/PROVISION-V1.md).
 DEADMAN_WINDOW_SECONDS = 300
@@ -182,6 +201,13 @@ def _has_door(model: dict[str, Any], door: str) -> bool:
     if door == "serial-console":
         return "serial" in set(model.get("capabilities") or []) or "serial_console" in model
     return False
+
+
+def method_reaches_vendor(name: str, own: dict[str, Any]) -> bool:
+    """Whether one flash method of a model reaches the unit through the
+    vendor's own machinery — a stock door, the vendor's multicast loader,
+    or the vendor's bootloader — by what it requires, never its prose."""
+    return bool(set(own.get("resources_required") or []) & set(VENDOR_OR_RECOVERY_RESOURCES))
 
 
 def escape_hatches(model: dict[str, Any]) -> list[str]:
@@ -357,10 +383,20 @@ def table_problems(model: dict[str, Any]) -> list[str]:
                         f"transitions.{rid}: rung {door!r} names a door this model's record does not carry "
                         "(no capability, resource or method shows it)"
                     )
-            if door in UNGROUNDED_DOORS_NEEDING_VIA and not rung_via:
-                problems.append(
-                    f"transitions.{rid}: rung {door!r} must name via the flash method that is this door"
-                )
+            if door in UNGROUNDED_DOORS_NEEDING_VIA:
+                if not rung_via:
+                    problems.append(
+                        f"transitions.{rid}: rung {door!r} must name via the flash method that is this door"
+                    )
+                elif rung_via in methods and not method_reaches_vendor(rung_via, methods[rung_via]):
+                    # membership is not enough: OpenWrt's own shell or a boot
+                    # medium written on the host is not the vendor's loader
+                    problems.append(
+                        f"transitions.{rid}: rung {door!r} via {rung_via!r}: that method is not a vendor or recovery "
+                        "method of this model — name one that reaches the unit through the vendor's own machinery "
+                        "(a stock door: stock-ssh, stock-ftp, stock-web-admin; the vendor's multicast loader: "
+                        "multicast-l2; the vendor's bootloader: recovery-subnet, serial-console)"
+                    )
             # proven only through a method the record marks tested
             if rung.get("proven") == "proven":
                 if rung_via and rung_via in methods and not method_tested(model, rung_via):

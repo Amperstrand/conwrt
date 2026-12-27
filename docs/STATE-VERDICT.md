@@ -200,9 +200,21 @@ what the record says of one lives in its note:
 |---|---|---|---|
 | `deadman` | the apply's self-revert (docs/PROVISION-V1.md) | a rumor on every config row; proved by the QEMU end-to-end test on the VM alone, a physical unit still owed | a `tested_hardware` entry on the model for a config apply whose deadman reverted on a unit |
 | `link-local` | the IPv6 door every OpenWrt unit has from boot (ADR-0018 D3, invariant 6) | a rumor on every config row; AGENTS.md documents it on the AP3915i units, a species-level note and not a test | the same, or a v6 door recorded in the model JSON |
-| `vendor-reimage` | the vendor's own image re-sent through the vendor's loader | a rumor, and only with `via` naming the loader's method (`zycast`, `zte-suf-root-uimage`) — the former `rollback` rungs, never read as tested | the loader's method marked tested |
-| `second-slot` | a fallback slot that stays as it was | a rumor, and only with `via` naming the method whose record shows the slot (the LTE3316's `stock-linux-mtd`) | that method marked tested |
+| `vendor-reimage` | the vendor's own image re-sent through the vendor's loader | a rumor, and only with `via` naming the loader's method (`zycast`, `zte-suf-root-uimage`) — the former `rollback` rungs, never read as tested; the method must reach the unit through the vendor's own machinery (below) | the loader's method marked tested |
+| `second-slot` | a fallback slot that stays as it was | a rumor, and only with `via` naming the method whose record shows the slot (the LTE3316's `stock-linux-mtd`), which must reach the unit through the vendor's own machinery (below) | that method marked tested |
 | `failsafe` | OpenWrt's own failsafe | in no table: no model records a button; the AP3915i has none | a failsafe capability on the model, exercised |
+
+**Through the vendor's own machinery.** The `via` of a `vendor-reimage` or
+`second-slot` rung names a method of the model whose `resources_required`
+carries a stock door (`stock-ssh`, `stock-ftp`, `stock-web-admin`: the
+vendor's running system), the vendor's multicast loader (`multicast-l2`) or
+the vendor's bootloader (`recovery-subnet`, `serial-console`: its recovery
+server, its TFTP, its console). OpenWrt's own shell (`ssh-service` alone —
+`sysupgrade`, `mtd-write`) and a boot medium written on the host are not,
+and are refused; until the second review's follow-up membership alone was
+the rule (`vendor-reimage` via `sysupgrade` was accepted as a rumor). What
+the record cannot show — the slot itself — stays in the rung's note, and
+every such rung is a rumor, so no class changes.
 
 ### The owner's reversible choices
 

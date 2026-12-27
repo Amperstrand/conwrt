@@ -592,6 +592,55 @@ def test_a_door_the_record_cannot_show_is_never_proven() -> None:
         assert any(f"rung '{door}' must name via the flash method" in p for p in tt.table_problems(orphan)), door
 
 
+def test_via_on_an_ungrounded_door_names_a_vendor_or_recovery_method() -> None:
+    # the second review of PR #1463 (N5): `via` was checked for membership
+    # only. The vendor's own image goes through the vendor's loader, and a
+    # slot that stays as it was is left by a write made from outside it, so
+    # the method must reach the unit through the vendor's own machinery
+    import copy
+
+    def with_rung(f: dict, door: str, via: str) -> dict:
+        model = copy.deepcopy(f)
+        row = next(r for r in model["transitions"] if r["via"] == "recovery-http")
+        row["recovery_ladder"].append({"door": door, "via": via, "proven": "rumor", "source": "s"})
+        return model
+
+    # OpenWrt's own shell and a boot medium written on the host are not
+    vendor = _fixture()
+    for name, resources in (
+        ("oem-http", ["stock-web-admin", "recovery-subnet"]),  # the stock web UI
+        ("stock-linux-mtd", ["ssh-service", "stock-ssh"]),  # the stock shell
+        ("zycast", ["power", "multicast-l2"]),  # the vendor's multicast loader
+        ("sd-image", ["power", "sd-card"]),  # a boot medium written on the host
+    ):
+        vendor["flash_methods"][name] = {"description": "z", "resources_required": resources, "envelope": []}
+        vendor["transitions"].append(
+            {"id": f"fresh-to-fresh.{name}", "layer": "boot", "from": ["fresh"], "to": "fresh", "via": name,
+             "class": "X", "expected_time": {"unknown": True, "resolves_by": "time it on a unit"},
+             "preconditions": {"backups": False},
+             "recovery_ladder": [{"door": "unknown", "resolves_by": "a from-flash recovery drill"}]}
+        )
+    assert not tt.table_problems(vendor)
+    for door in ("vendor-reimage", "second-slot"):
+        for via in ("sysupgrade", "sd-image"):
+            problems = tt.table_problems(with_rung(vendor, door, via))
+            assert any(f"rung '{door}' via '{via}': that method is not a vendor or recovery method" in p for p in problems), (door, via)
+        # a stock door, the vendor's multicast loader and the vendor's
+        # bootloader (its recovery server) are
+        for via in ("recovery-http", "oem-http", "stock-linux-mtd", "zycast"):
+            assert not tt.table_problems(with_rung(vendor, door, via)), (door, via)
+    # what the predicate reads: the resources, never the prose
+    assert tt.method_reaches_vendor("zycast", {"resources_required": ["power", "multicast-l2"]})
+    assert not tt.method_reaches_vendor("sysupgrade", {"resources_required": ["ssh-service"], "description": "the vendor's loader"})
+    assert not tt.method_reaches_vendor("sysupgrade", {})
+    # the corpus: every such rung names a vendor or recovery method
+    for path in MODELS:
+        for a_row in tt.transitions(_load(path)):
+            for rung in a_row["recovery_ladder"]:
+                if rung["door"] in tt.UNGROUNDED_DOORS_NEEDING_VIA:
+                    assert tt.method_reaches_vendor(rung["via"], tt.flash_methods(_load(path))[rung["via"]]), (path.name, a_row["id"])
+
+
 def _ram_only_boot(f: dict, **over: object) -> dict:
     """The fixture with its sysupgrade row made a RAM-only boot: from the
     bootloader into the in-RAM system, writing nothing (the WS-AP3915i's TFTP
