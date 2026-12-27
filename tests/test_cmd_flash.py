@@ -13,6 +13,7 @@ test that reached it fails.
 """
 from __future__ import annotations
 
+import functools
 import importlib
 import io
 import os
@@ -50,50 +51,60 @@ from flash.context import State
 # it runs on; a lane of the same host was using such an interface.
 # ---------------------------------------------------------------------------
 
-#: The programs that change the machine they run on, matched on basename(argv[0]).
-#: What an `ssh` stand-in carries for the unit (`uci`, `apk`, an `mtd write`
-#: inside the remote command line) is the unit's, not this host's, and goes on.
+#: The programs that change the machine they run on, matched on the basename of
+#: any of the first three argv words. What an `ssh` stand-in carries for the
+#: unit (`uci`, `apk`, an `mtd write` inside the remote command line) is the
+#: unit's, not this host's, and goes on.
 _HOST_MUTATING_PROGRAMS = frozenset({
     "ip", "sudo", "ifconfig", "route", "nft", "iptables", "ip6tables", "ebtables",
     "sysctl", "mtd", "flashcp", "flash_erase", "sysupgrade", "fw_setenv", "dd",
-    "mount", "reboot",
+    "mount", "umount", "reboot",
+    # the host's own Wi-Fi, which `--suspend-wifi` switches off and on again
+    # (cmd_flash → platform_utils.suspend_wifi / restore_wifi) — on a
+    # workstation that can be the uplink itself
+    "nmcli", "networksetup",
 })
 _SHELLS = frozenset({"sh", "bash"})
 #: one of them as a whole word: `ip addr`, `/sbin/ip` — not `ship`, not `ip_addr`
 _HOST_PROGRAM_IN_A_SHELL_COMMAND = re.compile(
     r"\b(?:%s)\b" % "|".join(sorted(_HOST_MUTATING_PROGRAMS)))
+#: a shell line writing where the system is configured or booted from, with no
+#: listed program in it: `echo 1 > /proc/sys/net/ipv4/ip_forward`. The sinks
+#: under /dev are not a change — `2>/dev/null` is on every second shell line.
+_HOST_PATH_REDIRECT = re.compile(
+    r""">>?\s*["']?(?:/proc/sys/|/sys/|/etc/|/boot/"""
+    r"|/dev/(?!null\b|stdout\b|stderr\b|zero\b|full\b))")
 
 
 class HostCommandRefused(AssertionError):
     """A test reached a command that changes the host. Nothing was run."""
 
 
+def _words(args) -> list[str]:
+    argv = [args] if isinstance(args, (str, bytes)) else list(args)
+    return [part.decode(errors="replace") if isinstance(part, bytes) else str(part)
+            for part in argv]
+
+
 def _shell_command_reason(command: str) -> str | None:
     found = _HOST_PROGRAM_IN_A_SHELL_COMMAND.search(command)
-    if found is None:
-        return None
-    return f"its command line names `{found.group(0)}`: {command[:160]!r}"
+    if found is not None:
+        return f"its command line names `{found.group(0)}`: {command[:160]!r}"
+    found = _HOST_PATH_REDIRECT.search(command)
+    if found is not None:
+        return f"its command line redirects into the system ({found.group(0)}): {command[:160]!r}"
+    return None
 
 
-def host_command_reason(args, shell: bool = False) -> str | None:
-    """Why *args* must not run under these tests, or None when they may.
-
-    * basename(argv[0]) is a program that changes the host — `sudo` among
-      them, so nothing reaches `ip` through it either;
-    * `shell=True`, or an `sh -c`/`bash -c` invocation, whose command line
-      names one of them as a word.
-    """
-    argv = [args] if isinstance(args, (str, bytes)) else list(args)
-    if not argv:
-        return None
-    argv = [part.decode(errors="replace") if isinstance(part, bytes) else str(part)
-            for part in argv]
-    program = os.path.basename(argv[0])
-    if program in _HOST_MUTATING_PROGRAMS:
-        return f"`{program}` changes the host it runs on"
+def _argv_reason(argv: list[str], shell: bool) -> str | None:
+    for position, word in enumerate(argv[:3]):
+        program = os.path.basename(word)
+        if program in _HOST_MUTATING_PROGRAMS:
+            behind = "" if position == 0 else f" (behind `{argv[0]}`)"
+            return f"`{program}` changes the host it runs on{behind}"
     if shell:
         return _shell_command_reason(" ".join(argv))
-    if program in _SHELLS:
+    if os.path.basename(argv[0]) in _SHELLS:
         for position, flag in enumerate(argv[1:], start=1):
             if flag.startswith("-") and not flag.startswith("--") and "c" in flag:
                 after = position + 1
@@ -101,11 +112,34 @@ def host_command_reason(args, shell: bool = False) -> str | None:
     return None
 
 
+def host_command_reason(args, shell: bool = False, executable: str | None = None) -> str | None:
+    """Why *args* must not run under these tests, or None when they may.
+
+    * a program that changes the host is any of the first three argv words,
+      by basename: argv[0] itself, or behind a wrapper that takes no options
+      of its own (`env sudo …`, `nohup ip …`, `timeout 5 ip …`, `xargs sudo
+      …`; so also `exec`, `time`, `nice`, `setsid`, `stdbuf`). `sudo` is
+      listed, so nothing reaches `ip` through it either. A wrapper with
+      options puts the program fourth or later (`nice -n 10 sudo …`) — not
+      seen;
+    * `executable=` (Popen): the program actually run, in place of argv[0];
+    * `shell=True`, or an `sh -c`/`bash -c` invocation, whose command line
+      names one of them as a word or redirects into /proc/sys, /sys, /etc,
+      /boot or /dev.
+    """
+    argv = _words(args)
+    if not argv:
+        return None
+    if executable is not None:
+        in_place_of_argv0 = _argv_reason([str(executable), *argv[1:]], shell)
+        if in_place_of_argv0 is not None:
+            return in_place_of_argv0
+    return _argv_reason(argv, shell)
+
+
 def _shown(args) -> str:
     """*args* as the command line a reader recognises."""
-    argv = [args] if isinstance(args, (str, bytes)) else list(args)
-    return shlex.join(part.decode(errors="replace") if isinstance(part, bytes) else str(part)
-                      for part in argv)
+    return shlex.join(_words(args))
 
 
 class _SpawnGuard:
@@ -120,13 +154,22 @@ class _SpawnGuard:
     entry point held before (`start()` sits on top of an outer stub too).
     `stop()` puts that back. `refusals` is what CmdFlashTestCase fails a
     test on at cleanup, so a refusal the code under test swallowed (an
-    `except Exception`, a `finally`) still fails it.
+    `except Exception`, a `finally`) still fails it — once: one that got out
+    and failed the test where it was raised is not reported again.
 
-    scripts/ spawns through `subprocess.run` and `Popen` only (`call`,
-    `check_call`, `check_output` and `os.popen` run through them, and each
-    is replaced in its own name as well); none of it uses os.spawn* or
-    os.exec*. os.system is here as the one a shell line reaches without
-    importing subprocess.
+    What it covers is the code `cmd_flash` reaches, which spawns through
+    `subprocess.run` and `Popen` only (`call`, `check_call`, `check_output`
+    and `os.popen` run through them, and each is replaced in its own name as
+    well) and uses none of os.spawn*/os.exec*. Two standalone scripts do
+    (`os.execvp` in scripts/er6p_redeploy.py and scripts/fieldlab/
+    forward_cmd.py) and are not reachable from a flash. os.system is here as
+    the one a shell line reaches without importing subprocess.
+
+    Its limits, plainly: a process started without these entry points —
+    os.fork + exec, pty, ctypes — is invisible to it, as is a listed program
+    fourth or later behind a wrapper with options of its own, a shell line
+    that changes the host with neither a listed word nor a redirect into the
+    system (say `tee`), and anything another interpreter is told to run.
     """
 
     ENTRY_POINTS = (
@@ -137,6 +180,7 @@ class _SpawnGuard:
     def __init__(self) -> None:
         self.asked: list[tuple[str, object]] = []        # (entry point, args), in order
         self.refusals: list[tuple[str, str]] = []        # (command line, reason)
+        self.raised: list[HostCommandRefused] = []       # the exception of each, same order
         self._patches: list = []
 
     def start(self) -> None:
@@ -156,17 +200,19 @@ class _SpawnGuard:
         """Refused: nothing starts. Raises — and the command is written down
         first, so the test's cleanup can fail it on the record."""
         self.refusals.append((_shown(args), reason))
-        raise HostCommandRefused(
+        refused = HostCommandRefused(
             f"refused to run a command that changes the host: {_shown(args)} — {reason}. "
             "The flash tests never touch the machine that runs them: mock the call "
             "site that reaches it (CmdFlashTestCase.setUp).")
+        self.raised.append(refused)
+        raise refused
 
     # -- what stands in for an entry point --------------------------------
-    def _asked(self, entry: str, args, shell: bool) -> None:
+    def _asked(self, entry: str, args, shell: bool, executable: str | None = None) -> None:
         """A request reached *entry*: written down, and refused if it would
         change the host. Returns only when the command may go on."""
         self.asked.append((entry, args))
-        reason = host_command_reason(args, shell)
+        reason = host_command_reason(args, shell, executable)
         if reason is not None:
             self.refuse(args, reason)
 
@@ -181,7 +227,8 @@ class _SpawnGuard:
             return system
 
         def run(args, *more, **kwargs):
-            self._asked(f"subprocess.{name}", args, kwargs.get("shell", False))
+            self._asked(f"subprocess.{name}", args, kwargs.get("shell", False),
+                        kwargs.get("executable"))
             return real(args, *more, **kwargs)
         return run
 
@@ -189,7 +236,8 @@ class _SpawnGuard:
         guard = self
         if not isinstance(real_popen, type):
             def popen(args, *more, **kwargs):
-                guard._asked("subprocess.Popen", args, kwargs.get("shell", False))
+                guard._asked("subprocess.Popen", args, kwargs.get("shell", False),
+                             kwargs.get("executable"))
                 return real_popen(args, *more, **kwargs)
             return popen
         # A subclass of the real class, so an isinstance() check in the code
@@ -199,7 +247,8 @@ class _SpawnGuard:
                 # A refusal raises before the real __init__ runs: "no child"
                 # is said first, so Popen's own __del__ has nothing to look for.
                 self._child_created = False
-                guard._asked("subprocess.Popen", args, kwargs.get("shell", False))
+                guard._asked("subprocess.Popen", args, kwargs.get("shell", False),
+                             kwargs.get("executable"))
                 super().__init__(args, *more, **kwargs)
         return GuardedPopen
 
@@ -391,17 +440,52 @@ class CmdFlashTestCase(TestCase):
         self.mocks["_build_profile_from_model"].return_value = _make_profile()
         self.mocks["_fetch_image"].return_value = self.image_path
 
+    def run(self, result=None):
+        """The test method with one question added on its way out: did a
+        refusal get this far? Then unittest has it, and the cleanup's verdict
+        does not report it a second time. (Asked here because where unittest
+        keeps a part's exception before reporting it differs by version:
+        3.13 hands it to the result at once, 3.10–3.12 after the cleanups.)
+        Everything else is TestCase's own. pytest puts the test method on the
+        instance too, around its run; what was there is put back."""
+        name = self._testMethodName
+        had_own = name in self.__dict__
+        own = self.__dict__.get(name)
+        method = getattr(self, name)
+
+        @functools.wraps(method)          # keeps unittest's skip / expected-failure marks
+        def recording(*args, **kwargs):
+            try:
+                return method(*args, **kwargs)
+            except HostCommandRefused as refused:
+                self._refusal_that_got_out = refused
+                raise
+
+        self._refusal_that_got_out = None
+        setattr(self, name, recording)
+        try:
+            return super().run(result)
+        finally:
+            if had_own:
+                setattr(self, name, own)
+            else:
+                delattr(self, name)
+
     def _spawn_guard_verdict(self):
-        """The guard's account of the test that just ran. Its refusal already
-        failed the test where it was raised; this is for a refusal the code
-        under test swallowed (an `except Exception`, a `finally`) — the test
-        fails here, by name, with the command it asked for."""
+        """The guard's account of the test that just ran. A refusal that got
+        out of the code under test already failed the test where it was
+        raised; this is for one the code swallowed (an `except Exception`, a
+        `finally`) — the test fails here, by name, with each command."""
         guard, self.spawn_guard = self.spawn_guard, None
         guard.stop()
-        if guard.refusals:
+        got_out = self._refusal_that_got_out
+        swallowed = [
+            refusal for refusal, raised in zip(guard.refusals, guard.raised, strict=True)
+            if raised is not got_out]
+        if swallowed:
             self.fail("a command that changes the host was asked of this test and refused — "
                       "mock the call site that reaches it: "
-                      + "; ".join(f"{command} ({reason})" for command, reason in guard.refusals))
+                      + "; ".join(f"{command} ({reason})" for command, reason in swallowed))
 
     def run_cmd_flash(self, args=None):
         from conwrt.flash_dispatcher import cmd_flash
@@ -942,6 +1026,24 @@ class TestCmdFlashModeResolution(CmdFlashTestCase):
         self.mocks["_setup_interface_ips"].assert_called_once()
         ml_kwargs = self.mocks["monitor_lifecycle"].call_args.kwargs
         self.assertTrue(ml_kwargs["pcap_enabled"])
+        # The cleanup is a stand-in now (it deleted a route on the host): this
+        # says cmd_flash still reaches it, with the interface and the recovery IP.
+        self.mocks["remove_host_route"].assert_called_once_with("en0", ctx.profile.recovery_ip)
+
+    def test_the_stale_alias_cleanup_is_reached_before_the_boot_state_probe(self):
+        """A stand-in too (it read the host's addresses): cmd_flash still asks
+        for it — once, for the interface and the profile — and before it
+        probes the boot state."""
+        order = []
+        self.mocks["_remove_stale_client_aliases"].side_effect = (
+            lambda *_a: order.append("aliases"))
+        self.mocks["_detect_boot_state"].side_effect = (
+            lambda *_a, **_k: (order.append("boot_state"), "openwrt")[1])
+        rc = self.run_cmd_flash()
+        self.assertEqual(rc, 0)
+        self.mocks["_remove_stale_client_aliases"].assert_called_once_with(
+            "en0", self.mocks["_build_profile_from_model"].return_value)
+        self.assertEqual(order, ["aliases", "boot_state"])
 
     def test_recovery_interface_setup_runs_before_detection(self):
         # A device already in U-Boot must be detected on the first probe, which
@@ -1317,9 +1419,49 @@ class TestWhatCountsAsAHostCommand(TestCase):
     def test_the_program_is_matched_on_its_basename(self):
         for argv in (["/usr/sbin/ip", "addr", "show", "en0"],
                      ["/sbin/ifconfig", "en0"],
-                     ["bash", "-lc", "sudo -n reboot"]):
+                     ["bash", "-lc", "sudo -n reboot"],
+                     ["nmcli", "radio", "wifi", "off"],
+                     ["networksetup", "-setairportpower", "en0", "off"],
+                     ["umount", "/mnt/boot"]):
             with self.subTest(argv=argv):
                 self.assertIsNotNone(host_command_reason(argv), argv)
+
+    def test_a_listed_program_behind_a_wrapper_is_refused(self):
+        """Any of the first three argv words, not argv[0] alone: what env,
+        nohup, timeout, xargs — and exec, time, nice, setsid, stdbuf — put there."""
+        for argv in (["env", "sudo", "-n", "ip", "route", "del", "x", "dev", "en0"],
+                     ["nohup", "ip", "link", "set", "en0", "up"],
+                     ["timeout", "5", "ip", "addr", "add", "1.2.3.4/24", "dev", "en0"],
+                     ["xargs", "sudo", "reboot"],
+                     ["/usr/bin/env", "nmcli", "radio", "wifi", "off"]):
+            with self.subTest(argv=argv):
+                self.assertIsNotNone(host_command_reason(argv), argv)
+        # The limit, pinned: a wrapper with options of its own puts the
+        # program fourth, and that is not looked at.
+        self.assertIsNone(host_command_reason(["nice", "-n", "10", "sudo", "reboot"]))
+
+    def test_popen_executable_is_what_is_classified(self):
+        """Popen(executable=…) runs that program in place of argv[0]; both are asked."""
+        self.assertIsNotNone(host_command_reason(["true"], executable="/usr/bin/sudo"))
+        self.assertIsNotNone(
+            host_command_reason(["/usr/bin/sudo", "-n", "true"], executable="/bin/true"))
+        self.assertIsNone(host_command_reason(["ls"], executable="/bin/ls"))
+
+    def test_a_shell_line_that_redirects_into_the_system_is_refused(self):
+        """With no listed program in it: the redirect is the change."""
+        for command in ("echo 1 > /proc/sys/net/ipv4/ip_forward",
+                        "echo x >> /etc/fstab",
+                        "echo b > /boot/vmlinuz",
+                        "cat img > /dev/sda",
+                        "echo 1 > '/sys/class/net/en0/flags'"):
+            with self.subTest(command=command):
+                self.assertIsNotNone(host_command_reason(["sh", "-c", command]), command)
+        self.assertIsNotNone(
+            host_command_reason("echo 1 > /proc/sys/net/ipv4/ip_forward", shell=True))
+        # the sinks under /dev are not a change
+        for command in ("echo x 2>/dev/null", "echo y >>/dev/null", "printf z >/dev/stderr"):
+            with self.subTest(command=command):
+                self.assertIsNone(host_command_reason(["sh", "-c", command]), command)
 
     def test_shell_true_is_asked_the_same_question(self):
         self.assertIsNotNone(
@@ -1398,6 +1540,27 @@ class TestTheSpawnGuardFailsTheTestThatReachesTheHost(TestCase):
         self.assertFalse(result.wasSuccessful(), said)
         self.assertIn("HostCommandRefused", said)
         self.assertIn("sudo -n ip route del x dev en0", said)
+        # Once: the refusal got out and failed the test where it was raised,
+        # and the cleanup's verdict does not report it a second time.
+        self.assertEqual((len(result.failures), len(result.errors)), (1, 0), said)
+
+    def test_wrappers_executable_and_a_system_redirect_refuse_too(self):
+        class AsksThreeMoreWays(CmdFlashTestCase):
+            def test_it(self):
+                with self.assertRaises(HostCommandRefused):
+                    subprocess.run(["env", "sudo", "-n", "ip", "route", "del", "x", "dev", "en0"])
+                with self.assertRaises(HostCommandRefused):
+                    subprocess.Popen(["true"], executable="/usr/bin/sudo")
+                with self.assertRaises(HostCommandRefused):
+                    subprocess.run(["sh", "-c", "echo 1 > /proc/sys/net/ipv4/ip_forward"])
+
+        result, said = self._run(AsksThreeMoreWays)
+        self.assertEqual(self.reached, [], "a command went past the guard")
+        self.assertEqual(len(result.failures), 1, said)
+        for command in ("env sudo -n ip route del x dev en0",
+                        "sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'"):
+            self.assertIn(command, said)
+        self.assertIn("`sudo` changes the host it runs on", said)     # the executable= one
 
     def test_popen_shell_true_and_os_system_refuse_too(self):
         class AsksThreeWays(CmdFlashTestCase):
@@ -1468,6 +1631,76 @@ class TestTheSpawnGuardFailsTheTestThatReachesTheHost(TestCase):
             with self.subTest(entry=entry):
                 self.assertIsNot(seen[entry], before[entry], "not replaced during the test")
         self.assertEqual(self._entry_points(), before, "not put back after the test")
+
+    def test_a_skipped_test_is_still_skipped(self):
+        """run() wraps the test method to see a refusal out; unittest's skip
+        mark travels with the wrapper, so a skipped test does not run."""
+        class Skipped(CmdFlashTestCase):
+            @unittest.skip("not for this run")
+            def test_it(self):
+                raise AssertionError("a skipped test ran")
+
+        result, said = self._run(Skipped)
+        self.assertEqual(len(result.skipped), 1, said)
+        self.assertTrue(result.wasSuccessful(), said)
+        self.assertNotIn("a skipped test ran", said)
+
+    def test_what_was_on_the_instance_is_put_back(self):
+        """pytest puts the test method on the instance around its run and
+        takes it off after (`TestCaseFunction.runtest`); run() must put back
+        exactly that, not take it off itself — 85 tests failed that way."""
+        class Plain(CmdFlashTestCase):
+            def test_it(self):
+                pass
+
+        case = Plain("test_it")
+        what_pytest_puts = lambda *args, **kwargs: None    # noqa: E731
+        case.test_it = what_pytest_puts
+        stream = io.StringIO()
+        result = unittest.TextTestRunner(stream=stream, verbosity=0).run(case)
+        self.assertTrue(result.wasSuccessful(), stream.getvalue())
+        self.assertIs(case.__dict__.get("test_it"), what_pytest_puts)
+        del case.test_it                                     # as pytest does afterwards
+
+    def _run_without_a_wifi_stand_in(self, gone, token, platform):
+        """A flash test with --suspend-wifi and ONLY the named Wi-Fi stand-in
+        gone: the real platform_utils function is back in its place."""
+        import conwrt.flash_dispatcher as fd
+        import platform_utils
+
+        class OnlyTheWifiStandInGone(CmdFlashTestCase):
+            def setUp(self):
+                super().setUp()
+                for name in gone:
+                    setattr(fd, name, getattr(platform_utils, name))
+                self.mocks["suspend_wifi"].return_value = token
+
+            def test_it(self):
+                with (patch("platform_utils.detect_platform", return_value=platform),
+                      patch("platform_utils._which", return_value=True),
+                      patch("platform_utils._macos_wifi_device", return_value="en0")):
+                    self.run_cmd_flash(_make_args(suspend_wifi=True))
+
+        return self._run(OnlyTheWifiStandInGone)
+
+    def test_the_host_wifi_is_never_switched_off_or_on_by_a_test(self):
+        """cmd_flash's own --suspend-wifi path: platform_utils.suspend_wifi /
+        restore_wifi run `nmcli radio wifi off/on`, or on macOS
+        `networksetup -setairportpower … off/on` — on a workstation the
+        uplink itself. Both are stand-ins in setUp; with only one of them
+        gone, the guard refuses before the program is reached."""
+        for gone, token, platform, refused in (
+                (("suspend_wifi",), "nmcli", "linux", "nmcli radio wifi off"),
+                (("restore_wifi",), "nmcli", "linux", "nmcli radio wifi on"),
+                (("suspend_wifi",), "en0", "darwin", "networksetup -setairportpower en0 off"),
+                (("restore_wifi",), "en0", "darwin", "networksetup -setairportpower en0 on")):
+            with self.subTest(gone=gone, platform=platform):
+                self.reached.clear()
+                result, said = self._run_without_a_wifi_stand_in(gone, token, platform)
+                self.assertEqual(self.reached, [], "a program went past the guard")
+                self.assertFalse(result.wasSuccessful(), said)
+                self.assertIn("HostCommandRefused", said)
+                self.assertIn(refused, said)
 
 
 def test_every_test_class_in_this_module_runs_under_the_guard():
