@@ -188,3 +188,312 @@ conwrt to it — this document — and the owner's rulings in §8.
 - **No trusted boot, no TPM, no hardware signer.** The service's key source
   is a file; a signer-backed source is the service's own extension point and
   is not designed here.
+
+## 4. Threat model
+
+Six attackers the brief of this work named, and one this design adds. "Today"
+is v1/v2. "Under this design" means after the unit in question was adopted on
+v3; a unit still on v1 or v2 answers as it does today.
+
+| Attacker holds | Today | Under this design |
+|---|---|---|
+| **(a) the old salt** | Every unit's root password and management Wi-Fi key — the MACs are public (§2) — and the same values from the host twins. If `provision.v1`'s salt is the same value, every envelope too. | **Nothing new.** v3 keys derive from the mnemonic, not from the salt. A unit still on v1/v2 stays open exactly as today, so this row's relief arrives unit by unit, with re-adoption (§10). |
+| **(b) a unit** | Its own keys: the Wi-Fi key and any WireGuard key in uci files in clear, the root hash, the host key under `/etc`. And on a unit flashed from an image built with the preset, **the salt itself** — the image's first-boot script carries it — so the whole fleet. | Its own keys, and no more (non-goal 1). Nothing fleet-wide is on the unit: no salt (§5.2), no secret in the image (§5.1). |
+| **(c) an image file** | With the preset: the salt, so the fleet. Otherwise: the root password baked for that image (a random one per request, or a literal), the shared account or PSK parameters of other use cases, and the operator's public key. | The operator's public key and no secret (§5.1; decisions 2–4). If the bake keeps a per-device random password, that one password: one unit's door, never the fleet's. |
+| **(d) a copy of an image builder's request log** | Before the #1453/#1454 gate: the salt, so the fleet. After it: a per-device random root password (one unit's door); a literal password, if one was given (every unit built from that configuration); the shared parameters. | No secret (decisions 2–4). |
+| **(e) the key-service client key** | Nothing: no unit asks the service yet. | **Every key of every identifier**, for any purpose, on demand, for as long as the line exists. This is the one place the design concentrates power. What bounds it: the line can carry a source restriction (`from=`), there is one line per operator's host, deleting a line is its revocation, and the service writes an audit line before it answers (§7). |
+| **(f) the fleet mnemonic** (never held by an agent) | — | Every key of every device, permanently: a new mnemonic is a new fleet. The same class as the salt today — in one file and the owner's offline backup, instead of on every unit, in every image and in every request log. |
+| **(g) a seat on the segment between the operator's host and the unit, during adoption** *(added here)* | The applier's transport does not check the unit's host key (`ssh_utils.ssh_cmd`: `StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null`), and the preset's script travels with the salt in it: an impostor at the unit's address is handed the fleet. | The keys of that one unit. With the host key derived and installed (§5.7) every later session can be pinned against a key the operator's host knew before it dialled; the first session stays trust-on-first-use unless the species has a serial console or TOFB (ADR-0013). |
+
+Two things the table says plainly. First, the design does nothing for (a)
+until a unit is re-adopted: that is why §10 is an order of re-adoption, and
+why the bench goes first. Second, (e) is real: a client key is worth the
+whole fleet's v3 keys. It is strictly better than today's equivalent — the
+salt, which is worth the whole fleet and also sits on every unit — only if
+the key stays on the operator's host, one line per host, and the trail can
+say who asked (§7, the attribution decision).
+
+## 5. The design
+
+Everything in this section is proposed. Where it rests on something built,
+the text says so.
+
+### 5.1 What an image carries
+
+**No secret.** An image request carries what is not secret and what a first
+boot needs: the operator's SSH **public** key (`_ssh_key_firstboot`,
+`scripts/profile/builder.py` — it proves the key landed before it turns
+password login off), the rogue-DHCP triple (`StepKind.DHCP_DISABLE`), the
+hostname pattern, the LAN-address mode, packages, and the non-secret parts
+of use cases. Under this design a request can go to any builder, the public
+one included, because there is nothing in it to leak.
+
+**What stops travelling.** The fleet salt: v3 has none. The root password:
+it is set at adoption (decision 2), not baked.
+
+**What travels today and needs a ruling.** Three things still go to whatever
+builder `CONWRT_ASU_BASE` names, and the #1453 gate does not refuse them
+because each is classed as one image's business:
+
+- a **per-device random root password** — the default
+  (`[password] mode = "random"`, `config.example.toml`; drawn per request by
+  `resolve_request_auth`, `scripts/conwrt/firmware.py`; baked by
+  `_password_firstboot`, `scripts/profile/builder.py`);
+- a **literal password** (`[password] mode = "<literal>"`, `flash
+  --password`): the same on every unit built from that configuration;
+- the **shared account and PSK parameters of other use cases** — the #1453
+  review record names ddns, iot, mesh11sd, the VPN providers,
+  wireguard-client and cashu-vpn-client. Exactly one parameter in the tree is
+  declared fleet-wide today: `fleet_identity.salt`.
+
+Decisions 2, 3 and 4 rule on these. The recommended defaults leave an image
+with no secret at all.
+
+**Two ways to deliver a unit's keys.**
+
+- **Mode A — a generic image, then adoption** (recommended). One image
+  serves every unit of a species; the unit's keys arrive at adoption over the
+  key-authenticated path (§5.5). It works with a public builder. Its cost is
+  the interval between first boot and adoption, in which the unit has no root
+  password and no management key yet (§5.6).
+- **Mode B — a per-unit image, from a builder the operator declared their
+  own.** The operator's host knows the unit's identifier from the registry,
+  derives that unit's keys, and bakes them into that one image. No interval.
+  Its costs: a self-hosted builder, one image per unit, and an image file
+  that *is* that unit's credentials.
+
+### 5.2 The identifier
+
+**Which address.** The service's identifier is `mac:` followed by twelve
+lower-case hex digits, with an optional collision suffix (`#n`, §6): the
+unit's **permanent base address** — the vendor-assigned address that a reboot
+or a reflash does not change. It is not simply "`eth0`". On a DSA board (most
+current OpenWrt hardware) `eth0` is the CPU-facing conduit and carries a
+locally administered address that changes; the factory address is on the
+bridge (`scripts/profile/builder.py`, the `LAN_IP_MAC_HASH` step's comment;
+`scripts/conwrt/device_credentials.py`, `mac_probe`'s docstring). v1 reads
+`eth0` (`scripts/use_cases/fleet_identity.py`, `_mac=$(cat
+/sys/class/net/eth0/address)`), so on such a board the on-unit derivation and
+a host twin that key off another address need not agree; this document
+records that as a reason to fix the identifier, not as a reproduced finding.
+
+**One decision place, already written.** conwrt already answers "which
+address identifies this unit" in one function: `mac_probe()` in
+`scripts/conwrt/device_credentials.py`. It chooses by stability, not by name
+order — the port the device tree labels `lan`, then a bridge or VLAN that is
+up, then `eth0`, then any ethernet device — and a locally administered
+address never outranks a vendor one; when the unit has nothing else, the
+probe still returns it, marked `random`, with a warning that it must not key
+a credential record. v3 takes the identifier from exactly this probe.
+
+**Read from the unit, never from the profile.** The identifier is read over
+the unit's key-authenticated path during adoption and compared with what the
+registry says (§5.5). A profile carries `self` (§5.3), not twelve hex digits
+for the unit it configures. A unit whose probe answers `random` has no stable
+identifier and is refused: there is nothing to derive from that would still
+name it after a reboot.
+
+**A model with no stable address.** A virtual machine has whatever address
+its definition gives it. The identifier is then the address the definition
+pins — stable by configuration, not by hardware — and the definition is part
+of what the registry records. The service's grammar accepts `mac:` only;
+serial and UUID identifiers are reserved for a later version of the scheme
+(SCHEME.md §2). Decision 11 rules on a unit that has neither.
+
+**The bump.** `mac:<mac12>#n` is a different identifier, and derives
+different keys (§6). The unit cannot know its own bump; the registry records
+it (`idx_bump`) and the operator's host applies it when it resolves `self`.
+Without a registry record the bump is zero.
+
+### 5.3 The reference in a profile
+
+Today a secret-valued field can be a reference, `secret://kms/<id>/<purpose>`,
+with a literal identifier that is **used as given and not compared with the
+unit being configured** — "a profile written for one unit configures
+whichever unit it is pointed at" (README, "Per-device keys from the key
+service"). Under this design the reference is a template:
+
+- `secret://kms/self/<purpose>` names **the unit being configured**. The
+  applier replaces `self` with the identifier it read from the unit (§5.2),
+  with its bump, before any request is built; the service only ever sees a
+  literal identifier. One profile then serves every unit of a role, and each
+  unit receives its own keys.
+- `secret://kms/<id>/<purpose>` with another unit's identifier names **a
+  peer**. Unit A's WireGuard interface needs unit B's *public* key; A's
+  profile names B's `wg`, and the client asks the service with
+  `public_only: true`. The service then omits every `value` from the response
+  (SCHEME.md §6), so the only thing that can be written into A's
+  configuration is B's public half: A cannot obtain B's private key this way,
+  not even by mistake. The same holds for a host key, a Nostr key or an age
+  recipient.
+
+```toml
+[use_cases]
+enabled = ["fleet_identity", "wireguard-client"]
+
+[use_cases.fleet_identity]      # v3: no salt parameter
+hostname_prefix = "ap"
+wifi_network = "mgmt"           # the management key is wifi:mgmt, derived per unit
+
+[use_cases.wireguard-client]
+private_key = "secret://kms/self/wg"                    # this unit's interface key
+peer_public_key = "secret://kms/mac:020000000001/wg"    # the peer's public half
+endpoint_host = "vpn.example.org"
+```
+
+(The peer's identifier above is the service's published test one; it is on
+no unit.)
+
+A **private** value of another unit — a WireGuard preshared key, which both
+ends must hold (§5.7) — is the one case where one host legitimately places
+another unit's secret. That is what the override of §5.4 is for.
+
+### 5.4 The binding rule
+
+**Recommended default (decision 1): the client refuses a private reference
+that names another unit.** When a run is about to ask the service for a value
+of an identifier that is not the unit it read in §5.2, it stops before
+anything is sent and names the two identifiers. Public-only asks for a peer
+are always allowed (§5.3). A private ask for another unit needs an explicit
+override on the command — given by the operator's host for a peer's
+preshared key, for a provisioning server sealing to a unit (§5.7) — and the
+run says so in its log: the identifier and the purpose, never a value.
+
+What the rule protects against is an accident, not the operator: a profile
+written for A, pointed at B, would otherwise put A's keys on B — two units
+with one WireGuard key, one host key, one root password — silently, and
+would do so today. The operator's host that holds the client key can ask the
+service for anything regardless; the rule makes the deliberate case say its
+name, in the run's log and in the service's audit line.
+
+### 5.5 The adoption flow, step by step
+
+On top of what #1457 built. "Built" marks a step that exists; the rest is
+proposed.
+
+0. **Before anything is dialled.** The unit has a registry record with its
+   identity block — identifier, derivation `bip85-v1`, bump (§7) — and a
+   `fleet check` over the complete registry, every Wi-Fi network named,
+   exited 0. The key service's endpoint is configured on the operator's host
+   (`CONWRT_KMS_SSH_TARGET`, `CONWRT_KMS_IDENTITY`, or `[kms]` in
+   `config.toml`).
+1. **Identity gate.** Reach the unit and prove the specimen: read its
+   hardware addresses over the path (`hardware_addresses_cmd`,
+   `scripts/conwrt/device_credentials.py`) and refuse the whole run unless
+   the registry's identifier is among them — the gate `ensure_root_password`
+   already applies (`expect_mac`, `CONWRT_EXPECT_MAC`; `conwrt adopt --mac`).
+   Then read the identifier itself with `mac_probe()` and require that it is
+   the registry's. Built, as the specimen gate; the identifier read is the
+   new part.
+2. **Key proof.** Prove that a key of this host is on the unit as a bare
+   line of `authorized_keys` — from the file, never from a login that worked,
+   because on a blank unit every login works (`_key_proof`,
+   `scripts/conwrt/device_credentials.py`). Built. It precedes any password
+   change, exactly as today.
+3. **Validate the endpoint.** `ReferenceResolver.check()` reads the endpoint
+   from configuration and dials nothing (built, `scripts/conwrt/kms.py`). A
+   dry run stops here and prints the plan with its references in place.
+4. **Resolve every reference — before anything is sent.** Once per distinct
+   reference (built: `_resolve_references`, `scripts/profile/apply.py`);
+   `self` becomes the identifier of step 1; a peer's reference is asked
+   `public_only`; a private foreign ask needs the override of §5.4 and is
+   refused without it. A run that cannot resolve one reference sends
+   nothing: the unit is left as it was. Built, except for `self`, the
+   public-only ask and the override.
+5. **Apply.** The plan's steps, with each value on the unit-bound script's
+   stdin, never in a command line (built: `_run_ssh`). The root password goes
+   through the one setter — `ensure_root_password(provided=<root_pw>,
+   replace=True)` — which records first, sets `passwd root` from stdin and
+   re-probes; the replacement is allowed only behind the proof of step 2.
+   Built as the setter; taking its value from a reference is the new part.
+6. **Read back, without printing a value.** A uci value is compared and only
+   the verdict is logged. Where a key has a public half, the unit proves it
+   holds the right private one: `wg show <interface> public-key` and the
+   `dropbearkey -y` public line are compared with the `public` the service
+   returned, and only the match is logged. The shadow field is read as a
+   length, never printed. New.
+7. **Record.** The registry (§7): derivation, identifier, bump, the public
+   halves, the time. The local recovery record
+   (`data/device-credentials.jsonl`) stores the identifier and the
+   derivation — not the value, which the service can produce again
+   (decision 17). The service's audit line is the record of what was asked.
+
+The run is convergent by construction where the steps are: a second run
+finds the password set (`ensure_root_password` leaves an existing password
+alone unless `replace` is asked) and the uci values equal.
+
+### 5.6 First boot without an on-unit password
+
+In mode A a freshly flashed unit comes up with no root password. What it
+has is what the image baked: the operator's public key, verified by the
+first-boot script before it turns password login off; the IPv6 link-local
+address, which answers from boot whatever the IPv4 configuration is; and
+the rogue-DHCP triple, so it is not a rogue server while it waits. The
+management SSID comes up encrypted when adoption applies its `wifi:<net>`
+key — or at first boot, in a per-unit image (mode B).
+
+Adoption runs in the order today's adopt ladder runs (`scripts/conwrt/adopt.py`:
+alive, shell, rogue, management IP, key, v4, password), and the root
+password is **the last rung**, for the reason that ladder gives: every
+earlier rung needs the door it closes. It is set behind the key proof, so a
+wrong password cannot lock the operator out — the public key stays valid
+throughout, and so does the management SSID once it is up, because nothing
+in the password step touches either.
+
+The interval is the cost of mode A, and it is bounded by the rule ADR-0018
+already states: an unprovisioned router is never a fresh OpenWrt with a
+blank root password and DHCP on (D3). The chain that flashes a unit ends
+with the password audit, as it does today (README, "Root password after a
+flash"); a unit is not left in the interval on purpose. Two details keep
+the interval short and safe: the image bakes the rogue-DHCP triple when the
+configuration asks for it (`disable_dhcp`, `build_plan`), and a v3 image
+does not ship a web configuration interface unless asked for one — on a
+unit with a blank root password such an interface is a remote root login
+(`scripts/conwrt/device_credentials.py`, module docstring). In mode B there
+is no interval.
+
+### 5.7 The key types
+
+What each purpose is for, what it replaces, and who else needs the public
+half. The purposes and their encodings are the service's (SCHEME.md §3);
+conwrt's grammar lists the same ones (`KMS_PURPOSE_PATTERN`,
+`scripts/profile/plan.py`).
+
+| Purpose | What it is for | Today | Under this design | Who else needs the public half |
+|---|---|---|---|---|
+| `root_pw` | The root password: the login of last resort on the unit | v1 on the unit from the salt; or a random or literal password baked into the image | Derived per unit; set at adoption through the one setter (§5.5) | Nobody |
+| `wifi:<net>` | A WPA pre-shared key — the management SSID, or an SSID the unit serves or joins | v1 for the management SSID; an operator's value or a reference for the others (README) | `wifi:mgmt` per unit for the management SSID; a shared SSID is decision 5 | The stations that join it: they are told this unit's key, as today |
+| `ssh_hostkey` | The unit's SSH host key (Ed25519, an OpenSSH private key file) | Generated on the unit, as OpenWrt's first boot does and `scripts/tofb-device.sh` does for enrollment; never pinned by the Python applier (`ssh_utils.ssh_cmd`); pinned on the Rust apply path (`--trust-host-key`, `docs/PROFILE-V1.md`) | Derived per unit and installed at adoption; from then on the operator's host dials with a key it knew beforehand — the (g) row of §4. The value is a file of several lines, which the applier today refuses for inline use (`value_of`, `scripts/conwrt/kms.py`: "it needs a consumer that writes a file") | The operator's `known_hosts` and the registry; no peer |
+| `wg` | The unit's WireGuard interface key (X25519) | `wg genkey` on the unit at apply (`private_key` defaults to `generate`, `scripts/use_cases/wireguard_client.py`) or a provider's key; the public half is read back and registered with the server afterwards (`_register_wireguard_post_flash`, `scripts/conwrt/postflash.py`) | Derived; the public half is known before the unit exists, so a peer or a server is configured first and nothing is read back | Every peer, in its own configuration (§5.3) |
+| `wg_psk` | A WireGuard preshared key: 32 bytes, symmetric | Generated or operator-supplied | Derived under one unit's identifier. The other end must hold the same value, so one of the two hosts asks for the other's `wg_psk` under the override (§5.4): a preshared key is shared material by definition | The other end — its private value |
+| `provision_key` | The per-device key `provision.v1` seals an envelope with (`/etc/conwrt/device.key`) | HKDF from a fleet salt, host-side, injected (`docs/PROVISION-V1.md`, "Keys") | From the service instead — a new domain by construction ("rotation is a new `provision.v1` domain"); whether that is in the first cut is decision 16 | The provisioning server, to seal to the unit |
+| `nostr` | A Nostr identity (`nsec`, as NIP-19 bech32) for the role presets that place one | Operator-supplied (`npub` and `nsec` in `ap-nostr-id`, `nsec` in `vpn-node` — both presets untested) or generated at random (`scripts/generate_nostr_keypair.py`) | Derived, if a router carries a Nostr key at all: ADR-0018 D6 says "No Nostr keys on routers" and leaves whether those presets stay on the role list open. The scheme — NIP-06, or the BIP-85 application `128002'` — is decision 8 | Peers that address the unit: the `npub` |
+| `age` | An age identity (X25519): the unit as a recipient of encrypted material | Not placed by conwrt; the purpose exists in the service and in conwrt's grammar | A recipient for material encrypted to the unit — its configuration, or a backup in transit | Whoever encrypts to it: the `age1…` recipient |
+
+### 5.8 What leaves the unit, and what is logged
+
+**Nothing private leaves the unit.** The unit never holds the mnemonic and
+computes nothing from it; it holds its own values, and gives up only their
+public halves (§5.5, step 6).
+
+**On the operator's host** a value lives in the resolver for the length of
+one run and is dropped when the run ends, however it ends
+(`ReferenceResolver.forget`, called in `apply_plan`'s `finally`). It goes to
+the unit on stdin, in no command line, and in no log line (built). The one
+line that could carry a value — the unit's stderr on a failed step — is
+scrubbed by exact match today (`_without_secrets`, `scripts/profile/apply.py`),
+which misses a tool that echoes part of a value: decision 13.
+
+**The audit is on the service.** One line per request, written before the
+response is released and required for it: the key that authenticated (where
+the host's sshd reports it), the client address, the seed's master
+fingerprint, the identifier, the purposes and whether the ask was
+public-only — never a value (SCHEME.md §7). A request that is refused is
+audited too. The trail is the operator's to read on the service's host; the
+client keeps nothing of it (`_reason_of`, `scripts/conwrt/kms.py`).
+
+**What the unit can tell a local reader** is unchanged: the Wi-Fi key in
+`/etc/config/wireless`, a WireGuard key in `/etc/config/network`, the host
+key under `/etc/dropbear` (non-goal 1). Per-device derivation narrows what a
+stolen unit is worth; it does not hide a unit's own keys from someone holding
+it.
