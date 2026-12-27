@@ -220,7 +220,7 @@ if [ "$pinned_pair" = "none" ]; then
         "$ALIAS" "$KNOWN_HOSTS" "$ADDRESS" >&2
     printf 'It will serve %s. The alias is what makes the pin survive a DHCP move,\n' \
         "$served_pair" >&2
-    printf 'so the same -o HostKeyAlias must ride every later ssh/scp to this seat\n' >&2
+    printf 'so the same -o HostKeyAlias must ride every later connection to this seat\n' >&2
     printf '(the role does that for you).\n' >&2
     printf 'This probe did not run that command and did not write the pin.\n' >&2
     exit 2
