@@ -17,10 +17,34 @@
 # process table, the daemon's own status). PLAY RECAP is never the evidence.
 
 - name: Refuse to touch a unit that is not an NR7101
-  ansible.builtin.raw: cat /tmp/sysinfo/board_name
+  # The reason reaches stderr, which ansible prints on a failure. Two facts, so
+  # the diagnosis does not have to be guessed: the PATH that was read, and what
+  # it said compared with what an NR7101 says. conwrt#1466's bench address
+  # answered for a TollGate unit; with this line that reads as "board_name=
+  # tollgate,..." rather than as a red task with no explanation.
+  ansible.builtin.raw: |
+    board_name="$(cat /tmp/sysinfo/board_name 2>/dev/null)"
+    if [ "$board_name" != "zyxel,nr7101" ]; then
+      echo "board-identity-mismatch: board_name=/tmp/sysinfo/board_name found=${board_name:-<empty or unreadable>} expected=zyxel,nr7101" >&2
+      exit 1
+    fi
+    echo "$board_name"
   register: failover_board
   changed_when: false
   failed_when: failover_board.stdout | trim != "zyxel,nr7101"
+
+- name: Refuse an alias that would key the pin on something other than a seat
+  # conwrt#1466: the alias becomes a known_hosts entry name. A serial, a MAC or
+  # an address there would (a) put a unit identifier in the repo and (b) re-key
+  # the pin on the very thing the seat alias exists to avoid. A seat name is a
+  # plain lowercase token, optionally hyphenated.
+  ansible.builtin.assert:
+    that:
+      - nr7101_failover_hostkey_alias is match('^[a-z][a-z0-9-]*$')
+    fail_msg: >-
+      nr7101_failover_hostkey_alias must be a seat name (lowercase letters,
+      digits and hyphens only) — never a serial, a MAC address or an IP.
+      Got: {{ nr7101_failover_hostkey_alias }}
 
 - name: Record the firmware for the evidence log
   ansible.builtin.raw: . /etc/openwrt_release; echo "$DISTRIB_DESCRIPTION"
@@ -114,7 +138,7 @@
     host="{{ ansible_host }}"
     port="{{ ansible_port | default(22) }}"
     user="{{ ansible_user | default('root') }}"
-    opts="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={{ nr7101_failover_known_hosts }}"
+    opts="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={{ nr7101_failover_known_hosts }} -o HostKeyAlias={{ nr7101_failover_hostkey_alias }}"
     changed=0
     for pair in "{{ role_path }}/files/nr7101-failover:/usr/bin/nr7101-failover" \
                 "{{ role_path }}/files/nr7101-failover.init:/etc/init.d/nr7101-failover" \
@@ -503,7 +527,7 @@
     host="{{ ansible_host }}"
     port="{{ ansible_port | default(22) }}"
     user="{{ ansible_user | default('root') }}"
-    opts="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={{ nr7101_failover_known_hosts }}"
+    opts="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={{ nr7101_failover_known_hosts }} -o HostKeyAlias={{ nr7101_failover_hostkey_alias }}"
     local="/tmp/nr7101-sta.key.{{ inventory_hostname }}"
     scp -O -q $opts -P "$port" "$local" "$user@$host:{{ nr7101_failover_sta_key_file }}"
     ssh $opts -p "$port" "$user@$host" "chmod 600 {{ nr7101_failover_sta_key_file }}"
