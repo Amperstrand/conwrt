@@ -74,6 +74,15 @@ BACKUP_ENVELOPE = "partition-backup"
 #: a row that says `writes: "nothing"` cannot sit on a method requiring one.
 WRITE_RESOURCES = frozenset({"bootenv-write", "usb-storage", "sd-card", "usb-data-link"})
 
+#: The method fact a RAM-only boot (class R) stands on. `ram_only: true` says
+#: the method writes nothing to the unit: its image runs from RAM and nothing
+#: is flashed (the WS-AP3915i's `tftp` boot, the Pi's `netboot-rescue`). The
+#: absence of a write resource says nothing — the NR7101's `zycast` and the
+#: Lyra's `wifi-sta-flash` declare none and flash a RAM-only image into
+#: Kernel+Kernel2 — so an R row is refused unless the record says true
+#: (`ram_only: false` where it says the method writes).
+RAM_ONLY = "ram_only"
+
 #: The destinations that are an installed system: a row that says
 #: `writes: "nothing"` cannot end in one (a RAM-only boot ends in `initramfs`).
 INSTALLED_STATES = ("fresh", "stock")
@@ -318,6 +327,19 @@ def table_problems(model: dict[str, Any]) -> list[str]:
                 if writes:
                     problems.append(
                         f"transitions.{rid}: says writes nothing, but method {via} requires {', '.join(writes)}"
+                    )
+                # and the record must say the method is RAM-only: no write
+                # resource is not a fact that nothing is written
+                said = methods[via].get(RAM_ONLY)
+                if said is not True:
+                    how = (
+                        "the record says the method writes"
+                        if said is False
+                        else "the record does not say the method is RAM-only"
+                    )
+                    problems.append(
+                        f"transitions.{rid}: says writes nothing, but {how} "
+                        f"(flash_methods.{via}.{RAM_ONLY} is {said!r}; class R needs it true)"
                     )
             if row.get("to") in INSTALLED_STATES:
                 problems.append(

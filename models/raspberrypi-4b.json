@@ -102,6 +102,7 @@
   "flash_methods": {
     "netboot-rescue": {
       "description": "Arm an on-demand TFTP rescue server on an OpenWrt router (dnsmasq + rescue kernel + busybox initramfs with telnetd). Any network-fallback Pi boots a RAM-only rescue shell over LAN. scripts/pi_netboot.py arm/disarm is the network-boot on/off switch.",
+      "ram_only": true,
       "requires": "OpenWrt router with root SSH on the same L2, rescue boot tree, Pi MAC",
       "flash_time_seconds": 60,
       "tested_hardware": {
@@ -157,6 +158,7 @@
     },
     "rpiboot-usb": {
       "description": "Physical recovery/provisioning over USB-C, but NOT available on a stock unit: the Pi 4B/400 have no nRPIBOOT jumper, so rpiboot mode must first be enabled by booting an SD card produced by rpi-eeprom/imager/make-pi4-rpiboot-gpio-sd. Enabling it permanently burns the selected GPIO into OTP (irreversible), after which a data-capable USB-C cable plus rpiboot exposes the Pi's disks as USB mass storage. Untested in conwrt.",
+      "ram_only": false,
       "requires": "physical access, an SD card to enable rpiboot, IRREVERSIBLE OTP change, USB-C data cable, host rpiboot package",
       "resources_required": [
         "power",

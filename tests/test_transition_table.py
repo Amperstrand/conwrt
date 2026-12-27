@@ -20,6 +20,13 @@ system and a RAM-only boot is R; `via` on an ungrounded door names a vendor
 or recovery method; a serial console marked conditional is named in the
 record and not counted as an escape hatch.
 
+Its second follow-up (the review of the projection lane): class R stands on
+a fact the record states — `ram_only: true` on the method — never on the
+absence of a write resource (the NR7101's `zycast` and the Lyra's
+`wifi-sta-flash` declare none and flash a RAM-only image into flash); and a
+serial console marked conditional carries the note that states its
+condition.
+
 This file starts no process and imports nothing from the flash package.
 """
 from __future__ import annotations
@@ -246,8 +253,8 @@ def test_a_ram_only_boot_is_r() -> None:
     assert tftp["preconditions"]["backups"] is False
     assert not tt.table_problems(ap) and tt.refusal_reasons(ap, tftp) == []
     # and the rule over the corpus: every R row is a RAM-only boot — it ends
-    # in the in-RAM system, writes nothing, has nothing to recover, and its
-    # method declares no write resource
+    # in the in-RAM system, writes nothing, has nothing to recover, its
+    # method declares no write resource, and the record says so
     r_rows = [(m["id"], r) for p in MODELS for m in [_load(p)] for r in tt.transitions(m) if r["class"] == "R"]
     assert sorted(mid for mid, _ in r_rows) == ["extreme-networks-ws-ap3915i", "raspberrypi-4b"]
     for mid, a_row in r_rows:
@@ -255,6 +262,7 @@ def test_a_ram_only_boot_is_r() -> None:
         assert a_row["to"] == "initramfs" and tt.writes_nothing(a_row), (mid, a_row["id"])
         assert a_row["recovery_ladder"] == [], (mid, a_row["id"])
         assert not tt.WRITE_RESOURCES & set(tt.flash_methods(model)[a_row["via"]]["resources_required"]), (mid, a_row["id"])
+        assert tt.flash_methods(model)[a_row["via"]][tt.RAM_ONLY] is True, (mid, a_row["id"])
     # the destination alone does not make a boot RAM-only: the NR7101's
     # zycast also ends in the in-RAM system, but it writes the kernel to
     # flash (Kernel and Kernel2) and is B on its own evidence
@@ -724,13 +732,16 @@ def test_via_on_an_ungrounded_door_names_a_vendor_or_recovery_method() -> None:
 
 def _ram_only_boot(f: dict, **over: object) -> dict:
     """The fixture with its sysupgrade row made a RAM-only boot: from the
-    bootloader into the in-RAM system, writing nothing (the WS-AP3915i's TFTP
-    boot, the Pi's netboot-rescue)."""
-    return _edited(
+    bootloader into the in-RAM system, writing nothing, and the method
+    marked as the record must mark it for R (the WS-AP3915i's TFTP boot, the
+    Pi's netboot-rescue)."""
+    model = _edited(
         f, "sysupgrade",
         **{"id": "bootloader-to-initramfs.sysupgrade", "from": ["bootloader"], "to": "initramfs",
            "class": "R", "recovery_ladder": [], "writes": "nothing", **over},
     )
+    model["flash_methods"]["sysupgrade"][tt.RAM_ONLY] = True
+    return model
 
 
 def test_a_row_that_writes_nothing_says_so_and_cannot_sit_on_a_method_that_writes() -> None:
@@ -767,11 +778,14 @@ def test_r_never_ends_in_an_installed_system() -> None:
     planted = _edited(_fixture(), "recovery-http", **{"class": "R", "recovery_ladder": [], "writes": "nothing"})
     assert not _schema_errors(planted)
     assert tt.table_problems(planted)
-    # the same row ending in the in-RAM system is right: a RAM-only boot
-    # writes nothing, and its destination says so
+    # the same row ending in the in-RAM system is right once the record says
+    # the method is RAM-only: a RAM-only boot writes nothing, and its record
+    # says so — the destination alone is not the fact (next test)
     ram_only = _edited(
         planted, "recovery-http", **{"id": "bootloader-to-initramfs.recovery-http", "from": ["bootloader"], "to": "initramfs"}
     )
+    assert any("does not say the method is RAM-only" in p for p in tt.table_problems(ram_only))
+    ram_only["flash_methods"]["recovery-http"][tt.RAM_ONLY] = True
     assert not tt.table_problems(ram_only)
 
 
@@ -816,6 +830,77 @@ def test_an_r_row_is_complete_with_an_empty_ladder() -> None:
     assert tt.refusal_reasons(read_only, tt.rows_for(read_only, "sysupgrade")[0]) == []
 
 
+def test_class_r_needs_the_record_to_say_the_method_is_ram_only() -> None:
+    # The write-resource rule fired only on a method that declares one, so
+    # `class: R` + `writes: "nothing"` was accepted on any method that
+    # declares none. The NR7101's `zycast` and the Lyra's `wifi-sta-flash`
+    # declare none, end in initramfs, and flash a RAM-only image into
+    # Kernel+Kernel2: R there was one edit away. R stands on a fact the
+    # record states.
+    import copy
+
+    planted = _edited(
+        _fixture(), "recovery-http",
+        **{"id": "bootloader-to-initramfs.recovery-http", "from": ["bootloader"], "to": "initramfs",
+           "class": "R", "recovery_ladder": [], "writes": "nothing"},
+    )
+    assert not _schema_errors(planted)  # the schema admits the shape: the table refuses it
+    problems = tt.table_problems(planted)
+    assert sum("does not say the method is RAM-only" in p for p in problems) == 1, problems
+    assert any("flash_methods.recovery-http.ram_only is None" in p for p in problems), problems
+    # the fact, said: nothing refuses the row
+    said = copy.deepcopy(planted)
+    said["flash_methods"]["recovery-http"][tt.RAM_ONLY] = True
+    assert not tt.table_problems(said)
+    assert tt.refusal_reasons(said, tt.rows_for(said, "recovery-http")[0]) == []
+    # the record says the method writes: refused, in those words
+    writes = copy.deepcopy(said)
+    writes["flash_methods"]["recovery-http"][tt.RAM_ONLY] = False
+    assert sum("the record says the method writes" in p for p in tt.table_problems(writes)) == 1
+    assert any("ram_only is False" in p for p in tt.table_problems(writes))
+    # only true is the fact
+    for not_true in (False, "yes", 1):
+        other = copy.deepcopy(said)
+        other["flash_methods"]["recovery-http"][tt.RAM_ONLY] = not_true
+        assert any("class R needs it true" in p for p in tt.table_problems(other)), not_true
+    # a method's write resource and the fact are checked each on its own: a
+    # RAM-only method that also requires a write resource is refused twice
+    both = copy.deepcopy(said)
+    both["flash_methods"]["recovery-http"]["resources_required"].append("sd-card")
+    assert sum("says writes nothing, but method recovery-http" in p for p in tt.table_problems(both)) == 1
+    assert sum("says writes nothing, but the record" in p for p in tt.table_problems(both)) == 0
+
+    # the corpus: every R row stands on a method the record marks true, and
+    # every method whose row ends in the in-RAM system states the fact
+    marked = []
+    for path in MODELS:
+        model = _load(path)
+        for a_row in tt.transitions(model):
+            own = tt.flash_methods(model).get(a_row["via"], {})
+            if a_row["class"] == "R":
+                assert own.get(tt.RAM_ONLY) is True, (path.name, a_row["id"])
+            if a_row["layer"] == "boot" and a_row["to"] == "initramfs":
+                assert tt.RAM_ONLY in own, (path.name, a_row["via"], "says whether it is RAM-only")
+        marked += [(model["id"], name, own[tt.RAM_ONLY]) for name, own in tt.flash_methods(model).items() if tt.RAM_ONLY in own]
+    assert marked == [
+        ("asus-lyra-map-ac2200", "wifi-sta-flash", False),
+        ("extreme-networks-ws-ap3915i", "tftp", True),
+        ("raspberrypi-4b", "netboot-rescue", True),
+        ("raspberrypi-4b", "rpiboot-usb", False),
+        ("zyxel-lte5388-m804", "zycast", False),
+        ("zyxel-nr7101", "zycast", False),
+    ]
+    # and the planted R on each method that writes: refused by its record
+    # (the schema refuses some of these rows on its own counts — an unknown
+    # time — which is no reason for the table to be silent)
+    for mid, name in (("zyxel-nr7101", "zycast"), ("asus-lyra-map-ac2200", "wifi-sta-flash"), ("zyxel-lte5388-m804", "zycast"), ("raspberrypi-4b", "rpiboot-usb")):
+        model = copy.deepcopy(_model(mid))
+        next(r for r in model["transitions"] if r["via"] == name).update(
+            {"class": "R", "writes": "nothing", "recovery_ladder": []}
+        )
+        assert any(f"flash_methods.{name}.ram_only is False" in p for p in tt.table_problems(model)), (mid, name)
+
+
 def test_method_tested_reads_the_record_and_nothing_else() -> None:
     record = {
         "flash_methods": {
@@ -843,3 +928,29 @@ def test_census_on_the_fixture() -> None:
     assert counts["rows"] == 4 and counts["by_class"] == {"R": 0, "C": 2, "B": 2, "X": 0}
     assert not any(counts["why_x"].values())
     assert counts["per_model"]["x"]["rows"] == 4
+
+
+def test_a_conditional_console_carries_the_note_that_states_its_condition() -> None:
+    # `_has_door` counts a console unless it is marked conditional: the mark
+    # says "a door only under the condition its note states". Without the
+    # note that is a door nobody can open on purpose — the schema refuses it
+    base = {"baud": 115200, "console_device": "ttyS0", "verified_from": "inittab"}
+
+    def console(**over: object) -> dict:
+        return {**_fixture(), "serial_console": {**base, **over}}
+
+    assert not _schema_errors(console())  # unconditional: a door, no condition to state
+    assert not _schema_errors(console(conditional=False))
+    assert not _schema_errors(console(conditional=True, note="a door only with an interactive serial backend"))
+    missing = console(conditional=True)
+    assert any("'note' is a required property" in m for m in _schema_errors(missing)), _schema_errors(missing)
+    for blank in ("", "   "):
+        assert any("does not match" in m for m in _schema_errors(console(conditional=True, note=blank))), repr(blank)
+    # the corpus: every console marked conditional states its condition
+    conditional = []
+    for path in MODELS:
+        block = _load(path).get("serial_console")
+        if isinstance(block, dict) and block.get("conditional") is True:
+            assert str(block.get("note") or "").strip(), path.name
+            conditional.append(_load(path)["id"])
+    assert conditional == ["virtual-x86-64"]

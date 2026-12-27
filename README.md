@@ -647,7 +647,7 @@ Each model JSON contains vendor info, OpenWrt target/device/arch, hardware specs
 - Firmware cache management (`conwrt cache list/clean` — Rust surface; 1.x command retired)
 - Automatic ethernet interface detection
 - Link monitoring survives pcap writer death during reboot
-- conwrt ipk package — install on OpenWrt routers for router-to-router flashing
+- conwrt ipk package — install on OpenWrt routers for router-to-router flashing; each model ships as a projection of what the packaged code reads (the keep-list, a reader per key, is `scripts/ipk_projection.py`)
 
 ## Use Case Presets
 

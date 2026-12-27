@@ -216,6 +216,10 @@
           "one_request_recovery": {
             "type": "boolean",
             "description": "The recovery HTTP stack serves exactly ONE request (D-Link COVR x1860 class): detection goes ARP-only and the firmware POST must be that request — any GET burns the arming window (#241, runbook §2 rule 1)."
+          },
+          "ram_only": {
+            "type": "boolean",
+            "description": "The method fact a RAM-only boot (class R) stands on. true: the method writes nothing to the unit — its image runs from RAM (the WS-AP3915i's `tftp` boot, the Pi's `netboot-rescue`). false: the record says the method writes (the NR7101's and the LTE5388's `zycast`, the Lyra's `wifi-sta-flash`: a RAM-only image flashed into Kernel+Kernel2). scripts/transitions_table.py refuses an R row whose method does not say true — the absence of a write resource proves nothing."
           }
         }
       }
@@ -283,7 +287,16 @@
         "console_device",
         "verified_from"
       ],
-      "additionalProperties": true
+      "additionalProperties": true,
+      "if": {
+        "properties": { "conditional": { "const": true } },
+        "required": ["conditional"]
+      },
+      "then": {
+        "required": ["note"],
+        "properties": { "note": { "type": "string", "pattern": "\\S" } },
+        "description": "A console marked conditional carries the note that states its condition — non-empty, as verified_from is: the condition is the only thing that tells an operator when the door is a door."
+      }
     },
     "partition_layout": {
       "type": "object",
