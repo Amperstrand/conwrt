@@ -23,9 +23,7 @@ is untouched, and teardown removes the namespace.
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -37,13 +35,9 @@ RECOVERY_IP = "192.168.0.1"
 
 pytestmark = [
     pytest.mark.integration,
-    pytest.mark.skipif(
-        not sys.platform.startswith("linux")
-        or not shutil.which("bash")
-        or not shutil.which("ip")
-        or subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0,
-        reason="needs Linux, iproute2, and passwordless sudo (isolated netns)",
-    ),
+    # The probe for sudo runs in the fixture — when a test is about to run, never
+    # at import, which happens for every run (tests/conftest.py::passwordless_sudo).
+    pytest.mark.usefixtures("passwordless_sudo"),
     # The fixture treats "sudo works" as "go ahead", and for root it always
     # does; the script under test refuses euid 0 outright. As root the test
     # ran every time, failed in a quarter of a second on that refusal, and

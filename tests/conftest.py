@@ -47,6 +47,7 @@ import json
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -55,6 +56,53 @@ from pathlib import Path
 
 import pytest
 
+import host_guard
+
+# ---------------------------------------------------------------------------
+# The host these tests run on is not theirs to change (tests/host_guard.py).
+# The account that runs the tier may have passwordless root; a test that
+# leaves one call site unmocked does not fail — it runs `sudo -n ip addr add
+# … dev eth0` on the workstation. From before collection to the end of the
+# run, every process the code under test starts is asked whether it would
+# change the host, the host's programs are shims on PATH for whatever starts
+# past that guard, and a test that MEANS a host command says so
+# (`@pytest.mark.host_command(reason="…")`, or a tier marker — integration,
+# bench, live — whose runs are on rigs and VMs). A refusal fails the test
+# that reached it, by name, with the command; the record of what was asked
+# is in the run's summary. Imported at the top on purpose: a guard that
+# cannot be imported takes every test with it — the failure that closes.
+# ---------------------------------------------------------------------------
+
+pytest_plugins = ["pytester"]
+
+
+def pytest_addoption(parser):
+    host_guard.addoption(parser)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_configure(config):
+    """Last of the configure hooks: the guard's log lives under pytest's temp
+    dir, which the tmpdir plugin's own pytest_configure has made by then."""
+    host_guard.register(config)
+
+
+@pytest.fixture(scope="module")
+def passwordless_sudo():
+    """For the integration modules that build a throwaway netns with sudo: the
+    probe runs HERE — when a test of the module is about to run — never at
+    import. At import it ran for every run, `--collect-only` and
+    `-m "not integration"` included, before any test could say it meant it;
+    the unit tier's host guard refuses that now (tests/test_host_guard.py
+    fails a module that brings it back). The tests that take this fixture
+    carry the `integration` marker, which opts them in: the real PATH, the
+    real sudo. A module-scoped skip repeats for each test of the module.
+    """
+    needs = ["Linux"] if not sys.platform.startswith("linux") else []
+    needs += [tool for tool in ("bash", "ip") if not shutil.which(tool)]
+    if needs or subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0:
+        pytest.skip("needs Linux, iproute2, and passwordless sudo (isolated netns): "
+                    + (", ".join(needs) + " missing" if needs else "sudo -n true failed"))
 # ---------------------------------------------------------------------------
 # A session's notes are written by the terminal reporter. A `print()` from a
 # session fixture's teardown is captured and never shown: the ssh stub's

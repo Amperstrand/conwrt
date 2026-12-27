@@ -142,6 +142,26 @@ conwrt targets OpenWrt 25.x only (owner ruling 2026-12-25; ADR-0017, `docs/adr/A
   - An uncaught exception exits **254** (a syntax error 255), so a wrapper treats ANY non-zero as failure
   - libuci keeps staged deltas in memory until `save()`/`commit()`: a killed one-shot program leaves no `/tmp/.uci` debris, unlike each `uci set` in shell. But `revert()` goes through the delta file, and libuci's API does not check names: an option called `bad option` is accepted, and once saved it is a delta line libuci itself cannot read back. Check names before they reach libuci (`spikes/ucode/apply.uc` does)
 
+## The Unit Tier Never Changes the Host (2026-12-27)
+
+**A unit test never changes the machine it runs on — and since 2026-12-27 it cannot, unless it says so.** The account that runs the tests may have passwordless root, and a test with one call site left unmocked does not fail: it runs `sudo -n ip addr add … dev eth0` on the workstation. In one 28-hour window the tier asked for 295 such commands; every one failed only because the machine had no `eth0`.
+
+**One guard for the whole tier** (`tests/host_guard.py`, installed by `tests/conftest.py` before collection):
+
+1. **Spawn guard.** Every process the Python code under test starts — `subprocess.run`/`Popen`/`call`/`check_call`/`check_output`, `os.system`, `os.exec*`/`os.spawn*` — is asked whether it would change the host: a listed program (`ip`, `sudo`, `ifconfig`, `nft`, `reboot`, `mtd`, … behind any wrapper, `nice -n 10 sudo …` included), a shell line naming one as a word or redirecting into `/proc/sys`, `/sys`, `/etc`, `/boot`, `/dev`, a `tee`/`chmod`/`cp` into a system path. A yes is refused before anything starts, and the test fails once, by name, with the command — also when the code under test swallowed the exception. A module whose **import** runs one fails collection.
+2. **PATH shims** (`tests/host-guard-shims/`, first on PATH for the tier). Whatever starts past that guard — a child script's own children, a fork + exec — reaches a shim, which logs the call and exits 126. So `which("sudo")` finds the shim and `sudo -n true` fails: a `which`-based skip skips nowhere, and a probe that runs the program concludes "unavailable".
+3. **The opt-in.** A test whose purpose IS a host command — on a rig or a VM — says so: `@pytest.mark.host_command(reason="what it does to the host, and why")` (the reason is required), or carries a tier marker (`integration`, `bench`, `live`); `--allow-host` opts a whole run in. That test gets the real PATH for its duration. It should be rare: **anywhere else, stub the call site** (`subprocess.run` in the module under test, `shutil.which`, the helper that reaches the program). A module-level `skipif` or constant may not probe a host program — the probe runs at import for every run, `--collect-only` included; a static test fails a module that does (`tests/test_host_guard.py`). Probe in a fixture.
+
+**Limits, plainly**: a process started through none of the entry points above (os.fork + exec, a pty, ctypes, another interpreter), a shell line built from variables, `sed -i`. The shims are the net under those; the namespace is the net under the shims.
+
+**Run the whole tier under the namespace on a workstation.** Inside it `id -u` is 0 but the map is `0 <uid> 1`, a dummy interface created there never appears on the host, `touch /etc/x` is refused and `sudo` cannot initialise:
+
+```
+unshare -U -r -n sh -c 'ip link set lo up; exec python3 -m pytest tests -m "not integration and not bench and not live"'
+```
+
+(`lo` comes up inside the namespace only. `CONWRT_HOST_GUARD=record` runs the tier with refusals recorded and not raised — the measurement, for whoever works on the guard.) A single module, or the guard's own tests, run anywhere: the guard is on whatever the run.
+
 ## Irreversible Write Discipline (Boot-Media / Self-Flash Operations)
 
 The section above protects config; this one protects boot media. A bad config
