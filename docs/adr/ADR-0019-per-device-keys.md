@@ -497,3 +497,169 @@ client keeps nothing of it (`_reason_of`, `scripts/conwrt/kms.py`).
 key under `/etc/dropbear` (non-goal 1). Per-device derivation narrows what a
 stolen unit is worth; it does not hide a unit's own keys from someone holding
 it.
+
+## 6. Rotation, loss and collision
+
+**There is no revocation.** The service stores nothing, so it cannot forget
+a key. A derived key is valid for as long as the mnemonic and the identifier
+string are unchanged. Taking a unit's keys out of service therefore means
+two things, and the second is not the service's to do: change the identifier
+(the bump) and re-adopt the unit; and remove its old public halves wherever
+they were trusted — on each peer, at each server that accepted them.
+
+**The bump.** `mac:<mac12>#n` (n ≥ 1, no leading zero) is a different
+identifier. The index is a hash over the purpose and the whole identifier
+string, so **every purpose of the unit moves at once**: there is no rotating
+one key of a unit alone. A bump costs:
+
+- the unit is re-adopted with every key new (§5.5);
+- every holder of one of its public halves is updated — each WireGuard peer,
+  the server's peer list, the operator's `known_hosts`;
+- the registry records the new bump and the reason; the old index is never
+  re-used, and still derives the old keys.
+
+**A unit is lost, sold, or its storage is read.** Assume its keys are in
+someone's hands. If it is still yours: bump it and re-adopt it. If it is
+gone: bump it in the registry, so that identifier is never registered again,
+and remove what it could reach *as a peer* — its public key at every server
+and on every peer that trusted it. The key service cannot do that; the
+systems that accept a key are where it stops being accepted.
+
+**One value leaks.** A bump. All of the unit's keys move, the leaked one
+included.
+
+**The client key leaks.** Delete the line: that is its revocation, and it is
+immediate. Then read the trail. The handling this document recommends: bump
+every identifier that was asked for while the key was out of your hands; if
+the trail does not cover the window, treat it as the mnemonic leaked — a new
+mnemonic and a full re-adoption — because a holder of the client key can ask
+for anything.
+
+**The mnemonic leaks, or is lost.** Every key of every device. A leak means
+a new mnemonic and a full re-adoption. A loss means the same, unless the
+offline backup exists: that backup is the owner's hands, it is on record as
+owed, and it is not this document's to arrange.
+
+**What `fleet check` guards.** The index rule is unkeyed — anyone can compute
+the index of a purpose and an identifier — so two kinds of collision exist
+(SCHEME.md §4):
+
+- *Accidental.* The index is uniform over 2^31 values; for n identifiers
+  under one purpose the probability of any collision is about n(n−1)/2^32 —
+  2.3 × 10⁻⁶ at n = 100, 2.3 × 10⁻⁴ at n = 1000. The purposes derived on one
+  path shape (`wifi:<net>`, `provision_key`, `wg`, `wg_psk`, `ssh_hostkey`,
+  `age`) share one index space, so n counts identifiers × those purposes. A
+  collision means two entries derive the same bytes: one secret serving two
+  roles.
+- *Forced.* Someone who can get an identifier of their choosing into the
+  registry — a device they control, a forged entry — can search, in seconds
+  on one core, for an identifier that lands on a target's index under a
+  chosen purpose, and would then be handed the target's secret.
+
+`fleet check` reads a registry export (JSON Lines, one identifier and its
+bump per line — identifiers only, no seed) and **fails closed** (exit 1) on a
+collision, naming both identifiers, the purpose, the path and the first free
+suffix for the newer one; on an empty registry, because an empty or failed
+export checks nothing; and when a Wi-Fi network was not named, because then
+every `wifi:<net>` purpose went unchecked (`ok: false`). A network named
+twice is a usage error (exit 2), not a collision (BIP85KMS#25).
+
+What it cannot do: know a unit that was never registered; stop a holder of
+the client key, who needs no registry; tell a right seed from a wrong one —
+that is `--expect-root`, which pins the seed by its master fingerprint on
+the service's side; notice an identifier that is not a unit's stable address,
+because the export is only as good as the registry; or check a purpose that
+was not named.
+
+**The gate.** An identifier is added to the registry — and a unit is
+provisioned from it — only after a `fleet check` that **exits 0 over the
+complete registry with every Wi-Fi network named**. A check that was not
+run, that exited 1, or that ran without the networks is not a pass
+(SCHEME.md §4).
+
+## 7. The registry side
+
+The registry is private and not in this repository. This section states what
+the design needs from it; the plan of record calls that step K7, and it
+follows this design.
+
+**What a unit's record carries** — an identity block:
+
+| Field | Meaning |
+|---|---|
+| `id` | The identifier as the service takes it: `mac:<mac12>`, the unit's permanent base address (§5.2) |
+| `derivation` | Which scheme the unit's credentials come from **today**: `v1` or `v2` while it is still on the salt, `bip85-v1` after its adoption on v3. A row changes only when the unit is re-adopted; which rows are on v2 is for the registry work to read, and this document does not count them |
+| `idx_bump` | The collision suffix of §6; `0` when there is none |
+| `public` | The public halves the unit has — `wg`, `ssh_hostkey`, `nostr`, `age` — which are not secret. Kept so that a peer's profile can be checked against them and a host key pinned without asking the service |
+| `adopted_at` | When the unit last changed derivation |
+
+**Registration gates on `fleet check`.** The registry's validator runs
+`fleet check` on an export of identifiers and bumps, every Wi-Fi network
+named, and refuses a new identifier while it exits non-zero (§6). A unit is
+provisioned from a record only through the same gate.
+
+**Audit attribution.** The service's audit line has a `key=` field — the
+fingerprint of the key that authenticated — only when the host's sshd sets
+`ExposeAuthInfo yes`; without it the field is `-` (SCHEME.md §7;
+`callerKeyFingerprint`, `src/fleet/node/serve.ts`). The deployment on record
+does not set it, so today's trail says what was asked, and from which
+address, but not which client key asked. With one client key that is one
+name short of nothing; with one key per operator's host it is the difference
+between "someone asked for every key of unit X" and "that workstation did".
+Three ways to close it, as options (decision 12):
+
+1. **One `authorized_keys` line and one audit file per client key.** Each
+   client's line carries the same forced command with its own `--audit-file`;
+   attribution is by file. No change to the service and none to the host's
+   sshd configuration; deleting a line is the revocation it already is.
+   Cost: one trail per client to read, each created under the service's mode
+   rule (0600).
+2. **`ExposeAuthInfo yes` on the service host's sshd.** One trail, with
+   `key=` on every line. It is a change to the SSH configuration of a shared
+   host, and an sshd reload: the owner's decision and hands.
+3. **A client label passed by each line's forced command and written into
+   the audit line.** A change to the service (a public repository), none to
+   the host. It records what the line says, not what sshd proved — the same
+   trust as option 1, in one file.
+
+Recommended: option 1 now; option 2 when that host's sshd is next changed
+deliberately.
+
+**Where client keys live.** One per operator's host that adopts units, on
+that host and nowhere else — never in a repository — with a source
+restriction (`from=`) where the host's address is stable (README,
+"Per-device keys from the key service"; SCHEME.md §7).
+
+## 8. Decisions for the owner
+
+One row per open decision: the ones left on the review records of #1453,
+#1454, #1457 and BIP85KMS#25–#28 that bear on this design, and the ones this
+design raises (the records' remaining items are in §11). "Default" is what
+this document recommends; ruling "default" on a row accepts it. A row marked
+*reversible* names what would reopen it.
+
+| # | Decision | Recommended default | What the default costs | What the alternative costs | Reversible |
+|---|---|---|---|---|---|
+| 1 | **Bind a reference's identifier to the unit** being configured (§5.4) | Yes. A private reference for another unit is refused before anything is sent; a peer is asked for its public half only; an explicit override serves the deliberate case | A run that places a peer's private value (a preshared key, a provisioning seal) passes the override flag, and its name is in the run's log and the service's audit line | Not bound (today): a profile written for A and pointed at B puts A's keys on B silently — two units with one WireGuard key, one host key, one root password | Yes — a client rule. Reopens if a role needs foreign private asks routinely |
+| 2 | **Root passwords: at adoption, or in the bake** (§5.1, §5.6) | At adoption: the derived `root_pw`, through the one setter, behind the key proof | The interval between first boot and adoption, in which the unit has a blank root password; a chain that flashes must end with the password audit; `key-only` stays an explicit, recorded deviation | Today (a per-device random password baked per request): no interval, but one more secret in the image and the request, a leaked request is one unit's door, and a clear-text password list on the operator's host | Yes |
+| 3 | **Is a literal root password fleet-wide material?** | Yes: declare it so, and the #1453 gate refuses it for a public builder | A configuration with a literal password and the public builder is refused — move to at-adoption or random, or declare the builder your own | Per-image (today): a literal password reaches any builder ungated, and one leaked request is every unit built from that configuration | Yes |
+| 4 | **Other use cases' shared account and PSK parameters** (ddns, iot, mesh11sd, the VPN providers, wireguard-client, cashu-vpn-client) | Declare them fleet-wide (`ParamDef.fleet_wide`), so the gate refuses them for a public builder; deliver them at adoption where a reference fits | A bake that carries one is refused for the public builder — the use case is left out of the image and applied afterwards, which the refusal already names as its way out | Today: they travel ungated, and one leaked request is every unit's account | Yes |
+| 5 | **Per-device or per-fleet Wi-Fi PSK** | Per device for the management SSID (`wifi:mgmt`; the SSID is already per unit). A shared SSID keeps an operator-chosen value, declared fleet-wide | A client joining a unit's management SSID needs that unit's key — as today, since the v1 key is per unit already | Per device on a shared SSID: no roaming between units, each access point with its own key. Per fleet on the management SSID: one PSK on every unit's management door — fleet-wide material again | Yes — a `wifi:<net>` value per unit |
+| 6 | **A key-service outage before or during a flash** | Require a reachable service before the first write, when the profile carries references: the endpoint check plus one public-only request for the unit's identifier. In the post-flash chain the applier already sends nothing while a reference does not resolve (built) | A flash is refused while the service is down — the unit waits; one more audited request per flash | Accept the outage: a unit can be flashed and then sit without its keys until the service returns — reachable by its public key, without its role | Yes |
+| 7 | **Which `fleet-derive` to rename.** Two commands carry the name: the Python CLI's (`--id`, `--purpose`: the service) and the Rust binary's (`--mac`, `--salt`: v1/v2) | The Rust salt command takes a new name (`fleet-salt-derive`), with `fleet-derive` kept as a deprecated alias for one release; the service's command keeps the name | A deprecation cycle, and documentation in two CLIs | Rename the service's command instead: the forward-looking command carries a workaround name for good | Yes |
+| 8 | **The Nostr scheme** | NIP-06, as implemented: the fleet index is the account; `nsec` and `npub` | Nostr is the one purpose outside the BIP-85 applications, on the path NIP-06 specifies | The BIP-85 application `128002'`: one hardened-only scheme for every purpose, but every Nostr key moves, index 0 needs a rule (reserved there), and it is a new scheme name (BIP85KMS#25) | **No**, once units hold Nostr keys |
+| 9 | **Retiring the exposed salt** | A date after which no profile may reference `fleet_identity.salt` (the preset refuses to build with it). The order of re-adoption: the bench first — units in hand, the most exposed — then the rest at their next touch | Until a unit is re-adopted it is reachable with the old salt by anyone holding it; a date puts the remaining units on a schedule | No date: the exposure has no end, and the salt's holders keep every unit not yet moved | Yes — the date and the order |
+| 10 | **The bump policy** | A bump is a registry edit with a recorded reason, made only for a lost unit, a leaked value, or a collision `fleet check` names; it moves all of the unit's purposes at once; the old index is never re-used | No narrow rotation: a leaked Wi-Fi key moves the root password, the host key and the WireGuard key too, and every peer's copy of a public half is updated | Per-purpose bumps: narrower rotations, at the price of a scheme change (a new scheme name) and more registry state | The policy, yes. A bump that was applied, no — the unit's old keys are gone |
+| 11 | **A unit with no vendor address** (a virtual machine) | The identifier is the address the machine's definition pins, recorded in the registry; a unit whose only address is locally administered and unpinned is refused | Such a unit cannot be keyed until its definition pins an address | Serial or UUID identifiers: a later version of the scheme (reserved in SCHEME.md §2) | Yes |
+| 12 | **Audit attribution** (§7) | One `authorized_keys` line and one audit file per client key now; `ExposeAuthInfo yes` when the service host's sshd is next changed deliberately | One trail per client to read | Change the host's sshd now: one trail, at the price of a change to the SSH configuration of a shared host — the owner's hands | Yes |
+| 13 | **The exact-match stderr scrubbing** (§5.8) | For a step that carries a value, the unit's stderr is not logged unless asked; when asked, it is scrubbed by exact match as today | A failing key step is harder to diagnose — its stderr is seen only on request | Today: the diagnostic is always shown, and a tool that echoes part of a value puts that part in the log | Yes |
+| 14 | **Generic image then adoption (mode A), or per-unit images (mode B)** (§5.1) | Mode A | The interval of §5.6; the management SSID is encrypted only from adoption on | Mode B: no interval and an encrypted SSID at first boot, at the price of a self-hosted builder, one image per unit, and an image file that is one unit's credentials | Yes — the two modes can coexist |
+| 15 | **Pin the unit's host key on the Python applier** (§4, row g) | Once a unit's derived host key is installed, the Python applier requires it on every dial — the model of the Rust path's `--trust-host-key` — learning a key only on an explicit first-contact flag | A reflash regenerates the host key, so it needs the explicit relearn step; a unit on v1/v2 keeps today's behaviour | Today (`StrictHostKeyChecking=no`): no friction, and an impostor at the unit's address is handed every value the run places | Yes |
+| 16 | **`provision_key`: now or later** (§5.7) | Later: the first cut leaves `provision.v1`'s envelope key as it is | The envelope key still derives from a fleet salt; if that is the exposed value, envelopes sealed with it are open to a holder | Now: the envelope key's source changes in the same step as identity v3, and the agent and the server move together | Yes — a new domain by construction |
+| 17 | **What the local recovery record stores for a v3 unit** (§5.5) | The identifier, the derivation and the bump — not the value | Recovering a unit's password needs the service or the mnemonic; a unit and a dead service leave the key door only | Today: the value, in a clear-text list of root passwords on the operator's host | Yes |
+
+Rows 1, 2, 9 and 12 decide whether the design is worth building as drawn:
+without 1 a profile is still pointed at a unit rather than written for a
+role; without 2 an image still carries a secret; without 9 the exposure that
+motivates this document has no end; without 12 a leak of a client key cannot
+be attributed to a host.
