@@ -374,4 +374,13 @@ note. In summary:
   hold one (the GL-AR150, the MX4200, both WHW03, the EX5700, the VM): a
   serial console, a bootloader network door, or a boot medium written on
   the host. Until then their config transitions are refused for unattended
-  use.
+  use. The VM's record now names its console — `ttyS0`, 115200 8N1, the
+  x86 image's default (`console=ttyS0,115200n8` and a login shell on
+  `ttyS0` in its `inittab`; the sources are in the model) — as
+  **conditional**: a door only when the VM is started with an interactive
+  serial backend, which conwrt's own fixture does not do (`-serial file:`,
+  a log nobody can type into). A conditional console is not counted as a
+  hatch. It becomes the second one when the fixture starts the VM with an
+  interactive console and a lane has logged in through it after a failed
+  config write; `serial_console.conditional` is then set to `false`, and
+  the two rows are C.

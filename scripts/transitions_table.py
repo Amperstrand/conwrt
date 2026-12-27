@@ -199,7 +199,14 @@ def _has_door(model: dict[str, Any], door: str) -> bool:
     if any(_method_shows_door(name, own, door) for name, own in methods.items()):
         return True
     if door == "serial-console":
-        return "serial" in set(model.get("capabilities") or []) or "serial_console" in model
+        if "serial" in set(model.get("capabilities") or []):
+            return True
+        # a console the record marks `conditional` is a door only under the
+        # condition its note states — a VM's ttyS0 is one only when the VM
+        # is started with an interactive serial backend, and conwrt's own
+        # fixture starts it with a log. Named in the record, never counted.
+        console = model.get("serial_console")
+        return isinstance(console, dict) and console.get("conditional") is not True
     return False
 
 

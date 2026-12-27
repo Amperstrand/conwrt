@@ -272,6 +272,10 @@
         },
         "note": {
           "type": "string"
+        },
+        "conditional": {
+          "type": "boolean",
+          "description": "True when the console is a door only under the condition its note states — a VM's ttyS0 is one only when the VM is started with an interactive serial backend. The record names the console with its coordinates and sources; scripts/transitions_table.py does not count a conditional console as an escape hatch until it is false."
         }
       },
       "required": [

@@ -15,6 +15,11 @@ unknown; a door the record cannot show is a rumor; X only with a reason the
 table names, and a reason never without X; a precondition names only doors
 the model has.
 
+Its follow-up (the second review of PR #1463): R never ends in an installed
+system and a RAM-only boot is R; `via` on an ungrounded door names a vendor
+or recovery method; a serial console marked conditional is named in the
+record and not counted as an escape hatch.
+
 This file starts no process and imports nothing from the flash package.
 """
 from __future__ import annotations
@@ -321,6 +326,48 @@ def test_a_stock_web_upload_is_not_a_bootloader_recovery_server() -> None:
     assert not tt._has_door(mx, "recovery-http")
     assert tt.escape_hatches(mx) == ["link-local"]
     assert tt.rows_for(mx, "converge")[0]["class"] == "X"
+
+
+def test_the_vm_names_its_serial_console_and_does_not_count_it() -> None:
+    # the second review's N3: the x86 VM was single-hatch by a record gap —
+    # x86 OpenWrt runs its console on ttyS0. The record names it now, with
+    # its sources; but it is a door only when the VM is started with an
+    # interactive serial backend, and conwrt's own fixture starts it with a
+    # log (`-serial file:`), so it is marked conditional and is not counted
+    vm = _model("virtual-x86-64")
+    console = vm["serial_console"]
+    assert (console["baud"], console["console_device"], console["conditional"]) == (115200, "ttyS0", True)
+    assert "Config-images.in" in console["verified_from"] and "inittab" in console["verified_from"]
+    assert "conftest.py" in console["note"] and "-serial file:" in console["note"]
+    assert "serial" not in vm["capabilities"]
+    assert not _schema_errors(vm)
+    assert not tt._has_door(vm, "serial-console")
+    assert tt.escape_hatches(vm) == ["link-local"]
+    for via in tt.CONFIG_VERBS:
+        assert tt.rows_for(vm, via)[0]["class"] == "X"
+        assert any("only 1 escape hatch" in r for r in tt.refusal_reasons(vm, tt.rows_for(vm, via)[0]))
+    # the condition governs: once the console is a door without condition,
+    # the species holds two hatches, nothing refuses the config rows, and X
+    # is refused — the rows would have to become C
+    unconditional = {**vm, "serial_console": {**console, "conditional": False}}
+    assert tt.escape_hatches(unconditional) == ["link-local", "serial-console"]
+    for via in tt.CONFIG_VERBS:
+        assert tt.refusal_reasons(unconditional, tt.rows_for(unconditional, via)[0]) == []
+    assert sum("class X with no reason" in p for p in tt.table_problems(unconditional)) == 2
+    # and on the fixture (no recovery-http door, no serial capability): a
+    # conditional console is not a hatch either
+    conditional = _fixture()
+    del conditional["flash_methods"]["recovery-http"]
+    conditional["transitions"].pop(1)
+    conditional["capabilities"] = ["ethernet", "ssh"]
+    conditional["tested_hardware"] = {"sysupgrade": {"tested": True}}
+    assert tt.escape_hatches(conditional) == ["link-local"]
+    conditional["serial_console"] = {
+        "baud": 115200, "console_device": "ttyS0", "verified_from": "s", "conditional": True
+    }
+    assert tt.escape_hatches(conditional) == ["link-local"]
+    conditional["serial_console"]["conditional"] = False
+    assert tt.escape_hatches(conditional) == ["link-local", "serial-console"]
 
 
 def test_the_x1860_time_is_the_bound_not_an_expectation() -> None:
