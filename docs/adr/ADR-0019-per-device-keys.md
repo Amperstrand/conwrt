@@ -191,14 +191,14 @@ conwrt to it — this document — and the owner's rulings in §8.
 
 ## 4. Threat model
 
-Six attackers the brief of this work named, and one this design adds. "Today"
-is v1/v2. "Under this design" means after the unit in question was adopted on
-v3; a unit still on v1 or v2 answers as it does today.
+Six attackers, and one this design adds. "Today" is v1/v2. "Under this
+design" means after the unit in question was adopted on v3; a unit still on
+v1 or v2 answers as it does today.
 
 | Attacker holds | Today | Under this design |
 |---|---|---|
 | **(a) the old salt** | Every unit's root password and management Wi-Fi key — the MACs are public (§2) — and the same values from the host twins. If `provision.v1`'s salt is the same value, every envelope too. | **Nothing new.** v3 keys derive from the mnemonic, not from the salt. A unit still on v1/v2 stays open exactly as today, so this row's relief arrives unit by unit, with re-adoption (§10). |
-| **(b) a unit** | Its own keys: the Wi-Fi key and any WireGuard key in uci files in clear, the root hash, the host key under `/etc`. And on a unit flashed from an image built with the preset, **the salt itself** — the image's first-boot script carries it — so the whole fleet. | Its own keys, and no more (non-goal 1). Nothing fleet-wide is on the unit: no salt (§5.2), no secret in the image (§5.1). |
+| **(b) a unit** | Its own keys: the Wi-Fi key and any WireGuard key in uci files in clear, the root hash, the host key under `/etc`. And on a unit flashed from an image built with the preset, **the salt itself** — the image's first-boot script carries it — so the whole fleet. | Its own keys, and no more (non-goal 1). Nothing fleet-wide is on the unit: no salt (§5.1), no secret in the image (§5.1). |
 | **(c) an image file** | With the preset: the salt, so the fleet. Otherwise: the root password baked for that image (a random one per request, or a literal), the shared account or PSK parameters of other use cases, and the operator's public key. | The operator's public key and no secret (§5.1; decisions 2–4). If the bake keeps a per-device random password, that one password: one unit's door, never the fleet's. |
 | **(d) a copy of an image builder's request log** | Before the #1453/#1454 gate: the salt, so the fleet. After it: a per-device random root password (one unit's door); a literal password, if one was given (every unit built from that configuration); the shared parameters. | No secret (decisions 2–4). |
 | **(e) the key-service client key** | Nothing: no unit asks the service yet. | **Every key of every identifier**, for any purpose, on demand, for as long as the line exists. This is the one place the design concentrates power. What bounds it: the line can carry a source restriction (`from=`), there is one line per operator's host, deleting a line is its revocation, and the service writes an audit line before it answers (§7). |
@@ -372,7 +372,7 @@ On top of what #1457 built. "Built" marks a step that exists; the rest is
 proposed.
 
 0. **Before anything is dialled.** The unit has a registry record with its
-   identity block — identifier, derivation `bip85-v1`, bump (§7) — and a
+   identity block — identifier, its current derivation, bump (§7) — and a
    `fleet check` over the complete registry, every Wi-Fi network named,
    exited 0. The key service's endpoint is configured on the operator's host
    (`CONWRT_KMS_SSH_TARGET`, `CONWRT_KMS_IDENTITY`, or `[kms]` in
@@ -402,10 +402,13 @@ proposed.
    public-only ask and the override.
 5. **Apply.** The plan's steps, with each value on the unit-bound script's
    stdin, never in a command line (built: `_run_ssh`). The root password goes
-   through the one setter — `ensure_root_password(provided=<root_pw>,
-   replace=True)` — which records first, sets `passwd root` from stdin and
-   re-probes; the replacement is allowed only behind the proof of step 2.
-   Built as the setter; taking its value from a reference is the new part.
+   through the one setter — `ensure_root_password(provided=<root_pw>)` —
+   which records first, sets `passwd root` from stdin and re-probes. The
+   run that moves the unit off v1/v2 passes `replace=True`, because a
+   password exists and is the v1 one; that replacement is allowed only
+   behind the proof of step 2. A rerun on a unit already on v3 passes
+   nothing of the kind and leaves the password alone. Built as the setter;
+   taking its value from a reference is the new part.
 6. **Read back, without printing a value.** A uci value is compared and only
    the verdict is logged. Where a key has a public half, the unit proves it
    holds the right private one: `wg show <interface> public-key` and the
@@ -427,10 +430,11 @@ alone unless `replace` is asked) and the uci values equal.
 In mode A a freshly flashed unit comes up with no root password. What it
 has is what the image baked: the operator's public key, verified by the
 first-boot script before it turns password login off; the IPv6 link-local
-address, which answers from boot whatever the IPv4 configuration is; and
-the rogue-DHCP triple, so it is not a rogue server while it waits. The
-management SSID comes up encrypted when adoption applies its `wifi:<net>`
-key — or at first boot, in a per-unit image (mode B).
+address, which answers from boot whatever the IPv4 configuration is; and,
+when the configuration asked for it, the rogue-DHCP triple, so it is not a
+rogue server while it waits. The management SSID comes up encrypted when
+adoption applies its `wifi:<net>` key — or at first boot, in a per-unit
+image (mode B).
 
 Adoption runs in the order today's adopt ladder runs (`scripts/conwrt/adopt.py`:
 alive, shell, rogue, management IP, key, v4, password), and the root
@@ -445,10 +449,11 @@ already states: an unprovisioned router is never a fresh OpenWrt with a
 blank root password and DHCP on (D3). The chain that flashes a unit ends
 with the password audit, as it does today (README, "Root password after a
 flash"); a unit is not left in the interval on purpose. Two details keep
-the interval short and safe: the image bakes the rogue-DHCP triple when the
-configuration asks for it (`disable_dhcp`, `build_plan`), and a v3 image
-does not ship a web configuration interface unless asked for one — on a
-unit with a blank root password such an interface is a remote root login
+the interval short and safe: a v3 image bakes the rogue-DHCP triple — the
+configuration asks for it (`disable_dhcp`, `build_plan`), and for an image
+headed for a shared segment that is part of the recipe — and it does not
+ship a web configuration interface unless asked for one, because on a unit
+with a blank root password such an interface is a remote root login
 (`scripts/conwrt/device_credentials.py`, module docstring). In mode B there
 is no interval.
 
@@ -548,9 +553,9 @@ the index of a purpose and an identifier — so two kinds of collision exist
   under one purpose the probability of any collision is about n(n−1)/2^32 —
   2.3 × 10⁻⁶ at n = 100, 2.3 × 10⁻⁴ at n = 1000. The purposes derived on one
   path shape (`wifi:<net>`, `provision_key`, `wg`, `wg_psk`, `ssh_hostkey`,
-  `age`) share one index space, so n counts identifiers × those purposes. A
-  collision means two entries derive the same bytes: one secret serving two
-  roles.
+  `age`) share one index space, so n counts identifiers × those purposes;
+  `root_pw` and `nostr` each have a path shape of their own. A collision
+  means two entries derive the same bytes: one secret serving two roles.
 - *Forced.* Someone who can get an identifier of their choosing into the
   registry — a device they control, a forged entry — can search, in seconds
   on one core, for an identifier that lands on a target's index under a
@@ -663,3 +668,272 @@ without 1 a profile is still pointed at a unit rather than written for a
 role; without 2 an image still carries a secret; without 9 the exposure that
 motivates this document has no end; without 12 a leak of a client key cannot
 be attributed to a host.
+
+## 9. The first proof on one bench unit
+
+The AGENTS sequence, taken literally: by hand over SSH first; read the value
+back; reboot and verify it persists; know the undo; only then automate. The
+unit is one the owner names. It changes configuration, not boot media — the
+config class of ADR-0018 — and it is still done under the bench rules, in
+this order.
+
+**Count the doors before anything is knocked down.** The rule is AGENTS,
+"Escape-Hatch Discipline", rule 1: enumerate the independent ways in that
+will still work *after* the change; fewer than two verified doors means stop.
+Each door here is exercised before the first write, not assumed:
+
+1. **Key SSH.** A key of the operator's host is on the unit as a bare line,
+   and the proof of it cannot come from the password: log in once with a
+   wrong password offered on purpose, the way `stage_adopt` does
+   (`scripts/bench_adopt.py`).
+2. **Password SSH.** The unit's v1 root password, taken decrypted from the
+   bench's secret store (the bench rule: never send a secret you have not
+   decrypted), proven by one login.
+3. **The management SSID**, with its v1 key, where the species has a radio:
+   the operator's station is joined to it.
+4. **The serial console**, where the species has one: attached, and showing a
+   shell prompt, before the first write.
+5. **The IPv6 link-local address**, which answers from boot whatever the
+   IPv4 configuration is (ADR-0018 D3; `conwrt adopt` dials it first).
+
+The public key and the management SSID stay valid throughout the proof — no
+step touches the key, and the SSID's key changes only to one the operator
+holds — so a wrong password can never lock the operator out.
+
+**Proven on the service side before the first write.** The endpoint is
+configured on the operator's host and one `conwrt fleet-derive --id <unit>
+--purpose wg --public-only` answers: the service is up and the client key is
+accepted, and nothing private was asked for. The unit's registry record has
+its identity block, and a `fleet check` over the complete registry exits 0.
+The values are then fetched by hand — `conwrt fleet-derive --id <unit>
+--purpose root_pw --purpose wifi:<net> --out <new file>` writes a new file
+with mode 0600 and refuses a name that exists — and that file is removed when
+the proof ends.
+
+**Rogue DHCP.** The unit stays disarmed throughout: `dhcp.lan.ignore='1'`,
+`dhcp.lan.ra='disabled'`, `dhcp.lan.dhcpv6='disabled'`, read back before the
+first write and again after the reboot. A reboot in the middle of the proof
+must not leave the unit answering DHCP or emitting a router advertisement on
+a shared segment (AGENTS, "Rogue-DHCP Discipline").
+
+**The deadman.** A unit reached only over the network gets a self-reboot
+armed before the first commit, cancelled once reachability is verified again
+(AGENTS, "Network-Gear Config Discipline", rule 1) — detached with `setsid`,
+since this BusyBox has no `nohup` applet.
+
+**Backup and undo, written before the write that needs them** (AGENTS,
+"Irreversible Write Discipline", rule 5: pair a destructive write with its
+corrective in the same step). A `sysupgrade -b` of the current configuration,
+kept on the operator's host; the dropbear host key files copied off with
+`scp -O`, for the host-key step; and, for every value the proof replaces,
+the old value and the one command that puts it back, written next to the
+step.
+
+**Step 1 — by hand over SSH first.** Nothing from the apply path; no script
+of this repository's. One value per session, each on a clean uci baseline —
+`uci revert <config>` first, because uncommitted changes live in `/tmp/.uci`,
+survive the session and poison a later commit (AGENTS, "Test Before You
+Commit"). The value is read into a shell variable from stdin and used with
+double quotes, so it is in no command line and no history line, and expanded
+rather than written literally (the single-quote lesson of the same section):
+
+- the root password: `passwd root`, the value on stdin, twice;
+- the management key: `uci set wireless.<iface>.key="$_k"`, `uci commit
+  wireless`, `wifi reload`;
+- a WireGuard key: `uci set network.<wg>.private_key="$_k"`, `uci commit
+  network`, the interface restarted;
+- the host key: the file written to
+  `/etc/dropbear/dropbear_ed25519_host_key`, mode 0600, owned by root, and
+  dropbear restarted — from a session that stays open, so a bad key file
+  cannot end the only one.
+
+**Step 2 — read the value back.** After each write, and before the next
+(AGENTS: after `uci set`, confirm with `uci get` — the value, not the
+variable name):
+
+- `[ "$(uci get wireless.<iface>.key)" = "$_k" ] && echo KEY-OK` — compared
+  on the unit, so the value is confirmed without being printed;
+- where a key has a public half: `wg show <wg> public-key` and the public
+  line of `dropbearkey -y -f /etc/dropbear/dropbear_ed25519_host_key`, each
+  compared with the `public` the service returned for the unit: the unit
+  proves it holds the right private key, and no value crosses the log;
+- the shadow field read as a length, never printed
+  (`blank_password_probe`, `scripts/conwrt/device_credentials.py`);
+- from a **second** session, while the first stays open: one login with the
+  new root password. The new password door is proven before the old one is
+  given up.
+
+**Step 3 — reboot, and verify that it persists.** `sync; sync; reboot`:
+`uci commit` syncs, a host key file does not, and regular file writes sit in
+write-back cache on a UBIFS overlay (`verify_persistence`,
+`scripts/profile/apply.py`). After the reboot, every readback of step 2
+again, plus key login, password login, the management SSID on its new key,
+and the rogue-DHCP triple. A value that did not survive was never committed.
+
+**Step 4 — know the undo, and prove one.** Every undo was written before its
+write. One is run, the cheapest to reverse: the old root password is put
+back by hand, a login with it succeeds from a second session, and the new one
+is set again. An undo that was never run is a rumour (AGENTS, "Escape-Hatch
+Discipline", rule 7). The others stay as written: one command each, with the
+session that runs it.
+
+**Step 5 — only then automate.** The same sequence becomes the adoption rung
+of §5.5, with the service in the loop, and is proven three times — each on a
+unit whose doors were counted first:
+
+1. **as a transition**: a unit still on v1 is adopted on v3 by the
+   automated run — a second unit, or the first after its v1 password was put
+   back by hand;
+2. **as a rerun**: the same run on the same unit changes nothing — the
+   setter leaves a password that exists alone unless asked to replace it,
+   and the uci values already equal — and says so;
+3. **as a refusal**: with the endpoint misconfigured, or the client key
+   removed from the service's `authorized_keys`, the run touches nothing,
+   and the unit still answers on both doors.
+
+**The state throughout: v1 and v2 keep working, unchanged, until the proof
+passes.** No line of `derive_v1`, `derive_v2`, `scripts/fleet_secrets.py` or
+of the preset's script changes before step 5 passes, and nothing is
+automated before step 4 passes. A unit that fails the proof is put back with
+the undo of its last step and stays on v1.
+
+**Evidence banked.** The operator's log with every value redacted — verdicts
+only, such as `KEY-OK` and a length — the readbacks after the reboot, the
+registry row reading `derivation: bip85-v1`, the service's audit lines for
+the asks, and the undo notes as written. Which readback worked on which
+release is a species-level fact and goes to the model's record; the unit's
+identifiers go nowhere public (AGENTS: conwrt is species-level).
+
+## 10. Rollout and rollback
+
+**Rollout.**
+
+- **v1 and v2 are frozen.** Their code paths stay as they are, with no
+  behaviour change, until the last unit has moved (`derive_v1`: "Never
+  change it: devices in the field derive their root password with it").
+- **New adoptions go to v3 once the proof passes** (§9): from then on a unit
+  adopted gets its keys from the service, and a registry row reading
+  `derivation: bip85-v1`.
+- **Existing units are re-adopted in the order the owner sets** (decision
+  9). Recommended: the bench first — units in hand are the most exposed
+  (§4, row b) and the cheapest to re-adopt — then every unit at its next
+  touch, and a date for the rest.
+- **A unit's old credentials stop at its re-adoption**, not before: the v1
+  root password and the v1 management key are replaced on that day, and
+  whoever holds the salt loses that unit then.
+- **The salt is retired, not destroyed, until the last row has moved** —
+  rollback needs it (below). After the date of decision 9 no profile may
+  reference it.
+
+**Rollback is re-adoption with v1/v2.** A unit that must go back is
+configured again with the salt in its profile, delivered over SSH to that one
+unit — the refusal's way out (b), `conwrt configure` — and its registry row
+returns to `derivation: v1`. The cost is stated plainly: the unit is again
+reachable by anyone who holds the salt. The v1 paths stay in the tree for
+exactly this, until the last row has moved and the owner retires them.
+
+**What does not roll back.** Public halves the unit placed on peers while on
+v3 — a WireGuard server's peer list, a peer's configuration, the operator's
+`known_hosts` — stay behind as stale entries, to be removed by hand. And the
+service forgets nothing: a key that was on the unit is still that
+identifier's key until the identifier is bumped (§6).
+
+## 11. What this document does not decide
+
+- **The BIP85KMS housekeeping** carried on BIP85KMS#25–#28: the LICENSE line,
+  the Workers policy in that repository's `AGENTS.md`, the `vitest` major
+  bump. The owner's, on those PRs.
+- **Two items on the #1453 and #1454 records that lose their object here.**
+  Whether a cached build may be reused via `--request-image` under a public
+  builder while it carries fleet-wide material: a v3 request carries none,
+  so there is nothing to gate — the rule stands as it is for any request
+  that still carries the salt. And the gate recognises a salt in only two
+  spellings, while `scripts/conwrt/initramfs_bake.py` writes the preset's
+  script — salt included — into an image on disk: under this design there is
+  no salt to spell or to write.
+- **Where the mnemonic lives in the long run.** A hardware-signer project is
+  the recorded direction, and the service's key source is its extension
+  point. Not designed here.
+- **The offline backup of the mnemonic.** The owner's hands; on record as
+  owed.
+- **Whether routers carry Nostr keys at all** (ADR-0018 D6), and the rest of
+  ADR-0018's open questions — the D7 interpretation, the stock open access
+  point per species, the artifact channel — except the two this document
+  answers: where the fleet salt lives and how it rotates (it is replaced),
+  and how a unit's credentials reach it once the salt stops travelling (at
+  adoption, §5.5).
+- **The species refused by default on the minimum OpenWrt version** until
+  requalified, and the unattended-transition envelope: the owner's, on
+  record elsewhere.
+- **Trusted boot, a TPM, a hardware signer; derivation on the unit.** Out
+  of scope by non-goal.
+
+## 12. The work, in order, after the ruling
+
+No estimates. Each step is a small pull request on its own branch, cut from
+`origin/master` (AGENTS, "Branch From origin/master"). A step that a ruling
+in §8 turns down is skipped, not adapted.
+
+1. **The registry's identity blocks** (K7, the private repositories): `id`,
+   `derivation`, `idx_bump`, `public` and `adopted_at` on every unit's
+   record, each existing row reading `v1` or `v2`; the export `fleet check`
+   reads; the gate in the validator. Nothing else moves before this lands —
+   step 2 needs the bump and step 9 needs the gate.
+2. **`self` in the reference grammar**: `scripts/profile/plan.py`
+   (`KMS_ID_PATTERN`, `kms_references`), the Rust planner's two literals
+   (`crates/conwrt-profiles/src/secrets.rs`, held to the Python ones by
+   `crates/conwrt-profiles/tests/kms_reference.rs`), and the applier's
+   substitution from the identifier it read. With it the **binding rule**
+   (decision 1): a foreign identifier asked public-only, a private foreign
+   ask refused without the override, the override named in the run's log.
+3. **The identifier read at the identity gate**: `mac_probe()` beside the
+   specimen gate of `ensure_root_password` and `conwrt adopt`; a refusal on
+   `random`; the registry's identifier required to be the probe's.
+4. **The root password from the service, through the one setter**:
+   `ensure_root_password(provided=<reference>)`, with `replace=True` on the
+   run that moves a unit off v1/v2 and behind the key proof, and the record
+   of §5.5, step 7. The refusals that `build_plan` and
+   `ensure_root_password` raise today for a reference in the password's
+   place ("fleet identity v3, not built") lift for `self/root_pw` and stay
+   for everything else.
+5. **File consumers and public-half readbacks**: `ssh_hostkey` to
+   `/etc/dropbear/dropbear_ed25519_host_key` — 0600, root, dropbear restarted
+   from a session that stays open; `wg show … public-key` and `dropbearkey
+   -y` compared with the service's `public`; verdicts only in the log.
+6. **The preset on v3**: `fleet_identity` without a salt — the root password
+   and the management key from `self`, the hostname, the SSID, the
+   rogue-DHCP disarm and the marker as today
+   (`scripts/use_cases/fleet_identity.py`); the marker reading
+   `derivation=bip85-v1` and carrying the identifier and its bump, which are
+   not secret. The parts that carry a reference cannot be baked — a
+   first-boot script has no host to ask — and the builder keeps them out of
+   an image on its own (`_record_kms_references`,
+   `scripts/profile/builder.py`); the non-secret parts may still be. This is
+   mode A.
+7. **The use cases that take a key**: `wireguard-client` and
+   `wireguard-server` (`private_key` as `self/wg`; a peer's key as a
+   public-only ask; a preshared key under the override); the Wi-Fi keys,
+   which accept a reference already (README); and, if ADR-0018 keeps them on
+   the role list, `ap-nostr-id` and `vpn-node`. A reference where a value was
+   required, one use case per pull request.
+8. **The image side** (decisions 2–4): the literal password and the shared
+   parameters declared `fleet_wide` when so ruled; the random password out of
+   the bake when so ruled; README ("Root password after a flash", "Per-device
+   keys from the key service"), `docs/PROVISIONING.md`, `docs/PROFILE-V1.md`
+   and `config.example.toml` to match.
+9. **The proof of §9** on one bench unit the owner names, then the three runs
+   of its step 5.
+10. **Host-key pinning on the Python applier** (decision 15), if ruled.
+11. **The smaller rulings**: the `fleet-derive` rename (7), the recovery
+    record (17), the stderr rule (13), and the outage rule (6) in
+    `conwrt flash`.
+12. **Audit attribution** (decision 12): a line and an audit file per client
+    key, or the sshd change — the owner's hands for the second.
+13. **Then the re-adoption in the owner's order** (decision 9), the date,
+    and, after the last row: the retirement of the v1/v2 code paths —
+    `scripts/fleet_secrets.py`, the salt command's alias, the salt parameter
+    — in one last pull request.
+
+The state-fabric roadmap's S1 — the safe base as the default, whose root
+password and management key it records as "derived from the fleet salt" today
+— waits on steps 4 and 6.
