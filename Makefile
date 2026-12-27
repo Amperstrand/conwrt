@@ -431,13 +431,29 @@ ecm-rollback: ## NR7101: restore the modem's previous USB composition and remove
 ## ---------------------------------------------------------------------------
 
 FAILOVER_PLAYBOOK := ansible/playbooks/nr7101-failover.yml
-FAILOVER_RUN = ansible-playbook -i $(ESIM_INVENTORY) $(FAILOVER_PLAYBOOK) $(if $(HOST),-e ansible_host=$(HOST),) $(if $(LIMIT),--limit $(LIMIT),) $(ARGS)
+FAILOVER_RUN = ansible-playbook -i $(ESIM_INVENTORY) $(FAILOVER_PLAYBOOK) $(if $(HOST),-e ansible_host=$(HOST),) $(if $(LIMIT),--limit $(LIMIT),) $(if $(ALIAS),-e nr7101_failover_hostkey_alias=$(ALIAS),) $(ARGS)
 FAILOVER_REQUIRE_HOST = test -n "$(HOST)" || { echo "Usage: make $(1) HOST=<unit-ip>"; echo "Refusing to guess a default: a default address is a default unit."; exit 1; }
+## The seat the host-key pin is keyed on (conwrt#1466). Every ssh/scp to the
+## unit passes it as -o HostKeyAlias, so a different device at the same address
+## can neither satisfy nor invalidate the pin. A SEAT name — never a serial, a
+## MAC or an address. Override with ALIAS=<seat> when a host serves two units.
+FAILOVER_HOSTKEY_ALIAS ?= nr7101-bench
+FAILOVER_KNOWN_HOSTS ?= $$HOME/.ssh/known_hosts_nr7101
+FAILOVER_SSH_OPTS = -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+	-o UserKnownHostsFile=$(FAILOVER_KNOWN_HOSTS) \
+	-o HostKeyAlias=$(FAILOVER_HOSTKEY_ALIAS) -o ConnectTimeout=10
 
 failover-check: ## NR7101: prove the failover playbook parses (no network, contacts nothing)
 	@ansible-playbook -i $(ESIM_INVENTORY) $(FAILOVER_PLAYBOOK) --syntax-check
 	@echo "OK: failover playbook and role parse; nothing was contacted."
 ## Usage: make failover-check
+
+failover-hostkey: ## NR7101: is the device at HOST the one pinned for ALIAS? (read-only; prints both fingerprints)
+	@$(call FAILOVER_REQUIRE_HOST,failover-hostkey)
+	@sh tools/nr7101/hostkey-probe.sh $(HOST) \
+	  --alias $(FAILOVER_HOSTKEY_ALIAS) \
+	  --known-hosts $(FAILOVER_KNOWN_HOSTS) $(HOSTKEY_PROBE_ARGS)
+## Usage: make failover-hostkey HOST=192.0.2.10 [ALIAS=nr7101-bench]
 
 failover-converge: ## NR7101: install pbr + the failover daemon and verify on the node
 	@$(call FAILOVER_REQUIRE_HOST,failover-converge)
@@ -446,7 +462,7 @@ failover-converge: ## NR7101: install pbr + the failover daemon and verify on th
 
 failover-status: ## NR7101: read leg health and the selected uplink (read-only)
 	@$(call FAILOVER_REQUIRE_HOST,failover-status)
-	@ssh -o BatchMode=yes -o ConnectTimeout=10 root@$(HOST) '/usr/bin/nr7101-failover --status'
+	@ssh $(FAILOVER_SSH_OPTS) root@$(HOST) '/usr/bin/nr7101-failover --status'
 ## Usage: make failover-status HOST=192.0.2.10
 
 failover-verify: ## NR7101: both-directions fault-injection gate (needs two healthy legs)
@@ -455,7 +471,7 @@ failover-verify: ## NR7101: both-directions fault-injection gate (needs two heal
 ## Usage: make failover-verify HOST=192.0.2.10
 
 failover-tests: ## NR7101: hardware-free tests for the failover role
-	@python3 -m pytest tests/test_nr7101_failover_role.py -q
+	@python3 -m pytest tests/test_nr7101_failover_role.py tests/test_nr7101_failover_hostkey.py -q
 ## Usage: make failover-tests
 
 failover-dataplane: ## NR7101: execute the leg counter + mark policy on a real kernel (netns, needs sudo -n)

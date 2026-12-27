@@ -185,6 +185,25 @@ pbr rebuild overwrites it.
 
 ## Verification
 
+### The pin is keyed on the bench seat, not the address (conwrt#1466)
+
+The unit's SSH host key lives in `~/.ssh/known_hosts_nr7101`, keyed on the seat
+name in `nr7101_failover_hostkey_alias` (`nr7101-bench` by default) and passed
+as `-o HostKeyAlias` on every ssh and every `scp -O` the role makes. A different
+device at the bench address therefore cannot satisfy or invalidate the pin; it
+fails as "not the unit for this seat". The alias must be a seat, never a serial
+or a MAC (unit identifiers are operator-private), and the role asserts its
+shape.
+
+Before any of that, `make failover-hostkey HOST=<address>` reports what the
+address serves against what is pinned for the seat — key type and SHA256
+fingerprint of both, read without authenticating — and exits 0 match,
+1 mismatch, 2 unpinned. A mismatch says which device is wrong and refuses the
+tempting fix; neither clearing the pin nor switching host-key checking off is in
+this role, and nothing auto-repins. An existing bench whose pin was keyed on the
+old address needs one deliberate re-pin, documented in
+`docs/nr7101/FAILOVER-PBR.md`.
+
 The role asserts, from the node:
 
 - a pbr chain exists in the **live** nft ruleset (a committed uci file is not a

@@ -503,6 +503,88 @@ carries internet (`net=0`) is refused before the `ifdown` — faulting there mov
 a selection between two dead ends and then cannot prove the restore direction
 either, which is a red for a reason that is not a defect.
 
+### The host-key pin is keyed on the bench seat, not on the address (conwrt#1466)
+
+The role keeps the unit's SSH host key in `~/.ssh/known_hosts_nr7101`, and until
+this landed the entry was keyed on the **address**. On 2026-12-27 the bench
+address answered for different hardware — a TollGate unit whose portal is on
+:2051 — and the converge died on
+
+```
+@@@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!
+Offending ED25519 key in ~/.ssh/known_hosts_nr7101:1
+```
+
+Two things are wrong with that, and only one of them is cosmetic. The message
+reads as an attack on a device we own, when the likely cause is address reuse;
+and it silently invalidated a node-side run, because the box that answered was
+not the unit. `StrictHostKeyChecking=accept-new` is right to refuse there — the
+entry exists and differs — so the answer is not to soften the check. The two
+tempting resolutions, clearing the entry and switching host-key checking off,
+both turn an unanswered security question into a silent yes, and neither is in
+this repo. `ip neigh` cannot name the occupant either: the address is routed,
+not L2-adjacent, so the MAC discriminator used elsewhere is unavailable here.
+
+So the pin is keyed on the **device's seat**, not the address. Every ssh and
+scp the role makes to the unit passes `-o HostKeyAlias=<seat>`:
+
+- `nr7101_failover_hostkey_alias` (default `nr7101-bench`) is the seat name. It
+  is in the role's defaults and in the inventory's `ansible_ssh_common_args`,
+  and the two must agree: the play and the role's `scp -O` must look at the
+  same pin.
+- Both `opts=` sets in `tasks/main.yml` — the binary push and the STA-key
+  transfer — carry it. scp keys on the address unless it is handed the alias,
+  so a forwarded ssh alone would not be enough.
+- The name is a seat, never a serial or a MAC. Unit identifiers are
+  operator-private (see the note at the top of `ansible/inventory/nr7101.yml`),
+  and an alias built from one would both leak it and re-create this defect
+  under a new name. The role asserts the shape: lowercase letters, digits and
+  hyphens.
+- A different device at the bench address can now neither satisfy the pin nor
+  invalidate it. It simply fails as "not the unit for this seat".
+
+**The one-time re-key an existing bench needs.** A bench pinned before this
+change has its entry keyed on the old address, so the new alias-keyed lookup
+finds nothing and the first converge reports `unpinned`. That is the correct and
+intended answer — trust-on-first-use has not happened for the seat yet — and it
+is resolved once, deliberately, by the operator. The role never clears,
+re-pins or auto-trusts a key. Confirm out of band which box is meant (label,
+serial console, or the image you just flashed), then:
+
+```
+ssh -o HostKeyAlias=nr7101-bench \
+    -o UserKnownHostsFile=~/.ssh/known_hosts_nr7101 root@<the unit address>
+```
+
+and check the fingerprint it offers against the one you confirmed. The old
+address-keyed line can stay in the file; nothing looks it up any more, and
+deleting it by hand is a decision, not a step.
+
+**One glance, not a warning to interpret.** `make failover-hostkey` prints the
+key type and the SHA256 fingerprint of BOTH sides before anything authenticates:
+what the address actually serves (read with `ssh-keyscan`, so no login is
+attempted) and what is pinned for the seat (`ssh-keygen -F`). One
+machine-readable line, then a plain-English verdict:
+
+```
+hostkey-probe: alias=nr7101-bench address=192.0.2.10 served=ssh-ed25519 SHA256:AAA... pinned=ssh-ed25519 SHA256:BBB... verdict=mismatch
+```
+
+Three verdicts with three exit codes. `match` (0) — the address serves the
+pinned key. `mismatch` (1) — the device answering the address is not the one
+pinned for the seat, most likely address reuse by different hardware; the text
+names both fingerprints and says not to clear the pin. `unpinned` (2) — nothing
+is pinned for the seat yet, and the text states the exact one-time command
+above. A fourth code, 3, means nothing was served (off, rebooting, not listening
+on :22) and nothing was compared, which is not a verdict about the pin. The
+probe only reads: a mismatch leaves the known_hosts file byte-identical, and a
+test pins that.
+
+The role's board-identity refusal now names what it compared and what it found
+(`board-identity-mismatch: board_name=/tmp/sysinfo/board_name found=...
+expected=zyxel,nr7101`), so a foreign unit at the bench address reads as
+"wrong board" rather than as a red task with no explanation.
+
 ## Defects this work pinned
 
 | Defect | Evidence | Pinned by |

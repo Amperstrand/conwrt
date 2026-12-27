@@ -39,6 +39,34 @@ nr7101_failover_lan_device: br-lan
 # Where the controller keeps the unit's host key (override for another box).
 nr7101_failover_known_hosts: "~/.ssh/known_hosts_nr7101"
 
+# The SEAT the host-key pin is keyed on, passed to ssh/scp as -o HostKeyAlias.
+#
+# conwrt#1466: the pin used to be keyed on the ADDRESS. On 2026-12-27 the bench
+# address answered for different hardware (a TollGate unit, portal on :2051)
+# and the converge died on
+#
+#   @@@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!
+#
+# which reads as an attack on a device we own, and which silently invalidated a
+# node-side run against a box that was not the unit. `accept-new` is right to
+# refuse there — the entry exists and differs — so the fix is to key the pin on
+# the DEVICE rather than the address: a different box at the same IP can then
+# neither satisfy nor invalidate it.
+#
+# This is a SEAT name, never a serial or a MAC: unit identifiers are
+# operator-private (see ansible/inventory/nr7101.yml). `nr7101-bench` names
+# where the unit sits. Override it per bench — or per unit on a shared host —
+# and use the SAME value everywhere the pin is touched:
+#
+#   -e nr7101_failover_hostkey_alias=nr7101-bench-2
+#   make failover-hostkey HOST=192.0.2.10 ALIAS=nr7101-bench-2
+#
+# Changing it re-keys the pin, so an existing bench needs a deliberate one-time
+# re-pin: its current entry is keyed on the old address (or the old seat).
+# `tools/nr7101/hostkey-probe.sh` says which case a host is in and prints both
+# fingerprints; it never writes the pin.
+nr7101_failover_hostkey_alias: "nr7101-bench"
+
 # The pbr policy that steers LAN traffic. The daemon rewrites its `interface`
 # option, so it must be a policy this role owns.
 nr7101_failover_policy: nr7101_lan
