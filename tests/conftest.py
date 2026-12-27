@@ -335,7 +335,10 @@ def _ssh_egress_stub():
         return
     stub_dir = Path(tempfile.mkdtemp(prefix="conwrt-ssh-stub-"))
     log_path = _new_stub_log()
-    for tool in ("ssh", "scp", "sftp"):
+    # dbclient too (dropbear's client): the host guard asks a loopback
+    # destination as this host, and a dbclient to the unit was the one client
+    # neither asked nor stubbed (review 2).
+    for tool in ("ssh", "scp", "sftp", "dbclient"):
         stub = stub_dir / tool
         stub.write_text(
             "#!/bin/sh\n"

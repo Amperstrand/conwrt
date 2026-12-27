@@ -37,18 +37,28 @@ brings its own PATH (`env={"PATH": "/usr/bin:/bin"}`); a shell told to run a
 file (`sh script.sh` — its lines are not read); a stand-in wrapper that
 builds the real program's path at run time, or a binary under pytest's temp
 dir (one that names a listed program by absolute path, or `exec`s it, is
-refused); a process started through none of the entry points above (os.fork
-+ exec in C, multiprocessing's spawn and fork server, ctypes); a shell line
-whose words are built from variables, `sed -i`, `awk -i inplace`; a mount
-namespace. So a single test module may be run outside the namespace only
-after reading it — every spawn stubbed — and the whole tier, outside the
-namespace, is never run on a developer workstation. `make test` runs the
-tier under `unshare -U -r -n` where the host allows one; by hand:
+refused); a RENAMED COPY or hard link of a listed program (a symlink is
+classified by its target; a copy under another name is read as its name);
+an INTERPRETER'S OWN CODE (`python3 -c "open('/etc/x', 'w')"`, `perl -e
+'system(…)'` — a child interpreter that writes a file or runs a program by
+absolute path is in reach of neither layer; `awk`'s `system(…)` is read,
+its `| "cmd"` and `getline` are not); a process started through none of the
+entry points above (os.fork + exec in C, multiprocessing's spawn and fork
+server, ctypes); a shell line whose words are built from variables, `sed
+-i`, `awk -i inplace`; a program that runs a line of its own and is not in
+the tables (`expect`, `socat EXEC:`); a mount namespace. So a single test
+module may be run outside the namespace only after reading it — every spawn
+stubbed — and the whole tier, outside the namespace, is never run on a
+developer workstation. `make test` runs the tier under `unshare -U -r -n`
+where the host allows one; by hand:
 
     unshare -U -r -n sh -c 'ip link set lo up; exec python3 -m pytest tests -m "not integration and not bench and not live"'
 
-(AGENTS.md, "The Unit Tier Never Changes the Host"). Outside every run that
-loads tests/conftest.py: a test file run directly (`python tests/test_x.py`),
+(The shims enter PATH when pytest starts — after the `ip` that brings `lo`
+up. Putting tests/host-guard-shims on PATH by hand first makes THAT `ip` the
+shim: `lo` stays down and every loopback test fails.) (AGENTS.md, "The
+Unit Tier Never Changes the Host".) Outside every run that loads
+tests/conftest.py: a test file run directly (`python tests/test_x.py`),
 `make smoke`, the bats tests.
 
 The classifier is a pure function of the argv (`host_command_reason`), and
@@ -125,11 +135,13 @@ def _is_listed(program: str) -> bool:
 
 #: a shell line's redirect and what it writes to: `>` and `>>`, and the forms
 #: bash reads the same way — `>|` (noclobber's override) and `>&` (stdout and
-#: stderr) — with an optional fd in front (`2>`), and the target as one word,
-#: quoted or not. The target is then asked of `is_system_path`: `2>/dev/null`
-#: is on every second shell line and is not a change; `>| /etc/x` and
-#: `>> "$HOME/.bashrc"` are.
-_REDIRECT = re.compile(r""">>?[|&]?\s*(["']?)([^ \t"'<>|&;\n)]+)""")
+#: stderr) — with an optional fd in front (`2>`), and the target as ONE word,
+#: QUOTES INCLUDED — `""$HOME/.ssh/authorized_keys`, `/et""c/x`, `$'/etc/x'`:
+#: the shell splices the quotes away and writes the path (review 2's P2). The
+#: target is then asked of `is_system_path`, which strips them the same way:
+#: `2>/dev/null` is on every second shell line and is not a change;
+#: `>| /etc/x` and `>> ""$HOME/.bashrc` are.
+_REDIRECT = re.compile(r""">>?[|&]?\s*([^ \t<>|&;\n)]+)""")
 #: `x/../` inside a line: `/tmp/../etc/x` is `/etc/x`
 _DOT_DOT_SEGMENT = re.compile(r"""/[^/\s"'<>|;&()]+/\.\./""")
 
@@ -170,8 +182,19 @@ WRAPPERS: dict[str, _Wrapper] = {
     "command": _Wrapper(),
     "watch": _Wrapper(short_value=frozenset("egntxbcd"), long_value=frozenset({"--interval", "--exec", "--diffterm",
                                                                               "--color", "--exit"})),
-    # `busybox <applet> …`: the applet is the program
+    # `busybox <applet> …` and `toybox <applet> …`: the applet is the program,
+    # run inside the binary — never through PATH, where the shims would be
     "busybox": _Wrapper(),
+    "toybox": _Wrapper(),
+    # `script -c '<shell line>'`: the value is a shell line of its own
+    "script": _Wrapper(short_value=frozenset("c"), shell_value_short=frozenset("c")),
+    # programs that run a command line of their own in a new session, window or
+    # terminal: every word behind them is asked (`_LINE_RUNNERS` below)
+    "tmux": _Wrapper(),
+    "screen": _Wrapper(),
+    "xterm": _Wrapper(),
+    # `coproc [NAME] command …`: a shell keyword; every word behind it is asked
+    "coproc": _Wrapper(),
     # Executors: programs that run a later argument as the command. Each
     # takes what it takes of its own (taskset's mask, chroot's root, flock's
     # file, strace's `-o file`), and what the tables do not know is covered
@@ -192,6 +215,14 @@ WRAPPERS: dict[str, _Wrapper] = {
 _WRAPPER_DEPTH = 16
 #: the executors, for the record and the docs
 EXECUTORS = ("taskset", "chroot", "strace", "ltrace", "flock", "ionice", "chrt", "systemd-run", "parallel")
+#: programs that run a command line of their own (`tmux new-session -d
+#: 'sudo reboot'`, `screen -dm sudo reboot`, `xterm -e sudo reboot`,
+#: `coproc sudo …`): every word behind them is asked, quotes stripped and
+#: split as the shell would. Not read: what an interpreter's own code does
+#: (`awk 'BEGIN{system(…)}'` is read for `system(…)` alone; `perl -e`,
+#: `python3 -c` are a stated limit).
+LINE_RUNNERS = ("tmux", "screen", "xterm", "coproc")
+_AWK_SYSTEM = re.compile(r"""\bsystem\(\s*(["'])(.*?)\1\s*\)""", re.DOTALL)
 
 #: programs that change what a path operand names — refused when an operand
 #: is a system path (`tee -a /etc/fstab`, `chmod 644 /etc/passwd`, `chattr +i
@@ -211,8 +242,13 @@ _SYSTEM_ROOTS = ("/proc/sys", "/sys", "/etc", "/boot", "/root", "/usr", "/bin", 
 #: `>> ~/.ssh/authorized_keys` plants a key. Read for `~`, `$HOME`, `${HOME}`
 #: and every `/home/<user>`; the first path component decides. `/root` is a
 #: system root whole.
-_HOME_SYSTEM = frozenset({".ssh", ".bashrc", ".profile", ".bash_profile", ".bash_login", ".zshrc", ".zshenv",
-                          ".config", ".local", ".gnupg"})
+#: Left out on purpose: `.cache` — scratch (pytest's own basetemp may live
+#: under it); `.local/share` — already inside `.local`; `.npmrc`, `.pypirc`,
+#: `.curlrc`, `.wgetrc`, `.inputrc`, `.editorconfig` — tool preferences, not
+#: code a login or a shell runs.
+_HOME_SYSTEM = frozenset({".ssh", ".bashrc", ".profile", ".bash_profile", ".bash_login", ".bash_logout", ".zshrc",
+                          ".zshenv", ".zprofile", ".gitconfig", ".git-credentials", ".vimrc", ".vim", ".tmux.conf",
+                          ".netrc", ".config", ".local", ".gnupg", ".docker", ".kube", ".aws"})
 _HOME_PREFIXES = ("~/", "$HOME/", "${HOME}/")
 _DEV_SINKS = frozenset({"null", "stdout", "stderr", "zero", "full"})
 
@@ -279,13 +315,14 @@ def _split_simple_commands(line: str) -> list[str]:
 
 
 def _substitution_spans(piece: str) -> list[tuple[int, int]]:
-    """Where a simple command substitutes at run time — `$(…)` and `` `…` ``
-    — which runs HERE, whatever client the command itself is: the (start,
-    end) of each, parentheses and backticks included."""
+    """Where a simple command substitutes at run time — `$(…)`, bash's
+    process substitution `<(…)` and `` `…` `` — which runs HERE, whatever
+    client the command itself is: the (start, end) of each, parentheses and
+    backticks included."""
     spans: list[tuple[int, int]] = []
     index = 0
     while index < len(piece):
-        if piece.startswith("$(", index):
+        if piece.startswith(("$(", "<("), index):
             depth, end = 1, index + 2
             while end < len(piece) and depth:
                 depth += piece[end] == "("
@@ -304,21 +341,78 @@ def _substitution_spans(piece: str) -> list[tuple[int, int]]:
     return spans
 
 
+_LOOPBACK_DESTINATION = re.compile(r"^\[?(?:localhost\.?|::1|127\.\d+\.\d+\.\d+)\]?$")
+#: ssh options that take the next word as their value
+_SSH_VALUE_OPTIONS = frozenset({"-p", "-i", "-o", "-l", "-J", "-F", "-b", "-D", "-L", "-R", "-W", "-S", "-X", "-Y",
+                                "-Q", "-e", "-c", "-C"})
+
+
+def _loopback_command(words: list[str]) -> str | None:
+    """The shell line an ssh/dbclient client in *words* would run on THIS
+    host — its destination is loopback (`ssh localhost sudo reboot`,
+    `sshpass -p x ssh 127.0.0.1 'sudo reboot'`) — or None when the
+    destination is another machine. scp and sftp copy, and are asked by
+    their path (`_LOOPBACK_COPY`, below)."""
+    index = 0
+    while index < len(words):
+        client = os.path.basename(words[index].strip("\"'("))
+        if client not in _REMOTE_CLIENTS:
+            index += 1
+            continue
+        rest = words[index + 1:]
+        while rest and rest[0].startswith("-"):
+            option = rest.pop(0)
+            if option in _SSH_VALUE_OPTIONS and rest:
+                rest.pop(0)
+        if not rest:
+            return None
+        if os.path.basename(rest[0].strip("\"'(")) in _REMOTE_CLIENTS:
+            words, index = rest, 0              # `sshpass -p x ssh …`: the client it wraps
+            continue
+        if client in ("scp", "sftp"):
+            return None
+        destination = re.sub(r":\d+$", "", rest[0].split("@")[-1].strip("\"'"))
+        if _LOOPBACK_DESTINATION.match(destination):
+            return _unquote(" ".join(rest[1:]))
+        return None
+    return None
+
+
+def _loopback_copy_targets(words: list[str]) -> list[str]:
+    """scp/sftp operands that name loopback: `scp x localhost:/etc/x` writes
+    /etc/x here. The `host:path` is read as the path."""
+    targets = []
+    for word in words:
+        match = re.fullmatch(r"(?:[\w.-]+@)?(localhost|127\.\d+\.\d+\.\d+|\[::1\])(?::(\d+))?:(.*)", _unquote(word))
+        if match and match.group(3):
+            targets.append("/" + match.group(3).lstrip("/"))
+    return targets
+
+
 def _host_pieces(line: str) -> list[str]:
     """The line's simple commands, without what an ssh/scp/sftp client
     carries for the unit — the client's whole command, save what it
     substitutes, which runs here. `ssh root@… 'mtd write …'` is the unit's
     `mtd`; the `ip` after the `;` behind it, and the `$(ip …)` inside it,
-    are still this host's. Each substitution is a piece of its own, and is
-    blanked out of the command that holds it."""
+    are still this host's — and so is everything a client whose destination
+    is LOOPBACK carries (`ssh localhost 'sudo reboot'` runs on this
+    machine): its command is asked as a line of its own, a scp to loopback
+    as a copy into that path. Each substitution is a piece of its own, and
+    is blanked out of the command that holds it."""
     kept: list[str] = []
     for piece in _split_simple_commands(line):
         words = piece.split()
         remote = bool(words) and os.path.basename(words[0].strip("\"'(")) in _REMOTE_CLIENTS
         for start, end in reversed(_substitution_spans(piece)):
-            kept.append(piece[start + 2:end - 1] if piece.startswith("$(", start) else piece[start + 1:end - 1])
+            kept.append(piece[start + 2:end - 1] if piece.startswith(("$(", "<("), start) else piece[start + 1:end - 1])
             piece = piece[:start] + " " + piece[end:]
-        if not remote:
+        if remote:
+            here = _loopback_command(words)
+            if here:
+                kept.append(here)
+            for target in _loopback_copy_targets(words):
+                kept.append(f"cp -t {target} x")
+        else:
             kept.append(piece)
     return kept
 
@@ -336,10 +430,20 @@ def _normalise(line: str) -> str:
     return line
 
 
+def _unquote(path: str) -> str:
+    """What the shell leaves of a word's quotes: every `'` and `"` gone
+    wherever they sit, and the `$` of bash's `$'…'` before one. `$HOME`
+    keeps its `$` — it is not before a quote — so the variable is still
+    read for what it names."""
+    path = re.sub(r"\$(?=['\"])", "", path)
+    return path.replace("'", "").replace('"', "")
+
+
 def _normalise_path(path: str) -> str:
-    """Quotes off, one leading slash however many there were, `.` dropped and
-    `x/..` folded. A relative path stays relative: `etc/x` is not `/etc/x`."""
-    path = path.strip().strip("\"'")
+    """Quotes off — anywhere in the word, as the shell splices them — one
+    leading slash however many there were, `.` dropped and `x/..` folded. A
+    relative path stays relative: `etc/x` is not `/etc/x`."""
+    path = _unquote(path.strip())
     parts: list[str] = []
     for segment in path.split("/"):
         if segment in ("", "."):
@@ -468,6 +572,16 @@ _KEYWORDS = frozenset({"then", "do", "else", "if", "elif", "while", "until", "fo
                        "done", "function"})
 
 
+def _tokens(piece: str) -> list[str]:
+    """A simple command's words as the shell splits them: quotes and escapes
+    spliced out, a quoted phrase one word (`X="a b" sudo reboot` is three
+    words, and its command is sudo — a split on blanks made it `b`)."""
+    try:
+        return shlex.split(re.sub(r"\$(?=['\"])", "", piece), posix=True)
+    except ValueError:           # an unbalanced quote — a blanked substitution took half of one
+        return piece.split()
+
+
 def _piece_words(piece: str) -> list[str]:
     """The words of one simple command that can name a program: past the
     shell's keywords, its `NAME=value` words and its redirections (with the
@@ -475,7 +589,7 @@ def _piece_words(piece: str) -> list[str]:
     words: list[str] = []
     path_of_redirection = False
     in_case = False
-    for token in piece.split():
+    for token in _tokens(piece):
         if path_of_redirection:
             path_of_redirection = False
             continue
@@ -483,11 +597,9 @@ def _piece_words(piece: str) -> list[str]:
             path_of_redirection = token[-1:] in "<>&|"
             continue
         bare = token
-        while bare[:1] in ("(", "{", "\\", "!", "|", "&", ";"):
+        while bare[:1] in ("(", "{", "!", "|", "&", ";"):
             bare = bare[1:]
-        if bare[:2] in ("$'", '$"'):                 # ANSI-C and localized quoting: $'sudo …'
-            bare = bare[1:]
-        bare = bare.strip("\"'")
+        bare = _unquote(bare).replace("\\", "")     # what a blanked substitution left behind
         if not bare or _ASSIGNMENT.match(bare) or bare in _KEYWORDS:
             continue
         if in_case:
@@ -507,12 +619,53 @@ def _shell_commands(line: str) -> list[list[str]]:
     return [words for piece in _host_pieces(line) if (words := _piece_words(piece))]
 
 
+_QUOTED_SPAN = re.compile(r"""(["'])(.*?)\1""", re.DOTALL)
+
+
+def _awk_system_ask(text: str) -> Ask | None:
+    """`awk 'BEGIN{system("sudo reboot")}'`: what the program text hands to
+    system(…) is a shell line on this host. awk's `| "cmd"` and `getline` are
+    not read."""
+    for found in _AWK_SYSTEM.finditer(text):
+        ask = _shell_ask(found.group(2))
+        if ask is not None:
+            return Ask(f"as awk's system(…): {ask.reason}", ask.programs, ask.hard)
+    return None
+
+
+def _trap_actions(piece: str) -> list[str]:
+    """What `trap` will run: its action — the first quoted span after the
+    word, or the first word of its own that is not an option."""
+    after = piece.split(None, 1)
+    if len(after) < 2:
+        return []
+    quoted = _QUOTED_SPAN.search(after[1])
+    if quoted is not None:
+        return [quoted.group(2)]
+    for word in after[1].split():
+        if not word.startswith("-") and word not in ("EXIT", "INT", "TERM", "HUP", "ERR", "RETURN", "DEBUG", "0"):
+            return [_unquote(word)]
+    return []
+
+
 def _shell_piece_ask(piece: str) -> Ask | None:
     """One simple command of a shell line, asked as an argv: the first word
-    is the program — or whatever wrapper stands in front of it."""
+    is the program — or whatever wrapper stands in front of it. `trap
+    'sudo …' EXIT` runs its action on this host, now or at exit: asked as a
+    line of its own."""
     words = _piece_words(piece)
     if not words:
         return None
+    if words[0] == "trap":
+        for action in _trap_actions(piece):
+            ask = _shell_ask(action)
+            if ask is not None:
+                return Ask(f"as trap's action: {ask.reason}", ask.programs, ask.hard)
+        return None
+    if words[0] == "awk":
+        ask = _awk_system_ask(piece)
+        if ask is not None:
+            return ask
     ask = _argv_ask(words, shell=False)
     if ask is not None:
         return ask
@@ -542,7 +695,7 @@ def _system_redirect(pieces: list[str]) -> str | None:
     variable the rule cannot read is a limit."""
     for piece in pieces:
         for found in _REDIRECT.finditer(piece):
-            if is_system_path(found.group(2)):
+            if is_system_path(found.group(1)):
                 return found.group(0).strip()
     return None
 
@@ -664,8 +817,10 @@ def _argv_ask(argv: list[str], shell: bool) -> Ask | None:
         return None                 # `command -v sudo` asks where it is; nothing runs
     if program0 == "eval":
         # `eval sudo -n true`, `eval "eval sudo -n true"`: the rest is a shell
-        # line of its own, asked as one — as often as it nests
-        ask = _shell_ask(" ".join(argv[1:]))
+        # line of its own, asked as one — as often as it nests. Its arguments
+        # are unquoted first, as eval's own word would have been before it
+        # joined them (`eval $'sudo -n true'` is `sudo -n true` to eval).
+        ask = _shell_ask(" ".join(_unquote(word) for word in argv[1:]))
         if ask is not None:
             return Ask(f"behind `eval`: {ask.reason}", ask.programs, ask.hard)
         return None
@@ -694,14 +849,23 @@ def _argv_ask(argv: list[str], shell: bool) -> Ask | None:
             return ask
     if position > 0:
         # The words behind a wrapper are all asked, even where the walk did not
-        # land on them: an option the tables do not know must not let one through.
-        # What an ssh/scp/sftp client carries from its word on is the unit's.
+        # land on them: an option the tables do not know must not let one
+        # through. Read as the shell reads them — quotes and escapes spliced
+        # out, a quoted phrase split on its blanks (`tmux new-session -d
+        # 'sudo reboot'`) — except what an ssh/scp/sftp client carries, which
+        # is the unit's.
         for word in argv[1:]:
-            program = os.path.basename(word)
+            program = os.path.basename(word.strip("\"'("))
             if program in _REMOTE_CLIENTS:
                 break
-            if _is_listed(program):
-                return Ask(f"`{program}` changes the host it runs on (behind `{program0}`)", (program,))
+            for part in _unquote(word).replace("\\", "").split():
+                if _is_listed(os.path.basename(part)):
+                    return Ask(f"`{os.path.basename(part)}` changes the host it runs on (behind `{program0}`)",
+                               (os.path.basename(part),))
+    if program0 == "awk":
+        ask = _awk_system_ask(" ".join(argv[1:]))
+        if ask is not None:
+            return ask
     if shell:
         return _shell_ask(" ".join(argv))
     return None
@@ -877,11 +1041,15 @@ def _command_kind(words: list[str]) -> str:
 SHIM_DIR = Path(__file__).resolve().parent / "host-guard-shims"
 SHIM_EXIT = 126        # found by which(), refused as "not executable here"
 SHIM_MESSAGE = "conwrt tests: '{program}' is refused: the unit tier does not change the host (see tests/conftest.py)"
+#: `toybox` is shimmed though it is a wrapper, not a listed program: its
+#: applets run inside the binary, never through PATH, so a toybox on the host
+#: is the one way a listed program is reached without the shims seeing it.
+#: Nothing in the tree runs toybox; a test that needs it writes a stand-in.
 SHIM_PROGRAMS: tuple[str, ...] = tuple(sorted(
     set(HOST_MUTATING_PROGRAMS)
     | {"mkfs", "mkfs.ext2", "mkfs.ext3", "mkfs.ext4", "mkfs.vfat", "mkfs.fat", "mkfs.xfs", "mkfs.btrfs",
        "mkfs.ntfs", "mkfs.minix", "mkfs.cramfs"}
-    | {"ip6tables", "ebtables"}))
+    | {"ip6tables", "ebtables", "toybox"}))
 
 
 def shim_source(program: str) -> str:
@@ -1269,9 +1437,12 @@ _PLACEHOLDER_WORDS = frozenset({"x", "todo", "n", "a", "na", "reason", "tbd", "t
 
 
 def _is_a_reason(why: str) -> bool:
-    """Three words at least (letters or digits), and not every one of them a placeholder's."""
+    """Three words at least, ONE of them a real word — letters, three or
+    more, not a placeholder (`"x y z"` and `"1 2 3"` are counts, not
+    reasons) — and not every one of them a placeholder's."""
     words = re.findall(r"[^\W_]+", why.lower())
-    return len(words) >= 3 and not all(word in _PLACEHOLDER_WORDS for word in words)
+    real = [word for word in words if word.isalpha() and len(word) >= 3 and word not in _PLACEHOLDER_WORDS]
+    return len(words) >= 3 and bool(real)
 
 
 MODE_ENV = "CONWRT_HOST_GUARD"            # enforce (the default) | record

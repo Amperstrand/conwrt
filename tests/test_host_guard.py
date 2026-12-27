@@ -151,6 +151,59 @@ class TestTheRuleWalksPastEveryWrapper:
         assert set(host_guard.EXECUTORS) <= set(host_guard.WRAPPERS)
         assert not set(host_guard.EXECUTORS) & set(SHIM_PROGRAMS)
 
+    def test_toybox_is_walked_like_busybox_and_shimmed(self):
+        """Its applets run inside the binary, never through PATH: unseen by
+        layer 1 and by every shim, unless it is in both tables."""
+        for argv in (["toybox", "ip", "addr", "add", "1.2.3.4/24", "dev", "eth0"], ["toybox", "reboot"],
+                     ["toybox", "sh", "-c", "sudo -n true"], ["/usr/bin/toybox", "nft", "list"]):
+            reason = refuses(argv)
+            assert "changes the host" in reason or "names" in reason, (argv, reason)
+        for line in ("toybox ip addr add 1.2.3.4/24 dev eth0", "toybox sudo reboot", "toybox sh -c 'reboot'"):
+            refuses(["sh", "-c", line])
+        allows(["toybox", "echo", "hi"])
+        assert "toybox" in host_guard.WRAPPERS and "toybox" in SHIM_PROGRAMS
+        assert (SHIM_DIR / "toybox").read_text() == host_guard.shim_source("toybox")
+
+    def test_programs_that_run_a_line_of_their_own(self):
+        """`script -c '<line>'` asks the line; tmux, screen, xterm and coproc ask
+        every word behind them, split as the shell splits it; awk's system(…)
+        asks its string. An interpreter's own code is the stated limit."""
+        for argv in (["script", "-q", "-c", "sudo -n true", "/dev/null"], ["script", "-c", "ip link set eth0 up"],
+                     ["tmux", "new-session", "-d", "sudo reboot"], ["tmux", "new-session", "-d", "'sudo reboot'"],
+                     ["screen", "-dm", "sudo", "reboot"], ["screen", "-dmS", "x", "bash", "-c", "sudo -n true"],
+                     ["xterm", "-e", "sudo", "reboot"], ["xterm", "-hold", "-e", "sh", "-c", "ip link set eth0 up"],
+                     ["coproc", "sudo", "-n", "true"], ["coproc", "name", "ip", "link"],
+                     ["awk", 'BEGIN{system("sudo reboot")}'],
+                     ["sh", "-c", "tmux new-session -d 'sudo reboot'"], ["sh", "-c", "screen -dm sudo reboot"],
+                     ["sh", "-c", "xterm -e sudo reboot"], ["sh", "-c", "script -c 'sudo -n true' /dev/null"],
+                     ["sh", "-c", "coproc sudo -n true"], ["sh", "-c", "awk 'BEGIN{system(\"sudo reboot\")}'"],
+                     ["sh", "-c", "awk 'NR==1{system(\"echo 1 > /etc/x\")}' /etc/hosts"]):
+            reason = refuses(argv)
+            assert "changes the host" in reason or "redirects" in reason or "names" in reason, (argv, reason)
+        for argv in (["script", "-q", "-c", "echo hi", "/dev/null"], ["tmux", "new-session", "-d", "'echo hi'"],
+                     ["tmux", "ls"], ["screen", "-r"], ["xterm", "-e", "ls"], ["coproc", "echo", "hi"],
+                     ["awk", "{print $1}", "/etc/hosts"], ["awk", "-F:", "'/root/{print $1}'", "/etc/passwd"],
+                     ["awk", "-f", "prog.awk", "/etc/hosts"]):
+            allows(argv)
+        assert set(host_guard.LINE_RUNNERS) <= set(host_guard.WRAPPERS)
+        # the limit, pinned: an interpreter's own code is not read
+        allows(["perl", "-e", 'system("sudo -n true")'])
+        allows(["python3", "-c", "import subprocess; subprocess.run(['sudo', '-n', 'true'])"])
+        allows(["awk", "'NR==1{print | \"sudo -n true\"}'", "/etc/hosts"])
+
+    def test_the_program_word_is_read_as_the_shell_splits_it(self):
+        """`su''do`, `s\\udo`, `trap 'sudo …' EXIT`, `coproc sudo …`, `<(sudo …)`
+        and `X=\"a b\" sudo …` passed layer 1 (review 2: the shim was the net)."""
+        for line in ("su''do -n true", 'su""do -n true', "su'd'o -n true", "s\\udo -n true", "sudo -n true",
+                     "trap 'sudo -n true' EXIT", 'trap "sudo -n true" INT', "trap sudo -n true EXIT",
+                     "coproc sudo -n true", "coproc name ip link set eth0 up", "cat <(sudo -n true)",
+                     "X=\"a b\" sudo reboot", "X='a b' ip link set eth0 up", "FOO=\"x y\" Z=1 reboot",
+                     "diff <(ip addr show) <(true)", "echo $(trap 'sudo -n true' EXIT)"):
+            refuses(["sh", "-c", line])
+        for line in ("X=\"a b\" echo hi", "X='a b' ls", "echo \"a b\"", "trap 'echo done' EXIT", "trap echo EXIT",
+                     "coproc cat file", "cat <(echo hi)", "echo a > \"$HOME/x y\""):
+            allows(["sh", "-c", line])
+
     def test_what_the_executors_schedule_is_listed(self):
         """`at` and `batch` run their stdin's commands later, on this host: listed, like crontab."""
         for argv in (["at", "now"], ["batch"], ["atq"], ["atrm", "1"], ["crontab", "-e"]):
@@ -283,6 +336,38 @@ class TestTheRuleReadsRedirectsAndOperands:
         for path in ("~/notes.txt", "/home/u/notes.txt", "/var/tmp/x", "/tmp/x", "etc/x", "/var/x"):
             assert not is_system_path(path), path
 
+    def test_a_redirect_target_with_quotes_in_or_around_it(self):
+        """Review 2's P2: the shell splices quotes out of a word, wherever they
+        sit, and writes the path — `""$HOME/.ssh/authorized_keys` lands with no
+        privilege and no shim. The target is read whole and unquoted as the
+        shell does it."""
+        for line in (">""/etc/x", ">''/etc/x", ">/et\"\"c/x", ">>\"\"$HOME/.ssh/authorized_keys", ">$'/etc/x'",
+                     ">\"$HOME\"/.bashrc", ">'/et''c/x'", ">$'/et''c/x'", ">>\"\"$HOME/.bashrc", ">\'\'/root/.ssh/authorized_keys",
+                     "echo k >>\"\"$HOME/.ssh/authorized_keys", "echo 1 >\'\'/etc/x"):
+            assert "redirects into the system" in refuses(["sh", "-c", line]), line
+            assert "redirects into the system" in refuses(line, shell=True), line
+        for line in ('echo x >"$HOME/x"', "echo x > /tmp/x", "echo x 2>/dev/null", ">/dev/null 2>&1", "echo x | tee /tmp/x",
+                     "cat /etc/passwd > /tmp/x", "echo x >| /tmp/y", 'echo x >"$HOME/out file"'):
+            allows(["sh", "-c", line])
+            allows(line, shell=True)
+
+    def test_the_accounts_own_files_widened(self):
+        """`>>~/.gitconfig` passed review 2: the account's git, vim, logout, zsh
+        and netrc files, its credentials and its tool logins are the account's.
+        Left out on purpose: `.cache` (scratch — the tier's own basetemp may
+        live under it) and tool preferences that run nothing (`.npmrc`)."""
+        for line in ("echo x >>~/.gitconfig", "echo x >>$HOME/.git-credentials", "echo x >>~/.vimrc",
+                     "echo x >>~/.bash_logout", "echo x >>~/.zprofile", "echo x >>~/.netrc",
+                     "echo x >~/.docker/config.json", "echo x >~/.kube/config", "echo x >~/.aws/credentials",
+                     "echo x >>~/.tmux.conf", "echo x >>~/.vim/vimrc", "echo x >>/home/u/.gitconfig",
+                     "echo x >>$HOME/.aws/credentials"):
+            assert "redirects into the system" in refuses(["sh", "-c", line]), line
+        for line in ("echo x >>~/.cache/conwrt/x", "echo x >>~/.npmrc", "echo x >>$HOME/notes.txt"):
+            allows(["sh", "-c", line])
+        for args in (["cp", "x", "~/.gitconfig"], ["tee", "~/.aws/credentials"], ["rm", "-rf", "~/.docker"]):
+            refuses(args)
+        assert not is_system_path("~/.cache/x")
+
     def test_directory_options_are_destinations(self):
         for args in (["cp", "-t", "/etc", "x", "y"], ["mv", "--target-directory=/etc", "x"], ["mv", "--target", "/etc", "x"],
                      ["install", "x", "/usr/bin/x"], ["rsync", "-a", "src/", "/var/lib/"],
@@ -332,6 +417,22 @@ class TestTheRuleLeavesTheUnitsCommandsAlone:
                      "dbclient -y root@192.168.1.1 'echo 1 > /etc/x'"):
             allows(["sh", "-c", line])
             allows(line, shell=True)
+
+    def test_an_ssh_client_to_loopback_is_this_host(self):
+        """`ssh localhost sudo reboot` runs the command here: asked as a line of
+        this host's, while any other destination stays the unit's. scp to
+        loopback is a copy into that path."""
+        for line in ("ssh localhost sudo reboot", "ssh 127.0.0.1 'sudo reboot'", "ssh [::1] 'ip link set eth0 up'",
+                     "ssh -p 22 localhost 'sudo -n true'", "sshpass -p x ssh localhost 'sudo reboot'",
+                     "sshpass -e ssh 127.0.0.1 'ip link set lo up'", "ssh user@localhost reboot",
+                     "scp x localhost:/etc/x", "scp x 127.0.0.1:/root/.ssh/authorized_keys",
+                     "dbclient localhost 'echo 1 > /etc/x'", "ssh localhost 'echo 1 > ~/.bashrc'"):
+            refuses(["sh", "-c", line])
+        for line in ("ssh localhost", "ssh -p 22 localhost", "ssh root@192.0.2.9 'sudo reboot'",
+                     "ssh -p 22 192.0.2.9 'sudo reboot'", "sshpass -p x ssh 192.0.2.9 'sudo reboot'",
+                     "scp x root@192.0.2.9:/etc/x", "scp x localhost", "dbclient -y root@192.0.2.9 'echo 1 > /etc/x'",
+                     "ssh localhost 'echo hi'", "ssh localhost 'ls /etc'"):
+            allows(["sh", "-c", line])
 
     def test_what_this_host_does_next_to_an_ssh_client_is_this_hosts(self):
         for line in ("ssh root@192.168.1.1 reboot; ip link set eth0 up",
@@ -689,6 +790,8 @@ class TestTheShims:
         shell, or path-operand program does — `| tee` and `chmod +x` are on every second line."""
         assert set(host_guard.HOST_MUTATING_PROGRAMS) <= set(SHIM_PROGRAMS)
         for name in (*host_guard.WRAPPERS, "sh", "bash", "tee", "chmod", "chown", "rm", "cp", "mv", "find", "ssh"):
+            if name == "toybox":               # the one wrapper that is shimmed too: its applets bypass PATH
+                continue
             assert name not in SHIM_PROGRAMS, name
             assert not (SHIM_DIR / name).exists()
         for program in ("sudo", "ip", "ifconfig", "route", "nmcli", "networksetup", "nft", "iptables", "tc", "brctl",
@@ -731,6 +834,8 @@ class TestTheShims:
             if found:
                 assert Path(found).resolve().parent != SHIM_DIR.resolve(), program
         assert subprocess.run(["which", "sudo"], capture_output=True).returncode == 0
+        # dbclient is the egress stub's now too (review 2: the one client neither asked nor stubbed)
+        assert "conwrt-ssh-stub" in (shutil.which("dbclient") or "")
 
     @pytest.mark.usefixtures("session_guard_aside", "own_shim_log")
     def test_probes_that_run_the_program_conclude_unavailable(self):
@@ -912,7 +1017,8 @@ class TestTheHooksAsTheRunSeesThem:
         assert "needs a reason" in result.stdout.str() + result.stderr.str()
 
     @pytest.mark.parametrize("reason", [".", "-", "x", "todo", "n/a", "reason", "tbd", "  .  ", "todo todo todo",
-                                        "because", "needs sudo", "...", "xxx"])
+                                        "because", "needs sudo", "...", "xxx", "x y z", "1 2 3", "a b c d e",
+                                        "todo tbd na reason x"])
     def test_a_placeholder_reason_is_no_reason(self, pytester, monkeypatch, reason):
         """A few words that say what the test does to the host, and why it must —
         not a mark that says nothing (the review's `reason="."` passed the gate)."""
@@ -927,14 +1033,16 @@ class TestTheHooksAsTheRunSeesThem:
         assert "needs a reason of a few words" in result.stdout.str() + result.stderr.str(), reason
         assert "guard is active" not in result.stdout.str()       # never opted in
 
-    def test_a_reason_of_a_few_words_is_a_reason(self, pytester, monkeypatch):
-        result = _nested(pytester, monkeypatch, """
+    @pytest.mark.parametrize("reason", ["the test is about what sudo prints", "needs sudo here", "a b    here"])
+    def test_a_reason_of_a_few_words_is_a_reason(self, pytester, monkeypatch, reason):
+        """Three words at least, one of them a real word of three letters or more."""
+        result = _nested(pytester, monkeypatch, f"""
             import pytest
             import host_guard
 
-            @pytest.mark.host_command(reason="the test is about what sudo prints")
+            @pytest.mark.host_command(reason={reason!r})
             def test_it():
-                assert host_guard._session().opted_in == "host_command(reason='the test is about what sudo prints')"
+                assert host_guard._session().opted_in == "host_command(reason={' '.join(reason.split())!r})"
         """)
         result.assert_outcomes(passed=1)
 
