@@ -858,10 +858,16 @@ def _argv_ask(argv: list[str], shell: bool) -> Ask | None:
             program = os.path.basename(word.strip("\"'("))
             if program in _REMOTE_CLIENTS:
                 break
-            for part in _unquote(word).replace("\\", "").split():
-                if _is_listed(os.path.basename(part)):
-                    return Ask(f"`{os.path.basename(part)}` changes the host it runs on (behind `{program0}`)",
-                               (os.path.basename(part),))
+            # A line runner's words are a command split on its blanks
+            # (`tmux new-session -d 'sudo reboot'`); every other wrapper's are
+            # taken whole — a `sh -c` script behind `busybox` is a line, asked
+            # by command position, not a bag of words (`at` in its prose).
+            parts = [program]
+            if program0 in LINE_RUNNERS:
+                parts += [os.path.basename(part) for part in _unquote(word).replace("\\", "").split()]
+            for part in parts:
+                if _is_listed(part):
+                    return Ask(f"`{part}` changes the host it runs on (behind `{program0}`)", (part,))
     if program0 == "awk":
         ask = _awk_system_ask(" ".join(argv[1:]))
         if ask is not None:

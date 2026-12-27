@@ -186,6 +186,15 @@ class TestTheRuleWalksPastEveryWrapper:
                      ["awk", "-f", "prog.awk", "/etc/hosts"]):
             allows(argv)
         assert set(host_guard.LINE_RUNNERS) <= set(host_guard.WRAPPERS)
+        # A `sh -c` script behind a wrapper is a LINE, asked by command position —
+        # not a bag of words (CI's first run on this fix refused the mesh11sd
+        # blocks, whose prose says "at" and "reboot").
+        script = ('set -e\nf=/tmp/x/usr/sbin/mesh11sd\nhave=$(sha256sum "$f" | cut -d\' \' -f1)\n'
+                  'echo "mesh11sd: not applied; a replaced mesh vif will still reboot the node at the next start" >&2\n'
+                  '[ -f /tmp/x/orig ] || cp -p "$f" /tmp/x/orig\n')
+        allows(["busybox", "sh", "-c", script])
+        allows(["sh", "-c", script])
+        allows(["nohup", "sh", "-c", "echo done at last"])
         # the limit, pinned: an interpreter's own code is not read
         allows(["perl", "-e", 'system("sudo -n true")'])
         allows(["python3", "-c", "import subprocess; subprocess.run(['sudo', '-n', 'true'])"])
