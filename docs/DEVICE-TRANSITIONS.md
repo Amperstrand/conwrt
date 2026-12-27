@@ -86,8 +86,8 @@ B and X are defined in [STATE-VERDICT.md](STATE-VERDICT.md).
   "from": ["any"], "to": "fresh",
   "via": "recovery-http",
   "class": "B",
-  "expected_time": {"seconds": 1500, "kind": "declared",
-                    "source": "models/dlink-covr-x1860-a1.json: flash_methods.recovery-http.flash_time_seconds"},
+  "expected_time": {"seconds": 1500, "kind": "upper-bound",
+                    "source": "models/dlink-covr-x1860-a1.json: flash_methods.recovery-http.flash_time_seconds, taken as the bound on the wait: tested_hardware.recovery-http notes about 90 s for the stock image's boot, AGENTS.md (D-Link Recovery Flashing) 15 to 20 minutes or more on the dual-image path"},
   "preconditions": {"backups": false, "notes": [
     "the recovery HTTP stack serves exactly one request: detection goes ARP-only and the POST is that request (one_request_recovery)",
     "the dual-image boot takes 15 to 20 minutes or more; do not call the flash failed before about 25 minutes of silence (AGENTS.md, D-Link Recovery Flashing)"
@@ -100,28 +100,51 @@ B and X are defined in [STATE-VERDICT.md](STATE-VERDICT.md).
 }
 ```
 
-A row carries all nine keys. `make validate-models` refuses:
+A row carries all nine keys (`writes` is a tenth, on an R row). `make
+validate-models` refuses:
 
 - a row without its **class**, **expected time**, **preconditions** or
   **recovery ladder**;
 - an `expected_time` that is not `{seconds, kind, source}` (kind `measured`,
-  `declared` or `upper-bound`) or the explicit `{unknown: true, resolves_by}`;
+  `declared` or `upper-bound`) or the explicit `{unknown: true, resolves_by}`:
+  a `source` or `resolves_by` that is a placeholder (TODO, TBD, a question
+  mark), and a `measured` time whose `source` does not cite `tested_hardware`;
 - a recovery rung that is not a known door (`door`, `proven`, `source`) or
   the explicit `{door: "unknown", resolves_by}`;
 - **a row with an unknown time or an unknown rung whose class is not `X`**, a
-  `B` or `C` row with an empty ladder, or an `R` row with a rung (nothing to
-  recover);
+  `B` or `C` row with an empty ladder, and an `R` row with a rung (nothing to
+  recover) or without `writes: "nothing"` (its proof); `writes` on any other
+  class;
+- **a class X row with no reason the table names**, and a row that is not X
+  although it has one. The reasons: an unknown time, an unknown or missing
+  rung, an untested method, no proven rung, too few escape hatches (a config
+  row on a species whose record holds fewer than two), a known-broken envelope;
+- **a class B row whose method is not marked tested** in the model's
+  `tested_hardware` (`tested: true`; `known_good` is not a test), **or whose
+  ladder has no proven rung**. B is earned — see "What moves a row from X to
+  B" in [STATE-VERDICT.md](STATE-VERDICT.md);
 - a flash method without exactly one row, a missing `converge` or
   `apply-role` row, a boot-layer row whose `via` is no flash method, a class
-  on the wrong layer (C on boot, B on config);
+  on the wrong layer (C on boot, B on config), a config row with no
+  precondition `notes`, a boot row without `backups`;
+- `from` with `any` beside other states, and `to: "any"`: a destination is a
+  state of the row's layer, never `any`;
 - a rung of a kind the record can show — `serial-console`, `tftp`,
-  `recovery-http`, `multicast`, `netboot`, `host-media`, `stock-ssh`,
-  `stock-ftp`, `stock-web-admin` — when the model's own record does not carry
-  it (never through prose: the MF286D's "no-serial entry" grounds no serial
-  door), or whose `via` names a method that is not that kind of door;
+  `recovery-http` (a recovery address and an upload endpoint reached by a
+  button on a recovery subnet: a stock web UI's upload endpoint is not one),
+  `multicast`, `netboot`, `host-media`, `stock-ssh`, `stock-ftp`,
+  `stock-web-admin` — when the model's own record does not carry it (never
+  through prose: the MF286D's "no-serial entry" grounds no serial door), or
+  whose `via` names a method that is not that kind of door;
 - a rung claiming `proven` through a method the record does not mark tested
-  (`tested_hardware`, or `known_good: true`), and a `proven` rung with no
-  method behind it and no `proven_by`.
+  — by `via`, or by `proven_by` where the rung names no `via`: `proven_by`
+  must name a flash method of this model that shows that door and that the
+  record marks tested. `proven` with neither is refused;
+- **a door the record cannot show, proven**: `vendor-reimage`,
+  `second-slot`, `deadman`, `link-local` and `failsafe` are rumors in the
+  table, and `vendor-reimage` and `second-slot` must name `via` the method
+  that is the door (the vendor's loader; the method whose record shows the
+  slot). What would ground each is in STATE-VERDICT.md.
 
 When adding a flash method: add its row in the same change, with the four
 parts. An honest `{unknown: true, resolves_by: "…"}` for a time or a rung is
@@ -130,7 +153,15 @@ bench read resolves it. `proven` means exercised end to end under the
 identity that will use it; everything else in the record is `rumor`
 ([DEVICE-ONBOARDING-PLAYBOOK.md](DEVICE-ONBOARDING-PLAYBOOK.md), P2). A
 boot-layer row states `backups`: whether a bank of what the write touches
-must exist first (P1).
+must exist first (P1). A precondition names only doors the model has: the
+adoption note on `converge` cites a TFTP lifeline only where the model has a
+TFTP door.
+
+A method whose first stage runs from RAM ends in `initramfs`, not `fresh`:
+the NR7101's `zycast` (`post_flash`: "STAGE-1 IS RAM-ONLY BY DESIGN"), the
+WS-AP3915i's `tftp` (`run boot_net`), the Lyra's `wifi-sta-flash`. The
+species' route to a durable `fresh` is then its `sysupgrade` row with
+`from: ["fresh", "initramfs"]`.
 
 `scripts/transitions_table.py` is the reader: `refusal_reasons(model, row)`
 says why a row is X, `backup_required(model, method)` is what

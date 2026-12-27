@@ -86,27 +86,40 @@ known to be in each state it names, and every model's transition table validates
   question (is this unit `fresh` for the model, on its pinned release); the other five
   names are the probe layer's to read.
 - A transition table in every `models/*.json`: 29 models, 125 rows — one per flash method
-  (67) plus `converge` and `apply-role` on every model (58). By class: R 1, C 58, B 22,
-  X 44. `make validate-models` refuses a row that lacks its class, expected time,
-  preconditions or recovery ladder, a row whose rung names a door the model's record does
-  not carry, and a row that is not X although it has a reason to be refused. The format
-  is in [DEVICE-TRANSITIONS.md](../DEVICE-TRANSITIONS.md) §3.
+  (67) plus `converge` and `apply-role` on every model (58). By class: R 1, C 46, B 7,
+  X 71. `make validate-models` refuses a row that lacks its class, expected time,
+  preconditions or recovery ladder; a row whose rung names, of the nine door kinds the
+  record can show, a door the model's record does not carry; a rung that claims a door
+  proven through a method the record does not mark tested; a class B row whose method is
+  not marked tested or whose ladder has no proven rung; a config row on a species whose
+  record holds fewer than two escape hatches; and a row that is X without a reason the
+  table names, or not X with one. A door the record cannot show is a rumor in the table
+  (which of the five, and what would ground each: [STATE-VERDICT.md](../STATE-VERDICT.md)).
+  The format is in [DEVICE-TRANSITIONS.md](../DEVICE-TRANSITIONS.md) §3.
 - The four standing-in keys are absorbed, each fact in one place: `risk`, `doors_kept`
   and `rollback` migrated into their rows; `backup_required` derived, in its one reader,
   from the transition's precondition. `resources_required` and `envelope` stay on the
   flash methods, joined to their row by `via`.
 - 35 unknown times and 14 unknown rungs, each an explicit value that names the bench
-  read resolving it, each forcing its row to class X. That is why 44 rows are X: among
-  them every `sysupgrade` (no model records its time) and every model whose only method
-  is `sysupgrade` (no recovery door is recorded).
+  read resolving it, each forcing its row to class X. That is why 71 rows are X: every
+  `sysupgrade` (no model records the time of the whole transition; until one is timed and
+  banked species-level in `tested_hardware`, the row stays X), 45 rows on a method the
+  record does not mark tested, 33 with no proven rung, the two config rows on each of six
+  species whose record holds one escape hatch, and one known-broken method. Before the
+  review of PR #1463 the census read R 1, C 58, B 22, X 44; the bar for B and the hatch
+  count are the conservative reading of D1 and D7 and are the owner's to reverse.
 
 **What a bench lane owes** (under the envelope; this lane touched no unit). The unit
 reads are listed with model, state and door in [STATE-VERDICT.md](../STATE-VERDICT.md),
 "What remains": `layers.boot` read `declared` from a unit known `fresh`, `differs`
 naming `initramfs` from a unit known to run from RAM, `unknown` from a collector answer
 with no root read; `layers.config` read on all four from the COVR-X1860 and the VM; and,
-for the tables, the time of a `sysupgrade` per model and the door that answers after a
-failed write on each row with an unknown rung. The gate below is not met until those are
+for the tables, the time of a `sysupgrade` per model — timed on a unit and banked
+species-level in that model's `tested_hardware`, which the row's `source` then cites —
+the method run on hardware where the record does not mark it tested, one door exercised
+end to end on each model with no proven rung, the door that answers after a failed write
+on each row with an unknown rung, and a second escape hatch recorded for the six species
+that hold one. The gate below is not met until those are
 banked.
 
 ## S3 — The gated transition verb
