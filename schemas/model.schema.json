@@ -494,7 +494,7 @@
         "note": { "type": "string" },
         "writes": {
           "const": "nothing",
-          "description": "Class R's proof, in the row: the transition writes nothing to the unit. Required on an R row; on any other row it is a contradiction (scripts/transitions_table.py also refuses it for a method whose resources include a write)."
+          "description": "Class R's proof, in the row: the transition writes nothing to the unit. Required on an R row; on any other row it is a contradiction (scripts/transitions_table.py also refuses it for a method whose resources include a write, and for a row that ends in `fresh` or `stock`: an installed system was written). A RAM-only boot ends in `initramfs`."
         }
       },
       "allOf": [

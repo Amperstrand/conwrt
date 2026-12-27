@@ -114,7 +114,12 @@ validate-models` refuses:
 - **a row with an unknown time or an unknown rung whose class is not `X`**, a
   `B` or `C` row with an empty ladder, and an `R` row with a rung (nothing to
   recover) or without `writes: "nothing"` (its proof); `writes` on any other
-  class;
+  class; and `writes: "nothing"` on a row whose method requires a write
+  resource (`bootenv-write`, `usb-storage`, `sd-card`, `usb-data-link`) **or
+  whose destination is `fresh` or `stock`** — an installed system was written
+  whatever the method declares (the second review of PR #1463 found `R`
+  accepted on `recovery-http`, which declares no write resource); a RAM-only
+  boot ends in `initramfs`;
 - **a class X row with no reason the table names**, and a row that is not X
   although it has one. The reasons: an unknown time, an unknown or missing
   rung, an untested method, no proven rung, too few escape hatches (a config

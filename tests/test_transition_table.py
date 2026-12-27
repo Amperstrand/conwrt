@@ -561,21 +561,57 @@ def test_a_door_the_record_cannot_show_is_never_proven() -> None:
         assert any(f"rung '{door}' must name via the flash method" in p for p in tt.table_problems(orphan)), door
 
 
+def _ram_only_boot(f: dict, **over: object) -> dict:
+    """The fixture with its sysupgrade row made a RAM-only boot: from the
+    bootloader into the in-RAM system, writing nothing (the WS-AP3915i's TFTP
+    boot, the Pi's netboot-rescue)."""
+    return _edited(
+        f, "sysupgrade",
+        **{"id": "bootloader-to-initramfs.sysupgrade", "from": ["bootloader"], "to": "initramfs",
+           "class": "R", "recovery_ladder": [], "writes": "nothing", **over},
+    )
+
+
 def test_a_row_that_writes_nothing_says_so_and_cannot_sit_on_a_method_that_writes() -> None:
-    # R without the proof: the schema refuses; with it: complete
+    # R without the proof: the schema refuses; with it, and ending in the
+    # in-RAM system: complete (R never ends in an installed system — next test)
     bare = _edited(_fixture(), "sysupgrade", **{"class": "R", "recovery_ladder": []})
     assert any("'writes' is a required property" in m for m in _schema_errors(bare))
-    read_only = _edited(_fixture(), "sysupgrade", **{"class": "R", "recovery_ladder": [], "writes": "nothing"})
+    read_only = _ram_only_boot(_fixture())
     assert not _schema_errors(read_only)
     assert not tt.table_problems(read_only)
     assert tt.refusal_reasons(read_only, tt.rows_for(read_only, "sysupgrade")[0]) == []
-    # the proof on a method that writes: a contradiction, refused
+    # the proof on a method that writes: a contradiction, refused wherever
+    # the row says it ends
     writer = _fixture()
     writer["flash_methods"]["sysupgrade"]["resources_required"].append("bootenv-write")
     writer["transitions"][0].update({"class": "R", "recovery_ladder": [], "writes": "nothing"})
     assert any("says writes nothing, but method sysupgrade requires bootenv-write" in p for p in tt.table_problems(writer))
+    assert any("requires bootenv-write" in p for p in tt.table_problems(_ram_only_boot(writer)))
     # and writes on any other class: a contradiction, the schema refuses
     assert any("'R' was expected" in m for m in _schema_errors(_edited(_fixture(), "sysupgrade", writes="nothing")))
+
+
+def test_r_never_ends_in_an_installed_system() -> None:
+    # the second review of PR #1463 (N1): the write-resource rule fired only
+    # on a method that declares one, so `class: R` + `writes: "nothing"` was
+    # accepted on recovery-http, which declares none. A row that ends in an
+    # installed system wrote something, whatever its method declares
+    for via in ("sysupgrade", "recovery-http"):
+        for to in ("fresh", "stock"):
+            planted = _edited(_fixture(), via, to=to, **{"class": "R", "recovery_ladder": [], "writes": "nothing"})
+            problems = tt.table_problems(planted)
+            assert any(f"the row ends in {to}, an installed system" in p for p in problems), (via, to, problems)
+    # the schema admits the shape: the table is the one that refuses it
+    planted = _edited(_fixture(), "recovery-http", **{"class": "R", "recovery_ladder": [], "writes": "nothing"})
+    assert not _schema_errors(planted)
+    assert tt.table_problems(planted)
+    # the same row ending in the in-RAM system is right: a RAM-only boot
+    # writes nothing, and its destination says so
+    ram_only = _edited(
+        planted, "recovery-http", **{"id": "bootloader-to-initramfs.recovery-http", "from": ["bootloader"], "to": "initramfs"}
+    )
+    assert not tt.table_problems(ram_only)
 
 
 @pytest.mark.parametrize(
@@ -613,7 +649,7 @@ def test_an_absent_class_is_reported_once_and_as_itself() -> None:
 
 
 def test_an_r_row_is_complete_with_an_empty_ladder() -> None:
-    read_only = _edited(_fixture(), "sysupgrade", **{"class": "R", "recovery_ladder": [], "writes": "nothing"})
+    read_only = _ram_only_boot(_fixture())
     assert not _schema_errors(read_only)
     assert not tt.table_problems(read_only)
     assert tt.refusal_reasons(read_only, tt.rows_for(read_only, "sysupgrade")[0]) == []

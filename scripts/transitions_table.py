@@ -20,6 +20,11 @@ because it needs the whole model:
   model that the record marks tested (`tested_hardware` with `tested:
   true`; `known_good` is not a test);
 - the bar for class B: a tested method and at least one proven rung;
+- what `writes: "nothing"` cannot sit on: a method that requires a write
+  resource, or a destination that is an installed system (`fresh`,
+  `stock`) — class R is a read, or a RAM-only boot that ends in
+  `initramfs`; and, for the two ungrounded doors that name a method, that
+  the method reaches the unit through the vendor's own machinery;
 - the refusal: `refusal_reasons` says why a row is X, so `make
   validate-models` fails a row that is X for a reason the table does not
   name — and a row that is X with no reason at all.
@@ -81,6 +86,13 @@ BACKUP_ENVELOPE = "partition-backup"
 #: from. A row that says `writes: "nothing"` cannot have a method that
 #: requires one of them.
 WRITE_RESOURCES = frozenset({"bootenv-write", "usb-storage", "sd-card", "usb-data-link"})
+
+#: The destinations that are an installed system. A row that says
+#: `writes: "nothing"` cannot end in one, whatever its method declares: an
+#: installed system was written (the second review of PR #1463, N1 — a class R
+#: row was accepted on `recovery-http` because that method declares no write
+#: resource). A RAM-only boot ends in `initramfs`.
+INSTALLED_STATES = ("fresh", "stock")
 
 #: Doors that reach a unit after a failed config write, beyond the link-local
 #: door every OpenWrt unit has (ADR-0018 D3, invariant 6): a serial console,
@@ -313,12 +325,19 @@ def table_problems(model: dict[str, Any]) -> list[str]:
                 "missing rung, an untested method, no proven rung, too few escape hatches, or a known-broken envelope"
             )
 
-        # a row that says it writes nothing must not sit on a method that writes
-        if writes_nothing(row) and via in methods:
-            writes = sorted(WRITE_RESOURCES & set(methods[via].get("resources_required") or []))
-            if writes:
+        # a row that says it writes nothing must not sit on a method that
+        # writes, nor end in an installed system (something was written)
+        if writes_nothing(row):
+            if via in methods:
+                writes = sorted(WRITE_RESOURCES & set(methods[via].get("resources_required") or []))
+                if writes:
+                    problems.append(
+                        f"transitions.{rid}: says writes nothing, but method {via} requires {', '.join(writes)}"
+                    )
+            if row.get("to") in INSTALLED_STATES:
                 problems.append(
-                    f"transitions.{rid}: says writes nothing, but method {via} requires {', '.join(writes)}"
+                    f"transitions.{rid}: says writes nothing, but the row ends in {row['to']}, an installed "
+                    "system — something was written; class R is a read or a RAM-only boot (ends in initramfs)"
                 )
 
         for rung in row.get("recovery_ladder") or []:
