@@ -87,7 +87,7 @@ def test_one_row_per_flash_method_and_one_per_config_verb() -> None:
 def test_the_tables_are_complete_by_count() -> None:
     methods = sum(len(tt.flash_methods(_load(p))) for p in MODELS)
     rows = sum(len(tt.transitions(_load(p))) for p in MODELS)
-    assert (len(MODELS), methods) == (29, 67)
+    assert (len(MODELS), methods) == (29, 68)
     assert rows == methods + 2 * len(MODELS), "one row per method, plus converge and apply-role per model"
 
 
@@ -182,18 +182,19 @@ def test_an_unknown_is_explicit_and_names_its_resolving_read() -> None:
 
 def test_the_census_counts_what_the_tables_hold() -> None:
     counts = tt.census([_load(p) for p in MODELS])
-    assert counts["models"] == 29 and counts["rows"] == 125
+    assert counts["models"] == 29 and counts["rows"] == 126
     # before the review: R 1, C 58, B 22, X 44. B is now earned (a tested
     # method and a proven rung), a config row needs two escape hatches in
     # the record, and every X has a reason; the follow-up moved the
-    # WS-AP3915i's RAM-only TFTP boot from B to R
-    assert counts["by_class"] == {"R": 2, "C": 46, "B": 6, "X": 71}
-    assert counts["refused_for_unattended_use"] == 71
-    assert counts["unknown_times"] == 35, "67 method entries, 32 with a flash_time_seconds"
+    # WS-AP3915i's RAM-only TFTP boot from B to R, and gave the LTE5388's
+    # stage-2 sysupgrade its method and row (one more X)
+    assert counts["by_class"] == {"R": 2, "C": 46, "B": 6, "X": 72}
+    assert counts["refused_for_unattended_use"] == 72
+    assert counts["unknown_times"] == 36, "68 method entries, 32 with a flash_time_seconds"
     assert counts["unknown_rungs"] == 14
     why = counts["why_x"]
-    assert (why["unknown time"], why["unknown rung"]) == (35, 14)
-    assert (why["untested method"], why["no proven rung"]) == (45, 33)
+    assert (why["unknown time"], why["unknown rung"]) == (36, 14)
+    assert (why["untested method"], why["no proven rung"]) == (46, 34)
     assert (why["too few escape hatches"], why["known-broken"]) == (12, 1)
     assert counts["per_model"]["dlink-covr-x1860-a1"]["X"] == 2
     assert counts["per_model"]["zyxel-gs1900-8hp-a1"]["unknown_rungs"] == 0
@@ -277,6 +278,39 @@ def test_no_row_claims_fresh_for_a_method_whose_record_says_ram_only() -> None:
     assert tt.rows_for(_model("zyxel-lte5388-m804"), "zycast")[0]["to"] == "initramfs"
     assert tt.rows_for(_model("extreme-networks-ws-ap3915i"), "tftp")[0]["to"] == "initramfs"
     assert tt.rows_for(_model("asus-lyra-map-ac2200"), "wifi-sta-flash")[0]["to"] == "initramfs"
+
+
+def test_every_species_that_ends_in_ram_has_its_leg_to_a_durable_system() -> None:
+    # the second review's N4: the LTE5388's zycast ends in the in-RAM system
+    # and the species had no sysupgrade method, so the leg from there to a
+    # durable one had no row. Its record documents it (stock → zycast →
+    # initramfs → sysupgrade, run on a unit 2026-12-13) and the release
+    # publishes the image. The row is X by the rules — time unknown, the run
+    # not banked in tested_hardware, no rung proven — never by choice
+    lte = _model("zyxel-lte5388-m804")
+    assert sorted(tt.flash_methods(lte)) == ["sysupgrade", "zycast"]
+    assert tt.rows_for(lte, "zycast")[0]["to"] == "initramfs"
+    leg = tt.rows_for(lte, "sysupgrade")[0]
+    assert (leg["id"], leg["from"], leg["to"], leg["class"]) == (
+        "fresh-initramfs-to-fresh.sysupgrade", ["fresh", "initramfs"], "fresh", "X"
+    )
+    reasons = tt.refusal_reasons(lte, leg)
+    for needle in ("expected time unknown", "method sysupgrade is not marked tested", "no recovery rung is proven"):
+        assert any(needle in r for r in reasons), needle
+    assert not _schema_errors(lte) and not tt.table_problems(lte)
+    assert not (lte.get("tested_hardware") or {}).get("sysupgrade"), "the 2026-12-13 run is named, not banked as a test"
+    # and over the corpus: every species with a row that ends in the in-RAM
+    # system has a row that goes from there to a durable one
+    for path in MODELS:
+        model = _load(path)
+        boot = [a_row for a_row in tt.transitions(model) if a_row["layer"] == "boot"]
+        if not any(a_row["to"] == "initramfs" for a_row in boot):
+            continue
+        legs = [
+            a_row for a_row in boot
+            if a_row["to"] == "fresh" and ("initramfs" in a_row["from"] or a_row["from"] == ["any"])
+        ]
+        assert legs, f"{path.name}: a row ends in initramfs, none goes from there to fresh"
 
 
 def test_a_door_the_record_cannot_show_is_a_rumor_everywhere() -> None:

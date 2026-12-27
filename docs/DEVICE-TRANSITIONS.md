@@ -170,9 +170,13 @@ TFTP door.
 
 A method whose first stage runs from RAM ends in `initramfs`, not `fresh`:
 the NR7101's `zycast` (`post_flash`: "STAGE-1 IS RAM-ONLY BY DESIGN"), the
-WS-AP3915i's `tftp` (`run boot_net`), the Lyra's `wifi-sta-flash`. The
-species' route to a durable `fresh` is then its `sysupgrade` row with
-`from: ["fresh", "initramfs"]`.
+LTE5388's `zycast` (RAM-only by the family's record), the WS-AP3915i's
+`tftp` (`run boot_net` — a RAM-only boot, class R), the Lyra's
+`wifi-sta-flash`. The species' route to a durable `fresh` is then its
+`sysupgrade` row with `from: ["fresh", "initramfs"]` — and every species
+with a row that ends in the in-RAM system has one (the LTE5388's was
+missing until the second review's follow-up, N4: the leg is documented in
+its own record, and the release publishes the image).
 
 `scripts/transitions_table.py` is the reader: `refusal_reasons(model, row)`
 says why a row is X, `backup_required(model, method)` is what

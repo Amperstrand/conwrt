@@ -233,7 +233,8 @@ is a rule in the schema or the validator, and each is reversible:
    `proven_by` alone.
 4. **Zycast's stage 1 ends in `initramfs`** — the NR7101's own
    `zycast.post_flash` says the payload is RAM-only by design; the
-   LTE5388's `zycast` is corrected the same way on the family's record.
+   LTE5388's `zycast` is corrected the same way on the family's record (its
+   stage-2 `sysupgrade` row, missing then, was added by the follow-up).
    Two more methods end in `initramfs` by their own record: the
    WS-AP3915i's `tftp` (`run boot_net`, a TFTP boot of the initramfs) and
    the Lyra's `wifi-sta-flash` (its record stops at the initramfs write).
@@ -355,14 +356,20 @@ envelope:
 For the tables, each X names its resolving read in `resolves_by` or its
 note. In summary:
 
-- **A timed `sysupgrade` on each of 26 models.** The figure — from the last
+- **A timed `sysupgrade` on each of 27 models.** The figure — from the last
   byte uploaded to the first SSH answer of the installed system — is timed
   on a unit and banked **species-level in the model's `tested_hardware`**
   (`sysupgrade: {tested: true, date, …}`); the row then carries it with
   `kind: measured` and a `source` that cites `tested_hardware`. The
   specimen detail stays in the private bench registry. The NR7101's record
   already holds `boot_time_seconds: 60`, the boot after the flash; the
-  write itself is untimed.
+  write itself is untimed. The 27th is the LTE5388, whose stage-2 leg (the
+  in-RAM system made durable) had no row until the second review's
+  follow-up: the leg is documented in its own record — run on a unit on
+  2026-12-13, `docs/zycast/lte5388-m804-report.md` — and the release
+  publishes the image (`zyxel_lte5398-m904-squashfs-sysupgrade.bin`, its
+  kernel member re-headered for this model); what the bench lane owes is to
+  bank that run in `tested_hardware` and time one.
 - **The method run on hardware** where the record does not mark it tested
   (45 rows), and **one door exercised end to end** on each model with no
   proven rung (33 rows): a from-flash recovery drill, recorded on the

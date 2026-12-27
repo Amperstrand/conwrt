@@ -108,6 +108,15 @@ known to be in each state it names, and every model's transition table validates
   species whose record holds one escape hatch, and one known-broken method. Before the
   review of PR #1463 the census read R 1, C 58, B 22, X 44; the bar for B and the hatch
   count are the conservative reading of D1 and D7 and are the owner's to reverse.
+- Revised by the follow-up to the second review (PR #1465): the WS-AP3915i's TFTP boot
+  of the initramfs is R, not B (a RAM-only boot writes nothing); the LTE5388's stage-2
+  `sysupgrade` — the in-RAM system made durable — has its method and row, so every
+  species that ends in the in-RAM system has its leg to a durable one. 68 method entries,
+  126 rows: R 2, C 46, B 6, X 72. `writes: "nothing"` is refused on a row that ends in
+  `fresh` or `stock`; the `via` of an ungrounded door names a vendor or recovery method;
+  the x86 VM's serial console (`ttyS0`, the x86 image's default) is recorded as
+  conditional — a door only when the VM is started with an interactive serial backend,
+  which conwrt's fixture does not do — so it is named and not counted as a hatch.
 
 **What a bench lane owes** (under the envelope; this lane touched no unit). The unit
 reads are listed with model, state and door in [STATE-VERDICT.md](../STATE-VERDICT.md),
