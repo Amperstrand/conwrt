@@ -1,39 +1,21 @@
 """The per-model transition table: vocabulary, joins and refusal rules.
 
-ADR-0018 ("Transitions as data, per model") and step S2 of
-docs/roadmap/state-fabric-roadmap.md. Every model carries a `transitions`
-array; schemas/model.schema.json types one row and states the structural
-rules (an unknown time or rung forces class X, a B or C row needs a ladder,
-an R row's ladder is empty and says `writes: "nothing"`, a door the record
-cannot show is a rumor). This module holds what a schema cannot see
-because it needs the whole model:
+ADR-0018 and step S2 of docs/roadmap/state-fabric-roadmap.md. Every model
+carries a `transitions` array — one boot-layer row per flash method, joined
+by `via`; one row per config verb — and schemas/model.schema.json types a
+row. This module holds what a schema cannot see because it needs the whole
+model: the join; door grounding (a rung of a kind the record can show is
+refused when the model's own record does not carry it — never through
+prose); what is proven (only through a method the record marks tested);
+the bar for class B; what `writes: "nothing"` cannot sit on (a method that
+requires a write resource, or an installed system as the destination); the
+`via` of an ungrounded door (a vendor or recovery method); and the refusal:
+`refusal_reasons` says why a row is X, and a row is X exactly when it does.
 
-- the join: one boot-layer row per flash method (`via`), exactly one row per
-  config verb; the method's `resources_required` and `envelope` are that
-  row's resource and envelope preconditions and are not repeated on it;
-- door grounding: a ladder rung of a kind the record can show (serial
-  console, TFTP, recovery HTTP, multicast, netboot, host media, stock
-  SSH/FTP/web) is refused when the model's own record does not carry that
-  door — never through prose: the MF286D's "no-serial entry" must not
-  ground a serial door;
-- what is proven: a rung is `proven` only through a flash method of the
-  model that the record marks tested (`tested_hardware` with `tested:
-  true`; `known_good` is not a test);
-- the bar for class B: a tested method and at least one proven rung;
-- what `writes: "nothing"` cannot sit on: a method that requires a write
-  resource, or a destination that is an installed system (`fresh`,
-  `stock`) — class R is a read, or a RAM-only boot that ends in
-  `initramfs`; and, for the two ungrounded doors that name a method, that
-  the method reaches the unit through the vendor's own machinery;
-- the refusal: `refusal_reasons` says why a row is X, so `make
-  validate-models` fails a row that is X for a reason the table does not
-  name — and a row that is X with no reason at all.
-
-The rules a reader cannot check (what grounds the five doors the record
-cannot show, what moves a row from X to B, and which of these are the
-owner's to reverse) are in docs/STATE-VERDICT.md.
-
-Read-only: nothing here writes a model, and nothing here touches a unit.
+The rules, and those that are the owner's to reverse, are in
+docs/STATE-VERDICT.md; every refusal `make validate-models` gives is in
+docs/DEVICE-TRANSITIONS.md §3.1. Read-only: nothing here writes a model,
+and nothing here touches a unit.
 """
 from __future__ import annotations
 
@@ -72,15 +54,11 @@ DOORS = GROUNDED_DOORS + UNGROUNDED_DOORS
 UNGROUNDED_DOORS_NEEDING_VIA = ("vendor-reimage", "second-slot")
 
 #: What a flash method requires when it reaches the unit through the
-#: vendor's own machinery, as opposed to OpenWrt's own shell (`ssh-service`
-#: alone) or a boot medium written on the host: a stock door (the vendor's
-#: running system), the vendor's multicast loader, or the vendor's
-#: bootloader (its recovery server, its TFTP, its console). The `via` of a
-#: `vendor-reimage` or `second-slot` rung must name such a method: the
-#: vendor's own image goes through the vendor's loader, and a slot that
-#: stays as it was is left by a write made from outside it. Membership
-#: alone accepted `vendor-reimage` via `sysupgrade` (second review of
-#: PR #1463, N5). Never a method's prose: what it requires.
+#: vendor's own machinery — a stock door (the vendor's running system), the
+#: vendor's multicast loader, or the vendor's bootloader (recovery server,
+#: TFTP, console) — as opposed to OpenWrt's own shell or a boot medium
+#: written on the host. The `via` of a `vendor-reimage` or `second-slot`
+#: rung must name such a method: by what it requires, never its prose.
 VENDOR_OR_RECOVERY_RESOURCES = (
     "stock-ssh",
     "stock-ftp",
@@ -108,9 +86,7 @@ WRITE_RESOURCES = frozenset({"bootenv-write", "usb-storage", "sd-card", "usb-dat
 
 #: The destinations that are an installed system. A row that says
 #: `writes: "nothing"` cannot end in one, whatever its method declares: an
-#: installed system was written (the second review of PR #1463, N1 — a class R
-#: row was accepted on `recovery-http` because that method declares no write
-#: resource). A RAM-only boot ends in `initramfs`.
+#: installed system was written. A RAM-only boot ends in `initramfs`.
 INSTALLED_STATES = ("fresh", "stock")
 
 #: Doors that reach a unit after a failed config write, beyond the link-local
@@ -201,19 +177,17 @@ def _has_door(model: dict[str, Any], door: str) -> bool:
     if door == "serial-console":
         if "serial" in set(model.get("capabilities") or []):
             return True
-        # a console the record marks `conditional` is a door only under the
-        # condition its note states — a VM's ttyS0 is one only when the VM
-        # is started with an interactive serial backend, and conwrt's own
-        # fixture starts it with a log. Named in the record, never counted.
+        # a console marked `conditional` is a door only under the condition
+        # its note states (a VM's ttyS0, only when the VM is started with an
+        # interactive serial backend): named in the record, never counted
         console = model.get("serial_console")
         return isinstance(console, dict) and console.get("conditional") is not True
     return False
 
 
 def method_reaches_vendor(name: str, own: dict[str, Any]) -> bool:
-    """Whether one flash method of a model reaches the unit through the
-    vendor's own machinery — a stock door, the vendor's multicast loader,
-    or the vendor's bootloader — by what it requires, never its prose."""
+    """Whether one flash method reaches the unit through the vendor's own
+    machinery, by what it requires — never its prose."""
     return bool(set(own.get("resources_required") or []) & set(VENDOR_OR_RECOVERY_RESOURCES))
 
 
@@ -370,7 +344,7 @@ def table_problems(model: dict[str, Any]) -> list[str]:
             if row.get("to") in INSTALLED_STATES:
                 problems.append(
                     f"transitions.{rid}: says writes nothing, but the row ends in {row['to']}, an installed "
-                    "system — something was written; class R is a read or a RAM-only boot (ends in initramfs)"
+                    "system — something was written"
                 )
 
         for rung in row.get("recovery_ladder") or []:
@@ -396,13 +370,11 @@ def table_problems(model: dict[str, Any]) -> list[str]:
                         f"transitions.{rid}: rung {door!r} must name via the flash method that is this door"
                     )
                 elif rung_via in methods and not method_reaches_vendor(rung_via, methods[rung_via]):
-                    # membership is not enough: OpenWrt's own shell or a boot
-                    # medium written on the host is not the vendor's loader
+                    # membership is not enough: OpenWrt's own shell is not
+                    # the vendor's loader
                     problems.append(
                         f"transitions.{rid}: rung {door!r} via {rung_via!r}: that method is not a vendor or recovery "
-                        "method of this model — name one that reaches the unit through the vendor's own machinery "
-                        "(a stock door: stock-ssh, stock-ftp, stock-web-admin; the vendor's multicast loader: "
-                        "multicast-l2; the vendor's bootloader: recovery-subnet, serial-console)"
+                        "method of this model — it requires none of " + ", ".join(VENDOR_OR_RECOVERY_RESOURCES)
                     )
             # proven only through a method the record marks tested
             if rung.get("proven") == "proven":

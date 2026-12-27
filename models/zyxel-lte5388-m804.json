@@ -25,12 +25,9 @@
       "no_password": true
     },
     "sysupgrade": {
-      "description": "SSH sysupgrade from the OpenWrt the zycast left in RAM (stage 2: the in-RAM system made durable), or from the installed system. The image is the upstream zyxel_lte5398-m904 sysupgrade with its kernel member re-headered for this model's id (scripts/zytrx_repack_sysupgrade.py): the bootloader checks the zytrx model id, 0x05030808.",
+      "description": "SSH sysupgrade from the OpenWrt the zycast left in RAM (stage 2, the in-RAM system made durable) or from the installed system; the image is the upstream zyxel_lte5398-m904 sysupgrade, its kernel member re-headered for model id 0x05030808 (scripts/zytrx_repack_sysupgrade.py).",
       "command": "sysupgrade -n /tmp/firmware.bin",
-      "scp_note": "scp -O (the legacy protocol): OpenWrt dropbear has no sftp-server",
-      "image": "openwrt-{version}-ramips-mt7621-zyxel_lte5398-m904-squashfs-sysupgrade.bin, kernel member re-headered; the 25.12.7 release publishes it (its sha256sums)",
-      "board_name_note": "/tmp/sysinfo/board_name reads zyxel,lte5398-m904 on this unit (the upstream image's device name): not a mismatch (docs/lte5388-m804/LTE5388-M804-BRINGUP.md)",
-      "note": "Run on a unit on 2026-12-13 on OpenWrt 25.12.6: the zycast had left the initramfs, and sysupgrade made the install permanent (docs/zycast/lte5388-m804-report.md, outcome; docs/lte5388-m804/LTE5388-M804-BRINGUP.md). Not banked in tested_hardware; the transition's time was not recorded",
+      "note": "run on a unit 2026-12-13 on OpenWrt 25.12.6 (docs/zycast/lte5388-m804-report.md; docs/lte5388-m804/LTE5388-M804-BRINGUP.md); not banked in tested_hardware, not timed. /tmp/sysinfo/board_name reads zyxel,lte5398-m904 on this unit: not a mismatch",
       "resources_required": ["ssh-service"],
       "envelope": ["board-name-match"]
     }
@@ -122,11 +119,11 @@
       "class": "X",
       "expected_time": {
         "unknown": true,
-        "resolves_by": "time one sysupgrade on this model from the last byte uploaded to the first SSH answer, and bank it species-level in tested_hardware (docs/STATE-VERDICT.md, what remains); the leg was run on a unit on 2026-12-13 (docs/zycast/lte5388-m804-report.md) but its time was not recorded"
+        "resolves_by": "time one sysupgrade on this model from the last byte uploaded to the first SSH answer, and bank it species-level in tested_hardware (docs/STATE-VERDICT.md, what remains); no number is recorded for this model"
       },
       "preconditions": {
         "backups": false,
-        "notes": ["stage 2 of the first flash: from the initramfs the zycast left (RAM-only by the family's record), this is the write that makes OpenWrt durable", "the image is the upstream zyxel_lte5398-m904 sysupgrade with its kernel member re-headered for model id 0x05030808 (scripts/zytrx_repack_sysupgrade.py): the bootloader checks the zytrx model id", "/tmp/sysinfo/board_name reads zyxel,lte5398-m904 on this unit: the upstream image's device name, not a mismatch (docs/lte5388-m804/LTE5388-M804-BRINGUP.md)"]
+        "notes": ["stage 2 of the first flash: the write that makes OpenWrt durable after the zycast's RAM-only stage 1", "the image's kernel member is re-headered for model id 0x05030808 (scripts/zytrx_repack_sysupgrade.py); /tmp/sysinfo/board_name reads zyxel,lte5398-m904 on this unit, the upstream image's device name: not a mismatch"]
       },
       "recovery_ladder": [
         {
@@ -143,8 +140,7 @@
           "source": "the model's former backup.rollback",
           "note": "vendor V1.00(ABSQ.6)C0 is re-sendable via the same zycast sender; its header is verified for this model, not an end-to-end restore"
         }
-      ],
-      "note": "the stage-2 leg the second review of #1463 found missing (N4): the species' record documents it (stock → zycast → initramfs → sysupgrade, 2026-12-13) and the release publishes the image. Refused for unattended use until the time is banked, the 2026-12-13 run is banked in tested_hardware and one rung is proven"
+      ]
     },
     {
       "id": "any-to-safe-base.converge",
