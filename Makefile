@@ -2,7 +2,7 @@ SHELL := /bin/bash
 SCRIPTS_DIR := scripts
 SCHEMAS_DIR := schemas
 
-.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status ucode-gate init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests phone-uplink-tests phone-uplink-check phone-uplink-status phone-uplink-probe phone-uplink-world sta-diagnose sta-tests rsim-status rsim-key rsim-check nr7101-hw-tests
+.PHONY: help lint typecheck validate-schemas validate-models check-pins gen-status ucode-gate init run-step redact validate commit-run test check-bats test-live smoke ci ipk clean integration bench e2e labgrid-check labgrid-test MODEL ?= RELEASE detect flash flash-uboot source-image recovery sta rust-ci rust-test rust-nostd-parity openwrt-toolchain-check esim-check esim-gates esim-gates-dry-run esim-cold-reset esim-preflight esim-dp-reach esim-relay esim-bogus-proof esim-tests ecm-check ecm-wan ecm-status ecm-rollback nr7101-storage-report nr7101-image-size-check nr7101-image-budget nr7101-image-tests phone-uplink-tests phone-uplink-check phone-uplink-status phone-uplink-probe phone-uplink-world sta-diagnose sta-tests rsim-status rsim-key rsim-check nr7101-hw-tests cross-check-mips
 
 # Modem section name for the rsim targets.
 MODEM ?= wwmodem_auto
@@ -232,6 +232,9 @@ rust-ci: ## Rust workspace: fmt + clippy + tests + no_std cross-check (ADR-0011)
 	cargo check -p conwrt-types -p conwrt-core -p conwrt-protocols -p conwrt-agent-proto -p conwrt-agent-io -p conwrt-executor -p conwrt-probe-core -p conwrt-profiles --no-default-features --target thumbv7em-none-eabihf
 	cargo check -p conwrt-agent-io --no-default-features --features embassy-net --target thumbv7em-none-eabihf
 	cargo check -p conwrt-executor --no-default-features --features embassy-net --target thumbv7em-none-eabihf
+
+cross-check-mips: ## Provision agent for OpenWrt's mipsel_24kc + mips_24kc: `cargo check` on std targets with no 64-bit atomics (pinned nightly + rust-src; CI's MIPS gate)
+	@$(SCRIPTS_DIR)/cross-check-mips.sh
 
 parity-check: ## #118: Python(jsonschema) and Rust(types) must agree on corpus + negatives
 	@python3 -m pytest tests/test_model_schema_parity.py -q

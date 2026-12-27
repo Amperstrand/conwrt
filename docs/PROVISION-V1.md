@@ -265,6 +265,14 @@ convergence oracle is `conwrt profile check` on its own channel.
   ack to say so
 - fail-closed: bad signature, wrong device, AEAD failure, stale epoch —
   each refuses with a distinct message; nothing is ever applied unsigned
+- cross-built for OpenWrt's MIPS targets with the lane's own recipe
+  (`scripts/cross-mipsel.sh`: OpenWrt's toolchain, a pinned nightly, std
+  from source — rustup ships none for mips/mipsel). 32-bit MIPS has no
+  64-bit atomics, which no code the agent links may assume (2026-12-27:
+  the serving store's `AtomicU64` failed the cross build with E0432);
+  `scripts/cross-check-mips.sh` (`make cross-check-mips`, CI's gate)
+  `cargo check`s the crate and the agent for both `mipsel_24kc` and
+  `mips_24kc`
 
 ## What the encryption buys
 
