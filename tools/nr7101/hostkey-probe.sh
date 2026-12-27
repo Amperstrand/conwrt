@@ -141,6 +141,25 @@ pick_one() {
     printf '%s\n' "$1" | awk 'NF >= 2' | head -1
 }
 
+# known_hosts entries for PATTERN, reduced to `<type> <base64>` pairs.
+# $1 = the pattern (a seat alias, or an address), $2 = the pin file.
+# Read-only, like everything else here: `ssh-keygen -F` matches hashed entries
+# too, which is why the legacy entries left by the address-keyed scheme are
+# still findable below.
+seat_pairs() {
+    _file="$2"
+    [ -f "$_file" ] || return 0
+    _found="$(ssh-keygen -F "$1" -f "$_file" 2>/dev/null)" || _found=""
+    [ -n "$_found" ] || return 0
+    printf '%s\n' "$_found" | awk '
+        $1 ~ /^#/ { next }
+        {
+            for (i = 1; i <= 3 && i < NF; i++) {
+                if ($i ~ /^(ssh-|ecdsa-|rsa-|sk-)/) { print $i, $(i + 1); next }
+            }
+        }'
+}
+
 # --- 1. what does ADDRESS actually serve? --------------------------------
 
 if [ -n "$SERVED_FILE" ]; then
@@ -186,23 +205,30 @@ served_pair="$(pick_one "$served_fps")"
 # and there must not be: removing an entry is the operator's deliberate act.
 
 pinned_pair="none"
-if [ -f "$KNOWN_HOSTS" ]; then
-    pinned_entries="$(ssh-keygen -F "$ALIAS" -f "$KNOWN_HOSTS" 2>/dev/null)" \
-        || pinned_entries=""
-    if [ -n "$pinned_entries" ]; then
-        pinned_keys="$(printf '%s\n' "$pinned_entries" | awk '
-            $1 ~ /^#/ { next }
-            {
-                for (i = 1; i <= 3 && i < NF; i++) {
-                    if ($i ~ /^(ssh-|ecdsa-|rsa-|sk-)/) { print $i, $(i + 1); next }
-                }
-            }')"
-        if [ -n "$pinned_keys" ]; then
-            pinned_fps="$(printf '%s\n' "$pinned_keys" | fp_lines)"
-            if [ -n "$pinned_fps" ]; then
-                pinned_pair="$(pick_one "$pinned_fps")"
-            fi
-        fi
+pinned_keys="$(seat_pairs "$ALIAS" "$KNOWN_HOSTS")"
+if [ -n "$pinned_keys" ]; then
+    pinned_fps="$(printf '%s\n' "$pinned_keys" | fp_lines)"
+    if [ -n "$pinned_fps" ]; then
+        pinned_pair="$(pick_one "$pinned_fps")"
+    fi
+fi
+
+# --- 2b. what a seat change leaves behind: an ADDRESS-keyed entry --------
+# Measured on 2026-12-27, immediately after the seat alias landed: this host's
+# pin file still held two hashed ADDRESS-keyed entries and no seat entry, so
+# the probe said `pinned=none verdict=unpinned` while the file was 284 bytes
+# and looked populated. Read together, those two facts suggest one step --
+# copy the old key onto the seat -- and that is how the wrong box gets pinned:
+# the address it was written for now answers for different hardware. So the
+# legacy entry is named, with its fingerprint, and explicitly disowned. It is
+# never promoted to the seat's pin, and nothing here removes it.
+
+legacy_pair=""
+legacy_keys="$(seat_pairs "$ADDRESS" "$KNOWN_HOSTS")"
+if [ -n "$legacy_keys" ]; then
+    legacy_fps="$(printf '%s\n' "$legacy_keys" | fp_lines)"
+    if [ -n "$legacy_fps" ]; then
+        legacy_pair="$(pick_one "$legacy_fps")"
     fi
 fi
 
@@ -213,6 +239,17 @@ if [ "$pinned_pair" = "none" ]; then
         "$ALIAS" "$ADDRESS" "$served_pair"
     printf 'No host key is pinned for the seat %s in %s, so nothing was compared.\n' \
         "$ALIAS" "$KNOWN_HOSTS" >&2
+    if [ -n "$legacy_pair" ]; then
+        printf '\n' >&2
+        printf 'note: %s also holds an ADDRESS-keyed pin for %s (%s), written by\n' \
+            "$KNOWN_HOSTS" "$ADDRESS" "$legacy_pair" >&2
+        printf 'this role before the pin was keyed on the seat. That entry is NOT the seat\n' >&2
+        printf 'pin, no connection uses it any more, and that is why this verdict says\n' >&2
+        printf 'none. Do not copy it onto the seat by hand: an address can be handed to\n' >&2
+        printf 'different hardware (conwrt#1466). Confirm the fingerprint out of band, then\n' >&2
+        printf 'run the command below. Retiring the legacy entry is the operator'\''s call --\n' >&2
+        printf 'this probe does not edit the file.\n' >&2
+    fi
     printf 'Trust-on-first-use has NOT happened yet for this seat. Pin it once, by\n' >&2
     printf 'hand, after confirming the fingerprint out of band (unit label, serial\n' >&2
     printf 'console, or the image you just flashed):\n\n' >&2

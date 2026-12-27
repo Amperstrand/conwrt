@@ -499,3 +499,90 @@ def test_the_doc_records_the_seat_keyed_pin_and_the_one_time_rekey():
         "once, deliberately"
     )
     assert "known_hosts_nr7101" in body
+
+
+
+# --- 5. the stale pin a seat change leaves behind (conwrt#1471) ------------
+
+
+def test_unpinned_names_a_legacy_address_keyed_pin_and_says_it_is_not_used(tmp_path):
+    """A pin file full of old address-keyed entries reads as "the unit is pinned".
+
+    Measured on 2026-12-27, right after the seat change landed: the operator's
+    ~/.ssh/known_hosts_nr7101 still held two hashed ADDRESS-keyed entries and no
+    seat entry. The probe therefore printed `pinned=none verdict=unpinned` while
+    the file was 284 bytes and looked populated. An operator reading that pair
+    of facts has one obvious next step: copy the old key onto the seat. That is
+    how the wrong box gets pinned -- the address now answers for different
+    hardware. The probe must name the legacy entry, its fingerprint, and say it
+    is not the seat pin and no connection uses it.
+    """
+    needs_ssh_keygen()
+    unit = make_key(tmp_path, "unit")     # the key the seat is meant to have
+    other = make_key(tmp_path, "other")   # what answers at the address today
+    alias, address = SEAT, "192.0.2.14"
+    # The legacy pin, keyed on the ADDRESS: exactly what the role wrote before
+    # the seat fix, and what is still on this host's disk.
+    kh = tmp_path / "known_hosts_nr7101"
+    kh.write_text(f"{address} {key_line(unit)}\n")
+    served = served_keys(tmp_path, address, other)
+    before = kh.read_bytes()
+
+    res = run_probe(address, "--alias", alias, "--known-hosts", str(kh),
+                    "--served-keys", str(served), home=tmp_path)
+
+    assert res.returncode == 2, res.stdout + res.stderr
+    line = verdict_line(res)
+    assert field(line, "verdict") == "unpinned", line
+    assert field(line, "pinned") == "none", (
+        "an address-keyed entry is not the seat's pin and must never be read "
+        "as one: " + line
+    )
+    text = res.stdout + res.stderr
+    assert "ADDRESS-keyed" in text or "address-keyed" in text, (
+        "the probe does not say that the entries it found are keyed on the "
+        "address, so 'pinned=none' next to a non-empty file looks like a bug: "
+        + text
+    )
+    assert fingerprint(unit) in text, (
+        "the legacy entry is not identified by fingerprint, so the operator "
+        "cannot tell whether it is the unit: " + text
+    )
+    assert "not" in text.lower() and f"HostKeyAlias={alias}" in text, (
+        "the probe must say the legacy entry is not the seat pin AND give the "
+        "one-time seat command: " + text
+    )
+    assert kh.read_bytes() == before, (
+        "the probe rewrote the pin file; a stale entry is the operator's to "
+        "retire, never the tool's"
+    )
+
+
+def test_a_legacy_address_entry_does_not_disturb_a_pinned_seat(tmp_path):
+    """Once the seat is pinned, a leftover address-keyed entry is inert.
+
+    The seat is what a connection is checked against, so a stale entry must not
+    turn a match into a mismatch -- and a mismatch must not be explained away by
+    the presence of a legacy entry.
+    """
+    needs_ssh_keygen()
+    unit = make_key(tmp_path, "unit")
+    stale = make_key(tmp_path, "stale")
+    alias, address = SEAT, "192.0.2.15"
+    kh = tmp_path / "known_hosts_nr7101"
+    kh.write_text(
+        f"{address} {key_line(stale)}\n"      # legacy, address-keyed
+        f"{alias} {key_line(unit)}\n"        # the real seat pin
+    )
+    served = served_keys(tmp_path, address, unit)
+
+    res = run_probe(address, "--alias", alias, "--known-hosts", str(kh),
+                    "--served-keys", str(served), home=tmp_path)
+
+    assert res.returncode == 0, res.stdout + res.stderr
+    line = verdict_line(res)
+    assert field(line, "verdict") == "match", line
+    assert fingerprint(unit) in field(line, "pinned"), line
+    assert fingerprint(stale) not in res.stdout, (
+        "a legacy address-keyed entry leaked into the verdict of a pinned seat"
+    )
