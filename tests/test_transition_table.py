@@ -180,8 +180,9 @@ def test_the_census_counts_what_the_tables_hold() -> None:
     assert counts["models"] == 29 and counts["rows"] == 125
     # before the review: R 1, C 58, B 22, X 44. B is now earned (a tested
     # method and a proven rung), a config row needs two escape hatches in
-    # the record, and every X has a reason
-    assert counts["by_class"] == {"R": 1, "C": 46, "B": 7, "X": 71}
+    # the record, and every X has a reason; the follow-up moved the
+    # WS-AP3915i's RAM-only TFTP boot from B to R
+    assert counts["by_class"] == {"R": 2, "C": 46, "B": 6, "X": 71}
     assert counts["refused_for_unattended_use"] == 71
     assert counts["unknown_times"] == 35, "67 method entries, 32 with a flash_time_seconds"
     assert counts["unknown_rungs"] == 14
@@ -203,7 +204,7 @@ def test_class_b_is_earned_not_declared() -> None:
     # every B row: a method the record marks tested, at least one proven
     # rung, a time, and nothing unknown — the same evidence on every model
     b_rows = [(m["id"], r) for p in MODELS for m in [_load(p)] for r in tt.transitions(m) if r["class"] == "B"]
-    assert len(b_rows) == 7
+    assert len(b_rows) == 6
     for mid, a_row in b_rows:
         assert tt.method_tested(_load(ROOT / "models" / f"{mid}.json"), a_row["via"]), (mid, a_row["id"])
         assert any(r.get("proven") == "proven" for r in a_row["recovery_ladder"]), (mid, a_row["id"])
@@ -223,6 +224,36 @@ def test_class_b_is_earned_not_declared() -> None:
                 and "known-broken" not in (tt.flash_methods(model)[a_row["via"]].get("envelope") or [])
             )
             assert (a_row["class"] == "B") == earned, f"{path.name}: {a_row['id']}"
+
+
+def test_a_ram_only_boot_is_r() -> None:
+    # the class table's own example of R is "a RAM-only boot". The second
+    # review of PR #1463 (N2) found the WS-AP3915i's TFTP boot of the
+    # initramfs class B: by its destination (the in-RAM system), its method
+    # (no write resource) and its row (no bank), it is R, as the Pi's
+    # netboot-rescue is
+    ap = _model("extreme-networks-ws-ap3915i")
+    tftp = tt.rows_for(ap, "tftp")[0]
+    assert (tftp["id"], tftp["from"], tftp["to"]) == ("bootloader-to-initramfs.tftp", ["bootloader"], "initramfs")
+    assert (tftp["class"], tftp["writes"], tftp["recovery_ladder"]) == ("R", "nothing", [])
+    assert not tt.WRITE_RESOURCES & set(ap["flash_methods"]["tftp"]["resources_required"])
+    assert tftp["preconditions"]["backups"] is False
+    assert not tt.table_problems(ap) and tt.refusal_reasons(ap, tftp) == []
+    # and the rule over the corpus: every R row is a RAM-only boot — it ends
+    # in the in-RAM system, writes nothing, has nothing to recover, and its
+    # method declares no write resource
+    r_rows = [(m["id"], r) for p in MODELS for m in [_load(p)] for r in tt.transitions(m) if r["class"] == "R"]
+    assert sorted(mid for mid, _ in r_rows) == ["extreme-networks-ws-ap3915i", "raspberrypi-4b"]
+    for mid, a_row in r_rows:
+        model = _model(mid)
+        assert a_row["to"] == "initramfs" and tt.writes_nothing(a_row), (mid, a_row["id"])
+        assert a_row["recovery_ladder"] == [], (mid, a_row["id"])
+        assert not tt.WRITE_RESOURCES & set(tt.flash_methods(model)[a_row["via"]]["resources_required"]), (mid, a_row["id"])
+    # the destination alone does not make a boot RAM-only: the NR7101's
+    # zycast also ends in the in-RAM system, but it writes the kernel to
+    # flash (Kernel and Kernel2) and is B on its own evidence
+    zycast = tt.rows_for(_model("zyxel-nr7101"), "zycast")[0]
+    assert (zycast["to"], zycast["class"]) == ("initramfs", "B")
 
 
 def test_no_row_claims_fresh_for_a_method_whose_record_says_ram_only() -> None:

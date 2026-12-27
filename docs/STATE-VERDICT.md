@@ -172,10 +172,16 @@ In this order, each a bench read banked in the model's own record:
 4. One rung proven through a tested method: a from-flash recovery drill
    that exercised the door, recorded on the method that is the door.
 
-Today seven rows clear the bar: the COVR-X1860's `recovery-http`, the
-WS-AP3915i's `extreme-rdwr-tftp-initramfs` and `tftp`, the Pi 4B's
+Today six rows clear the bar: the COVR-X1860's `recovery-http`, the
+WS-AP3915i's `extreme-rdwr-tftp-initramfs`, the Pi 4B's
 `eeprom-update-netboot`, the GS1900-8HP-A1's `oem-http` and
-`serial-tftp-openwrt`, and the NR7101's `zycast`.
+`serial-tftp-openwrt`, and the NR7101's `zycast`. (The WS-AP3915i's `tftp`
+was the seventh until the second review's follow-up: from the bootloader's
+prompt it is `run boot_net`, a RAM-only boot of the initramfs that writes
+nothing — the class table's R, as the Pi's `netboot-rescue` is. A row's
+destination alone does not make it one: the NR7101's `zycast` also ends in
+`initramfs`, but it writes the kernel to flash and is B on its own
+evidence.)
 
 ### The five doors the record cannot show
 

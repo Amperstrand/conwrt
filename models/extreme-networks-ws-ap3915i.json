@@ -449,7 +449,8 @@
    "from": ["bootloader"],
    "to": "initramfs",
    "via": "tftp",
-   "class": "B",
+   "class": "R",
+   "writes": "nothing",
    "expected_time": {
     "seconds": 300,
     "kind": "declared",
@@ -459,15 +460,8 @@
     "backups": false,
     "notes": ["tested_hardware also validated the sysupgrade FIT as bootfile (kernel from TFTP, rootfs from flash): that path boots the installed system, not the initramfs"]
    },
-   "recovery_ladder": [
-    {
-     "door": "serial-console",
-     "via": "tftp",
-     "proven": "proven",
-     "source": "flash_methods.tftp and tested_hardware",
-     "note": "the bootloader's TFTP path (recovery image; image-type-factory in its envelope)"
-    }
-   ]
+   "recovery_ladder": [],
+   "note": "a RAM-only boot, the class table's R (docs/STATE-VERDICT.md), like the Raspberry Pi's netboot-rescue: from the bootloader's prompt over the serial console, run boot_net fetches the initramfs into RAM and boots it, and nothing is written to the unit — the method declares no write resource (the environment write that makes a unit TFTP-boot on its own is the two-stage method's, bootenv-write). Nothing to recover, so no ladder; the route to a durable fresh is the sysupgrade row, from initramfs. Was B until the second review's follow-up (N2)"
   },
   {
    "id": "any-to-safe-base.converge",
