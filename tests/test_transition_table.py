@@ -126,12 +126,16 @@ def test_backup_required_is_derived_from_the_preconditions() -> None:
     assert tt.backup_required(ap, "extreme-rdwr-tftp-initramfs") is True  # envelope partition-backup
     assert tt.backup_required(ap, "sysupgrade") is False
     assert tt.backup_required(ap, "no-such-method") is True  # the one reader's old default
-    # and the reader that consumed the flag now consumes the table
-    from flash.device_profile import build_profile_from_model
-
-    for method, expected in (("extreme-rdwr-tftp-initramfs", True), ("sysupgrade", False)):
-        profile = build_profile_from_model("extreme-networks-ws-ap3915i", flash_method=method)
-        assert profile.backup_required is expected, method
+    # and the reader that consumed the flag now consumes the table. Read from
+    # its source rather than by importing it: `flash.device_profile` imports
+    # the flash package, which imports `platform_utils`, and this test starts
+    # no process and imports none of that. The reader's own behaviour is
+    # exercised by tests/test_extreme_ap391x.py, on CI's runner.
+    reader = (ROOT / "scripts" / "flash" / "device_profile.py").read_text()
+    assert "from transitions_table import backup_required" in reader
+    assert "needs_backup = backup_required(model, method_name)" in reader
+    assert "backup_required=needs_backup," in reader
+    assert 'fm.get("backup_required"' not in reader
 
 
 def test_class_x_exactly_when_the_table_names_a_reason() -> None:

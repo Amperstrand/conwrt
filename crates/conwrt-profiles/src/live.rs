@@ -1229,9 +1229,28 @@ mod tests {
         assert!(rootfs < overlay && overlay < end, "{script}");
     }
 
+    /// A stand-in for `awk`: prints what the real one prints for a root on
+    /// squashfs, and records what it was asked in `$BOOT_ASKED`.
+    const AWK_STUB: &str = r#"#!/bin/sh
+printf 'awk %s\n' "$@" >> "$BOOT_ASKED"
+printf 'squashfs'
+"#;
+
+    /// A stand-in for `grep`: answers "found" (an overlay is mounted), and
+    /// records what it was asked in `$BOOT_ASKED`.
+    const GREP_STUB: &str = r#"#!/bin/sh
+printf 'grep %s\n' "$@" >> "$BOOT_ASKED"
+exit 0
+"#;
+
     #[test]
-    fn the_boot_reads_work_under_a_real_shell() {
-        // the two lines as the script writes them, under /bin/sh, parse
+    fn the_boot_reads_deliver_their_arguments_through_the_shell_quoting() {
+        // The two reads of /proc/mounts are shell-quoted inside a Rust
+        // string, and what can break is the quoting — which only a shell
+        // can show. Under the host's sh, with stand-ins for `awk` and
+        // `grep` (the only commands the lines start) on a PATH that holds
+        // nothing else, the stand-ins record exactly what each was asked
+        // for, and the output parses. Nothing here reads the host's mounts.
         use crate::desired::{DesiredProfile, ProfileHeader, SCHEMA_VERSION, StateBlock};
         let profile = DesiredProfile::resolve(
             ProfileHeader {
@@ -1253,10 +1272,40 @@ mod tests {
             .map(str::to_string)
             .collect();
         assert_eq!(lines.len(), 2, "{lines:?}");
-        let run = std::process::Command::new("/bin/sh")
-            .args(["-c", &lines.join("\n")])
+
+        let stub = tempfile::tempdir().expect("temp dir");
+        let bin = stub.path().join("bin");
+        std::fs::create_dir(&bin).expect("bin dir");
+        for (tool, text) in [("awk", AWK_STUB), ("grep", GREP_STUB)] {
+            let path = bin.join(tool);
+            std::fs::write(&path, text).expect("write the stand-in");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .expect("make the stand-in executable");
+            }
+        }
+        let asked = stub.path().join("asked");
+        // the shell by absolute path, found before the PATH is replaced:
+        // the child's PATH holds the stand-ins and nothing else
+        let sh = {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("command -v sh")
+                .output()
+                .expect("the host has a POSIX sh");
+            assert!(output.status.success(), "{:?}", output.stderr);
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let path = bin.clone();
+        let run = std::process::Command::new(&sh)
+            .arg("-c")
+            .arg(lines.join("\n"))
+            .env("PATH", path)
+            .env("BOOT_ASKED", &asked)
             .output()
-            .expect("/bin/sh");
+            .expect("run the two lines");
         assert!(run.status.success(), "{:?}", run.stderr);
         let output = format!(
             "@conwrt begin\n{}@conwrt end\n",
@@ -1268,13 +1317,26 @@ mod tests {
             "{:?} in {output:?}",
             live.parse_errors
         );
-        // whatever the host's root is, it was read; and the overlay answer
-        // is one of the two
-        assert!(
-            live.root_fstype.as_deref().is_some_and(|fs| !fs.is_empty()),
-            "{output:?}"
+        assert_eq!(live.root_fstype.as_deref(), Some("squashfs"));
+        assert_eq!(live.overlay_mounted, Some(true));
+
+        // what the stand-ins were asked for: the awk program and its file,
+        // the grep flags, its pattern (spaces intact) and its file — and
+        // nothing else
+        let asked =
+            std::fs::read_to_string(&asked).expect("the stand-ins record what they were asked");
+        let requests: Vec<&str> = asked.lines().collect();
+        assert_eq!(
+            requests,
+            [
+                "awk $2==\"/\" {print $3; exit}",
+                "awk /proc/mounts",
+                "grep -qs",
+                "grep  /overlay ",
+                "grep /proc/mounts",
+            ],
+            "{asked}"
         );
-        assert!(live.overlay_mounted.is_some(), "{output:?}");
     }
 
     #[test]
