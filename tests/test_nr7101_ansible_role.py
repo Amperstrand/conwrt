@@ -510,10 +510,14 @@ def _install_script(lpac_sha: str) -> str:
          "nr7101_esim_install_dir": "@ROOT@", "nr7101_esim_lpac_sha256": lpac_sha})
 
 
-def _run_busybox(bb_path: Path, script: str, values: dict) -> subprocess.CompletedProcess[str]:
+def _run_busybox(bb_path: Path, script: str, values: dict,
+                 stand_ins: Path | None = None) -> subprocess.CompletedProcess[str]:
+    """*stand_ins*: a directory to put first on the script's PATH — a text stand-in
+    for an applet the script names against a system path (tests/host_guard.py)."""
     for key, value in values.items():
         script = script.replace(key, shlex.quote(str(value)))
-    return subprocess.run([str(bb_path / "sh"), "-c", script], env={"PATH": str(bb_path)},
+    path = f"{stand_ins}{os.pathsep}{bb_path}" if stand_ins else str(bb_path)
+    return subprocess.run([str(bb_path / "sh"), "-c", script], env={"PATH": path},
                           capture_output=True, text=True)
 
 
@@ -570,9 +574,20 @@ def test_a_short_install_dir_is_refused(tmp_path: Path, bb_path: Path) -> None:
     remote.mkdir()
     asset = remote / "lpac-test.tar.gz"
     lpac_sha = _make_bundle(asset)
+    # With @ROOT@ = /opt the script's `rm -rf <root>/…`, `mkdir -p <root>/…`
+    # and the rest name a system path, which the unit tier's host guard refuses
+    # unless the applets they name are the test's own stand-ins — not BusyBox's
+    # real ones, symlinks to the binary (tests/host_guard.py). The script refuses
+    # before any applet runs; the stand-ins are there so none could.
+    stand_ins = tmp_path / "stand-ins"
+    stand_ins.mkdir()
+    for applet in ("tar", "cp", "mv", "rm", "mkdir", "mktemp", "sha256sum", "cat", "dirname", "cut", "grep", "sed",
+                   "readlink", "chmod", "sleep", "tr", "wc"):
+        (stand_ins / applet).write_text("#!/bin/sh\nexit 99\n")   # must never run
+        (stand_ins / applet).chmod(0o755)
     for bad in ("/", "/opt", "opt/converge", ""):
         proc = _run_busybox(bb_path, _install_script(lpac_sha),
-                            {"@REMOTE@": remote, "@ASSET@": asset.name, "@ROOT@": bad})
+                            {"@REMOTE@": remote, "@ASSET@": asset.name, "@ROOT@": bad}, stand_ins=stand_ins)
         assert proc.returncode != 0, f"{bad!r} was accepted"
         assert "refusing" in proc.stderr
     assert [p.name for p in remote.iterdir()] == [asset.name], "a refused install staged files"

@@ -465,7 +465,7 @@ class TestAStandInOfTheTestsOwn:
         link.symlink_to("/usr/bin/sudo")
         with pytest.raises(HostCommandRefused) as caught:
             subprocess.run([str(link), "-n", "true"])
-        assert "is a link to `/usr/bin/sudo`" in str(caught.value)
+        assert f"is a link to `{os.path.realpath('/usr/bin/sudo')}`" in str(caught.value), str(caught.value)
         # a link to something that is not listed is not asked the more for it
         other = tmp_path / "true"
         other.symlink_to("/bin/true")
