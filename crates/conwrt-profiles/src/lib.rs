@@ -10,7 +10,9 @@
 //!   not assumed: every conflict is refused, all of them at once.
 //! - [`secrets`] — references to secrets held outside the file, the store
 //!   that resolves them, and the digest comparison that keeps their
-//!   values off the wire and out of every report.
+//!   values off the wire and out of every report. A `secret://kms/…`
+//!   reference (a key of the fleet key service) is accepted and resolved by
+//!   nothing here: `conwrt configure` resolves it.
 //! - [`live`] — the live state of a device, as one read-only collector
 //!   run reports it.
 //! - [`compile`] — `(profile, live state)` to a redacted delta
@@ -55,4 +57,7 @@ pub use live::{
 pub use parse::parse_profile;
 #[cfg(feature = "std")]
 pub use secrets::HostSecretStore;
-pub use secrets::{SECRET_SCHEME, Secret, SecretError, SecretRef, SecretStore, sha256_hex};
+pub use secrets::{
+    KMS_ID_PATTERN, KMS_PURPOSE_PATTERN, SECRET_SCHEME, Secret, SecretError, SecretRef,
+    SecretStore, sha256_hex,
+};

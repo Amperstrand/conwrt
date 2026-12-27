@@ -768,6 +768,32 @@ miss — both are upstream mesh11sd 7.3.1 issues.
 
 **Fix:** set `CONWRT_SELF_HOSTED_ASU` to the exact origin the refusal prints, or deliver the preset at adoption with `conwrt configure`. For the warning: `python3 scripts/firmware-manager.py scrub` lists such entries and `scrub --apply` replaces the script with its digest; a salt that was ever requested from a public builder, or sits in such an entry, is exposed — rotate it. Details: README, "Fleet-wide secrets never go to a public image builder".
 
+## Per-device keys from the key service (2026-12-26)
+
+### A reused ssh session proves no key
+
+**Rule:** the client of the fleet key service (`scripts/conwrt/kms.py`) calls `ssh` with `-o IdentitiesOnly=yes -o BatchMode=yes -o ControlMaster=no -o ControlPath=none -o RequestTTY=no -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no -o AddKeysToAgent=no -o StrictHostKeyChecking=yes`. Never drop one to "make it connect", and never test whether the service accepts a key on a connection that may be multiplexed. Pinned means *on the command line*, which beats the configuration file: `tests/test_kms_client.py` holds that list against `ssh -G` under a config that sets every one of them the other way. An option not on the list is the operator's config's to decide.
+
+**Why:** an operator's `~/.ssh/config` can carry `ControlMaster auto` and `ControlPersist` for the lab host. The first `ssh` then leaves an authenticated master connection behind, and the next one — even with a key the service does not accept — rides it and reaches the service: the key check passes because no authentication happened. It was observed during the service's deployment proof, with a key that is not authorized. The same config can carry a `LocalForward` whose port is taken ("bind … Address already in use"). `ClearAllForwardings` clears port forwards only: with `ForwardAgent yes` in the config, agent forwarding is refused by nothing on the client (only by the service's `restrict`), and with `AddKeysToAgent yes` the client key — with which every device's secrets can be asked for — is loaded into the operator's general ssh-agent the moment it is used.
+
+**When it bites:** a hand-run `ssh -i other.key user@host` that answers where it should say `Permission denied`. **Fix:** `ssh -O exit` on that master's socket (or wait for `ControlPersist` to expire) and test on a fresh connection; in conwrt the transport pins what the connection proves to the service. What the config still decides, so nobody relies on more: the `IdentityFile` entries it names for that host are offered *after* the given key (`IdentitiesOnly` keeps the agent's keys out, not the config's), so a client key the service refuses can be replaced by a config key it also accepts — the service's audit line names the key that answered; and `PermitLocalCommand`/`LocalCommand`, `VerifyHostKeyDNS` and `UpdateHostKeys` act on the operator's own machine. Nothing client-side clears the config's keys short of `-F /dev/null`, which would also drop the aliases a target may be written with.
+
+### A host-only module cannot be imported from a shipped package — not even inside a function
+
+**Rule:** `tests/test_build_ipk.py` walks every `import` and every `importlib.import_module("…")` literal of every file the router ipk ships, wherever in the file it stands. A top-level `scripts/*.py` module that is not in `RUNTIME_TOP_SCRIPTS` (and a `conwrt/*.py` module in the strip list) must not be named by any of them.
+
+**Why:** the router would fail at the call, with an `ImportError` nobody saw in a test on the workstation.
+
+**When it bites:** adding a client that only makes sense on the host (the fleet key service's) and reaching for it from `profile/apply.py`. **Fix:** inject it. `apply_plan(resolve_secret=…)` takes a callable and `profile/apply.py` imports nothing of the client; `conwrt/postflash.py` looks it up with `importlib.util.find_spec("conwrt.kms")`, the way `conwrt/cli.py` registers `cmd_flow`, and passes `None` where it is not installed — the applier then refuses a plan that carries a reference before anything is sent.
+
+### A `secret://` value is one reference or refused — nothing else resolves it here
+
+**Rule:** on the Python plan path a value that spells `secret://` must be exactly one key service reference, `secret://kms/<id>/<purpose>`. Any other spelling — `secret://env/NAME` or `secret://file/path` (ADR-0006's, which the Rust apply paths' store resolves), a malformed reference, one glued to other text — is refused where the plan is built (`profile.plan.check_kms_reference`: every string use-case parameter, every string inside a list or table parameter, a Wi-Fi key) and so is the root password's place on any path (`config.load_config`, `builder.build_plan`, the password audit, `conwrt flash` before any device contact). A last net, `profile.builder._record_kms_references`, refuses a step whose script carries a `secret://` that is not a whole reference, whatever route it took.
+
+**Why:** the Python plan layer has one resolver, the key service's. A value of another scheme written into a script reaches the unit as its literal text — the "key" is then a string anyone who knows the convention can type — and the run reads as configured. The independent review of #1457 saw it: with `secret://file/etc/example.psk` as a use-case parameter, the applier sent that literal text to the (stand-in) unit and the run returned the IP.
+
+**When it bites:** (1) a profile written for the Rust planner (`examples/profile.v1/*.toml` uses `secret://file/…`) given to `conwrt configure`: refused now, by the parameter's name — the value has to come another way on this path. (2) A parameter that is a list of tables (`net_roles` `uplinks`): the check walks into it and names the element (`uplinks[1]`). (3) Two predicates nearly shared a name: `profile.render.names_a_secret(script)` asks whether a script names a secret *field*; the one behind these guards is `profile.plan.is_secret_reference(value)`.
+
 ## OpenWrt below 25.12.7 is refused, with one way out (2026-12-26)
 
 The minimum supported release is **25.12.7** (owner ruling 2026-12-25;

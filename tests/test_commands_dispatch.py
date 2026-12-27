@@ -1133,6 +1133,42 @@ class TestCmdProfilePlan:
         # Falls through with empty capabilities
         assert mock_build.call_args.kwargs["model_capabilities"] == []
 
+    @patch("conwrt.commands_profile.build_plan")
+    @patch("conwrt.commands_profile._load_config")
+    def test_a_malformed_key_service_reference_is_one_line(
+        self, mock_load, mock_build, capsys,
+    ):
+        """A `secret://kms/` value that is not a reference is refused where
+        the plan is built: the preview says it in one line and exits 2."""
+        from conwrt.commands_profile import cmd_profile_plan
+        from profile.plan import KmsReferenceError
+
+        mock_load.return_value = _make_cfg()
+        mock_build.side_effect = KmsReferenceError("[network.ap] key: a value that contains a reference")
+
+        result = cmd_profile_plan(_make_profile_args(model_id=None))
+
+        assert result == 2
+        captured = capsys.readouterr()
+        assert "✗ [network.ap] key: a value that contains a reference" in captured.err
+        assert "Traceback" not in captured.err
+
+    @patch("conwrt.commands_profile.build_plan")
+    @patch("conwrt.commands_profile._load_config")
+    def test_a_reference_for_the_root_password_is_one_line(
+        self, mock_load, mock_build, capsys,
+    ):
+        from conwrt.commands_profile import cmd_profile_plan
+        from profile.plan import KmsReferenceError
+
+        mock_load.side_effect = KmsReferenceError("[password] mode: the root password cannot be a key service reference yet")
+
+        result = cmd_profile_plan(_make_profile_args(model_id=None))
+
+        assert result == 2
+        assert "root password cannot be a key service reference" in capsys.readouterr().err
+        mock_build.assert_not_called()
+
     @patch("conwrt.commands_profile.print_plan")
     @patch("conwrt.commands_profile.build_plan")
     @patch("conwrt.commands_profile.load_model")

@@ -244,6 +244,96 @@ class TestCmdFlashValidation(CmdFlashTestCase):
         self.mocks["_run_state_machine"].assert_not_called()
 
 
+class TestCmdFlashRefusesAProfileItCannotRead(CmdFlashTestCase):
+    """A `secret://` value where the root password is wanted: said in one
+    line before any device contact — as `conwrt configure` says it — never
+    a traceback from the key lookup, and never a flash started with it.
+    Every effect is the harness's stand-in: nothing here could flash."""
+
+    def _assert_refused_before_anything(self, rc, said, needle, value):
+        self.assertEqual(rc, 2)
+        self.assertEqual(said.count("✗"), 1, said)
+        self.assertIn(needle, said)
+        self.assertNotIn("Traceback", said)
+        self.assertNotIn(value, said)
+        for name in ("fingerprint_router", "_active_fingerprint", "_detect_boot_state",
+                     "_verify_device_identity", "_request_custom_image", "run_preflight_checks",
+                     "_setup_interface_ips", "_run_state_machine"):
+            self.mocks[name].assert_not_called()
+
+    def _refuse_with_profile(self, mode, needle):
+        # The real key lookup and, behind it, the real profile reader: the
+        # read a flash makes before anything else is the one that refuses.
+        from contextlib import redirect_stderr
+        from unittest.mock import patch
+
+        from conwrt import flash_utils
+
+        with tempfile.TemporaryDirectory() as tmp:
+            profile = Path(tmp) / "config.toml"
+            profile.write_text(f'[password]\nmode = "{mode}"\n')
+            with (
+                patch.dict(os.environ, {"CONWRT_CONFIG": str(profile)}),
+                patch("conwrt.flash_dispatcher._detect_ssh_key_path",
+                      new=flash_utils._detect_ssh_key_path),
+                redirect_stdout(io.StringIO()) as out,
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                rc = self.run_cmd_flash()
+        self._assert_refused_before_anything(
+            rc, out.getvalue() + err.getvalue(), needle, mode.removeprefix("secret://"))
+
+    def test_a_reference_in_the_passwords_place_in_the_profile(self):
+        self._refuse_with_profile(
+            "secret://kms/mac:020000000001/root_pw",
+            "the root password cannot be a key service reference yet")
+
+    def test_a_value_of_another_scheme_too(self):
+        self._refuse_with_profile(
+            "secret://env/ROOT_PW", "nor a value of any other secret:// scheme")
+
+    def test_the_same_from_the_request_image_branch(self):
+        from contextlib import redirect_stderr
+
+        from profile.plan import KmsReferenceError
+
+        self.mocks["_load_config"].side_effect = KmsReferenceError(
+            "[password] mode: the root password cannot be a key service reference yet")
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            rc = self.run_cmd_flash(_make_args(request_image=True, ssh_key=None))
+        self._assert_refused_before_anything(
+            rc, out.getvalue() + err.getvalue(), "cannot be a key service reference yet", "root_pw")
+
+    def test_a_reference_as_the_password_flag(self):
+        # A prebuilt --image flash would carry the flag to the password
+        # audit after the flash: a unit flashed, and not with the password
+        # that was asked for. Refused here, before anything.
+        from contextlib import redirect_stderr
+
+        for value in ("secret://kms/mac:020000000001/root_pw", "secret://env/ROOT_PW"):
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                rc = self.run_cmd_flash(_make_args(password=value))
+            self._assert_refused_before_anything(
+                rc, out.getvalue() + err.getvalue(), "--password: the root password cannot be",
+                value.removeprefix("secret://"))
+        # With --request-image too: before any image is requested.
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            rc = self.run_cmd_flash(_make_args(password="secret://kms/mac:020000000001/root_pw",
+                                               request_image=True, ssh_key="/tmp/key"))
+        self._assert_refused_before_anything(
+            rc, out.getvalue() + err.getvalue(), "--password: the root password cannot be",
+            "mac:020000000001")
+        # A password that spells no reference goes on as before: past the
+        # refusal, into the key lookup and the (stand-in) state machine.
+        lookups = self.mocks["_detect_ssh_key_path"].call_count
+        self.assertEqual(self.mocks["_run_state_machine"].call_count, 0)
+        with redirect_stdout(io.StringIO()):
+            rc = self.run_cmd_flash(_make_args(password="example-password"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.mocks["_detect_ssh_key_path"].call_count, lookups + 1)
+        self.assertEqual(self.mocks["_run_state_machine"].call_count, 1)
+
+
 class TestCmdFlashModelAutoDetect(CmdFlashTestCase):
     def test_board_fingerprint_autodetects_model(self):
         self.mocks["fingerprint_router"].return_value = {

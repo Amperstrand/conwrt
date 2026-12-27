@@ -462,6 +462,28 @@ class TestRedaction:
         self._assert_absent(p, "cfg-S3cret")
         assert p["password"] == "literal (redacted)"
 
+    def test_a_reference_in_the_passwords_place_is_refused_in_one_line(self, tmp_path, monkeypatch, capsys):
+        # Fleet identity v3 is where a root password may come from the key
+        # service. Until then a reference in its place — of the key service
+        # or of any other scheme — is refused where the profile is read:
+        # the command's one error line, never a traceback, never the value.
+        key = _key(tmp_path)
+        ns = SimpleNamespace(all=False, model_id=MODEL, ssh_key=key, password=None,
+                             no_password=False, wan_ssh=False, flash_method=None,
+                             version=None, router_mac="", json_out=False, script=False)
+        for mode in ("secret://kms/mac:020000000001/root_pw", "secret://env/ROOT_PW"):
+            cfg = tmp_path / "config.toml"
+            cfg.write_text(f'[password]\nmode = "{mode}"\n')
+            monkeypatch.setenv("CONWRT_CONFIG", str(cfg))
+            with pytest.raises(ap.PreviewError) as raised:
+                ap.build_preview(MODEL, ssh_key_path=key, flash_method="sysupgrade")
+            assert str(raised.value).startswith("[password] mode: the root password cannot be a key service")
+            assert mode.removeprefix("secret://") not in str(raised.value)
+            assert ap.cmd_asu_preview(ns) == 1
+            out, err = capsys.readouterr()
+            assert "ERROR: [password] mode: the root password cannot be a key service" in err
+            assert "Traceback" not in out + err and "mac:020000000001" not in out + err
+
     def test_random_password_uses_a_stand_in(self, tmp_path, monkeypatch):
         _defaults(tmp_path, monkeypatch)          # password_mode = "random"
         p = ap.build_preview(MODEL, ssh_key_path=_key(tmp_path), flash_method="sysupgrade")

@@ -11,7 +11,19 @@ from config import ConwrtConfig, read_ssh_pubkey, strip_key_comment
 from model_loader import load_model
 from profile.ops import Op, ServiceAction, ShellCommand, UciCommit, UciSet
 from profile.uci_helpers import uci_cleanup_sections
-from profile.plan import ProfileMode, ProfilePlan, ProfileStep, StepKind
+from profile.ops import render_shell
+from profile.plan import (
+    KMS_REFERENCE_PREFIX,
+    KmsReferenceError,
+    ProfileMode,
+    ProfilePlan,
+    ProfileStep,
+    StepKind,
+    carries_kms_reference,
+    check_kms_reference,
+    is_secret_reference,
+    kms_references,
+)
 from profile.wifi import (
     build_mgmt_wifi_script,
     wifi_ap_firstboot_script,
@@ -346,6 +358,63 @@ def _tofb_firstboot() -> str:
     ])
 
 
+def _record_kms_references(step: ProfileStep) -> ProfileStep:
+    """Record on *step* the key service references its post-install scripts
+    carry, and keep every one of them out of the image.
+
+    Read from what the step will send — its SSH script, its rendered ops and
+    the key of a Wi-Fi step — so the applier needs no pattern of its own.
+    A first-boot script has no host to ask the key service, so one that
+    carries a reference is dropped and the step is applied after install only
+    (`profile.apply.apply_plan`); nothing is baked in its place. A
+    ``secret://`` that is no reference is refused, whatever route it took.
+    """
+    texts = [step.configure_script, render_shell(step.ops) if step.ops else ""]
+    key = step.wifi_params.get("key")
+    if isinstance(key, str):
+        texts.append(key)
+    found: list[str] = []
+    for text in texts:
+        for reference in kms_references(text):
+            if reference not in found:
+                found.append(reference)
+    step.kms_references = tuple(found)
+    # Fail closed, whatever route it took: a `secret://` in what the step
+    # sends that is not one whole reference — a value of another scheme,
+    # one that text was glued to — would reach the unit (or an image) as
+    # if it were the key. A parameter that spells one is refused where it
+    # is read (`use_cases._validate_param`); this holds for a step put
+    # together any other way.
+    for text in [*texts, step.firstboot_script]:
+        leftover = text
+        for reference in kms_references(text):
+            leftover = leftover.replace(reference, "")
+        if is_secret_reference(leftover):
+            raise KmsReferenceError(
+                f"step {step.label!r}: what it would send carries a \"secret://\" value that is not "
+                f"one key service reference ({KMS_REFERENCE_PREFIX}<id>/<purpose>) — nothing "
+                "resolves it here; give the value itself"
+            )
+    if step.firstboot_script and carries_kms_reference(step.firstboot_script):
+        baked = kms_references(step.firstboot_script)
+        step.firstboot_script = ""
+        step.include_in_asu = bool(step.opkg_packages)
+        if not step.skipped_reason and (
+            not step.include_in_post_install or not set(baked) <= set(found)
+        ):
+            # Fail closed. With the first-boot script gone, nothing would
+            # ever put this key on the unit — and the run would read as
+            # configured. No use case delivers by first boot only today;
+            # one that does is refused here, where the plan is built.
+            raise KmsReferenceError(
+                f"step {step.label!r}: its first-boot script carries a key service reference "
+                f"({KMS_REFERENCE_PREFIX}<id>/<purpose>) and nothing of it is applied after "
+                "install, so no key would reach the unit; give it a configure script delivered "
+                "over ssh, or the value another way"
+            )
+    return step
+
+
 def build_plan(
     cfg: ConwrtConfig,
     mode: ProfileMode = "preview",
@@ -367,6 +436,22 @@ def build_plan(
     caps = list(model_capabilities or [])
     plan = ProfilePlan(mode=mode, model_capabilities=caps)
     steps: list[ProfileStep] = []
+
+    if password and is_secret_reference(password):
+        # Not this layer's to resolve: a root password from the key service
+        # is fleet identity v3, where the value reaches the unit through one
+        # setter that records it first; a reference of another scheme is
+        # resolved nowhere here. Left alone, either would be baked into an
+        # image as the literal password.
+        raise KmsReferenceError(
+            "password: the root password cannot be a key service reference yet "
+            f"({KMS_REFERENCE_PREFIX}<id>/root_pw is fleet identity v3, not built), nor a "
+            "value of any other secret:// scheme; give the password itself, or none"
+        )
+    if cfg.wifi_sta:
+        check_kms_reference(cfg.wifi_sta.key, "[network.sta] key")
+    for ap in cfg.wifi_aps:
+        check_kms_reference(ap.key, f"[[network.ap]] key (ssid {ap.ssid})")
 
     effective_lan_ip_mode = lan_ip_mode or cfg.lan_ip_mode
     # #828 parity: a per-request flag beats both the config mode and the
@@ -633,6 +718,18 @@ def build_plan(
             # leave password login alone: off would leave nobody a way in, and
             # on would give a key-only unit its password login back (#155).
             resolved = {**resolved, "disable_password_auth": None}
+        if uc.configure_via == "firstboot" and kms_references(repr(resolved)):
+            # Fail closed: this use case configures at first boot only, where
+            # no host can ask the key service, and nothing of it runs after
+            # install — a reference in its parameters could never reach the
+            # unit, and the run would read as configured. (The parameters as
+            # text: a reference spells the same inside a repr. No use case
+            # delivers by first boot only today.)
+            raise KmsReferenceError(
+                f"use case '{uc.name}': it configures at first boot only, and nothing of it is applied "
+                f"after install, so a key service reference ({KMS_REFERENCE_PREFIX}<id>/<purpose>) in its "
+                "parameters could never reach the unit"
+            )
         pkgs, remove = _uc_packages_for_mode(uc, mode)
         fb = _firstboot_for_mode(uc, resolved, mode)
         cfg_script = _configure_script_for_mode(uc, resolved, mode)
@@ -750,5 +847,5 @@ def build_plan(
             include_in_post_install=False,
         ))
 
-    plan.steps = steps
+    plan.steps = [_record_kms_references(step) for step in steps]
     return plan

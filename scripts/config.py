@@ -87,6 +87,20 @@ class LabgridConfig:
 
 
 @dataclass
+class KmsConfig:
+    """Optional [kms] section — where conwrt asks the fleet key service for a
+    device's keys (conwrt/kms.py: `conwrt fleet-derive`, and the
+    `secret://kms/<id>/<purpose>` references a plan carries). The environment
+    wins over it, one setting at a time: CONWRT_KMS_SSH_TARGET over
+    ssh_target, CONWRT_KMS_IDENTITY over identity. Absent section and unset
+    variables = no endpoint: a command that needs one says which is missing.
+    ssh_target is `user@host`; identity the path of the private key the
+    service accepts — a path, never the key itself."""
+    ssh_target: str = ""
+    identity: str = ""
+
+
+@dataclass
 class ConwrtConfig:
     ssh_public_key_text: str = ""
     ssh_public_key_path: str = ""
@@ -107,6 +121,9 @@ class ConwrtConfig:
     wifi_aps: list[WifiAPConfig] = field(default_factory=list)
     wireguard: Optional[WireguardConfig] = None
     labgrid: Optional[LabgridConfig] = None
+    # The fleet key service's endpoint (conwrt/kms.py): empty until the
+    # operator names one, here or in the environment.
+    kms: KmsConfig = field(default_factory=KmsConfig)
     use_cases: list[UseCaseConfig] = field(default_factory=list)
     hostname: str = ""
     wifi_disable: bool = False
@@ -267,6 +284,28 @@ def _resolve_all_keys(raw_values: list[str]) -> list[str]:
     return resolved
 
 
+def _parse_kms(table: object) -> KmsConfig:
+    if not isinstance(table, dict):
+        raise ValueError("[kms] must be a table with ssh_target and identity")
+    return KmsConfig(
+        ssh_target=str(table.get("ssh_target", "") or "").strip(),
+        identity=str(table.get("identity", "") or "").strip(),
+    )
+
+
+def load_kms_config(path: Optional[Path] = None) -> KmsConfig:
+    """The ``[kms]`` section alone — all the key service client needs — from
+    the same file ``load_config`` reads, without the rest: no other section
+    is interpreted, so nothing else in a broken profile is raised here and
+    no inline SSH key is written anywhere. A missing file is no section."""
+    config_path = path or Path(os.environ.get("CONWRT_CONFIG") or _CONFIG_PATH)
+    if not config_path.is_file() or tomllib is None:
+        return KmsConfig()
+    with open(config_path, "rb") as f:
+        raw = tomllib.load(f)
+    return _parse_kms(raw.get("kms", {}))
+
+
 def load_config(path: Optional[Path] = None) -> ConwrtConfig:
     """Load and validate config.toml. Returns defaults when file is missing."""
     config_path = path or Path(os.environ.get("CONWRT_CONFIG") or _CONFIG_PATH)
@@ -349,6 +388,9 @@ def load_config(path: Optional[Path] = None) -> ConwrtConfig:
             exporter_host=str(lg_section.get("exporter_host", "")),
         )
 
+    kms_section = raw.get("kms", {})
+    kms_cfg = _parse_kms(kms_section)
+
     cfg = ConwrtConfig(
         ssh_public_key_text=pub_text,
         ssh_public_key_path=pub_path,
@@ -367,6 +409,7 @@ def load_config(path: Optional[Path] = None) -> ConwrtConfig:
         wifi_aps=wifi_aps,
         wireguard=wg_cfg,
         labgrid=lg_cfg,
+        kms=kms_cfg,
         use_cases=use_cases_list,
         hostname=raw.get("device", {}).get("hostname", ""),
         wifi_disable=raw.get("device", {}).get("wifi_disable", False),
@@ -374,6 +417,20 @@ def load_config(path: Optional[Path] = None) -> ConwrtConfig:
                      or raw.get("device", {}).get("lan_ip_mode", "mac-hash"),
         hostname_pattern=raw.get("device", {}).get("hostname_pattern", "static"),
     )
+    literal = cfg.password_literal
+    from profile.plan import KmsReferenceError, is_secret_reference
+    if literal and is_secret_reference(literal):
+        # One guard for every path that reads the profile: a `secret://`
+        # reference is not a password — the root password does not come
+        # from the key service yet (fleet identity v3), and a reference of
+        # another scheme is resolved nowhere here. Read as a password, it
+        # would be baked into an image, or set on the unit and written to
+        # the credentials file.
+        raise KmsReferenceError(
+            "[password] mode: the root password cannot be a key service reference yet "
+            "(secret://kms/<id>/root_pw is fleet identity v3, not built), nor a value of "
+            "any other secret:// scheme; give the password itself, or `random` or `key-only`"
+        )
     if cfg.password_is_key_only and cfg.password_mode != "key-only":
         # Said once, where the file is read: the word was a root password once.
         print(f'WARNING: [password] mode = "{password_mode}" in {config_path} is read as '

@@ -5,7 +5,15 @@
 //! executor. A profile names a secret with a reference:
 //!
 //! - `secret://env/NAME` — a process environment variable;
-//! - `secret://file/abs/path` — a host file, readable by its owner only.
+//! - `secret://file/abs/path` — a host file, readable by its owner only;
+//! - `secret://kms/<id>/<purpose>` — a key of one device, which the fleet
+//!   key service (Amperstrand/BIP85KMS, scheme `conwrt-bip85-v1`) derives
+//!   from its master mnemonic, the identifier and the purpose. The planner
+//!   accepts the shape wherever the Python plan layer does, so `conwrt plan`
+//!   and the Rust apply paths carry it as the reference; none of them
+//!   RESOLVES it. That is the Python applier's (`conwrt configure`), and
+//!   [`HostSecretStore`] refuses one by name — an apply that needs it stops
+//!   before anything is sent.
 //!
 //! [`Secret`] redacts its `Debug` and `Display`. Drift for a secret-valued
 //! option is compared by a SHA-256 digest the device computes, so the live
@@ -20,6 +28,24 @@ use sha2::{Digest, Sha256};
 /// Every secret reference starts with this prefix.
 pub const SECRET_SCHEME: &str = "secret://";
 
+/// The identifier of a key service reference, as the service's grammar spells
+/// it: `mac:`, twelve lowercase hex digits, then `#` and a number with no
+/// leading zero, or nothing.
+///
+/// This literal is held equal to the Python client's
+/// (`scripts/profile/plan.py`, `KMS_ID_PATTERN`) by a test that reads both
+/// as text. The crate has no regex: `SecretRef::parse` applies it in code
+/// (`is_kms_id`), and `tests/kms_reference.rs` holds that code to a table
+/// the Python test reads too.
+pub const KMS_ID_PATTERN: &str = r"mac:[0-9a-f]{12}(?:#[1-9][0-9]*)?";
+
+/// The purpose of a key service reference, as the service's grammar spells
+/// it: one of its fixed purposes, or `wifi:<net>`. Held to the Python
+/// spelling (`KMS_PURPOSE_PATTERN`) the same way; applied by
+/// `is_kms_purpose`.
+pub const KMS_PURPOSE_PATTERN: &str =
+    r"(?:root_pw|ssh_hostkey|wg|wg_psk|nostr|provision_key|age|wifi:[a-z0-9_-]{1,16})";
+
 /// A pointer to a secret held outside the profile file.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SecretRef {
@@ -27,11 +53,20 @@ pub enum SecretRef {
     Env(String),
     /// `secret://file/abs/path` — a host file (owner-readable only).
     File(String),
+    /// `secret://kms/<id>/<purpose>` — a key of one device, derived by the
+    /// fleet key service. Accepted by the planner; resolved by no path here.
+    Kms {
+        /// The device's identifier, as written.
+        id: String,
+        /// Which key of that device: a fixed purpose or `wifi:<net>`.
+        purpose: String,
+    },
 }
 
 impl SecretRef {
     /// Parse the URI form. The path of a file reference must be absolute,
-    /// with no empty, `.` or `..` components.
+    /// with no empty, `.` or `..` components; the identifier and the purpose
+    /// of a key service reference must follow the service's grammar.
     ///
     /// # Errors
     ///
@@ -39,8 +74,8 @@ impl SecretRef {
     pub fn parse(uri: &str) -> Result<Self, String> {
         let malformed = || {
             format!(
-                "malformed secret reference {uri:?}: expected {SECRET_SCHEME}env/NAME or \
-                 {SECRET_SCHEME}file/abs/path"
+                "malformed secret reference {uri:?}: expected {SECRET_SCHEME}env/NAME, \
+                 {SECRET_SCHEME}file/abs/path or {SECRET_SCHEME}kms/<id>/<purpose>"
             )
         };
         let rest = uri
@@ -68,6 +103,20 @@ impl SecretRef {
                     ))
                 }
             }
+            "kms" => {
+                let (id, purpose) = tail.split_once('/').ok_or_else(malformed)?;
+                if is_kms_id(id) && is_kms_purpose(purpose) {
+                    Ok(Self::Kms {
+                        id: id.to_string(),
+                        purpose: purpose.to_string(),
+                    })
+                } else {
+                    Err(format!(
+                        "secret reference {uri:?}: expected {SECRET_SCHEME}kms/<id>/<purpose> with \
+                         <id> = {KMS_ID_PATTERN} and <purpose> = {KMS_PURPOSE_PATTERN}"
+                    ))
+                }
+            }
             _ => Err(malformed()),
         }
     }
@@ -78,14 +127,18 @@ impl SecretRef {
         match self {
             Self::Env(name) => format!("{SECRET_SCHEME}env/{name}"),
             Self::File(path) => format!("{SECRET_SCHEME}file{path}"),
+            Self::Kms { id, purpose } => format!("{SECRET_SCHEME}kms/{id}/{purpose}"),
         }
     }
 
-    /// The environment name or file path the reference points at.
+    /// The environment name or the file path the reference points at, on
+    /// this host. `None` for a key service reference: it names an identifier
+    /// and a purpose on a service, not a location here.
     #[must_use]
-    pub fn target(&self) -> &str {
+    pub fn target(&self) -> Option<&str> {
         match self {
-            Self::Env(name) | Self::File(name) => name,
+            Self::Env(name) | Self::File(name) => Some(name),
+            Self::Kms { .. } => None,
         }
     }
 }
@@ -114,6 +167,65 @@ fn is_secret_path(path: &str) -> bool {
             .split('/')
             .skip(1)
             .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// [`KMS_ID_PATTERN`] as code: `mac:`, twelve lowercase hex digits, then a
+/// collision suffix or nothing.
+fn is_kms_id(id: &str) -> bool {
+    let Some(hex) = id.strip_prefix("mac:") else {
+        return false;
+    };
+    let (hex, bump) = match hex.split_once('#') {
+        Some((hex, bump)) => (hex, Some(bump)),
+        None => (hex, None),
+    };
+    hex.len() == 12
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && match bump {
+            None => true,
+            Some(bump) => is_collision_suffix(bump),
+        }
+}
+
+/// `#n` with n >= 1 and no leading zero: the suffix a registry records.
+fn is_collision_suffix(bump: &str) -> bool {
+    let bytes = bump.as_bytes();
+    !bytes.is_empty() && bytes[0] != b'0' && bytes.iter().all(u8::is_ascii_digit)
+}
+
+/// [`KMS_PURPOSE_PATTERN`] as code: one of the service's fixed purposes, or
+/// `wifi:<net>` with `<net>` one to sixteen of `[a-z0-9_-]`.
+fn is_kms_purpose(purpose: &str) -> bool {
+    const FIXED: [&str; 7] = [
+        "root_pw",
+        "ssh_hostkey",
+        "wg",
+        "wg_psk",
+        "nostr",
+        "provision_key",
+        "age",
+    ];
+    if FIXED.contains(&purpose) {
+        return true;
+    }
+    purpose.strip_prefix("wifi:").is_some_and(|net| {
+        (1..=16).contains(&net.len())
+            && net
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+    })
+}
+
+/// Why no store of this crate resolves a key service reference. One
+/// message, in the refusal and in the test that looks for it.
+#[cfg(feature = "std")]
+fn kms_is_not_resolved_here(reference: &SecretRef) -> SecretError {
+    SecretError::Refused(format!(
+        "{reference} is a key service reference: `conwrt configure` (the Python applier) resolves \
+         it at apply time; no Rust apply path does"
+    ))
 }
 
 /// A resolved secret value. `Debug` and `Display` print a placeholder, so a
@@ -255,6 +367,9 @@ impl SecretStore for HostSecretStore {
                 let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
                 Secret::new(trimmed.to_string())
             }
+            // Accepted by the planner, resolved by nothing here: the service
+            // is asked over ssh by the Python applier, on the operator's host.
+            SecretRef::Kms { .. } => Err(kms_is_not_resolved_here(reference)),
         }
     }
 }
@@ -272,7 +387,24 @@ mod tests {
         let file = SecretRef::parse("secret://file/tmp/conwrt/psk").expect("file reference");
         assert_eq!(file, SecretRef::File("/tmp/conwrt/psk".into()));
         assert_eq!(file.as_uri(), "secret://file/tmp/conwrt/psk");
-        assert_eq!(file.target(), "/tmp/conwrt/psk");
+        assert_eq!(file.target(), Some("/tmp/conwrt/psk"));
+    }
+
+    #[test]
+    fn a_key_service_reference_parses_and_round_trips() {
+        let kms =
+            SecretRef::parse("secret://kms/mac:020000000001/wifi:guest").expect("a kms reference");
+        assert_eq!(
+            kms,
+            SecretRef::Kms {
+                id: "mac:020000000001".into(),
+                purpose: "wifi:guest".into()
+            }
+        );
+        assert_eq!(kms.as_uri(), "secret://kms/mac:020000000001/wifi:guest");
+        assert_eq!(kms.to_string(), kms.as_uri());
+        // It names an identifier and a purpose on a service, no location here.
+        assert_eq!(kms.target(), None);
     }
 
     #[test]
@@ -306,6 +438,16 @@ mod tests {
         assert_eq!(
             secret.sha256_hex(),
             "f52fbd32b2b3b86ff88ef6c490628285f482af15ddcb29541f94bcf526a3f6c7"
+        );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn the_host_store_refuses_a_key_service_reference_by_name() {
+        let kms = SecretRef::parse("secret://kms/mac:020000000001/wg").expect("a kms reference");
+        assert_eq!(
+            HostSecretStore.resolve(&kms),
+            Err(kms_is_not_resolved_here(&kms))
         );
     }
 

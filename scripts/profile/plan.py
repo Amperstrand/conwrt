@@ -56,6 +56,120 @@ FLEET_SALT_IN_SCRIPT = re.compile(
 FLEET_SECRET_MARKER = "# conwrt-fleet-secret: yes"
 
 
+# --- Per-device keys from the fleet key service --------------------------------
+#
+# `secret://kms/<id>/<purpose>` names ONE key of ONE device. The fleet key
+# service (Amperstrand/BIP85KMS, scheme `conwrt-bip85-v1`) derives it from its
+# master mnemonic, the identifier and the purpose, so conwrt holds no
+# fleet-wide secret for it at all. A plan carries the reference and never the
+# value:
+#
+# * every dry run, plan print and preview shows the reference
+#   (`profile.render.without_named_secrets` leaves it where it is);
+# * it is resolved at apply time only, by the Python applier behind
+#   `conwrt configure` (`profile.apply.apply_plan`, given the resolver of
+#   `conwrt.kms`) — every reference of the plan BEFORE anything is sent to
+#   the unit, once per distinct reference, so a run that cannot resolve one
+#   touches nothing;
+# * it is never baked into an image — a first-boot script has no host to ask —
+#   so the plan builder keeps such a step out of the ASU defaults
+#   (`profile.builder.build_plan`).
+#
+# The identifier and the purpose are no secret — the service's index is
+# unkeyed, and its audit line names both — so a reference may be shown,
+# hashed and written into a plan. The value it names may not be shown
+# anywhere.
+#
+# The grammar is the service's own (BIP85KMS `src/fleet/scheme.ts`): an
+# identifier is `mac:<12 lowercase hex>` with the optional collision suffix
+# `#n` (n >= 1, no leading zero); a purpose is one of its fixed purposes or
+# `wifi:<net>`. The Rust planner holds the same two patterns as literals
+# (`conwrt_profiles::secrets::KMS_ID_PATTERN` and `KMS_PURPOSE_PATTERN`); a
+# test reads them as text and holds them equal to these — nothing is compiled.
+#
+# A value spelled with any other `secret://` scheme (`secret://env/…`,
+# `secret://file/…` — ADR-0006, resolved on the Rust apply paths) is refused
+# where the plan is built, as a malformed reference is
+# (`check_kms_reference`): nothing on this path resolves it, and sent as
+# written it would reach the unit as if it were the key.
+
+#: How a reference of every `secret://` scheme begins.
+SECRET_SCHEME_PREFIX = "secret://"
+KMS_REFERENCE_PREFIX = "secret://kms/"
+KMS_ID_PATTERN = r"mac:[0-9a-f]{12}(?:#[1-9][0-9]*)?"
+KMS_PURPOSE_PATTERN = (
+    r"(?:root_pw|ssh_hostkey|wg|wg_psk|nostr|provision_key|age|wifi:[a-z0-9_-]{1,16})"
+)
+#: A whole value that is one reference.
+KMS_REFERENCE_RE = re.compile(
+    rf"{re.escape(KMS_REFERENCE_PREFIX)}(?P<id>{KMS_ID_PATTERN})/(?P<purpose>{KMS_PURPOSE_PATTERN})"
+)
+#: A reference inside a longer text (a script). It ends where the first
+#: character that cannot belong to it begins.
+KMS_REFERENCE_IN_TEXT_RE = re.compile(
+    rf"{re.escape(KMS_REFERENCE_PREFIX)}(?P<id>{KMS_ID_PATTERN})/(?P<purpose>{KMS_PURPOSE_PATTERN})"
+    r"(?![A-Za-z0-9_:#/-])"
+)
+
+
+class KmsReferenceError(ValueError):
+    """A value that spells a ``secret://`` reference and is not one
+    well-formed key service reference. Raised where the plan is built, so
+    a typo — or a reference of a scheme nothing resolves here — is caught
+    by the dry run, not written to a unit as if it were the key.
+    The message names the field and the rule, never the value."""
+
+
+def kms_references(text: str) -> list[str]:
+    """Every distinct `secret://kms/<id>/<purpose>` reference in *text*, in
+    order of first appearance."""
+    found: list[str] = []
+    for match in KMS_REFERENCE_IN_TEXT_RE.finditer(text or ""):
+        if match.group(0) not in found:
+            found.append(match.group(0))
+    return found
+
+
+def carries_kms_reference(text: str) -> bool:
+    """Whether *text* holds at least one reference."""
+    return KMS_REFERENCE_IN_TEXT_RE.search(text or "") is not None
+
+
+def is_secret_reference(value: str) -> bool:
+    """Whether *value* spells a reference of a ``secret://`` scheme — the
+    key service's or another's. Every field that may carry a key asks this
+    first (`check_kms_reference`, the root password's guards), so a value
+    that is no key service reference is refused everywhere alike."""
+    return SECRET_SCHEME_PREFIX in value
+
+
+def check_kms_reference(value: str, where: str) -> str:
+    """*value* as a field that may name a key of the key service.
+
+    A value that spells no ``secret://`` reference is returned as it is.
+    One that does must be exactly one key service reference: anything
+    else — a value of another ``secret://`` scheme (``secret://env/…``,
+    ``secret://file/…``), a bad identifier or purpose, a reference glued
+    to other text — is refused, because it would otherwise travel into a
+    script unresolved and reach the unit written as if it were the key.
+
+    The other schemes belong to the Rust apply paths (ADR-0006): their
+    planner accepts them and their store resolves them. Nothing on this
+    path does — the only resolver here is the key service's.
+    """
+    if not is_secret_reference(value):
+        return value
+    if KMS_REFERENCE_RE.fullmatch(value) is None:
+        raise KmsReferenceError(
+            f"{where}: a value that contains \"secret://\" must be exactly one key service "
+            f"reference, {KMS_REFERENCE_PREFIX}<id>/<purpose>, with <id> = mac:<12 lowercase hex> "
+            "optionally followed by #n, and <purpose> one of root_pw, ssh_hostkey, wg, wg_psk, "
+            "nostr, provision_key, age, wifi:<net> — no other secret:// scheme is resolved where "
+            "this plan is applied"
+        )
+    return value
+
+
 class StepKind(Enum):
     DHCP_DISABLE = "dhcp_disable"
     HOSTNAME = "hostname"
@@ -100,6 +214,11 @@ class ProfileStep:
     # Fleet-wide secret values embedded in this step's scripts, as the plan
     # builder resolved them from the use case's `fleet_wide` parameters.
     fleet_secrets: tuple[str, ...] = ()
+    # The `secret://kms/<id>/<purpose>` references this step's post-install
+    # scripts carry — the references, never a value. They are resolved at
+    # apply time by `profile.apply.apply_plan`; none is ever in
+    # ``firstboot_script`` ("Per-device keys from the fleet key service").
+    kms_references: tuple[str, ...] = ()
 
 
 def carries_fleet_secret(step: ProfileStep) -> bool:
@@ -178,6 +297,16 @@ class ProfilePlan:
         for step in self.steps:
             if not step.include_in_asu or not step.firstboot_script:
                 continue
+            if carries_kms_reference(step.firstboot_script):
+                # Fail closed. The builder leaves a step that carries a key
+                # service reference out of the image (nothing on the unit can
+                # resolve it); one here was put together elsewhere. Baked, the
+                # unit would be given the reference written in place of the key.
+                raise ValueError(
+                    f"step {step.label!r}: a first-boot script cannot carry a key service reference "
+                    f"({KMS_REFERENCE_PREFIX}<id>/<purpose>) — it is resolved on the host at apply "
+                    "time, by `conwrt configure`"
+                )
             # Subshell isolation: ASU bakes all steps into ONE uci-defaults
             # file, and some step scripts use early `exit 0` (wifi band
             # match, optional-feature skip). Without the ( ) each exit
@@ -202,3 +331,10 @@ def fleet_secret_steps(plan: ProfilePlan) -> list[ProfileStep]:
     with none may go to any image builder; one with any may not go to a
     public one."""
     return [step for step in plan.steps if carries_fleet_secret(step)]
+
+
+def kms_reference_steps(plan: ProfilePlan) -> list[ProfileStep]:
+    """The steps of *plan* whose post-install scripts carry a key service
+    reference, in plan order — the ones the applier resolves
+    (:func:`profile.apply.apply_plan`)."""
+    return [step for step in plan.steps if step.kms_references and step.include_in_post_install]

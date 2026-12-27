@@ -21,7 +21,7 @@ BUILD_SCRIPT = SCRIPTS_DIR / "build_ipk.sh"
 
 IPK_SIZE_BUDGET_KB = 600
 SHIPPED_PACKAGES = ("conwrt", "flash", "profile", "use_cases", "lib")
-HOST_ONLY_CONWRT_MODULES = frozenset({"asu_preview.py", "cmd_flow.py"})
+HOST_ONLY_CONWRT_MODULES = frozenset({"asu_preview.py", "cmd_flow.py", "kms.py", "cmd_fleet_derive.py"})
 
 
 def _build_ipk(output_dir: str) -> str:
@@ -323,6 +323,8 @@ class TestBuildIpk(unittest.TestCase):
         for subcmd in ("flash", "configure", "profile", "discover", "bench-doctor"):
             self.assertIn(subcmd, help_res.stdout)
         self.assertNotIn("asu-preview", help_res.stdout)
+        # The fleet key service client is host-only too (kms.py is stripped with it).
+        self.assertNotIn("fleet-derive", help_res.stdout)
         self.assertNotRegex(help_res.stdout, r"(?m)^\s+flow\b")
         self.assertNotRegex(help_res.stdout, r"\{[^}]*\bflow\b[^}]*\}")
 

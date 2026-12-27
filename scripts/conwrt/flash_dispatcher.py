@@ -53,6 +53,7 @@ from platform_utils import (
 from flash.preflight import run_preflight_checks
 
 from conwrt.device_credentials import ensure_root_password
+from profile.plan import KMS_REFERENCE_PREFIX, KmsReferenceError, is_secret_reference
 from conwrt.extreme import (
     _cleanup_extreme_tftp_assets,
     _setup_interface_ips,
@@ -354,16 +355,24 @@ def _run_state_machine(
         # tollgate, the blank-password guard) still run: they add, they do
         # not rewrite.
         keep = bool(getattr(ctx, "keep_config", False))
-        openwrt_ip = _apply_profile_post_flash(
-            device_ip,
-            ssh_key=ctx.ssh_key_path,
-            cfg=cfg,
-            model_id=ctx.profile.name,
-            interface=ctx.interface,
-            old_client_ip=ctx.profile.openwrt_client_ip or ctx.profile.client_ip,
-            lan_ip_mode="keep" if keep else "",
-            disable_dhcp=False if keep else None,
-        )
+        try:
+            openwrt_ip = _apply_profile_post_flash(
+                device_ip,
+                ssh_key=ctx.ssh_key_path,
+                cfg=cfg,
+                model_id=ctx.profile.name,
+                interface=ctx.interface,
+                old_client_ip=ctx.profile.openwrt_client_ip or ctx.profile.client_ip,
+                lan_ip_mode="keep" if keep else "",
+                disable_dhcp=False if keep else None,
+            )
+        except KmsReferenceError as exc:
+            # A `secret://kms/` value in the profile that is not a
+            # reference: said in one line, as `conwrt configure` says it —
+            # never a traceback after a flash that succeeded. The chain
+            # then aborts by the failure path below.
+            log(f"  ✗ {exc}")
+            openwrt_ip = ""
         if not openwrt_ip:
             log("  ⚠ Post-flash profile application failed (no IP). Aborting post-flash chain.")
             _restore_port_isolation(ctx)
@@ -767,16 +776,32 @@ def cmd_flash(args: argparse.Namespace) -> int:
             log(f"WARNING: missing dependencies: {', '.join(missing)}")
             log("Install via: opkg update && opkg install " + " ".join(missing))
 
-    if args.request_image and not args.ssh_key:
-        cfg = _load_config()
-        if cfg.ssh_public_key_path:
-            args.ssh_key = cfg.ssh_public_key_path
-        else:
-            parser.error("No SSH public key found. Set [ssh].key in config.toml or use --ssh-key.")
+    # Nothing that spells a `secret://` value where the root password is
+    # wanted gets past this point — the --password flag, the request-image
+    # branch's profile read, the key lookup's — so it is said in one line
+    # before any device contact, as `conwrt configure` says it: never a
+    # traceback, and never a flash that ends with the password audit
+    # refusing what was asked for.
+    try:
+        if getattr(args, "password", None) and is_secret_reference(args.password):
+            raise KmsReferenceError(
+                "--password: the root password cannot be a key service reference yet "
+                f"({KMS_REFERENCE_PREFIX}<id>/root_pw is fleet identity v3, not built), nor a "
+                "value of any other secret:// scheme; give the password itself, or --no-password"
+            )
+        if args.request_image and not args.ssh_key:
+            cfg = _load_config()
+            if cfg.ssh_public_key_path:
+                args.ssh_key = cfg.ssh_public_key_path
+            else:
+                parser.error("No SSH public key found. Set [ssh].key in config.toml or use --ssh-key.")
 
-    _say_fn = (lambda m: None) if args.no_voice else say
+        _say_fn = (lambda m: None) if args.no_voice else say
 
-    ssh_key_path = _detect_ssh_key_path()
+        ssh_key_path = _detect_ssh_key_path()
+    except KmsReferenceError as exc:
+        log(f"  ✗ {exc}")
+        return 2
 
     if not args.model_id:
         probe_targets = ([args.ip] if getattr(args, "ip", None) else []) + PROBE_IPS

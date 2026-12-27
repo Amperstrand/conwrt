@@ -172,10 +172,18 @@ chmod 755 "$DATA_DIR/usr/bin/conwrt"
 # conwrt/ package modules that are host-only:
 # - asu_preview.py previews an ASU request for the operator's workstation;
 # - cmd_flow.py generates and runs host-side deployment flows against a unit
-#   (scripts/flows/ is not shipped).
-# cli.py registers both tolerantly, so the router CLI builds without them.
+#   (scripts/flows/ is not shipped);
+# - kms.py is the client of the fleet key service and cmd_fleet_derive.py its
+#   command: the service is asked over ssh from where its client key is — the
+#   operator's host — never from a unit (a plan that carries a
+#   secret://kms/<id>/<purpose> reference is refused there, by name).
+# cli.py registers asu-preview, flow and fleet-derive tolerantly, so the
+# router CLI builds without them; postflash.py looks kms up by name for the
+# same reason.
 rm -f "$DATA_DIR/usr/share/conwrt/conwrt/asu_preview.py" \
-      "$DATA_DIR/usr/share/conwrt/conwrt/cmd_flow.py"
+      "$DATA_DIR/usr/share/conwrt/conwrt/cmd_flow.py" \
+      "$DATA_DIR/usr/share/conwrt/conwrt/kms.py" \
+      "$DATA_DIR/usr/share/conwrt/conwrt/cmd_fleet_derive.py"
 
 # ── Control file ─────────────────────────────────────────────────────
 # opkg dependencies — matches openwrt-requirements.txt
