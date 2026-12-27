@@ -60,5 +60,104 @@
     "The 2.4GHz radio is commonly configured as a CLIENT (STA) uplink on this model, not an AP — check 'iw dev' for type before assuming a serving AP."
   ],
   "notes": "Bench observations, 2026-10-25, on OpenWrt 25.12.5 r33051-f5dae5ece4, kernel 6.12.94 (ath79/nand, mips_24kc). Identity: /tmp/sysinfo/board_name = glinet,gl-e750; /tmp/sysinfo/model = GL.iNet GL-E750; /etc/board.json model.id = glinet,gl-e750. Partition table as reported by /proc/mtd: mtd0 u-boot 0x00040000, mtd1 u-boot-env 0x00010000, mtd2 art 0x00010000, mtd3 kernel 0x00400000, mtd4 reserved 0x00ba0000, mtd5 ubi 0x08000000 (erasesize 0x00020000). Radio state on the measured unit: only phy1 present (ath9k, 2.4GHz, ch11), 5GHz QCA9887 never probed. NO flash method was exercised on this model — tested_hardware is deliberately empty rather than claiming an untested sysupgrade.",
-  "tested_hardware": {}
+  "tested_hardware": {},
+  "transitions": [
+    {
+      "id": "fresh-to-fresh.sysupgrade",
+      "layer": "boot",
+      "from": ["fresh"],
+      "to": "fresh",
+      "via": "sysupgrade",
+      "class": "X",
+      "expected_time": {
+        "unknown": true,
+        "resolves_by": "time one sysupgrade on this model from the last byte uploaded to the first SSH answer (the nr7101 record notes about 60 s of boot after its flash; no number is recorded for this model)"
+      },
+      "preconditions": {
+        "backups": false
+      },
+      "recovery_ladder": [
+        {
+          "door": "serial-console",
+          "proven": "rumor",
+          "source": "capabilities.serial; serial_console",
+          "note": "the species has a UART; no serial procedure in the record is marked tested"
+        }
+      ]
+    },
+    {
+      "id": "any-to-safe-base.converge",
+      "layer": "config",
+      "from": ["any"],
+      "to": "safe-base",
+      "via": "converge",
+      "class": "C",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1)", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)", "from fresh this is adoption: a known root password, our key pushed, a TFTP lifeline armed and a detached aliveness recorder exist BEFORE the first write (docs/DEVICE-TRANSITIONS.md section 3, the adopt row; AGENTS.md, Reset Failsafe Discipline rule 1)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: the deadman is armed by every apply that touches the network",
+          "note": "restores the committed uci state before the apply; proven by the QEMU end-to-end test; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is: dbclient from the on-link host"
+        },
+        {
+          "door": "serial-console",
+          "proven": "rumor",
+          "source": "capabilities.serial",
+          "note": "a root shell on the console: uci revert, a key, an address"
+        }
+      ],
+      "note": "the safe base is a set of checked invariants, not a procedure (ADR-0018 D3); whatever a test did, the run ends here (D2)"
+    },
+    {
+      "id": "safe-base-to-role.apply-role",
+      "layer": "config",
+      "from": ["safe-base"],
+      "to": "role",
+      "via": "apply-role",
+      "class": "C",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1)", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: the deadman is armed by every apply that touches the network",
+          "note": "restores the committed uci state before the apply; proven by the QEMU end-to-end test; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is: dbclient from the on-link host"
+        },
+        {
+          "door": "serial-console",
+          "proven": "rumor",
+          "source": "capabilities.serial",
+          "note": "a root shell on the console: uci revert, a key, an address"
+        }
+      ],
+      "note": "role is safe-base plus one role delta; the caller names the delta, and no delta removes the public key or the root password (ADR-0018)"
+    }
+  ]
 }

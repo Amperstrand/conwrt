@@ -87,7 +87,6 @@
       "image_builder": "ilblogdicristiangallo/ZTE-MF286D-root_uImage-Builder (official sysupgrade.bin -> root_uImage)",
       "provenance": "Stock images: dl.eko.one.pl/orig/zte_mf286d/NORDIC/{B02..B11}; CAUTION: NORDIC/B12/mtd9.bin is NOT stock — it is a community OpenWrt 22.03-rc5 dump whose bundled goahead differs from stock (ztsuf lane finding, #621). Ready-made OpenWrt root_uImage sha256 01f6f7bc310c26e5bbee5992aa79dbf4e5683a0f40226152ad307c92f02071d3 (2022-era, bootstrap then sysupgrade) or build fresh from official 25.12.6 sysupgrade sha256 20f41c151a0d255baa3d3ba0f0eea295567376b04e34d6ddeeb5a4cfe565c641 openwrt.release moved to 25.12.7 on 2026-12-26 (the minimum supported release): the 25.12.7 sysupgrade's sha256 in that release's own sha256sums is 8a7b87f9ab6316a898e4c2be1e272eca2a899f75fb435ce347f694598ac71c1e, read there and not yet run on a unit. The 25.12.6 sysupgrade named above is the last one proven on hardware.",
       "partitions_touched": "mtd8+mtd9 only; bootloader/NOR/ART/modem EFS untouched (dump remaining partitions from OpenWrt post-flash for the unit-unique backup)",
-      "rollback": "same flow with stock root_uImageorig from the kit",
       "known_good": true,
       "status": "superseded for installs by tftp-blank-download; retained for stock-rollback service and for units already inside the SUF/E3 tooling path",
       "envelope_notes": "LAN, device in download mode (or driven there via SwitchFactoryMode), ~5 min write window",
@@ -180,5 +179,148 @@
     "qmi_uim": "transparent APDU round-trip works via uqmi --uim-apdu-send for non-AID APDUs (genuine card status words); OPEN_CHANNEL forwards arbitrary AIDs to the card",
     "esim_lockout": "deliberate firmware policy: OPEN_CHANNEL fw-denies the ISD-R AID alone (arbitrary other AIDs pass through); SEND_APDU blocks SELECT-by-AID (INS=A4 P1=04) as a class while allowing SELECT-by-FID. All paths to an ISD-R session are closed — the species cannot act as an eSIM reader on stock modem firmware. (Negative for eUICC/SAP; positive as classic-file reader — see docs/modem-as-reader appendix.)",
     "note": "capability enum is schema-restricted; the reader verdicts live here"
-  }
+  },
+  "transitions": [
+    {
+      "id": "bootloader-to-fresh.tftp-blank-download",
+      "layer": "boot",
+      "from": ["bootloader"],
+      "to": "fresh",
+      "via": "tftp-blank-download",
+      "class": "X",
+      "expected_time": {
+        "seconds": 60,
+        "kind": "declared",
+        "source": "models/zte-mf286d.json: flash_methods.tftp-blank-download.flash_time_seconds"
+      },
+      "preconditions": {
+        "backups": false
+      },
+      "recovery_ladder": [
+        {
+          "door": "unknown",
+          "resolves_by": "a from-flash recovery drill on this model: which door answers after a failed tftp-blank-download; none is recorded in conwrt's record"
+        }
+      ]
+    },
+    {
+      "id": "fresh-to-fresh.sysupgrade",
+      "layer": "boot",
+      "from": ["fresh"],
+      "to": "fresh",
+      "via": "sysupgrade",
+      "class": "X",
+      "expected_time": {
+        "unknown": true,
+        "resolves_by": "time one sysupgrade on this model from the last byte uploaded to the first SSH answer (the nr7101 record notes about 60 s of boot after its flash; no number is recorded for this model)"
+      },
+      "preconditions": {
+        "backups": false
+      },
+      "recovery_ladder": [
+        {
+          "door": "tftp",
+          "via": "tftp-blank-download",
+          "proven": "rumor",
+          "source": "flash_methods.tftp-blank-download",
+          "note": "the bootloader's TFTP load path (recovery image, image-type-factory in its envelope)"
+        }
+      ]
+    },
+    {
+      "id": "stock-to-fresh.zte-suf-root-uimage",
+      "layer": "boot",
+      "from": ["stock"],
+      "to": "fresh",
+      "via": "zte-suf-root-uimage",
+      "class": "X",
+      "expected_time": {
+        "unknown": true,
+        "resolves_by": "time one zte-suf-root-uimage on this model end to end, from the arming step to the first answer of the installed system"
+      },
+      "preconditions": {
+        "backups": false
+      },
+      "recovery_ladder": [
+        {
+          "door": "tftp",
+          "via": "tftp-blank-download",
+          "proven": "rumor",
+          "source": "flash_methods.tftp-blank-download",
+          "note": "the bootloader's TFTP load path (recovery image, image-type-factory in its envelope)"
+        },
+        {
+          "door": "vendor-reimage",
+          "via": "zte-suf-root-uimage",
+          "proven": "proven",
+          "proven_by": "flash_methods.zte-suf-root-uimage.known_good: true",
+          "source": "flash_methods.zte-suf-root-uimage.rollback (migrated)",
+          "note": "same flow with the stock root_uImage from the kit"
+        }
+      ],
+      "note": "superseded for installs by tftp-blank-download; retained for the stock-rollback service"
+    },
+    {
+      "id": "any-to-safe-base.converge",
+      "layer": "config",
+      "from": ["any"],
+      "to": "safe-base",
+      "via": "converge",
+      "class": "C",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1)", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)", "from fresh this is adoption: a known root password, our key pushed, a TFTP lifeline armed and a detached aliveness recorder exist BEFORE the first write (docs/DEVICE-TRANSITIONS.md section 3, the adopt row; AGENTS.md, Reset Failsafe Discipline rule 1)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: the deadman is armed by every apply that touches the network",
+          "note": "restores the committed uci state before the apply; proven by the QEMU end-to-end test; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is: dbclient from the on-link host"
+        }
+      ],
+      "note": "the safe base is a set of checked invariants, not a procedure (ADR-0018 D3); whatever a test did, the run ends here (D2)"
+    },
+    {
+      "id": "safe-base-to-role.apply-role",
+      "layer": "config",
+      "from": ["safe-base"],
+      "to": "role",
+      "via": "apply-role",
+      "class": "C",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1)", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: the deadman is armed by every apply that touches the network",
+          "note": "restores the committed uci state before the apply; proven by the QEMU end-to-end test; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is: dbclient from the on-link host"
+        }
+      ],
+      "note": "role is safe-base plus one role delta; the caller names the delta, and no delta removes the public key or the root password (ADR-0018)"
+    }
+  ]
 }

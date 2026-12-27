@@ -117,5 +117,149 @@
     "lan_port": "Stock UI reported the 1GbE LAN eth1 as down during initial access; after OpenWrt the LAN link came up at 1 Gbps. Management used the 2.5G WAN netdev wan. APs are the client path.",
     "reset_button": "A reset-button press while powered did not wipe the stock config on the tested unit. U-Boot recovery requires the power-cycle/reset timing in recovery-http and was not exercised here.",
     "uart_recovery": "Advanced recovery via mtk_uartboot with bl2 + fip files (see github.com/andros-ua/owrt-misc/tree/main/cf-wr632ax)"
-  }
+  },
+  "transitions": [
+    {
+      "id": "any-to-fresh.recovery-http",
+      "layer": "boot",
+      "from": ["any"],
+      "to": "fresh",
+      "via": "recovery-http",
+      "class": "B",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "declared",
+        "source": "models/comfast-cf-wr632ax.json: flash_methods.recovery-http.flash_time_seconds"
+      },
+      "preconditions": {
+        "backups": false
+      },
+      "recovery_ladder": [
+        {
+          "door": "tftp",
+          "via": "tftp",
+          "proven": "rumor",
+          "source": "flash_methods.tftp",
+          "note": "the bootloader's TFTP load path (recovery image, image-type-factory in its envelope)"
+        }
+      ]
+    },
+    {
+      "id": "fresh-to-fresh.sysupgrade",
+      "layer": "boot",
+      "from": ["fresh"],
+      "to": "fresh",
+      "via": "sysupgrade",
+      "class": "X",
+      "expected_time": {
+        "unknown": true,
+        "resolves_by": "time one sysupgrade on this model from the last byte uploaded to the first SSH answer (the nr7101 record notes about 60 s of boot after its flash; no number is recorded for this model)"
+      },
+      "preconditions": {
+        "backups": false
+      },
+      "recovery_ladder": [
+        {
+          "door": "recovery-http",
+          "via": "recovery-http",
+          "proven": "rumor",
+          "source": "flash_methods.recovery-http",
+          "note": "the bootloader's recovery HTTP server: hold reset while powering on"
+        },
+        {
+          "door": "tftp",
+          "via": "tftp",
+          "proven": "rumor",
+          "source": "flash_methods.tftp",
+          "note": "the bootloader's TFTP load path (recovery image, image-type-factory in its envelope)"
+        }
+      ]
+    },
+    {
+      "id": "bootloader-to-fresh.tftp",
+      "layer": "boot",
+      "from": ["bootloader"],
+      "to": "fresh",
+      "via": "tftp",
+      "class": "X",
+      "expected_time": {
+        "unknown": true,
+        "resolves_by": "time one tftp on this model end to end, from the arming step to the first answer of the installed system"
+      },
+      "preconditions": {
+        "backups": false
+      },
+      "recovery_ladder": [
+        {
+          "door": "recovery-http",
+          "via": "recovery-http",
+          "proven": "rumor",
+          "source": "flash_methods.recovery-http",
+          "note": "the bootloader's recovery HTTP server: hold reset while powering on"
+        }
+      ]
+    },
+    {
+      "id": "any-to-safe-base.converge",
+      "layer": "config",
+      "from": ["any"],
+      "to": "safe-base",
+      "via": "converge",
+      "class": "C",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1)", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)", "from fresh this is adoption: a known root password, our key pushed, a TFTP lifeline armed and a detached aliveness recorder exist BEFORE the first write (docs/DEVICE-TRANSITIONS.md section 3, the adopt row; AGENTS.md, Reset Failsafe Discipline rule 1)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: the deadman is armed by every apply that touches the network",
+          "note": "restores the committed uci state before the apply; proven by the QEMU end-to-end test; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is: dbclient from the on-link host"
+        }
+      ],
+      "note": "the safe base is a set of checked invariants, not a procedure (ADR-0018 D3); whatever a test did, the run ends here (D2)"
+    },
+    {
+      "id": "safe-base-to-role.apply-role",
+      "layer": "config",
+      "from": ["safe-base"],
+      "to": "role",
+      "via": "apply-role",
+      "class": "C",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1)", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: the deadman is armed by every apply that touches the network",
+          "note": "restores the committed uci state before the apply; proven by the QEMU end-to-end test; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is: dbclient from the on-link host"
+        }
+      ],
+      "note": "role is safe-base plus one role delta; the caller names the delta, and no delta removes the public key or the root password (ADR-0018)"
+    }
+  ]
 }

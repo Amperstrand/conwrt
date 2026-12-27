@@ -32,8 +32,7 @@
     "kernel2": "0x2140000 (size 0x1EC0000)"
   },
   "backup": {
-    "partitions": "Bootloader, Factory, Config (dumps + SHA256SUMS; the zyxel-zycast lane's stage-2 ran them)",
-    "rollback": "vendor V1.00(ABSQ.6)C0 re-sendable via the same zycast sender (header verified for this model)"
+    "partitions": "Bootloader, Factory, Config (dumps + SHA256SUMS; the zyxel-zycast lane's stage-2 ran them)"
   },
   "cellular": {
     "modem": "Quectel EG12-EA (EG12EAPAR01A10M4G, LTE Cat 12)",
@@ -70,5 +69,101 @@
     ]
   },
   "capabilities": ["cellular"],
-  "_comment": "Species-level facts only. Unit identifiers (MAC/serial/IMEI/ICCID) live in the private bench registry. Cellular section sourced from the 2026-12-13 remote-SIM campaign (docs/lte5388-m804/)."
+  "_comment": "Species-level facts only. Unit identifiers (MAC/serial/IMEI/ICCID) live in the private bench registry. Cellular section sourced from the 2026-12-13 remote-SIM campaign (docs/lte5388-m804/).",
+  "transitions": [
+    {
+      "id": "stock-fresh-wedged-to-fresh.zycast",
+      "layer": "boot",
+      "from": ["stock", "fresh", "wedged"],
+      "to": "fresh",
+      "via": "zycast",
+      "class": "X",
+      "expected_time": {
+        "unknown": true,
+        "resolves_by": "time one zycast on this model end to end, from the arming step to the first answer of the installed system"
+      },
+      "preconditions": {
+        "backups": false,
+        "notes": ["a bank of Bootloader, Factory and Config exists (dumps plus SHA256SUMS; the model's backup.partitions)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "multicast",
+          "via": "zycast",
+          "proven": "rumor",
+          "source": "flash_methods.zycast.description: the loader listens on every boot",
+          "note": "a failed write is sent again in the next boot's listen window"
+        },
+        {
+          "door": "vendor-reimage",
+          "via": "zycast",
+          "proven": "rumor",
+          "source": "backup.rollback (migrated)",
+          "note": "vendor V1.00(ABSQ.6)C0 is re-sendable via the same zycast sender; its header is verified for this model, not an end-to-end restore"
+        }
+      ]
+    },
+    {
+      "id": "any-to-safe-base.converge",
+      "layer": "config",
+      "from": ["any"],
+      "to": "safe-base",
+      "via": "converge",
+      "class": "C",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1)", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)", "from fresh this is adoption: a known root password, our key pushed, a TFTP lifeline armed and a detached aliveness recorder exist BEFORE the first write (docs/DEVICE-TRANSITIONS.md section 3, the adopt row; AGENTS.md, Reset Failsafe Discipline rule 1)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: the deadman is armed by every apply that touches the network",
+          "note": "restores the committed uci state before the apply; proven by the QEMU end-to-end test; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is: dbclient from the on-link host"
+        }
+      ],
+      "note": "the safe base is a set of checked invariants, not a procedure (ADR-0018 D3); whatever a test did, the run ends here (D2)"
+    },
+    {
+      "id": "safe-base-to-role.apply-role",
+      "layer": "config",
+      "from": ["safe-base"],
+      "to": "role",
+      "via": "apply-role",
+      "class": "C",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1)", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: the deadman is armed by every apply that touches the network",
+          "note": "restores the committed uci state before the apply; proven by the QEMU end-to-end test; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is: dbclient from the on-link host"
+        }
+      ],
+      "note": "role is safe-base plus one role delta; the caller names the delta, and no delta removes the public key or the root password (ADR-0018)"
+    }
+  ]
 }

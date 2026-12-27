@@ -201,5 +201,144 @@
     "recovery_boot_nondeterminism_2026_10_19": "CORRECTED (same day, GPL-source verified): what looked like nondeterministic boots is a RESTORE RACE. dual_image.c verifies main+backup on EVERY boot; after a recovery flash, backup holds non-squashfs leftovers -> verify fails -> bootloader runs 'Restoring backup image' (a multi-minute main->backup NAND copy) then self-reboots and re-checks. A power cycle DURING the copy wipes its progress, so rapid cycling keeps the unit in the fail loop; the unit boots — and stays booted — once one copy completes undisturbed (bench-observed: the recovered unit booted at the exact moment cycling paused for unrelated diagnosis). SOP: after a consumed recovery POST, power-cycle ONCE, then hands off for 15-20 min (repair copy + self-reboot + first-boot UBI format); LED sitting red for minutes mid-window is the copy in progress, not failure. Original 'nondeterminism' framing was the observer's artifact.",
     "recovery_wait_budget_2026_10_23": "#461: a HEALTHY recovery flash boots in ~17 min on the dual-image path (main->backup NAND copy + double reboot, 2026-10-19 session evidence) — the old waits (flash 300s / silence 180s) declared it failed at ~6.5 min, inviting a power cycle DURING the copy (which wipes copy progress and re-enters the restore race). Raised to 1500s/600s so consumer budgets (dut_recover sleeps flash+90; uboot handler waits flash+120) honor the documented >=25-min 'do not declare failed before' minimum. Never power-cycle during the post-flash quiet phase.",
     "recovery_flash_2026_12_07": "One unit, 25.12.6 via conwrt recover-bay: an arming >2 h old still consumed the POST; 14.8 MB in ~34 s; no main->backup copy; eth0/eth1 MACs random per boot. Record: docs/DLINK-RECOVERY-FLASH-RUNBOOK.md"
-  }
+  },
+  "transitions": [
+    {
+      "id": "any-to-fresh.recovery-http",
+      "layer": "boot",
+      "from": ["any"],
+      "to": "fresh",
+      "via": "recovery-http",
+      "class": "B",
+      "expected_time": {
+        "seconds": 1500,
+        "kind": "declared",
+        "source": "models/dlink-covr-x1860-a1.json: flash_methods.recovery-http.flash_time_seconds"
+      },
+      "preconditions": {
+        "backups": false,
+        "notes": ["the recovery HTTP stack serves exactly one request: detection goes ARP-only and the POST is that request (one_request_recovery)", "the dual-image boot takes 15 to 20 minutes or more; do not call the flash failed before about 25 minutes of silence (AGENTS.md, D-Link Recovery Flashing)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "recovery-http",
+          "via": "recovery-http",
+          "proven": "proven",
+          "source": "tested_hardware.recovery-http: falls back to U-Boot recovery after a failed flash (not bricked)",
+          "note": "the door survives its own failure"
+        }
+      ]
+    },
+    {
+      "id": "fresh-to-fresh.sysupgrade",
+      "layer": "boot",
+      "from": ["fresh"],
+      "to": "fresh",
+      "via": "sysupgrade",
+      "class": "X",
+      "expected_time": {
+        "unknown": true,
+        "resolves_by": "time one sysupgrade on this model from the last byte uploaded to the first SSH answer (the nr7101 record notes about 60 s of boot after its flash; no number is recorded for this model)"
+      },
+      "preconditions": {
+        "backups": false
+      },
+      "recovery_ladder": [
+        {
+          "door": "recovery-http",
+          "via": "recovery-http",
+          "proven": "proven",
+          "source": "flash_methods.recovery-http and tested_hardware",
+          "note": "the bootloader's recovery HTTP server: hold reset while powering on"
+        }
+      ]
+    },
+    {
+      "id": "stock-to-fresh.dlink-hnap",
+      "layer": "boot",
+      "from": ["stock"],
+      "to": "fresh",
+      "via": "dlink-hnap",
+      "class": "X",
+      "expected_time": {
+        "seconds": 150,
+        "kind": "declared",
+        "source": "models/dlink-covr-x1860-a1.json: flash_methods.dlink-hnap.flash_time_seconds"
+      },
+      "preconditions": {
+        "backups": false
+      },
+      "recovery_ladder": [
+        {
+          "door": "recovery-http",
+          "via": "recovery-http",
+          "proven": "proven",
+          "source": "flash_methods.recovery-http and tested_hardware",
+          "note": "the bootloader's recovery HTTP server: hold reset while powering on"
+        }
+      ]
+    },
+    {
+      "id": "any-to-safe-base.converge",
+      "layer": "config",
+      "from": ["any"],
+      "to": "safe-base",
+      "via": "converge",
+      "class": "C",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1)", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)", "from fresh this is adoption: a known root password, our key pushed, a TFTP lifeline armed and a detached aliveness recorder exist BEFORE the first write (docs/DEVICE-TRANSITIONS.md section 3, the adopt row; AGENTS.md, Reset Failsafe Discipline rule 1)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: the deadman is armed by every apply that touches the network",
+          "note": "restores the committed uci state before the apply; proven by the QEMU end-to-end test; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is: dbclient from the on-link host"
+        }
+      ],
+      "note": "the safe base is a set of checked invariants, not a procedure (ADR-0018 D3); whatever a test did, the run ends here (D2)"
+    },
+    {
+      "id": "safe-base-to-role.apply-role",
+      "layer": "config",
+      "from": ["safe-base"],
+      "to": "role",
+      "via": "apply-role",
+      "class": "C",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1)", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: the deadman is armed by every apply that touches the network",
+          "note": "restores the committed uci state before the apply; proven by the QEMU end-to-end test; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is: dbclient from the on-link host"
+        }
+      ],
+      "note": "role is safe-base plus one role delta; the caller names the delta, and no delta removes the public key or the root password (ADR-0018)"
+    }
+  ]
 }

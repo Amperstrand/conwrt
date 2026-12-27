@@ -167,5 +167,152 @@
     ],
     "openwrt_lan_port": "middle (closest to power)",
     "discovery_method": "Try both ports. Listen for STP/SSDP broadcasts with tcpdump. The port that sends traffic is the stock LAN port."
-  }
+  },
+  "transitions": [
+    {
+      "id": "stock-to-fresh.stock-ssh-mtd",
+      "layer": "boot",
+      "from": ["stock"],
+      "to": "fresh",
+      "via": "stock-ssh-mtd",
+      "class": "B",
+      "expected_time": {
+        "seconds": 180,
+        "kind": "declared",
+        "source": "models/asus-lyra-map-ac2200.json: flash_methods.stock-ssh-mtd.flash_time_seconds"
+      },
+      "preconditions": {
+        "backups": true
+      },
+      "recovery_ladder": [
+        {
+          "door": "serial-console",
+          "proven": "rumor",
+          "source": "capabilities.serial; no serial_console block in the record",
+          "note": "the species has a UART; no serial procedure in the record is marked tested"
+        }
+      ]
+    },
+    {
+      "id": "fresh-initramfs-to-fresh.sysupgrade",
+      "layer": "boot",
+      "from": ["fresh", "initramfs"],
+      "to": "fresh",
+      "via": "sysupgrade",
+      "class": "X",
+      "expected_time": {
+        "unknown": true,
+        "resolves_by": "time one sysupgrade on this model from the last byte uploaded to the first SSH answer (the nr7101 record notes about 60 s of boot after its flash; no number is recorded for this model)"
+      },
+      "preconditions": {
+        "backups": false
+      },
+      "recovery_ladder": [
+        {
+          "door": "serial-console",
+          "proven": "rumor",
+          "source": "capabilities.serial; no serial_console block in the record",
+          "note": "the species has a UART; no serial procedure in the record is marked tested"
+        }
+      ]
+    },
+    {
+      "id": "stock-to-fresh.wifi-sta-flash",
+      "layer": "boot",
+      "from": ["stock"],
+      "to": "fresh",
+      "via": "wifi-sta-flash",
+      "class": "B",
+      "expected_time": {
+        "seconds": 180,
+        "kind": "declared",
+        "source": "models/asus-lyra-map-ac2200.json: flash_methods.wifi-sta-flash.flash_time_seconds"
+      },
+      "preconditions": {
+        "backups": false
+      },
+      "recovery_ladder": [
+        {
+          "door": "serial-console",
+          "proven": "rumor",
+          "source": "capabilities.serial; no serial_console block in the record",
+          "note": "the species has a UART; no serial procedure in the record is marked tested"
+        }
+      ]
+    },
+    {
+      "id": "any-to-safe-base.converge",
+      "layer": "config",
+      "from": ["any"],
+      "to": "safe-base",
+      "via": "converge",
+      "class": "C",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1)", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)", "from fresh this is adoption: a known root password, our key pushed, a TFTP lifeline armed and a detached aliveness recorder exist BEFORE the first write (docs/DEVICE-TRANSITIONS.md section 3, the adopt row; AGENTS.md, Reset Failsafe Discipline rule 1)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: the deadman is armed by every apply that touches the network",
+          "note": "restores the committed uci state before the apply; proven by the QEMU end-to-end test; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is: dbclient from the on-link host"
+        },
+        {
+          "door": "serial-console",
+          "proven": "rumor",
+          "source": "capabilities.serial",
+          "note": "a root shell on the console: uci revert, a key, an address"
+        }
+      ],
+      "note": "the safe base is a set of checked invariants, not a procedure (ADR-0018 D3); whatever a test did, the run ends here (D2)"
+    },
+    {
+      "id": "safe-base-to-role.apply-role",
+      "layer": "config",
+      "from": ["safe-base"],
+      "to": "role",
+      "via": "apply-role",
+      "class": "C",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1)", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: the deadman is armed by every apply that touches the network",
+          "note": "restores the committed uci state before the apply; proven by the QEMU end-to-end test; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is: dbclient from the on-link host"
+        },
+        {
+          "door": "serial-console",
+          "proven": "rumor",
+          "source": "capabilities.serial",
+          "note": "a root shell on the console: uci revert, a key, an address"
+        }
+      ],
+      "note": "role is safe-base plus one role delta; the caller names the delta, and no delta removes the public key or the root password (ADR-0018)"
+    }
+  ]
 }
