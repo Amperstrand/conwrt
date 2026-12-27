@@ -221,12 +221,13 @@ the text says so.
 ### 5.1 What an image carries
 
 **No secret.** An image request carries what is not secret and what a first
-boot needs: the operator's SSH **public** key (`_ssh_key_firstboot`,
-`scripts/profile/builder.py` — it proves the key landed before it turns
-password login off), the rogue-DHCP triple (`StepKind.DHCP_DISABLE`), the
-hostname pattern, the LAN-address mode, packages, and the non-secret parts
-of use cases. Under this design a request can go to any builder, the public
-one included, because there is nothing in it to leak.
+boot needs, each when the configuration asks for it: the operator's SSH
+**public** key (`_ssh_key_firstboot`, `scripts/profile/builder.py` — it
+proves the key landed before it turns password login off), the rogue-DHCP
+triple (`StepKind.DHCP_DISABLE`), the hostname pattern, the LAN-address mode,
+packages, and the non-secret parts of use cases. Under this design a request
+can go to any builder, the public one included, because there is nothing in
+it to leak.
 
 **What stops travelling.** The fleet salt: v3 has none. The root password:
 it is set at adoption (decision 2), not baked.
@@ -280,11 +281,12 @@ records that as a reason to fix the identifier, not as a reproduced finding.
 **One decision place, already written.** conwrt already answers "which
 address identifies this unit" in one function: `mac_probe()` in
 `scripts/conwrt/device_credentials.py`. It chooses by stability, not by name
-order — the port the device tree labels `lan`, then a bridge or VLAN that is
-up, then `eth0`, then any ethernet device — and a locally administered
-address never outranks a vendor one; when the unit has nothing else, the
-probe still returns it, marked `random`, with a warning that it must not key
-a credential record. v3 takes the identifier from exactly this probe.
+order — the port the device tree labels (`lan`, `lan1…`, `ethernet`), then a
+bridge or VLAN that is up, then `eth0`, then any other ethernet device — and
+a locally administered address never outranks a vendor one; when the unit has
+nothing else, the probe still returns it, marked `random`, with a warning
+that it must not key a credential record. v3 takes the identifier from
+exactly this probe.
 
 **Read from the unit, never from the profile.** The identifier is read over
 the unit's key-authenticated path during adoption and compared with what the
@@ -392,7 +394,8 @@ proposed.
    change, exactly as today.
 3. **Validate the endpoint.** `ReferenceResolver.check()` reads the endpoint
    from configuration and dials nothing (built, `scripts/conwrt/kms.py`). A
-   dry run stops here and prints the plan with its references in place.
+   dry run does not come this far: it prints the plan with its references in
+   place and asks nothing (built, `apply_plan`).
 4. **Resolve every reference — before anything is sent.** Once per distinct
    reference (built: `_resolve_references`, `scripts/profile/apply.py`);
    `self` becomes the identifier of step 1; a peer's reference is asked
