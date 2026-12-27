@@ -349,6 +349,60 @@ Still true and unchanged: this proves the **dataplane**, not the internet. The
 internet half is the node's question, and the node needs two steerable legs to
 answer it (conwrt#1232).
 
+#### The selector and the dataplane were never in the same test (conwrt#1232, #1297)
+
+The dataplane suite writes the mark itself. The daemon suite
+(`tests/test_nr7101_failover_daemon.py`) stubs `ip`, `nft` and `ping`. So the
+sentence this lane actually needs — *the daemon noticed the leg died and a
+client's packets still arrived* — crossed a seam nothing exercised: a selection
+that is announced but never reaches nft reads as healthy in both suites.
+
+`tests/test_nr7101_failover_netns_e2e.py` runs the **shipped daemon** (unmodified
+`--once`) inside the router namespace of a three-namespace topology, with only
+the OpenWrt surface stubbed (`uci`, `ubus`, `jsonfilter`, `logger`,
+`/etc/init.d/pbr`). `ip`, `nft`, `ping` and `sh` are the real binaries, so the
+probe is a real probe and the counter is a real counter. The stub pbr init is the
+seam under test: it reads the selection the daemon just committed to the stub uci
+db and rewrites the real mark rule in the prerouting chain, exactly as pbr
+rebuilds its `goto pbr_mark_*`.
+
+Three assertions per phase — the decision (uci write + state file), the kernel
+(mark read back out of nft), and the packets (per-leg counter plus a receipt
+count from a socket in the world namespace):
+
+- **forward** — the primary carries, the secondary's counter stays at zero, the
+  world receives;
+- **failover** — the primary veth is downed for real, `ping -I <primary>` is
+  proven to fail, one tick runs, and traffic moves to the secondary while the
+  world keeps receiving;
+- **failback** — the primary is restored, one tick runs, traffic moves back, and
+  the world still receives;
+- **negative control** — the same outage with `NRF_PBR_INIT` pointed at a pbr init
+  that applies nothing: the daemon still decides, the mark never moves, and the
+  world's receipt count must **not** advance. Without it the gate is decoration.
+
+Measured, both mutations run and observed red:
+
+- give the positive fixture the no-op init → *"the daemon's selection never
+  reached the kernel: the mark is 0x010000, expected 0x020000"*;
+- give the frozen control the working init → *"the frozen pbr init changed the
+  mark anyway; it is not a control: 0x020000"*.
+
+Two harness defects were paid for while getting it green, both worth knowing:
+`ip route add ... via <peer>` on a **down** device fails with *"Nexthop has
+invalid gateway"*, so links must be up before any `via` route is installed; and
+the effective `rp_filter` is `max(all, <iface>)`, so clearing `all` and `default`
+alone still drops the secondary leg's ingress (measured: `conf/Ab/rp_filter` =
+1) — every interface's own knob has to be cleared.
+
+What it still does not prove: that either leg has internet, or the timing of a
+real bearer loss. Those remain the node's, and this suite is what makes the
+node's run the *last* missing evidence instead of the only one.
+
+```
+make failover-netns-e2e                             # ~5s, needs sudo -n
+```
+
 ### A uci prune does not retract a live rule (conwrt#1214)
 
 pbr compiles every section it finds, so the converge deletes every section in

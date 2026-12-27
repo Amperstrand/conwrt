@@ -462,6 +462,10 @@ failover-dataplane: ## NR7101: execute the leg counter + mark policy on a real k
 	@python3 -m pytest tests/test_nr7101_failover_dataplane.py -v
 ## Usage: make failover-dataplane
 
+failover-netns-e2e: ## NR7101: decision -> kernel -> client receipt, both directions (netns, needs sudo -n)
+	@python3 -m pytest tests/test_nr7101_failover_netns_e2e.py -v
+## Usage: make failover-netns-e2e
+
 phone-uplink-tests: ## NR7101: hardware-free tests for the phone-hotspot uplink role
 	@python3 -m pytest tests/test_nr7101_phone_uplink_role.py -q
 ## Usage: make phone-uplink-tests
