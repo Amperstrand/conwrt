@@ -31,14 +31,25 @@ three layers:
    run may say so with `--allow-host`. Anywhere else the right fix for a
    refusal is to stub the call site, not to opt in.
 
-What it cannot see, plainly: a process started through none of the entry
-points above (os.fork + exec directly, multiprocessing's fork server, a pty),
-a shell line that changes the host with neither a listed word nor a redirect
-into the system nor a path operand (say `sed -i`), a shell line whose words
-are built from variables, and anything another interpreter is told to run.
-The shims are the net under those; the namespace is the net under the
-shims — on a workstation the whole tier runs under `unshare -U -r -n`
-(docs/TESTING.md), where none of it can reach the host at all.
+What the two layers cannot see, plainly — only the namespace closes these:
+a child process that names a program by absolute path (`/usr/bin/ip`), or
+brings its own PATH (`env={"PATH": "/usr/bin:/bin"}`); a shell told to run a
+file (`sh script.sh` — its lines are not read); a stand-in wrapper that
+builds the real program's path at run time, or a binary under pytest's temp
+dir (one that names a listed program by absolute path, or `exec`s it, is
+refused); a process started through none of the entry points above (os.fork
++ exec in C, multiprocessing's spawn and fork server, ctypes); a shell line
+whose words are built from variables, `sed -i`, `awk -i inplace`; a mount
+namespace. So a single test module may be run outside the namespace only
+after reading it — every spawn stubbed — and the whole tier, outside the
+namespace, is never run on a developer workstation. `make test` runs the
+tier under `unshare -U -r -n` where the host allows one; by hand:
+
+    unshare -U -r -n sh -c 'ip link set lo up; exec python3 -m pytest tests -m "not integration and not bench and not live"'
+
+(AGENTS.md, "The Unit Tier Never Changes the Host"). Outside every run that
+loads tests/conftest.py: a test file run directly (`python tests/test_x.py`),
+`make smoke`, the bats tests.
 
 The classifier is a pure function of the argv (`host_command_reason`), and
 the tier's own tests for it are tests/test_host_guard.py.
@@ -97,6 +108,8 @@ HOST_MUTATING_PROGRAMS: frozenset[str] = frozenset({
     "pkill", "killall",
     "useradd", "userdel", "usermod", "groupadd", "groupdel", "groupmod",
     "passwd", "chpasswd", "chsh", "chfn", "crontab",
+    # what schedules a command on this host for later
+    "at", "atq", "atrm", "batch",
 })
 #: … and every `mkfs*` by prefix (`mkfs.ext4`, `mkfs.vfat`, …)
 _PROGRAM_PREFIXES = ("mkfs",)
@@ -110,13 +123,13 @@ def _is_listed(program: str) -> bool:
     return program in HOST_MUTATING_PROGRAMS or program.startswith(_PROGRAM_PREFIXES)
 
 
-#: a shell line writing where the system is configured or booted from, with no
-#: listed program in it: `echo 1 > /proc/sys/net/ipv4/ip_forward`. One slash or
-#: five — `> //etc/x` is `> /etc/x`. The sinks under /dev are not a change —
-#: `2>/dev/null` is on every second shell line.
-_HOST_PATH_REDIRECT = re.compile(
-    r""">>?\s*["']?/+(?:proc/sys/|sys/|etc/|boot/"""
-    r"""|dev/(?!null\b|stdout\b|stderr\b|zero\b|full\b))""")
+#: a shell line's redirect and what it writes to: `>` and `>>`, and the forms
+#: bash reads the same way — `>|` (noclobber's override) and `>&` (stdout and
+#: stderr) — with an optional fd in front (`2>`), and the target as one word,
+#: quoted or not. The target is then asked of `is_system_path`: `2>/dev/null`
+#: is on every second shell line and is not a change; `>| /etc/x` and
+#: `>> "$HOME/.bashrc"` are.
+_REDIRECT = re.compile(r""">>?[|&]?\s*(["']?)([^ \t"'<>|&;\n)]+)""")
 #: `x/../` inside a line: `/tmp/../etc/x` is `/etc/x`
 _DOT_DOT_SEGMENT = re.compile(r"""/[^/\s"'<>|;&()]+/\.\./""")
 
@@ -159,15 +172,48 @@ WRAPPERS: dict[str, _Wrapper] = {
                                                                               "--color", "--exit"})),
     # `busybox <applet> …`: the applet is the program
     "busybox": _Wrapper(),
+    # Executors: programs that run a later argument as the command. Each
+    # takes what it takes of its own (taskset's mask, chroot's root, flock's
+    # file, strace's `-o file`), and what the tables do not know is covered
+    # by the rule that every word behind a wrapper is asked. `eval` is not
+    # here: the rest of its line is a shell line, asked as one (`_argv_ask`).
+    "taskset": _Wrapper(short_value=frozenset("c"), consumes=1),
+    "chroot": _Wrapper(consumes=1),
+    "strace": _Wrapper(short_value=frozenset("beous")),
+    "ltrace": _Wrapper(short_value=frozenset("beo")),
+    "flock": _Wrapper(consumes=1),
+    "ionice": _Wrapper(short_value=frozenset("cnp")),
+    "chrt": _Wrapper(short_value=frozenset("p"), consumes=1),
+    "systemd-run": _Wrapper(short_value=frozenset("up"),
+                            long_value=frozenset({"--unit", "--property", "--uid", "--gid", "--setenv", "--slice",
+                                                  "--working-directory"})),
+    "parallel": _Wrapper(),
 }
 _WRAPPER_DEPTH = 16
+#: the executors, for the record and the docs
+EXECUTORS = ("taskset", "chroot", "strace", "ltrace", "flock", "ionice", "chrt", "systemd-run", "parallel")
 
 #: programs that change what a path operand names — refused when an operand
-#: is a system path (`tee -a /etc/fstab`, `chmod 644 /etc/passwd`)
-_PATH_OPERAND_PROGRAMS = frozenset({"tee", "chown", "chgrp", "chmod", "rm", "rmdir", "truncate", "mkdir", "touch"})
-#: … and these, but only their LAST operand, which is where they write
-_DESTINATION_PROGRAMS = frozenset({"cp", "mv", "ln", "install"})
-_SYSTEM_ROOTS = ("proc/sys", "sys", "etc", "boot")
+#: is a system path (`tee -a /etc/fstab`, `chmod 644 /etc/passwd`, `chattr +i
+#: /etc/x`, `tar -cf /usr/a.tar dir`); `sed -i`, `awk -i inplace` and
+#: `git config --system` are not read (a limit, stated)
+_PATH_OPERAND_PROGRAMS = frozenset({"tee", "chown", "chgrp", "chmod", "rm", "rmdir", "truncate", "mkdir", "touch",
+                                    "chattr", "setcap", "chcon", "tar"})
+#: … and these, but only their LAST operand (or their directory option's
+#: value), which is where they write
+_DESTINATION_PROGRAMS = frozenset({"cp", "mv", "ln", "install", "rsync"})
+#: where the system is: configured, booted from, stored, installed. `/var/tmp`
+#: is not among them — a scratch directory any user may write, as /tmp is.
+_SYSTEM_ROOTS = ("/proc/sys", "/sys", "/etc", "/boot", "/root", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32",
+                 "/var/lib", "/var/spool", "/run", "/srv", "/opt")
+#: what in a user's home is the account's: a write to any of these is a change
+#: to the account itself, and needs no privilege at all — the developer's own
+#: `>> ~/.ssh/authorized_keys` plants a key. Read for `~`, `$HOME`, `${HOME}`
+#: and every `/home/<user>`; the first path component decides. `/root` is a
+#: system root whole.
+_HOME_SYSTEM = frozenset({".ssh", ".bashrc", ".profile", ".bash_profile", ".bash_login", ".zshrc", ".zshenv",
+                          ".config", ".local", ".gnupg"})
+_HOME_PREFIXES = ("~/", "$HOME/", "${HOME}/")
 _DEV_SINKS = frozenset({"null", "stdout", "stderr", "zero", "full"})
 
 
@@ -222,7 +268,8 @@ def _split_simple_commands(line: str) -> list[str]:
             depth += 1
         elif char == ")":
             depth = max(0, depth - 1)
-        if depth == 0 and char in ";|&\n":
+        if depth == 0 and char in ";|&\n" and not (char in "|&" and "".join(current).rstrip().endswith(">")):
+            # `>|` and `>&` are redirects, not a pipe or a background `&`
             pieces.append("".join(current))
             current = []
             continue
@@ -304,32 +351,80 @@ def _normalise_path(path: str) -> str:
     return ("/" if path.startswith("/") else "") + "/".join(parts)
 
 
+def _home_relative(path: str) -> str | None:
+    """*path* under a user's home, as the part after it — for `~/x`,
+    `~alice/x`, `$HOME/x`, `${HOME}/x` and `/home/<user>/x`; None under none
+    of them. The home directory itself is ``: `rm -rf ~` is a change too."""
+    if path.startswith("~"):
+        return path.partition("/")[2]
+    if path in ("$HOME", "${HOME}"):
+        return ""
+    for prefix in _HOME_PREFIXES:
+        if path.startswith(prefix):
+            return path[len(prefix):]
+    if path == "/home":
+        return ""                      # every home's parent: rm -rf /home is a change too
+    if path.startswith("/home/"):
+        user, _, rest = path[len("/home/"):].partition("/")
+        return rest if user else ""
+    return None
+
+
 def is_system_path(path: str) -> bool:
-    """Is *path* where the system is configured, booted from, or stored —
-    /proc/sys, /sys, /etc, /boot, and /dev save its sinks?"""
+    """Is *path* where the system is configured, booted from, stored or
+    installed — /proc/sys, /sys, /etc, /boot, /root, /usr, /bin, /sbin,
+    /lib*, /var/lib, /var/spool, /run, /srv, /opt, and /dev save its sinks —
+    or what in a user's home is the account's: ~/.ssh, the shell's startup
+    files, ~/.config, ~/.local, ~/.gnupg, and the home directory itself
+    (needs no privilege at all: the developer's own `>> ~/.bashrc`)?"""
     path = _normalise_path(path)
+    home = _home_relative(path)
+    if home is not None:
+        return home == "" or home.split("/", 1)[0] in _HOME_SYSTEM
     if not path.startswith("/"):
         return False
     if path == "/dev" or path.startswith("/dev/"):
         if path == "/dev":
             return True
         return path[len("/dev/"):].split("/", 1)[0] not in _DEV_SINKS
-    return any(path == "/" + root or path.startswith("/" + root + "/") for root in _SYSTEM_ROOTS)
+    return any(path == root or path.startswith(root + "/") for root in _SYSTEM_ROOTS)
+
+
+#: options whose value is a directory the program writes into (`cp -t /etc x`,
+#: `mv --target-directory=/etc x`, `tar -C /etc -x -f a.tar`)
+_DIRECTORY_OPTIONS = frozenset({"-t", "-T", "--target-directory", "--directory", "--target", "-C", "-dest-dir",
+                                "--destination"})
+_DIRECTORY_OPTION_PREFIXES = ("--target-directory=", "--directory=", "--target=", "--dest-dir=", "--destination=")
 
 
 def _operands(rest: list[str], destination_only: bool) -> list[str]:
     """The path operands of a program: the words that are not options (and
-    after `--`, all of them); for the destination-only ones, the last."""
+    after `--`, all of them), and the values of its directory options; for
+    the destination-only ones, the last — or, where a directory option names
+    it, what those name."""
     operands: list[str] = []
+    directories: list[str] = []
     end_of_options = False
+    directory_option = False
     for word in rest:
+        if directory_option:
+            directories.append(word)
+            directory_option = False
+            continue
         if not end_of_options and word == "--":
             end_of_options = True
             continue
         if not end_of_options and word.startswith("-") and word != "-":
+            if word in _DIRECTORY_OPTIONS:
+                directory_option = True
+            else:
+                directories += [word[len(prefix):] for prefix in _DIRECTORY_OPTION_PREFIXES
+                                if word.startswith(prefix)]
             continue
         operands.append(word)
-    return operands[-1:] if destination_only else operands
+    if destination_only:
+        return directories if directories else operands[-1:]
+    return operands + directories
 
 
 def _path_operand_ask(program: str, rest: list[str]) -> Ask | None:
@@ -390,6 +485,8 @@ def _piece_words(piece: str) -> list[str]:
         bare = token
         while bare[:1] in ("(", "{", "\\", "!", "|", "&", ";"):
             bare = bare[1:]
+        if bare[:2] in ("$'", '$"'):                 # ANSI-C and localized quoting: $'sudo …'
+            bare = bare[1:]
         bare = bare.strip("\"'")
         if not bare or _ASSIGNMENT.match(bare) or bare in _KEYWORDS:
             continue
@@ -437,13 +534,27 @@ def _shell_path_operand_ask(line: str) -> Ask | None:
     return None
 
 
+def _system_redirect(pieces: list[str]) -> str | None:
+    """The first redirect among *pieces* whose target is a system path, as it
+    is written — `> /etc/x`, `2>> /proc/sys/…`, `>| ~/.bashrc`, `>& /etc/x`,
+    `> "$HOME/.ssh/authorized_keys"` — or None. The sinks (`2>/dev/null`)
+    and every scratch path are not; a target the shell builds from a
+    variable the rule cannot read is a limit."""
+    for piece in pieces:
+        for found in _REDIRECT.finditer(piece):
+            if is_system_path(found.group(2)):
+                return found.group(0).strip()
+    return None
+
+
 def _shell_ask(line: str) -> Ask | None:
     """Why a shell line must not run, or None when it may. Its simple commands
-    are asked as argvs — a listed program in command position, `tee`/`chmod`/
-    `cp`/… with a system path, `find -exec` under one — and the whole line
-    for a redirect into the system. A program the line merely mentions —
-    `ubus list 'hostapd.*'`, `echo reboot`, `printf '{"ip": …'` — is not a
-    program it runs."""
+    are asked as argvs — a listed program in command position (behind a
+    wrapper or an executor; after `eval`, the rest of the line as a line of
+    its own), `tee`/`chmod`/`cp`/… with a system path, `find -exec` under one
+    — and the whole line for a redirect into the system. A program the line
+    merely mentions — `ubus list 'hostapd.*'`, `echo reboot`, `printf
+    '{"ip": …'` — is not a program it runs."""
     shown = line[:160]
     normalised = _normalise(line)
     pieces = _host_pieces(normalised)
@@ -452,9 +563,9 @@ def _shell_ask(line: str) -> Ask | None:
         ask = _shell_piece_ask(piece) or _shell_path_operand_ask(piece)
         if ask is not None:
             asks.append(ask)
-    found = _HOST_PATH_REDIRECT.search("; ".join(pieces))
-    if found is not None:
-        asks.append(Ask(f"its command line redirects into the system ({found.group(0)}): {shown!r}", (), True))
+    redirect = _system_redirect(pieces)
+    if redirect is not None:
+        asks.append(Ask(f"its command line redirects into the system ({redirect}): {shown!r}", (), True))
     if not asks:
         return None
     hard = [ask for ask in asks if ask.hard]
@@ -551,6 +662,13 @@ def _argv_ask(argv: list[str], shell: bool) -> Ask | None:
     program0 = os.path.basename(argv[0])
     if program0 == "command" and any(word in ("-v", "-V") for word in argv[1:3]):
         return None                 # `command -v sudo` asks where it is; nothing runs
+    if program0 == "eval":
+        # `eval sudo -n true`, `eval "eval sudo -n true"`: the rest is a shell
+        # line of its own, asked as one — as often as it nests
+        ask = _shell_ask(" ".join(argv[1:]))
+        if ask is not None:
+            return Ask(f"behind `eval`: {ask.reason}", ask.programs, ask.hard)
+        return None
     position, command, shell_line = _walk_wrappers(argv)
     behind = f" (behind `{program0}`)" if position else ""
     if shell_line is not None:
@@ -596,9 +714,13 @@ def ask_of(args, shell: bool = False, executable: str | None = None) -> Ask | No
     * a program that changes the host is the command word, by basename:
       argv[0] itself, or whatever the wrappers in front of it wrap — `env`,
       `nohup`, `exec`, `time`, `nice`, `timeout`, `setsid`, `stdbuf`, `xargs`,
-      `command`, `watch`, `busybox` — however many there are and with options
-      of their own (`nice -n 10 sudo reboot`, `env FOO=1 timeout 5 ip …`);
-      `sudo` is listed, so nothing reaches `ip` through it either. Behind a
+      `command`, `watch`, `busybox`, and the executors `taskset`, `chroot`,
+      `strace`, `ltrace`, `flock`, `ionice`, `chrt`, `systemd-run`,
+      `parallel` — however many there are and with options of their own
+      (`nice -n 10 sudo reboot`, `env FOO=1 timeout 5 ip …`, `taskset -c 0
+      sudo reboot`); after `eval` the rest is a shell line of its own, as
+      often as it nests; what schedules a command (`at`, `batch`, `crontab`)
+      is listed. `sudo` is listed, so nothing reaches `ip` through it either. Behind a
       wrapper every word is asked, not only the one the walk lands on: an
       option the tables do not know must not let one through, and the odd
       `nohup echo sudo` refused is the price (`command -v sudo` asks where a
@@ -609,11 +731,17 @@ def ask_of(args, shell: bool = False, executable: str | None = None) -> Ask | No
       (not one the line merely mentions), `tee`/`chmod`/`cp`/… writing a
       system path, `find -exec` under one — and the whole line for a redirect
       into /proc/sys, /sys, /etc, /boot or /dev (the sinks excepted; one
-      slash or several). What an ssh/scp/sftp client carries for the unit is
-      not this host's; what it substitutes, `$(…)`, is. `sh -n -c` runs
-      nothing;
+      slash or several; `>|` and `>&` are `>`), into the rest of the system
+      (/root, /usr, /lib*, /bin, /sbin, /var/lib, /var/spool, /run, /srv,
+      /opt) or into the account's own files (~/.ssh, the shell's startup
+      files, ~/.config, ~/.local, ~/.gnupg — read for `~`, `$HOME` and every
+      `/home/<user>`), or has `tee`/`chmod`/`cp`/`tar`/… write a system path
+      (their directory options included: `cp -t /etc x`). What an ssh/scp/sftp
+      client carries for the unit is not this host's; what it substitutes,
+      `$(…)`, is. `sh -n -c` runs nothing;
     * `mkfs*` by prefix; `chown`/`chmod`/`tee`/… only when an operand is a
-      system path.
+      system path; `sed -i`, `awk -i inplace`, `git config --system` and a
+      shell line whose words are built from variables are not read.
     """
     argv = _words(args)
     if not argv:
@@ -723,7 +851,7 @@ def _shell_line_kind(line: str) -> str:
     normalised = _normalise(line)
     pieces = _host_pieces(normalised)
     kinds = [_command_kind(words) for words in _shell_commands(line)]
-    if _HOST_PATH_REDIRECT.search("; ".join(pieces)) or any(_shell_path_operand_ask(p) is not None for p in pieces):
+    if _system_redirect(pieces) is not None or any(_shell_path_operand_ask(p) is not None for p in pieces):
         kinds.append("mutating")
     return "mutating" if not kinds or "mutating" in kinds else "read-only"
 
@@ -838,7 +966,9 @@ class Refusal:
 #: Where a test's own stand-ins live: a program that resolves under one of
 #: these (pytest's temp dir, which the session sets at start) is the test's,
 #: not the host's — a fake `tcpdump` written to tmp_path and put first on PATH
-#: is a stub, and the guard does not refuse it.
+#: is a stub, and the guard does not refuse it. It is read first: one that
+#: `exec`s a listed program, or names it by absolute path, is a pass-through
+#: with the test's blessing, and is refused like the program (`_pass_through`).
 STAND_IN_ROOTS: tuple[Path, ...] = ()
 
 
@@ -852,15 +982,63 @@ def _path_of(env) -> str:
     return os.environ.get("PATH", os.defpath)
 
 
-def _is_stand_in(program: str, path: str) -> bool:
-    """Does *program* resolve, through *path*, to a file under a stand-in root?"""
+def _symlinked_listed(program: str) -> str | None:
+    """When *program* is a path to a symlink whose target is a listed program
+    — `/tmp/notsudo` -> `/usr/bin/sudo`, setuid through the link — the
+    target. A copy or a hard link under another name is not seen."""
+    if os.sep not in program or not os.path.islink(program):
+        return None
+    target = os.path.realpath(program)
+    return target if _is_listed(os.path.basename(target)) else None
+
+
+#: a stand-in is read as text, up to this much; past it, or binary, it is not
+#: read as a stand-in at all
+_STAND_IN_MAX_BYTES = 64 * 1024
+_PASS_THROUGH_EXEC = re.compile(r"""\bexec\s+(["']?)([\w./-]+)\1""")
+_PASS_THROUGH_PATH = re.compile(r"""(?<![\w-])/(?:[\w.-]+/)*[\w.-]+""")
+STAND_IN = "stand-in"
+
+
+def _pass_through(resolved: Path) -> str | None:
+    """Why the file at *resolved* is not a stand-in but a pass-through to the
+    host's program, or None when it reads as a stand-in: it `exec`s a listed
+    program, or names one by absolute path (`exec /usr/bin/ip "$@"`). A
+    binary, or a file too large to read, is not read as a stand-in either.
+    What this cannot see: a wrapper that builds the real program's path at
+    run time, or brings a PATH of its own."""
+    try:
+        if resolved.stat().st_size > _STAND_IN_MAX_BYTES:
+            return f"{resolved.name} is too large to read as a stand-in"
+        data = resolved.read_bytes()
+    except OSError:
+        return f"{resolved} cannot be read"
+    if b"\0" in data:
+        return f"{resolved.name} is a binary"
+    text = data.decode("utf-8", errors="replace")
+    for found in _PASS_THROUGH_EXEC.finditer(text):
+        if _is_listed(os.path.basename(found.group(2))):
+            return f"it execs `{found.group(2)}`"
+    for found in _PASS_THROUGH_PATH.finditer(text):
+        if _is_listed(os.path.basename(found.group(0))):
+            return f"it names the host's `{found.group(0)}`"
+    return None
+
+
+def _stand_in_verdict(program: str, path: str) -> str | None:
+    """None: *program* does not resolve, through *path*, to a file under a
+    stand-in root — the question stands. STAND_IN: it does, and reads as the
+    test's own. Anything else: why it is a pass-through to the host's program
+    instead, and must be refused like one."""
     if not STAND_IN_ROOTS or not program:
-        return False
+        return None
     found = program if os.sep in program else shutil.which(program, path=path)
     if not found:
-        return False
+        return None
     resolved = Path(found).resolve()
-    return any(resolved.is_relative_to(root) for root in STAND_IN_ROOTS)
+    if not any(resolved.is_relative_to(root) for root in STAND_IN_ROOTS):
+        return None
+    return _pass_through(resolved) or STAND_IN
 
 
 class SpawnGuard:
@@ -908,10 +1086,13 @@ class SpawnGuard:
         self._keep_asked = keep_asked
         self._patches: list[tuple[object, str, object]] = []
         self._inflight = threading.local()
+        self.pid = os.getpid()                           # the process that started the guard
+        self.fork_log: Path | None = None                # where a forked copy writes its refusals
 
     # -- life ---------------------------------------------------------------
     def start(self) -> None:
         assert not self._patches, "the spawn guard is already started"
+        self.pid = os.getpid()
         popen = subprocess.Popen
         if isinstance(popen, type):
             self._patch(popen, "__init__", self._popen_init(popen.__init__))
@@ -947,32 +1128,58 @@ class SpawnGuard:
                           HostCommandRefused(f"refused to run a command that changes the host: {_shown(args)} — "
                                              f"{reason}. {REFUSED_ADVICE}"))
         self.refusals.append(refusal)
+        if self.fork_log is not None and os.getpid() != self.pid:
+            self._note_forked(refusal)
         if self.mode == "enforce":
             raise refusal.raised
         return refusal
+
+    def _note_forked(self, refusal: Refusal) -> None:
+        """This guard is a forked copy's (os.fork, multiprocessing's fork, a
+        pty's child): its refusal would stay here, and the parent would see
+        only a child that failed. One line to the fork log, which the
+        parent's report step reads for the test it names."""
+        try:
+            with open(self.fork_log, "a", encoding="utf-8") as handle:    # type: ignore[arg-type]
+                handle.write(json.dumps({"test": refusal.test, "command": refusal.command, "reason": refusal.reason,
+                                         "pid": os.getpid()}) + "\n")
+        except OSError:
+            pass
 
     def _asked(self, entry: str, args, shell: bool = False, executable: str | None = None,
                env: object = None) -> None:
         """A request reached *entry*: written down, and refused if it would
         change the host. Returns only when the command may go on — asked of
         nothing when the program is a stand-in the test wrote under pytest's
-        temp dir, resolved through the PATH the child is given."""
+        temp dir, resolved through the PATH the child is given; refused as
+        the program itself when that stand-in passes through to it."""
         if not self.active:
             return
         if self._keep_asked:
             self.asked.append((entry, args))
+        argv = _words(args)
+        if argv and (linked := _symlinked_listed(argv[0])):
+            self.record(args, f"`{argv[0]}` is a link to `{linked}`", entry, shell)
         ask = ask_of(args, shell, executable)
         if ask is None:
             return
         if not ask.hard:
             path = _path_of(env)
-            argv = _words(args)
-            if argv and _is_stand_in(argv[0], path):
+            if argv and (verdict := _stand_in_verdict(argv[0], path)):
+                if verdict != STAND_IN:
+                    self.record(args, f"a stand-in under pytest's temp dir that passes through to the host's "
+                                      f"program: {verdict}", entry, shell)
                 self.stand_ins += 1
                 return
-            if ask.programs and all(_is_stand_in(program, path) for program in ask.programs):
-                self.stand_ins += 1
-                return
+            if ask.programs:
+                verdicts = [_stand_in_verdict(program, path) for program in ask.programs]
+                through = [verdict for verdict in verdicts if verdict not in (None, STAND_IN)]
+                if through:
+                    self.record(args, f"{ask.reason}; and a stand-in under pytest's temp dir passes through to "
+                                      f"the host's program: {through[0]}", entry, shell)
+                if all(verdict == STAND_IN for verdict in verdicts):
+                    self.stand_ins += 1
+                    return
         self.record(args, ask.reason, entry, shell)
 
     # -- what stands in for an entry point --------------------------------
@@ -1055,6 +1262,18 @@ def _test_of(tag: str) -> str:
 
 TIER_MARKERS = ("integration", "bench", "live")
 MARKER = "host_command"
+#: what a reason cannot be: a few words at least, and not these — a
+#: placeholder says nothing about what the test does to the host
+_PLACEHOLDER_WORDS = frozenset({"x", "todo", "n", "a", "na", "reason", "tbd", "test", "why", "blah", "placeholder",
+                                "xxx", "foo", "bar", "baz"})
+
+
+def _is_a_reason(why: str) -> bool:
+    """Three words at least (letters or digits), and not every one of them a placeholder's."""
+    words = re.findall(r"[^\W_]+", why.lower())
+    return len(words) >= 3 and not all(word in _PLACEHOLDER_WORDS for word in words)
+
+
 MODE_ENV = "CONWRT_HOST_GUARD"            # enforce (the default) | record
 RECORD_ENV = "CONWRT_HOST_GUARD_RECORD"   # a file: every refusal, one JSON line each
 SHIM_LOG_ENV = "CONWRT_HOST_GUARD_LOG"
@@ -1090,6 +1309,10 @@ class _Session:
         self._shim_consumed: set[int] = set()
         self._judged_shim_lines = 0
         self._stand_in_roots_before: tuple[Path, ...] = STAND_IN_ROOTS
+        self.fork_log: Path | None = None
+        self._fork_lines_seen = 0
+        self._fork_consumed: set[int] = set()
+        self._judged_fork_lines = 0
 
     # -- start and end -------------------------------------------------------
     def start(self) -> None:
@@ -1101,6 +1324,8 @@ class _Session:
         base = Path(factory.getbasetemp()) if factory is not None else Path(tempfile.gettempdir())
         self.shim_log = base / f"conwrt-host-guard.{os.getpid()}.log"
         os.environ[SHIM_LOG_ENV] = str(self.shim_log)
+        self.fork_log = base / f"conwrt-host-guard-forks.{os.getpid()}.log"
+        self.guard.fork_log = self.fork_log
         os.environ["PATH"] = _with_shims(os.environ.get("PATH", ""))
         self._stand_in_roots_before = STAND_IN_ROOTS
         globals()["STAND_IN_ROOTS"] = (base.resolve(),)
@@ -1121,8 +1346,10 @@ class _Session:
     # -- per test ------------------------------------------------------------
     def opt_in(self, item: pytest.Item) -> None:
         """Before the test's fixtures: is this test's purpose a host command?
-        Says so with a reason, or by a tier marker; without either, the guard
-        stays on. A `host_command` mark with no reason is refused here."""
+        Says so with a reason — a few real words, not a placeholder — or by a
+        tier marker; without either, the guard stays on, the shims go back to
+        the front of PATH (a module or a fixture may have taken them off),
+        and a `host_command` mark with no reason fails the test here."""
         if self.allow_all:
             reason: str | None = "--allow-host"
         else:
@@ -1134,15 +1361,22 @@ class _Session:
             mark = item.get_closest_marker(MARKER)
             if mark is not None:
                 why = mark.kwargs.get("reason")
-                if not isinstance(why, str) or not why.strip():
-                    pytest.fail(f'@pytest.mark.{MARKER} needs a reason: {MARKER}(reason="…") — what this test '
-                                "does to the host, and why it must", pytrace=False)
-                reason = f"{MARKER}(reason={why.strip()!r})"
+                if not isinstance(why, str) or not _is_a_reason(why):
+                    pytest.fail(f'@pytest.mark.{MARKER} needs a reason of a few words that say what this test does '
+                                f'to the host and why it must — not a placeholder: {MARKER}(reason="…"); '
+                                f"got {why!r}", pytrace=False)
+                reason = f"{MARKER}(reason={' '.join(why.split())!r})"
         self.opted_in = reason
         # set, not toggled: the state before is not assumed
         self.guard.active = reason is None
         if reason is not None:
             os.environ["PATH"] = _without_shims(os.environ.get("PATH", ""))
+            return
+        before = os.environ.get("PATH", "")
+        if str(SHIM_DIR) not in before.split(os.pathsep):
+            self.notes.append(f"[conwrt] the shims were off PATH at the setup of {item.nodeid} — a module or a "
+                              "fixture took them off; put back in front (tests/host_guard.py)")
+        os.environ["PATH"] = _with_shims(before)
 
     def stand_down(self) -> None:
         self.opted_in = None
@@ -1162,13 +1396,16 @@ class _Session:
         for refusal in refusals:
             refusal.reported = True
         shim_hits = self._new_shim_lines(item.nodeid, call.when)
-        if not refusals and not shim_hits:
+        forked = self._new_fork_lines(item.nodeid, call.when)
+        if not refusals and not shim_hits and not forked:
             return
         escaped = call.excinfo is not None and any(call.excinfo.value is r.raised for r in refusals)
         if escaped or self.mode == "record":
             return
         lines = [f"{r.command} ({r.reason}) [{r.kind}]" for r in refusals]
         lines += [f"a child process ran `{hit}` (refused by the PATH shim)" for hit in shim_hits]
+        lines += [f"a forked copy of the guard was refused `{hit}` (it wrote the fork log; the parent saw only a "
+                  "child that failed)" for hit in forked]
         message = ("a command that changes the host was asked of this test and refused — stub the call site "
                    "that reaches it (or, on a rig, say so with host_command(reason=…)): " + "; ".join(lines))
         if rep.failed:
@@ -1248,6 +1485,9 @@ class _Session:
         for tag, program, arguments in self._shim_lines():
             lines.append({"layer": "shim", "test": _test_of(tag), "command": f"{program} {arguments}".strip(),
                           "kind": host_command_kind([program, *arguments.split()])})
+        for record in self._fork_lines():
+            lines.append({"layer": "fork", "test": _test_of(str(record.get("test", ""))),
+                          "command": record.get("command", ""), "reason": record.get("reason", "")})
         return lines
 
     def _shim_lines(self) -> list[list[str]]:
@@ -1260,25 +1500,59 @@ class _Session:
             return []
         return [hit for hit in (line.split("\t", 2) for line in raw) if len(hit) == 3]
 
+    def _fork_lines(self) -> list[dict[str, Any]]:
+        """The fork log, one record per line: what a forked copy of the guard
+        refused (os.fork, multiprocessing's fork, a pty's child) — [] where
+        there is none."""
+        if self.fork_log is None:
+            return []
+        try:
+            raw = self.fork_log.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        records: list[dict[str, Any]] = []
+        for line in raw:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and "test" in record:
+                records.append(record)
+        return records
+
+    def _new_fork_lines(self, nodeid: str, when: str) -> list[str]:
+        """The fork log's records since the last look that name this test in
+        this phase. They are consumed here — the verdict at the end asks
+        after the rest."""
+        records = self._fork_lines()
+        seen, self._fork_lines_seen = self._fork_lines_seen, len(records)
+        hits = []
+        for index in range(seen, len(records)):
+            record = records[index]
+            if record.get("test") == f"{nodeid} ({when})":
+                self._fork_consumed.add(index)
+                hits.append(f"{record.get('command', '')} ({record.get('reason', '')})".strip())
+        return hits
+
     def _judge_what_the_shims_saw(self, session: pytest.Session) -> None:
-        """The shims' account of the run. Each line is a child that reached a
-        host program; a report of the test it names has already failed on it
-        (enforce mode). What no report consumed: a line that names no test —
-        a child started without PYTEST_CURRENT_TEST, which no assertion could
-        ever have seen — fails the run in every mode; one that names another
-        test fails it where refusals fail (in record mode it is only said).
-        What reaches a shim after this is judged at process exit."""
+        """The outer layers' account of the run. Each shim line is a child
+        that reached a host program, each fork record a refusal in a forked
+        copy of the guard; a report of the test it names has already failed
+        on it (enforce mode). What no report consumed: a line that names no
+        test — a child started without PYTEST_CURRENT_TEST, which no
+        assertion could ever have seen — fails the run in every mode; one
+        that names another test fails it where refusals fail (in record mode
+        it is only said). What comes in after this is judged at process exit."""
         hits = self._shim_lines()
-        if not hits:
-            return
         self._judged_shim_lines = len(hits)
         left = [hit for index, hit in enumerate(hits) if index not in self._shim_consumed]
         loose = [hit for hit in left if hit[0] == "<no test>"]
         alien = [hit for hit in left if hit[0] != "<no test>"]
-        tests = sorted({_test_of(hit[0]) for hit in hits if hit[0] != "<no test>"})
-        self.notes.append(f"[conwrt] host shims refused {len(hits)} call(s) that reached them as child processes, "
-                          f"from {len(tests)} test(s) ({self.shim_log.name} names each):")
-        self.notes.extend(f"[conwrt]   {nodeid}" for nodeid in tests[:40])
+        if hits:
+            tests = sorted({_test_of(hit[0]) for hit in hits if hit[0] != "<no test>"})
+            self.notes.append(f"[conwrt] host shims refused {len(hits)} call(s) that reached them as child "
+                              f"processes, from {len(tests)} test(s) ({self.shim_log.name} names each):")
+            self.notes.extend(f"[conwrt]   {nodeid}" for nodeid in tests[:40])
         if loose:
             self.notes.append(f"[conwrt] {len(loose)} of them name no test — a child was started without "
                               "PYTEST_CURRENT_TEST, and no report could fail on them:")
@@ -1287,24 +1561,33 @@ class _Session:
             self.notes.append(f"[conwrt] {len(alien)} of them were refused under a test that was not running "
                               "them — a thread or a child a test left behind:")
             self.notes.extend(f"[conwrt]   {hit[0]}: {hit[1]} {hit[2]}".strip()[:160] for hit in alien[:10])
-        if loose or (alien and self.mode == "enforce"):
+        forks = self._fork_lines()
+        self._judged_fork_lines = len(forks)
+        forked = [record for index, record in enumerate(forks) if index not in self._fork_consumed]
+        if forked:
+            self.notes.append(f"[conwrt] {len(forked)} refusal(s) in a forked copy of the guard were consumed by no "
+                              f"report ({self.fork_log.name} names each):")
+            self.notes.extend(f"[conwrt]   {record.get('test')}: {record.get('command')}".strip()[:160]
+                              for record in forked[:10])
+        if loose or (alien and self.mode == "enforce") or (forked and self.mode == "enforce"):
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
     def judge_what_came_late(self) -> None:
         """At process end — after the threads a test left behind were joined,
-        and whatever they still reached is written down: a shim line the
-        verdict at session end did not count. Nothing of pytest's is running
-        to fail a test by then; the status it printed stands, and os._exit is
-        the one way to make the process say 1. Said on stderr first."""
-        if self.shim_log is None:
-            return
-        late = self._shim_lines()[self._judged_shim_lines:]
+        and whatever they still reached is written down: a shim line or a
+        fork record the verdict at session end did not count. Nothing of
+        pytest's is running to fail a test by then; the status it printed
+        stands, and os._exit is the one way to make the process say 1. Said
+        on stderr first."""
+        late = [f"{hit[0]}: {hit[1]} {hit[2]}".strip() for hit in self._shim_lines()[self._judged_shim_lines:]]
+        late += [f"{record.get('test')}: forked copy refused {record.get('command')}".strip()
+                 for record in self._fork_lines()[self._judged_fork_lines:]]
         if not late or self.mode != "enforce":
             return
-        print(f"[conwrt] {len(late)} call(s) reached a host shim after the run was judged — from a thread or a "
-              "child a test left behind — and the status printed above did not count them:", file=sys.stderr)
-        for hit in late[:10]:
-            print(f"[conwrt]   {hit[0]}: {hit[1]} {hit[2]}".strip()[:200], file=sys.stderr)
+        print(f"[conwrt] {len(late)} refusal(s) came in after the run was judged — from a thread, a child or a "
+              "fork a test left behind — and the status printed above did not count them:", file=sys.stderr)
+        for line in late[:10]:
+            print(f"[conwrt]   {line[:200]}", file=sys.stderr)
         for stream in (sys.stdout, sys.stderr):
             try:
                 stream.flush()

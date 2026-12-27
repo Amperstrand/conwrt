@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import json
 import os
 import shutil
 import subprocess
@@ -124,6 +125,62 @@ class TestTheRuleWalksPastEveryWrapper:
         assert host_command_reason(["nice", "-n", "10", "true"], executable="/usr/bin/sudo") is not None
         assert host_command_reason(["nice", "-n", "10", "true"], executable="/bin/true") is None
 
+    def test_the_executors_are_walked_like_wrappers(self):
+        """taskset, chroot, strace, ltrace, flock, ionice, chrt, systemd-run, parallel:
+        each runs a later argument as the command, so each is walked past —
+        its own options and operands skipped, and every word behind it asked."""
+        for argv in (["taskset", "-c", "0", "sudo", "reboot"], ["taskset", "0x1", "ip", "link"],
+                     ["taskset", "-pc", "0", "123", "sudo"], ["chroot", "/mnt", "sudo", "-n", "true"],
+                     ["chroot", "/mnt", "/usr/bin/sudo", "-n", "true"], ["strace", "-o", "/tmp/out", "sudo", "reboot"],
+                     ["strace", "-f", "-e", "trace=execve", "sudo", "reboot"], ["ltrace", "-e", "malloc", "sudo", "reboot"],
+                     ["flock", "/tmp/l", "sudo", "reboot"], ["flock", "-n", "/tmp/l", "ip", "link", "set", "eth0", "up"],
+                     ["ionice", "-c3", "sudo", "reboot"], ["ionice", "-c", "2", "-n", "0", "sudo", "reboot"],
+                     ["chrt", "-f", "99", "sudo", "reboot"], ["systemd-run", "sudo", "reboot"],
+                     ["systemd-run", "--uid=root", "sudo", "reboot"], ["systemd-run", "-p", "User=root", "sudo", "reboot"],
+                     ["parallel", "sudo", ":::", "reboot"], ["parallel", "-j4", "sudo", ":::", "reboot"],
+                     ["parallel", "--results", "/tmp/r", "sudo", ":::", "reboot"],
+                     ["nice", "-n", "10", "taskset", "-c", "0", "sudo", "reboot"]):
+            reason = refuses(argv)
+            assert "changes the host" in reason, (argv, reason)
+        for argv in (["taskset", "-c", "0", "true"], ["taskset", "-pc", "0", "123"], ["chroot", "/mnt", "true"],
+                     ["strace", "-o", "/tmp/o", "true"], ["ltrace", "true"], ["flock", "/tmp/l", "true"],
+                     ["flock", "-n", "/tmp/l", "true"], ["ionice", "-c3", "true"], ["chrt", "-f", "99", "true"],
+                     ["systemd-run", "true"], ["systemd-run", "--uid=root", "true"], ["parallel", "echo", ":::", "x"],
+                     ["parallel", "--results", "/tmp/r", "echo", ":::", "x"]):
+            allows(argv)
+        assert set(host_guard.EXECUTORS) <= set(host_guard.WRAPPERS)
+        assert not set(host_guard.EXECUTORS) & set(SHIM_PROGRAMS)
+
+    def test_what_the_executors_schedule_is_listed(self):
+        """`at` and `batch` run their stdin's commands later, on this host: listed, like crontab."""
+        for argv in (["at", "now"], ["batch"], ["atq"], ["atrm", "1"], ["crontab", "-e"]):
+            refuses(argv)
+        assert "at" in SHIM_PROGRAMS and "batch" in SHIM_PROGRAMS
+
+    def test_eval_is_asked_as_a_shell_line_of_its_own(self):
+        """`eval sudo -n true`, nested as often as it likes; the rest is a line."""
+        for argv in (["eval", "sudo", "-n", "true"], ["eval", "eval", "sudo", "-n", "true"],
+                     ["eval", 'eval "eval sudo -n true"'], ["eval", "ip addr add 1.2.3.4/24 dev eth0"],
+                     ["eval", "echo 1 > /etc/x"], ["eval", "$'sudo -n true'"], ["eval", "nice -n 10 sudo reboot"]):
+            reason = refuses(argv)
+            assert "behind `eval`" in reason, (argv, reason)
+        for line in ("eval sudo -n true", 'eval "eval sudo -n true"', "eval $'sudo -n true'",
+                     "taskset -c 0 sudo reboot", "chroot /mnt sudo -n true", "strace sudo reboot",
+                     "flock /tmp/l sudo reboot", "ionice -c3 sudo reboot", "chrt -f 99 sudo reboot",
+                     "systemd-run sudo reboot", "parallel sudo ::: reboot", "echo sudo -n true | at now",
+                     "eval 'taskset -c 0 sudo reboot'"):
+            refuses(["sh", "-c", line])
+        for argv in (["eval", "echo hi"], ["eval", "true"], ["eval", "echo sudo"], ["eval", "$X"], ["eval"],
+                     ["eval", "echo 1 > /tmp/x"]):
+            allows(argv)
+
+    def test_what_passes_through_the_executors_is_stated(self):
+        """The limit, pinned: a program that runs a later argument and is not in
+        WRAPPERS — say `script`, `socat EXEC:`, a shell's `. file` — is asked for
+        its command word only. The shims answer the rest."""
+        assert host_command_reason(["sh", "-c", ". /tmp/x.sh"]) is None
+        assert host_command_reason(["sh", "-c", "source /tmp/x.sh"]) is None
+
 
 class TestTheRuleReadsRedirectsAndOperands:
     def test_a_doubled_leading_slash_is_one_slash(self):
@@ -180,6 +237,63 @@ class TestTheRuleReadsRedirectsAndOperands:
                             (["ls", "/etc"], False), (["grep", "-v", "x", "/etc/hosts"], False),
                             ("cat /etc/hosts | grep x", True), ("cp /etc/os-release /tmp/", True)):
             allows(args, shell=shell)
+
+    def test_the_redirect_forms_bash_reads_like_a_bracket(self):
+        """`>|` is noclobber's override, `>&` sends stdout and stderr, `&>` is bash's:
+        each writes the file. The sinks, an fd, and a scratch path do not count."""
+        for line in ("echo 1 >| /etc/x", "echo 1 >|/etc/x", "echo 1 >| '/etc/x'", "echo 1 >& /etc/x",
+                     "echo 1 &> /etc/x", "sh -c 'echo 1 >| /etc/x' 2>> /proc/sys/x", "echo 1 >| //etc/x"):
+            assert "redirects into the system" in refuses(["sh", "-c", line]), line
+            assert "redirects into the system" in refuses(line, shell=True), line
+        for line in ("echo 1 >| /tmp/x", "echo 1 >& /tmp/out", "cmd >&2", "echo x 2>&1 | cat", "echo 1 >| out.txt",
+                     "echo 1 2> /tmp/err", "echo 1 >| /dev/null", "echo 1 >& /dev/stderr"):
+            allows(["sh", "-c", line])
+            allows(line, shell=True)
+
+    def test_the_rest_of_the_system_and_the_accounts_own_files(self):
+        """`/root`, `/usr`, `/lib*`, `/bin`, `/sbin`, `/var/lib`, `/var/spool`, `/run`,
+        `/srv`, `/opt`; and in a user's home — which needs no privilege at all —
+        ~/.ssh, the shell's startup files, ~/.config, ~/.local, ~/.gnupg, and the
+        home itself; for `~`, `$HOME`, `${HOME}`, `~user` and `/home/<user>`."""
+        for line in ("echo key >> /root/.ssh/authorized_keys", "echo x >> ~/.bashrc", "echo x >> $HOME/.profile",
+                     'echo x >> "$HOME/.bashrc"', "echo x >> ${HOME}/.zshenv", "echo k > ~/.ssh/authorized_keys",
+                     "echo k >> ~alice/.ssh/authorized_keys", "echo k >> /home/alice/.ssh/authorized_keys",
+                     "echo x >> /home/u/.bash_profile", "echo x >> /home/u/.bash_login",
+                     "echo x >> /home/u/.config/autostart/x.desktop", "echo x > /home/u/.local/bin/x",
+                     "echo x > /home/u/.gnupg/x", "echo x > /root/x", "echo x > /root",
+                     "echo x > /usr/share/x", "echo x > /var/lib/x", "echo x > /lib/systemd/system/x.service",
+                     "echo x > /lib64/x", "echo x > /lib32/x", "echo x > /bin/x", "echo x > /sbin/x",
+                     "echo x > /var/spool/cron/x", "echo x > /run/x", "echo x > /srv/x", "echo x > /opt/x",
+                     "echo x > /usr/bin/x", "echo x >> /tmp/../usr/x", "echo x >> /home/u/../u/.bashrc",
+                     f"echo x >> {Path.home()}/.bashrc"):
+            assert "redirects into the system" in refuses(["sh", "-c", line]), line
+        for line in ("echo x >> ~/notes.txt", "echo x >> $HOME/notes.txt", "echo x > /home/u/notes.txt",
+                     "echo x > /var/tmp/x", "echo x > /tmp/x", "echo x > ~/../etc/x"):
+            allows(["sh", "-c", line])
+        for args in (["rm", "-rf", "~"], ["rm", "-rf", "$HOME"], ["rm", "-rf", "/home/u"], ["rm", "-rf", "/root"],
+                     ["rm", "-rf", "/home"],
+                     ["cp", "x", "~/.ssh/"], ["tee", "~/.bashrc"], ["chmod", "644", "/usr/bin/x"],
+                     ["mkdir", "-p", "/var/lib/x"], ["touch", "/lib/x"], ["cp", "x", "~/.config/"]):
+            refuses(args)
+        for args in (["rm", "-rf", "/tmp/x"], ["cp", "x", "~/notes"], ["tee", "~/out.txt"], ["mkdir", "-p", "/var/tmp/x"]):
+            allows(args)
+        for path in ("~/.ssh/authorized_keys", "~/.bashrc", "~/.config/x", "/home/u/.local/x", "/root/x", "/usr/x",
+                     "/lib64/x", "/var/lib/x", "/run/x", "/opt/x", "/home", "~"):
+            assert is_system_path(path), path
+        for path in ("~/notes.txt", "/home/u/notes.txt", "/var/tmp/x", "/tmp/x", "etc/x", "/var/x"):
+            assert not is_system_path(path), path
+
+    def test_directory_options_are_destinations(self):
+        for args in (["cp", "-t", "/etc", "x", "y"], ["mv", "--target-directory=/etc", "x"], ["mv", "--target", "/etc", "x"],
+                     ["install", "x", "/usr/bin/x"], ["rsync", "-a", "src/", "/var/lib/"],
+                     ["tar", "-x", "-C", "/etc", "-f", "a.tar"], ["tar", "-cf", "/usr/a.tar", "dir"],
+                     ["chattr", "+i", "/etc/x"], ["setcap", "cap_net_raw=ep", "/usr/bin/x"],
+                     ["chcon", "-t", "x", "/etc/x"]):
+            refuses(args)
+        for args in (["cp", "-t", "/tmp/x", "a", "b"], ["mv", "--target-directory=/tmp/x", "a"],
+                     ["rsync", "-a", "a/", "/tmp/x/"], ["tar", "-xf", "a.tar"], ["tar", "-cf", "a.tar", "dir"],
+                     ["tar", "-C", "/tmp/x", "-xf", "a.tar"]):
+            allows(args)
 
     def test_the_sinks_stay_sinks(self):
         for sink in ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/zero", "/dev/full"):
@@ -300,6 +414,62 @@ class TestAStandInOfTheTestsOwn:
         done = subprocess.run([str(fake), "sh", "-c", "ip"], capture_output=True, text=True)
         assert done.stdout.strip() == "applet answered"
         assert (own_guard.refusals, own_guard.stand_ins) == ([], 1)
+
+    @pytest.mark.usefixtures("session_guard_aside", "own_shim_log")
+    def test_a_stand_in_that_passes_through_to_the_host_program_is_refused(self, tmp_path, monkeypatch, own_guard):
+        """The stand-in rule reads names; a wrapper under pytest's temp dir that
+        `exec`s the real program, names it by absolute path, or swaps in a PATH
+        without the shims would run it with the guard's blessing. The wrapper is
+        read: a listed program by absolute path or behind `exec` is a pass-through."""
+        fake = tmp_path / "ip"
+        for body in ('#!/bin/sh\nexec /usr/bin/ip "$@"\n', '#!/bin/sh\nPATH=/usr/bin:/bin\nexec ip "$@"\n',
+                     '#!/bin/sh\n/usr/sbin/ip -V\n',
+                     '#!/usr/bin/env python3\nimport subprocess\nsubprocess.run(["/usr/bin/ip", "-V"])\n'):
+            fake.write_text(body)
+            fake.chmod(0o755)
+            monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{host_guard._without_shims(os.environ['PATH'])}")
+            own_guard.refusals.clear()
+            with pytest.raises(HostCommandRefused) as caught:
+                subprocess.run(["ip", "-V"], capture_output=True)
+            assert "passes through to the host's program" in str(caught.value), body
+            assert own_guard.stand_ins == 0
+        # a binary under the temp dir is not read as a stand-in at all
+        fake.write_bytes(b"\x7fELF\x00\x00\x00" + b"\0" * 64)
+        fake.chmod(0o755)
+        with pytest.raises(HostCommandRefused) as caught:
+            subprocess.run(["ip", "-V"], capture_output=True)
+        assert "passes through" in str(caught.value) and "binary" in str(caught.value)
+        # the tree's own shapes — `exec /bin/cat "$@"`, a canned `ip` — are stand-ins
+        (tmp_path / "cat").write_text('#!/bin/sh\nexec /bin/cat "$@"\n')
+        (tmp_path / "cat").chmod(0o755)
+        fake.write_text('#!/bin/sh\necho "    inet 192.168.0.10/24 scope global eth9"\n')
+        fake.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{host_guard._without_shims(os.environ['PATH'])}")
+        assert "inet 192.168.0.10" in subprocess.run(["ip", "addr", "show"], capture_output=True, text=True).stdout
+        assert (len(own_guard.refusals), own_guard.stand_ins) == (2, 1)
+
+    @pytest.mark.usefixtures("session_guard_aside", "own_shim_log")
+    def test_a_shell_line_through_a_pass_through_stand_in_is_refused(self, tmp_path, own_guard):
+        for name, body in (("ip", '#!/bin/sh\nexec /usr/bin/ip "$@"\n'), ("nft", "#!/bin/sh\nexit 1\n")):
+            (tmp_path / name).write_text(body)
+            (tmp_path / name).chmod(0o755)
+        env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
+        with pytest.raises(HostCommandRefused) as caught:
+            subprocess.run(["sh", "-c", "ip rule show; nft list ruleset"], env=env, capture_output=True)
+        assert "passes through" in str(caught.value)
+
+    @pytest.mark.usefixtures("session_guard_aside", "own_shim_log")
+    def test_a_link_under_another_name_to_a_listed_program_is_refused(self, tmp_path, own_guard):
+        """`/tmp/notsudo -> /usr/bin/sudo` keeps the setuid bit through the link."""
+        link = tmp_path / "notsudo"
+        link.symlink_to("/usr/bin/sudo")
+        with pytest.raises(HostCommandRefused) as caught:
+            subprocess.run([str(link), "-n", "true"])
+        assert "is a link to `/usr/bin/sudo`" in str(caught.value)
+        # a link to something that is not listed is not asked the more for it
+        other = tmp_path / "true"
+        other.symlink_to("/bin/true")
+        assert subprocess.run([str(other)]).returncode == 0
 
     @pytest.mark.usefixtures("session_guard_aside")
     def test_a_redirect_into_the_system_is_asked_whatever_is_on_the_path(self, tmp_path, own_guard):
@@ -741,6 +911,106 @@ class TestTheHooksAsTheRunSeesThem:
         result.assert_outcomes(errors=1)
         assert "needs a reason" in result.stdout.str() + result.stderr.str()
 
+    @pytest.mark.parametrize("reason", [".", "-", "x", "todo", "n/a", "reason", "tbd", "  .  ", "todo todo todo",
+                                        "because", "needs sudo", "...", "xxx"])
+    def test_a_placeholder_reason_is_no_reason(self, pytester, monkeypatch, reason):
+        """A few words that say what the test does to the host, and why it must —
+        not a mark that says nothing (the review's `reason="."` passed the gate)."""
+        result = _nested(pytester, monkeypatch, f"""
+            import pytest
+
+            @pytest.mark.host_command(reason={reason!r})
+            def test_it():
+                pass
+        """)
+        result.assert_outcomes(errors=1)
+        assert "needs a reason of a few words" in result.stdout.str() + result.stderr.str(), reason
+        assert "guard is active" not in result.stdout.str()       # never opted in
+
+    def test_a_reason_of_a_few_words_is_a_reason(self, pytester, monkeypatch):
+        result = _nested(pytester, monkeypatch, """
+            import pytest
+            import host_guard
+
+            @pytest.mark.host_command(reason="the test is about what sudo prints")
+            def test_it():
+                assert host_guard._session().opted_in == "host_command(reason='the test is about what sudo prints')"
+        """)
+        result.assert_outcomes(passed=1)
+
+    def test_a_module_that_takes_the_shims_off_path_gets_them_back_at_the_next_setup(self, pytester, monkeypatch):
+        """A module (or a fixture) that edits PATH at import keeps nothing off for the
+        session: each test's setup puts the shims back in front, and the run says
+        at whose setup it had to."""
+        result = _nested(pytester, monkeypatch, """
+            import os
+            import host_guard
+            # a module tampering at import: the shims gone, a directory of its own in front
+            os.environ["PATH"] = "/tmp/someone-else/bin:" + host_guard._without_shims(os.environ["PATH"])
+
+            def test_tampered():
+                # put back in front before this test's body, the directory of its own behind them
+                first = os.environ["PATH"].split(os.pathsep)
+                assert first[0].endswith("host-guard-shims") and first[1] == "/tmp/someone-else/bin"
+        """)
+        result.assert_outcomes(passed=1)
+        assert ("[conwrt] the shims were off PATH at the setup of test_probe0.py::test_tampered — a module or a "
+                "fixture took them off; put back in front") in result.stdout.str()
+
+    def test_a_refusal_in_a_forked_child_fails_the_test(self, pytester, monkeypatch):
+        """os.fork + a spawn in the child: the child's copy of the guard refuses, and the
+        parent would see only a child that exited — here one that even says 0. The
+        child writes the fork log; the parent's report step reads it."""
+        result = _nested(pytester, monkeypatch, """
+            import os
+            import subprocess
+
+            def test_it():
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        subprocess.run(["sudo", "-n", "true"])
+                    except Exception:
+                        pass
+                    os._exit(0)
+                assert os.waitpid(pid, 0)[1] == 0
+
+            def test_clean():
+                pid = os.fork()
+                if pid == 0:
+                    os._exit(0)
+                os.waitpid(pid, 0)
+        """)
+        result.assert_outcomes(failed=1, passed=1)
+        out = result.stdout.str()
+        assert "a forked copy of the guard was refused `sudo -n true" in out
+        assert "FAILED test_probe0.py::test_it" in out
+        assert "test_clean" not in out.split("short test summary info")[-1]
+
+    def test_the_verdict_on_a_forked_refusal_no_report_consumed(self, tmp_path):
+        """A fork a test does not wait for, a refusal after the test's last report:
+        the run's verdict reads the fork log too — a record no report consumed
+        fails the run where refusals fail, and is named in the notes."""
+        def session_with(record: str) -> tuple[host_guard._Session, SimpleNamespace]:
+            session = host_guard._Session(SimpleNamespace(getoption=lambda name: False))
+            session.fork_log = tmp_path / "forks.log"
+            session.fork_log.write_text(record)
+            return session, SimpleNamespace(exitstatus=0)
+
+        record = json.dumps({"test": "tests/test_x.py::test_y (call)", "command": "sudo -n true",
+                             "reason": "`sudo` changes the host it runs on", "pid": 1}) + "\n"
+        session, verdict = session_with(record)
+        session._judge_what_the_shims_saw(verdict)
+        assert verdict.exitstatus == pytest.ExitCode.TESTS_FAILED
+        assert any("1 refusal(s) in a forked copy of the guard were consumed by no report" in note
+                   for note in session.notes)
+        session, verdict = session_with(record)
+        session._fork_consumed.add(0)                       # the report of test_y carried it
+        session._judge_what_the_shims_saw(verdict)
+        assert verdict.exitstatus == 0
+        session, verdict = session_with("not json\n" + record)
+        assert session._fork_lines() and len(session._fork_lines()) == 1
+
     @pytest.mark.parametrize("marker", host_guard.TIER_MARKERS)
     def test_a_tier_marker_opts_in_and_only_for_its_own_test(self, pytester, monkeypatch, marker):
         result = _nested(pytester, monkeypatch, f"""
@@ -880,21 +1150,51 @@ def test_the_real_conftest_registers_the_guard_and_nothing_else_installs_it():
 
 
 _SPAWN_NAMES = {("subprocess", n) for n in ("run", "call", "check_call", "check_output", "Popen", "getoutput",
-                                             "getstatusoutput")} | {("os", n) for n in ("system", "popen")}
+                                             "getstatusoutput")} | {
+    ("os", n) for n in ("system", "popen", "execv", "execve", "execvp", "execvpe", "spawnv", "spawnve", "spawnvp",
+                        "spawnvpe", "posix_spawn", "posix_spawnp")}
+
+
+class _Calls(ast.NodeVisitor):
+    """Every call under a node, whatever nests — a helper's body is scanned
+    whole, since calling the helper runs all of it."""
+
+    def __init__(self, scanner: "_ImportTimeCalls") -> None:
+        self.scanner = scanner
+        self.calls: list[ast.Call] = []
+
+    def visit_Call(self, node: ast.Call) -> None:
+        self.calls.append(node)
+        self.generic_visit(node)
 
 
 class _ImportTimeCalls(ast.NodeVisitor):
     """Every call the import of a module evaluates: the module's own statements
     and its classes' — not what a function body does when called, but yes its
-    decorators and its defaults, which the import evaluates too."""
+    decorators and its defaults, which the import evaluates too. It knows the
+    module's aliases (`import subprocess as sp`, `from os import system as
+    run_it`), and its module-level helpers, which it scans whole."""
 
     def __init__(self) -> None:
         self.calls: list[ast.Call] = []
-        self.spawn_names: set[str] = set()
+        self.spawn_names: set[str] = set()        # the names a spawn entry point is bound to
+        self.aliases: dict[str, str] = {}         # `import subprocess as sp` -> sp is subprocess
+        self.helpers: dict[str, ast.FunctionDef] = {}
+
+    def visit_Import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            if alias.name in ("subprocess", "os"):
+                self.aliases[alias.asname or alias.name] = alias.name
+        self.generic_visit(node)
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
-        if node.module in ("subprocess", "os"):
-            self.spawn_names.update(alias.name for alias in node.names)
+        entry_points = {name for module, name in _SPAWN_NAMES if module == node.module}
+        # only the entry points — `from subprocess import CompletedProcess` spawns nothing
+        self.spawn_names.update(alias.asname or alias.name for alias in node.names if alias.name in entry_points)
+        self.generic_visit(node)
+
+    def visit_Module(self, node: ast.Module) -> None:
+        self.helpers = {stmt.name: stmt for stmt in node.body if isinstance(stmt, ast.FunctionDef)}
         self.generic_visit(node)
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
@@ -914,11 +1214,37 @@ class _ImportTimeCalls(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def _is_spawn(call: ast.Call, spawn_names: set[str]) -> bool:
+def _spawn_of(call: ast.Call, scanner: _ImportTimeCalls) -> tuple[str, str] | None:
+    """(module, name) when the call is a spawn entry point — through an alias
+    or a renamed import too — else None."""
     function = call.func
     if isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name):
-        return (function.value.id, function.attr) in _SPAWN_NAMES
-    return isinstance(function, ast.Name) and function.id in spawn_names
+        found = (scanner.aliases.get(function.value.id, function.value.id), function.attr)
+        return found if found in _SPAWN_NAMES else None
+    if isinstance(function, ast.Name) and function.id in scanner.spawn_names:
+        return ("?", function.id)
+    return None
+
+
+def _spawns_inside(helper: ast.FunctionDef, scanner: _ImportTimeCalls,
+                   seen: tuple[str, ...] = ()) -> list[ast.Call]:
+    """The spawn calls a module-level helper makes, through the helpers it
+    calls in turn (each once)."""
+    if helper.name in seen:
+        return []
+    found: list[ast.Call] = []
+    for call in _calls_under(helper, scanner):
+        if _spawn_of(call, scanner) is not None:
+            found.append(call)
+        elif isinstance(call.func, ast.Name) and call.func.id in scanner.helpers:
+            found.extend(_spawns_inside(scanner.helpers[call.func.id], scanner, (*seen, helper.name)))
+    return found
+
+
+def _calls_under(node: ast.AST, scanner: _ImportTimeCalls) -> list[ast.Call]:
+    inner = _Calls(scanner)
+    inner.visit(node)
+    return inner.calls
 
 
 def _literal_argv(call: ast.Call) -> list[str] | None:
@@ -951,33 +1277,86 @@ def _module_level_integration_mark(tree: ast.Module) -> bool:
     return False
 
 
+def _import_time_offenders(tree: ast.Module) -> list[str]:
+    """File-less lines: `:line: what`. A spawn at import — directly, through an
+    alias, through the exec/spawn family, or inside a module-level helper the
+    import calls — and a `which()` of a shimmed program at import."""
+    scanner = _ImportTimeCalls()
+    scanner.visit(tree)
+    offenders = []
+    for call in scanner.calls:
+        if _spawn_of(call, scanner) is not None:
+            argv = _literal_argv(call)
+            if argv is None:
+                offenders.append(f":{call.lineno}: a process is started at import time, and the scan cannot tell "
+                                 "what it runs")
+            elif any(os.path.basename(word) in SHIM_PROGRAMS for word in argv):
+                offenders.append(f":{call.lineno}: {argv!r} probes a host program at import time — move the probe "
+                                 "into a fixture, which runs for the selected tests only")
+            continue
+        if isinstance(call.func, ast.Name) and call.func.id in scanner.helpers:
+            # judged as the direct call is: what the helper runs must be a literal that names no shim
+            for inner in _spawns_inside(scanner.helpers[call.func.id], scanner):
+                argv = _literal_argv(inner)
+                if argv is None or any(os.path.basename(word) in SHIM_PROGRAMS for word in argv):
+                    offenders.append(f":{call.lineno}: calls {call.func.id}() at import time, and it starts a process "
+                                     f"at line {inner.lineno} ({argv!r}) — move the probe into a fixture")
+            continue
+        found = _which_literals(call)
+        if found:
+            offenders.append(f":{call.lineno}: shutil.which({found[0]!r}) at import time finds the tier's shim, "
+                             "not the host's program — ask in a fixture")
+    return offenders
+
+
 def test_no_test_module_probes_a_host_program_at_import_time():
     """The collection-time class cannot come back: a spawn at import — a module-level
-    `skipif`, a constant, a decorator — runs for EVERY run, `--collect-only` and
-    `-m "not integration"` included, before any test can opt in. Probing a host
-    program there fails here, by file and line; the probe belongs in a fixture."""
+    `skipif`, a constant, a decorator, an aliased module, the exec/spawn family, a
+    helper the import calls — runs for EVERY run, `--collect-only` and `-m "not
+    integration"` included, before any test can opt in. Probing a host program
+    there fails here, by file and line; the probe belongs in a fixture. The
+    in-process guard refuses each of these at collection, too (it is on before
+    collection); this scan is the second net, and the one that names the line."""
     offenders = []
     for path in sorted(TESTS.rglob("*.py")):
         if not (path.name.startswith("test_") or path.name == "conftest.py"):
             continue
         tree = ast.parse(path.read_text(), filename=str(path))
-        visitor = _ImportTimeCalls()
-        visitor.visit(tree)
-        for call in visitor.calls:
-            where = f"{path.relative_to(TESTS)}:{call.lineno}"
-            if not _is_spawn(call, visitor.spawn_names):
-                found = _which_literals(call)
-                if found:
-                    offenders.append(f"{where}: shutil.which({found[0]!r}) at import time finds "
-                                     "the tier's shim, not the host's program — ask in a fixture")
-                continue
-            argv = _literal_argv(call)
-            if argv is None:
-                offenders.append(f"{where}: a process is started at import time, and the scan cannot tell what it runs")
-            elif any(os.path.basename(word) in SHIM_PROGRAMS for word in argv):
-                offenders.append(f"{where}: {argv!r} probes a host program at import time — move the probe into a "
-                                 "fixture, which runs for the selected tests only")
+        offenders.extend(f"{path.relative_to(TESTS)}{line}" for line in _import_time_offenders(tree))
     assert not offenders, "\n".join(offenders)
+
+
+def test_the_scan_sees_the_shapes_the_review_planted():
+    """Each shape the adversarial review planted under tests/ (the in-process guard
+    refused all of them at collection; the scan is its second net)."""
+    shapes = {
+        "skipif": "import subprocess\nimport pytest\npytestmark = pytest.mark.skipif(subprocess.run(['sudo', '-n', 'true']).returncode != 0, reason='x')\n",
+        "plain": "import subprocess\nPROBES = subprocess.run(['sudo', '-n', 'true']).returncode == 0\n",
+        "class body": "import subprocess\nclass C:\n    P = subprocess.run(['sudo', '-n', 'true'])\n",
+        "which": "import shutil\nHAS = shutil.which('ip')\n",
+        "alias": "import subprocess as sp\nP = sp.run(['sudo', '-n', 'true'])\n",
+        "renamed": "from subprocess import run as r\nP = r(['ip', '-V'])\n",
+        "posix_spawn": "import os\nos.posix_spawn('/usr/bin/sudo', ['sudo', '-n', 'true'], os.environ)\n",
+        "execvp": "import os\nos.execvp('sudo', ['sudo', '-n', 'true'])\n",
+        "helper": "import subprocess\ndef probe():\n    return subprocess.run(['sudo', '-n', 'true']).returncode\nP = probe()\n",
+        "helper of a helper": "import subprocess\ndef inner():\n    return subprocess.run(['sudo', '-n', 'true'])\ndef outer():\n    return inner()\nP = outer()\n",
+        "non-literal": "import subprocess\nP = subprocess.run(_cmd())\n",
+    }
+    for name, source in shapes.items():
+        found = _import_time_offenders(ast.parse(source))
+        assert found, name
+        assert all(line.startswith(":") for line in found), (name, found)
+    clean = {
+        "in a function": "import subprocess\ndef test_it():\n    subprocess.run(['sudo', '-n', 'true'])\n",
+        "a helper of a harmless literal": "import subprocess\ndef git_files():\n    return subprocess.run(['git', 'ls-files']).stdout\nTRACKED = git_files()\n",
+        "a CompletedProcess is not a spawn": "from subprocess import CompletedProcess\ndef _completed(rc=0):\n    return CompletedProcess(args=[], returncode=rc)\nR = _completed()\n",
+        "a helper never called at import": "import subprocess\ndef probe():\n    return subprocess.run(['sudo', '-n', 'true'])\n",
+        "another module's run": "import pytest\ndef test_it(tmp_path):\n    tmp_path.run()\n",
+        "harmless literal": "import subprocess\nV = subprocess.run(['curl', '--version'], capture_output=True).stdout\n",
+        "os.path": "import os\nX = os.path.exists('/usr/bin/sudo')\n",
+    }
+    for name, source in clean.items():
+        assert not _import_time_offenders(ast.parse(source)), name
 
 
 def test_which_based_skips_of_shimmed_programs_live_only_in_a_tier_that_opts_in():
