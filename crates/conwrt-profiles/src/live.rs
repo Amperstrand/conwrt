@@ -158,7 +158,8 @@ pub struct LiveState {
     pub root_fstype: Option<String>,
     /// Whether `/proc/mounts` names an overlay mount (`/overlay`): an
     /// installed OpenWrt has one, an initramfs has none. `None` when it
-    /// was not read.
+    /// was not read — also when `/proc/mounts` itself could not be read
+    /// (`@overlay unread`): never a false "no overlay".
     pub overlay_mounted: Option<bool>,
     /// The wireless interfaces, when the profile touches `wireless`.
     pub interfaces: Vec<LiveInterface>,
@@ -277,10 +278,11 @@ pub fn render_collect_script(profile: &DesiredProfile) -> String {
     // is mounted. Both are reads of /proc/mounts; together they tell an
     // installed OpenWrt (squashfs or ext4, an overlay) from one running
     // from RAM (rootfs, none) — the firmware and boot layer's `fresh`
-    // against `initramfs` (conwrt_core::boot, ADR-0018)
+    // against `initramfs` (conwrt_core::boot, ADR-0018). A /proc/mounts
+    // that cannot be read is said as `unread`: never a silent "no overlay"
     script.push_str(
         "echo \"@rootfs $(awk '$2==\"/\" {print $3; exit}' /proc/mounts 2>/dev/null)\"\n\
-         \x20if grep -qs ' /overlay ' /proc/mounts; then echo '@overlay yes'; else echo '@overlay no'; fi\n",
+         \x20grep -qs ' /overlay ' /proc/mounts; case $? in 0) echo '@overlay yes';; 1) echo '@overlay no';; *) echo '@overlay unread';; esac\n",
     );
 
     script.push_str(
@@ -418,6 +420,9 @@ impl LiveState {
                         state.overlay_mounted = match argument {
                             "yes" => Some(true),
                             "no" => Some(false),
+                            // /proc/mounts could not be read: not read, and
+                            // no error — the state says what it knows
+                            "unread" => None,
                             // a marker this parser does not know is a
                             // collector bug, like an unknown `@if-end`
                             _ => {
@@ -1189,6 +1194,20 @@ mod tests {
         assert!(unread.parse_errors.is_empty(), "{:?}", unread.parse_errors);
         assert_eq!(unread.root_fstype, None);
         assert_eq!(unread.overlay_mounted, Some(false));
+        // /proc/mounts could not be read at all: both facts are not read,
+        // and that is no error — the root line came back empty and the
+        // overlay line says so, never a false "no overlay"
+        let unmountable =
+            LiveState::parse("@conwrt begin\n@rootfs \n@overlay unread\n@conwrt end\n");
+        assert!(
+            unmountable.parse_errors.is_empty(),
+            "{:?}",
+            unmountable.parse_errors
+        );
+        assert_eq!(
+            (unmountable.root_fstype.clone(), unmountable.overlay_mounted),
+            (None, None)
+        );
         // a value this parser does not know is a collector bug, like an
         // unknown `@if-end`: an error, never a state
         let garbled = LiveState::parse("@conwrt begin\n@overlay perhaps\n@conwrt end\n");
@@ -1222,8 +1241,9 @@ mod tests {
         let rootfs = script
             .find("echo \"@rootfs $(awk '$2==\"/\" {print $3; exit}' /proc/mounts 2>/dev/null)\"\n")
             .expect("the root filesystem read");
+        // three outcomes, one per grep status: found, not found, unreadable
         let overlay = script
-            .find("if grep -qs ' /overlay ' /proc/mounts; then echo '@overlay yes'; else echo '@overlay no'; fi\n")
+            .find("grep -qs ' /overlay ' /proc/mounts; case $? in 0) echo '@overlay yes';; 1) echo '@overlay no';; *) echo '@overlay unread';; esac\n")
             .expect("the overlay read");
         let end = script.find("echo '@conwrt end'").expect("the end marker");
         assert!(rootfs < overlay && overlay < end, "{script}");
@@ -1267,7 +1287,7 @@ exit 0
             .lines()
             .map(str::trim_start)
             .filter(|line| {
-                line.starts_with("echo \"@rootfs ") || line.starts_with("if grep -qs ' /overlay '")
+                line.starts_with("echo \"@rootfs ") || line.starts_with("grep -qs ' /overlay '")
             })
             .map(str::to_string)
             .collect();

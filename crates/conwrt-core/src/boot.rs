@@ -38,7 +38,8 @@ pub enum BootState {
     /// No operating system: the unit sits in its bootloader or a recovery
     /// server answered.
     Bootloader,
-    /// Alive at L2/L3, but no management door answers.
+    /// Alive at L2/L3, but no management door answers — the doors read,
+    /// and silent. A door that was not read never names it.
     Wedged,
     /// Powered, and zero frames ever.
     Dark,
@@ -166,12 +167,17 @@ pub fn classify(evidence: &BootEvidence) -> Classification {
     if stock {
         named.push(BootState::Stock);
     }
-    // a unit that answers but whose management doors do not: auth refused,
-    // a banner and no session, or ICMP and nothing else
-    let no_management = evidence.ssh_banner != Some(true) && evidence.http_answered != Some(true);
-    if evidence.auth_refused == Some(true)
-        || (evidence.ssh_banner == Some(true) && evidence.authenticated == Some(false))
-        || (evidence.ping == Some(true) && no_management)
+    // a unit that answers and whose management doors do not. Auth refused,
+    // or a banner and no session, is read as it is. ICMP alone says wedged
+    // only when both management doors were READ and were silent: a door
+    // that was not read is not a silent one, so with a door unread the ICMP
+    // fact names nothing (what_is_missing says which read is owed)
+    let wedged = evidence.auth_refused == Some(true)
+        || (evidence.ssh_banner == Some(true) && evidence.authenticated == Some(false));
+    if wedged
+        || (evidence.ping == Some(true)
+            && evidence.ssh_banner == Some(false)
+            && evidence.http_answered == Some(false))
     {
         named.push(BootState::Wedged);
     }
@@ -217,6 +223,14 @@ fn what_is_missing(evidence: &BootEvidence) -> &'static str {
     {
         return "a shell answered and its release file is not OpenWrt's; whether it is the \
                 vendor's firmware was not read";
+    }
+    // ICMP answered and a management door was not read: the unit is alive,
+    // and whether it is wedged is exactly what the unread door would say
+    if evidence.ping == Some(true)
+        && (evidence.ssh_banner.is_none() || evidence.http_answered.is_none())
+    {
+        return "a unit answers ICMP and a management door was not read: whether it is wedged \
+                is not known";
     }
     let read = [
         evidence.power_on,
@@ -562,6 +576,52 @@ mod tests {
             classify(&unknown_frames),
             Classification::NotRead(_)
         ));
+    }
+
+    #[test]
+    fn wedged_is_named_only_from_doors_that_were_read_and_silent() {
+        // ICMP answered and both management doors read silent: wedged
+        let mut read = quiet();
+        read.ping = Some(true);
+        assert_eq!(classify(&read), Classification::Named(BootState::Wedged));
+        // a door not read is not a silent one: unknown, naming the read
+        for unread in ["ssh_banner", "http_answered", "both"] {
+            let mut evidence = quiet();
+            evidence.ping = Some(true);
+            match unread {
+                "ssh_banner" => evidence.ssh_banner = None,
+                "http_answered" => evidence.http_answered = None,
+                _ => {
+                    evidence.ssh_banner = None;
+                    evidence.http_answered = None;
+                }
+            }
+            assert_eq!(
+                classify(&evidence),
+                Classification::NotRead(
+                    "a unit answers ICMP and a management door was not read: whether it is \
+                     wedged is not known"
+                ),
+                "{unread}: {evidence:?}"
+            );
+        }
+        // a door that answered is not wedged either: the reads name no state
+        let mut answering = quiet();
+        answering.ping = Some(true);
+        answering.http_answered = Some(true);
+        assert_eq!(
+            classify(&answering),
+            Classification::NotRead(
+                "the reads name no state: no bootloader, no OpenWrt release, no vendor \
+                 firmware, no refused auth and no silent powered unit was observed"
+            )
+        );
+        // auth refused by a unit that answers is wedged, whatever ICMP says
+        let mut refused = quiet();
+        refused.ping = Some(true);
+        refused.ssh_banner = None;
+        refused.auth_refused = Some(true);
+        assert_eq!(classify(&refused), Classification::Named(BootState::Wedged));
     }
 
     // ---- contradictions are refused, never resolved by preference ----------
