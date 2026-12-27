@@ -310,6 +310,11 @@ class Topology:
         # its own delta, and the run's total is compared against this baseline
         # rather than against a literal (conwrt#1443).
         self.primed = 0
+        # How long the primer may spend losing the neighbour-resolution race
+        # before it declares the path not known-good. An attribute, not a
+        # literal, so `test_a_primer_that_never_reaches_the_world_fails_loudly`
+        # can assert the failure in seconds instead of twenty.
+        self.prime_deadline = 20.0
 
     # -- lifecycle ---------------------------------------------------------
     def build(self) -> None:
@@ -449,7 +454,7 @@ class Topology:
         bounded: an unresolvable path fails here, loudly, instead of being
         retried until something green falls out.
         """
-        deadline = time.time() + 20
+        deadline = time.time() + self.prime_deadline
         start = self.received()
         attempts = 0
         while time.time() < deadline:
@@ -619,6 +624,27 @@ def test_the_harness_does_not_stub_the_kernel(tmp_path):
 
 
 # --- the end-to-end gate -----------------------------------------------------
+
+
+def test_a_primer_that_never_reaches_the_world_fails_loudly(topo):
+    """The primer is a gate, not a warm-up: if the far end stops receiving, the run stops.
+
+    conwrt#1443 made every counted phase start from a path the primer has seen
+    work. That is only honest if a primer that never sees a receipt FAILS —
+    otherwise it would quietly set a baseline of zero and the phases would be
+    back to flaking on setup noise, which is the defect it was added to remove.
+    So the far end is stopped for real: the primer must raise, name the path as
+    not known-good, and leave the baseline alone.
+    """
+    assert topo.primed >= 1, "the fixture's sink did not prime the path"
+    baseline = topo.primed
+    # Take the far end's address away for real: the packets still leave by the
+    # marked leg, nothing answers, and receipt counting cannot move.
+    _ns(topo.w, "ip", "addr", "del", f"{SINK}/32", "dev", "lo")
+    topo.prime_deadline = 1.0
+    with pytest.raises(AssertionError, match="the primer never reached the world"):
+        topo.prime_path()
+    assert topo.primed == baseline, "a primer that never arrived moved the baseline"
 
 
 def test_failover_moves_real_client_traffic_and_keeps_the_world_receiving(topo, tmp_path):

@@ -712,6 +712,36 @@ the rung fired once — `ifdown wwan` moved the policy to `wwan0`, recorded
 `mode=link` — and the next tick asked "is the policy's leg up?" about `wwan0`,
 got `yes`, refused the rung and reconciled the record to `mode=unknown`.
 
+### The counted phases start from a primed path (conwrt#1443)
+
+The netns gate flaked about **1 run in 5**, always on a *forward* phase — the
+one that proves the path is known-good before any fault is injected:
+
+```
+AssertionError: the control's own forward phase did not deliver; it would prove nothing
+assert 3 == (0 + 4)
+```
+
+A probe that repeated `send(4)` twelve times and read the router's per-leg
+counter next to the world's receipt count showed the loss is **after** the
+counter: `ctr_delta A=4 B=0 receipts=3`, rounds 1–11 perfect. `ip neigh` at the
+moment of the miss had the return-path entry in `DELAY` on one side and freshly
+`REACHABLE` on the other, i.e. the first datagram of a cold topology is lost to
+neighbour resolution.
+
+`start_sink()` therefore primes the path: one datagram, required to be seen to
+arrive, and its receipt count becomes the baseline every phase measures its own
+delta from. Nothing was loosened — each counted phase still demands all of its
+datagrams, and the run total is asserted as `received() - primed == 3 * BURST`
+rather than against a literal that was only true on a cold path.
+
+The primer is a gate, not a warm-up: it retries a bounded number of times and
+**fails the run** when nothing arrives, so a path that never worked cannot set a
+baseline of zero and hand the phases a flake instead of a verdict.
+`test_a_primer_that_never_reaches_the_world_fails_loudly` takes the far end's
+address away for real and requires that failure; mutating the primer to swallow
+it was run and observed red.
+
 ## Known limits
 
 - IPv4 only: `wwand0` has no IPv6 and the STA leg is IPv4 in this deployment.
