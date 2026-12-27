@@ -20,11 +20,22 @@
 //! is named by config with a line count (a staged value is device data and
 //! may be a credential), and the plan is the redacted one.
 //!
+//! `layers` is the state verdict of ADR-0018 on both layers, in its four
+//! names — `declared`, `differs`, `refused`, `unknown` — where `verdict`
+//! keeps the v1 five (`error` is v1's word for a run that could not read,
+//! which the ADR calls `unknown`). The config layer is the profile this run
+//! compared. The boot layer asks whether the unit is `fresh` — OpenWrt from
+//! the model's pinned image — and names `initramfs` when the root runs from
+//! RAM; nothing of it is guessed, a fact the run did not read is `unknown`
+//! with the missing read named (`conwrt_core::boot`).
+//!
 //! A test pins the keys ([`KEYS`] and the nested ones): a removed key
 //! fails it by name, and an added one has to be added there on purpose.
 
 use std::collections::BTreeMap;
 
+use conwrt_core::boot::{self, BootEvidence, BootState, DeclaredBoot, LayerVerdict};
+use conwrt_core::fingerprint::OpenwrtRelease;
 use conwrt_core::plan::{Plan, PlanOp};
 use conwrt_local_std::profile::{ProfileInspection, ProfileRunError};
 use conwrt_profiles::{DriftItem, LiveState, Shown, bssid::BssidCheck};
@@ -35,11 +46,13 @@ use serde_json::{Value, json};
 /// changed meaning takes a new one.
 pub(crate) const SCHEMA: &str = "conwrt.profile-check.v1";
 
-/// The top-level keys. A test pins them.
+/// The top-level keys. A test pins them. `layers` was added on purpose
+/// (ADR-0018, roadmap S2): additive, so the schema name stays.
 #[cfg(test)]
-pub(crate) const KEYS: [&str; 9] = [
+pub(crate) const KEYS: [&str; 10] = [
     "schema",
     "verdict",
+    "layers",
     "refusal",
     "drift",
     "host_key",
@@ -131,11 +144,23 @@ pub(crate) struct BssidSummary {
     pub not_checked: Vec<String>,
 }
 
+/// The state verdict on both layers (ADR-0018): the config layer is the
+/// profile this run compared; the boot layer is what the unit boots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Layers {
+    /// The profile against the device.
+    pub config: LayerVerdict,
+    /// `fresh` for the model, or another of the six names.
+    pub boot: LayerVerdict,
+}
+
 /// The report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Report {
     /// `declared`, `differs`, `refused` or `error`.
     pub verdict: &'static str,
+    /// Both layers in the ADR's four names.
+    pub layers: Layers,
     /// Which refusal or failure, and its message; `None` when the device
     /// was compared.
     pub refusal: Option<(&'static str, String)>,
@@ -151,6 +176,16 @@ pub(crate) struct Report {
     pub exit: u8,
 }
 
+/// One layer's verdict as the caller reads it: the verdict, the state that
+/// was read (the config layer names none — its drift list does), the reason.
+fn layer(verdict: &LayerVerdict) -> Value {
+    json!({
+        "verdict": verdict.verdict,
+        "observed": verdict.observed.map(|state| state.as_str()),
+        "reason": verdict.reason,
+    })
+}
+
 impl Report {
     /// The object, with every key present.
     #[must_use]
@@ -158,6 +193,10 @@ impl Report {
         json!({
             "schema": SCHEMA,
             "verdict": self.verdict,
+            "layers": {
+                "config": layer(&self.layers.config),
+                "boot": layer(&self.layers.boot),
+            },
             "refusal": self.refusal.as_ref().map(|(kind, message)| {
                 json!({ "kind": kind, "message": message })
             }),
@@ -226,6 +265,12 @@ pub(crate) fn kind_of(error: &ProfileRunError) -> &'static str {
 /// A run that did not get to compare the device: the refusal or the
 /// failure on its own. `exit` is 2 for a failure to run and 1 for a
 /// refusal — the same code the command exits with.
+///
+/// On the layers: a failure to run is `unknown` on both (nothing was
+/// read); a refusal is `refused` on the config layer, and on the boot
+/// layer only for a board mismatch — the one refusal that read the unit
+/// and could have named its state. Every other refusal leaves the boot
+/// layer `unknown`: the unit was not read enough to name it.
 #[must_use]
 pub(crate) fn not_compared(
     host_key: Option<HostKey>,
@@ -234,8 +279,31 @@ pub(crate) fn not_compared(
     exit: u8,
 ) -> Report {
     let verdict = if exit == 2 { "error" } else { "refused" };
+    let reason = Some(format!("{kind}: {message}"));
+    let config_layer = LayerVerdict {
+        verdict: if exit == 2 {
+            boot::UNKNOWN
+        } else {
+            boot::REFUSED
+        },
+        observed: None,
+        reason: reason.clone(),
+    };
+    let boot_layer_verdict = LayerVerdict {
+        verdict: if kind == "board_mismatch" {
+            boot::REFUSED
+        } else {
+            boot::UNKNOWN
+        },
+        observed: None,
+        reason,
+    };
     Report {
         verdict,
+        layers: Layers {
+            config: config_layer,
+            boot: boot_layer_verdict,
+        },
         refusal: Some((kind, message)),
         drift: None,
         host_key,
@@ -253,18 +321,37 @@ pub(crate) fn for_error(error: &ProfileRunError, host_key: Option<HostKey>, exit
     not_compared(host_key, kind_of(error), error.to_string(), exit)
 }
 
-/// The report for a device that was read and compared.
-///
-/// `exit` is the code the text path exits with: 0 when nothing differs
-/// and nothing is unresolved, 1 otherwise. The verdict follows that rule
-/// exactly — an unresolved secret reference is a refusal (an apply would
-/// send nothing), and it outranks the drift listed beside it.
+/// The report for a device that was read and compared, with no pinned
+/// release on the boot layer. The tests pin this form; the command itself
+/// always has the model and passes its pin ([`for_inspection_with_boot`]).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn for_inspection(
     look: &ProfileInspection,
     host_key: HostKey,
     bssid: Option<BssidSummary>,
     exit: u8,
+) -> Report {
+    for_inspection_with_boot(look, host_key, bssid, exit, None)
+}
+
+/// The report for a device that was read and compared.
+///
+/// `exit` is the code the text path exits with: 0 when nothing differs
+/// and nothing is unresolved, 1 otherwise. The verdict follows that rule
+/// exactly — an unresolved secret reference is a refusal (an apply would
+/// send nothing), and it outranks the drift listed beside it.
+///
+/// `pinned_release` is the model's pinned release as the declared value of
+/// the boot layer (`model.openwrt.release`, when the model has one): a unit
+/// in `fresh` on another release then `differs`.
+#[must_use]
+pub(crate) fn for_inspection_with_boot(
+    look: &ProfileInspection,
+    host_key: HostKey,
+    bssid: Option<BssidSummary>,
+    exit: u8,
+    pinned_release: Option<&str>,
 ) -> Report {
     let compiled = &look.compiled;
     let refusal = (!compiled.unresolved.is_empty()).then(|| {
@@ -282,8 +369,22 @@ pub(crate) fn for_inspection(
         (false, 0) => "declared",
         (false, _) => "differs",
     };
+    // the config layer is this comparison, in the ADR's names
+    let config_layer = LayerVerdict {
+        verdict: match verdict {
+            "declared" => boot::DECLARED,
+            "differs" => boot::DIFFERS,
+            _ => boot::REFUSED,
+        },
+        observed: None,
+        reason: refusal.as_ref().map(|(_, message)| message.clone()),
+    };
     Report {
         verdict,
+        layers: Layers {
+            config: config_layer,
+            boot: boot_layer(look, pinned_release),
+        },
         refusal,
         drift: Some(compiled.drift.iter().map(DriftEntry::from).collect()),
         host_key: Some(host_key),
@@ -292,6 +393,49 @@ pub(crate) fn for_inspection(
         bssid,
         exit,
     }
+}
+
+/// Whether the root runs from RAM, from what the collector read of
+/// `/proc/mounts`: `rootfs`, `tmpfs` and `ramfs` are RAM; any other
+/// filesystem is backed by a device, so the unit is installed. An overlay
+/// mounted says installed whatever the root is called. Nothing read is
+/// `None` — never a guess.
+fn root_on_ram(live: &LiveState) -> Option<bool> {
+    match live.root_fstype.as_deref() {
+        Some("rootfs" | "tmpfs" | "ramfs") => Some(true),
+        Some(fs) if !fs.is_empty() => Some(false),
+        _ if live.overlay_mounted == Some(true) => Some(false),
+        _ => None,
+    }
+}
+
+/// The firmware and boot layer as this run read it. The identity gate has
+/// confirmed OpenWrt over an authenticated session, so the evidence says
+/// so; what the run may not have read is where the root is, and then the
+/// answer is `unknown` naming that read. Declared: `fresh`, on the pinned
+/// release when there is one.
+#[must_use]
+fn boot_layer(look: &ProfileInspection, pinned_release: Option<&str>) -> LayerVerdict {
+    let evidence = BootEvidence {
+        authenticated: Some(true),
+        release: Some(OpenwrtRelease {
+            id: Some("OpenWrt".into()),
+            release: look
+                .live
+                .release
+                .clone()
+                .or_else(|| look.identity.release.clone()),
+            ..OpenwrtRelease::default()
+        }),
+        release_file_read: Some(true),
+        root_on_ram: root_on_ram(&look.live),
+        ..BootEvidence::default()
+    };
+    let declared = DeclaredBoot {
+        state: BootState::Fresh,
+        release: pinned_release.map(str::to_string),
+    };
+    boot::boot_verdict(&declared, &evidence)
 }
 
 /// Every config `uci changes` holds, by name and line count, and whether
@@ -606,6 +750,37 @@ wifi = true
             keys_of(&most["bssid"]),
             sorted(&["status", "findings", "not_checked"])
         );
+        // both layers, in the four names of ADR-0018, with their keys pinned
+        assert_eq!(keys_of(&least["layers"]), sorted(&["config", "boot"]));
+        for name in ["config", "boot"] {
+            assert_eq!(
+                keys_of(&least["layers"][name]),
+                sorted(&["verdict", "observed", "reason"]),
+                "{name} in {least}"
+            );
+            assert_eq!(
+                keys_of(&most["layers"][name]),
+                sorted(&["verdict", "observed", "reason"]),
+                "{name} in {most}"
+            );
+        }
+        // a run that stopped read nothing: unknown on both layers, the reason named
+        assert_eq!(
+            least["layers"]["config"],
+            json!({ "verdict": "unknown", "observed": null, "reason": "usage: --ip is required" })
+        );
+        assert_eq!(
+            least["layers"]["boot"],
+            json!({ "verdict": "unknown", "observed": null, "reason": "usage: --ip is required" })
+        );
+        // the compared device: the config layer differs (the fixture plans
+        // everything), and nothing said where its root is, so the boot
+        // layer is unknown and names the read that is missing
+        assert_eq!(most["layers"]["config"]["verdict"], "differs");
+        assert_eq!(most["layers"]["config"]["observed"], Value::Null);
+        assert_eq!(most["layers"]["boot"]["verdict"], "unknown");
+        let reason = most["layers"]["boot"]["reason"].as_str().expect("a reason");
+        assert!(reason.contains("root filesystem was not read"), "{reason}");
     }
 
     // ---- the two values of an option (#1405) ----------------------------
@@ -818,6 +993,238 @@ wifi = true
             // the message is the one the text path prints
             assert_eq!(object["refusal"]["message"], error.to_string());
         }
+    }
+
+    // ---- the boot layer (ADR-0018): the four answers on fixtures ---------
+
+    #[test]
+    fn the_config_layer_is_each_of_the_four_from_uci_text() {
+        // a profile with no secret and no hook: what it declares is two
+        // things, a package and one option
+        let plain = conwrt_profiles::parse_profile(&format!(
+            "schema_version = \"profile.v1\"\nid = \"plain\"\ndescription = \"d\"\n\
+             model = \"{MODEL_ID}\"\npackages = [\"ip-bridge\"]\n\n\
+             [uci.\"wireless.ap\"]\nsection_type = \"wifi-iface\"\nssid = \"home\"\n"
+        ))
+        .expect("a profile");
+        let device = |ssid: &str| {
+            LiveState::parse(&format!(
+                "@conwrt begin\n@packages\nip-bridge\n@uci\n@config wireless\n\
+                 package wireless\n\nconfig wifi-iface 'ap'\n\x20option ssid '{ssid}'\n\n\
+                 @changes\n@conwrt end\n"
+            ))
+        };
+
+        // declared: the device holds exactly what the profile declares. The
+        // exit code is the command's rule (`desired::in_sync`: nothing
+        // differs and nothing is unresolved) — one rule for both.
+        let in_sync = |look: &ProfileInspection| {
+            look.compiled.drift.is_empty() && look.compiled.unresolved.is_empty()
+        };
+        let look = inspection_of(&plain, device("home"), None);
+        let code = u8::from(!in_sync(&look));
+        let report = for_inspection_with_boot(&look, host(), None, code, None);
+        assert_eq!(
+            code, 0,
+            "the fixture should be in sync; drift: {:?}",
+            report.drift
+        );
+        assert_eq!(
+            report.layers.config,
+            LayerVerdict {
+                verdict: boot::DECLARED,
+                observed: None,
+                reason: None,
+            }
+        );
+        assert_eq!(report.verdict, "declared");
+
+        // differs: one value is another; the drift names it
+        let look = inspection_of(&plain, device("elsewhere"), None);
+        assert_eq!(look.compiled.drift.len(), 1, "{:?}", look.compiled.drift);
+        let report = for_inspection_with_boot(&look, host(), None, u8::from(!in_sync(&look)), None);
+        assert_eq!(report.layers.config.verdict, boot::DIFFERS);
+        assert_eq!(report.layers.config.observed, None);
+        assert_eq!(report.drift.as_ref().map(Vec::len), Some(1));
+
+        // refused: an unresolved secret reference — nothing would be sent.
+        // Compiled with no live state, as the command's own refused case
+        // is: an empty collector output is a refusal of its own.
+        let mut refused_look = ProfileInspection {
+            identity: identity(),
+            live: LiveState::parse(""),
+            compiled: compile(
+                &plain,
+                None,
+                &conwrt_core::DeviceState::OpenWrt,
+                &model(),
+                None,
+            )
+            .expect("compiles"),
+        };
+        refused_look
+            .compiled
+            .unresolved
+            .push("secret://env/MISSING".into());
+        let report = for_inspection_with_boot(&refused_look, host(), None, 1, None);
+        assert_eq!(report.layers.config.verdict, boot::REFUSED);
+        assert!(
+            report
+                .layers
+                .config
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("secret://env/MISSING"))
+        );
+
+        // unknown: the run could not read the device
+        let failure = ProfileRunError::Collector("exit 127".into());
+        let unread = for_error(&failure, None, 2);
+        assert_eq!(unread.layers.config.verdict, boot::UNKNOWN);
+        assert_eq!(
+            unread.layers.config.reason.as_deref(),
+            Some(format!("collector: {failure}").as_str())
+        );
+    }
+
+    /// The layers for a device whose collector output is `output`, read
+    /// over a session the identity gate passed (`identity` says OpenWrt
+    /// unless a test clears it).
+    fn layers_of(output: &str, pinned: Option<&str>) -> Value {
+        let look = inspection_of(&profile(), LiveState::parse(output), None);
+        for_inspection_with_boot(&look, host(), None, 0, pinned).to_json()["layers"].clone()
+    }
+
+    #[test]
+    fn the_boot_layer_is_declared_for_an_installed_unit_and_honours_a_pin() {
+        let installed =
+            "@conwrt begin\n@release 25.12.7\n@rootfs squashfs\n@overlay yes\n@conwrt end\n";
+        // no pin: the question is the state alone
+        assert_eq!(
+            layers_of(installed, None)["boot"],
+            json!({ "verdict": "declared", "observed": "fresh", "reason": null })
+        );
+        // the pinned release, matching
+        assert_eq!(
+            layers_of(installed, Some("25.12.7"))["boot"]["verdict"],
+            "declared"
+        );
+        // another release: differs, and says both
+        assert_eq!(
+            layers_of(installed, Some("24.10.2"))["boot"],
+            json!({
+                "verdict": "differs",
+                "observed": "fresh",
+                "reason": "declared fresh from release 24.10.2; the unit runs 25.12.7",
+            })
+        );
+        // a block-backed root under another name is installed too
+        let ext4 = "@conwrt begin\n@rootfs ext4\n@overlay no\n@conwrt end\n";
+        assert_eq!(layers_of(ext4, None)["boot"]["verdict"], "declared");
+    }
+
+    #[test]
+    fn the_boot_layer_differs_naming_initramfs_when_the_root_is_in_ram() {
+        let ram = "@conwrt begin\n@release 25.12.7\n@rootfs rootfs\n@overlay no\n@conwrt end\n";
+        assert_eq!(
+            layers_of(ram, None)["boot"],
+            json!({
+                "verdict": "differs",
+                "observed": "initramfs",
+                "reason": "declared fresh; the unit reads initramfs",
+            })
+        );
+        // and under either name of a RAM filesystem
+        let tmpfs = "@conwrt begin\n@rootfs tmpfs\n@conwrt end\n";
+        assert_eq!(layers_of(tmpfs, None)["boot"]["observed"], "initramfs");
+    }
+
+    #[test]
+    fn the_boot_layer_is_unknown_rather_than_guessing_what_was_not_read() {
+        // the collector said nothing of the root: the answer names the read
+        let silent = "@conwrt begin\n@release 25.12.7\n@conwrt end\n";
+        let boot = layers_of(silent, None)["boot"].clone();
+        assert_eq!(boot["verdict"], "unknown");
+        assert_eq!(boot["observed"], Value::Null);
+        assert_eq!(
+            boot["reason"],
+            "not read: whether OpenWrt runs from RAM (an initramfs) or from flash: the root \
+             filesystem was not read"
+        );
+        // any other filesystem name is backed by a device: installed
+        let odd = "@conwrt begin\n@rootfs zfs\n@overlay no\n@conwrt end\n";
+        assert_eq!(
+            layers_of(odd, None)["boot"]["verdict"],
+            "declared",
+            "only rootfs, tmpfs and ramfs run from RAM"
+        );
+        // a pin, and no release read: unknown, with the state it did read
+        let no_release = "@conwrt begin\n@rootfs squashfs\n@overlay yes\n@conwrt end\n";
+        let mut look = inspection_of(&profile(), LiveState::parse(no_release), None);
+        look.identity.release = None;
+        let boot = for_inspection_with_boot(&look, host(), None, 0, Some("25.12.7")).to_json()["layers"]["boot"].clone();
+        assert_eq!(boot["verdict"], "unknown");
+        assert_eq!(boot["observed"], "fresh");
+        assert_eq!(
+            boot["reason"],
+            "declared fresh from release 25.12.7; the running release was not read"
+        );
+    }
+
+    #[test]
+    fn the_layers_follow_a_refusal_and_a_failure() {
+        // a board mismatch read the unit: refused on both layers
+        let mismatch = for_error(
+            &ProfileRunError::BoardMismatch {
+                board: "x".into(),
+                expected: "y".into(),
+                model: "m".into(),
+            },
+            None,
+            1,
+        )
+        .to_json();
+        assert_eq!(mismatch["layers"]["config"]["verdict"], "refused");
+        assert_eq!(mismatch["layers"]["boot"]["verdict"], "refused");
+        assert!(
+            mismatch["layers"]["boot"]["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("board_mismatch: ")
+        );
+        // any other refusal: the config layer is refused, the boot layer
+        // was not read enough to name
+        let not_openwrt = not_compared(None, "not_openwrt", "no release file".into(), 1).to_json();
+        assert_eq!(not_openwrt["layers"]["config"]["verdict"], "refused");
+        assert_eq!(not_openwrt["layers"]["boot"]["verdict"], "unknown");
+        // a failure to run: unknown on both
+        let transport = for_error(
+            &ProfileRunError::Transport(conwrt_local_std::ssh::SshError::Connect("x".into())),
+            None,
+            2,
+        )
+        .to_json();
+        for name in ["config", "boot"] {
+            assert_eq!(transport["layers"][name]["verdict"], "unknown", "{name}");
+        }
+        // an unresolved reference is a refusal of the config layer only
+        let mut refused_look = inspection_with(LiveState::parse(""));
+        refused_look
+            .compiled
+            .unresolved
+            .push("secret://env/MISSING".into());
+        let refused = for_inspection(&refused_look, host(), None, 1);
+        assert_eq!(refused.layers.config.verdict, "refused");
+        assert_eq!(refused.layers.boot.verdict, "unknown");
+    }
+
+    #[test]
+    fn without_a_pin_the_boot_layer_is_the_same_call() {
+        let look = inspection_with(LiveState::parse(""));
+        assert_eq!(
+            for_inspection(&look, host(), None, 1),
+            for_inspection_with_boot(&look, host(), None, 1, None)
+        );
     }
 
     // ---- what the values say --------------------------------------------

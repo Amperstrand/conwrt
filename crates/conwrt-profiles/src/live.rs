@@ -151,6 +151,16 @@ pub struct LiveState {
     /// The release the device reports (`DISTRIB_RELEASE`), or `None`
     /// when `/etc/openwrt_release` is absent or unreadable.
     pub release: Option<String>,
+    /// The filesystem the root is mounted on, as `/proc/mounts` names it
+    /// (`squashfs`, `ext4`, `rootfs`, `tmpfs`…), or `None` when it was not
+    /// read. With [`Self::overlay_mounted`] it tells an installed OpenWrt
+    /// from one running from RAM (`conwrt_core::boot`).
+    pub root_fstype: Option<String>,
+    /// Whether `/proc/mounts` names an overlay mount (`/overlay`): an
+    /// installed OpenWrt has one, an initramfs has none. `None` when it
+    /// was not read — also when `/proc/mounts` itself could not be read
+    /// (`@overlay unread`): never a false "no overlay".
+    pub overlay_mounted: Option<bool>,
     /// The wireless interfaces, when the profile touches `wireless`.
     pub interfaces: Vec<LiveInterface>,
     /// How the interface read went.
@@ -183,6 +193,8 @@ impl fmt::Debug for LiveState {
             .field("digests", &self.digests.len())
             .field("staged_changes", &self.staged_changes.len())
             .field("release", &self.release)
+            .field("root_fstype", &self.root_fstype)
+            .field("overlay_mounted", &self.overlay_mounted)
             .field("interfaces", &self.interfaces.len())
             .field("interfaces_read", &self.interfaces_read)
             .field("parse_errors", &self.parse_errors)
@@ -260,6 +272,17 @@ pub fn render_collect_script(profile: &DesiredProfile) -> String {
     script.push_str(
         "r=$( . /etc/openwrt_release 2>/dev/null && echo \"${DISTRIB_RELEASE:-}\" )\n\
          \x20echo \"@release $r\"\n",
+    );
+
+    // what the unit boots from: the root filesystem, and whether an overlay
+    // is mounted. Both are reads of /proc/mounts; together they tell an
+    // installed OpenWrt (squashfs or ext4, an overlay) from one running
+    // from RAM (rootfs, none) — the firmware and boot layer's `fresh`
+    // against `initramfs` (conwrt_core::boot, ADR-0018). A /proc/mounts
+    // that cannot be read is said as `unread`: never a silent "no overlay"
+    script.push_str(
+        "echo \"@rootfs $(awk '$2==\"/\" {print $3; exit}' /proc/mounts 2>/dev/null)\"\n\
+         \x20grep -qs ' /overlay ' /proc/mounts; case $? in 0) echo '@overlay yes';; 1) echo '@overlay no';; *) echo '@overlay unread';; esac\n",
     );
 
     script.push_str(
@@ -385,6 +408,30 @@ impl LiveState {
                     "changes" => Part::Changes,
                     "release" => {
                         state.release = (!argument.is_empty()).then(|| argument.to_string());
+                        Part::None
+                    }
+                    // what the root is mounted on; nothing read is nothing
+                    // claimed (the marker is printed with an empty argument)
+                    "rootfs" => {
+                        state.root_fstype = (!argument.is_empty()).then(|| argument.to_string());
+                        Part::None
+                    }
+                    "overlay" => {
+                        state.overlay_mounted = match argument {
+                            "yes" => Some(true),
+                            "no" => Some(false),
+                            // /proc/mounts could not be read: not read, and
+                            // no error — the state says what it knows
+                            "unread" => None,
+                            // a marker this parser does not know is a
+                            // collector bug, like an unknown `@if-end`
+                            _ => {
+                                state
+                                    .parse_errors
+                                    .push(format!("unknown collector marker {line:?}"));
+                                None
+                            }
+                        };
                         Part::None
                     }
                     "config" if !argument.is_empty() => {
@@ -1120,6 +1167,196 @@ mod tests {
         assert_eq!(stock.release, None);
         let snapshot = LiveState::parse("@conwrt begin\n@release SNAPSHOT\n@conwrt end\n");
         assert_eq!(snapshot.release.as_deref(), Some("SNAPSHOT"));
+    }
+
+    #[test]
+    fn the_boot_markers_say_what_the_unit_boots_from_and_never_more() {
+        // installed: a flash filesystem, and an overlay
+        let installed = LiveState::parse(
+            "@conwrt begin\n@release 25.12.7\n@rootfs squashfs\n@overlay yes\n@conwrt end\n",
+        );
+        assert!(
+            installed.parse_errors.is_empty(),
+            "{:?}",
+            installed.parse_errors
+        );
+        assert_eq!(installed.root_fstype.as_deref(), Some("squashfs"));
+        assert_eq!(installed.overlay_mounted, Some(true));
+        // running from RAM: rootfs, and no overlay
+        let ram = LiveState::parse("@conwrt begin\n@rootfs rootfs\n@overlay no\n@conwrt end\n");
+        assert_eq!(ram.root_fstype.as_deref(), Some("rootfs"));
+        assert_eq!(ram.overlay_mounted, Some(false));
+        // not read is not read: no marker, or an empty one — never a guess
+        let silent = LiveState::parse("@conwrt begin\n@conwrt end\n");
+        assert_eq!(silent.root_fstype, None);
+        assert_eq!(silent.overlay_mounted, None);
+        let unread = LiveState::parse("@conwrt begin\n@rootfs \n@overlay no\n@conwrt end\n");
+        assert!(unread.parse_errors.is_empty(), "{:?}", unread.parse_errors);
+        assert_eq!(unread.root_fstype, None);
+        assert_eq!(unread.overlay_mounted, Some(false));
+        // /proc/mounts could not be read at all: both facts are not read,
+        // and that is no error — the root line came back empty and the
+        // overlay line says so, never a false "no overlay"
+        let unmountable =
+            LiveState::parse("@conwrt begin\n@rootfs \n@overlay unread\n@conwrt end\n");
+        assert!(
+            unmountable.parse_errors.is_empty(),
+            "{:?}",
+            unmountable.parse_errors
+        );
+        assert_eq!(
+            (unmountable.root_fstype.clone(), unmountable.overlay_mounted),
+            (None, None)
+        );
+        // a value this parser does not know is a collector bug, like an
+        // unknown `@if-end`: an error, never a state
+        let garbled = LiveState::parse("@conwrt begin\n@overlay perhaps\n@conwrt end\n");
+        assert_eq!(
+            garbled.parse_errors,
+            vec!["unknown collector marker \"@overlay perhaps\"".to_string()]
+        );
+        assert_eq!(garbled.overlay_mounted, None);
+        // Debug prints the facts, which are no secret
+        let shown = format!("{installed:?}");
+        assert!(shown.contains("root_fstype: Some(\"squashfs\")"), "{shown}");
+        assert!(shown.contains("overlay_mounted: Some(true)"), "{shown}");
+    }
+
+    #[test]
+    fn the_collector_reads_what_the_unit_boots_from_for_every_profile() {
+        use crate::desired::{DesiredProfile, ProfileHeader, SCHEMA_VERSION, StateBlock};
+        let profile = DesiredProfile::resolve(
+            ProfileHeader {
+                schema_version: SCHEMA_VERSION.into(),
+                id: "test".into(),
+                ..ProfileHeader::default()
+            },
+            StateBlock::default(),
+            Vec::new(),
+        )
+        .expect("resolves");
+        let script = render_collect_script(&profile);
+        // two reads of /proc/mounts, before the end marker, for a profile
+        // that touches nothing the boot layer cares about
+        let rootfs = script
+            .find("echo \"@rootfs $(awk '$2==\"/\" {print $3; exit}' /proc/mounts 2>/dev/null)\"\n")
+            .expect("the root filesystem read");
+        // three outcomes, one per grep status: found, not found, unreadable
+        let overlay = script
+            .find("grep -qs ' /overlay ' /proc/mounts; case $? in 0) echo '@overlay yes';; 1) echo '@overlay no';; *) echo '@overlay unread';; esac\n")
+            .expect("the overlay read");
+        let end = script.find("echo '@conwrt end'").expect("the end marker");
+        assert!(rootfs < overlay && overlay < end, "{script}");
+    }
+
+    /// A stand-in for `awk`: prints what the real one prints for a root on
+    /// squashfs, and records what it was asked in `$BOOT_ASKED`.
+    const AWK_STUB: &str = r#"#!/bin/sh
+printf 'awk %s\n' "$@" >> "$BOOT_ASKED"
+printf 'squashfs'
+"#;
+
+    /// A stand-in for `grep`: answers "found" (an overlay is mounted), and
+    /// records what it was asked in `$BOOT_ASKED`.
+    const GREP_STUB: &str = r#"#!/bin/sh
+printf 'grep %s\n' "$@" >> "$BOOT_ASKED"
+exit 0
+"#;
+
+    #[test]
+    fn the_boot_reads_deliver_their_arguments_through_the_shell_quoting() {
+        // The two reads of /proc/mounts are shell-quoted inside a Rust
+        // string, and what can break is the quoting — which only a shell
+        // can show. Under the host's sh, with stand-ins for `awk` and
+        // `grep` (the only commands the lines start) on a PATH that holds
+        // nothing else, the stand-ins record exactly what each was asked
+        // for, and the output parses. Nothing here reads the host's mounts.
+        use crate::desired::{DesiredProfile, ProfileHeader, SCHEMA_VERSION, StateBlock};
+        let profile = DesiredProfile::resolve(
+            ProfileHeader {
+                schema_version: SCHEMA_VERSION.into(),
+                id: "boot".into(),
+                ..ProfileHeader::default()
+            },
+            StateBlock::default(),
+            Vec::new(),
+        )
+        .expect("resolves");
+        let script = render_collect_script(&profile);
+        let lines: Vec<String> = script
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| {
+                line.starts_with("echo \"@rootfs ") || line.starts_with("grep -qs ' /overlay '")
+            })
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+
+        let stub = tempfile::tempdir().expect("temp dir");
+        let bin = stub.path().join("bin");
+        std::fs::create_dir(&bin).expect("bin dir");
+        for (tool, text) in [("awk", AWK_STUB), ("grep", GREP_STUB)] {
+            let path = bin.join(tool);
+            std::fs::write(&path, text).expect("write the stand-in");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .expect("make the stand-in executable");
+            }
+        }
+        let asked = stub.path().join("asked");
+        // the shell by absolute path, found before the PATH is replaced:
+        // the child's PATH holds the stand-ins and nothing else
+        let sh = {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("command -v sh")
+                .output()
+                .expect("the host has a POSIX sh");
+            assert!(output.status.success(), "{:?}", output.stderr);
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        let path = bin.clone();
+        let run = std::process::Command::new(&sh)
+            .arg("-c")
+            .arg(lines.join("\n"))
+            .env("PATH", path)
+            .env("BOOT_ASKED", &asked)
+            .output()
+            .expect("run the two lines");
+        assert!(run.status.success(), "{:?}", run.stderr);
+        let output = format!(
+            "@conwrt begin\n{}@conwrt end\n",
+            String::from_utf8_lossy(&run.stdout)
+        );
+        let live = LiveState::parse(&output);
+        assert!(
+            live.parse_errors.is_empty(),
+            "{:?} in {output:?}",
+            live.parse_errors
+        );
+        assert_eq!(live.root_fstype.as_deref(), Some("squashfs"));
+        assert_eq!(live.overlay_mounted, Some(true));
+
+        // what the stand-ins were asked for: the awk program and its file,
+        // the grep flags, its pattern (spaces intact) and its file — and
+        // nothing else
+        let asked =
+            std::fs::read_to_string(&asked).expect("the stand-ins record what they were asked");
+        let requests: Vec<&str> = asked.lines().collect();
+        assert_eq!(
+            requests,
+            [
+                "awk $2==\"/\" {print $3; exit}",
+                "awk /proc/mounts",
+                "grep -qs",
+                "grep  /overlay ",
+                "grep /proc/mounts",
+            ],
+            "{asked}"
+        );
     }
 
     #[test]

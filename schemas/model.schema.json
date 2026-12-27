@@ -10,7 +10,8 @@
     "description",
     "openwrt",
     "flash_methods",
-    "capabilities"
+    "capabilities",
+    "transitions"
   ],
   "properties": {
     "id": {
@@ -219,6 +220,14 @@
         }
       }
     },
+    "transitions": {
+      "type": "array",
+      "minItems": 1,
+      "description": "The model's transition table (ADR-0018 'Transitions as data, per model'; docs/STATE-VERDICT.md). One row per flash method — the row's `via` names it, so the method's resources_required and envelope are that row's resource and envelope preconditions and are not repeated here — plus the config-layer rows. Each row carries its class, expected time, preconditions and recovery ladder; a row with an unknown time or an unknown or missing rung is class X (refused for unattended use), never a lower class. Preserved-extra in the Rust projection (#118): validated by schemas/model.schema.json and scripts/validate_models.py.",
+      "items": {
+        "$ref": "#/definitions/transition"
+      }
+    },
     "tested_hardware": {
       "type": "object"
     },
@@ -332,6 +341,214 @@
       "type": "object",
       "description": "Serial-based configuration procedure evidence — DELIBERATELY loose on BOTH sides (the Rust projection keeps it as unconstrained extras, so typing it here split the validators; #338 gap 5, the signatures-block precedent). Tighten together when it earns a typed home (#118).",
       "additionalProperties": true
+    }
+  },
+  "definitions": {
+    "boot-state": {
+      "type": "string",
+      "enum": ["stock", "fresh", "initramfs", "bootloader", "wedged", "dark", "any"],
+      "description": "The firmware and boot layer's six names (ADR-0018): stock, fresh (OpenWrt from a pinned image), initramfs, bootloader, wedged, dark — plus `any` for a transition that starts wherever the unit is."
+    },
+    "config-state": {
+      "type": "string",
+      "enum": ["safe-base", "role", "any"],
+      "description": "The config layer's states, as origins: safe-base (ADR-0018 D3), role (safe-base plus one role delta; the caller names the delta), any. The config layer exists only on a unit that runs OpenWrt."
+    },
+    "boot-state-name": {
+      "type": "string",
+      "enum": ["stock", "fresh", "initramfs", "bootloader", "wedged", "dark"],
+      "description": "A firmware and boot layer state as a destination: the six names, without `any`."
+    },
+    "config-state-name": {
+      "type": "string",
+      "enum": ["safe-base", "role"],
+      "description": "A config layer state as a destination."
+    },
+    "non-placeholder": {
+      "type": "string",
+      "pattern": "^(?!(?:TODO|TBD|todo|tbd|FIXME|fixme|XXX|xxx|\\?+)\\s*$)\\S",
+      "description": "A non-empty text that is not a placeholder (TODO, TBD, FIXME, X, question marks): a citation of the record, or a sentence."
+    },
+    "class": {
+      "type": "string",
+      "enum": ["R", "C", "B", "X"],
+      "description": "R — read-only: writes nothing to the unit (a probe, the verdict, a backup, a RAM-only boot); it says so with `writes: \"nothing\"`, and its ladder is empty because there is nothing to recover. C — config: writes the config layer only; envelope a deadman plus counted escape hatches (ADR-0018 D7). B — boot media: writes what the next boot depends on; envelope C's plus a recovery ladder with no empty rung, backups, tested observation channels and auto-reboot watchers killed (D7). B is earned, not declared: the row's method must be marked tested in the model's tested_hardware, and at least one rung of its ladder must be proven — a rung is proven only through a flash method of the model that the record marks tested. X — refused for unattended use, and only with a reason the table names: an unknown time, an unknown or missing rung, an untested method, no proven rung, too few escape hatches (config), or a method marked known-broken. It stays an owner-timed runbook. ADR-0018 fixes C and B; the bar for B and the meaning of R and X are fixed by docs/STATE-VERDICT.md (reversible by the owner)."
+    },
+    "expected-time": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["seconds", "kind", "source"],
+          "properties": {
+            "seconds": { "type": "integer", "minimum": 0 },
+            "kind": {
+              "type": "string",
+              "enum": ["measured", "declared", "upper-bound"],
+              "description": "measured — timed on a unit, and banked species-level in the model's tested_hardware, which source must then cite; declared — the model file states it; upper-bound — a budget the transition must fit, not an expectation."
+            },
+            "source": { "$ref": "#/definitions/non-placeholder" }
+          },
+          "allOf": [
+            {
+              "if": { "required": ["kind"], "properties": { "kind": { "const": "measured" } } },
+              "then": { "properties": { "source": { "type": "string", "pattern": "tested_hardware" } } }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["unknown", "resolves_by"],
+          "properties": {
+            "unknown": { "const": true },
+            "resolves_by": { "$ref": "#/definitions/non-placeholder" }
+          }
+        }
+      ],
+      "description": "The transition's time budget, or the explicit unknown that forces class X."
+    },
+    "rung": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["door", "proven", "source"],
+          "properties": {
+            "door": {
+              "type": "string",
+              "enum": ["serial-console", "tftp", "recovery-http", "multicast", "netboot", "host-media", "vendor-reimage", "second-slot", "stock-ssh", "stock-ftp", "stock-web-admin", "deadman", "link-local", "failsafe"]
+            },
+            "via": { "type": "string", "minLength": 1, "description": "The flash method of this model that is this door, when one is." },
+            "proven": {
+              "type": "string",
+              "enum": ["proven", "rumor"],
+              "description": "PROVEN — exercised end to end, under the identity that will use it; RUMOR — exists in the record, not exercised (docs/DEVICE-ONBOARDING-PLAYBOOK.md P2)."
+            },
+            "proven_by": {
+              "$ref": "#/definitions/non-placeholder"
+            },
+            "source": { "$ref": "#/definitions/non-placeholder" },
+            "note": { "type": "string", "description": "What the door does for this transition, in a line." }
+          },
+          "allOf": [
+            {
+              "if": { "required": ["proven"], "properties": { "proven": { "const": "proven" } }, "not": { "required": ["via"] } },
+              "then": { "required": ["proven_by"] }
+            },
+            {
+              "description": "A door the record cannot show is a rumor in the table: what the record says of it lives in its note (docs/STATE-VERDICT.md).",
+              "if": { "required": ["door"], "properties": { "door": { "enum": ["vendor-reimage", "second-slot", "deadman", "link-local", "failsafe"] } } },
+              "then": { "properties": { "proven": { "const": "rumor" } } }
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["door", "resolves_by"],
+          "properties": {
+            "door": { "const": "unknown" },
+            "resolves_by": { "type": "string", "minLength": 1, "pattern": "\\S", "description": "The bench read that would resolve it. An unknown rung forces the row's class to X." }
+          }
+        }
+      ],
+      "description": "One rung of a recovery ladder, or the explicit unknown."
+    },
+    "transition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "layer", "from", "to", "via", "class", "expected_time", "preconditions", "recovery_ladder"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "pattern": "^[a-z0-9][a-z0-9.-]*$", "description": "Unique in the model; by convention <from>-to-<to>.<via>." },
+        "layer": { "type": "string", "enum": ["boot", "config"] },
+        "from": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string" },
+          "description": "The states the transition starts from (one or more; `any` stands alone)."
+        },
+        "to": {
+          "type": "string",
+          "description": "The state it ends in — a state of the row's layer, never `any`: a transition whose destination cannot be named is not declared."
+        },
+        "via": { "type": "string", "minLength": 1, "description": "A flash method of this model (a boot-layer row: exactly one row per method), or `converge` / `apply-role` (a config-layer row)." },
+        "class": { "$ref": "#/definitions/class" },
+        "expected_time": { "$ref": "#/definitions/expected-time" },
+        "preconditions": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "description": "What must hold before the transition starts, beyond the method's resources_required and envelope (which a boot-layer row joins by `via`).",
+          "properties": {
+            "backups": { "type": "boolean", "description": "A verified bank of what the write touches exists before the write (playbook P1). Stated on every boot-layer row; it is what `backup_required` stood for." },
+            "notes": { "type": "array", "items": { "type": "string", "minLength": 1, "pattern": "\\S" } }
+          }
+        },
+        "recovery_ladder": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/rung" },
+          "description": "Ordered, the surest rung first. Every rung names a door that exists for THIS model; an empty ladder is right only for class R."
+        },
+        "note": { "type": "string" },
+        "writes": {
+          "const": "nothing",
+          "description": "Class R's proof, in the row: the transition writes nothing to the unit. Required on an R row; on any other row it is a contradiction (scripts/transitions_table.py also refuses it for a method whose resources include a write)."
+        }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["layer"], "properties": { "layer": { "const": "boot" } } },
+          "then": {
+            "properties": {
+              "from": { "items": { "$ref": "#/definitions/boot-state" } },
+              "to": { "$ref": "#/definitions/boot-state-name" }
+            }
+          },
+          "else": {
+            "if": { "required": ["layer"] },
+            "then": {
+              "properties": {
+                "from": { "items": { "$ref": "#/definitions/config-state" } },
+                "to": { "$ref": "#/definitions/config-state-name" }
+              }
+            }
+          }
+        },
+        {
+          "if": { "required": ["from"], "properties": { "from": { "contains": { "const": "any" } } } },
+          "then": { "properties": { "from": { "maxItems": 1 } } }
+        },
+        {
+          "if": { "required": ["layer"], "properties": { "layer": { "const": "boot" } } },
+          "then": { "properties": { "preconditions": { "required": ["backups"] } } }
+        },
+        {
+          "if": { "required": ["layer"], "properties": { "layer": { "const": "config" } } },
+          "then": { "properties": { "preconditions": { "required": ["notes"] } } }
+        },
+        {
+          "if": { "required": ["expected_time"], "properties": { "expected_time": { "required": ["unknown"] } } },
+          "then": { "required": ["class"], "properties": { "class": { "const": "X" } } }
+        },
+        {
+          "if": { "required": ["recovery_ladder"], "properties": { "recovery_ladder": { "contains": { "required": ["door"], "properties": { "door": { "const": "unknown" } } } } } },
+          "then": { "required": ["class"], "properties": { "class": { "const": "X" } } }
+        },
+        {
+          "if": { "required": ["class"], "properties": { "class": { "enum": ["B", "C"] } } },
+          "then": { "properties": { "recovery_ladder": { "minItems": 1 } } }
+        },
+        {
+          "if": { "required": ["class"], "properties": { "class": { "const": "R" } } },
+          "then": { "required": ["writes"], "properties": { "recovery_ladder": { "maxItems": 0 } } }
+        },
+        {
+          "if": { "required": ["writes"] },
+          "then": { "required": ["class"], "properties": { "class": { "const": "R" } } }
+        }
+      ]
     }
   }
 }

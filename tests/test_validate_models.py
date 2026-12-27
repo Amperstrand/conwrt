@@ -36,9 +36,60 @@ REAL_SCHEMA_PATH = (
 # ---------------------------------------------------------------------------
 
 
+def _config_rows() -> list[dict]:
+    """The two config-layer rows every model carries (ADR-0018)."""
+    when = {"seconds": 300, "kind": "upper-bound", "source": "docs/PROVISION-V1.md"}
+    ladder = [{"door": "deadman", "proven": "rumor", "source": "docs/PROVISION-V1.md"}]
+    return [
+        {
+            "id": "any-to-safe-base.converge",
+            "layer": "config",
+            "from": ["any"],
+            "to": "safe-base",
+            "via": "converge",
+            "class": "C",
+            "expected_time": dict(when),
+            "preconditions": {"notes": ["a deadman"]},
+            "recovery_ladder": [dict(rung) for rung in ladder],
+        },
+        {
+            "id": "safe-base-to-role.apply-role",
+            "layer": "config",
+            "from": ["safe-base"],
+            "to": "role",
+            "via": "apply-role",
+            "class": "C",
+            "expected_time": dict(when),
+            "preconditions": {"notes": ["a deadman"]},
+            "recovery_ladder": [dict(rung) for rung in ladder],
+        },
+    ]
+
+
+def _add_flash_method(data: dict, name: str, description: str) -> None:
+    """A flash method AND its transition row, as a model must carry them:
+    the fixture knows no time and no door, so the row is class X and says so."""
+    data["flash_methods"][name] = {"description": description}
+    data["transitions"].append(
+        {
+            "id": f"fresh-to-fresh.{name}",
+            "layer": "boot",
+            "from": ["fresh"],
+            "to": "fresh",
+            "via": name,
+            "class": "X",
+            "expected_time": {"unknown": True, "resolves_by": "time it on a unit"},
+            "preconditions": {"backups": False},
+            "recovery_ladder": [
+                {"door": "unknown", "resolves_by": "a from-flash recovery drill"}
+            ],
+        }
+    )
+
+
 def _valid_model(model_id: str) -> dict:
     """Return a deepcopy-safe model dict that passes the schema and main()."""
-    return {
+    model = {
         "id": model_id,
         "vendor": "TestCorp",
         "description": "Test device for unit tests",
@@ -48,11 +99,14 @@ def _valid_model(model_id: str) -> dict:
             "profile": "testcorp_test-device",
             "version": "24.10.2",
         },
-        "flash_methods": {
-            "sysupgrade": {"description": "SSH sysupgrade"},
-        },
-        "capabilities": ["ethernet"],
+        "flash_methods": {},
+        # a serial console: with the link-local door, the two escape hatches a
+        # config row needs in the record (the fixture's config rows are C)
+        "capabilities": ["ethernet", "serial"],
+        "transitions": _config_rows(),
     }
+    _add_flash_method(model, "sysupgrade", "SSH sysupgrade")
+    return model
 
 
 class _Sandbox:
@@ -435,10 +489,8 @@ class TestedHardwareNoteTests(TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sb = _Sandbox(Path(tmp))
             data = _valid_model("partial")
-            data["flash_methods"]["recovery-http"] = {
-                "description": "U-Boot HTTP recovery",
-            }
-            data["flash_methods"]["tftp"] = {"description": "TFTP boot"}
+            _add_flash_method(data, "recovery-http", "U-Boot HTTP recovery")
+            _add_flash_method(data, "tftp", "TFTP boot")
             data["tested_hardware"] = {
                 "sysupgrade": {"tested": True},
             }
@@ -458,9 +510,9 @@ class TestedHardwareNoteTests(TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             sb = _Sandbox(Path(tmp))
             data = _valid_model("sorted")
-            data["flash_methods"]["zebra"] = {"description": "z"}
-            data["flash_methods"]["alpha"] = {"description": "a"}
-            data["flash_methods"]["mango"] = {"description": "m"}
+            _add_flash_method(data, "zebra", "z")
+            _add_flash_method(data, "alpha", "a")
+            _add_flash_method(data, "mango", "m")
             sb.write_model("sorted.json", data)
             _, out, _err = sb.run()
             note_line = next(
@@ -491,6 +543,92 @@ class TestedHardwareNoteTests(TestCase):
             _, out, err = sb.run()
             self.assertIn("note:", out)
             self.assertNotIn("note:", err)
+
+
+# ---------------------------------------------------------------------------
+# The transition table (ADR-0018; roadmap S2)
+# ---------------------------------------------------------------------------
+
+
+class TransitionTableTests(TestCase):
+    def test_model_without_a_table_fails_by_the_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = _Sandbox(Path(tmp))
+            data = _valid_model("notable")
+            del data["transitions"]
+            sb.write_model("notable.json", data)
+            rc, _out, err = sb.run()
+            self.assertEqual(rc, 1)
+            self.assertIn("'transitions' is a required property", err)
+
+    def test_flash_method_without_its_row_fails_and_names_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = _Sandbox(Path(tmp))
+            data = _valid_model("rowless")
+            data["flash_methods"]["recovery-http"] = {"description": "bare"}
+            sb.write_model("rowless.json", data)
+            rc, _out, err = sb.run()
+            self.assertEqual(rc, 1)
+            self.assertIn("flash method recovery-http has no row", err)
+            self.assertIn("via 'recovery-http'", err)
+
+    def test_an_x_row_with_no_reason_fails(self):
+        # X only with a reason the table names (the review's F2): a row with a
+        # time and a ladder, marked X, is refused
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = _Sandbox(Path(tmp))
+            data = _valid_model("reasonless")
+            # a config row: a deadman's budget, a ladder, two escape hatches
+            # in the record (the link-local door and the serial console) —
+            # nothing the table can name refuses it
+            row = data["transitions"][0]
+            assert row["via"] == "converge"
+            row["class"] = "X"
+            sb.write_model("reasonless.json", data)
+            rc, _out, err = sb.run()
+            self.assertEqual(rc, 1)
+            self.assertIn("class X with no reason the table names", err)
+
+    def test_the_hint_says_what_a_oneof_wanted(self):
+        # "not valid under any of the given schemas" says nothing of what was
+        # wanted: the validator adds the hint
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = _Sandbox(Path(tmp))
+            data = _valid_model("opaque")
+            data["transitions"][2]["expected_time"] = {"seconds": 90, "kind": "declared"}
+            sb.write_model("opaque.json", data)
+            rc, _out, err = sb.run()
+            self.assertEqual(rc, 1)
+            self.assertIn("is not valid under any of the given schemas", err)
+            self.assertIn("an expected_time is {seconds, kind, source}", err)
+
+    def test_a_row_with_a_reason_to_refuse_it_must_be_class_x(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = _Sandbox(Path(tmp))
+            data = _valid_model("notx")
+            data["transitions"][2]["class"] = "B"  # the sysupgrade row: unknown time and rung
+            sb.write_model("notx.json", data)
+            rc, _out, err = sb.run()
+            self.assertEqual(rc, 1)
+            self.assertIn("class B with", err)
+            self.assertIn("reason(s) to refuse it", err)
+            self.assertIn("expected time unknown", err)
+
+    def test_the_summary_counts_the_tables_and_is_silent_on_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sb = _Sandbox(Path(tmp))
+            sb.write_model("counted.json", _valid_model("counted"))
+            rc, out, _err = sb.run()
+            self.assertEqual(rc, 0)
+            # one model: three rows — the two config rows and one X
+            self.assertIn(
+                "transition tables: 1 models, 3 rows (R 0, C 2, B 0, X 1); 1 unknown times, "
+                "1 unknown rungs; X because: 1 unknown time, 1 unknown rung, 0 empty ladder, "
+                "1 untested method, 0 no proven rung, 0 too few escape hatches, 0 known-broken",
+                out,
+            )
+            # the summary is on stdout, after the OK line, and never on stderr
+            self.assertLess(out.index("OK: counted.json"), out.index("transition tables:"))
 
 
 # ---------------------------------------------------------------------------

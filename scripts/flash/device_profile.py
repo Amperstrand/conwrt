@@ -2,6 +2,7 @@
 from __future__ import annotations
 from types import SimpleNamespace
 from model_loader import load_model
+from transitions_table import backup_required
 
 
 def find_recovery_flash_method(model: dict, method_hint: str = "") -> tuple[str, dict]:
@@ -54,6 +55,13 @@ def build_profile_from_model(model_id: str, serial_method: str = "",
     else:
         method_hint = ""
     method_name, fm = find_recovery_flash_method(model, method_hint)
+    # whether a bank must exist before this write is the transition's
+    # precondition (models/*.json `transitions`, the row whose `via` is this
+    # method): for a method row that is the method's envelope carrying
+    # `partition-backup`. It replaces the `backup_required` flag that stood
+    # on one flash method (ADR-0018, step S2); the default when the model has
+    # no such method is the old one: required.
+    needs_backup = backup_required(model, method_name)
 
     is_serial_tftp = method_name.startswith("serial-tftp")
     is_zycast = method_name == "zycast"
@@ -161,7 +169,7 @@ def build_profile_from_model(model_id: str, serial_method: str = "",
         boot_openwrt=fm.get("boot_openwrt", ""),
         required_uboot_vars=fm.get("required_uboot_vars", {}),
         final_uboot_vars=fm.get("final_uboot_vars", {}),
-        backup_required=fm.get("backup_required", True),
+        backup_required=needs_backup,
         oem_http_upload_endpoint=fm.get("upload_endpoint", "/cgi-bin/httpupload.cgi"),
         oem_ftp_target=fm.get("ftp_target", "ras-0"),
         oem_ftp_active_mode=fm.get("ftp_active_mode", True),

@@ -324,5 +324,115 @@
       ]
     },
     "notes": "Both NAND and NOR images declare each other in SUPPORTED_DEVICES, enabling cross-flashing without --force. You can flash NAND firmware while booted from NOR, and vice versa. U-Boot env vars (bootcount, boot_dev, bootargs, boot_local) are preserved across sysupgrade (RAMFS_COPY_BIN includes fw_printenv/fw_setenv)."
-  }
+  },
+  "transitions": [
+    {
+      "id": "any-to-fresh.recovery-http",
+      "layer": "boot",
+      "from": ["any"],
+      "to": "fresh",
+      "via": "recovery-http",
+      "class": "X",
+      "expected_time": {
+        "seconds": 60,
+        "kind": "declared",
+        "source": "models/glinet-gl-ar300m-nand.json: flash_methods.recovery-http.flash_time_seconds"
+      },
+      "preconditions": {
+        "backups": false
+      },
+      "recovery_ladder": [
+        {
+          "door": "unknown",
+          "resolves_by": "a from-flash recovery drill on this model: which door answers after a failed recovery-http; none is recorded in conwrt's record"
+        }
+      ]
+    },
+    {
+      "id": "fresh-to-fresh.sysupgrade",
+      "layer": "boot",
+      "from": ["fresh"],
+      "to": "fresh",
+      "via": "sysupgrade",
+      "class": "X",
+      "expected_time": {
+        "unknown": true,
+        "resolves_by": "time one sysupgrade on this model from the last byte uploaded to the first SSH answer, and bank it species-level in tested_hardware (docs/STATE-VERDICT.md, what remains); no number is recorded for this model"
+      },
+      "preconditions": {
+        "backups": false
+      },
+      "recovery_ladder": [
+        {
+          "door": "recovery-http",
+          "via": "recovery-http",
+          "proven": "proven",
+          "source": "flash_methods.recovery-http and tested_hardware",
+          "note": "the bootloader's recovery HTTP server: hold reset while powering on; the method's reset_instructions say how long"
+        }
+      ]
+    },
+    {
+      "id": "any-to-safe-base.converge",
+      "layer": "config",
+      "from": ["any"],
+      "to": "safe-base",
+      "via": "converge",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1): the IPv6 link-local door, the bootloader's recovery HTTP server are what this species' record holds", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)", "from fresh this is adoption: a known root password, our key pushed, a detached aliveness recorder and the lifeline this species does have, ready: the bootloader's recovery HTTP server exist BEFORE the first write (docs/DEVICE-TRANSITIONS.md section 3, the adopt row; AGENTS.md, Reset Failsafe Discipline rule 1)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s",
+          "note": "restores the committed uci state before the apply (docs/PROVISION-V1.md); proved by the QEMU end-to-end test on the VM only; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is (dbclient from the on-link host); recorded for no species as exercised"
+        }
+      ],
+      "note": "the safe base is a set of checked invariants, not a procedure (ADR-0018 D3); whatever a test did, the run ends here (D2)",
+      "class": "C"
+    },
+    {
+      "id": "safe-base-to-role.apply-role",
+      "layer": "config",
+      "from": ["safe-base"],
+      "to": "role",
+      "via": "apply-role",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1): the IPv6 link-local door, the bootloader's recovery HTTP server are what this species' record holds", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s",
+          "note": "restores the committed uci state before the apply (docs/PROVISION-V1.md); proved by the QEMU end-to-end test on the VM only; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is (dbclient from the on-link host); recorded for no species as exercised"
+        }
+      ],
+      "note": "role is safe-base plus one role delta; the caller names the delta, and no delta removes the public key or the root password (ADR-0018)",
+      "class": "C"
+    }
+  ]
 }

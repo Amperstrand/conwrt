@@ -1,0 +1,648 @@
+"""The per-model transition table (ADR-0018 "Transitions as data, per
+model"; docs/roadmap/state-fabric-roadmap.md, step S2).
+
+Two halves. The corpus: every model's table validates, it is complete by
+construction (one row per flash method plus the two config verbs), the four
+keys that stood in for parts of a row are gone and their facts are in the
+table. The rules: each refusal `make validate-models` gives, on synthetic
+models kept here and not under tests/fixtures/schema-negative/ — that
+directory is the Rust parity contract, and the Rust projection preserves
+`transitions` untyped by decision (#118), so it is not asked to reject them.
+
+The review of PR #1463 fixed the bar (docs/STATE-VERDICT.md): class B is
+earned — a tested method, a proven rung, a time, a ladder with nothing
+unknown; a door the record cannot show is a rumor; X only with a reason the
+table names, and a reason never without X; a precondition names only doors
+the model has.
+
+This file starts no process and imports nothing from the flash package.
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from jsonschema import Draft7Validator
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import transitions_table as tt  # noqa: E402
+
+MODELS = sorted((ROOT / "models").glob("*.json"))
+SCHEMA = json.loads((ROOT / "schemas" / "model.schema.json").read_text())
+VALIDATOR = Draft7Validator(SCHEMA)
+
+
+def _load(path: Path) -> dict:
+    return json.loads(path.read_text())
+
+
+def _model(path: str) -> dict:
+    return _load(ROOT / "models" / f"{path}.json")
+
+
+def _schema_errors(model: dict) -> list[str]:
+    """Every message, including the ones a oneOf/if-then hides in a context."""
+    out: list[str] = []
+
+    def walk(error: object) -> None:
+        out.append(error.message)  # type: ignore[attr-defined]
+        for sub in getattr(error, "context", None) or []:
+            walk(sub)
+
+    for error in VALIDATOR.iter_errors(model):
+        walk(error)
+    return out
+
+
+# ---- the corpus -----------------------------------------------------------
+
+
+def test_every_model_has_a_table_and_it_validates() -> None:
+    for path in MODELS:
+        model = _load(path)
+        assert model["transitions"], f"{path.name}: no table"
+        assert not _schema_errors(model), f"{path.name}: {_schema_errors(model)}"
+        assert not tt.table_problems(model), f"{path.name}: {tt.table_problems(model)}"
+
+
+def test_one_row_per_flash_method_and_one_per_config_verb() -> None:
+    for path in MODELS:
+        model = _load(path)
+        via = [row["via"] for row in tt.transitions(model)]
+        for method in tt.flash_methods(model):
+            assert via.count(method) == 1, f"{path.name}: {method} has {via.count(method)} rows"
+        for verb in tt.CONFIG_VERBS:
+            assert via.count(verb) == 1, f"{path.name}: {verb}"
+
+
+def test_the_tables_are_complete_by_count() -> None:
+    methods = sum(len(tt.flash_methods(_load(p))) for p in MODELS)
+    rows = sum(len(tt.transitions(_load(p))) for p in MODELS)
+    assert (len(MODELS), methods) == (29, 67)
+    assert rows == methods + 2 * len(MODELS), "one row per method, plus converge and apply-role per model"
+
+
+def test_no_standing_in_key_remains_on_a_flash_method() -> None:
+    # `risk`, `doors_kept`, `rollback` and `backup_required` each stood in
+    # for a class or a ladder rung on one flash method; each fact now lives
+    # in the model's transition table, in one place
+    for path in MODELS:
+        model = _load(path)
+        for name, own in tt.flash_methods(model).items():
+            for key in ("risk", "doors_kept", "rollback", "backup_required"):
+                assert key not in own, f"{path.name}: flash_methods.{name}.{key}"
+        assert "rollback" not in (model.get("backup") or {}), f"{path.name}: backup.rollback"
+
+
+def test_the_migrated_facts_live_in_the_table() -> None:
+    def row(model: dict, via: str) -> dict:
+        return tt.rows_for(model, via)[0]
+
+    def rung(a_row: dict, door: str) -> dict:
+        return next(r for r in a_row["recovery_ladder"] if r["door"] == door)
+
+    # lte3316 stock-linux-mtd: `doors_kept` is a rung, `risk` is the row's worst case
+    lte = _model("zyxel-lte3316-m604")
+    mtd = row(lte, "stock-linux-mtd")
+    assert "stock telnet survives if slot 2 is rejected" in rung(mtd, "second-slot")["note"]
+    assert rung(mtd, "second-slot")["via"] == "stock-linux-mtd"
+    assert any("boot loop until serial" in n for n in mtd["preconditions"]["notes"])
+    # the rung that says serial describes the method the species has: the
+    # Z-Loader `atnr` flash, no initramfs stage
+    serial = rung(mtd, "serial-console")
+    assert serial["via"] == "uboot-tftp" and "atnr" in serial["note"]
+    assert "initramfs" not in serial["note"].replace("no initramfs stage", "")
+
+    # mf286d zte-suf-root-uimage: `rollback` is a rung through the same
+    # method — a rumor: known_good is not a test
+    mf = _model("zte-mf286d")
+    back = rung(row(mf, "zte-suf-root-uimage"), "vendor-reimage")
+    assert back["via"] == "zte-suf-root-uimage" and back["proven"] == "rumor"
+    assert "stock root_uImage" in back["note"]
+
+    # lte5388 zycast: backup.rollback is a rung, honestly a rumor (a header was verified)
+    lte5 = _model("zyxel-lte5388-m804")
+    resend = rung(row(lte5, "zycast"), "vendor-reimage")
+    assert "V1.00(ABSQ.6)C0" in resend["note"] and resend["proven"] == "rumor"
+
+    # ap3915i extreme-rdwr-tftp-initramfs: backup_required is the precondition
+    ap = _model("extreme-networks-ws-ap3915i")
+    assert row(ap, "extreme-rdwr-tftp-initramfs")["preconditions"]["backups"] is True
+
+
+def test_backup_required_is_derived_from_the_preconditions() -> None:
+    ap = _model("extreme-networks-ws-ap3915i")
+    assert tt.backup_required(ap, "extreme-rdwr-tftp-initramfs") is True  # envelope partition-backup
+    assert tt.backup_required(ap, "sysupgrade") is False
+    assert tt.backup_required(ap, "no-such-method") is True  # the one reader's old default
+    # and the reader that consumed the flag now consumes the table. Read from
+    # its source rather than by importing it: `flash.device_profile` imports
+    # the flash package, which imports `platform_utils`, and this test starts
+    # no process and imports none of that. The reader's own behaviour is
+    # exercised by tests/test_extreme_ap391x.py, on CI's runner.
+    reader = (ROOT / "scripts" / "flash" / "device_profile.py").read_text()
+    assert "from transitions_table import backup_required" in reader
+    assert "needs_backup = backup_required(model, method_name)" in reader
+    assert "backup_required=needs_backup," in reader
+    assert 'fm.get("backup_required"' not in reader
+
+
+def test_class_x_exactly_when_the_table_names_a_reason() -> None:
+    for path in MODELS:
+        model = _load(path)
+        for a_row in tt.transitions(model):
+            reasons = tt.refusal_reasons(model, a_row)
+            assert (a_row["class"] == "X") == bool(reasons), f"{path.name}: {a_row['id']}: {reasons}"
+            for reason in reasons:
+                assert "resolves by" in reason or "known-broken" in reason, reason
+
+
+def test_an_unknown_is_explicit_and_names_its_resolving_read() -> None:
+    for path in MODELS:
+        model = _load(path)
+        for a_row in tt.transitions(model):
+            when = a_row["expected_time"]
+            if when.get("unknown"):
+                assert when["resolves_by"].strip(), f"{path.name}: {a_row['id']}"
+                assert a_row["class"] == "X"
+            for rung in a_row["recovery_ladder"]:
+                if rung["door"] == "unknown":
+                    assert rung["resolves_by"].strip(), f"{path.name}: {a_row['id']}"
+                    assert a_row["class"] == "X"
+
+
+def test_the_census_counts_what_the_tables_hold() -> None:
+    counts = tt.census([_load(p) for p in MODELS])
+    assert counts["models"] == 29 and counts["rows"] == 125
+    # before the review: R 1, C 58, B 22, X 44. B is now earned (a tested
+    # method and a proven rung), a config row needs two escape hatches in
+    # the record, and every X has a reason
+    assert counts["by_class"] == {"R": 1, "C": 46, "B": 7, "X": 71}
+    assert counts["refused_for_unattended_use"] == 71
+    assert counts["unknown_times"] == 35, "67 method entries, 32 with a flash_time_seconds"
+    assert counts["unknown_rungs"] == 14
+    why = counts["why_x"]
+    assert (why["unknown time"], why["unknown rung"]) == (35, 14)
+    assert (why["untested method"], why["no proven rung"]) == (45, 33)
+    assert (why["too few escape hatches"], why["known-broken"]) == (12, 1)
+    assert counts["per_model"]["dlink-covr-x1860-a1"]["X"] == 2
+    assert counts["per_model"]["zyxel-gs1900-8hp-a1"]["unknown_rungs"] == 0
+    # six species hold one escape hatch only: both their config rows are X
+    one_hatch = sorted(m for m, c in counts["per_model"].items() if c["C"] == 0)
+    assert one_hatch == [
+        "glinet-gl-ar150", "linksys-mx4200-v1", "linksys-whw03-v1",
+        "linksys-whw03-v2", "virtual-x86-64", "zyxel-ex5700-telenor",
+    ]
+
+
+def test_class_b_is_earned_not_declared() -> None:
+    # every B row: a method the record marks tested, at least one proven
+    # rung, a time, and nothing unknown — the same evidence on every model
+    b_rows = [(m["id"], r) for p in MODELS for m in [_load(p)] for r in tt.transitions(m) if r["class"] == "B"]
+    assert len(b_rows) == 7
+    for mid, a_row in b_rows:
+        assert tt.method_tested(_load(ROOT / "models" / f"{mid}.json"), a_row["via"]), (mid, a_row["id"])
+        assert any(r.get("proven") == "proven" for r in a_row["recovery_ladder"]), (mid, a_row["id"])
+        assert "seconds" in a_row["expected_time"], (mid, a_row["id"])
+    # the same evidence never yields two classes: every tested method with a
+    # time and a proven rung is B wherever it occurs
+    for path in MODELS:
+        model = _load(path)
+        for a_row in tt.transitions(model):
+            if a_row["layer"] != "boot" or tt.writes_nothing(a_row):
+                continue
+            earned = (
+                "seconds" in a_row["expected_time"]
+                and tt.method_tested(model, a_row["via"])
+                and any(r.get("proven") == "proven" for r in a_row["recovery_ladder"])
+                and all(r["door"] != "unknown" for r in a_row["recovery_ladder"])
+                and "known-broken" not in (tt.flash_methods(model)[a_row["via"]].get("envelope") or [])
+            )
+            assert (a_row["class"] == "B") == earned, f"{path.name}: {a_row['id']}"
+
+
+def test_no_row_claims_fresh_for_a_method_whose_record_says_ram_only() -> None:
+    # a stage-1 payload that runs from RAM ends in initramfs, and the
+    # species' route to a durable fresh starts there
+    for path in MODELS:
+        model = _load(path)
+        for name, own in tt.flash_methods(model).items():
+            post = str(own.get("post_flash") or "").upper()
+            if "RAM-ONLY" in post:
+                assert tt.rows_for(model, name)[0]["to"] == "initramfs", f"{path.name}: {name}"
+    nr = _model("zyxel-nr7101")
+    zycast = tt.rows_for(nr, "zycast")[0]
+    assert (zycast["to"], zycast["from"]) == ("initramfs", ["stock", "fresh", "wedged"])
+    assert "initramfs" in tt.rows_for(nr, "sysupgrade")[0]["from"]
+    assert tt.rows_for(_model("zyxel-lte5388-m804"), "zycast")[0]["to"] == "initramfs"
+    assert tt.rows_for(_model("extreme-networks-ws-ap3915i"), "tftp")[0]["to"] == "initramfs"
+    assert tt.rows_for(_model("asus-lyra-map-ac2200"), "wifi-sta-flash")[0]["to"] == "initramfs"
+
+
+def test_a_door_the_record_cannot_show_is_a_rumor_everywhere() -> None:
+    for path in MODELS:
+        model = _load(path)
+        for a_row in tt.transitions(model):
+            for rung in a_row["recovery_ladder"]:
+                if rung["door"] in tt.UNGROUNDED_DOORS:
+                    assert rung["proven"] == "rumor", f"{path.name}: {a_row['id']}: {rung['door']}"
+                if rung.get("proven") == "proven":
+                    proof = rung.get("via") or rung.get("proven_by")
+                    assert tt.method_tested(model, proof), f"{path.name}: {a_row['id']}: {rung}"
+
+
+def test_a_precondition_names_only_doors_the_model_has() -> None:
+    # "a TFTP lifeline" appears only on a model with a TFTP door
+    for path in MODELS:
+        model = _load(path)
+        converge = tt.rows_for(model, "converge")[0]
+        notes = " ".join(converge["preconditions"]["notes"])
+        if "TFTP lifeline" in notes:
+            assert tt._has_door(model, "tftp"), path.name
+        if not tt._has_door(model, "tftp"):
+            assert "TFTP lifeline" not in notes, path.name
+        hatches = tt.escape_hatches(model)
+        if len(hatches) < 2:
+            assert converge["class"] == "X" and "escape hatch" in converge["note"], path.name
+
+
+def test_a_case_sealed_species_is_never_given_a_serial_door() -> None:
+    # the MF286D's record says 'EXACTLY ONE no-serial entry'; the word
+    # 'serial' in that prose must not ground a serial rung
+    mf = _model("zte-mf286d")
+    for a_row in tt.transitions(mf):
+        assert all(r["door"] != "serial-console" for r in a_row["recovery_ladder"]), a_row["id"]
+    blank = tt.rows_for(mf, "tftp-blank-download")[0]
+    assert blank["class"] == "X"
+    assert blank["recovery_ladder"] == [
+        {"door": "unknown", "resolves_by": blank["recovery_ladder"][0]["resolves_by"]}
+    ]
+
+
+def test_a_stock_web_upload_is_not_a_bootloader_recovery_server() -> None:
+    # linksys-jnap-cve has recovery_ip and an upload_endpoint, on the stock
+    # web UI: it is no recovery-http door, so the species holds one hatch
+    mx = _model("linksys-mx4200-v1")
+    assert not tt._has_door(mx, "recovery-http")
+    assert tt.escape_hatches(mx) == ["link-local"]
+    assert tt.rows_for(mx, "converge")[0]["class"] == "X"
+
+
+def test_the_x1860_time_is_the_bound_not_an_expectation() -> None:
+    when = tt.rows_for(_model("dlink-covr-x1860-a1"), "recovery-http")[0]["expected_time"]
+    assert (when["seconds"], when["kind"]) == (1500, "upper-bound")
+    assert "90 s" in when["source"] and "15 to 20 minutes" in when["source"]
+
+
+# ---- the rules, on synthetic models ---------------------------------------
+
+
+def _fixture(**over: object) -> dict:
+    model = {
+        "id": "x",
+        "vendor": "v",
+        "description": "d",
+        "openwrt": {"target": "t/t", "device": "d", "profile": "p", "version": "1"},
+        "capabilities": ["ethernet", "ssh", "serial"],
+        "flash_methods": {
+            "sysupgrade": {"description": "x", "resources_required": ["ssh-service"],
+                           "envelope": ["board-name-match"]},
+            "recovery-http": {"description": "y", "recovery_ip": "192.168.0.1", "upload_endpoint": "/f",
+                              "resources_required": ["power", "button", "recovery-subnet"],
+                              "envelope": ["image-type-factory"]},
+        },
+        "tested_hardware": {"recovery-http": {"tested": True}, "sysupgrade": {"tested": True}},
+        "transitions": [
+            {"id": "fresh-to-fresh.sysupgrade", "layer": "boot", "from": ["fresh"], "to": "fresh",
+             "via": "sysupgrade", "class": "B",
+             "expected_time": {"seconds": 90, "kind": "declared", "source": "a timing"},
+             "preconditions": {"backups": False},
+             "recovery_ladder": [{"door": "recovery-http", "via": "recovery-http", "proven": "proven",
+                                  "source": "flash_methods.recovery-http"}]},
+            {"id": "any-to-fresh.recovery-http", "layer": "boot", "from": ["any"], "to": "fresh",
+             "via": "recovery-http", "class": "B",
+             "expected_time": {"seconds": 120, "kind": "declared", "source": "a timing"},
+             "preconditions": {"backups": False},
+             "recovery_ladder": [{"door": "recovery-http", "via": "recovery-http", "proven": "proven",
+                                  "source": "tested_hardware.recovery-http: survives its own failure"}]},
+            {"id": "any-to-safe-base.converge", "layer": "config", "from": ["any"], "to": "safe-base",
+             "via": "converge", "class": "C",
+             "expected_time": {"seconds": 300, "kind": "upper-bound", "source": "docs/PROVISION-V1.md"},
+             "preconditions": {"notes": ["a deadman"]},
+             "recovery_ladder": [{"door": "deadman", "proven": "rumor", "source": "docs/PROVISION-V1.md"}]},
+            {"id": "safe-base-to-role.apply-role", "layer": "config", "from": ["safe-base"], "to": "role",
+             "via": "apply-role", "class": "C",
+             "expected_time": {"seconds": 300, "kind": "upper-bound", "source": "docs/PROVISION-V1.md"},
+             "preconditions": {"notes": ["a deadman"]},
+             "recovery_ladder": [{"door": "deadman", "proven": "rumor", "source": "docs/PROVISION-V1.md"}]},
+        ],
+    }
+    model.update(over)
+    return model
+
+
+def _edited(f: dict, which: str, **changes: object) -> dict:
+    """The fixture with one row — the one whose `via` is `which` — changed.
+    A change may itself be `via=…`, so this parameter is not called that."""
+    import copy
+
+    model = copy.deepcopy(f)
+    next(r for r in model["transitions"] if r["via"] == which).update(changes)
+    return model
+
+
+def test_the_fixture_itself_is_valid() -> None:
+    assert not _schema_errors(_fixture())
+    assert not tt.table_problems(_fixture())
+
+
+def test_x_needs_a_reason_and_a_reason_needs_x() -> None:
+    # X with nothing to refuse: the table claims a refusal it cannot name
+    problems = tt.table_problems(_edited(_fixture(), "sysupgrade", **{"class": "X"}))
+    assert any("class X with no reason the table names" in p for p in problems), problems
+    # a lower class with a reason to refuse it
+    unknown_time = {"unknown": True, "resolves_by": "time it on a unit"}
+    problems = tt.table_problems(_edited(_fixture(), "sysupgrade", expected_time=unknown_time))
+    assert any("reason(s) to refuse it" in p and "expected time unknown" in p for p in problems), problems
+    assert _schema_errors(_edited(_fixture(), "sysupgrade", expected_time=unknown_time)), "the schema refuses it too"
+    # and the same on a config row
+    problems = tt.table_problems(_edited(_fixture(), "converge", **{"class": "X"}))
+    assert any("class X with no reason" in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    ("change", "needle"),
+    [
+        ({"recovery_ladder": [{"door": "unknown", "resolves_by": "a drill"}]}, "recovery rung unknown"),
+        ({"recovery_ladder": []}, "recovery ladder is empty"),
+    ],
+)
+def test_an_unknown_rung_or_an_empty_ladder_refuses_a_b_row(change: dict, needle: str) -> None:
+    problems = tt.table_problems(_edited(_fixture(), "sysupgrade", **change))
+    assert any(needle in p for p in problems), problems
+    assert _schema_errors(_edited(_fixture(), "sysupgrade", **change))
+
+
+def test_class_b_needs_a_tested_method() -> None:
+    untested = _fixture()
+    untested["tested_hardware"] = {"recovery-http": {"tested": True}}
+    problems = tt.table_problems(untested)
+    assert any("method sysupgrade is not marked tested" in p and "class B with" in p for p in problems), problems
+    # the row is X until the method is run and banked
+    fixed = _edited(untested, "sysupgrade", **{"class": "X"})
+    assert not tt.table_problems(fixed)
+    assert any("run sysupgrade on a unit of this model" in r for r in tt.refusal_reasons(fixed, tt.rows_for(fixed, "sysupgrade")[0]))
+    # tested: false is not tested
+    says_false = _fixture()
+    says_false["tested_hardware"] = {"recovery-http": {"tested": True}, "sysupgrade": {"tested": False}}
+    assert any("method sysupgrade is not marked tested" in p for p in tt.table_problems(says_false))
+
+
+def test_class_b_needs_a_proven_rung() -> None:
+    rumors = _edited(
+        _fixture(), "sysupgrade",
+        recovery_ladder=[{"door": "recovery-http", "via": "recovery-http", "proven": "rumor", "source": "s"}],
+    )
+    problems = tt.table_problems(rumors)
+    assert any("no recovery rung is proven" in p and "class B with" in p for p in problems), problems
+    fixed = _edited(rumors, "sysupgrade", **{"class": "X"})
+    assert not tt.table_problems(fixed)
+    assert any("exercise one door end to end" in r for r in tt.refusal_reasons(fixed, tt.rows_for(fixed, "sysupgrade")[0]))
+
+
+def test_a_config_row_needs_two_escape_hatches_in_the_record() -> None:
+    # a model with one method and no serial console: the link-local door is
+    # the only hatch its record holds, and both config rows are refused
+    one_hatch = _fixture()
+    del one_hatch["flash_methods"]["recovery-http"]
+    one_hatch["tested_hardware"] = {"sysupgrade": {"tested": True}}
+    one_hatch["transitions"] = one_hatch["transitions"][:1] + one_hatch["transitions"][2:]
+    one_hatch["transitions"][0].update(
+        {"class": "X", "recovery_ladder": [{"door": "unknown", "resolves_by": "a drill"}]}
+    )
+    assert tt.escape_hatches(one_hatch) == ["link-local", "serial-console"]
+    no_serial = {**one_hatch, "capabilities": ["ethernet", "ssh"]}
+    assert tt.escape_hatches(no_serial) == ["link-local"]
+    problems = tt.table_problems(no_serial)
+    assert sum("escape hatch(es) in the record" in p for p in problems) == 2, problems
+    assert any("class C with" in p and "1 escape hatch" in p for p in problems), problems
+    # X names it; a serial console is the second hatch, and the rows are C again
+    for via in tt.CONFIG_VERBS:
+        refused = {**no_serial, "transitions": [dict(r, **({"class": "X"} if r["via"] == via else {})) for r in no_serial["transitions"]]}
+        assert any("escape hatch" in r for r in tt.refusal_reasons(refused, tt.rows_for(refused, via)[0])), via
+    assert not tt.table_problems(one_hatch)
+
+
+def test_a_known_broken_method_must_be_class_x() -> None:
+    model = _fixture()
+    model["flash_methods"]["sysupgrade"]["envelope"].append("known-broken")
+    problems = tt.table_problems(model)
+    assert any("known-broken" in p for p in problems), problems
+    fixed = _edited(model, "sysupgrade", **{"class": "X"})
+    assert not tt.table_problems(fixed)
+    assert tt.refusal_reasons(fixed, tt.rows_for(fixed, "sysupgrade")[0]) == [
+        "method sysupgrade is known-broken in its envelope"
+    ]
+
+
+def test_the_join_is_enforced() -> None:
+    f = _fixture()
+    # a method without a row
+    f["flash_methods"]["tftp"] = {"description": "z", "resources_required": ["tftp-server"], "envelope": []}
+    assert any("tftp has no row" in p for p in tt.table_problems(f))
+    # two rows for one method
+    twice = _fixture()
+    twice["transitions"].append(dict(twice["transitions"][0], id="again"))
+    assert any("sysupgrade has 2 rows" in p for p in tt.table_problems(twice))
+    # a config verb without its row
+    once = _fixture()
+    once["transitions"] = once["transitions"][:3]
+    assert any("config verb apply-role has 0 rows" in p for p in tt.table_problems(once))
+    # a boot row whose via is not a method of the model
+    assert any("is not a flash method" in p for p in tt.table_problems(_edited(_fixture(), "sysupgrade", via="tftp")))
+    # a config row whose via is a method
+    assert any("apply-role" in p for p in tt.table_problems(_edited(_fixture(), "converge", via="sysupgrade")))
+
+
+def test_a_class_belongs_to_its_layer() -> None:
+    assert any("class C is the config class" in p for p in tt.table_problems(_edited(_fixture(), "sysupgrade", **{"class": "C"})))
+    assert any("class B is the boot-media class" in p for p in tt.table_problems(_edited(_fixture(), "converge", **{"class": "B"})))
+
+
+def test_a_rung_names_a_door_the_record_carries() -> None:
+    no_serial = _fixture()
+    no_serial["capabilities"] = ["ethernet", "ssh"]
+    bare = _edited(
+        no_serial, "recovery-http",
+        recovery_ladder=[{"door": "serial-console", "proven": "rumor", "source": "s"}],
+    )
+    problems = tt.table_problems(bare)
+    assert any("rung 'serial-console' names a door this model's record does not carry" in p for p in problems), problems
+    # ...or shows it through the method it names
+    wrong_via = _edited(
+        _fixture(), "recovery-http",
+        recovery_ladder=[{"door": "tftp", "via": "recovery-http", "proven": "rumor", "source": "s"}],
+    )
+    assert any("does not show a tftp door" in p for p in tt.table_problems(wrong_via))
+    # a via that is no method at all
+    ghost = _edited(
+        _fixture(), "recovery-http",
+        recovery_ladder=[{"door": "recovery-http", "via": "ghost", "proven": "rumor", "source": "s"}],
+    )
+    assert any("via 'ghost' is not a flash method" in p for p in tt.table_problems(ghost))
+
+
+def test_proven_is_only_claimed_through_a_tested_method() -> None:
+    untested = _fixture()
+    untested["tested_hardware"] = {}
+    problems = tt.table_problems(untested)
+    assert any("claims proven via 'recovery-http', which the record does not mark tested" in p for p in problems), problems
+    # known_good is not a test
+    known = _fixture()
+    known["tested_hardware"] = {}
+    known["flash_methods"]["recovery-http"]["known_good"] = True
+    assert any("does not mark tested" in p for p in tt.table_problems(known))
+    # a method-level tested_hardware with tested: true is
+    own = _fixture()
+    own["tested_hardware"] = {"sysupgrade": {"tested": True}}
+    own["flash_methods"]["recovery-http"]["tested_hardware"] = {"tested": True, "date": "2026-01-01"}
+    assert not tt.table_problems(own)
+    # proven with no via: proven_by must name a tested method of the model
+    trust_me = _edited(
+        _fixture(), "recovery-http",
+        recovery_ladder=[{"door": "recovery-http", "proven": "proven", "proven_by": "trust me", "source": "s"}],
+    )
+    problems = tt.table_problems(trust_me)
+    assert any("proven_by 'trust me'" in p and "not a flash method of this model" in p for p in problems), problems
+    by_method = _edited(
+        _fixture(), "recovery-http",
+        recovery_ladder=[{"door": "recovery-http", "proven": "proven", "proven_by": "recovery-http", "source": "s"}],
+    )
+    assert not tt.table_problems(by_method)
+    # a tested method that is not that kind of door proves nothing
+    wrong_kind = _edited(
+        _fixture(), "recovery-http",
+        recovery_ladder=[{"door": "tftp", "proven": "proven", "proven_by": "sysupgrade", "source": "s"}],
+    )
+    problems = tt.table_problems(wrong_kind)
+    assert any("proven_by 'sysupgrade'" in p and "shows this door" in p for p in problems), problems
+    # proven with no via and no proven_by at all: the schema says so
+    bare = _edited(
+        _fixture(), "recovery-http",
+        recovery_ladder=[{"door": "recovery-http", "proven": "proven", "source": "s"}],
+    )
+    assert any("proven_by" in m for m in _schema_errors(bare))
+
+
+def test_a_door_the_record_cannot_show_is_never_proven() -> None:
+    # the case the review planted: PROVEN on a door no record can show
+    for door in ("vendor-reimage", "second-slot", "deadman", "link-local", "failsafe"):
+        planted = _edited(
+            _fixture(), "recovery-http",
+            recovery_ladder=[{"door": door, "proven": "proven", "proven_by": "trust me", "source": "x"}],
+        )
+        assert any("'rumor' was expected" in m for m in _schema_errors(planted)), door
+    # a rumor is accepted, with what the record says of it in the note
+    rumor = _edited(
+        _fixture(), "recovery-http",
+        recovery_ladder=[{"door": "link-local", "proven": "rumor", "source": "ADR-0018 D3", "note": "a platform door"}],
+    )
+    assert not _schema_errors(rumor)
+    # the vendor's loader and a fallback slot are a method of the model or nothing
+    for door in ("vendor-reimage", "second-slot"):
+        orphan = _edited(
+            _fixture(), "recovery-http",
+            recovery_ladder=[{"door": door, "proven": "rumor", "source": "x"}],
+        )
+        assert any(f"rung '{door}' must name via the flash method" in p for p in tt.table_problems(orphan)), door
+
+
+def test_a_row_that_writes_nothing_says_so_and_cannot_sit_on_a_method_that_writes() -> None:
+    # R without the proof: the schema refuses; with it: complete
+    bare = _edited(_fixture(), "sysupgrade", **{"class": "R", "recovery_ladder": []})
+    assert any("'writes' is a required property" in m for m in _schema_errors(bare))
+    read_only = _edited(_fixture(), "sysupgrade", **{"class": "R", "recovery_ladder": [], "writes": "nothing"})
+    assert not _schema_errors(read_only)
+    assert not tt.table_problems(read_only)
+    assert tt.refusal_reasons(read_only, tt.rows_for(read_only, "sysupgrade")[0]) == []
+    # the proof on a method that writes: a contradiction, refused
+    writer = _fixture()
+    writer["flash_methods"]["sysupgrade"]["resources_required"].append("bootenv-write")
+    writer["transitions"][0].update({"class": "R", "recovery_ladder": [], "writes": "nothing"})
+    assert any("says writes nothing, but method sysupgrade requires bootenv-write" in p for p in tt.table_problems(writer))
+    # and writes on any other class: a contradiction, the schema refuses
+    assert any("'R' was expected" in m for m in _schema_errors(_edited(_fixture(), "sysupgrade", writes="nothing")))
+
+
+@pytest.mark.parametrize(
+    ("via", "change", "needle"),
+    [
+        ("sysupgrade", {"preconditions": {"notes": ["x"]}}, "backups"),  # a boot row states backups
+        ("converge", {"preconditions": {"backups": True}}, "notes"),  # a config row states its preconditions
+        ("sysupgrade", {"to": "safe-base"}, "'safe-base' is not one of"),  # config name on the boot layer
+        ("converge", {"from": ["fresh"]}, "'fresh' is not one of"),  # boot name on the config layer
+        ("sysupgrade", {"to": "any"}, "'any' is not one of"),  # a destination is a state
+        ("sysupgrade", {"from": ["any", "stock"]}, "is too long"),  # any stands alone
+        ("sysupgrade", {"from": []}, "non-empty"),  # from is never empty
+        ("sysupgrade", {"from": ["fresh", "fresh"]}, "unique"),  # nor repeated
+        ("sysupgrade", {"class": "R"}, "'writes' is a required property"),  # R proves it writes nothing
+        ("sysupgrade", {"expected_time": {"seconds": 1, "kind": "guess", "source": "s"}}, "guess"),
+        ("sysupgrade", {"expected_time": {"unknown": True}}, "resolves_by"),  # an unknown names its read
+        ("sysupgrade", {"expected_time": {"seconds": 1, "kind": "declared", "source": "TODO"}}, "TODO"),
+        ("sysupgrade", {"expected_time": {"seconds": 1, "kind": "measured", "source": "a bench timing"}}, "tested_hardware"),
+        ("sysupgrade", {"extra": 1}, "extra"),  # no undeclared key on a row
+    ],
+)
+def test_the_schema_states_the_structural_rules(via: str, change: dict, needle: str) -> None:
+    errors = _schema_errors(_edited(_fixture(), via, **change))
+    assert any(needle in m for m in errors), (change, errors)
+
+
+def test_an_absent_class_is_reported_once_and_as_itself() -> None:
+    # an `if` on a key that is absent must not fire: the missing key is the fault
+    import copy
+
+    model = copy.deepcopy(_fixture())
+    del model["transitions"][0]["class"]
+    errors = _schema_errors(model)
+    assert errors == ["'class' is a required property"], errors
+
+
+def test_an_r_row_is_complete_with_an_empty_ladder() -> None:
+    read_only = _edited(_fixture(), "sysupgrade", **{"class": "R", "recovery_ladder": [], "writes": "nothing"})
+    assert not _schema_errors(read_only)
+    assert not tt.table_problems(read_only)
+    assert tt.refusal_reasons(read_only, tt.rows_for(read_only, "sysupgrade")[0]) == []
+
+
+def test_method_tested_reads_the_record_and_nothing_else() -> None:
+    record = {
+        "flash_methods": {
+            "m1": {"tested_hardware": {}},
+            "m2": {"tested_hardware": False},
+            "m3": {"known_good": True},
+            "m4": {"tested_hardware": {"tested": True}},
+            "m5": {},
+        },
+        "tested_hardware": {
+            "m5": {"tested": False},
+            "m6": {"notes": "never ran"},
+            "m7": {"tested": True},
+        },
+    }
+    assert [tt.method_tested(record, f"m{i}") for i in range(1, 8)] == [False, False, False, True, False, False, True]
+    f = _fixture()
+    assert tt.method_tested(f, "recovery-http") and tt.method_tested(f, "sysupgrade")
+    f["tested_hardware"]["recovery-http"]["tested"] = False
+    assert not tt.method_tested(f, "recovery-http")
+
+
+def test_census_on_the_fixture() -> None:
+    counts = tt.census([_fixture()])
+    assert counts["rows"] == 4 and counts["by_class"] == {"R": 0, "C": 2, "B": 2, "X": 0}
+    assert not any(counts["why_x"].values())
+    assert counts["per_model"]["x"]["rows"] == 4

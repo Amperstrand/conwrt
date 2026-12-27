@@ -231,5 +231,245 @@
       "date": "2026-10-08",
       "notes": "BOOT_ORDER reprogrammed over TFTP-delivered EEPROM package (0xf241 -> 0xf142) and again prepared for LAN-first policy; bootloader version-match skip verified (pieeprom.sig fetched without pieeprom.upd re-download)."
     }
-  }
+  },
+  "transitions": [
+    {
+      "id": "any-to-initramfs.netboot-rescue",
+      "layer": "boot",
+      "from": ["any"],
+      "to": "initramfs",
+      "via": "netboot-rescue",
+      "class": "R",
+      "expected_time": {
+        "seconds": 60,
+        "kind": "declared",
+        "source": "models/raspberrypi-4b.json: flash_methods.netboot-rescue.flash_time_seconds"
+      },
+      "preconditions": {
+        "backups": false,
+        "notes": ["the rescue server is armed on a bench router, which is another unit: that write is not this transition's, and the unit itself is only booted from RAM", "the unit must already be a network-fallback boot (BOOT_ORDER) for the rescue boot to be reached"]
+      },
+      "recovery_ladder": [],
+      "writes": "nothing"
+    },
+    {
+      "id": "fresh-to-fresh.usb-image",
+      "layer": "boot",
+      "from": ["fresh"],
+      "to": "fresh",
+      "via": "usb-image",
+      "class": "X",
+      "expected_time": {
+        "unknown": true,
+        "resolves_by": "time one sysupgrade on this model from the last byte uploaded to the first SSH answer, and bank it species-level in tested_hardware (docs/STATE-VERDICT.md, what remains); no number is recorded for this model"
+      },
+      "preconditions": {
+        "backups": false
+      },
+      "recovery_ladder": [
+        {
+          "door": "netboot",
+          "via": "netboot-rescue",
+          "proven": "proven",
+          "source": "flash_methods.netboot-rescue and tested_hardware",
+          "note": "a network-fallback boot into a RAM-only rescue shell over LAN"
+        },
+        {
+          "door": "host-media",
+          "via": "sd-image",
+          "proven": "rumor",
+          "source": "flash_methods.sd-image",
+          "note": "the boot medium is written on the host and the unit boots it"
+        },
+        {
+          "door": "serial-console",
+          "proven": "rumor",
+          "source": "capabilities.serial; no serial_console block in the record",
+          "note": "the species has a UART; no serial procedure in the record is marked tested"
+        }
+      ]
+    },
+    {
+      "id": "fresh-to-fresh.eeprom-update-netboot",
+      "layer": "boot",
+      "from": ["fresh"],
+      "to": "fresh",
+      "via": "eeprom-update-netboot",
+      "class": "B",
+      "expected_time": {
+        "seconds": 30,
+        "kind": "declared",
+        "source": "models/raspberrypi-4b.json: flash_methods.eeprom-update-netboot.flash_time_seconds"
+      },
+      "preconditions": {
+        "backups": false,
+        "notes": ["writes the bootloader EEPROM; OpenWrt is what boots before and after, so the row is fresh to fresh; from another system it is the same write, which the six names do not distinguish"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "netboot",
+          "via": "netboot-rescue",
+          "proven": "proven",
+          "source": "flash_methods.netboot-rescue and tested_hardware",
+          "note": "a network-fallback boot into a RAM-only rescue shell over LAN"
+        },
+        {
+          "door": "host-media",
+          "via": "sd-image",
+          "proven": "rumor",
+          "source": "flash_methods.sd-image",
+          "note": "the boot medium is written on the host and the unit boots it"
+        },
+        {
+          "door": "serial-console",
+          "proven": "rumor",
+          "source": "capabilities.serial; no serial_console block in the record",
+          "note": "the species has a UART; no serial procedure in the record is marked tested"
+        }
+      ]
+    },
+    {
+      "id": "any-to-initramfs.rpiboot-usb",
+      "layer": "boot",
+      "from": ["any"],
+      "to": "initramfs",
+      "via": "rpiboot-usb",
+      "class": "X",
+      "expected_time": {
+        "unknown": true,
+        "resolves_by": "time one sysupgrade on this model from the last byte uploaded to the first SSH answer, and bank it species-level in tested_hardware (docs/STATE-VERDICT.md, what remains); no number is recorded for this model"
+      },
+      "preconditions": {
+        "backups": false,
+        "notes": ["enabling rpiboot burns a GPIO into OTP, which is irreversible (envelope no-otp-lock); on a stock unit the door does not exist until then"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "netboot",
+          "via": "netboot-rescue",
+          "proven": "proven",
+          "source": "flash_methods.netboot-rescue and tested_hardware",
+          "note": "a network-fallback boot into a RAM-only rescue shell over LAN"
+        },
+        {
+          "door": "host-media",
+          "via": "sd-image",
+          "proven": "rumor",
+          "source": "flash_methods.sd-image",
+          "note": "the boot medium is written on the host and the unit boots it"
+        },
+        {
+          "door": "serial-console",
+          "proven": "rumor",
+          "source": "capabilities.serial; no serial_console block in the record",
+          "note": "the species has a UART; no serial procedure in the record is marked tested"
+        }
+      ],
+      "note": "a recovery door once enabled; enabling it is itself an irreversible boot-media write"
+    },
+    {
+      "id": "any-to-fresh.sd-image",
+      "layer": "boot",
+      "from": ["any"],
+      "to": "fresh",
+      "via": "sd-image",
+      "class": "X",
+      "expected_time": {
+        "unknown": true,
+        "resolves_by": "time one sysupgrade on this model from the last byte uploaded to the first SSH answer, and bank it species-level in tested_hardware (docs/STATE-VERDICT.md, what remains); no number is recorded for this model"
+      },
+      "preconditions": {
+        "backups": false
+      },
+      "recovery_ladder": [
+        {
+          "door": "netboot",
+          "via": "netboot-rescue",
+          "proven": "proven",
+          "source": "flash_methods.netboot-rescue and tested_hardware",
+          "note": "a network-fallback boot into a RAM-only rescue shell over LAN"
+        },
+        {
+          "door": "serial-console",
+          "proven": "rumor",
+          "source": "capabilities.serial; no serial_console block in the record",
+          "note": "the species has a UART; no serial procedure in the record is marked tested"
+        }
+      ]
+    },
+    {
+      "id": "any-to-safe-base.converge",
+      "layer": "config",
+      "from": ["any"],
+      "to": "safe-base",
+      "via": "converge",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1): the IPv6 link-local door, a serial console, a TFTP door, a network-fallback boot, a boot medium written on the host are what this species' record holds", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)", "from fresh this is adoption: a known root password, our key pushed, a detached aliveness recorder and a TFTP lifeline armed (this species has a TFTP door) exist BEFORE the first write (docs/DEVICE-TRANSITIONS.md section 3, the adopt row; AGENTS.md, Reset Failsafe Discipline rule 1)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s",
+          "note": "restores the committed uci state before the apply (docs/PROVISION-V1.md); proved by the QEMU end-to-end test on the VM only; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is (dbclient from the on-link host); recorded for no species as exercised"
+        },
+        {
+          "door": "serial-console",
+          "proven": "rumor",
+          "source": "capabilities.serial; no serial_console block in the record",
+          "note": "a root shell on the console: uci revert, a key, an address"
+        }
+      ],
+      "note": "the safe base is a set of checked invariants, not a procedure (ADR-0018 D3); whatever a test did, the run ends here (D2)",
+      "class": "C"
+    },
+    {
+      "id": "safe-base-to-role.apply-role",
+      "layer": "config",
+      "from": ["safe-base"],
+      "to": "role",
+      "via": "apply-role",
+      "expected_time": {
+        "seconds": 300,
+        "kind": "upper-bound",
+        "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s"
+      },
+      "preconditions": {
+        "notes": ["a deadman is armed before the first write and cancelled only after the post-flight reads declared (AGENTS.md, Network-Gear Config Discipline rule 1)", "at least two escape hatches counted and verified for THIS unit before the write (AGENTS.md, Escape-Hatch Discipline rule 1): the IPv6 link-local door, a serial console, a TFTP door, a network-fallback boot, a boot medium written on the host are what this species' record holds", "`uci changes` is empty before staging: uncommitted changes live in /tmp/.uci and survive SSH sessions (AGENTS.md, Reset Failsafe Discipline rule 7)"]
+      },
+      "recovery_ladder": [
+        {
+          "door": "deadman",
+          "proven": "rumor",
+          "source": "docs/PROVISION-V1.md: --deadman-window, default CONWRT_DEADMAN_WINDOW, 300 s",
+          "note": "restores the committed uci state before the apply (docs/PROVISION-V1.md); proved by the QEMU end-to-end test on the VM only; a physical unit is still owed (ADR-0018, open questions)"
+        },
+        {
+          "door": "link-local",
+          "proven": "rumor",
+          "source": "ADR-0018 D3 invariant 6; AGENTS.md, Dark-Device Discovery Discipline rule 6",
+          "note": "the IPv6 link-local door answers from boot whatever the IPv4 configuration is (dbclient from the on-link host); recorded for no species as exercised"
+        },
+        {
+          "door": "serial-console",
+          "proven": "rumor",
+          "source": "capabilities.serial; no serial_console block in the record",
+          "note": "a root shell on the console: uci revert, a key, an address"
+        }
+      ],
+      "note": "role is safe-base plus one role delta; the caller names the delta, and no delta removes the public key or the root password (ADR-0018)",
+      "class": "C"
+    }
+  ]
 }

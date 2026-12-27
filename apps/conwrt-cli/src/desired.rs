@@ -601,11 +601,19 @@ pub(crate) fn cmd_profile(args: ProfileFileArgs) -> ExitCode {
                     for warning in bssid_report.warnings() {
                         eprintln!("{warning}");
                     }
-                    print_report(&crate::profile_json::for_inspection(
+                    // the boot layer's declared value: `fresh` on the
+                    // model's pinned release, when the model has one
+                    let pinned_release = model
+                        .openwrt
+                        .extras
+                        .get("release")
+                        .and_then(serde_json::Value::as_str);
+                    print_report(&crate::profile_json::for_inspection_with_boot(
                         &look,
                         host_key,
                         crate::profile_json::bssid_summary(&bssid_report),
                         code,
+                        pinned_release,
                     ));
                     return ExitCode::from(code);
                 }
