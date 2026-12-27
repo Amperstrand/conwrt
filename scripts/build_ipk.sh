@@ -6,8 +6,18 @@
 # Usage:
 #   ./scripts/build_ipk.sh [--output DIR]
 #
-# Requires: tar, ar (GNU ar or macOS ar), git
+# Requires: tar, ar (GNU ar or macOS ar), git, python3
 # No OpenWrt SDK needed — pure Python, arch-independent.
+#
+# What ships: the RUNTIME_TOP_SCRIPTS allowlist, the conwrt/ package (minus
+# its host-only modules), flash/ profile/ use_cases/ lib/ multiwan/, and a
+# PROJECTION of each models/*.json — exactly the keys a shipped reader names
+# (keep-list: scripts/ipk_projection.py). What does not: every other
+# scripts/*.py, schemas/, recipes/, and the models' operator-side tables
+# (transitions, tested_hardware, bench_observations, warnings, prose).
+# The 600 KB ceiling in tests/test_build_ipk.py is a shipping guard: it
+# fails when host-only code rides into the package, and it is met by
+# shipping less, never by raising it.
 #
 set -e
 umask 022
@@ -151,11 +161,16 @@ for pkg in flash profile use_cases lib multiwan; do
     fi
 done
 
-# Model definitions
+# Model definitions — a PROJECTION, not the file. Each models/<id>.json ships
+# with exactly the keys a shipped reader names; the keep-list (a reader named
+# per key) is KEEP in scripts/ipk_projection.py, a build-time tool that does
+# not ship. The source files also carry the operator-side tables every model
+# has since #1463 (transitions, tested_hardware, bench_observations, warnings,
+# prose notes) that nothing in the package reads. Kept keys keep their order
+# (device code takes the first flash method), and the same file always
+# projects to the same bytes.
 if [ -d "$ROOT/models" ]; then
-    for f in "$ROOT/models"/*.json; do
-        [ -f "$f" ] && cp "$f" "$DATA_DIR/etc/conwrt/models/"
-    done
+    python3 "$SCRIPT_DIR/ipk_projection.py" --models-dir "$ROOT/models" --out "$DATA_DIR/etc/conwrt/models"
 fi
 
 # openwrt-requirements.txt (for reference)

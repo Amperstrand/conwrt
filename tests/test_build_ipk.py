@@ -475,11 +475,15 @@ class TestBuildIpk(unittest.TestCase):
     def test_ipk_size_reasonable(self) -> None:
         ipk_path = _build_ipk(self.output_dir)
         size_kb = os.path.getsize(ipk_path) // 1024
-        # 600KB budget (2026-12-13, #1038/#1023): replacing the scripts/*.py
+        # A regression guard against host-only code shipping in the package,
+        # and the owner's number — met by shipping less, never by raising it.
+        # Set 2026-12-13 (#1195, for #1038/#1023): replacing the scripts/*.py
         # glob with the explicit RUNTIME_TOP_SCRIPTS allowlist (29 vs 98
         # top-level scripts) plus deterministic tar/ar/Installed-Size dropped
         # the ipk from ~715KB (jittering at the 720KB cliff) to 492KB
-        # (504,204 bytes), restoring >100KB of headroom.
+        # (504,204 bytes), and the budget was re-tightened from 720KB to 600KB.
+        # The models ship as a projection of what a device reads
+        # (scripts/ipk_projection.py) for the same reason.
         self.assertLess(
             size_kb,
             IPK_SIZE_BUDGET_KB,
