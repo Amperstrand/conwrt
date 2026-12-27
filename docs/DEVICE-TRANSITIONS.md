@@ -68,6 +68,75 @@ without its envelope precondition is not runnable — refuse, like bench_adopt's
 `reset_allowed` gate, but derived from declared requirements instead of
 hand-maintained flags.**
 
+### 3.1 The table in data: `transitions` in `models/*.json`
+
+Landed with roadmap S2 ([ADR-0018](adr/ADR-0018-router-states-and-safe-base.md),
+"Transitions as data, per model"). Every model carries a `transitions` array:
+one row per flash method — the row's `via` names the method, so the method's
+`resources_required` and `envelope` (still where §3 and
+`tests/test_transition_annotations.py` put them) are that row's resource and
+envelope preconditions — plus the two config-layer rows, `converge`
+(`any → safe-base`) and `apply-role` (`safe-base → role`). The classes R, C,
+B and X are defined in [STATE-VERDICT.md](STATE-VERDICT.md).
+
+```json
+{
+  "id": "any-to-fresh.recovery-http",
+  "layer": "boot",
+  "from": ["any"], "to": "fresh",
+  "via": "recovery-http",
+  "class": "B",
+  "expected_time": {"seconds": 1500, "kind": "declared",
+                    "source": "models/dlink-covr-x1860-a1.json: flash_methods.recovery-http.flash_time_seconds"},
+  "preconditions": {"backups": false, "notes": [
+    "the recovery HTTP stack serves exactly one request: detection goes ARP-only and the POST is that request (one_request_recovery)",
+    "the dual-image boot takes 15 to 20 minutes or more; do not call the flash failed before about 25 minutes of silence (AGENTS.md, D-Link Recovery Flashing)"
+  ]},
+  "recovery_ladder": [
+    {"door": "recovery-http", "via": "recovery-http", "proven": "proven",
+     "source": "tested_hardware.recovery-http: falls back to U-Boot recovery after a failed flash (not bricked)",
+     "note": "the door survives its own failure"}
+  ]
+}
+```
+
+A row carries all nine keys. `make validate-models` refuses:
+
+- a row without its **class**, **expected time**, **preconditions** or
+  **recovery ladder**;
+- an `expected_time` that is not `{seconds, kind, source}` (kind `measured`,
+  `declared` or `upper-bound`) or the explicit `{unknown: true, resolves_by}`;
+- a recovery rung that is not a known door (`door`, `proven`, `source`) or
+  the explicit `{door: "unknown", resolves_by}`;
+- **a row with an unknown time or an unknown rung whose class is not `X`**, a
+  `B` or `C` row with an empty ladder, or an `R` row with a rung (nothing to
+  recover);
+- a flash method without exactly one row, a missing `converge` or
+  `apply-role` row, a boot-layer row whose `via` is no flash method, a class
+  on the wrong layer (C on boot, B on config);
+- a rung of a kind the record can show — `serial-console`, `tftp`,
+  `recovery-http`, `multicast`, `netboot`, `host-media`, `stock-ssh`,
+  `stock-ftp`, `stock-web-admin` — when the model's own record does not carry
+  it (never through prose: the MF286D's "no-serial entry" grounds no serial
+  door), or whose `via` names a method that is not that kind of door;
+- a rung claiming `proven` through a method the record does not mark tested
+  (`tested_hardware`, or `known_good: true`), and a `proven` rung with no
+  method behind it and no `proven_by`.
+
+When adding a flash method: add its row in the same change, with the four
+parts. An honest `{unknown: true, resolves_by: "…"}` for a time or a rung is
+right when the record does not know — and it makes the row class X until a
+bench read resolves it. `proven` means exercised end to end under the
+identity that will use it; everything else in the record is `rumor`
+([DEVICE-ONBOARDING-PLAYBOOK.md](DEVICE-ONBOARDING-PLAYBOOK.md), P2). A
+boot-layer row states `backups`: whether a bank of what the write touches
+must exist first (P1).
+
+`scripts/transitions_table.py` is the reader: `refusal_reasons(model, row)`
+says why a row is X, `backup_required(model, method)` is what
+`scripts/flash/device_profile.py` now reads for the flag `backup_required`
+that stood on one flash method, and `census` counts the tables.
+
 ## 4. Worked example — the x1860 desk rig (human as infrastructure)
 
 Local labgrid target (no coordinator needed — labgrid supports in-process

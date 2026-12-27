@@ -21,6 +21,7 @@ Do not run flash, sysupgrade, SSH, SCP, TFTP, tcpdump, serial, ASU, or other net
 - `id` must be hyphenated and match the filename (e.g. `dlink-covr-x1860-a1.json`).
 - Set `openwrt.device` (DTS name) and `openwrt.profile` (ASU ImageBuilder name) explicitly.
 - Include evidence in `tested_hardware` only for hardware that was actually tested.
+- Every flash method has a row in the model's `transitions` table, with its class, expected time, preconditions and recovery ladder; a new method without its row fails `make validate-models`. An unknown time or rung is written as the explicit `unknown` with the read that resolves it, and makes the row class X. The format: [docs/DEVICE-TRANSITIONS.md](docs/DEVICE-TRANSITIONS.md) §3.1.
 - Do not commit specimen-specific serial numbers, MAC addresses, captures, private keys, inventory, firmware images, or `config.toml`.
 - Mark experimental capabilities clearly rather than deleting notes.
 
