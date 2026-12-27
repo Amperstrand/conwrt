@@ -581,15 +581,17 @@ def test_a_short_install_dir_is_refused(tmp_path: Path, bb_path: Path) -> None:
     # before any applet runs; the stand-ins are there so none could.
     stand_ins = tmp_path / "stand-ins"
     stand_ins.mkdir()
+    ran = stand_ins / "ran.log"      # every stand-in writes its name and arguments here: it must stay empty
     for applet in ("tar", "cp", "mv", "rm", "mkdir", "mktemp", "sha256sum", "cat", "dirname", "cut", "grep", "sed",
                    "readlink", "chmod", "sleep", "tr", "wc"):
-        (stand_ins / applet).write_text("#!/bin/sh\nexit 99\n")   # must never run
+        (stand_ins / applet).write_text(f'#!/bin/sh\necho "$0 $*" >> "{ran}"\nexit 99\n')   # must never run
         (stand_ins / applet).chmod(0o755)
     for bad in ("/", "/opt", "opt/converge", ""):
         proc = _run_busybox(bb_path, _install_script(lpac_sha),
                             {"@REMOTE@": remote, "@ASSET@": asset.name, "@ROOT@": bad}, stand_ins=stand_ins)
         assert proc.returncode != 0, f"{bad!r} was accepted"
         assert "refusing" in proc.stderr
+        assert not ran.exists(), f"{bad!r}: an applet ran behind the refusal: {ran.read_text()!r}"
     assert [p.name for p in remote.iterdir()] == [asset.name], "a refused install staged files"
 
 
