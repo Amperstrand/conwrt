@@ -557,8 +557,15 @@ ssh -o HostKeyAlias=nr7101-bench \
 ```
 
 and check the fingerprint it offers against the one you confirmed. The old
-address-keyed line can stay in the file; nothing looks it up any more, and
-deleting it by hand is a decision, not a step.
+address-keyed line can stay in the file -- no connection is checked against it
+-- but the probe reads it for one purpose: to say so. Measured on 2026-12-27,
+immediately after this change landed, this host's file still held two hashed
+address-keyed entries and no seat entry, so the verdict was `unpinned` while the
+file was 284 bytes and looked populated. Read together, those two facts invite
+one wrong step -- copy the old key onto the seat -- and the address it was
+written for now answers for different hardware. So on a seat with no pin the
+verdict names the legacy entry and its fingerprint and states that it is not the
+seat's pin. Deleting it by hand is a decision, not a step.
 
 **One glance, not a warning to interpret.** `make failover-hostkey` prints the
 key type and the SHA256 fingerprint of BOTH sides before anything authenticates:
@@ -575,7 +582,8 @@ pinned key. `mismatch` (1) — the device answering the address is not the one
 pinned for the seat, most likely address reuse by different hardware; the text
 names both fingerprints and says not to clear the pin. `unpinned` (2) — nothing
 is pinned for the seat yet, and the text states the exact one-time command
-above. A fourth code, 3, means nothing was served (off, rebooting, not listening
+above; if the file still carries an address-keyed entry for this address, the
+note names it and its fingerprint and says not to promote it to the seat. A fourth code, 3, means nothing was served (off, rebooting, not listening
 on :22) and nothing was compared, which is not a verdict about the pin. The
 probe only reads: a mismatch leaves the known_hosts file byte-identical, and a
 test pins that.
