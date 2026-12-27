@@ -1019,9 +1019,11 @@ class SpawnGuard:
     def _exec(self, name: str, argv_of: Callable[[tuple], list], real):
         guard = self
 
-        def spawn(*args):
+        def spawn(*args, **kwargs):
+            # keyword arguments pass through: Python 3.13's Popen calls
+            # os.posix_spawn(…, setsigdef=…); path, argv and env stay positional
             guard._asked(f"os.{name}", argv_of(args))
-            return real(*args)
+            return real(*args, **kwargs)
 
         return spawn
 

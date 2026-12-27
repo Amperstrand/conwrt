@@ -405,6 +405,19 @@ class TestEveryEntryPointIsAsked:
             assert "sudo -n" in refusal.command or "ip addr" in refusal.command
 
     @pytest.mark.usefixtures("session_guard_aside", "own_shim_log")
+    def test_keyword_arguments_pass_through(self, own_guard):
+        """Python 3.13's Popen calls `os.posix_spawn(…, setsigdef=True)`: the guard's
+        wrapper takes what the entry point takes (CI's 3.13 leg found it)."""
+        extra = {"setsigdef": True} if "setsigdef" in (os.posix_spawn.__doc__ or "") else {}
+        with pytest.raises(HostCommandRefused):
+            os.posix_spawn("/usr/bin/sudo", ["sudo", "-n", "reboot"], os.environ, **extra)
+        assert own_guard.refusals[0].entry == "os.posix_spawn"
+        # and a spawn the guard has no question about still runs, through the same path:
+        # no pipes, an executable with a directory — Popen's posix_spawn path where it has one
+        if os.path.exists("/bin/true"):
+            assert subprocess.Popen(["/bin/true"]).wait() == 0
+
+    @pytest.mark.usefixtures("session_guard_aside", "own_shim_log")
     def test_a_command_that_may_run_goes_on(self, own_guard):
         assert subprocess.run(["true"]).returncode == 0
         assert subprocess.run(["sh", "-c", "exit 3"]).returncode == 3
