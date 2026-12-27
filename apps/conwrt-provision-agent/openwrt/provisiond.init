@@ -7,14 +7,48 @@
 #       option server    '192.168.1.1:8080'
 #       option device_mac 'aa:bb:cc:dd:ee:ff'
 #       option interval  '30'
+#       option interface 'mesh'
 #
 # The agent's keys and state are pinned files: /etc/conwrt/device.key
 # (0600), /etc/conwrt/fleet.pub, /etc/conwrt/provision.json. procd
 # respawns the poll loop; the loop itself is fail-closed — a refused
 # envelope or a failed check never applies anything.
+#
+# `interface` names the interface the server is reached over. The agent
+# polls the moment it starts, and at boot that raced the interface: the
+# loop came up first and logged one `connect <server>: Connection
+# refused` before its next tick (COVR-C1200, OpenWrt 25.12.6,
+# 2026-12-27). With `interface` set, boot leaves the loop down while the
+# interface is down and a procd trigger starts it the moment the
+# interface comes up; the loop itself is unchanged — it polls on its
+# interval. Empty, the shape before this option: the loop starts at boot
+# and there is no trigger.
 
 START=99
 USE_PROCD=1
+
+# How long a deferred boot waits for the interface before the loop starts
+# anyway: the deferral is an optimisation, never a trap. If the interface
+# never comes up, or the trigger never fires, the device polls on its
+# interval as it always did.
+BOOT_WAIT=120
+
+# The state of a logical interface as netifd reports it: up, down — or
+# unknown when netifd has no such interface or will not say (no ubus, no
+# jsonfilter). Unknown is never read as down: an interface that cannot be
+# found must not keep a device from provisioning.
+provisiond_ifstate() {
+    local status
+    if ! status="$(ifstatus "$1" 2>/dev/null)"; then
+        echo unknown
+        return 0
+    fi
+    case "$(printf '%s\n' "$status" | jsonfilter -e '@.up' 2>/dev/null)" in
+        true)  echo up ;;
+        false) echo down ;;
+        *)     echo unknown ;;
+    esac
+}
 
 start_service() {
     local server mac interval
@@ -24,6 +58,13 @@ start_service() {
     config_get interval agent interval '60'
     if [ -z "$server" ] || [ -z "$mac" ]; then
         logger -t provisiond "no server/device_mac in /etc/config/provision — not starting"
+        return 0
+    fi
+    # boot() found the configured interface down: no instance now. The
+    # service definition still goes out, and that is what registers the
+    # trigger; the trigger starts the loop when the interface comes up,
+    # and the fallback after BOOT_WAIT.
+    if [ "$_provisiond_deferred" = 1 ]; then
         return 0
     fi
     procd_open_instance
@@ -41,4 +82,88 @@ start_service() {
     procd_set_param stdout 1
     procd_set_param stderr 1
     procd_close_instance
+}
+
+# Boot: if the configured interface is not up yet, leave the loop down —
+# its first poll would only be refused — and let the trigger start it
+# when the interface comes up.
+boot() {
+    local server mac iface state
+    config_load provision
+    config_get server agent server
+    config_get mac agent device_mac
+    config_get iface agent interface
+    if [ -n "$iface" ] && [ -n "$server" ] && [ -n "$mac" ]; then
+        state="$(provisiond_ifstate "$iface")"
+        case "$state" in
+            down)
+                logger -t provisiond "interface $iface is not up yet — the poll loop starts when it comes up, or after ${BOOT_WAIT}s whatever it does"
+                _provisiond_deferred=1
+                # Forked BEFORE start takes procd's lock: the fallback must
+                # not hold it while it waits, or the trigger's own start
+                # would queue behind it. Silent: rcS closes the boot
+                # scripts' output pipe when this script exits, and the
+                # fallback speaks through logger anyway.
+                ( sleep "$BOOT_WAIT"; provisiond_boot_fallback "$iface" ) >/dev/null 2>&1 &
+                ;;
+            unknown)
+                logger -t provisiond "interface $iface is unknown to netifd — starting the poll loop now"
+                ;;
+        esac
+    fi
+    start "$@"
+    _provisiond_deferred=
+}
+
+# The deferred boot's safety net, BOOT_WAIT seconds on: an interface still
+# down gets the loop anyway (the reason in the log); one that came up has
+# the trigger's loop already, and this start changes nothing.
+provisiond_boot_fallback() {
+    _provisiond_deferred=
+    [ "$(provisiond_ifstate "$1")" = down ] &&
+        logger -t provisiond "interface $1 is still down after ${BOOT_WAIT}s — starting the poll loop anyway"
+    start
+}
+
+# The trigger that makes the deferral safe: netifd's events for the
+# configured interface run `poll`. netifd announces an interface that
+# came up as `interface.update` (`up: true`) and one that went down as
+# `interface.down` — from 21.02 to 25.12 there is no `interface.up` — so
+# the pattern is `interface.*`, the one procd's own reload-interface
+# trigger uses, and `poll` reads the live state to tell the two apart.
+# The action is never `restart`: a restart on an interface event would
+# kill an apply in flight, and an apply that bounces the interface would
+# arm its own rollback.
+service_triggers() {
+    local iface
+    config_load provision
+    config_get iface agent interface
+    [ -n "$iface" ] || return 0
+    procd_add_interface_trigger "interface.*" "$iface" "$(provisiond_init_script)" poll
+}
+
+# This init script as procd invokes it: through /etc/init.d, whether it
+# ran from the rc.d symlink (boot) or directly — the resolution procd.sh
+# makes for its own reload triggers.
+provisiond_init_script() {
+    local script
+    script="$(readlink "$initscript")"
+    echo "/etc/init.d/$(basename "${script:-$initscript}")"
+}
+
+extra_command poll "Start the poll loop when the configured interface is up (the procd interface trigger runs this)"
+
+# The trigger's action. An interface event that finds the interface down
+# (it went down, or it is still coming up) starts nothing — and resends
+# nothing: a definition without the instance would stop a loop that is
+# running, and one with it would start a deferred loop into an interface
+# that is down.
+poll() {
+    local iface
+    config_load provision
+    config_get iface agent interface
+    if [ -n "$iface" ] && [ "$(provisiond_ifstate "$iface")" = down ]; then
+        return 0
+    fi
+    start "$@"
 }

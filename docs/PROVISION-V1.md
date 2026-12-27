@@ -318,7 +318,11 @@ introduces an unrecoverable state.
   (`apps/conwrt-provision-agent/openwrt/provisiond.init` +
   `provision.conf`): the binary lives at `/usr/bin/conwrt-provision-agent`
   (persistent overlay), config at `/etc/config/provision` (server,
-  device_mac, interval), keys + state pinned under `/etc/conwrt/`.
+  device_mac, interval, and `interface` — the one the server is reached
+  over: when it is down at boot the poll loop waits for it and a procd
+  trigger starts it as the interface comes up, instead of a refused
+  first connect; empty means no trigger), keys + state pinned under
+  `/etc/conwrt/`.
   procd respawns the poll loop; the reboot re-assertion and the
   no-touch eventual delivery (host seals a new epoch, the service's
   next poll converges the device) are the acceptance tests.
