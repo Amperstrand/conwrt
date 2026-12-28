@@ -225,11 +225,23 @@ wired side of its bridge (23 of 23 checks):
 - The daily `sync` as a systemd timer on the managing host (`install-timer`),
   so a DST change is corrected the next morning without anyone logging in. On
   an unchanged day `sync` only reads the router.
+- `install` (root, on the managing host): the one copy the timer and a short
+  `erx-device-schedule` command both use, with the router's address kept in
+  `/etc/default/erx-device-schedule` — the operator's file, never the
+  repository's. Two copies of the tool on one host are a hazard, not a
+  backup: the copy behind the timer re-renders the schedule every night, and
+  an older one there refuses, or undoes, what a newer one wrote. `status`
+  says when the timer runs another copy.
 - Bridge mode (a dumb AP or a mesh node): the same hours and the same
   `pause` / `extend` on `ether saddr` / `ether daddr`, in a bridge table of
   the tool's own. It cuts every frame the box bridges for the device, so LAN
   traffic as well as internet traffic.
-- `pause` / `resume`: no internet right now, whatever the clock says.
+- `pause` / `resume`: no internet right now, whatever the clock says. Any
+  device, scheduled or not: one with no hours yet (named by `--device` with a
+  lease, or by `--mac`) gets an entry that holds the pause and nothing else,
+  and `resume` takes it out again instead of putting the device on hours
+  nobody asked for. `resume` says whether the hours it returns to block the
+  device at that moment, and names `extend` when they do.
 - `extend`: "fifteen more minutes" as an absolute `meta time` accept placed ahead
   of the drops; expires by itself and is dropped from the spec by the next `sync`.
 - Several windows per device, each with its own weekdays (school nights versus
