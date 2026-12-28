@@ -120,6 +120,26 @@ Rule: before a rung goes into a ladder, call it — the read-only call,
 from the account that will use it, in the session that writes the ladder
 — and read the switch's own port status for delivery.
 
+### 8. A push that succeeds is not a commit that is published (#1116)
+
+`pr/nr7101-failover` existed on both `Amperstrand/conwrt` and
+`felixfelix-bot/conwrt`. `git push origin HEAD:pr/nr7101-failover` exited 0 and
+printed the usual `remote: Create a pull request for 'pr/nr7101-failover'`
+hint — and updated a branch no PR reads, while the PR went on reporting its
+previous head. Four commits sat on the org remote for a day. The only visible
+signal was a head that did not move, which reads as CI lag.
+
+For a fork-based PR there is no permission error to catch it: the org repo
+accepts the branch. Two facts have to be checked, and neither is in the push
+output — that the remote IS the PR's `.head.repo.full_name`, and that
+`.head.sha` afterwards IS the sha that was pushed. `scripts/push_pr_gate.sh`
+does both (refuses before pushing when the repository disagrees, pushes to the
+ref the PR names rather than one named on the command line, then reads the head
+back: `PUSH_OK` / `HEAD_STALE` / `READBACK_FAILED`).
+
+Rule: publish through the gate. A push you did not read back is a claim, not a
+fact — the same standard `scripts/merge_pr_gate.sh` applies to a merge.
+
 ## Non-findings, recorded so nobody re-plows them
 
 - **"`stop` cannot see a squash merge" is not the explanation.** After
