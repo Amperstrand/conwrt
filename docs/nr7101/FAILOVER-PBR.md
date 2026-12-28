@@ -403,6 +403,38 @@ node's run the *last* missing evidence instead of the only one.
 make failover-netns-e2e                             # ~5s, needs sudo -n
 ```
 
+#### Counting the first datagram of a cold topology (conwrt#1443)
+
+A gate that goes red on setup noise is worse than one that cannot go red: it
+trains the operator to re-run until green, and a real regression then hides in
+the re-run. This one did exactly that, about 1 run in 5, and always on a
+*forward* phase — never on the failover it exists to measure:
+
+```
+E   AssertionError: the control's own forward phase did not deliver; it would prove nothing
+E   assert 3 == (0 + 4)
+```
+
+Where the datagram went: the router's per-leg counter had counted all four
+(`ctr_delta A=4 B=0`), the world received three. `ip neigh` at the miss showed
+the return-path entry in `DELAY` on one side and freshly `REACHABLE` on the
+other — the neighbour was being resolved while the first datagram was in
+flight. Rounds 1+ were perfect, so the loss is *after* the thing the gate
+measures and only on the first burst of a cold topology.
+
+The fix is prime-then-count: `start_sink()` sends until one datagram is seen to
+arrive and records that receipt as `primed`; every phase still demands all of
+its own datagrams, and the run's total is asserted as
+`received() - primed == 3 * BURST` instead of against a literal (which was only
+ever true on a cold path, i.e. only while the flake was possible). A
+`pytest.raises`-free pin lives in `tests/test_nr7101_netns_gate_harness.py`: it
+reads the gate's source, requires the primer and the primed baseline, and
+mutates the source in memory to prove both pins can go red.
+
+Residual, kept rather than papered over: this class will bite any future
+namespace fixture that counts its first packet. A shared prime-then-count
+helper is the right shape when a second caller appears; there is one today.
+
 ### A uci prune does not retract a live rule (conwrt#1214)
 
 pbr compiles every section it finds, so the converge deletes every section in
@@ -679,6 +711,36 @@ at `mode=link` on the candidate it names (conwrt#1226). Without that exception
 the rung fired once — `ifdown wwan` moved the policy to `wwan0`, recorded
 `mode=link` — and the next tick asked "is the policy's leg up?" about `wwan0`,
 got `yes`, refused the rung and reconciled the record to `mode=unknown`.
+
+### The counted phases start from a primed path (conwrt#1443)
+
+The netns gate flaked about **1 run in 5**, always on a *forward* phase — the
+one that proves the path is known-good before any fault is injected:
+
+```
+AssertionError: the control's own forward phase did not deliver; it would prove nothing
+assert 3 == (0 + 4)
+```
+
+A probe that repeated `send(4)` twelve times and read the router's per-leg
+counter next to the world's receipt count showed the loss is **after** the
+counter: `ctr_delta A=4 B=0 receipts=3`, rounds 1–11 perfect. `ip neigh` at the
+moment of the miss had the return-path entry in `DELAY` on one side and freshly
+`REACHABLE` on the other, i.e. the first datagram of a cold topology is lost to
+neighbour resolution.
+
+`start_sink()` therefore primes the path: one datagram, required to be seen to
+arrive, and its receipt count becomes the baseline every phase measures its own
+delta from. Nothing was loosened — each counted phase still demands all of its
+datagrams, and the run total is asserted as `received() - primed == 3 * BURST`
+rather than against a literal that was only true on a cold path.
+
+The primer is a gate, not a warm-up: it retries a bounded number of times and
+**fails the run** when nothing arrives, so a path that never worked cannot set a
+baseline of zero and hand the phases a flake instead of a verdict.
+`test_a_primer_that_never_reaches_the_world_fails_loudly` takes the far end's
+address away for real and requires that failure; mutating the primer to swallow
+it was run and observed red.
 
 ## Known limits
 

@@ -474,7 +474,7 @@ failover-verify: ## NR7101: both-directions fault-injection gate (needs two heal
 ## Usage: make failover-verify HOST=192.0.2.10
 
 failover-tests: ## NR7101: hardware-free tests for the failover role
-	@python3 -m pytest tests/test_nr7101_failover_role.py tests/test_nr7101_failover_hostkey.py -q
+	@python3 -m pytest tests/test_nr7101_failover_role.py tests/test_nr7101_failover_hostkey.py tests/test_nr7101_netns_gate_harness.py -q
 ## Usage: make failover-tests
 
 failover-dataplane: ## NR7101: execute the leg counter + mark policy on a real kernel (netns, needs sudo -n)
