@@ -47,10 +47,17 @@ below will work.
 
 ---
 
-## Stage 1 — reach the router
+## Stage 1 — reach the router, then prove which one it is
 
-Default address is `192.168.1.1`. The image has **no password** on first boot over the factory
-config, so log in and install your key **immediately**:
+The factory image brings `br-lan` up at `192.168.1.1/24`. That is the unit's **default LAN
+address on a direct link**, not an identity: on any shared segment the same address can belong to
+some other box. Measured 2026-12-28: while the bench had no unit, `192.168.1.1` answered as a
+**TollGate portal** on the house LAN (`<title>TollGate Portal</title>`, a different SSH host key).
+So the literal below is only for the very first cable-in login — prove the box before you point a
+`make` target at an address.
+
+The image has **no password** on first boot over the factory config, so log in and install your
+key **immediately**:
 
 ```sh
 ssh root@192.168.1.1      # no password prompt on a factory image
@@ -65,10 +72,21 @@ ssh-copy-id root@192.168.1.1
 Confirm the unit is the one you think it is — on a bench with several identical boxes this matters:
 
 ```sh
-ssh root@192.168.1.1 'cat /tmp/sysinfo/board_name; cat /sys/class/net/eth0/address'
+ssh root@192.168.1.1 'cat /tmp/sysinfo/board_name; cat /tmp/sysinfo/model; cat /sys/class/net/eth0/address'
 ```
 
-**Expect** `zyxel,nr7101` (or similar) and a MAC. Check the MAC against your own record.
+**Expect** `zyxel,nr7101` (or similar), a model string and a MAC. Check the MAC against your own
+record. **Only then** bind the address you proved to a variable, and use that variable everywhere
+below — the snippets assume it is exported in your shell:
+
+```sh
+export UNIT=192.168.1.1       # the address you JUST proved, not a copied default
+```
+
+The failover playbook repeats that proof from the node: its first task refuses anything whose
+`board_name` is not `zyxel,nr7101`, and the first line a run prints is
+`unit-identity: board=... model=... address=...`. If that line names a box you did not intend,
+stop — every measurement after it is about that box.
 
 ---
 
@@ -79,18 +97,18 @@ different failure that would otherwise waste a paid attempt.
 
 ```sh
 # 1. Is the card present and answering? Reads only.
-make esim-gates HOST=192.168.1.1
+make esim-gates HOST="$UNIT"
 
 # 2. Cold re-power: proves the card comes back cleanly from a full power cycle.
 #    This is the single best predictor of a successful install.
-make esim-cold-reset HOST=192.168.1.1
+make esim-cold-reset HOST="$UNIT"
 
 # 3. Can your host reach the SM-DP+ at all? (TLS + routing; any HTTP status passes)
 make esim-dp-reach DP=rsp-3104.idemia.io
 
 # 4. Does the pre-download protocol work end to end, with a DELIBERATELY BOGUS
 #    matching ID? It must end in "Refused" — that is the PASS condition.
-make esim-bogus-proof HOST=192.168.1.1
+make esim-bogus-proof HOST="$UNIT"
 ```
 
 **Expect:** gates `PASS`, cold reset `PASS` with a state sequence, `dp-reach` printing an HTTP
@@ -120,7 +138,7 @@ gates exist.
 Then confirm the profile is installed and enabled:
 
 ```sh
-make esim-relay HOST=192.168.1.1 ARGS='profile list'
+make esim-relay HOST="$UNIT" ARGS='profile list'
 ```
 
 **Expect** your profile listed as `enabled`. If it says `disabled`, enable it before Stage 3.
@@ -130,7 +148,7 @@ make esim-relay HOST=192.168.1.1 ARGS='profile list'
 ## Stage 3 — the cellular data path (one command)
 
 ```sh
-make ecm-wan HOST=192.168.1.1
+make ecm-wan HOST="$UNIT"
 ```
 
 This switches the modem's USB composition to ECM, creates a DHCP WAN interface on `usb0`, adds it
@@ -140,7 +158,7 @@ traffic exist. The play's own report is not the evidence — the assertion is.
 **Expect** the run to pass with the traversal from `--check` earlier, and then:
 
 ```sh
-make ecm-status HOST=192.168.1.1
+make ecm-status HOST="$UNIT"
 ```
 
 **Expect:** `usb0` with a `192.168.225.x` address, a `default via 192.168.225.1 dev usb0` route,
@@ -149,7 +167,7 @@ and `2 packets transmitted, 2 received`.
 If it fails, undo cleanly and investigate — do not leave the unit half-configured:
 
 ```sh
-make ecm-rollback HOST=192.168.1.1
+make ecm-rollback HOST="$UNIT"
 ```
 
 ---
@@ -204,12 +222,12 @@ ping -c 3 -I phy0-sta0 1.1.1.1
 ## Stage 5 — verify you are done
 
 ```sh
-make ecm-status HOST=192.168.1.1
+make ecm-status HOST="$UNIT"
 ```
 
 Plus the two things `ecm-status` cannot tell you:
 
-- **The node's own internet:** `ssh root@192.168.1.1 'ping -c 3 1.1.1.1'`
+- **The node's own internet:** `ssh root@$UNIT 'ping -c 3 1.1.1.1'`
 - **A LAN client's internet:** point a laptop at an NR7101 LAN port and browse. Nothing substitutes
   for this — a working router is not the same as a working gateway.
 
@@ -230,25 +248,25 @@ know that you are changing the design, and scope it to the interface you mean.
 # 0 — tooling (free)
 make esim-check && make ecm-check && make esim-tests
 
-# 1 — reach the unit
+# 1 — reach the unit, prove the box, then export UNIT=<proven address>
 ssh-copy-id root@192.168.1.1
 
 # 2 — free gates, in order (NO code spent)
-make esim-gates       HOST=192.168.1.1
-make esim-cold-reset  HOST=192.168.1.1
+make esim-gates       HOST="$UNIT"
+make esim-cold-reset  HOST="$UNIT"
 make esim-dp-reach    DP=rsp-3104.idemia.io
-make esim-bogus-proof HOST=192.168.1.1
+make esim-bogus-proof HOST="$UNIT"
 
 # 3 — the paid step (manual, once, after all four gates pass)
 lpac profile download -s <sm-dp+> -m <matching-id> -i <imei>
-make esim-relay HOST=192.168.1.1 ARGS='profile list'
+make esim-relay HOST="$UNIT" ARGS='profile list'
 
 # 4 — the data path (one command)
-make ecm-wan    HOST=192.168.1.1
-make ecm-status HOST=192.168.1.1
+make ecm-wan    HOST="$UNIT"
+make ecm-status HOST="$UNIT"
 ```
 
-**Rollback:** `make ecm-rollback HOST=192.168.1.1` restores the previous USB composition and removes
+**Rollback:** `make ecm-rollback HOST="$UNIT"` restores the previous USB composition and removes
 the WAN config. It does not touch your eSIM profile.
 
 ---

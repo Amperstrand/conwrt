@@ -204,6 +204,12 @@ this role, and nothing auto-repins. An existing bench whose pin was keyed on the
 old address needs one deliberate re-pin, documented in
 `docs/nr7101/FAILOVER-PBR.md`.
 
+The first line a run prints names the box it is on
+(`unit-identity: board=zyxel,nr7101 model=... address=...`), read from the node
+before any write (conwrt#1480). `HOST=` is an address; on 2026-12-28 the
+tutorial's address answered as a TollGate portal while the bench had no unit, so
+a green run that cannot name its seat is a run about an unknown device.
+
 The role asserts, from the node:
 
 - a pbr chain exists in the **live** nft ruleset (a committed uci file is not a

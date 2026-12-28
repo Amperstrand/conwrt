@@ -33,6 +33,30 @@
   changed_when: false
   failed_when: failover_board.stdout | trim != "zyxel,nr7101"
 
+- name: Read the model for the seat line (read-only)
+  # conwrt#1480. The identity gate above fails closed on other hardware, but a
+  # GREEN run used to say nothing about the box it measured: `HOST=` is an
+  # address, and on 2026-12-28 the address in the tutorial answered as a
+  # TollGate portal while the bench host had no unit at all. The model comes
+  # from a second read rather than from the gate's stdout, because that stdout
+  # is what `failed_when` compares to `zyxel,nr7101` and widening it would make
+  # the gate accept a decorated line.
+  ansible.builtin.raw: |
+    model="$(cat /tmp/sysinfo/model 2>/dev/null)"
+    if [ -z "$model" ]; then
+      model="$(tr -d '\000' </proc/device-tree/model 2>/dev/null)"
+    fi
+    printf '%s\n' "${model:-unreadable}"
+  register: failover_unit_model
+  changed_when: false
+
+- name: Name the unit this run is on, before the first write
+  ansible.builtin.debug:
+    msg: >-
+      unit-identity: board={{ failover_board.stdout | trim }}
+      model={{ failover_unit_model.stdout | trim }}
+      address={{ ansible_host | default(inventory_hostname) }}
+
 - name: Refuse an alias that would key the pin on something other than a seat
   # conwrt#1466: the alias becomes a known_hosts entry name. A serial, a MAC or
   # an address there would (a) put a unit identifier in the repo and (b) re-key
