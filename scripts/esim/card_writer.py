@@ -64,8 +64,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import NoReturn
 
 EXIT_OK = 0
 EXIT_USAGE = 1
@@ -181,7 +183,7 @@ def parse_pcsc_scan(text: str) -> dict:
     return found
 
 
-def mss_guard(env: dict | None = None) -> str | None:
+def mss_guard(env: Mapping[str, str] | None = None) -> str | None:
     """Why the current LPAC_CUSTOM_ES10X_MSS makes a download unsafe, or None."""
     env = os.environ if env is None else env
     raw = env.get(ENV_MSS)
@@ -534,7 +536,8 @@ def emit(args, text: str, obj=None) -> None:
         print(text)
 
 
-def fail(msg: str, code: int) -> None:
+def fail(msg: str, code: int) -> NoReturn:
+    """Print the refusal and exit; the type checker relies on this not returning."""
     print(f"esim-card: {msg}", file=sys.stderr)
     raise SystemExit(code)
 

@@ -210,7 +210,8 @@ def test_eid_gate():
     assert cw.eid_gate(EID, EID.lower()) is None
     refusal = cw.eid_gate(EID, OTHER_EID)
     assert refusal and OTHER_EID not in refusal and EID in refusal
-    assert "Nothing was spent" in cw.eid_gate(EID, None)
+    no_expect = cw.eid_gate(EID, None)
+    assert no_expect and "Nothing was spent" in no_expect
 
 
 def test_confirm_matches_needs_the_tail():
@@ -227,7 +228,8 @@ def test_enable_variants_and_notification_order():
 
 def test_new_profile_iccid_and_redact():
     before, after = [_profile("1", "a")], [_profile("1", "a"), _profile("2", "b")]
-    assert cw.new_profile_iccid(before, after)["iccid"] == "2"
+    found = cw.new_profile_iccid(before, after)
+    assert found is not None and found["iccid"] == "2"
     assert cw.new_profile_iccid(after, after) is None
     assert cw.redact_args(["profile", "download", "-a", CODE, "-c", "x"], [CODE]) == \
         ["profile", "download", "-a", cw.REDACTED, "-c", cw.REDACTED]
@@ -239,13 +241,14 @@ def test_select_reader_rules():
         return [cw.Reader(i, n, present, atr) for i, (n, present, atr) in enumerate(spec)]
 
     picked, why = cw.select_reader(readers(READERS))
-    assert picked.index == 1 and "T=0" in why
+    assert picked is not None and picked.index == 1 and "T=0" in why
     assert cw.select_reader([])[1].startswith("no PC/SC readers")
     assert "no reader holds a card" in cw.select_reader(readers([("A", False, None)]))[1]
     assert "presence unknown" in cw.select_reader(readers([("A", None, None)]))[1]
     assert "T=1" in cw.select_reader(readers([("A", True, ATR_T1)]))[1]
     assert "pass --reader" in cw.select_reader(readers([("A", True, ATR_T0), ("B", True, ATR_T0)]))[1]
-    assert cw.select_reader(readers(READERS), "Reader A")[0].index == 0
+    by_name = cw.select_reader(readers(READERS), "Reader A")[0]
+    assert by_name is not None and by_name.index == 0
     assert cw.select_reader(readers(READERS), "9")[0] is None
 
 
