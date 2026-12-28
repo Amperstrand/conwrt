@@ -432,8 +432,18 @@ def test_command_is_wired_into_the_conwrt_cli(monkeypatch, capsys):
     args = cli._build_parser().parse_args(["esim-card", "info", "--json"])
     assert args.card_command == "info" and args.func is cw.cmd_esim_card
     # through the package entry point: a known command dispatches instead of falling back to flash
+    monkeypatch.setattr(cw, "lpac_bin", lambda: sys.executable)  # CI has no lpac on PATH
     monkeypatch.setattr(cw, "lpac_readers", lambda: [])
     monkeypatch.setattr(sys, "argv", ["conwrt", "esim-card", "readers"])
     import conwrt
     assert conwrt.main() == cw.EXIT_OK
     assert "no PC/SC readers" in capsys.readouterr().out
+
+
+def test_the_cli_builds_without_the_esim_package(monkeypatch):
+    """The ipk ships conwrt/ alone; its CLI must still come up."""
+    from conwrt import cli
+    monkeypatch.setitem(sys.modules, "esim", None)  # importing `esim` now raises ImportError
+    parser = cli._build_parser()
+    assert "esim-card" not in [a.dest for a in parser._actions]  # simply absent, no crash
+    assert parser.parse_args(["list"]).command == "list"

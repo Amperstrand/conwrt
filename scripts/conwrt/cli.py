@@ -504,8 +504,14 @@ def _build_parser() -> argparse.ArgumentParser:
                                     help="side-load onto the router at IP (scp -O + tar)")
     esim_bundle_parser.set_defaults(func=esim_bundle_mod.cmd_esim_bundle)
 
-    from esim import card_writer as card_writer_mod
-    card_writer_mod.add_cli(subparsers)
+    # Host-side only: the ipk ships the CLI without the esim package, and its
+    # extracted CLI must still build a parser (tests/test_build_ipk.py).
+    try:
+        from esim import card_writer as card_writer_mod
+    except ImportError:
+        card_writer_mod = None
+    if card_writer_mod is not None:
+        card_writer_mod.add_cli(subparsers)
 
     from conwrt import cmd_overlay as overlay_mod
     overlay_parser = subparsers.add_parser(

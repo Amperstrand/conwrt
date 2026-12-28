@@ -21,6 +21,9 @@ conwrt esim-card label <ICCID> <LABEL>  |  enable <ICCID>  |  notify            
 
 Standalone, without the conwrt CLI: `python3 scripts/esim/card_writer.py <command>`.
 
+It is host-side: the ipk ships the CLI without the `esim` package, so on a
+router `conwrt esim-card` is simply not listed.
+
 ## Why a tool and not a one-liner
 
 Each step is one `lpac` command, and a one-liner for each of them exists. The
