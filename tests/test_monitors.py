@@ -680,11 +680,15 @@ class TestTeardownMonitors(TestCase):
         _teardown_monitors(None, None, link_mon, link_thr)
         assert not link_thr.is_alive()
 
+    # Popen is patched too: with scapy "present" but not importable, the pcap
+    # monitor is tcpdump's, and the real one is `sudo -n tcpdump` on the host
+    # (tests/host_guard.py).
     @patch("conwrt.monitors.has_tcpdump", return_value=True)
     @patch("conwrt.monitors.has_scapy", return_value=True)
+    @patch("conwrt.monitors.subprocess.Popen")
     @patch("conwrt.monitors.time.sleep")
     @patch("conwrt.monitors.get_link_state", MagicMock(return_value=True))
-    def test_teardown_stops_both_monitors(self, _mock_sleep, _mock_scapy, _mock_tcpdump):
+    def test_teardown_stops_both_monitors(self, _mock_sleep, _mock_popen, _mock_scapy, _mock_tcpdump):
         q: queue.Queue = queue.Queue()
         args = argparse.Namespace(router_mac="", uboot_mac="", silence_timeout=30, no_pcap=False)
         profile = SimpleNamespace(recovery_ip="192.168.1.1", zycast_multicast_group="", zycast_multicast_port=0)
@@ -704,9 +708,10 @@ class TestMonitorLifecycle(TestCase):
 
     @patch("conwrt.monitors.has_tcpdump", return_value=True)
     @patch("conwrt.monitors.has_scapy", return_value=True)
+    @patch("conwrt.monitors.subprocess.Popen")
     @patch("conwrt.monitors.time.sleep")
     @patch("conwrt.monitors.get_link_state", MagicMock(return_value=True))
-    def test_context_manager_yields_monitors(self, _mock_sleep, _mock_scapy, _mock_tcpdump):
+    def test_context_manager_yields_monitors(self, _mock_sleep, _mock_popen, _mock_scapy, _mock_tcpdump):
         q: queue.Queue = queue.Queue()
         args = argparse.Namespace(router_mac="", uboot_mac="", silence_timeout=30, no_pcap=False)
         profile = SimpleNamespace(recovery_ip="192.168.1.1", zycast_multicast_group="", zycast_multicast_port=0)
@@ -727,8 +732,10 @@ class TestMonitorLifecycle(TestCase):
 
     @patch("conwrt.monitors.has_tcpdump", return_value=True)
     @patch("conwrt.monitors.has_scapy", return_value=True)
+    @patch("conwrt.monitors.subprocess.Popen")
+    @patch("conwrt.monitors.time.sleep")
     @patch("conwrt.monitors.get_link_state", MagicMock(return_value=True))
-    def test_context_manager_teardown_on_exit(self, _mock_scapy, _mock_tcpdump):
+    def test_context_manager_teardown_on_exit(self, _mock_sleep, _mock_popen, _mock_scapy, _mock_tcpdump):
         q: queue.Queue = queue.Queue()
         args = argparse.Namespace(router_mac="", uboot_mac="", silence_timeout=30, no_pcap=False)
         profile = SimpleNamespace(recovery_ip="192.168.1.1", zycast_multicast_group="", zycast_multicast_port=0)

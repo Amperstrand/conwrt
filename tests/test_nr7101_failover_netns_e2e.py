@@ -109,16 +109,11 @@ FAILCLOSED_METRIC = 42760
 
 pytestmark = [
     pytest.mark.integration,
-    pytest.mark.skipif(
-        not sys.platform.startswith("linux")
-        or not shutil.which("ip")
-        or not shutil.which("nft")
-        or not shutil.which("ping")
-        or not shutil.which("unshare")
-        or not os.path.exists(PYTHON)
-        or subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0,
-        reason="needs Linux, iproute2, nft, ping, unshare, /usr/bin/python3 and passwordless sudo",
-    ),
+    # The probes (sudo, iproute2) run in the fixture — when a test is about to
+    # run, never at import, which happens for every run, `--collect-only` and
+    # `-m "not integration"` included (tests/conftest.py::passwordless_sudo;
+    # tests/test_host_guard.py fails a module that probes at import again).
+    pytest.mark.usefixtures("passwordless_sudo"),
     # Same trap as #1033: as root this test would run every time and prove
     # nothing about the path a normal user takes.
     pytest.mark.skipif(
@@ -578,8 +573,16 @@ class Topology:
             "table", str(TABLE_A))
 
 
+def _needs_netns_tools() -> None:
+    """The rest of what this module needs, asked when a test is about to run."""
+    missing = [tool for tool in ("nft", "ping", "unshare") if not shutil.which(tool)]
+    if missing or not os.path.exists(PYTHON):
+        pytest.skip(f"needs nft, ping, unshare and {PYTHON} (missing: {', '.join(missing) or PYTHON})")
+
+
 @pytest.fixture()
 def topo(tmp_path: Path):
+    _needs_netns_tools()
     t = Topology(tmp_path, STUB_PBR_INIT)
     t.build()
     try:
@@ -592,6 +595,7 @@ def topo(tmp_path: Path):
 @pytest.fixture()
 def topo_frozen_init(tmp_path: Path):
     """Same topology, but the pbr seam is a no-op: the mark can never move."""
+    _needs_netns_tools()
     t = Topology(tmp_path, STUB_PBR_INIT_NOOP)
     t.build()
     try:

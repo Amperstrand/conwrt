@@ -217,7 +217,11 @@ run_e2e() {
     log "running hardware e2e against $CONWRT_DEVICE_IP → $dir"
 
     status=FAIL
-    if python3 -m pytest tests/e2e -v --junitxml="$dir/junit.xml" 2>&1 | tee "$dir/pytest.log"; then
+    # --allow-host: the hardware tier's tests carry no tier marker, and a
+    # flash against a real router puts its client address on THIS host's
+    # interface by design — the unit tier's host guard (tests/host_guard.py)
+    # stands back for the run, as it does for the integration/bench/live tiers.
+    if python3 -m pytest tests/e2e -v --allow-host --junitxml="$dir/junit.xml" 2>&1 | tee "$dir/pytest.log"; then
         status=PASS
     fi
     summary="$(junit_summary "$dir/junit.xml" 2>/dev/null || echo 'see pytest.log')"

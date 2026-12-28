@@ -62,14 +62,9 @@ TABLE_A, TABLE_B, TABLE_EMPTY = 100, 101, 102
 
 pytestmark = [
     pytest.mark.integration,
-    pytest.mark.skipif(
-        not sys.platform.startswith("linux")
-        or not shutil.which("ip")
-        or not shutil.which("nft")
-        or not shutil.which("python3")
-        or subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode != 0,
-        reason="needs Linux, iproute2, nft, python3 and passwordless sudo (isolated netns)",
-    ),
+    # The probes (sudo, nft) run in the fixture — when a test is about to run,
+    # never at import, which happens for every run (tests/conftest.py::passwordless_sudo).
+    pytest.mark.usefixtures("passwordless_sudo"),
     # Same trap as #1033: as root this test ran every time and proved nothing
     # about the path a normal user takes. Namespaces need sudo anyway.
     pytest.mark.skipif(
@@ -77,6 +72,12 @@ pytestmark = [
         reason="run as a normal user; the fixture sudo's for every namespaced command",
     ),
 ]
+
+
+def _needs_nft():
+    """Asked when a test is about to run (the `topo` fixture), not at import."""
+    if not shutil.which("nft"):
+        pytest.skip("needs nft (isolated netns)")
 
 
 def _sh(*cmd: str, timeout: int = 30) -> subprocess.CompletedProcess[str]:
@@ -255,6 +256,7 @@ class Topology:
 
 @pytest.fixture()
 def topo(tmp_path: Path):
+    _needs_nft()
     t = Topology(tmp_path)
     t.build()
     try:

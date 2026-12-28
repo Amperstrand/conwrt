@@ -5,6 +5,7 @@ device — the switch stream and the local neighbor lookup are injected.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 import types
@@ -378,14 +379,35 @@ def test_door_egress_leaves_an_alias_it_did_not_add(monkeypatch):
     assert not any("addr add" in " ".join(c) or "addr del" in " ".join(c) for c in calls)
 
 
+def _direct_ifaces_answer(monkeypatch, addrs: str = "1") -> None:
+    """`main()` counts the direct interface's addresses (`ip -4 addr show dev
+    … | grep -c 'inet '`) on the host before it checks the egress of either
+    IP: answered here — the host's interfaces are not the test's to read
+    (tests/host_guard.py)."""
+    run = subprocess.run
+
+    def answering(cmd, **kw):
+        if isinstance(cmd, list) and cmd[:2] == ["sh", "-c"] and "addr show dev" in cmd[2]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=addrs, stderr="")
+        return run(cmd, **kw)
+
+    monkeypatch.setattr(recover_bay.subprocess, "run", answering)
+
+
 def test_direct_mode_refuses_a_shadowed_recovery_ip(monkeypatch, capsys):
+    _direct_ifaces_answer(monkeypatch)
     monkeypatch.setattr(recover_bay, "route_egress", lambda ip: "enp2s0.999")
+    # The door is not the one shadowed here: said so, so door_egress does not
+    # borrow the door alias on THIS host (`ip addr add … dev eth0.1006`) to
+    # find out (tests/host_guard.py).
+    monkeypatch.setattr(recover_bay, "door_egress", lambda ip, iface: "eth0.1006")
     rc = recover_bay.main(["--image", "x.bin", "--direct-iface", "eth0.1006"])
     assert rc == 5
     assert "REFUSED — recovery IP 192.168.0.1 routes via enp2s0.999" in capsys.readouterr().out
 
 
 def test_direct_mode_refuses_a_shadowed_door_ip(monkeypatch, capsys):
+    _direct_ifaces_answer(monkeypatch)
     monkeypatch.setattr(recover_bay, "route_egress", lambda ip: "eth0.1006")
     monkeypatch.setattr(recover_bay, "door_egress", lambda ip, iface: "enp2s0.999")
     rc = recover_bay.main(["--image", "x.bin", "--direct-iface", "eth0.1006"])
@@ -408,8 +430,9 @@ def test_trunk_flags_go_together_and_switch_mode_needs_its_bay(argv):
     assert e.value.code == 2
 
 
-def _one_line_of(shell_cmd: str) -> str:
-    proc = subprocess.Popen(["sh", "-c", shell_cmd], stdout=subprocess.PIPE, text=True)
+def _one_line_of(shell_cmd: str, path: str | None = None) -> str:
+    env = {**os.environ, "PATH": path} if path else None
+    proc = subprocess.Popen(["sh", "-c", shell_cmd], stdout=subprocess.PIPE, text=True, env=env)
     try:
         return proc.stdout.readline().strip()
     finally:
@@ -417,10 +440,15 @@ def _one_line_of(shell_cmd: str) -> str:
         proc.wait(timeout=10)
 
 
-def test_local_poll_loop_reports_a_missing_interface_as_unknown():
+def test_local_poll_loop_reports_a_missing_interface_as_unknown(tmp_path):
     """An interface that cannot be read is not a link drop: only the kernel
-    saying 0 may arm a cycle (loopback address, nothing leaves the host)."""
-    line = _one_line_of(recover_bay.poller_cmd("lo", "doesnotexist0", "127.0.0.1"))
+    saying 0 may arm a cycle (loopback address, nothing leaves the host).
+    The loop's `ip neigh` is a stand-in under tmp_path: the host's own
+    neighbour table is not the test's to read (tests/host_guard.py)."""
+    (tmp_path / "ip").write_text("#!/bin/sh\nexit 0\n")
+    (tmp_path / "ip").chmod(0o755)
+    line = _one_line_of(recover_bay.poller_cmd("lo", "doesnotexist0", "127.0.0.1"),
+                        path=f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     assert line == "POLL C=? N=none"
 
 

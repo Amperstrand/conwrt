@@ -162,7 +162,21 @@ class TestDefaultRouteCheck(unittest.TestCase):
         self.assertEqual(dr[0].status, "pass")
 
 
+def _no_host_reads(case: unittest.TestCase) -> None:
+    """run_preflight_checks reads the interface (`ip addr show en6`,
+    `ifconfig en6`) and the default route off the machine it runs on — a
+    machine the tests do not read either (tests/host_guard.py). The classes
+    that are about the image and the key, not the interface, answer those
+    reads with nothing, once for the whole class."""
+    run = patch("flash.preflight.subprocess.run", return_value=MagicMock(returncode=1, stdout=""))
+    run.start()
+    case.addCleanup(run.stop)
+
+
 class TestSSHKeyCheck(unittest.TestCase):
+    def setUp(self) -> None:
+        _no_host_reads(self)
+
     @patch("flash.preflight.os.path.isfile", return_value=False)
     def test_ssh_key_missing_request_image(self, _mock_isfile: MagicMock) -> None:
         results = run_preflight_checks("en6", _profile(), "/tmp/fw.bin", ssh_key_path="/no/key.pub", request_image=True)
@@ -193,6 +207,9 @@ class TestSSHKeyCheck(unittest.TestCase):
 
 
 class TestImageCheck(unittest.TestCase):
+    def setUp(self) -> None:
+        _no_host_reads(self)
+
     @patch("flash.preflight.os.path.isfile", return_value=False)
     def test_image_missing(self, _mock_isfile: MagicMock) -> None:
         results = run_preflight_checks("en6", _profile(), "/no/fw.bin")

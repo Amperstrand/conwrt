@@ -180,10 +180,25 @@ def _rootfs_usable() -> bool:
     return probe.returncode == 0
 
 
-pytestmark = pytest.mark.skipif(
-    not _rootfs_usable(),
-    reason="CONWRT_UCI_ROOTFS must name a rootfs with shipped uci reachable via sudo -n",
-)
+@pytest.fixture(scope="module")
+def rootfs_usable() -> str:
+    """Asked when a test of this module is about to run — never at import, which
+    happens for every run, `--collect-only` included (tests/host_guard.py: the
+    probe is `sudo -n`, and the unit tier's host guard refuses it at collection)."""
+    if not _rootfs_usable():
+        pytest.skip("CONWRT_UCI_ROOTFS must name a rootfs with shipped uci reachable via sudo -n")
+    return ROOTFS
+
+
+pytestmark = [
+    pytest.mark.usefixtures("rootfs_usable"),
+    # These tests' purpose IS a host command: the shipped uci(1) runs through
+    # `sudo -n chroot` into an extracted, root-only rootfs on this host
+    # (CONWRT_UCI_ROOTFS) — the one thing the module qualifies.
+    pytest.mark.host_command(
+        reason="a qualification against an extracted OpenWrt rootfs on this host: its uci runs "
+               "through sudo -n chroot, which needs the host's sudo and a root-owned tree"),
+]
 
 EXPECTED_RC_CHANGES = 1
 

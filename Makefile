@@ -152,8 +152,11 @@ test: ## Fast unit tier (~1 min): excludes QEMU-backed integration tests, live A
 	# hard per-test cap (issue #563): a hung test (one spawns an ssh that
 	# never returns on CI runners) must fail RED with its NAME, not hang
 	# the job forever and block merges
-	@pytest tests -m "not integration and not bench and not live" --timeout=120 --timeout-method=signal
-	@pytest tests/integration/test_use_cases_dry_run.py -q
+	# Under an unprivileged user + network namespace where the host allows one
+	# (scripts/test-in-namespace.sh probes once, harmlessly); plain, and says so,
+	# where it does not. The tier's host guard is on either way (tests/host_guard.py).
+	@scripts/test-in-namespace.sh pytest tests -m "not integration and not bench and not live" --timeout=120 --timeout-method=signal
+	@scripts/test-in-namespace.sh pytest tests/integration/test_use_cases_dry_run.py -q
 	@$(MAKE) smoke
 	@$(MAKE) check-bats
 

@@ -1440,24 +1440,38 @@ def test_streamed_and_as_a_file_say_the_same_thing(unit):
 # --------------------------------------------------------------------------
 # 15. under the shell of the unit
 # --------------------------------------------------------------------------
-def busybox_ash_takes_its_applets(busybox: str = "busybox") -> bool:
+def busybox_ash_takes_its_applets(busybox: str = "busybox", folder: Path | None = None) -> bool:
     """Does this host's BusyBox ash run an applet before anything on PATH?
 
     A build option answers that (``FEATURE_SH_STANDALONE``), not the version:
     the Ubuntu 1.36.1 read on 2026-12-05 does, and the same version built
     without it does not (#1087, #1104). One probe per host: a stub ``ip``
     first on PATH. If ash answers with it, the applets do not win.
+
+    ``folder`` is where the stub goes: a test passes one under pytest's temp
+    dir, which is how the unit tier's host guard tells the test's own
+    stand-in from the host's ``ip`` (tests/host_guard.py); a scratch
+    directory of its own otherwise.
     """
-    with tempfile.TemporaryDirectory() as folder:
-        stub = Path(folder) / "ip"
-        stub.write_text("#!/bin/sh\necho STUB\n")
-        stub.chmod(0o755)
-        env = {**os.environ, "PATH": f"{folder}:{os.environ.get('PATH', os.defpath)}"}
-        try:
-            r = subprocess.run([busybox, "sh", "-c", "ip"], env=env, capture_output=True, text=True, timeout=30)
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        return "STUB" not in r.stdout
+    if folder is not None:
+        return _ash_probe(busybox, folder)
+    with tempfile.TemporaryDirectory() as scratch:
+        return _ash_probe(busybox, Path(scratch))
+
+
+def _ash_probe(busybox: str, folder: Path) -> bool:
+    folder.mkdir(parents=True, exist_ok=True)
+    stub = folder / "ip"
+    stub.write_text("#!/bin/sh\necho STUB\n")
+    stub.chmod(0o755)
+    env = {**os.environ, "PATH": f"{folder}:{os.environ.get('PATH', os.defpath)}"}
+    try:
+        r = subprocess.run([busybox, "sh", "-c", "ip"], env=env, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    finally:
+        stub.unlink(missing_ok=True)
+    return "STUB" not in r.stdout
 
 
 @pytest.mark.skipif(not shutil.which("busybox"), reason="busybox is not installed")
@@ -1468,7 +1482,8 @@ def test_under_busybox_ash_what_does_not_read_an_applet_is_said_as_under_dash(un
     unit.shell = ["busybox", "sh"]
     (unit.stubs / "calls").unlink()
     ash = unit.run()
-    if busybox_ash_takes_its_applets():
+    probe_dir = unit.stubs.parent / "ash-probe"        # under pytest's temp dir: the guard's stand-in root
+    if busybox_ash_takes_its_applets(folder=probe_dir):
         # The host's `ip` has no wwand0 and the host's logread has no syslog buffer.
         assert lines_of(ash, "FAIL") == [
             "no IPv4 address on wwand0: the context is CONNECTED and the address did not arrive. /tmp/fake-etc-init.d/wwand restart asks for it again",
@@ -1517,7 +1532,7 @@ def test_under_busybox_ash_what_does_not_read_an_applet_is_said_as_under_dash(un
         return kept
 
     assert read_lines(ash) == read_lines(dash)
-    if busybox_ash_takes_its_applets():
+    if busybox_ash_takes_its_applets(folder=probe_dir):
         # And nothing was sent: the only stubs that record are the ones ash does not take over.
         assert "ping" not in " ".join(unit.calls()) and "nslookup" not in " ".join(unit.calls())
 
