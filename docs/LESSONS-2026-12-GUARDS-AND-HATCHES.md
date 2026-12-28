@@ -135,7 +135,9 @@ output — that the remote IS the PR's `.head.repo.full_name`, and that
 `.head.sha` afterwards IS the sha that was pushed. `scripts/push_pr_gate.sh`
 does both (refuses before pushing when the repository disagrees, pushes to the
 ref the PR names rather than one named on the command line, then reads the head
-back: `PUSH_OK` / `HEAD_STALE` / `READBACK_FAILED`).
+back: `PUSH_OK` / `HEAD_STALE` / `READBACK_FAILED`). `--dry-run` answers the
+identity question alone — which repository would this remote publish to — and
+stops before touching anything.
 
 Rule: publish through the gate. A push you did not read back is a claim, not a
 fact — the same standard `scripts/merge_pr_gate.sh` applies to a merge.

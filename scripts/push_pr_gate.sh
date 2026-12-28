@@ -28,15 +28,17 @@
 #
 # Usage:
 #   scripts/push_pr_gate.sh --repo OWNER/NAME --pr N --remote NAME --ref REF \
-#       [--checkout DIR]
+#       [--checkout DIR] [--dry-run]
 #     --repo      the GitHub repository the PR lives in; every gh call names it
 #     --pr        the pull request number
 #     --remote    a git remote of the checkout (e.g. fork, origin)
 #     --ref       the local ref (branch or sha) to publish
 #     --checkout  a checkout of the repository (default: the one this script
 #                 lives in)
+#     --dry-run   answer the identity question and stop: no push, no branch
 #
 # Verdicts, one line each: PUSH_OK (the PR's head is the sha this run pushed),
+# DRY_OK (--dry-run: that remote IS the PR's head repository, nothing pushed),
 # HEAD_STALE (the push ran and the PR still reports another head — the wrong
 # remote, or a PR that reads a fork you do not hold), READBACK_FAILED (the push
 # ran, the PR's head could not be read back: read it by hand).
@@ -58,6 +60,7 @@ REPO=''
 PR=''
 REMOTE=''
 REF=''
+DRY_RUN=0
 CHECKOUT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 while [ $# -gt 0 ]; do
@@ -72,6 +75,7 @@ while [ $# -gt 0 ]; do
                 --checkout) CHECKOUT="$2" ;;
             esac
             shift 2 ;;
+        --dry-run) DRY_RUN=1; shift ;;
         *) usage "unknown arg: $1" ;;
     esac
 done
@@ -139,6 +143,11 @@ fi
 # The destination is the ref the PR reads, never one named on the command line.
 dest="refs/heads/$pr_ref"
 echo "pre: pr=$PR head=$pr_repo:$pr_ref sha=$sha state=$pr_state"
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    echo "DRY_OK: remote '$REMOTE' is $slug = the head of PR #$PR; would push $sha to $dest (nothing was pushed)"
+    exit 0
+fi
 
 prc=0
 git -C "$CHECKOUT" push "$REMOTE" "$sha:$dest" || prc=$?

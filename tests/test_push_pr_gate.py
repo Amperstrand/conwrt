@@ -241,3 +241,17 @@ def test_already_pushed_is_green_not_red(rig):
 def test_the_gate_refuses_an_unknown_remote(rig):
     r = rig.run("--remote", "nope", "--ref", BRANCH)
     assert r.returncode == 2, r.stdout + r.stderr
+
+
+def test_dry_run_answers_the_question_without_pushing(rig):
+    """An operator wants the identity check alone: no branch, no push."""
+    r = rig.run("--remote", "fork", "--ref", BRANCH, "--dry-run")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "DRY_OK" in r.stdout
+    assert rig.remote_sha(rig.head_bare) == "", "dry-run pushed"
+
+
+def test_dry_run_still_refuses_the_wrong_repository(rig):
+    r = rig.run("--remote", "origin", "--ref", BRANCH, "--dry-run")
+    assert r.returncode == 7, r.stdout + r.stderr
+    assert "REFUSED" in r.stderr
