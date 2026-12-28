@@ -28,6 +28,7 @@ INIT = ROLE / "files/nr7101-failover.init"
 PLAYBOOK = REPO / "ansible/playbooks/nr7101-failover.yml"
 MAKEFILE = REPO / "Makefile"
 DATAPLANE = REPO / "tests/test_nr7101_failover_dataplane.py"
+ONBOARDING = REPO / "docs/nr7101/ONBOARDING-TUTORIAL.md"
 
 
 def read(path: pathlib.Path) -> str:
@@ -2538,3 +2539,48 @@ def test_the_doc_names_the_mode_the_gate_prints():
             f"{path.name} does not say what a degraded run prints"
         )
         assert "degraded" in body
+
+
+# --- conwrt#1480: a run must say which unit it was on ----------------------
+#
+# On 2026-12-28 the tutorial's `HOST=192.168.1.1` pointed at a TollGate portal
+# and the bench host had no unit at all. Two separate holes: the docs handed out
+# a literal address as if it named the unit, and a passing run never printed the
+# seat it was measured on. The identity gate existed, but a *green* run proved
+# nothing about which box it had touched.
+
+
+def test_the_run_names_the_unit_before_the_first_write():
+    """A wrong seat must read as one line, not as a red task with no clue.
+
+    The identity gate refuses non-NR7101 hardware, but only says so when it
+    fails. Print board and model after that gate and before any uci write, so
+    the evidence line and the run sit on the same device.
+    """
+    body = read(TASKS)
+    assert "unit-identity:" in body, "a run never says which unit it is on"
+    named = body.index("unit-identity:")
+    assert body.index("board_name") < named, "the identity gate runs after the naming"
+    writes = [i for i in (body.find("uci -q set"), body.find("uci set"), body.find("reload_config")) if i != -1]
+    assert writes, "the role has no write to guard; this test's premise moved"
+    assert named < min(writes), "the unit is named only after the first write"
+
+
+def test_the_named_seat_carries_a_model_not_just_the_board():
+    body = read(TASKS)
+    named = body.index("unit-identity:")
+    head = body[:named]
+    assert "/tmp/sysinfo/model" in head, "the seat line has no model to read"
+
+
+def test_onboarding_never_hands_out_the_factory_address_as_the_unit():
+    """`HOST=192.168.1.1` was copy-pasted onto a shared LAN where that address
+    is a TollGate portal. The tutorial must prove the seat once, bind it to a
+    variable, and use the variable in every later command."""
+    body = read(ONBOARDING)
+    assert "HOST=192.168.1.1" not in body, "the tutorial still offers the literal as HOST="
+    assert "UNIT=" in body, "the tutorial has no proven-seat variable to use"
+    assert body.index("board_name") < body.index("UNIT="), (
+        "the address is bound before the seat is proven"
+    )
+    assert "HOST=\"$UNIT\"" in body, "the later commands do not use the proven seat"
