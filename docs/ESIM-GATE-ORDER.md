@@ -5,6 +5,10 @@ Status: species-level reference. The gates themselves are executable in
 this document states the order as a contract so a second model does not
 rediscover it by spending an activation code.
 
+The card-in-a-desktop-reader path is a different route with its own tool and
+its own refusals: `conwrt esim-card`, described in
+[ESIM-CARD-WRITER.md](ESIM-CARD-WRITER.md).
+
 ## Why this file exists
 
 Every gate in that script is a mistake that was paid for at least once. What
