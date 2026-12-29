@@ -1,10 +1,11 @@
 # Content filter — DNS null-zones (proven), limits, and the ad-blocking design
 
 Use case: `content_filter` (`scripts/use_cases/content_filter.py`).
-Status: **global block proven live 2026-12-29** (below). Ad-domain blocklists:
-**spike proven live 2026-12-29** on the same device (HaGeZi Light, 101k
-entries, runtime-only conf-dir carrier — numbers below); the keeper design
-follows. Per-device blocking: designed, not yet proven.
+Status: **global block proven live 2026-12-29** (below). Ad-domain
+blocklists: **proven live the same day** on the same device — a runtime spike
+(HaGeZi Light, 101k entries) and then the keeper (`blocklist_urls`: fetched
+into the dnsmasq servers-file, refreshed by a procd service) applied with the
+use case's own rendered script. Per-device blocking: designed, not yet proven.
 
 ## How it works
 
@@ -203,30 +204,53 @@ root CA on the TV, which Tizen/webOS do not support for the YouTube app.
 Network-wide DNS blocking still removes third-party ad/telemetry domains inside
 apps and on Smart-TV home screens.
 
-### Proposed recipe for a keeper (BusyBox only, reversible, with deadman)
+### The keeper: `blocklist_urls` (implemented, proven live 2026-12-29)
 
-```sh
-P=$(pidof dnsmasq); CMD=$(tr '\0' '\n' </proc/$P/cmdline)
-U=https://raw.githubusercontent.com/hagezi/dns-blocklists/main/dnsmasq/light.txt
-curl -fsSL --max-time 180 "$U" | tr 'A-Z' 'a-z' | sed -e 's/\r$//' \
-  -e '/^[[:space:]]*[#!]/d' -e '/^[[:space:]]*$/d' \
-  | grep -E '^local=/[a-z0-9.-]+/$' | sort -u > /tmp/adblock.lcl
-[ "$(wc -l </tmp/adblock.lcl)" -ge 50000 ] || exit 1      # sanity gate
-chmod 0644 /tmp/adblock.lcl
-( sleep 90; uci -q delete dhcp.@dnsmasq[0].serversfile; uci commit dhcp; \
-  /etc/init.d/dnsmasq restart ) & DM=$!                     # deadman (arm via setsid)
-uci set dhcp.@dnsmasq[0].serversfile='/tmp/adblock.lcl'; uci commit dhcp
-dnsmasq --test $(echo "$CMD" | tr '\n' ' ' | sed 's/^dnsmasq //') \
-  && /etc/init.d/dnsmasq restart
-sleep 5; nslookup openwrt.org 127.0.0.1; nslookup doubleclick.net 127.0.0.1
-kill $DM   # only after both checks pass
-```
+Carrier: `dhcp.@dnsmasq[0].serversfile` → `/etc/conwrt-blocklist/all.conf`.
+On OpenWrt 25.12 the init script writes `servers-file=` into the **generated
+conf** (not the command line) and bind-mounts the single file into dnsmasq's
+procd jail. Measured on dnsmasq 2.91 with a throwaway instance first, then on
+the live one:
 
-Measure on the device: RSS before/after (`pidof dnsmasq` → `/proc/<pid>/status`
-`VmRSS`), start-up time, and resolution latency for a few neutral names. Then
-check Samsung TV Plus, Google Cast discovery, a Nest speaker and an Android
-phone before calling it done. `/tmp` dies at reboot — a keeper needs a boot or
-hotplug refetch, or a master copy under `/etc` copied at start.
+| question | answer |
+|---|---|
+| missing servers-file at start | `cannot read …` logged, dnsmasq keeps running |
+| bad line at start, or on SIGHUP | `bad option at line N` logged, line skipped, daemon survives |
+| SIGHUP after an in-place write, inside the jail | takes effect (blocked name flipped to NXDOMAIN), answers resume after ~3 s |
+| `dnsmasq --test` on the servers-file | does not read it — the fetcher is the only gate |
+| in-place rewrite while a re-read is in flight | torn read → `bad option` (seen once, two writers). One writer, HUP after the write |
+| refresher | crond is not running on the test device → a procd service with a sleep loop (`nodns` pattern) |
+
+What the use case writes: `/usr/bin/conwrt-blocklist.sh` (fetch with `wget`,
+keep only `server=/d/`, `local=/d/` or bare-domain lines, lowercase, require
+≥ `blocklist_min_entries` valid lines per URL or keep the current list, drop
+`blocklist_allow` domains, `sort -u`, rewrite **in place**, skip the rewrite
+and the HUP when unchanged, HUP, then wait 5 s and poll up to ~25 s before the
+liveness self-heal restarts dnsmasq) and `/etc/init.d/conwrt-blocklist` (procd,
+respawn, `--loop`: refresh every `blocklist_update_interval`, retry after
+300 s on a failed fetch). The apply script runs one fetch first, arms a 300 s
+revert deadman, sets `serversfile`, commits, restarts dnsmasq once (16 s gap
+on the test device), polls liveness, proves the first listed domain is
+NXDOMAIN — or reverts (option lifted, dnsmasq restarted, service disabled) and
+fails — then enables and restarts the service and cancels the deadman.
+
+Live numbers (HaGeZi Light, 101,113 entries, gate 50,000, allow
+`api.z.ai github.com api.github.com`): dnsmasq RSS ≈ 7 MB; first apply ~48 s,
+a re-apply ~58 s (one fetch ≈ 11 s on the MT7621, the 16 s restart, the
+polls); the re-apply's fetch logged `unchanged`, no HUP; refresh cost is a
+~3 s answer stall once per interval. The file lives in `/etc`, so a reboot
+starts dnsmasq with the last list while the service refreshes. **Not reboot
+tested** (house single-point-of-failure router); the boot path is safe by the
+measured missing-file behaviour and the service's own retry.
+
+Undo: `/etc/init.d/conwrt-blocklist stop; /etc/init.d/conwrt-blocklist disable;
+uci -q delete dhcp.@dnsmasq[0].serversfile; uci commit dhcp;
+/etc/init.d/dnsmasq restart; rm -f /etc/init.d/conwrt-blocklist
+/usr/bin/conwrt-blocklist.sh; rm -rf /etc/conwrt-blocklist`.
+
+Not done yet: per-device scoping (second instance + redirect, both address
+families), HTTPS-fetch packages on images without `ca-bundle`/`libustream`
+(declared in the use case's `packages`), and a first-boot path.
 
 ### Sources
 
