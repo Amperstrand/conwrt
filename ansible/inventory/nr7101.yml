@@ -35,7 +35,7 @@ all:
           # To use a non-22 port or a dedicated key, set ansible_port /
           # ansible_ssh_private_key_file here; the role forwards both to scp.
           ansible_ssh_common_args: >-
-            -o StrictHostKeyChecking=accept-new
+            -o StrictHostKeyChecking=yes
             -o UserKnownHostsFile=~/.ssh/known_hosts_nr7101
             -o HostKeyAlias=nr7101-bench
             -o ConnectTimeout=10

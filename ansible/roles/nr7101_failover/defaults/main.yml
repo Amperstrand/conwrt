@@ -67,6 +67,30 @@ nr7101_failover_known_hosts: "~/.ssh/known_hosts_nr7101"
 # fingerprints; it never writes the pin.
 nr7101_failover_hostkey_alias: "nr7101-bench"
 
+# Adopt an UNPINNED seat? Off by default (conwrt#1483).
+#
+# Until 2026-12-29 every ssh the role made said `StrictHostKeyChecking=accept-new`,
+# so the first run against a seat with no entry wrote whatever answered into the
+# pin file — BEFORE the board identity gate read anything. Measured that day:
+# `192.168.1.1` answered as a TollGate unit, its key was written under
+# `nr7101-bench`, and the next run against the real unit would have failed as
+# REMOTE HOST IDENTIFICATION CHANGED.
+#
+# The role now asks `tools/nr7101/hostkey-probe.sh` which case it is in, on the
+# CONTROLLER, before its first connection to the unit, and refuses unless:
+#
+#   -e nr7101_failover_accept_new_seat=true
+#
+# With that value the role runs `tools/nr7101/seat-adopt.sh`, which pins the
+# served key only after reading /tmp/sysinfo/board_name through a TEMPORARY
+# known_hosts — so a box that is not the unit leaves the pin file untouched.
+# A CHANGED pin is never adopted this way: that is an operator decision.
+nr7101_failover_accept_new_seat: false
+
+# The pin file with `~` already expanded: the seat scripts take a literal path
+# and a shell does not expand `~` that arrived inside a variable.
+nr7101_failover_pin_file: "{{ nr7101_failover_known_hosts | expanduser }}"
+
 # The pbr policy that steers LAN traffic. The daemon rewrites its `interface`
 # option, so it must be a policy this role owns.
 nr7101_failover_policy: nr7101_lan

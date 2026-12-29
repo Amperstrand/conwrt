@@ -447,7 +447,7 @@ FAILOVER_REQUIRE_HOST = test -n "$(HOST)" || { echo "Usage: make $(1) HOST=<unit
 ## MAC or an address. Override with ALIAS=<seat> when a host serves two units.
 FAILOVER_HOSTKEY_ALIAS ?= nr7101-bench
 FAILOVER_KNOWN_HOSTS ?= $$HOME/.ssh/known_hosts_nr7101
-FAILOVER_SSH_OPTS = -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+FAILOVER_SSH_OPTS = -o BatchMode=yes -o StrictHostKeyChecking=yes \
 	-o UserKnownHostsFile=$(FAILOVER_KNOWN_HOSTS) \
 	-o HostKeyAlias=$(FAILOVER_HOSTKEY_ALIAS) -o ConnectTimeout=10
 
@@ -462,6 +462,13 @@ failover-hostkey: ## NR7101: is the device at HOST the one pinned for ALIAS? (re
 	  --alias $(FAILOVER_HOSTKEY_ALIAS) \
 	  --known-hosts $(FAILOVER_KNOWN_HOSTS) $(HOSTKEY_PROBE_ARGS)
 ## Usage: make failover-hostkey HOST=192.0.2.10 [ALIAS=nr7101-bench]
+
+failover-adopt: ## NR7101: pin an UNPINNED seat — after the box proves its board (writes the pin)
+	@$(call FAILOVER_REQUIRE_HOST,failover-adopt)
+	@sh tools/nr7101/seat-adopt.sh $(HOST) \
+	  --alias $(FAILOVER_HOSTKEY_ALIAS) \
+	  --known-hosts $(FAILOVER_KNOWN_HOSTS)
+## Usage: make failover-adopt HOST=192.0.2.10 [ALIAS=nr7101-bench]
 
 failover-converge: ## NR7101: install pbr + the failover daemon and verify on the node
 	@$(call FAILOVER_REQUIRE_HOST,failover-converge)

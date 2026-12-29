@@ -321,9 +321,15 @@ def test_inventory_keys_the_pin_on_the_same_seat():
         "the inventory and the role must name the same seat, or the play and "
         f"the role's scp look at two different pins: {alias!r} vs {SEAT!r}"
     )
-    assert "StrictHostKeyChecking=accept-new" in args[1], (
-        "the inventory dropped accept-new; the pin is the mechanism, not an "
-        "excuse to skip the first-use check"
+    assert "StrictHostKeyChecking=yes" in args[1], (
+        "the inventory must REQUIRE the pin, not accept a new key: since "
+        "conwrt#1483 the role asks the seat question on the controller before "
+        "its first connection, so a pin made by this connection is a pin made "
+        "before the unit was identified"
+    )
+    assert "StrictHostKeyChecking=accept-new" not in args[1], (
+        "accept-new let the first connection against an unpinned seat write "
+        "whatever answered into the pin file (conwrt#1483)"
     )
     assert "UserKnownHostsFile=" in args[1]
     assert "." not in alias and not re.search(r"\d{6,}", alias), alias
@@ -363,7 +369,11 @@ def test_every_role_ssh_and_scp_site_forwards_the_alias():
             "on the address: " + line
         )
         assert "UserKnownHostsFile={{ nr7101_failover_known_hosts }}" in line
-        assert "StrictHostKeyChecking=accept-new" in line
+        assert "StrictHostKeyChecking=yes" in line, (
+            "an ssh/scp option set still accepts a new key; the seat is pinned "
+            "once, deliberately, by seat-adopt.sh (conwrt#1483): " + line
+        )
+        assert "StrictHostKeyChecking=accept-new" not in line
 
     for body in uses:
         assert "$opts" in body, (
@@ -394,7 +404,12 @@ def test_board_identity_refusal_names_what_it_compared_and_what_it_found():
     and has to guess which box answered. This is the box a TollGate unit at
     the bench address trips first."""
     body = read(TASKS)
-    first_task = body.split("- name:")[1]
+    # Since conwrt#1483 the seat question runs first, on the controller — so the
+    # identity gate is the FIRST UNIT task, not the first task in the file. The
+    # task itself is unchanged; find it by name instead of by position.
+    gate = body.split("- name: Refuse to touch a unit that is not an NR7101", 1)
+    assert len(gate) == 2, "the board identity gate is gone"
+    first_task = gate[1].split("- name:", 1)[0]
     assert "board_name" in first_task
     assert "zyxel,nr7101" in first_task
     assert "board-identity-mismatch" in first_task, (
