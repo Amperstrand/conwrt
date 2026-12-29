@@ -279,11 +279,16 @@ The role's own convergence is not evidence. On the node it asserts:
 ### The measurement, executed on a real kernel (no unit)
 
 Everything above is read off a unit, and the unit is not always on the bench —
-nor does it always have two healthy legs, which is what the both-directions gate
-needs (#1232). The two objects the evidence rests on had therefore never been
-*run* anywhere: the `oifname <dev> counter` rules in `legfwd` were asserted to
-exist in a listing, and the mark-to-table policy was asserted to have been
-written in uci. A rule in a listing is not a rule that counts.
+nor does it always have two healthy legs. Since #1232 that is no longer a
+reason to skip the both-directions gate: it runs anyway, probes the fallback
+while it is selected, and prints the mode it proved (`full` when internet moved
+both ways, `degraded` when only the selection, the policy and the fallback
+forward counter moved). A one-leg bench therefore produces a quoted evidence
+line, not a green run that measured nothing. The two objects the evidence rests
+on had nevertheless never been *run* anywhere: the `oifname <dev> counter`
+rules in `legfwd` were asserted to exist in a listing, and the mark-to-table
+policy was asserted to have been written in uci. A rule in a listing is not a
+rule that counts.
 
 `tests/test_nr7101_failover_dataplane.py` executes them against a real kernel in
 throwaway network namespaces: a client namespace, a router namespace carrying
