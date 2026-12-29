@@ -7,7 +7,9 @@
 # The PSK is never a playbook value:
 #   -e nr7101_failover_sta_psk="$(vault read -field=psk ...)"   # no_log task
 #
-# Both-directions fault-injection gate (needs two healthy legs):
+# Both-directions fault-injection gate. It runs on a bench with one healthy leg
+# and prints the mode it proved (mode=full|degraded, see conwrt#1232); a
+# degraded line is the honest answer there, not a skipped gate:
 #   ... -e nr7101_failover_verify=true
 
 - name: Configure uplink failover on an NR7101

@@ -432,8 +432,10 @@ ecm-rollback: ## NR7101: restore the modem's previous USB composition and remove
 ##
 ## `failover-converge` installs pbr and the failover daemon and asserts on the
 ## node that the running ruleset and the daemon exist. `failover-verify` is the
-## both-directions fault-injection gate: it needs TWO healthy legs and will
-## refuse to report green with one.
+## both-directions fault-injection gate: it runs on a bench with one healthy leg
+## and prints the mode it proved (`mode=full` when internet moved both ways,
+## `mode=degraded` when only selection, policy and the fallback counter moved),
+## so a one-leg run is evidence with a stated limit, never a silent skip.
 ## ---------------------------------------------------------------------------
 
 FAILOVER_PLAYBOOK := ansible/playbooks/nr7101-failover.yml
@@ -471,7 +473,7 @@ failover-status: ## NR7101: read leg health and the selected uplink (read-only)
 	@ssh $(FAILOVER_SSH_OPTS) root@$(HOST) '/usr/bin/nr7101-failover --status'
 ## Usage: make failover-status HOST=192.0.2.10
 
-failover-verify: ## NR7101: both-directions fault-injection gate (needs two healthy legs)
+failover-verify: ## NR7101: both-directions fault-injection gate (runs on one healthy leg; prints mode=full|degraded)
 	@$(call FAILOVER_REQUIRE_HOST,failover-verify)
 	@$(FAILOVER_RUN) -e nr7101_failover_verify=true
 ## Usage: make failover-verify HOST=192.0.2.10

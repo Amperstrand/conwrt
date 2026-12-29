@@ -2528,6 +2528,31 @@ def test_the_evidence_line_is_one_line_a_report_can_quote():
         "newlines and a report quoting it mangles the fields"
     )
 
+
+def test_the_gate_is_not_advertised_as_needing_two_healthy_legs():
+    """A surface that says the gate 'needs two healthy legs' tells a run not to
+    try — and since #1232 that is false: the gate runs on one healthy leg and
+    prints the mode it proved. The stale sentence is how the lane's own
+    acceptance step kept reading as unrunnable on a bench that can produce
+    degraded evidence (measured 2026-12-29: master's help text, playbook header
+    and FAILOVER-PBR all still carried it)."""
+    doc = REPO / "docs/nr7101/FAILOVER-PBR.md"
+    obsolete = re.compile(r"needs?\s+two\s+healthy\s+legs", re.IGNORECASE)
+    for path in (MAKEFILE, PLAYBOOK, doc):
+        body = read(path)
+        assert not obsolete.search(body), (
+            f"{path.name} still says the gate needs two healthy legs; it runs "
+            "on one and reports mode=full|degraded, so say that instead"
+        )
+    help_line = next(
+        line for line in read(MAKEFILE).splitlines() if line.startswith("failover-verify:")
+    )
+    assert "degraded" in help_line, (
+        "the help line for failover-verify does not say the run reports a mode, "
+        "so an operator cannot tell a one-leg run is worth starting: " + help_line
+    )
+
+
 def test_the_doc_names_the_mode_the_gate_prints():
     """The line is only usable if the doc says what its words mean. A mode name
     that appears in the task and nowhere else gets re-interpreted by every
