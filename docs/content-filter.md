@@ -1,8 +1,10 @@
 # Content filter — DNS null-zones (proven), limits, and the ad-blocking design
 
 Use case: `content_filter` (`scripts/use_cases/content_filter.py`).
-Status: **global block proven live 2026-12-29** (below). Per-device blocking and
-ad-domain blocklists: designed, not yet proven on hardware.
+Status: **global block proven live 2026-12-29** (below). Ad-domain blocklists:
+**spike proven live 2026-12-29** on the same device (HaGeZi Light, 101k
+entries, runtime-only conf-dir carrier — numbers below); the keeper design
+follows. Per-device blocking: designed, not yet proven.
 
 ## How it works
 
@@ -108,11 +110,37 @@ uci commit dhcp && /etc/init.d/dnsmasq restart
 - On the test device the dnsmasq `conf-dir` is `/tmp/dnsmasq.<cfg>.d` (RAM);
   a file dropped there vanishes at reboot.
 
-## Ad blocking: research (2026-12-29) and proposed spike
+## Ad blocking: research (2026-12-29) and the live spike
 
 Question: can the same mechanism carry advertisement blocklists on the plain
 dnsmasq build of a 256 MB router, with TVs (Samsung Tizen, LG webOS), Android
 phones and Google Cast/Nest devices that must keep working?
+
+### Live spike results (2026-12-29, EdgeRouter X, OpenWrt 25.12.4, dnsmasq 2.91 plain)
+
+Carrier for the spike: the list as `server=/domain/` lines in a file inside
+dnsmasq's runtime conf-dir (`/tmp/dnsmasq.<cfg>.d/99-adblock.conf`) — no uci
+change, so nothing persists and a reboot undoes it. Undo without reboot:
+`rm` the file and restart dnsmasq.
+
+| measure | result |
+|---|---|
+| list | HaGeZi Light, 101,113 entries after normalisation, 2.98 MB |
+| pre-check | list grep'd against the hosts the household depends on (AI provider, GitHub, npm, OpenWrt, NTP, DNS, Debian, Docker, the YouTube set): only `samsungads.com` hit — an ad domain |
+| `dnsmasq --test` on the generated conf (reads the conf-dir) | OK in 1 s |
+| dnsmasq RSS | 1.2 MB → 6.9 MB (≈ 56 bytes per entry) |
+| lookup latency (router-local, cold / 1-label miss / 3-label miss) | 10/20/40 ms before → 20/30/40 ms after |
+| client-side (LAN host via the router) | blocked names NXDOMAIN in 2–7 ms; `www.google.com` 5 ms, `github.com` 14 ms, the AI provider host 30 ms |
+| blocked | `googleads.g.doubleclick.net`, `pagead2.googlesyndication.com`, `samsungads.com` → NXDOMAIN |
+| not blocked (by design — Light is conservative) | `doubleclick.net` apex, `ad.doubleclick.net` |
+| restart gap (SIGTERM → started) | 16 s — identical to a restart without the list (procd/ujail cost on this box) |
+| DHCP | serving during the test |
+
+Safety path: 240 s revert deadman (remove file + restart) armed before the
+restart, cancelled after verification. The only gotcha found: a `conf-dir`
+list needs a restart to load (16 s DNS gap here) — the `serversfile` carrier
+(SIGHUP, no gap) is the one to design for a keeper, after verifying how
+dnsmasq and the init script treat a missing file at boot.
 
 ### Mechanism: `server=/domain/` lines, carried by `--servers-file`
 
@@ -175,7 +203,7 @@ root CA on the TV, which Tizen/webOS do not support for the YouTube app.
 Network-wide DNS blocking still removes third-party ad/telemetry domains inside
 apps and on Smart-TV home screens.
 
-### Proposed live spike (BusyBox only, reversible, with deadman)
+### Proposed recipe for a keeper (BusyBox only, reversible, with deadman)
 
 ```sh
 P=$(pidof dnsmasq); CMD=$(tr '\0' '\n' </proc/$P/cmdline)
