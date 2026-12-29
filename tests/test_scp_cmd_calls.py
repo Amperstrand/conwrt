@@ -21,8 +21,10 @@ nothing had put there. These tests hold the whole class:
    unless it is the helper's one statement (``ALLOWED_RAW_SCP`` is empty);
 4. neither path handed to ``scp_cmd`` is written like an operand;
 5. every line of a tracked shell script that says ``scp`` outside a comment
-   is in the reviewed ``SHELL_SCP_LINES``, as ``(path, text)``. A new line,
-   or an edited one, is red until it is read and added.
+   is in the reviewed ``SHELL_SCP_LINES``, as ``(path, text)`` — except a
+   line that is one ``echo``/``printf``, which writes the word and cannot run
+   it (conwrt#1470). A new line, or an edited one, is red until it is read
+   and added.
 
 The argv each site hands to ``subprocess.run`` is pinned in
 ``tests/test_scp_site_argv.py``.
@@ -50,7 +52,10 @@ what still gets through:
   ``*args``/``**kwargs``. The helper refuses such a path when it is run;
 - in a shell script: a word broken up (``s\\cp``, ``"s"cp``), a command held
   in a variable (``$SCP_CMD``), a line that starts inside a quoted string or
-  a ``$( )`` that spans lines, and a script that is not tracked.
+  a ``$( )`` that spans lines, and a script that is not tracked. A message
+  that is one ``echo``/``printf`` is not reviewed at all — it cannot run its
+  arguments — while the same word inside a string handed to ``sh -c``,
+  ``eval`` or ``ssh`` is, because that line is not one of those two.
 """
 from __future__ import annotations
 
@@ -110,16 +115,6 @@ SHELL_SCP_LINES = {
      "warn \"SCP reported success but file not found on device — retrying with short filename...\""),
     ("recipes/linksys-mx4200/flash-openwrt.sh",
      "scp -O -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \"$FIRMWARE_FILE\" \"root@${TARGET_IP}:/tmp/openwrt-factory.bin\" || die \"SCP transfer failed\""),
-    ("roles/fips-gateway/packaging/build-ipk.sh",
-     "echo \" scp -O dist/$PKG_FILENAME root@192.168.1.1:/tmp/\""),
-    ("roles/fips-next/packaging/build-ipk.sh",
-     "echo \" scp -O dist/$PKG_FILENAME root@192.168.1.1:/tmp/\""),
-    ("roles/fips/packaging/build-ipk.sh",
-     "echo \" scp -O dist/$PKG_FILENAME root@192.168.1.1:/tmp/\""),
-    ("scripts/build-agent-apk.sh",
-     "echo \" scp -O '$OUT_APK' root@<device>:/tmp/\""),
-    ("scripts/build_ipk.sh",
-     "echo \" scp -O $IPK_PATH root@<router>:/tmp/\""),
     ("scripts/conwrt-lite/conwrt-lite.sh",
      "echo \"scp bundle failed\" >&2; return 1;"),
     ("scripts/conwrt-lite/conwrt-lite.sh",
@@ -137,10 +132,6 @@ SHELL_SCP_LINES = {
     ("scripts/conwrt-lite/lib/flash.sh",
      "echo \"scp kmod failed\" >&2; return 1;"),
     ("scripts/conwrt-lite/lib/flash.sh",
-     "echo \"scp overlay upload failed\" >&2"),
-    ("scripts/conwrt-lite/lib/flash.sh",
-     "echo \"scp upload failed\" >&2"),
-    ("scripts/conwrt-lite/lib/flash.sh",
      "scp $_CONWRT_SSH_OPTS -O \"$_cfg1_bin\" \"root@${_device_ip}:/tmp/$_cfg1_name\" || {"),
     ("scripts/conwrt-lite/lib/flash.sh",
      "scp $_CONWRT_SSH_OPTS -O \"$_image_path\" \"root@${_device_ip}:/tmp/$_image_name\" || {"),
@@ -156,10 +147,6 @@ SHELL_SCP_LINES = {
      "scp -O -r \"$SCRIPT_DIR/\" \"$REMOTE:$INSTALL_DIR/scripts/\""),
     ("scripts/conwrt-openwrt-install.sh",
      "scp -O -r \"$SCRIPT_DIR/../models/\" \"$REMOTE:$INSTALL_DIR/models/\""),
-    ("scripts/cross-mipsel.sh",
-     "echo \"deploy: scp -O '$OUT' root@<device>:/tmp/conwrt-agent # dropbear: -O (no sftp)\""),
-    ("scripts/gs1900-bench-arm.sh",
-     "echo \"NEED-STAGE: no file with md5 $FIT_MD5 on the switch — Mac must scp the FIT\""),
     ("scripts/gs1900-bench-arm.sh",
      "scp -O -q \"$FIT_PATH\" \"$SWITCH:$STAGE_DST\" || die \"scp of FIT failed (dropbear needs -O)\""),
     ("scripts/mac-lifeline-guard.sh",
@@ -532,6 +519,58 @@ def _scan_python(root: Path | None = None) -> SimpleNamespace:
 # The word in any case, alone: "scp", "/usr/bin/scp", "SCP failed"; not "scp_cmd".
 SCP_TOKEN = re.compile(r"(?<![A-Za-z0-9_])scp(?![A-Za-z0-9_])", re.IGNORECASE)
 
+# The shell builtins that write their arguments and cannot run them. A line
+# that is one of these is a message, whatever it names (conwrt#1470).
+WRITING_BUILTINS = ("echo", "printf")
+
+
+def _writes_the_word_only(command: str) -> bool:
+    """The whole line is one ``echo``/``printf``, so nothing on it runs.
+
+    conwrt#1470: an operator-facing message that names a transfer is not a
+    transfer, and making a shell script's prose a review entry is a tax on
+    every new message. Read from the line's first word — only these two
+    builtins are known to write their arguments. One unquoted separator,
+    pipe, bracket, backtick or ``$(`` after it means another command is on
+    the line, and the line is a review entry again, because the word on it
+    may be what runs.
+    """
+    word = re.match(r"\s*([^\s;&|()`]+)", command)
+    if not word or word.group(1) not in WRITING_BUILTINS:
+        return False
+    rest = command[word.end():]
+    quote = ""
+    i = 0
+    while i < len(rest):
+        char = rest[i]
+        if quote:
+            if quote == '"' and char == "\\":
+                i += 2
+                continue
+            if char == quote:
+                quote = ""
+            elif quote == '"' and char == "$" and rest[i + 1 : i + 2] == "(":
+                return False  # a command substitution inside the message
+            i += 1
+            continue
+        if char in "\"'":
+            quote = char
+        elif char == "\\":
+            i += 2
+            continue
+        elif char in "`;|()":
+            return False
+        elif char == "&":
+            # >&2, <&0 and &> are redirects, not a second command
+            if rest[i - 1 : i] in (">", "<") or rest[i + 1 : i + 2] == ">":
+                i += 1
+                continue
+            return False
+        elif char == "$" and rest[i + 1 : i + 2] == "(":
+            return False
+        i += 1
+    return True
+
 
 def _scp_lines(text: str) -> list[str]:
     """Every line of a shell script that says ``scp`` outside a comment.
@@ -542,11 +581,14 @@ def _scp_lines(text: str) -> list[str]:
     what follows one is a command of its own. What comes back is the
     command with its whitespace collapsed, so re-indenting it is not a
     change, and any other edit is.
+
+    A line that is one ``echo``/``printf`` is left out: it writes the word
+    and cannot run it (conwrt#1470).
     """
     found = []
 
     def note(command: str) -> None:
-        if SCP_TOKEN.search(command):
+        if SCP_TOKEN.search(command) and not _writes_the_word_only(command):
             found.append(" ".join(command.split()))
 
     carried = ""
@@ -812,7 +854,9 @@ class TestRule5ShellScripts:
             # An even number of backslashes is literal: not a continuation.
             ("echo hi \\\\\nscp -O a b\n", ["scp -O a b"]),
             # An odd number of three: the last one continues the line.
-            ("echo hi \\\\\\\nscp -O a b\n", ["echo hi \\\\scp -O a b"]),
+            # Still a review entry after the join: only an echo/printf
+            # line is a message (conwrt#1470), and this one is not.
+            ("run hi \\\\\\\nscp -O a b\n", ["run hi \\\\scp -O a b"]),
         ],
     )
     def test_the_join_follows_the_shell(self, text, expected):
@@ -833,6 +877,50 @@ class TestRule5ShellScripts:
     def test_what_is_not_an_scp_line_is_left_alone(self, text):
         assert _scp_lines(text) == []
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # conwrt#1470: the word in a message is not a command. A whole
+            # line that is one echo/printf cannot run its arguments.
+            "printf 'so the same -o HostKeyAlias must ride every later ssh/scp to this seat\\n' >&2\n",
+            "printf 'scp -O is needed (no sftp-server)\\n'\n",
+            'echo " scp -O dist/$PKG_FILENAME root@192.168.1.1:/tmp/"\n',
+            'echo "scp upload failed" >&2\n',
+            'echo "scp done" >& /tmp/log\n',
+            "echo scp failed\n",
+        ],
+    )
+    def test_a_line_that_only_writes_the_word_is_not_a_review_entry(self, text):
+        """conwrt#1470: a printf/echo message cost a review entry per line."""
+        assert _scp_lines(text) == []
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # The same first word, but another command on the line: the line
+            # stays in the review, because the scp on it may be what runs.
+            'echo "x" && scp -O a b\n',
+            'echo "x"; scp -O a b\n',
+            "printf 'scp -O a b' | sh\n",
+            'echo "$(scp -O a b)"\n',
+            "echo `scp -O a b`\n",
+            'printf "%s" "$(scp -O a b)"\n',
+            # Not a writing builtin: a function this script defines may run
+            # what it is given, so the mention is still reviewed.
+            'log "scp failed — check Mac image copy at $FIT_LOCAL"\n',
+            'die "File not found on device after SCP. Stock firmware /tmp may be full."\n',
+            'warn "SCP reported success but file not found on device"\n',
+        ],
+    )
+    def test_a_word_that_may_run_is_still_a_review_entry(self, text):
+        """The exclusion is the whole line being one ``echo``/``printf``.
+
+        That is the two builtins that write their arguments and cannot run
+        them. One ``;``, ``&&``, ``||``, ``|``, ``(``, backtick or ``$(``
+        and the line is a review entry again.
+        """
+        assert _scp_lines(text) != []
+
     def test_a_continued_line_is_one_line_with_its_whitespace_collapsed(self):
         text = '  scp -O "$A" \\\n     "root@$B:/x"  ||  die "SCP failed"\n'
         assert _scp_lines(text) == ['scp -O "$A" "root@$B:/x" || die "SCP failed"']
@@ -848,7 +936,7 @@ class TestRule5ShellScripts:
         (tmp_path / "recipes" / "x" / "flash.sh").write_text(
             "#!/bin/sh\n# scp -O is used\n"
             'scp -O "$FIRMWARE" \\\n  "root@192.0.2.10:/tmp/fw.bin" || die "SCP failed"\n'
-            'echo "scp done"\n'
+            'log "scp done"\n'
         )
         (tmp_path / "recipes" / "x" / "untracked.sh").write_text("scp -O a b\n")
         subprocess.run(["git", "-C", str(tmp_path), "init", "-q"], check=True)
@@ -856,7 +944,7 @@ class TestRule5ShellScripts:
         assert _shell_scp_lines() == {
             ("recipes/x/flash.sh",
              'scp -O "$FIRMWARE" "root@192.0.2.10:/tmp/fw.bin" || die "SCP failed"'),
-            ("recipes/x/flash.sh", 'echo "scp done"'),
+            ("recipes/x/flash.sh", 'log "scp done"'),
         }
 
     def test_every_shell_scp_line_was_read(self):
