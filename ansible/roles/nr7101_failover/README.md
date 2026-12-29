@@ -204,6 +204,17 @@ this role, and nothing auto-repins. An existing bench whose pin was keyed on the
 old address needs one deliberate re-pin, documented in
 `docs/nr7101/FAILOVER-PBR.md`.
 
+**The pin is never made by a connection (conwrt#1483).** The role's first task
+asks that probe question on the controller, so no connection to the unit exists
+when the verdict is printed, and every ssh/scp option set now says
+`StrictHostKeyChecking=yes` instead of `accept-new` — a read can no longer write
+whatever answered into the pin file. An unpinned seat refuses the run (naming
+the alias, address, pin file and served fingerprint) unless the operator passes
+`-e nr7101_failover_accept_new_seat=true`; the pin then comes from
+`make failover-adopt HOST=<address>`, which reads `/tmp/sysinfo/board_name`
+through a temporary known_hosts and appends to the real file only if the board
+is `zyxel,nr7101`.
+
 The first line a run prints names the box it is on
 (`unit-identity: board=zyxel,nr7101 model=... address=...`), read from the node
 before any write (conwrt#1480). `HOST=` is an address; on 2026-12-28 the

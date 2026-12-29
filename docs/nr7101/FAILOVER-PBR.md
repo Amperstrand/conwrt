@@ -630,6 +630,64 @@ The role's board-identity refusal now names what it compared and what it found
 expected=zyxel,nr7101`), so a foreign unit at the bench address reads as
 "wrong board" rather than as a red task with no explanation.
 
+### The first connection no longer makes the pin (conwrt#1483)
+
+Keying the pin on the seat closed the "different box at the same address"
+case only once a pin existed. It did not close the first contact: every ssh and
+scp the role made carried `-o StrictHostKeyChecking=accept-new`, so a run
+against an **unpinned** seat wrote whatever answered into the pin file — before
+the board-identity gate had read anything at all.
+
+Measured 2026-12-29. The bench host had no unit; `192.168.1.1` was the house
+route to a **TollGate** box (`http://192.168.1.1/` returns
+`<title>TollGate Portal</title>`). An ssh with exactly the role's options and
+the default alias wrote its key:
+
+```
+Warning: Permanently added 'nr7101-bench' (ED25519) to the list of known hosts.
+root@192.168.1.1: Permission denied (publickey,password).
+```
+
+The stranger was now the bench seat's pin. The next run against the real unit
+would have failed as REMOTE HOST IDENTIFICATION CHANGED — the
+impersonation-shaped refusal #1466/#1469 exist to render legible, caused by our
+own tool.
+
+**The rule now: nothing writes a pin before the unit has proved what it is, and
+nothing writes a pin at all unless the operator asked.**
+
+- The role's first task is a read-only `hostkey-probe.sh` run **on the
+  controller** (`delegate_to: localhost`), so ansible has not opened a
+  connection to the unit when the verdict is printed. A unit task cannot
+  happen before the seat question is answered.
+- `StrictHostKeyChecking=accept-new` is gone from the role's ssh/scp options,
+  from `FAILOVER_SSH_OPTS` in the Makefile and from the inventory. Read paths
+ require a pin; they no longer create one.
+- An unpinned seat refuses the run, naming the alias, the address, the pin file
+  and the fingerprint the probe measured. Adopting it is a value the operator
+  passes, never a default:
+  `-e nr7101_failover_accept_new_seat=true` (or `make failover-adopt
+  HOST=<address>`, which is the same script).
+- Adoption is gated on the `unpinned` verdict only. A **mismatch** is refused
+  whatever the flag says: a changed pin is an operator decision, not an
+  adoption.
+- `tools/nr7101/seat-adopt.sh` is the only code in this repo that writes a pin.
+  It writes the served key to a **temporary** known_hosts, logs in through that
+  with `StrictHostKeyChecking=yes` to read `/tmp/sysinfo/board_name`, and
+  appends to the real file only when the board is `zyxel,nr7101`. A box that is
+  not the unit leaves the pin file **byte-identical** — pinned by a test, in
+  both the "file exists" and "file does not exist" cases.
+
+```
+seat-adopt: alias=nr7101-bench address=192.0.2.10 served=ssh-ed25519 SHA256:AAA... board=zyxel,nr7101 verdict=pinned
+seat-adopt: alias=nr7101-bench address=192.0.2.10 served=ssh-ed25519 SHA256:AAA... board=tollgate,tollgate-v1 verdict=wrong-unit
+```
+
+A box that answers but whose identity read fails (no login) is `verdict=unproven`,
+exit 5, and also writes nothing: "could not prove which box it is" is not
+"proved it is another".
+
+
 ## Defects this work pinned
 
 | Defect | Evidence | Pinned by |

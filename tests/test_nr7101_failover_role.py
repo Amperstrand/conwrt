@@ -83,7 +83,13 @@ def test_role_task_arguments_actually_parse(tmp_path):
 
 def test_identity_gate_is_first_and_refuses_other_hardware():
     body = read(TASKS)
-    first_task = body.split("- name:")[1]
+    # conwrt#1483 put the seat question ahead of it, on the controller; the
+    # board gate is still the first task that runs ON the unit, which is what
+    # this test is about (nothing is read or written on a box before its board
+    # is compared).
+    gate = body.split("- name: Refuse to touch a unit that is not an NR7101", 1)
+    assert len(gate) == 2, "the board identity gate is gone"
+    first_task = gate[1].split("- name:", 1)[0]
     assert "board_name" in first_task
     assert "zyxel,nr7101" in first_task
     assert "failed_when" in first_task

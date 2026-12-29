@@ -16,6 +16,102 @@
 # Every gate below reads the NODE after the change (nft chains, ip rules,
 # process table, the daemon's own status). PLAY RECAP is never the evidence.
 
+- name: Ask which seat this address answers for, before the first connection
+  # conwrt#1483. Every ssh and scp below carries -o HostKeyAlias=<seat>, and the
+  # pin it checks is the only thing that distinguishes "the unit" from "a device
+  # at the unit's address". That check is worthless if the pin is written by the
+  # first connection: `accept-new` made the first run against a fresh seat a
+  # record of whatever answered (measured 2026-12-29 — a TollGate box at the unit
+  # address answered as `nr7101-bench`). So this runs on the CONTROLLER, through
+  # `delegate_to`, which means ansible has not opened a connection to the unit
+  # yet: nothing can be pinned before this verdict is known. Read-only.
+  ansible.builtin.command:
+    argv:
+      - sh
+      - "{{ role_path }}/../../../tools/nr7101/hostkey-probe.sh"
+      - "{{ ansible_host | default(inventory_hostname) }}"
+      - --alias
+      - "{{ nr7101_failover_hostkey_alias }}"
+      - --known-hosts
+      - "{{ nr7101_failover_pin_file }}"
+  delegate_to: localhost
+  run_once: true
+  register: nr7101_failover_seat_probe
+  changed_when: false
+  failed_when: false
+
+- name: Refuse an unpinned or mismatched seat unless the operator asked to adopt it
+  # Three verdicts from the probe, three different answers:
+  #   0 match      proceed; the pin answers for this box
+  #   1 mismatch   refuse, ALWAYS — a changed pin is an operator decision, never
+  #                an adoption (adoption gated on rc==2 below is what says so)
+  #   2 unpinned   refuse unless accept_new_seat, and then adopt with a proof
+  #   3 unreachable refuse; nothing was compared, so nothing is asserted
+  ansible.builtin.fail:
+    msg: |
+      seat-refused: alias={{ nr7101_failover_hostkey_alias }}
+      address={{ ansible_host | default(inventory_hostname) }}
+      probe-exit={{ nr7101_failover_seat_probe.rc | default('none') }}
+      pin-file={{ nr7101_failover_pin_file }}
+      fingerprint={{ (nr7101_failover_seat_probe.stdout | default('')) | trim }}
+
+      {{ 'The seat is UNPINNED: no host key is pinned for it, so nothing was
+      compared. Pin it once, deliberately, after confirming the fingerprint out
+      of band, with
+        make failover-adopt HOST=<address>
+      (or -e nr7101_failover_accept_new_seat=true on this run).'
+         if (nr7101_failover_seat_probe.rc | default(-1)) == 2 else
+         'The seat did NOT match, or nothing answered. A pin that differs, or an
+      address that serves nothing, is not an adoption: find the unit and re-run.
+      The probe above printed both fingerprints.' }}
+  when:
+    - nr7101_failover_seat_probe.rc | default(-1) != 0
+    - not (nr7101_failover_accept_new_seat | bool)
+
+- name: Adopt an unpinned seat — pin it only after the unit proves its board
+  # conwrt#1483. `seat-adopt.sh` is the only code in this repo that writes a pin.
+  # It scans the served key, writes it to a TEMPORARY known_hosts, logs in through
+  # that with StrictHostKeyChecking=yes to read /tmp/sysinfo/board_name, and
+  # appends to the real pin file only if the board is zyxel,nr7101 — so a wrong
+  # box leaves the file byte-identical. Gated on the probe's `unpinned` verdict
+  # (rc==2) and on the operator's explicit accept_new_seat, never on a mismatch.
+  ansible.builtin.command:
+    argv:
+      - sh
+      - "{{ role_path }}/../../../tools/nr7101/seat-adopt.sh"
+      - "{{ ansible_host | default(inventory_hostname) }}"
+      - --alias
+      - "{{ nr7101_failover_hostkey_alias }}"
+      - --known-hosts
+      - "{{ nr7101_failover_pin_file }}"
+      - --expect-board
+      - zyxel,nr7101
+  delegate_to: localhost
+  run_once: true
+  register: nr7101_failover_seat_adopted
+  changed_when: true
+  when:
+    - nr7101_failover_accept_new_seat | bool
+    - nr7101_failover_seat_probe.rc | default(-1) == 2
+
+- name: Confirm the new pin answers for this seat before touching the unit
+  # The adoption's own stdout is not evidence that the pin is usable; this asks
+  # the same question the rest of the run will ask, and fails closed.
+  ansible.builtin.command:
+    argv:
+      - sh
+      - "{{ role_path }}/../../../tools/nr7101/hostkey-probe.sh"
+      - "{{ ansible_host | default(inventory_hostname) }}"
+      - --alias
+      - "{{ nr7101_failover_hostkey_alias }}"
+      - --known-hosts
+      - "{{ nr7101_failover_pin_file }}"
+  delegate_to: localhost
+  run_once: true
+  register: nr7101_failover_seat_recheck
+  changed_when: false
+  when: nr7101_failover_seat_adopted is changed
+
 - name: Refuse to touch a unit that is not an NR7101
   # The reason reaches stderr, which ansible prints on a failure. Two facts, so
   # the diagnosis does not have to be guessed: the PATH that was read, and what
@@ -162,7 +258,7 @@
     host="{{ ansible_host }}"
     port="{{ ansible_port | default(22) }}"
     user="{{ ansible_user | default('root') }}"
-    opts="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={{ nr7101_failover_known_hosts }} -o HostKeyAlias={{ nr7101_failover_hostkey_alias }}"
+    opts="-o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={{ nr7101_failover_known_hosts }} -o HostKeyAlias={{ nr7101_failover_hostkey_alias }}"
     changed=0
     for pair in "{{ role_path }}/files/nr7101-failover:/usr/bin/nr7101-failover" \
                 "{{ role_path }}/files/nr7101-failover.init:/etc/init.d/nr7101-failover" \
@@ -551,7 +647,7 @@
     host="{{ ansible_host }}"
     port="{{ ansible_port | default(22) }}"
     user="{{ ansible_user | default('root') }}"
-    opts="-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={{ nr7101_failover_known_hosts }} -o HostKeyAlias={{ nr7101_failover_hostkey_alias }}"
+    opts="-o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={{ nr7101_failover_known_hosts }} -o HostKeyAlias={{ nr7101_failover_hostkey_alias }}"
     local="/tmp/nr7101-sta.key.{{ inventory_hostname }}"
     scp -O -q $opts -P "$port" "$local" "$user@$host:{{ nr7101_failover_sta_key_file }}"
     ssh $opts -p "$port" "$user@$host" "chmod 600 {{ nr7101_failover_sta_key_file }}"
