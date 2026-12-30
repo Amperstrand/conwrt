@@ -1,8 +1,23 @@
 //! # conwrt-probe-core
 //!
-//! The shared detection core (#215 slice 5): the PURE detection state
-//! machines, extracted from the Python source of truth so the host CLI
-//! and the MCU firmware (STM32F746 agent) run ONE detector.
+//! The shared detection core (#215 slice 5): the PURE detection pieces
+//! extracted from the Python source of truth. What is shared, and with
+//! whom, as the tree stands (2026-12-30):
+//!
+//! - [`milestones`] — the serial boot-milestone tracker. Used on the host
+//!   (`conwrt-serial::boot_capture`) and in the MCU agents, which get it
+//!   through `conwrt-agent-proto` (the STM32F746, STM32 and ESP32-S3
+//!   firmware link that crate; none links this one directly).
+//! - [`vocab`] — the byte patterns. Used by [`milestones`], [`banner`] and
+//!   the host's live classifier, `conwrt-core::state`.
+//! - [`banner`] and [`schedule`] — the HTTP banner vocabulary and the
+//!   probe ordering, ported faithfully; no consumer outside this crate's
+//!   tests yet.
+//! - [`watch`] (std only) — the host-side time-series diagnostic behind
+//!   `conwrt watch`.
+//!
+//! The host's point-in-time state classifier is `conwrt-core::state`
+//! (`DeviceState`), not this crate.
 //!
 //! Extracted from (species-level logic only — no vocabularies invented):
 //! - `scripts/router-probe.py` — HTTP GET/HEAD boot vocabularies
