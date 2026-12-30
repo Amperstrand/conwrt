@@ -124,11 +124,11 @@ pub async fn run_agent_on(
             loop {
                 ticker.tick().await;
                 let expired = {
-                    let mut s = state.lock().unwrap();
+                    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                     s.leases.tick()
                 };
                 if !expired.is_empty() {
-                    let mut s = state.lock().unwrap();
+                    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
                     s.pending_events.extend(expired);
                 }
             }
@@ -190,7 +190,8 @@ async fn handle_connection(
         send_response(&mut sender, id, result).await?;
         // Deliver any expiry events the ticker produced since the last
         // frame (unsolicited, one event frame each).
-        let pending = std::mem::take(&mut state.lock().unwrap().pending_events);
+        let pending =
+            std::mem::take(&mut state.lock().unwrap_or_else(|e| e.into_inner()).pending_events);
         for ev in pending {
             let frame = WireFrame::Event(AgentEvent::LeaseExpired(ev));
             sender
@@ -246,7 +247,7 @@ async fn dispatch_request(
         }
         WireEndpoint::Capabilities => WireResult::Capabilities(config.capabilities.clone()),
         WireEndpoint::LeaseAcquire(req) => {
-            let mut s = state.lock().unwrap();
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
             match s.leases.acquire(
                 &req.resource,
                 controller_id,
@@ -265,14 +266,14 @@ async fn dispatch_request(
             }
         }
         WireEndpoint::LeaseRelease { lease_id } => {
-            let mut s = state.lock().unwrap();
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
             // Owner-checked (#164 P1 4272448192): a controller may only
             // free its OWN lease; the refused case reads as Released(false)
             // (the wire bool carries no reason — the controller can query).
             WireResult::LeaseReleased(s.leases.release_by(lease_id, controller_id).is_ok())
         }
         WireEndpoint::Heartbeat(hb) => {
-            let mut s = state.lock().unwrap();
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
             // Owner-checked (#164 P1 4272448192, heartbeat half): a
             // non-owner's heartbeat must not immortalize the lease.
             match s
@@ -290,7 +291,7 @@ async fn dispatch_request(
             }
         }
         WireEndpoint::StreamChunk(chunk) => {
-            let mut s = state.lock().unwrap();
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
             // Transfer-id ownership (#164 P1 4272448227): the first chunk
             // claims the id; a different controller's chunk with the same
             // id is a CONFLICT, not data — refusing beats interleaving.
@@ -331,7 +332,7 @@ async fn dispatch_request(
             })
         }
         WireEndpoint::StreamStatus { transfer_id } => {
-            let s = state.lock().unwrap();
+            let s = state.lock().unwrap_or_else(|e| e.into_inner());
             let contiguous = s.streams.get(&transfer_id).map(Vec::len).unwrap_or(0) as u64;
             let total = s.stream_totals.get(&transfer_id).copied().unwrap_or(0);
             let done = total > 0 && contiguous == total;

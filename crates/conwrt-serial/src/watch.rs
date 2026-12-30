@@ -1192,7 +1192,7 @@ fn run_actions(s: &mut Supervisor, actions: &[Action]) -> Result<(), String> {
                     let e = crate::tftp::serve_until(bind_addr, &dir, &|| {
                         stop_flag.load(std::sync::atomic::Ordering::Relaxed)
                     });
-                    *errs.lock().unwrap() = e;
+                    *errs.lock().unwrap_or_else(|e| e.into_inner()) = e;
                 });
                 // scoped: EVERY exit path (including `?` failures below)
                 // stops and joins the server thread
@@ -1220,8 +1220,9 @@ fn run_actions(s: &mut Supervisor, actions: &[Action]) -> Result<(), String> {
                 }
                 s.send_raw(format!("bootm {addr}\n").as_bytes());
                 s.read_secs(5.0);
-                if !errors.lock().unwrap().is_empty() {
-                    s.log(&format!("tftp server notes: {:?}", errors.lock().unwrap()));
+                if !errors.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    let errors = errors.lock().unwrap_or_else(|e| e.into_inner());
+                    s.log(&format!("tftp server notes: {:?}", errors));
                 }
             }
             Action::ArmScript {
