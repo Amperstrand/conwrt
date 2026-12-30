@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tarfile
 import tempfile
 import time
@@ -307,15 +308,20 @@ class TestBuildIpk(unittest.TestCase):
         ipk_path = _build_ipk(self.output_dir)
         _extract_ipk(ipk_path, self.extract_dir)
         share = os.path.join(self.extract_dir, "data", "usr", "share", "conwrt")
+        # `-S`: no site processing, so an editable install of this checkout
+        # (`pip install -e .`, README) cannot leak its own `conwrt.*` modules
+        # into the extracted package through setuptools' meta-path finder.
+        # The interpreter's real site-packages stay reachable after `share`
+        # for the third-party runtime dependencies the projected CLI imports.
         env = {
             "PATH": os.environ.get("PATH", ""),
-            "PYTHONPATH": share,
+            "PYTHONPATH": os.pathsep.join([share, sysconfig.get_paths()["purelib"]]),
             "PYTHONDONTWRITEBYTECODE": "1",
             "CONWRT_RUST_MIGRATION_DELAY": "0",
         }
 
         help_res = subprocess.run(
-            [sys.executable, "-m", "conwrt", "--help"],
+            [sys.executable, "-S", "-m", "conwrt", "--help"],
             cwd=self.extract_dir, env=env, capture_output=True, text=True,
         )
         self.assertEqual(help_res.returncode, 0, help_res.stderr)
@@ -329,7 +335,7 @@ class TestBuildIpk(unittest.TestCase):
         self.assertNotRegex(help_res.stdout, r"\{[^}]*\bflow\b[^}]*\}")
 
         flow_res = subprocess.run(
-            [sys.executable, "-m", "conwrt", "flow", "list"],
+            [sys.executable, "-S", "-m", "conwrt", "flow", "list"],
             cwd=self.extract_dir, env=env, capture_output=True, text=True,
         )
         self.assertEqual(flow_res.returncode, 2, flow_res.stderr)
@@ -338,14 +344,14 @@ class TestBuildIpk(unittest.TestCase):
         self.assertNotIn("ModuleNotFoundError", flow_res.stderr)
 
         ver_res = subprocess.run(
-            [sys.executable, "-m", "conwrt", "--version"],
+            [sys.executable, "-S", "-m", "conwrt", "--version"],
             cwd=self.extract_dir, env=env, capture_output=True, text=True,
         )
         self.assertEqual(ver_res.returncode, 0, ver_res.stderr)
         self.assertIn("conwrt 0.0.0", ver_res.stdout)
 
         uc_res = subprocess.run(
-            [sys.executable, "-m", "conwrt", "list-use-cases"],
+            [sys.executable, "-S", "-m", "conwrt", "list-use-cases"],
             cwd=self.extract_dir, env=env, capture_output=True, text=True,
         )
         self.assertEqual(uc_res.returncode, 0, uc_res.stderr)
@@ -366,7 +372,7 @@ class TestBuildIpk(unittest.TestCase):
             "        importlib.import_module(py.stem)\n"
         )
         imp_res = subprocess.run(
-            [sys.executable, "-c", import_probe, share],
+            [sys.executable, "-S", "-c", import_probe, share],
             cwd=self.extract_dir, env=env, capture_output=True, text=True,
         )
         self.assertEqual(imp_res.returncode, 0, imp_res.stderr)
@@ -377,9 +383,11 @@ class TestBuildIpk(unittest.TestCase):
         ipk_path = _build_ipk(self.output_dir)
         _extract_ipk(ipk_path, self.extract_dir)
         share = os.path.join(self.extract_dir, "data", "usr", "share", "conwrt")
+        # `-S` + site-packages on PYTHONPATH: isolated the way
+        # test_extracted_ipk_cli_runs_isolated explains (no editable-install leak).
         env = {
             "PATH": os.environ.get("PATH", ""),
-            "PYTHONPATH": share,
+            "PYTHONPATH": os.pathsep.join([share, sysconfig.get_paths()["purelib"]]),
             "PYTHONDONTWRITEBYTECODE": "1",
             "CONWRT_RUST_MIGRATION_DELAY": "0",
         }
@@ -415,7 +423,7 @@ class TestBuildIpk(unittest.TestCase):
             "print(f'IMPORTED {len(modules)}')\n"
         )
         res = subprocess.run(
-            [sys.executable, "-c", walk_probe, share],
+            [sys.executable, "-S", "-c", walk_probe, share],
             cwd=self.extract_dir, env=env, capture_output=True, text=True,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -426,15 +434,17 @@ class TestBuildIpk(unittest.TestCase):
         ipk_path = _build_ipk(self.output_dir)
         _extract_ipk(ipk_path, self.extract_dir)
         share = os.path.join(self.extract_dir, "data", "usr", "share", "conwrt")
+        # `-S` + site-packages on PYTHONPATH: isolated the way
+        # test_extracted_ipk_cli_runs_isolated explains (no editable-install leak).
         env = {
             "PATH": os.environ.get("PATH", ""),
-            "PYTHONPATH": share,
+            "PYTHONPATH": os.pathsep.join([share, sysconfig.get_paths()["purelib"]]),
             "PYTHONDONTWRITEBYTECODE": "1",
             "CONWRT_RUST_MIGRATION_DELAY": "0",
         }
 
         res = subprocess.run(
-            [sys.executable, "-m", "conwrt", "list"],
+            [sys.executable, "-S", "-m", "conwrt", "list"],
             cwd=self.extract_dir, env=env, capture_output=True, text=True,
         )
         self.assertEqual(res.returncode, 0, res.stderr)

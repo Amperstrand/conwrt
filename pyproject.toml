@@ -24,8 +24,19 @@ dev = [
 # and no workflow runs a playbook (`ansible/**` only gates whether CI runs).
 ansible = ["ansible-core>=2.14"]
 
+[project.scripts]
+# The CLI the README's command table documents. An editable install only
+# (`pip install -e '.[dev]'`): the package imports its sibling modules from
+# `scripts/` (config, flash, profile, ...) at run time, and those are not
+# packaged — a plain `pip install .` would ship a `conwrt` that cannot import
+# them. `python3 scripts/conwrt.py ...` keeps working unchanged.
+conwrt = "conwrt:main"
+
 [tool.setuptools]
-packages = []
+# Only the `conwrt` package itself, mapped explicitly so the editable
+# install exposes nothing else from `scripts/` to the interpreter.
+package-dir = {"conwrt" = "scripts/conwrt"}
+packages = ["conwrt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
