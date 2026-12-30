@@ -1,0 +1,15 @@
+{
+	"luci-app-deviceschedule": {
+		"description": "Grant access to device internet schedule overrides (status, pause, resume)",
+		"read": {
+			"ubus": {
+				"device-schedule": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"device-schedule": [ "pause", "resume" ]
+			}
+		}
+	}
+}

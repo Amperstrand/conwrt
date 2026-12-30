@@ -1,0 +1,14 @@
+{
+	"admin/network/deviceschedule": {
+		"title": "Device internet",
+		"order": 75,
+		"action": {
+			"type": "view",
+			"path": "deviceschedule/index"
+		},
+		"depends": {
+			"acl": [ "luci-app-deviceschedule" ],
+			"fs": [ "/usr/share/rpcd/ucode/deviceschedule.uc" ]
+		}
+	}
+}

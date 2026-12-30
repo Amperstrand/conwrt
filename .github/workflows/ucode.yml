@@ -62,4 +62,4 @@ jobs:
         # the environment.
         run: |
           eval "$(scripts/ucode-toolchain.sh env)"
-          python -m pytest tests/test_ucode_spike.py tests/test_ucode_toolchain.py tests/test_json_get_ucode.py -q
+          python -m pytest tests/test_ucode_spike.py tests/test_ucode_toolchain.py tests/test_json_get_ucode.py tests/test_deviceschedule_spike.py -q

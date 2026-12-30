@@ -73,6 +73,7 @@ conwrt scans for routers in recovery mode (and running OpenWrt), identifies the 
 | `conwrt provision envelope|serve|acks|keygen` | The encrypted delivery layer for a profile: seal per-device, serve ciphertext, read the ack ledger (docs/PROVISION-V1.md) |
 | `conwrt multiwan policy-auto` | Auto-select policy from uplink economics (quota exhaustion, metered preference) |
 | `conwrt multiwan validate|render|apply|policy|status|rollback` | Backend-neutral multi-WAN policy over mwan3 / dl12345-mwan3 / mwan4: one logical config → UCI, idempotent apply with backups, runtime policy switch, health JSON; bonding, SQM autotune, bench (docs/multiwan/, test status in docs/multiwan/TESTED.md) |
+| `python3 scripts/erx_device_schedule.py status\|set\|pause\|resume\|extend\|clear` | Time-based no-internet windows for one LAN device, on any OpenWrt router you can SSH to — scheduled windows, "internet off now" pause, bonus minutes; guarded apply with a deadman (docs/DEVICE-SCHEDULE.md) |
 
 Dark or just-flashed unit (the detection-and-recovery first moves, in order — see docs/DETECTION-RECOVERY-TOOLING.md):
 
@@ -98,6 +99,7 @@ Dark or just-flashed unit (the detection-and-recovery first moves, in order — 
 ## Documentation
 
 - [AI-assisted RE methodology](docs/AI-ASSISTED-RE-METHODOLOGY.md) — how we use coordinated AI agents + Ghidra for firmware research
+- [Device internet schedules](docs/DEVICE-SCHEDULE.md) — per-device no-internet windows on an OpenWrt router: CLI + agent runbook, and the LuCI/ubus/Home Assistant/voice design ([spike prototype](docs/design/device-schedule-remote-control.md))
 - [Brick-risk audit checklist](prompts/brick-risk-audit.md) — the 23-item pre-flight safety gate
 - [Species recovery prompts](prompts/) — continuation prompts for research threads
 - [MF286D recovery documentation](recipes/zte/mf286d/RECOVERY-2026-11-10.md) — bootloader trigger + TFTP fence recovery path
