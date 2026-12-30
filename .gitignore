@@ -9,9 +9,10 @@ images/
 # Screenshots
 *.png
 
-# Build output / dist artifacts
+# Build output / dist artifacts (runs/.gitkeep keeps the directory present)
 dist/
-runs/
+runs/*
+!runs/.gitkeep
 
 # Local test results — never published, may contain network details
 test-results/
@@ -19,9 +20,7 @@ test-results/
 # Local specimen inventory cache — private per AGENTS.md (MACs, serials, IPs)
 data/inventory.jsonl
 data/active-sessions.jsonl
-scripts/data/
 captures/
-scripts/captures/
 *.pcap
 
 # Local stock-firmware artifact cache (public dump references, too large for git;
@@ -46,11 +45,9 @@ data/*
 captures/*
 !captures/.gitkeep
 backups/
-config.toml
 labgrid/exporter.yaml
 serial/
 conwrt.egg-info/
-__pycache__/
 
 # OS junk
 .DS_Store
@@ -66,11 +63,15 @@ tests/integration/.flash-home/
 tests/integration/.venv-cashu/
 tests/integration/.tollgate/
 tests/integration/.openwrt.img
-tests/integration/.openwrt-flash-session.qcow2
-tests/integration/.venv-cashu/
 
-# Vendor firmware blobs — too big / licensing-unclear for git (keep local)
-firmware/
+# Vendor firmware blobs — too big / licensing-unclear for git (keep local).
+# The tooling beside them is tracked and stays visible (git ls-files firmware/).
+firmware/*
+!firmware/extract.sh
+!firmware/gs1900fw.py
+!firmware/stock_v290/
+firmware/stock_v290/*
+!firmware/stock_v290/RE_ANALYSIS.md
 # Runtime artifacts misplaced under scripts/ (tool path bug — top-level dirs are canonical)
 scripts/captures/
 scripts/data/
@@ -86,6 +87,9 @@ config.toml.bak
 # Python bytecode caches
 __pycache__/
 *.pyc
+# tool caches — the gates themselves write them into the checkout
+.pytest_cache/
+.ruff_cache/
 
 # Rust build artifacts
 target/
