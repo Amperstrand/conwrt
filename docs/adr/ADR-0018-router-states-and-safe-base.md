@@ -37,7 +37,7 @@ that table.
 |---|---|
 | `docs/DEVICE-TRANSITIONS.md` §1 | `off`, `dark`, `uboot`, `recovery`, `stock`, `openwrt-fresh`, `openwrt-adopted`, `wedge` |
 | `RouterStates` in `scripts/router-probe.py` | `off`, `uboot`, `openwrt_booting`, `openwrt_failsafe`, `openwrt_running`, `glinet_stock`, `linksys_stock`, `unknown` |
-| `RouterState` in `crates/conwrt-probe-core/src/state.rs` (the port of the line above) | the same eight |
+| `RouterState` in `crates/conwrt-probe-core/src/state.rs` (the port of the line above; removed 2026-12-30 as a dead duplicate — the `DeviceState` row below is the live Rust classifier) | the same eight |
 | `DeviceState` in `crates/conwrt-core/src/state.rs` | `off`, `unreachable`, `uboot-recovery`, `openwrt`, `ssh-only`, `stock-vendor`, `unknown` |
 | `scripts/discover_states.json` | `dark`, `methodology-unverified`, `v6-alive`, `v4-candidate`, `banner-up`, `stack-alive`, `shell-candidate` |
 | `scripts/conwrt/seat.py` | `off`, `dark`, `l2-alive`, `alive`, `unprobed` |

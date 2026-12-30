@@ -6,9 +6,11 @@
 //!
 //! Extracted from (species-level logic only — no vocabularies invented):
 //! - `scripts/router-probe.py` — HTTP GET/HEAD boot vocabularies
-//!   ([`banner`]), the `classify_state` evidence precedence ([`state`]),
-//!   and the passive→active probe ordering with per-probe budgets
-//!   ([`schedule`]).
+//!   ([`banner`]) and the passive→active probe ordering with per-probe
+//!   budgets ([`schedule`]). The `classify_state` evidence precedence is
+//!   not ported here: the live classifier is `conwrt_core::state`
+//!   (`DeviceState`); the duplicate that once sat in this crate's `state`
+//!   module was dead code and was removed (2026-12-30).
 //! - `scripts/flash/serial_monitor.py` — the serial boot-milestone
 //!   patterns and their latch-once, rolling-buffer semantics
 //!   ([`milestones`]).
@@ -55,7 +57,6 @@ extern crate alloc;
 pub mod banner;
 pub mod milestones;
 pub mod schedule;
-pub mod state;
 
 pub mod vocab;
 // The watcher is a host-side diagnostic (ping/TCP probes, alloc): MCU

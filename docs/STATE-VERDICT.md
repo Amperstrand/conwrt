@@ -260,7 +260,7 @@ state of the unit says so.
 | | `openwrt-fresh` | `fresh`; config layer: **not** `safe-base` | "OpenWrt, factory defaults" — blank root password, DHCP on: an armed rogue, not the safe base (ADR-0018 D3) |
 | | `openwrt-adopted` | `fresh`; config layer: `safe-base` only when every D3 invariant reads `declared` | "keys + password + bench addressing" is four of the invariants, not a verdict |
 | | `wedge` | `wedged` | "alive at L2/L3 but no auth/answers" |
-| `RouterStates` in `scripts/router-probe.py`; `RouterState` in `crates/conwrt-probe-core/src/state.rs` | `off` | — (`unknown`) | as above |
+| `RouterStates` in `scripts/router-probe.py`; `RouterState` in `crates/conwrt-probe-core/src/state.rs` (the Rust port was removed 2026-12-30 as a dead duplicate of `conwrt-core`'s `DeviceState`) | `off` | — (`unknown`) | as above |
 | | `uboot` | `bootloader` | |
 | | `openwrt_booting` | — (`unknown` until it settles) | a boot in flight is not yet a state; read again at the end of the transition's time budget |
 | | `openwrt_failsafe` | `fresh`; config layer: factory defaults | failsafe boots the installed image and ignores the overlay: `fresh` on the boot layer; the overlay is intact and returns on the next boot |
