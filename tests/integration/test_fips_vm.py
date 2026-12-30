@@ -47,6 +47,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -211,14 +212,23 @@ def _build_fips() -> list[Path]:
 
 
 def _ensure_base_image() -> Path:
-    """The qcow2 base the conftest session fixture would create, minus booting it."""
+    """The qcow2 base the conftest session fixture would create, minus booting it.
+
+    Prepared the way the fixture prepares it (#1389): the packages are fetched
+    into a scratch directory of this run's and the image is mounted at a point
+    of its own — there is no shared prebake directory or mount point to reuse."""
     if conftest.VM_BASE.exists():
         return conftest.VM_BASE
-    if not conftest.VM_IMAGE.exists():
-        gz = conftest._download_and_verify_archive()
-        _run(["gunzip", "-f", str(gz)], check=True)
-        conftest.ARCHIVE_DIGEST_SIDECAR.unlink(missing_ok=True)
-    conftest._prepare_image(conftest.VM_IMAGE)
+    work_dir = Path(tempfile.mkdtemp(prefix="conwrt-fips-vm-"))
+    try:
+        if not conftest.VM_IMAGE.exists():
+            gz = conftest._download_and_verify_archive()
+            _run(["gunzip", "-f", str(gz)], check=True)
+            conftest.ARCHIVE_DIGEST_SIDECAR.unlink(missing_ok=True)
+        conftest._download_prebake_packages(work_dir)
+        conftest._prepare_image(conftest.VM_IMAGE, work_dir)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
     _run(["qemu-img", "convert", "-f", "raw", "-O", "qcow2",
           str(conftest.VM_IMAGE), str(conftest.VM_BASE)], check=True, timeout=180)
     return conftest.VM_BASE
