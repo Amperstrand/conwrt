@@ -110,3 +110,24 @@ jobs:
       - name: Docs-only fast path
         if: needs.changes.outputs.code != 'true'
         run: echo "docs-only diff — test matrix skipped by the changes filter (legs report success)"
+  # Lint and typecheck as their own check, on every diff (they are cheap,
+  # and a workflow or ignore-file change must not be able to skip them).
+  # Installs the way `test` does: the hashed lock, shellcheck from apt.
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install OS tools
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: Install dev dependencies
+        run: "python -m pip install --require-hashes --only-binary :all: -r requirements-dev.lock"
+      - name: Lint (ruff, shellcheck, bash -n)
+        run: make lint
+      - name: Typecheck (pyright)
+        run: make typecheck
