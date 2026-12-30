@@ -1,11 +1,13 @@
 # Content filter — DNS null-zones (proven), limits, and the ad-blocking design
 
 Use case: `content_filter` (`scripts/use_cases/content_filter.py`).
-Status: **global block proven live 2026-12-29** (below). Ad-domain
-blocklists: **proven live the same day** on the same device — a runtime spike
-(HaGeZi Light, 101k entries) and then the keeper (`blocklist_urls`: fetched
-into the dnsmasq servers-file, refreshed by a procd service) applied with the
-use case's own rendered script. Per-device blocking: designed, not yet proven.
+Status: **both layers DISABLED on the house ERX 2026-12-30 12:44Z**
+(owner: "enable youtube right now", then "disable the other content blocking
+too"). Global block proven live 2026-12-29, ad-block keeper proven live the
+same day — both removed the next day with the runbook in §"Toggling".
+**Owner direction from 2026-12-30: no blanket network-wide bans — per-app /
+per-device granularity first** (§"Granularity"). Per-device blocking:
+designed, not yet proven.
 
 ## How it works
 
@@ -79,15 +81,143 @@ Probe lessons from the same run: BusyBox on this device has no `timeout` applet
 silent device. A positive control (capture *any* DNS on the bridge member,
 `br-lan.<vlan>`) caught it. Capture on the bridge member, not `-i any`.
 
-## Undo
+## Toggling — the agent runbook (ON/OFF on a live router, guarded)
+
+Both directions are proven on the house ERX (ON 2026-12-29, OFF 2026-12-30,
+see the bench REPORT addenda). The router is a house single point of
+failure for DNS + DHCP — never skip the guard steps. Every step below runs
+over SSH; **the two failure modes that actually bite** are a bad committed
+config (dnsmasq does not start) and a probe that runs too early, so the
+path is: test the config BEFORE committing, keep a revert deadman armed
+while you verify, and poll liveness instead of sleeping.
+
+**OFF (remove the YouTube null-zones)** — proven 2026-12-30:
 
 ```sh
+# 0. guard: duplicate dhcp-host entries are FATAL for dnsmasq —
+#    scripts/erx_dhcp_guard.py validate must PASS first (or the equivalent
+#    duplicate MAC/IP scan of `uci show dhcp`)
+# 1. save the baseline, arm a 300 s revert deadman:
+uci get dhcp.@dnsmasq[0].server > /tmp/yt-prev-server.txt
+setsid sh -c 'sleep 300; <restore script: uci delete dhcp.@dnsmasq[0].server;
+  re-add every line of /tmp/yt-prev-server.txt; uci commit dhcp;
+  /etc/init.d/dnsmasq restart>' &      # note the printed pgid
+# 2. syntax-test the POST-change conf: copy the generated conf
+#    (/var/etc/dnsmasq.conf.<cfg>) minus the 8 `server=/…/` lines,
+#    count the remaining `server=` lines (an empty file also prints OK!),
+#    then `dnsmasq --test -C /tmp/yt-test.conf`
+# 3. stage + read back the VALUE:
 for d in youtube.com youtube-nocookie.com youtu.be youtubei.googleapis.com \
          youtube.googleapis.com googlevideo.com ytimg.com yt3.googleusercontent.com; do
   uci del_list dhcp.@dnsmasq[0].server="/$d/"
 done
+uci get dhcp.@dnsmasq[0].server     # must be exactly the upstreams, e.g. "9.9.9.9 1.1.1.1"
+# 4. commit, restart, poll (do not sleep — poll up to ~45 s):
 uci commit dhcp && /etc/init.d/dnsmasq restart
+# 5. verify: nslookup www.youtube.com 127.0.0.1 RESOLVES, a control
+#    (openwrt.org) resolves, /tmp/dhcp.leases non-empty, logread clean
+# 6. cancel the deadman: kill -- -<pgid>, confirm /proc/<pgid> is gone
 ```
+
+**ON (block YouTube again)** — proven 2026-12-29: same shape, step 3
+becomes `uci add_list dhcp.@dnsmasq[0].server="/$d/"` per domain
+(idempotent), the syntax test appends the 8 lines to the generated-conf
+copy instead of removing them, and step 5 verifies `www.youtube.com` and
+`youtubei.googleapis.com` are NXDOMAIN while `www.google.com` still
+resolves (no over-block). The keeper (`blocklist_urls`) re-applies with the
+use case's own rendered script (~48 s first apply, proven); its undo is in
+the bench REPORT addendum 2.
+
+**Status probe (read-only)**: `uci get dhcp.@dnsmasq[0].server` (the
+null-zones are the `/domain/` entries), `uci -q get
+dhcp.@dnsmasq[0].serversfile` (the keeper), plus `nslookup
+www.youtube.com 127.0.0.1` — NXDOMAIN means ON, an address means OFF.
+
+Gotchas paid for on this box (all in the bench REPORT):
+
+- **poll, never sleep**: the re-read stall is ~3 s and the restart gap up
+  to 16 s — a fixed `sleep 2` probe misjudges both directions.
+- **an empty/missing test file passes `dnsmasq --test`** — always count
+  the `server=` lines of the file you tested.
+- the generated conf path is `/var/etc/dnsmasq.conf.<cfg>`; extracting it
+  from `/proc/<pid>/cmdline` can come up empty — take it from `ls`.
+- **`pgrep -f conwrt-blocklist` matches the dnsmasq ujail** (its cmdline
+  carries the bind-mounted `-r /etc/conwrt-blocklist/all.conf`) — check
+  processes by exact cmdline, not by that pattern.
+- BusyBox has no `timeout` applet and no `nohup`; use `setsid … &`,
+  background + sleep + kill for captures, and capture on the bridge member
+  (`br-lan.13`), not `-i any`.
+- `uci commit dhcp` + dnsmasq restart only; no network reload, no reboot.
+
+## Granularity — per app, per device, not network-wide
+
+**Owner direction (2026-12-30, when both layers were disabled): "we need
+to be more granular around it and figure out what apps need what things to
+work so that we dont blanket ban and that we can make things smarter."**
+
+Why the blanket failed: a null-zone on the main dnsmasq hits every client
+on the network — the target TV, the other TV, phones, work machines — and
+a 101k-entry blocklist is unauditable per app; a single bad entry breaks
+something for everyone. What "smarter" means concretely:
+
+### 1. Per-device scoping (designed here, prove on a bench DUT first)
+
+dnsmasq has no per-client `server=` scoping (`@source-ip` picks the address
+dnsmasq queries upstream FROM, not the client a rule applies to). The
+design that does scope:
+
+- a **second dnsmasq instance** on its own port (e.g. 5353) carrying the
+  blocklist — the "filtered resolver";
+- **fw4 dstnat redirect rules** that send only the chosen client's port-53
+  traffic (UDP **and** TCP, IPv4 **and** IPv6 — the test TV holds a global
+  v6 address; a v4-only redirect misses its queries) to that instance.
+  Match the client by MAC (`ether saddr`) or a pinned static lease;
+- everyone else keeps the plain main resolver — **default allow, no
+  blanket ban anywhere**;
+- DoT ("Android Private DNS", port 853) bypasses this: decide per device
+  whether to reject 853 for it (fail closed) or leave it.
+
+### 2. Per-app domain maps — "what apps need what things to work"
+
+An app's dependency map is **observed, not guessed**: run one app at a time
+on the device, capture its DNS queries, keep the set that the app actually
+needs. Method (all proven on the ERX bench):
+
+- `dnsmasq --log-queries` on a throwaway instance, or a capture on the
+  bridge member filtered per host (`tcpdump -i br-lan.13 host <ip> and
+  port 53`), backgrounded + `sleep` + `kill` (no `timeout` applet);
+- exercise exactly one app for a fixed window (e.g. the YouTube app on the
+  TV for 10 minutes), collect the query set, repeat once to catch
+  lazy-loaded extras;
+- the result is the app's map. Proven example: **YouTube = the 8-domain
+  set** in this doc (site, embeds, short links, InnerTube, Data API, video
+  CDN, static assets, avatars) — the TV app stopped on exactly that set and
+  nothing else was over-blocked (`www.google.com` kept resolving).
+
+"Block app X **on device Y**" then = null-zone X's map on Y's filtered
+instance only. Maps are species-level data (a `models/*.json`-style
+per-app domain list, this repo); which unit gets which map is
+operator-private (private inventory project / lab registry — same split as
+everywhere else in conwrt).
+
+### 3. Policy layers this enables
+
+- **default-allow + per-device per-app deny** (the design above);
+- **time-scoping**: combine with `erx_device_schedule.py` (device windows
+  already exist) — "YouTube off on the TV after 21:00" becomes a map
+  applied on a schedule, not a network-wide rule;
+- **allowlist-first for locked-down devices**: null-zone everything except
+  a vetted map (whitelist mode) — now per device instead of per network;
+- **observation-first rollout**: watch a device's queries for a week before
+  banning anything on it; decide from data, not from a vendor list.
+
+### Next concrete steps (in order)
+
+1. Prove the per-device design on a bench DUT (not the ERX): second
+   instance + v4/v6 redirect, both address families, MAC match.
+2. Build the discovery watcher: per-MAC query logging → per-app domain
+   maps (the observation tool above).
+3. Only then, owner-directed, per device on the ERX.
 
 ## Limits and gotchas
 
@@ -95,10 +225,11 @@ uci commit dhcp && /etc/init.d/dnsmasq restart
   `@source-ip` suffix in the man page selects the address dnsmasq queries the
   upstream *from*, not the client a rule applies to. Per-device design (not yet
   proven): a second dnsmasq instance on another port carrying the blocklist,
-  plus a fw4 `redirect` of that client's port-53 traffic (UDP and TCP) to it.
-  Match on MAC (`ether saddr`) or a pinned DHCP lease, and cover **both address
-  families** — the test TV holds a global IPv6 address; a v4-only redirect
-  misses its v6 queries.
+  plus a fw4 `redirect` of that client's port-53 traffic (UDP and TCP) to it —
+  expanded in §"Granularity" (the owner's 2026-12-30 direction: no blanket
+  bans). Match on MAC (`ether saddr`) or a pinned DHCP lease, and cover **both
+  address families** — the test TV holds a global IPv6 address; a v4-only
+  redirect misses its v6 queries.
 - **Not instantaneous.** A client keeps cached answers until their TTL expires,
   and an already-streaming session continues; the TV failed on the next lookup.
 - **Bypasses.** Clients with hard-coded DNS (`8.8.8.8`) or their own DoH do not
@@ -204,7 +335,7 @@ root CA on the TV, which Tizen/webOS do not support for the YouTube app.
 Network-wide DNS blocking still removes third-party ad/telemetry domains inside
 apps and on Smart-TV home screens.
 
-### The keeper: `blocklist_urls` (implemented, proven live 2026-12-29)
+### The keeper: `blocklist_urls` (implemented, proven live 2026-12-29; DISABLED/removed from the ERX 2026-12-30 with everything else — re-apply via the use case render)
 
 Carrier: `dhcp.@dnsmasq[0].serversfile` → `/etc/conwrt-blocklist/all.conf`.
 On OpenWrt 25.12 the init script writes `servers-file=` into the **generated
