@@ -40,7 +40,6 @@ jobs:
               - 'go.mod'
               - 'go.sum'
               - 'pyproject.toml'
-              - 'requirements.txt'
               - 'requirements-dev.lock'
               - '*.py'
               - '*.sh'
