@@ -6,6 +6,9 @@ requires-python = ">=3.10"
 dependencies = [
   "jsonschema>=4.19",
   "pyserial>=3.5",
+  # Runtime importers: scripts/gs108t_config.py, scripts/lab_registry.py,
+  # scripts/bench_net.py, scripts/dut_recover.py.
+  "pyyaml>=6.0",
   "tomli>=2.0; python_version < '3.11'",
 ]
 
@@ -14,11 +17,14 @@ dev = [
   "pytest>=8.0",
   "pytest-timeout>=2.3",
   "ruff>=0.6",
-  "pyyaml>=6.0",
   "pyright>=1.1",
   "pycryptodome>=3.20",  # zte_cfg_decrypt tests (3DES round-trips); RE tool dep
   "jinja2>=3.1",  # nr7101 failover zone-guard tests render the role task's Jinja
 ]
+# The wire probes of `conwrt auto` (scripts/auto_detect.py, scripts/lldp.py):
+# scapy is imported when installed and that probe layer is skipped when not —
+# never a hard dependency of the base install.
+detect = ["scapy>=2.5"]
 # The playbooks, for a lane that touches ansible/ and owes a --syntax-check.
 # Not in `dev`: CI installs that extra from requirements-dev.lock on every leg,
 # and no workflow runs a playbook (`ansible/**` only gates whether CI runs).
