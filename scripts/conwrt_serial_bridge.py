@@ -30,6 +30,7 @@ kernel console is already 115200 8N1; no setsid requirement beyond the stream).
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import select
 import signal
@@ -38,6 +39,8 @@ import subprocess
 import sys
 import threading
 import time
+
+logger = logging.getLogger(__name__)  # the module-level `log()` below is the stderr banner
 
 STOP = threading.Event()
 
@@ -199,16 +202,17 @@ class SSHStream:
                     self.proc.wait(timeout=5)
                     self.proc = None
                     return
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("bridge stop handshake failed (%s); falling back to terminate", exc)
             try:
                 self.proc.terminate()
                 self.proc.wait(timeout=5)
-            except Exception:
+            except Exception as exc:
+                logger.debug("terminate of the bridge process failed (%s); killing", exc)
                 try:
                     self.proc.kill()
-                except Exception:
-                    pass
+                except Exception as exc2:
+                    logger.debug("kill of the bridge process failed too: %s", exc2)
         self.proc = None
 
 
@@ -225,8 +229,8 @@ class Bridge:
             if self.client is not None:
                 try:
                     self.client.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("closing the previous bridge client failed: %s", exc)
             self.client = conn
 
     def _get_client(self) -> socket.socket | None:

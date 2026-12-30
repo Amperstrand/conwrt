@@ -15,6 +15,7 @@ Stdlib only -- no external dependencies (no rich, textual, curses).
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -22,6 +23,8 @@ from pathlib import Path
 
 # Ensure sibling modules (model_loader, inventory, use_cases) are importable.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+log = logging.getLogger(__name__)
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 CONWRT_PY = SCRIPTS_DIR / "conwrt.py"
@@ -288,8 +291,8 @@ def action_flash_preview() -> None:
         for mid in ids:
             print(f"  {dim(mid)}")
         print()
-    except Exception:
-        pass
+    except Exception as exc:
+        log.debug("could not list the models for reference: %s", exc)
 
     try:
         model_id = input("Model ID: ").strip()
