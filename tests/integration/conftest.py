@@ -230,7 +230,14 @@ PREBAKE_PACKAGES = [
     "luci-proto-wireguard",
     "qrencode",
 ]
-PREBAKE_DIR = Path("/tmp/conwrt-prebake")
+#: Where the prebake apks are fetched into and read from (#1389). An absolute
+#: CONWRT_VM_PREBAKE_DIR wins and may be a shared, persistent directory: a
+#: download lands under a temporary name in that directory and is renamed into
+#: place, so a sibling session never reads a half-written package under its
+#: final name. Without the variable the directory is the session's own (the
+#: fixture passes its scratch directory). The shared /tmp/conwrt-prebake
+#: default is gone: this value is None and exists for tests to pin.
+PREBAKE_DIR: Path | None = None
 # apk feeds split packages across subfeeds (base/luci/packages/...), and apk
 # file names are `name-version.arch.apk` (DASH before the version — the opkg
 # `name_version.ipk` convention is gone). A single-feed listing with an
@@ -242,6 +249,30 @@ PREBAKE_FEEDS = ("base", "luci", "packages", "routing")
 # on a rerun fifteen hours later (#956).
 PREBAKE_ATTEMPTS = 3
 PREBAKE_RETRY_WAIT = 3
+
+
+def _prebake_dir(work_dir: Path | None = None) -> Path:
+    """The directory the prebake packages are fetched into and read from.
+
+    CONWRT_VM_PREBAKE_DIR wins and must be absolute — a relative path would
+    name a different directory from each checkout. Else `prebake` under the
+    session's scratch directory (*work_dir*); else the module's PREBAKE_DIR
+    when a test pinned one. No shared default (#1389)."""
+    env = os.environ.get("CONWRT_VM_PREBAKE_DIR", "").strip()
+    if env:
+        if not Path(env).is_absolute():
+            raise RuntimeError(
+                f"CONWRT_VM_PREBAKE_DIR={env!r} must be an absolute path — it names a directory every session reads the same way"
+            )
+        return Path(env)
+    if work_dir is not None:
+        return work_dir / "prebake"
+    if PREBAKE_DIR is None:
+        raise RuntimeError(
+            "no prebake directory: set CONWRT_VM_PREBAKE_DIR or pass the session's scratch directory "
+            "(the shared /tmp/conwrt-prebake default is gone, #1389)"
+        )
+    return PREBAKE_DIR
 
 
 def pytest_collection_modifyitems(config, items):
@@ -386,6 +417,14 @@ def _prepare_image(image_path: Path, work_dir: Path | None = None) -> None:
     stamp = image_path.with_name(image_path.name + f".prepped-{OPENWRT_VERSION}")
     if stamp.exists():
         return
+    # Read before anything is attached: a prep without its package directory
+    # would bake an image with no packages and say nothing.
+    prebake_dir = _prebake_dir(work_dir)
+    if not prebake_dir.is_dir():
+        pytest.fail(
+            f"Image preparation refused: prebake directory {prebake_dir} does not exist — "
+            f"_download_prebake_packages runs first (or CONWRT_VM_PREBAKE_DIR names a directory that is not)"
+        )
     if not SSH_KEY.exists():
         subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(SSH_KEY)], capture_output=True, check=True)
     pubkey = (SSH_KEY.with_suffix(".pub")).read_text().strip()
@@ -398,7 +437,7 @@ def _prepare_image(image_path: Path, work_dir: Path | None = None) -> None:
         loop = _losetup_attach(image_path)
         _mount_image(loop, mount_point)
         mounted = True
-        _seed_image(mount_point, pubkey)
+        _seed_image(mount_point, pubkey, prebake_dir)
     except BaseException:
         failed = True
         raise
@@ -414,10 +453,12 @@ def _prepare_image(image_path: Path, work_dir: Path | None = None) -> None:
     stamp.touch()
 
 
-def _seed_image(mount_point: Path, pubkey: str) -> None:
+def _seed_image(mount_point: Path, pubkey: str, prebake_dir: Path) -> None:
     """Write the SSH key, the network/firewall/dropbear configs and the
-    pre-baked packages into the image mounted at *mount_point*."""
+    pre-baked packages from *prebake_dir* into the image mounted at
+    *mount_point*."""
     mnt = shlex.quote(str(mount_point))
+    pkgs = shlex.quote(str(prebake_dir))
     r = subprocess.run(
         [
             "bash",
@@ -485,7 +526,7 @@ INSTALL
         # Pre-bake: inject .apk files into image — QEMU guest can't reach apk repos
         sudo mkdir -p {mnt}/tmp/prebake
         for pkg in {" ".join(PREBAKE_PACKAGES)}; do
-            apk_file=$(ls {PREBAKE_DIR}/$pkg*.apk 2>/dev/null | head -1)
+            apk_file=$(ls {pkgs}/$pkg*.apk 2>/dev/null | head -1)
             if [ -n "$apk_file" ]; then
                 sudo cp "$apk_file" {mnt}/tmp/prebake/
             fi
@@ -589,18 +630,25 @@ def _prebake_fetch(
             continue
         refused = match
         out = prebake_dir / match
+        # #1389: under a temporary name in the same directory, renamed into
+        # place once whole — a sibling session listing the directory (or the
+        # prep's `ls`) never sees a half-written apk under its final name.
+        fd, part_name = tempfile.mkstemp(prefix=f".{match}.", suffix=".part", dir=prebake_dir)
+        os.close(fd)
+        part = Path(part_name)
         try:
             download = subprocess.run(
-                ["curl", "-sfL", "-o", str(out), available[match]],
+                ["curl", "-sfL", "-o", str(part), available[match]],
                 capture_output=True, timeout=120,
             )
             rc = download.returncode
         except (subprocess.TimeoutExpired, OSError):
             rc = -1
-        size = out.stat().st_size if out.exists() else 0
+        size = part.stat().st_size if part.exists() else 0
         if rc == 0 and size > 0:
+            os.replace(part, out)
             return match
-        out.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)
         print(f"  {match}: refused (rc={rc}, size={size or 'absent'}) — "
               f"try {attempt} of {PREBAKE_ATTEMPTS}", flush=True)
     if refused is None:
@@ -608,15 +656,17 @@ def _prebake_fetch(
     raise PrebakeFetchError(refused, rc, size)
 
 
-def _download_prebake_packages() -> None:
-    prebake_dir = PREBAKE_DIR
+def _download_prebake_packages(work_dir: Path | None = None) -> Path:
+    """Fetch the prebake apks into the session's directory (see _prebake_dir)
+    and name it. Run before _prepare_image, which reads the directory."""
+    prebake_dir = _prebake_dir(work_dir)
     prebake_dir.mkdir(parents=True, exist_ok=True)
 
     def have(pkg: str) -> bool:
         return _prebake_name(pkg, [p.name for p in prebake_dir.glob("*.apk")]) is not None
 
     if all(have(pkg) for pkg in PREBAKE_PACKAGES):
-        return
+        return prebake_dir
     print("Downloading pre-bake packages...", flush=True)
 
     feed_urls = [PACKAGES_URL.rsplit("/", 1)[0] + "/" + feed for feed in PREBAKE_FEEDS]
@@ -651,6 +701,7 @@ def _download_prebake_packages() -> None:
         print(f"  {match}", flush=True)
     print(f"  Pre-baked {len(list(prebake_dir.glob('*.apk')))} packages",
           flush=True)
+    return prebake_dir
 
 
 def _vm_layer_supported() -> bool:
@@ -703,7 +754,7 @@ def openwrt_vm(tmp_path_factory):
             pytest.fail(f"gunzip failed (exit {r.returncode}): {r.stderr}")
         ARCHIVE_DIGEST_SIDECAR.unlink(missing_ok=True)
         print(f"OpenWrt image ready: {VM_IMAGE} ({VM_IMAGE.stat().st_size} bytes)", flush=True)
-        _download_prebake_packages()
+        _download_prebake_packages(work_dir)
         _prepare_image(VM_IMAGE, work_dir)
         # recorded AFTER prep (prep mutates the image in place): this is
         # the digest the one-time base is built from (#460)

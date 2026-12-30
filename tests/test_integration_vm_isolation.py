@@ -1,5 +1,6 @@
 """#1389 — the VM fixture's image prep is per-session: a mount point of its own,
-the unmount in a `finally`, and nothing at a path another session shares.
+the unmount in a `finally`, a package directory of its own with downloads
+renamed into place, and nothing at a path another session shares.
 
 The conftest module is loaded via spec_from_file_location, as
 tests/test_integration_prebake_retry.py does it; every command the fixture
@@ -87,6 +88,7 @@ def paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     monkeypatch.setattr(intg, "PREBAKE_PACKAGES", [])
     monkeypatch.setattr(intg, "PREBAKE_DIR", tmp_path / "prebake")
     monkeypatch.delenv("CONWRT_EVIDENCE_DIR", raising=False)
+    monkeypatch.delenv("CONWRT_VM_PREBAKE_DIR", raising=False)
     return tmp_path
 
 
@@ -97,8 +99,11 @@ def _image(tmp_path: Path) -> Path:
 
 
 def _work_dir(tmp_path: Path, name: str = "session") -> Path:
+    """A session's scratch directory, its package directory fetched into
+    (nothing to fetch: PREBAKE_PACKAGES is empty under `paths`)."""
     work_dir = tmp_path / name
     work_dir.mkdir()
+    intg._download_prebake_packages(work_dir)
     return work_dir
 
 
@@ -137,6 +142,7 @@ def test_without_a_session_dir_the_mount_point_is_still_fresh_and_under_the_temp
         host: FakeHost, paths: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "sys").mkdir()
     monkeypatch.setattr(intg.tempfile, "tempdir", str(tmp_path / "sys"))
+    intg._download_prebake_packages()  # the pinned module directory stands in for a session's
 
     intg._prepare_image(_image(tmp_path))
 
@@ -192,7 +198,7 @@ def test_a_losetup_that_fails_names_the_image_and_mounts_nothing(host: FakeHost,
         intg._prepare_image(_image(tmp_path), work_dir)
 
     assert _mount_points(host) == [] and host.of("sudo", "losetup", "-d") == []
-    assert list(work_dir.iterdir()) == [], "the mount point is removed again"
+    assert list(work_dir.iterdir()) == [work_dir / "prebake"], "the mount point is removed again"
 
 
 def test_an_unmount_that_fails_fails_the_prep_and_names_what_is_left(
@@ -216,6 +222,139 @@ def test_a_failed_prep_whose_unmount_also_fails_reports_the_prep(
     (mount,) = _mount_points(host)
     out = capsys.readouterr().out
     assert "Warning" in out and "still mounted" in out and mount in out, "the leftover is said, after the failure that caused it"
+
+
+FEED = "https://feeds.invalid/base"
+APK = "iperf3-1.0-r0.apk"
+
+
+class FakeCurl:
+    """`curl -sfL -o <file> <url>` writes the file in two chunks; raises
+    `raise_with` between them when set. Remembers what the directory looked
+    like at that moment."""
+
+    def __init__(self) -> None:
+        self.targets: list[str] = []
+        self.raise_with: BaseException | None = None
+        self.mid_write: dict[str, object] = {}
+
+    def install(self, monkeypatch: pytest.MonkeyPatch, final: Path) -> FakeCurl:
+        def run(cmd, *_args, **_kw):
+            assert cmd[:4] == ["curl", "-sfL", "-o", cmd[3]], cmd
+            target = Path(cmd[3])
+            self.targets.append(str(target))
+            target.write_bytes(b"PK")
+            self.mid_write = {
+                "final name exists": final.exists(),
+                "directory": sorted(p.name for p in final.parent.iterdir()),
+            }
+            if self.raise_with is not None:
+                raise self.raise_with
+            target.write_bytes(b"PKG")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(intg.subprocess, "run", run)
+        return self
+
+
+def _fetch(folder: Path) -> str | None:
+    return intg._prebake_fetch("iperf3", {FEED: {APK: FEED + "/" + APK}}, [FEED], folder)
+
+
+def test_a_download_lands_under_a_temp_name_and_is_renamed_whole(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(intg, "PREBAKE_ATTEMPTS", 1)
+    folder = tmp_path / "dl"
+    folder.mkdir()
+    final = folder / APK
+    curl = FakeCurl().install(monkeypatch, final)
+
+    assert _fetch(folder) == APK
+
+    (target,) = curl.targets
+    assert Path(target).parent == folder and not Path(target).name.endswith(".apk"), "a temp name, same directory"
+    assert curl.mid_write == {"final name exists": False, "directory": [Path(target).name]},         "half-way through the download the final name is not on disk"
+    assert sorted(p.name for p in folder.iterdir()) == [APK], "the temp name is gone"
+    assert final.read_bytes() == b"PKG"
+
+
+def test_a_download_that_dies_mid_write_leaves_nothing_under_the_final_name(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(intg, "PREBAKE_ATTEMPTS", 1)
+    folder = tmp_path / "dl"
+    folder.mkdir()
+    curl = FakeCurl().install(monkeypatch, folder / APK)
+    curl.raise_with = intg.subprocess.TimeoutExpired(cmd="curl", timeout=120)
+
+    with pytest.raises(intg.PrebakeFetchError) as caught:
+        _fetch(folder)
+
+    assert (caught.value.name, caught.value.rc, caught.value.size) == (APK, -1, 2)
+    assert curl.mid_write["final name exists"] is False
+    assert list(folder.iterdir()) == [], "neither the final name nor the temp one is left"
+
+
+def test_the_prep_dir_is_the_session_s_own(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("CONWRT_VM_PREBAKE_DIR", raising=False)
+
+    assert intg._prebake_dir(tmp_path / "a") == tmp_path / "a" / "prebake"
+    assert intg._prebake_dir(tmp_path / "b") == tmp_path / "b" / "prebake"
+    assert intg.PREBAKE_DIR is None, "no shared default: /tmp/conwrt-prebake is gone"
+
+
+def test_conwrt_vm_prebake_dir_wins_and_must_be_absolute(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("CONWRT_VM_PREBAKE_DIR", str(tmp_path / "shared"))
+    assert intg._prebake_dir(tmp_path / "a") == tmp_path / "shared", "the variable wins over the session's directory"
+
+    monkeypatch.setenv("CONWRT_VM_PREBAKE_DIR", "conwrt-prebake")
+    with pytest.raises(RuntimeError, match="CONWRT_VM_PREBAKE_DIR='conwrt-prebake' must be an absolute path"):
+        intg._prebake_dir(tmp_path / "a")
+
+    monkeypatch.setenv("CONWRT_VM_PREBAKE_DIR", "   ")
+    assert intg._prebake_dir(tmp_path / "a") == tmp_path / "a" / "prebake", "blank is unset"
+
+
+def test_with_no_variable_and_no_session_dir_there_is_no_shared_default(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("CONWRT_VM_PREBAKE_DIR", raising=False)
+    monkeypatch.setattr(intg, "PREBAKE_DIR", None)
+
+    with pytest.raises(RuntimeError, match="#1389"):
+        intg._prebake_dir()
+    with pytest.raises(RuntimeError, match="no prebake directory"):
+        intg._download_prebake_packages()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_prep_reads_apks_from_the_session_s_prep_dir(host: FakeHost, paths: Path, tmp_path: Path) -> None:
+    work_dir = _work_dir(tmp_path)
+
+    intg._prepare_image(_image(tmp_path), work_dir)
+
+    script = next(" ".join(c) for c in host.calls if "NETCFG" in " ".join(c))
+    assert f"ls {work_dir / 'prebake'}/$pkg*.apk" in script
+    assert "/tmp/conwrt-prebake" not in host.text
+
+
+def test_a_prep_dir_that_cannot_be_created_refuses_before_anything_is_mounted(
+        host: FakeHost, paths: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_bytes(b"")
+    monkeypatch.setenv("CONWRT_VM_PREBAKE_DIR", str(blocker / "prebake"))
+    work_dir = tmp_path / "session"
+    work_dir.mkdir()
+
+    with pytest.raises(NotADirectoryError):
+        intg._download_prebake_packages(work_dir)
+    assert host.calls == [], "no losetup, no mount, no download"
+
+    with pytest.raises(pytest.fail.Exception, match="Image preparation refused: prebake directory"):
+        intg._prepare_image(_image(tmp_path), work_dir)
+    assert host.of("sudo") == [], "nothing attached or mounted"
+
+    with pytest.raises(NotADirectoryError):
+        boot(host, tmp_path, monkeypatch, "c", port=2224)
+    assert host.of("sudo") == [] and host.of("qemu-system-x86_64") == [], "the fixture refuses before any of it"
 
 
 def boot(host: FakeHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, port: int):
@@ -259,7 +398,15 @@ def test_two_sessions_prepare_at_distinct_mount_points_under_their_own_dirs(
     assert [Path(m).parents[1] for m in mounts_a + mounts_b] == [
         tmp_path / "sessions" / "a", tmp_path / "sessions" / "b"], "each under its own session's directory"
     assert "/mnt/owrt" not in host.text
+    prebake_a = tmp_path / "sessions" / "a" / "openwrt-vm0" / "prebake"
+    prebake_b = tmp_path / "sessions" / "b" / "openwrt-vm0" / "prebake"
+    assert prebake_a.is_dir() and prebake_b.is_dir() and prebake_a != prebake_b
+    (prebake_b / APK).write_bytes(b"b's package")
+
     a.close()
+
+    assert sorted(p.name for p in prebake_b.iterdir()) == [APK], "A's teardown leaves B's prep dir and files"
+    assert prebake_a.is_dir()
     b.close()
 
 
