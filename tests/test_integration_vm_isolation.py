@@ -1,6 +1,7 @@
 """#1389 — the VM fixture's image prep is per-session: a mount point of its own,
 the unmount in a `finally`, a package directory of its own with downloads
-renamed into place, and nothing at a path another session shares.
+renamed into place, forwards on loopback, and nothing at a path another
+session shares.
 
 The conftest module is loaded via spec_from_file_location, as
 tests/test_integration_prebake_retry.py does it; every command the fixture
@@ -10,6 +11,7 @@ would run is answered by a fake, so nothing here mounts, downloads or boots.
 from __future__ import annotations
 
 import importlib.util
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,6 +21,8 @@ _spec = importlib.util.spec_from_file_location(
     "intg_conftest_isolation", Path(__file__).parent / "integration" / "conftest.py")
 intg = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(intg)
+
+import vm_port  # noqa: E402 — scripts/, on sys.path since the conftest was loaded
 
 
 class FakeHost:
@@ -357,9 +361,13 @@ def test_a_prep_dir_that_cannot_be_created_refuses_before_anything_is_mounted(
     assert host.of("sudo") == [] and host.of("qemu-system-x86_64") == [], "the fixture refuses before any of it"
 
 
-def boot(host: FakeHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, port: int):
+def boot(host: FakeHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, port: int,
+         listening: set[int] | None = None):
     """One `openwrt_vm` session, started the way pytest would start it; the
-    generator comes back alive (`.close()` is the teardown)."""
+    generator comes back alive (`.close()` is the teardown). `listening` is
+    what the host has on its ports as far as require_free is told."""
+    taken = set() if listening is None else listening
+    monkeypatch.setattr(vm_port, "port_bound", lambda p, host="127.0.0.1": p in taken)
     monkeypatch.setattr(intg, "_vm_layer_supported", lambda: True)
     monkeypatch.setattr(intg, "_available", lambda cmd: True)
     monkeypatch.setattr(intg, "_udp_port_free", lambda port: True)
@@ -370,13 +378,95 @@ def boot(host: FakeHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: 
     sessions = tmp_path / "sessions"
 
     def mktemp(label: str) -> Path:
-        work_dir = sessions / name / (label + "0")
+        """tmp_path_factory.mktemp: a numbered directory under the session's."""
+        mine = sessions / name
+        number = len(list(mine.glob(label + "*"))) if mine.exists() else 0
+        work_dir = mine / f"{label}{number}"
         work_dir.mkdir(parents=True)
         return work_dir
 
     gen = intg.openwrt_vm.__wrapped__(SimpleNamespace(mktemp=mktemp))
     next(gen)
     return gen
+
+
+def forwards(host: FakeHost) -> list[str]:
+    """The forwards of the -netdev argument the fixture last gave QEMU."""
+    qemu = host.of("qemu-system-x86_64")[-1]
+    netdev = next(c for c in qemu if c.startswith("user,id=net0"))
+    return [c for c in netdev.split(",") if c.startswith("hostfwd=")]
+
+
+def test_the_forwards_bind_loopback_by_default(
+        host: FakeHost, paths: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CONWRT_VM_HOSTFWD_BIND", raising=False)
+
+    gen = boot(host, tmp_path, monkeypatch, "a", port=2222)
+
+    assert intg.SSH_HOST == intg.HOSTFWD_BIND == "127.0.0.1"
+    assert forwards(host) == ["hostfwd=tcp:127.0.0.1:2222-:22", "hostfwd=udp:127.0.0.1:51820-:51820"]
+    gen.close()
+
+
+def test_conwrt_vm_hostfwd_bind_is_an_explicit_opt_in(
+        host: FakeHost, paths: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("CONWRT_VM_HOSTFWD_BIND", raising=False)
+    assert intg.bind_from_env("CONWRT_VM_HOSTFWD_BIND", "127.0.0.1") == "127.0.0.1", "unset is loopback"
+
+    monkeypatch.setenv("CONWRT_VM_HOSTFWD_BIND", " 0.0.0.0 ")
+    assert intg.bind_from_env("CONWRT_VM_HOSTFWD_BIND", "127.0.0.1") == "0.0.0.0", "every interface, said explicitly"
+    monkeypatch.setattr(intg, "HOSTFWD_BIND", "0.0.0.0")
+    gen = boot(host, tmp_path, monkeypatch, "a", port=2222)
+    assert forwards(host) == ["hostfwd=tcp:0.0.0.0:2222-:22", "hostfwd=udp:0.0.0.0:51820-:51820"], "the old bind, on request"
+    gen.close()
+
+    for bad, why in (("all-interfaces", "is not an IP address"), ("::", "is not an IPv4 address")):
+        monkeypatch.setenv("CONWRT_VM_HOSTFWD_BIND", bad)
+        with pytest.raises(RuntimeError, match=re.escape(f"CONWRT_VM_HOSTFWD_BIND={bad!r} {why}")):
+            intg.bind_from_env("CONWRT_VM_HOSTFWD_BIND", "127.0.0.1")
+
+
+def test_the_udp_probe_binds_the_forward_s_address_and_no_other(monkeypatch: pytest.MonkeyPatch) -> None:
+    bound: list[tuple[str, int]] = []
+    busy: set[int] = {51820}
+
+    class FakeSocket:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def bind(self, address):
+            bound.append(address)
+            if address[1] in busy:
+                raise OSError(98, "Address already in use")
+
+    monkeypatch.setattr(intg.socket, "socket", lambda *_a, **_k: FakeSocket())
+
+    assert intg._udp_port_free(51820) is False
+    assert intg._udp_port_free(51821) is True
+    monkeypatch.setattr(intg, "HOSTFWD_BIND", "0.0.0.0")
+    intg._udp_port_free(51822)
+    assert bound == [("127.0.0.1", 51820), ("127.0.0.1", 51821), ("0.0.0.0", 51822)], "the address QEMU binds, and no other"
+
+
+def test_two_sessions_take_distinct_ports_through_require_free_and_both_bind_loopback(
+        host: FakeHost, paths: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    listening: set[int] = set()
+    a = boot(host, tmp_path, monkeypatch, "a", port=2222, listening=listening)
+    listening.add(2222)
+    forget_image_cache()
+    host.calls.clear()
+
+    with pytest.raises(RuntimeError, match="(?s)host port 2222 is already in use.*CONWRT_VM_SESSION_PORT"):
+        boot(host, tmp_path, monkeypatch, "b", port=2222, listening=listening)
+    assert host.of("qemu-system-x86_64") == [], "B starts no VM on A's port"
+
+    b = boot(host, tmp_path, monkeypatch, "b", port=2223, listening=listening)
+    assert forwards(host) == ["hostfwd=tcp:127.0.0.1:2223-:22", "hostfwd=udp:127.0.0.1:51820-:51820"]
+    a.close()
+    b.close()
 
 
 def _archive(tmp_path: Path) -> Path:

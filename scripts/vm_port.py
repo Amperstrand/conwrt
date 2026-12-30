@@ -6,6 +6,7 @@ shift, and fail fast (naming the holder) instead of cascading errors.
 """
 from __future__ import annotations
 
+import ipaddress
 import os
 import shlex
 import socket
@@ -23,6 +24,27 @@ def port_from_env(var: str, default: int) -> int:
     if not 1 <= port <= 65535:
         raise RuntimeError(f"{var}={value!r} is out of range")
     return port
+
+
+def bind_from_env(var: str, default: str) -> str:
+    """The IPv4 address a fixture binds a host forward on, from an env var.
+
+    Loopback by default: a fixture's own clients reach the host as 127.0.0.1
+    (a guest, as 10.0.2.2), and on a shared build host every other address is
+    somebody's. A run that needs the forward from off-host says so explicitly
+    — `{var}=0.0.0.0` — never by default."""
+    value = os.environ.get(var, "").strip()
+    if not value:
+        return default
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        raise RuntimeError(
+            f"{var}={value!r} is not an IP address (127.0.0.1, or 0.0.0.0 for every interface)"
+        ) from None
+    if address.version != 4:
+        raise RuntimeError(f"{var}={value!r} is not an IPv4 address — the fixture's clients use 127.0.0.1")
+    return value
 
 
 def port_bound(port: int, host: str = "127.0.0.1") -> bool:

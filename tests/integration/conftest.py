@@ -26,7 +26,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
-from vm_port import port_from_env, require_free  # noqa: E402
+from vm_port import bind_from_env, port_from_env, require_free  # noqa: E402
 
 VM_IMAGE = REPO_ROOT / "tests" / "integration" / ".openwrt.img"
 # file-based consumers (tests/test_integration_image_gate.py loads this
@@ -212,6 +212,14 @@ def _download_and_verify_archive(
 VM_PIDFILE = REPO_ROOT / "tests" / "integration" / ".openwrt-session-vm.pid"
 SSH_PORT = port_from_env("CONWRT_VM_SESSION_PORT", 2222)
 SSH_HOST = "127.0.0.1"
+# #1389: the address QEMU binds the hostfwd forwards on — loopback only, as
+# the provisioning serve binds (#1384): every client of this fixture (its own
+# ssh, the WireGuard e2e's host client) reaches the VM as 127.0.0.1, and on a
+# shared build host every other address is somebody's. The forwards used to
+# bind every interface, so the test VM's root SSH (key only) was reachable
+# from wherever the build host was, for the length of a session. A run that
+# needs the forward from off-host opts in explicitly: CONWRT_VM_HOSTFWD_BIND=0.0.0.0.
+HOSTFWD_BIND = bind_from_env("CONWRT_VM_HOSTFWD_BIND", "127.0.0.1")
 # Host UDP port forwarded to the guest's WireGuard listen port (51820) for
 # the VM-as-server E2E test (tests/integration/test_wireguard_e2e.py).
 # Best-effort: if the port is busy on this host (a real wireguard server or a
@@ -714,10 +722,11 @@ def _vm_layer_supported() -> bool:
 
 
 def _udp_port_free(port: int) -> bool:
-    """True if the host can bind the UDP port (QEMU hostfwd binds 0.0.0.0)."""
+    """True if the host can bind the UDP port on HOSTFWD_BIND — the address
+    QEMU will bind it on, and no other."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         try:
-            s.bind(("0.0.0.0", port))
+            s.bind((HOSTFWD_BIND, port))
         except OSError:
             return False
         return True
@@ -796,9 +805,9 @@ def openwrt_vm(tmp_path_factory):
             f"  UDP {WG_FWD_PORT} busy — WireGuard hostfwd omitted (test_wireguard_e2e vm-as-server test will skip)",
             flush=True,
         )
-    hostfwds = [f"tcp::{SSH_PORT}-:22"]
+    hostfwds = [f"tcp:{HOSTFWD_BIND}:{SSH_PORT}-:22"]
     if wg_fwd_port is not None:
-        hostfwds.append(f"udp::{wg_fwd_port}-:51820")
+        hostfwds.append(f"udp:{HOSTFWD_BIND}:{wg_fwd_port}-:51820")
 
     qemu_cmd = [
         "qemu-system-x86_64",
