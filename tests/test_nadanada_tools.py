@@ -365,11 +365,17 @@ class TestQuotaWatcher:
         assert mod.bundle_validity_days(name) == days
 
     def test_expiry_uses_bundle_validity(self, monkeypatch, capsys):
-        """A 30-day bundle must expire 30 days after install, not 7."""
+        """A 30-day bundle must expire 30 days after install, not 7.
+
+        The install date is 15 days BEFORE now, so the fixture stays
+        un-expired forever: the original hard-coded 2026-11-29 install
+        time-bombed on 2026-12-30, when the bundle really had expired and
+        main() rightly returned 3 ("expired") — the rc assert is part of
+        the contract under test, not a crash check.
+        """
         import datetime
         mod = self._mod()
-        installed = datetime.datetime(2026, 11, 29, 20, 0, 0,
-                                       tzinfo=datetime.timezone.utc)
+        installed = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=15)
         ms = int(installed.timestamp() * 1000)
         fixture = {"data": {
             "iccid": "8900000000000000001", "profileStatus": "Installed",
@@ -383,7 +389,10 @@ class TestQuotaWatcher:
                                               "--iccid", "8900000000000000001"])
         rc = mod.main()
         out = capsys.readouterr().out
-        assert "2026-12-29" in out  # 30 days later, NOT 2026-12-06
+        # 30 days after the install, NOT 7 (a 7-day read is 2026-12-06 in
+        # the original fixture's terms) — computed from the same instant,
+        # so it cannot drift.
+        assert (installed + datetime.timedelta(days=30)).strftime("%Y-%m-%d") in out
         assert rc in (0, 1, 2)
 
 
