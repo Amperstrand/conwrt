@@ -25,9 +25,9 @@ The project lives at `https://github.com/Amperstrand/conwrt`. The device support
 ## CLI Reference
 
 - [conwrt.py](https://raw.githubusercontent.com/Amperstrand/conwrt/master/scripts/conwrt.py): Main CLI dispatcher. Subcommands: flash, list, list-use-cases, cache, configure, profile, probe, fingerprint, auto, reset, backup, flow. Run `python3 scripts/conwrt.py --help` for full options.
-- [router-fingerprint.py](https://raw.githubusercontent.com/Amperstrand/conwrt/master/scripts/router-fingerprint.py): SSH-based device fingerprinting. Connects to a router, collects board info, MAC, kernel, packages.
-- [router-probe.py](https://raw.githubusercontent.com/Amperstrand/conwrt/master/scripts/router-probe.py): Device boot state detection (off/uboot/openwrt) via ARP, HTTP, SSH, ICMP probing.
-- [firmware-manager.py](https://raw.githubusercontent.com/Amperstrand/conwrt/master/scripts/firmware-manager.py): ASU firmware build/download/cache management. Request custom images with baked-in SSH keys, passwords, use cases.
+- [router_fingerprint.py](https://raw.githubusercontent.com/Amperstrand/conwrt/master/scripts/router_fingerprint.py): SSH-based device fingerprinting. Connects to a router, collects board info, MAC, kernel, packages.
+- [router_probe.py](https://raw.githubusercontent.com/Amperstrand/conwrt/master/scripts/router_probe.py): Device boot state detection (off/uboot/openwrt) via ARP, HTTP, SSH, ICMP probing.
+- [firmware_manager.py](https://raw.githubusercontent.com/Amperstrand/conwrt/master/scripts/firmware_manager.py): ASU firmware build/download/cache management. Request custom images with baked-in SSH keys, passwords, use cases.
 
 ## Configuration
 

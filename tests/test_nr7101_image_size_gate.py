@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).parents[1]
-GATE = REPO / "scripts/nr7101-image-size-check.py"
+GATE = REPO / "scripts/nr7101_image_size_check.py"
 
 # Measured on the bench NR7101, 2026-12-10.
 UBI_USABLE = 23_012_608

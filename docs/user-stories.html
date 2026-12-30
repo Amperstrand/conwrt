@@ -254,12 +254,12 @@ python3 scripts/conwrt.py profile plan --model-id dlink-covr-x1860-a1
 
   <p>Request firmware from ASU (dry-run first):</p>
   <pre>
-python3 scripts/firmware-manager.py request --profile dlink_covr-x1860-a1 --dry-run
+python3 scripts/firmware_manager.py request --profile dlink_covr-x1860-a1 --dry-run
 </pre>
 
   <p>Request and cache the real firmware:</p>
   <pre>
-python3 scripts/firmware-manager.py request --profile dlink_covr-x1860-a1
+python3 scripts/firmware_manager.py request --profile dlink_covr-x1860-a1
 </pre>
 
   <p>Flash all routers (same command per device):</p>
@@ -284,7 +284,7 @@ python3 scripts/conwrt.py --model-id dlink-covr-x1860-a1 --request-image --no-pa
   <h3>How to do it</h3>
   <p>Probe the device to check its state:</p>
   <pre>
-python3 scripts/router-probe.py --ip 192.168.1.1
+python3 scripts/router_probe.py --ip 192.168.1.1
 </pre>
 
   <p>Download the correct OpenWrt firmware for your model (from ASU or OpenWrt downloads). Verify the hardware matches the image target:</p>

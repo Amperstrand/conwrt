@@ -86,7 +86,7 @@ The latest-release layer is enforced by the unit tier, not by the checker:
   at test time.
 - An upstream point release is one `python3 scripts/generate_site.py` run
   and a commit of `docs/wizard-bundle.json`. Never a hand-written table of
-  latest releases next to the rule: `scripts/firmware-manager.py` carried
+  latest releases next to the rule: `scripts/firmware_manager.py` carried
   one (`_BRANCH_FALLBACK`) that still said 25.12.6 through the 25.12.7
   release — removed 2026-12-24 (#1390). A test asserts against the
   releases the committed bundle records (`profile.target.bundle_releases()`),
@@ -115,7 +115,7 @@ The latest-release layer is enforced by the unit tier, not by the checker:
   - *Where.* Plan time in Rust (`conwrt-core::plan::plan_profile`, the
     `conwrt-profiles` compile gate) and in Python (`derive_target_profile` — every flow
     render and deploy); build time in `conwrt source-image` and
-    `conwrt.image_source.fetch_image`; the ASU request (`firmware-manager.py
+    `conwrt.image_source.fetch_image`; the ASU request (`firmware_manager.py
     cmd_request`, which also judges the release a track resolves to; the Rust
     `conwrt image`, which sends a track as asked);
     `conwrt setup-nor-recovery` (the NOR firmware it writes); the three

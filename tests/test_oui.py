@@ -31,7 +31,7 @@ def _load_oui():
 
 def _load_router_probe():
     spec = importlib.util.spec_from_file_location(
-        "router_probe", ROOT / "scripts" / "router-probe.py"
+        "router_probe", ROOT / "scripts" / "router_probe.py"
     )
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)

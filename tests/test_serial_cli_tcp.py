@@ -16,11 +16,11 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 
 TOOLS = [
-    "serial-console.py",
-    "serial-boot-capture.py",
-    "serial-configure.py",
-    "serial-flash.py",
-    "serial-backup.py",
+    "serial_console.py",
+    "serial_boot_capture.py",
+    "serial_configure.py",
+    "serial_flash.py",
+    "serial_backup.py",
 ]
 
 
@@ -47,10 +47,10 @@ def test_help_documents_tcp_form(tool):
 
 
 @pytest.mark.parametrize("tool,args", [
-    ("serial-console.py", ["--monitor"]),
-    ("serial-boot-capture.py", ["115200", "--max-wait", "1"]),
-    ("serial-configure.py", ["115200", "--show-firmware"]),
-    ("serial-backup.py", ["115200", "--list"]),
+    ("serial_console.py", ["--monitor"]),
+    ("serial_boot_capture.py", ["115200", "--max-wait", "1"]),
+    ("serial_configure.py", ["115200", "--show-firmware"]),
+    ("serial_backup.py", ["115200", "--list"]),
 ])
 def test_refused_bridge_exits_clean_without_traceback(tool, args, tmp_path):
     url = f"tcp://127.0.0.1:{_dead_port()}"
@@ -65,7 +65,7 @@ def test_serial_flash_refused_bridge_exits_clean(tmp_path):
     image = tmp_path / "fw.bin"
     image.write_bytes(b"\x00" * 16)
     url = f"tcp://127.0.0.1:{_dead_port()}"
-    result = _run("serial-flash.py", [url, "115200", "--base64", str(image)], cwd=tmp_path)
+    result = _run("serial_flash.py", [url, "115200", "--base64", str(image)], cwd=tmp_path)
     assert result.returncode != 0
     assert "Traceback" not in result.stderr
     assert url in result.stderr
@@ -74,7 +74,7 @@ def test_serial_flash_refused_bridge_exits_clean(tmp_path):
 
 def test_serial_console_rejects_local_only_diagnostics_on_tcp(tmp_path):
     url = f"tcp://127.0.0.1:{_dead_port()}"
-    result = _run("serial-console.py", [url, "--loopback"], cwd=tmp_path)
+    result = _run("serial_console.py", [url, "--loopback"], cwd=tmp_path)
     assert result.returncode != 0
     assert "local /dev" in result.stderr
     assert "Traceback" not in result.stderr

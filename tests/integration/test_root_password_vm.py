@@ -48,7 +48,7 @@ from profile.plan import StepKind  # noqa: E402
 from profile.target import MIN_SUPPORTED_RELEASE  # noqa: E402
 from ssh_utils import run_ssh  # noqa: E402
 
-rf = importlib.import_module("router-fingerprint")
+rf = importlib.import_module("router_fingerprint")
 
 SHADOW_LEN = "awk -F: '$1==\"root\" {print length($2)}' /etc/shadow"
 AUTHORIZED_KEYS = "/etc/dropbear/authorized_keys"

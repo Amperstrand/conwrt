@@ -82,7 +82,7 @@ Works with any OpenWrt serial console. No special protocol needed.
 ### Step 1: Encode image on host
 
 ```bash
-python3 scripts/serial-flash.py /dev/cu.usbserial-XXXX 57600 \
+python3 scripts/serial_flash.py /dev/cu.usbserial-XXXX 57600 \
     --base64 images/firmware-sysupgrade.bin
 ```
 

@@ -26,7 +26,7 @@ from conwrt.monitors import check_ssh
 from conwrt.flash_utils import _wait_for_sysupgrade_reboot
 from conwrt.device_inventory import auto_detect_interface
 
-_router_fingerprint = importlib.import_module("router-fingerprint")
+_router_fingerprint = importlib.import_module("router_fingerprint")
 fingerprint_router = _router_fingerprint.fingerprint_router
 save_fingerprint = _router_fingerprint.save_fingerprint
 

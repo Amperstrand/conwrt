@@ -35,9 +35,9 @@ class TFTPServerManager:
             log(f"ERROR: TFTP root directory not found: {self.tftp_root}")
             return False
 
-        tftp_script = os.path.join(os.path.dirname(__file__), "..", "..", "jtag", "tftp-server.py")
+        tftp_script = os.path.join(os.path.dirname(__file__), "..", "..", "jtag", "tftp_server.py")
         if not os.path.isfile(tftp_script):
-            tftp_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tftp-server.py")
+            tftp_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tftp_server.py")
 
         tftp_cmd = None
         if os.path.isfile(tftp_script):
@@ -56,11 +56,11 @@ class TFTPServerManager:
                     ]
             else:
                 log("On OpenWrt: skipping dnsmasq (conflicts with existing DNS/DHCP)")
-                log("  Place tftp-server.py in scripts/ directory for TFTP support")
+                log("  Place tftp_server.py in scripts/ directory for TFTP support")
 
         if not tftp_cmd:
             log("WARNING: No TFTP server script found. U-Boot TFTP commands may fail.")
-            log("  Expected: jtag/tftp-server.py or scripts/tftp-server.py")
+            log("  Expected: jtag/tftp_server.py or scripts/tftp_server.py")
             return False
 
         log(f"Starting TFTP server: {' '.join(tftp_cmd)}")

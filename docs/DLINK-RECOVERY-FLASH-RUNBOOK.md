@@ -280,7 +280,7 @@ image (rule 5; `recovery_flash_matrix_2026_10_14`).
 | Locked out after successful boot | See §6 #229 pitfall — new flash cycle; serial only by opening the case |
 | Wrong image accepted | No rollback on this species — the flash already happened; re-enter recovery and flash the correct `squashfs-recovery.bin` (rule 6) |
 
-Serial last resort: `scripts/serial-flash.py` — see §9 for the #360
+Serial last resort: `scripts/serial_flash.py` — see §9 for the #360
 correction: it requires a RUNNING OpenWrt shell (sysupgrade + echo/base64
 transfer), so it is a post-flash reflash helper, not a rescue for the
 never-boots red-LED state. The honest never-boots ladder is §9.
@@ -343,7 +343,7 @@ The model keeps a pointer (`bench_observations.recovery_flash_2026_12_07`).
 
 ## 9. Correction: the serial fallback ladder (#360)
 
-`scripts/serial-flash.py` transfers via serial `echo`+`base64` and
+`scripts/serial_flash.py` transfers via serial `echo`+`base64` and
 flashes with `sysupgrade` — it needs a RUNNING OpenWrt shell, which the
 red-LED recovery scenario never reaches. It is NOT a valid last-resort
 for this species' never-boots state. The honest ladder for a
@@ -356,5 +356,5 @@ never-boots X1860:
 3. Console-attached NAND read/write tooling — owner-gated (needs the
    bench serial rig and the bootloader's command surface).
 
-Treat `serial-flash.py` as what it is: a post-flash OpenWrt-shell
+Treat `serial_flash.py` as what it is: a post-flash OpenWrt-shell
 reflash helper, not a recovery rescue.

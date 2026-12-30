@@ -1,6 +1,6 @@
 """Baud rate detection and boot stage identification for serial console.
 
-Extracted from serial-console.py for testability and reuse.
+Extracted from serial_console.py for testability and reuse.
 Scoring algorithm based on ComScope and baudowl auto-baud research.
 """
 from __future__ import annotations

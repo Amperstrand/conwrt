@@ -4,7 +4,7 @@ Prompt owner: bench/flash lanes. Born from the MF286D campaign close calls (conw
 issue #621, Nov 2026; full audit: EXP-022 in the bench evidence). Run every field.
 A single NO blocks the operation until resolved.
 
-**Item 0 — run the executable preflight**: `python3 scripts/preflight-flash.py
+**Item 0 — run the executable preflight**: `python3 scripts/preflight_flash.py
 --config <campaign>.json` (template: `scripts/preflight-flash.example.json`).
 It machine-verifies the assumptions this audit encodes: fence listener + ownership,
 recovery-IP uniqueness, routing, host firewall (udp/69!), payload sha/size/magic

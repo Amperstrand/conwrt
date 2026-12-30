@@ -18,7 +18,7 @@ def test_conwrt_script_compiles() -> None:
 
 
 def test_firmware_manager_script_compiles() -> None:
-    py_compile.compile(str(ROOT / "scripts" / "firmware-manager.py"), doraise=True)
+    py_compile.compile(str(ROOT / "scripts" / "firmware_manager.py"), doraise=True)
 
 
 def test_shim_propagates_nonzero_exit_code() -> None:

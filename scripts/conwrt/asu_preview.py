@@ -46,7 +46,7 @@ from profile.plan import KmsReferenceError
 from profile.render import names_a_secret, without_named_secrets
 from profile.target import MIN_SUPPORTED_RELEASE, release_standing
 
-_fm = importlib.import_module("firmware-manager")
+_fm = importlib.import_module("firmware_manager")
 
 from conwrt import firmware
 

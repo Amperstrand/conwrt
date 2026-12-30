@@ -1,4 +1,4 @@
-"""Tests for firmware-manager.py pure functions.
+"""Tests for firmware_manager.py pure functions.
 
 Loaded via importlib since the hyphenated filename is not importable by name.
 """
@@ -13,7 +13,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-fm = importlib.import_module("firmware-manager")
+fm = importlib.import_module("firmware_manager")
 import profile.target as target
 
 

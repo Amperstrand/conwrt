@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
-SCRIPT = REPO / "scripts" / "preflight-flash.py"
+SCRIPT = REPO / "scripts" / "preflight_flash.py"
 
 
 def load_module():
@@ -70,7 +70,7 @@ def _green_sh(canned, cfg):
     canned[f"ip route get {dip}"] = f"{dip} dev {nic} src {rip}"
     canned["ss -ulnp"] = ('udp UNCONN 0 0 0.0.0.0:69 '
                           'users:(("flashd",pid=4242,fd=4))')
-    canned["/proc/"] = "python3 scripts/zte-blankdl-flashd.py --image x"
+    canned["/proc/"] = "python3 scripts/zte_blankdl_flashd.py --image x"
     canned["ufw status"] = "Status: inactive"
     canned["nft list ruleset"] = "3"  # udp dport 69 rules present
     canned[f"ethtool {nic}"] = "Speed: 1000Mb/s Link detected: yes"

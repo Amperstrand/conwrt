@@ -17,7 +17,7 @@ sys.path.insert(0, str(_SCRIPTS))
 
 def _load_module():
     spec = importlib.util.spec_from_file_location(
-        "router_fingerprint", _SCRIPTS / "router-fingerprint.py"
+        "router_fingerprint", _SCRIPTS / "router_fingerprint.py"
     )
     assert spec is not None
     assert spec.loader is not None
@@ -572,7 +572,7 @@ class TestSaveFingerprint(TestCase):
 
 class TestMainWithExplicitIp(TestCase):
     @patch("router_fingerprint.run_ssh_command", return_value=(True, "===HOSTNAME===\nrouter\n"))
-    @patch.object(sys, "argv", ["router-fingerprint.py", "--ip", "10.1.2.3", "--quiet"])
+    @patch.object(sys, "argv", ["router_fingerprint.py", "--ip", "10.1.2.3", "--quiet"])
     def test_explicit_ip_used(self, mock_ssh):
         with patch("sys.stdout"):
             with self.assertRaises(SystemExit) as cm:
@@ -583,7 +583,7 @@ class TestMainWithExplicitIp(TestCase):
 
 class TestMainSshFailureExits(TestCase):
     @patch("router_fingerprint.run_ssh_command", return_value=(False, ""))
-    @patch.object(sys, "argv", ["router-fingerprint.py", "--ip", "10.1.2.3", "--quiet"])
+    @patch.object(sys, "argv", ["router_fingerprint.py", "--ip", "10.1.2.3", "--quiet"])
     def test_ssh_failure_exits_with_code_1(self, mock_ssh):
         with self.assertRaises(SystemExit) as cm:
             rf.main()
@@ -593,7 +593,7 @@ class TestMainSshFailureExits(TestCase):
 class TestMainAutoDetect(TestCase):
     @patch("router_fingerprint.get_default_gateway", return_value="192.168.1.1")
     @patch("router_fingerprint.run_ssh_command", return_value=(True, "===HOSTNAME===\nr\n"))
-    @patch.object(sys, "argv", ["router-fingerprint.py", "--quiet"])
+    @patch.object(sys, "argv", ["router_fingerprint.py", "--quiet"])
     def test_uses_gateway_when_no_ip(self, mock_ssh, mock_gw):
         with patch("sys.stdout"):
             with self.assertRaises(SystemExit) as cm:
@@ -606,7 +606,7 @@ class TestMainCommonIpsFallback(TestCase):
     @patch("router_fingerprint.get_default_gateway", return_value=None)
     @patch("router_fingerprint.socket.socket")
     @patch("router_fingerprint.run_ssh_command", return_value=(True, "===HOSTNAME===\nr\n"))
-    @patch.object(sys, "argv", ["router-fingerprint.py", "--quiet"])
+    @patch.object(sys, "argv", ["router_fingerprint.py", "--quiet"])
     def test_falls_back_to_common_ips_on_success(self, mock_ssh, mock_sock_cls, mock_gw):
         sock = MagicMock()
         mock_sock_cls.return_value = sock
@@ -618,7 +618,7 @@ class TestMainCommonIpsFallback(TestCase):
 
     @patch("router_fingerprint.get_default_gateway", return_value=None)
     @patch("router_fingerprint.socket.socket")
-    @patch.object(sys, "argv", ["router-fingerprint.py", "--quiet"])
+    @patch.object(sys, "argv", ["router_fingerprint.py", "--quiet"])
     def test_no_reachable_router_exits_1(self, mock_sock_cls, mock_gw):
         sock = MagicMock()
         sock.connect.side_effect = socket.error("unreachable")
@@ -632,7 +632,7 @@ class TestMainOutputFile(TestCase):
     @patch("router_fingerprint.run_ssh_command", return_value=(True, "===HOSTNAME===\nr\n"))
     @patch("builtins.open")
     def test_writes_to_output_file(self, mock_open, mock_ssh):
-        argv = ["router-fingerprint.py", "--ip", "10.0.0.1", "--output", "/tmp/out.json", "--quiet"]
+        argv = ["router_fingerprint.py", "--ip", "10.0.0.1", "--output", "/tmp/out.json", "--quiet"]
         with patch.object(sys, "argv", argv):
             with self.assertRaises(SystemExit) as cm:
                 rf.main()
@@ -642,7 +642,7 @@ class TestMainOutputFile(TestCase):
     @patch("router_fingerprint.run_ssh_command", return_value=(True, "===HOSTNAME===\nr\n"))
     @patch("builtins.open", side_effect=OSError("permission denied"))
     def test_output_oserror_exits_1(self, mock_open, mock_ssh):
-        argv = ["router-fingerprint.py", "--ip", "10.0.0.1", "--output", "/no/write/access.json", "--quiet"]
+        argv = ["router_fingerprint.py", "--ip", "10.0.0.1", "--output", "/no/write/access.json", "--quiet"]
         with patch.object(sys, "argv", argv):
             with self.assertRaises(SystemExit) as cm:
                 rf.main()

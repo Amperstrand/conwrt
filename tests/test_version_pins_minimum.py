@@ -434,12 +434,12 @@ class _PastTheGate(Exception):
 
 
 def _cmd_request(version: str, env=None, profile="glinet-mt3000"):
-    """``firmware-manager.py request`` up to ``_load_config``: the exit code,
+    """``firmware_manager.py request`` up to ``_load_config``: the exit code,
     what was said on stderr, and whether the request got that far — the
     gate under test is the first thing the command decides, so a request
     that is refused never reaches the config, the plan, the cache or ASU."""
     spec = importlib.util.spec_from_file_location(
-        "firmware-manager", ROOT / "scripts" / "firmware-manager.py")
+        "firmware-manager", ROOT / "scripts" / "firmware_manager.py")
     fm = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fm)
     import argparse

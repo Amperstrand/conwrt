@@ -122,13 +122,13 @@ Retrieve the ToH entry for the identified device.
 If step-02 identified a serial console and bootloader, plan a full boot sequence capture.
 
 - **What to capture**: Complete serial output from power-on through userspace boot, including bootloader banner, memory test, partition table, kernel boot messages, and first userspace output
-- **How**: Use `scripts/serial-console.py` with `--monitor` mode for session logging
+- **How**: Use `scripts/serial_console.py` with `--monitor` mode for session logging
 - **Where to save**: `$STEP_DIR/raw/artifacts/serial-boot-log/` (console.log + console.raw)
 - **Risk**: Low — serial observation is read-only. No keystrokes sent during capture.
 - **Operator instruction**:
   ```bash
   # Start serial monitor BEFORE powering on the device
-  python3 scripts/serial-console.py /dev/cu.usbserial-XXXX --monitor --session boot-capture-<model>
+  python3 scripts/serial_console.py /dev/cu.usbserial-XXXX --monitor --session boot-capture-<model>
   # Then power on the device. The monitor captures everything automatically.
   # After boot completes (~60s), stop the monitor (Ctrl-C)
   ```

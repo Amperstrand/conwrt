@@ -64,7 +64,7 @@ into a red workflow + maintainer email:
 gluetun is research-only (per AGENTS.md external-repo etiquette), not a
 dependency: conwrt stays native (kernel WireGuard + netifd), and gluetun's
 release notes serve as an upstream early-warning feed. Manual run:
-`python3 scripts/vpn-drift-watch.py [--skip-tests] [--days N]`. Note
+`python3 scripts/vpn_drift_watch.py [--skip-tests] [--days N]`. Note
 GitHub disables scheduled workflows after 60 idle days — a monthly
 workflow_dispatch run keeps it armed.
 

@@ -12,7 +12,7 @@ from model_loader import load_model
 from platform_utils import detect_platform
 from conwrt.infrastructure import RecoveryContext
 
-_router_fingerprint = importlib.import_module("router-fingerprint")
+_router_fingerprint = importlib.import_module("router_fingerprint")
 fingerprint_router = _router_fingerprint.fingerprint_router
 save_fingerprint = _router_fingerprint.save_fingerprint
 

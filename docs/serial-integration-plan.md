@@ -9,7 +9,7 @@ support is incomplete for the broader flashing workflow. Key gaps identified:
 |-----|--------|
 | No session logging in SerialUBootDriver | No persistent record of serial interaction |
 | Only U-Boot supported, not Z-Loader | Zyxel devices with Z-Loader can't use serial mode |
-| serial-console.py not integrated | Standalone tool, framework doesn't benefit from boot detection |
+| serial_console.py not integrated | Standalone tool, framework doesn't benefit from boot detection |
 | No serial+zykast mode | Can't trigger Z-Loader via serial then flash via multicast |
 | No boot stage tracking | State machine blind to what's happening on serial |
 | Stale process risk | Multiple consumers can't share one serial port |
@@ -53,10 +53,10 @@ either the state machine OR the monitoring tool can use serial, never both.
 
 ### Implementation Path
 
-This is evolutionary — `serial-console.py` is already 80% of this design:
+This is evolutionary — `serial_console.py` is already 80% of this design:
 
-1. **Phase 1** (current): `serial-console.py` as standalone monitor with FIFO commands
-2. **Phase 2**: Add Unix socket server to `serial-console.py` for multi-client access
+1. **Phase 1** (current): `serial_console.py` as standalone monitor with FIFO commands
+2. **Phase 2**: Add Unix socket server to `serial_console.py` for multi-client access
 3. **Phase 3**: Wire `SerialUBootDriver` to connect to broker socket instead of opening port directly
 4. **Phase 4**: State machine subscribes to boot stage events from broker
 
@@ -101,17 +101,17 @@ State.REBOOTING                 → Watch serial for kernel boot, then kill zyca
 5. Watch serial for kernel boot messages → `REBOOTING`
 6. Kill zycast, verify SSH
 
-## Integration: serial-console.py → SerialUBootDriver
+## Integration: serial_console.py → SerialUBootDriver
 
 ### Problem
 
 `SerialUBootDriver` in `infrastructure.py` logs to stdout only. No persistent
-record of serial interaction. `serial-console.py` has full logging but runs
+record of serial interaction. `serial_console.py` has full logging but runs
 separately.
 
 ### Solution: Shared SerialSession Class
 
-Extract the `SerialSession` class from `serial-console.py` into a shared module
+Extract the `SerialSession` class from `serial_console.py` into a shared module
 that both the standalone tool and `SerialUBootDriver` use:
 
 ```
@@ -120,7 +120,7 @@ scripts/conwrt/
   infrastructure.py     ← Uses SerialSession internally
   handlers_serial.py    ← Uses SerialSession events
 scripts/
-  serial-console.py     ← CLI wrapper around SerialSession
+  serial_console.py     ← CLI wrapper around SerialSession
 ```
 
 **SerialSession provides:**
@@ -141,7 +141,7 @@ scripts/
 
 ### Pattern Library
 
-From `serial-console.py`, extended with device-specific patterns:
+From `serial_console.py`, extended with device-specific patterns:
 
 ```python
 BOOT_SIGNATURES = {

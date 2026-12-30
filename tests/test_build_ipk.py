@@ -237,9 +237,9 @@ class TestBuildIpk(unittest.TestCase):
             "maas_flash.py",
             "bench_switch.py",
             "overnight.py",
-            "gs1920-repack-firmware.py",
+            "gs1920_repack_firmware.py",
             "extreme_ap391x_analyze.py",
-            "configure-stock-switch.py",
+            "configure_stock_switch.py",
         ):
             self.assertFalse(
                 os.path.exists(os.path.join(share, host_only)),
@@ -282,7 +282,7 @@ class TestBuildIpk(unittest.TestCase):
 
         # Positive controls: removing a static, dynamic (importlib), or transitive
         # dependency must trip the guard.
-        for required in ("model_loader.py", "router-probe.py", "oui.py"):
+        for required in ("model_loader.py", "router_probe.py", "oui.py"):
             self.assertTrue(
                 _find_missing_top_level_imports(allowlist_set - {required}),
                 f"Guard failed to flag removal of required module {required}",

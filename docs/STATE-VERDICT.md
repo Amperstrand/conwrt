@@ -81,7 +81,7 @@ gathered. Every field is `None` when the fact was not read.
 |---|---|
 | `authenticated`, `release` (`/etc/openwrt_release`), `release_file_read` | `conwrt profile check` over SSH (`conwrt_local_std::fingerprint`: the identity gate) |
 | `root_on_ram` | `conwrt profile check`: two reads of `/proc/mounts` the collector now makes — the filesystem the root is mounted on (`@rootfs`) and whether an overlay is mounted (`@overlay`). `rootfs`, `tmpfs`, `ramfs` are RAM; any other filesystem is backed by a device; an overlay says installed whatever the root is called. A `/proc/mounts` that cannot be read leaves **both** facts not read (`@overlay unread`, an empty `@rootfs`): never a false "no overlay" |
-| `power_on`, `frames_seen`, `ping`, `ssh_banner`, `http_answered`, `vendor_ui`, `vendor_firmware`, `auth_refused`, `recovery_http`, `console_at_bootloader` | the probe layer (`scripts/router-probe.py`, `conwrt listen`, `bench_discover`) and the serial console (`conwrt-serial`) — evidence the classifiers below already produce |
+| `power_on`, `frames_seen`, `ping`, `ssh_banner`, `http_answered`, `vendor_ui`, `vendor_firmware`, `auth_refused`, `recovery_http`, `console_at_bootloader` | the probe layer (`scripts/router_probe.py`, `conwrt listen`, `bench_discover`) and the serial console (`conwrt-serial`) — evidence the classifiers below already produce |
 
 **Classification** (`conwrt_core::boot::classify`) — each state by the
 evidence that names it, and nothing else:
@@ -260,7 +260,7 @@ state of the unit says so.
 | | `openwrt-fresh` | `fresh`; config layer: **not** `safe-base` | "OpenWrt, factory defaults" — blank root password, DHCP on: an armed rogue, not the safe base (ADR-0018 D3) |
 | | `openwrt-adopted` | `fresh`; config layer: `safe-base` only when every D3 invariant reads `declared` | "keys + password + bench addressing" is four of the invariants, not a verdict |
 | | `wedge` | `wedged` | "alive at L2/L3 but no auth/answers" |
-| `RouterStates` in `scripts/router-probe.py`; `RouterState` in `crates/conwrt-probe-core/src/state.rs` (the Rust port was removed 2026-12-30 as a dead duplicate of `conwrt-core`'s `DeviceState`) | `off` | — (`unknown`) | as above |
+| `RouterStates` in `scripts/router_probe.py`; `RouterState` in `crates/conwrt-probe-core/src/state.rs` (the Rust port was removed 2026-12-30 as a dead duplicate of `conwrt-core`'s `DeviceState`) | `off` | — (`unknown`) | as above |
 | | `uboot` | `bootloader` | |
 | | `openwrt_booting` | — (`unknown` until it settles) | a boot in flight is not yet a state; read again at the end of the transition's time budget |
 | | `openwrt_failsafe` | `fresh`; config layer: factory defaults | failsafe boots the installed image and ignores the overlay: `fresh` on the boot layer; the overlay is intact and returns on the next boot |

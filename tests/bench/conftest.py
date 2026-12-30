@@ -313,7 +313,7 @@ def _request_image(scenario: Scenario) -> str:
     env = {**os.environ, "CONWRT_CONFIG": str(cfg_path)}
     try:
         r = subprocess.run(
-            ["python3", "scripts/firmware-manager.py", "request",
+            ["python3", "scripts/firmware_manager.py", "request",
              "--profile", _bench_asu_profile()],
             cwd=str(REPO), capture_output=True, text=True, env=env,
             timeout=900, check=False,

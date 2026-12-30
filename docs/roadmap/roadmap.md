@@ -65,7 +65,7 @@ against mock capabilities. Rust workflow runs in GitHub CI.
 - `providers/conwrt-local-std`: tokio/serialport/std::net implementations of
   the M1 trait set (real ARP/ping/HTTP/SSH-banner probing, read-only).
 - Port boot-state detection with golden tests cross-checked against
-  `scripts/router-probe.py` behavior (QEMU ring for Dropbear reality).
+  `scripts/router_probe.py` behavior (QEMU ring for Dropbear reality).
 - russh-based SSH provider + scp-over-exec (ADR-0005); host-key trust ladder.
 - `conwrt diagnose --ip …` — first real hardware-safe read-only operation.
 - XMODEM implementation in `conwrt-protocols` (fills the README-promised,

@@ -140,7 +140,7 @@ packages and a defaults script baked in; conwrt renders that script from
 your profile:
 
 ```sh
-PYTHONPATH=scripts python3 scripts/firmware-manager.py \
+PYTHONPATH=scripts python3 scripts/firmware_manager.py \
     request --profile zyxel_nr7101 --ssh-key ~/.ssh/id_ed25519.pub
 # → build enqueued → downloaded, sha256-verified, cached under images/
 #   (verified 2026-11-25: 25.12.6, 7.3 MB, 47-line defaults script)

@@ -36,7 +36,7 @@ and someone who does not. For the second:
 - **dropbear** is the SSH server on an OpenWrt unit.
 - **ASU** is OpenWrt's image builder as a service; `sysupgrade.openwrt.org`
   is the public instance and is conwrt's default
-  (`DEFAULT_ASU_BASE`, `scripts/firmware-manager.py`). An **image request**
+  (`DEFAULT_ASU_BASE`, `scripts/firmware_manager.py`). An **image request**
   sends a first-boot script (the `defaults`) to the builder, which bakes it
   into the image.
 - **The fleet salt** is the `salt` parameter of the `fleet_identity` preset:
@@ -107,7 +107,7 @@ is needed.
 (2026-12-26), an image request with the preset enabled carried the salt in
 the `defaults` it sent to the builder — the public instance by default — and
 kept the whole script in clear in the cached build's `build.metadata.json`
-(`scripts/firmware-manager.py`, `cmd_request`: `build_request["defaults"]`,
+(`scripts/firmware_manager.py`, `cmd_request`: `build_request["defaults"]`,
 written before the cache lookup; the preset's `configure_via` defaults to
 `"both"`, `scripts/use_cases/__init__.py`, so its script was in every such
 request). The ruling on record is that the salt in use before the gate **is
@@ -117,7 +117,7 @@ replaced (README, "Fleet-wide secrets never go to a public image builder").
 **What closing the path did, and did not do.** #1453 and #1454 refuse an
 image request whose `defaults` carry fleet-wide material unless the builder
 is one the operator declared their own (`check_fleet_secrets`,
-`scripts/firmware-manager.py`; the Rust gate on `conwrt image --defaults`,
+`scripts/firmware_manager.py`; the Rust gate on `conwrt image --defaults`,
 keyed on the marker line `# conwrt-fleet-secret: yes`), before the version is
 resolved, before the cache is read, before a dry run prints and before the
 POST; the cache now holds the script's digest (`defaults_sha256`), and

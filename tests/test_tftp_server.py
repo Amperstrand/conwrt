@@ -13,7 +13,7 @@ sys.path.insert(0, str(_SCRIPTS))
 
 def _load_tftp_server():
     spec = importlib.util.spec_from_file_location(
-        "tftp_server", _SCRIPTS / "tftp-server.py"
+        "tftp_server", _SCRIPTS / "tftp_server.py"
     )
     assert spec is not None
     assert spec.loader is not None
@@ -230,13 +230,13 @@ class TestHandleRrqOsError(TestCase):
 
 
 class TestMainArgvValidation(TestCase):
-    @patch.object(sys, "argv", ["tftp-server.py"])
+    @patch.object(sys, "argv", ["tftp_server.py"])
     def test_no_args_exits_with_usage(self):
         with self.assertRaises(SystemExit) as cm:
             tftp_server.main()
         self.assertEqual(cm.exception.code, 1)
 
-    @patch.object(sys, "argv", ["tftp-server.py", "a", "b", "c"])
+    @patch.object(sys, "argv", ["tftp_server.py", "a", "b", "c"])
     def test_too_many_args_exits_with_usage(self):
         with self.assertRaises(SystemExit) as cm:
             tftp_server.main()
@@ -245,7 +245,7 @@ class TestMainArgvValidation(TestCase):
 
 class TestMainDirectoryValidation(TestCase):
     @patch("tftp_server.os.path.isdir", return_value=False)
-    @patch.object(sys, "argv", ["tftp-server.py", "/does/not/exist"])
+    @patch.object(sys, "argv", ["tftp_server.py", "/does/not/exist"])
     def test_invalid_directory_exits(self, mock_isdir):
         with self.assertRaises(SystemExit) as cm:
             tftp_server.main()
@@ -255,7 +255,7 @@ class TestMainDirectoryValidation(TestCase):
 class TestMainBindFailure(TestCase):
     @patch("tftp_server.os.path.isdir", return_value=True)
     @patch("tftp_server.socket.socket")
-    @patch.object(sys, "argv", ["tftp-server.py", "/tmp"])
+    @patch.object(sys, "argv", ["tftp_server.py", "/tmp"])
     def test_permission_error_on_bind_exits(self, mock_socket_cls, mock_isdir):
         sock = MagicMock()
         sock.bind.side_effect = PermissionError("port 69")
@@ -268,7 +268,7 @@ class TestMainBindFailure(TestCase):
 class TestMainServeLoop(TestCase):
     @patch("tftp_server.os.path.isdir", return_value=True)
     @patch("tftp_server.socket.socket")
-    @patch.object(sys, "argv", ["tftp-server.py", "/tmp"])
+    @patch.object(sys, "argv", ["tftp_server.py", "/tmp"])
     def test_keyboard_interrupt_closes_socket(self, mock_socket_cls, mock_isdir):
         sock = MagicMock()
         sock.recvfrom.side_effect = KeyboardInterrupt()
@@ -279,7 +279,7 @@ class TestMainServeLoop(TestCase):
     @patch("tftp_server.os.path.isdir", return_value=True)
     @patch("tftp_server.socket.socket")
     @patch("tftp_server._handle_rrq")
-    @patch.object(sys, "argv", ["tftp-server.py", "/tmp", "127.0.0.1"])
+    @patch.object(sys, "argv", ["tftp_server.py", "/tmp", "127.0.0.1"])
     def test_rrq_packet_dispatched_to_handler(self, mock_handle, mock_socket_cls, mock_isdir):
         sock = MagicMock()
         rrq_packet = struct.pack("!H", tftp_server.OP_RRQ) + b"foo\x00octet\x00\x00"
@@ -295,7 +295,7 @@ class TestMainServeLoop(TestCase):
     @patch("tftp_server.os.path.isdir", return_value=True)
     @patch("tftp_server.socket.socket")
     @patch("tftp_server._handle_rrq")
-    @patch.object(sys, "argv", ["tftp-server.py", "/tmp"])
+    @patch.object(sys, "argv", ["tftp_server.py", "/tmp"])
     def test_non_rrq_packet_ignored(self, mock_handle, mock_socket_cls, mock_isdir):
         sock = MagicMock()
         non_rrq = struct.pack("!H", tftp_server.OP_ACK) + b"junk"

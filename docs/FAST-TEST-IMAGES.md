@@ -16,7 +16,7 @@ unchanged; this page does not relax any of them.
 ## 1. What `conwrt flash --request-image` bakes
 
 One request, built in one place (`scripts/conwrt/firmware.py` →
-`scripts/firmware-manager.py`), POSTed to
+`scripts/firmware_manager.py`), POSTed to
 `$CONWRT_ASU_BASE/api/v1/build` (default `https://sysupgrade.openwrt.org`):
 
 ```json
@@ -129,7 +129,7 @@ mac-hash address for that unit.
 The preview calls the same request builder and the same password decision
 as the flash, inside a socket guard — a connection attempt fails loudly
 rather than reaching ASU. It is also the fast path to
-`firmware-manager.py request --dry-run --offline`.
+`firmware_manager.py request --dry-run --offline`.
 
 **The one value that can differ from the live flash:** a branch-track
 version. Offline it resolves from the release the committed wizard bundle

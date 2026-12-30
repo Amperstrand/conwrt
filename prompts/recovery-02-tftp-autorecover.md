@@ -22,7 +22,7 @@ against bootloader disasm, documented on the MF286 sibling). Generic enough for 
 2. **Start the hardened server** — first assign the expected server address(es) to
    the bench interface (e.g. `192.0.0.1/8` for MF286D; nothing else may own it).
    The repo's validated implementation is
-   `scripts/zte-blankdl-flashd.py` (pins the image sha256, aliases any RRQ filename,
+   `scripts/zte_blankdl_flashd.py` (pins the image sha256, aliases any RRQ filename,
    treats the ASCII `fin` packet as the only success oracle; usage in
    `docs/zte-mf286d-flashing.md`). Bench-side alternative for pure serving/logging:
    `dload_client.py --listen --ifaddr <addr> --tftp-root <dir>` (not in-repo).

@@ -15,7 +15,7 @@ Status: **proposal + first contribution** (PIA OpenVPN, validated on hardware).
 
 ## Motivation
 
-conwrt already has `scripts/use_cases/wireguard_client.py` and `scripts/wg-setup.py`,
+conwrt already has `scripts/use_cases/wireguard_client.py` and `scripts/wg_setup.py`,
 but commercial VPN providers differ in *how a user authenticates* and *how servers
 are discovered*. Today each provider would need bespoke glue. This proposes a small,
 provider-agnostic library so a new provider is mostly data + a config template.

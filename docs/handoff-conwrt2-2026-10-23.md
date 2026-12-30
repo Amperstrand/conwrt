@@ -62,7 +62,7 @@ rescue-watchdog, ssh-hardening, mwan3 — 15/34 use cases now typed);
 | Queue item | State |
 |---|---|
 | #1 validate_models → parity fixture | done long ago |
-| #2 router-fingerprint.py | docs swap done (#434); CLI retained for stock-vendor scope by design |
+| #2 router_fingerprint.py | docs swap done (#434); CLI retained for stock-vendor scope by design |
 | #3 firmware-manager image/cache | **EXECUTED end-to-end** (#437/#445/#450) |
 | #4 profile/apply.py SSH transport | proven + deprecated (#438/#439); removal gated on remaining flows (ubus transport, unported profiles) |
 

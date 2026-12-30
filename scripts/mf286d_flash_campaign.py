@@ -295,7 +295,7 @@ def main():
         ap.error("real campaign requires --i-understand-this-flashes (or --rehearse)")
     if not args.rehearse and (not args.backup_hook or not args.trigger_hook):
         ap.error("real campaign needs --backup-hook and --trigger-hook (or --rehearse)")
-    global FENCE; FENCE = os.path.join(os.path.dirname(__file__), "zte-blankdl-flashd.py")
+    global FENCE; FENCE = os.path.join(os.path.dirname(__file__), "zte_blankdl_flashd.py")
     global _fence_proc; _fence_proc = None
     run_campaign(args)
 

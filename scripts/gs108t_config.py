@@ -121,7 +121,7 @@ def main():
 
     with_browser(run)
     print("\nNOTE: apply mode is the next increment — after 'inspect' reveals the form "
-          "shape, the selectors get baked in here (same pattern as configure-stock-switch.py).")
+          "shape, the selectors get baked in here (same pattern as configure_stock_switch.py).")
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ sys.path.insert(0, str(_SCRIPTS))
 
 
 def _load_wg_setup():
-    spec = importlib.util.spec_from_file_location("wg_setup", _SCRIPTS / "wg-setup.py")
+    spec = importlib.util.spec_from_file_location("wg_setup", _SCRIPTS / "wg_setup.py")
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -171,7 +171,7 @@ class TestMainDryRun(TestCase):
     @patch("wg_setup.subprocess.run")
     def test_dry_run_returns_zero_and_does_not_apply(self, mock_run):
         mock_run.return_value = _mock_completed(stdout=_peer_config_lines())
-        argv = ["wg-setup.py", "--peer", "3", "--server", "my-vpn", "--dry-run"]
+        argv = ["wg_setup.py", "--peer", "3", "--server", "my-vpn", "--dry-run"]
         with patch.object(sys, "argv", argv):
             rc = wg_setup.main()
         self.assertEqual(rc, 0)
@@ -183,7 +183,7 @@ class TestMainEmptyPrivateKey(TestCase):
     @patch("wg_setup.subprocess.run")
     def test_no_private_key_returns_error(self, mock_run):
         mock_run.return_value = _mock_completed(stdout="PublicKey = abc\n")
-        argv = ["wg-setup.py", "--peer", "1", "--server", "my-vpn"]
+        argv = ["wg_setup.py", "--peer", "1", "--server", "my-vpn"]
         with patch.object(sys, "argv", argv):
             rc = wg_setup.main()
         self.assertEqual(rc, 1)
@@ -197,7 +197,7 @@ class TestMainApplySuccess(TestCase):
             _mock_completed(stdout=_peer_config_lines()),
             _mock_completed(returncode=0),
         ]
-        argv = ["wg-setup.py", "--peer", "2", "--server", "srv", "--ip", "10.1.1.1"]
+        argv = ["wg_setup.py", "--peer", "2", "--server", "srv", "--ip", "10.1.1.1"]
         with patch.object(sys, "argv", argv):
             rc = wg_setup.main()
         self.assertEqual(rc, 0)
@@ -212,7 +212,7 @@ class TestMainApplySuccess(TestCase):
             _mock_completed(stdout=_peer_config_lines()),
             _mock_completed(returncode=0),
         ]
-        argv = ["wg-setup.py", "--peer", "1", "--server", "srv", "--key", "/path/to/key"]
+        argv = ["wg_setup.py", "--peer", "1", "--server", "srv", "--key", "/path/to/key"]
         with patch.object(sys, "argv", argv):
             wg_setup.main()
         self.assertEqual(mock_ssh.call_args.kwargs.get("key"), "/path/to/key")
@@ -226,7 +226,7 @@ class TestMainApplyFailure(TestCase):
             _mock_completed(stdout=_peer_config_lines()),
             _mock_completed(returncode=1, stderr="uci error"),
         ]
-        argv = ["wg-setup.py", "--peer", "1", "--server", "srv"]
+        argv = ["wg_setup.py", "--peer", "1", "--server", "srv"]
         with patch.object(sys, "argv", argv):
             rc = wg_setup.main()
         self.assertEqual(rc, 1)
@@ -234,13 +234,13 @@ class TestMainApplyFailure(TestCase):
 
 class TestMainArgvParsing(TestCase):
     def test_missing_required_peer_exits(self):
-        argv = ["wg-setup.py", "--server", "srv"]
+        argv = ["wg_setup.py", "--server", "srv"]
         with patch.object(sys, "argv", argv):
             with self.assertRaises(SystemExit):
                 wg_setup.main()
 
     def test_missing_required_server_exits(self):
-        argv = ["wg-setup.py", "--peer", "1"]
+        argv = ["wg_setup.py", "--peer", "1"]
         with patch.object(sys, "argv", argv):
             with self.assertRaises(SystemExit):
                 wg_setup.main()

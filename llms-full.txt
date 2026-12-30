@@ -149,7 +149,7 @@ python3 scripts/conwrt.py configure --ip 192.168.1.1
 python3 scripts/conwrt.py configure --dry-run --ip 192.168.1.1
 
 # Request custom ASU image only (no flash)
-python3 scripts/firmware-manager.py request --profile dlink_covr-x1860-a1 --dry-run
+python3 scripts/firmware_manager.py request --profile dlink_covr-x1860-a1 --dry-run
 ```
 
 ---
@@ -269,7 +269,7 @@ wan_ssh = false                  # Allow SSH on WAN interface
 
 ## INTERNAL PYTHON API
 
-Scripts use `sys.path.insert(0, scripts_dir)` for imports. Hyphenated filenames (`firmware-manager.py`, `router-fingerprint.py`) are NOT importable by name — use `importlib.import_module()` or `importlib.util.spec_from_file_location()`.
+Scripts use `sys.path.insert(0, scripts_dir)` for imports. Hyphenated filenames (`firmware_manager.py`, `router_fingerprint.py`) are NOT importable by name — use `importlib.import_module()` or `importlib.util.spec_from_file_location()`.
 
 ### Model Management (model_loader.py)
 
@@ -294,13 +294,13 @@ params = apply_defaults("sqm", {"download_kbps": 340000})  # dict — merged wit
 ### Device Detection
 
 ```python
-# Fingerprint via SSH (router-fingerprint.py — hyphenated, use importlib)
+# Fingerprint via SSH (router_fingerprint.py — hyphenated, use importlib)
 import importlib
-fp = importlib.import_module("router-fingerprint")
+fp = importlib.import_module("router_fingerprint")
 result = fp.fingerprint_router("192.168.1.1")   # dict|None — full fingerprint
 
-# Probe boot state (router-probe.py — hyphenated)
-rp = importlib.import_module("router-probe")
+# Probe boot state (router_probe.py — hyphenated)
+rp = importlib.import_module("router_probe")
 state = rp.probe_router(interface="en0", ip="192.168.1.1")  # RouterState
 
 # Auto-detect (auto_detect.py)
@@ -390,16 +390,16 @@ conwrt/
 ├── scripts/
 │   ├── conwrt.py               # Main CLI dispatcher
 │   ├── conwrt/                 # CLI package (cli.py, cmd_*.py, flash/, profile/)
-│   ├── router-fingerprint.py   # SSH device fingerprinting
-│   ├── router-probe.py         # Boot state detection
-│   ├── firmware-manager.py     # ASU firmware build/download/cache
+│   ├── router_fingerprint.py   # SSH device fingerprinting
+│   ├── router_probe.py         # Boot state detection
+│   ├── firmware_manager.py     # ASU firmware build/download/cache
 │   ├── model_loader.py         # Shared model registry reader
 │   ├── use_cases/              # 51 use case preset plugins
 │   ├── generate_matrix.py      # Generates docs/index.html (device matrix + landing page)
 │   ├── generate_site.py        # Generates docs/wizard-bundle.json
 │   ├── ssh_utils.py            # SSH execution helpers
 │   ├── inventory.py            # Device inventory (specimen-level)
-│   ├── tftp-server.py          # Bundled TFTP server (no dnsmasq dep)
+│   ├── tftp_server.py          # Bundled TFTP server (no dnsmasq dep)
 │   └── platform_utils.py       # Platform detection (darwin/linux/openwrt)
 ├── docs/                       # GitHub Pages site (auto-deployed)
 │   ├── index.html              # Landing page + device matrix

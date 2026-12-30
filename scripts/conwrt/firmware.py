@@ -23,7 +23,7 @@ from flash.context import log
 from model_loader import load_model, openwrt_asu_profile
 
 import importlib
-_firmware_manager = importlib.import_module("firmware-manager")
+_firmware_manager = importlib.import_module("firmware_manager")
 firmware_request = _firmware_manager.cmd_request
 firmware_find = _firmware_manager.cmd_find
 IMAGES_DIR = _firmware_manager.IMAGES_DIR

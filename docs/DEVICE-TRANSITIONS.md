@@ -21,7 +21,7 @@ the whole framework, including the case where **the resource is a human**.
 | `openwrt-adopted` | OpenWrt + keys + password + bench/static addressing | bench_adopt verify stage |
 | `wedge` | alive at L2/L3 but no auth/answers | auth-dead classifier, ICMP-filter ladder |
 
-`router-probe.py` already emits off/uboot/openwrt; this table extends it and
+`router_probe.py` already emits off/uboot/openwrt; this table extends it and
 matches labgrid `Status` semantics (off / bootloader / shell).
 
 ## 2. Resource classes — including the human

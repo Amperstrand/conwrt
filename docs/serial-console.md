@@ -17,32 +17,32 @@ capabilities that no network-based method can match.
 
 ## Tooling
 
-### `scripts/serial-console.py`
+### `scripts/serial_console.py`
 
 A bidirectional serial monitor with session logging, boot stage detection, and
 command injection. Based on pyserial's miniterm pattern.
 
 ```bash
 # Interactive mode (terminal keyboard → serial)
-python3 scripts/serial-console.py /dev/cu.usbserial-BG02QAPG
+python3 scripts/serial_console.py /dev/cu.usbserial-BG02QAPG
 
 # Monitor mode (background/tmux — command injection only)
-python3 scripts/serial-console.py /dev/cu.usbserial-BG02QAPG --monitor
+python3 scripts/serial_console.py /dev/cu.usbserial-BG02QAPG --monitor
 
 # Auto-detect baud rate, then start monitoring
-python3 scripts/serial-console.py /dev/cu.usbserial-BG02QAPG --auto-baud
+python3 scripts/serial_console.py /dev/cu.usbserial-BG02QAPG --auto-baud
 
 # Adapter health check (no device needed)
-python3 scripts/serial-console.py --diagnose
+python3 scripts/serial_console.py --diagnose
 
 # Loopback test (requires TX-RX jumper wire)
-python3 scripts/serial-console.py /dev/cu.usbserial-BG02QAPG --loopback
+python3 scripts/serial_console.py /dev/cu.usbserial-BG02QAPG --loopback
 
 # List available ports
-python3 scripts/serial-console.py --list
+python3 scripts/serial_console.py --list
 
 # Named session (for organized logging)
-python3 scripts/serial-console.py /dev/cu.usbserial-BG02QAPG --session nr7101-flash-attempt-1
+python3 scripts/serial_console.py /dev/cu.usbserial-BG02QAPG --session nr7101-flash-attempt-1
 ```
 
 ### Auto-Baud Detection
@@ -130,7 +130,7 @@ Stage transitions are logged to both console and `session.json`:
 When onboarding a new device, capture the boot sequence via serial:
 
 ```bash
-python3 scripts/serial-console.py /dev/cu.usbserial-BG02QAPG \
+python3 scripts/serial_console.py /dev/cu.usbserial-BG02QAPG \
   --session onboarding-<model> --monitor
 # Reboot the device
 # The console.log + session.json become the boot signature for the model JSON
@@ -172,7 +172,7 @@ When a flash fails or the device behaves unexpectedly:
 
 ```bash
 # Capture full boot sequence
-python3 scripts/serial-console.py /dev/cu.usbserial-BG02QAPG \
+python3 scripts/serial_console.py /dev/cu.usbserial-BG02QAPG \
   --session debug-boot-failure --monitor
 # Reboot and capture everything
 # Analyze console.log for error messages, partition issues, boot loops
@@ -243,11 +243,11 @@ Pin 5: [o] 3.3V   ← do NOT connect (device powered by PoE)
 - `handlers_serial.py` — Handles serial-TFTP mode (U-Boot devices)
 - `infrastructure.py` — `SerialUBootDriver` class for U-Boot interaction
 - `flash_dispatcher.py` — "serial" mode dispatches to serial-TFTP handlers
-- **No logging** of serial data during flash (gap — `serial-console.py` fills this)
+- **No logging** of serial data during flash (gap — `serial_console.py` fills this)
 
 ### Planned Improvements
 
-1. **Serial logging in all serial handlers** — Wire `serial-console.py`'s
+1. **Serial logging in all serial handlers** — Wire `serial_console.py`'s
    `SerialSession` into `SerialUBootDriver` so every flash attempt produces
    a complete serial log.
 

@@ -1,4 +1,4 @@
-"""End-to-end tests for scripts/zte-blankdl-flashd.py against the mock
+"""End-to-end tests for scripts/zte_blankdl_flashd.py against the mock
 ZTE blank-download bootloader (tests/fixtures/zte_blankdl/mock_bootloader.py).
 
 Every test runs the real daemon as a subprocess (with --bind override to
@@ -27,7 +27,7 @@ import pytest
 
 HERE = Path(__file__).parent
 SCRIPTS = HERE.parent / "scripts"
-DAEMON = SCRIPTS / "zte-blankdl-flashd.py"
+DAEMON = SCRIPTS / "zte_blankdl_flashd.py"
 MOCK = HERE / "fixtures" / "zte_blankdl" / "mock_bootloader.py"
 
 spec = importlib.util.spec_from_file_location("mock_bootloader", MOCK)

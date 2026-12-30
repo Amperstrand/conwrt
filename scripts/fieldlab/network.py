@@ -3,11 +3,11 @@
 Detects the host platform and provides the right commands for:
 - IP assignment (ifconfig alias on macOS, ip addr add on Linux/OpenWrt)
 - DHCP server (dnsmasq on Linux/OpenWrt, Python fallback on macOS)
-- TFTP server (conwrt's tftp-server.py or dnsmasq --enable-tftp)
+- TFTP server (conwrt's tftp_server.py or dnsmasq --enable-tftp)
 
 Designed to be DRY with conwrt's existing primitives: the macOS ifconfig-alias
 pattern comes from cmd_probe._configure_interface, the TFTP server reuses
-scripts/tftp-server.py, and the platform detection aligns with platform_utils.
+scripts/tftp_server.py, and the platform detection aligns with platform_utils.
 """
 
 from __future__ import annotations
@@ -156,7 +156,7 @@ def dhcp_stop_command(interface: str, os_platform: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
-# TFTP server (reuses conwrt's tftp-server.py)
+# TFTP server (reuses conwrt's tftp_server.py)
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -171,7 +171,7 @@ def tftp_start_command(config: TftpServerConfig, os_platform: str = "") -> str:
     """Return the command to start a TFTP server.
 
     On Linux/OpenWrt: uses dnsmasq's built-in TFTP (can run alongside DHCP).
-    On macOS: uses conwrt's scripts/tftp-server.py (pure Python, portable).
+    On macOS: uses conwrt's scripts/tftp_server.py (pure Python, portable).
     """
     os_platform = os_platform or detect_platform_local()
     if os_platform in (LINUX, OPENWRT):

@@ -914,7 +914,7 @@ def test_the_committed_bundle_names_files_their_releases_list():
 # --- the ASU request: the same rule over another list ----------------------
 
 def test_the_asu_request_resolves_a_track_to_the_same_release(frozen_wizard_versions):
-    fm = importlib.import_module("firmware-manager")
+    fm = importlib.import_module("firmware_manager")
     for track in frozen_wizard_versions.tracks:
         assert fm.resolve_asu_version(track, offline=True) == frozen_wizard_versions(track), track
 
@@ -922,7 +922,7 @@ def test_the_asu_request_resolves_a_track_to_the_same_release(frozen_wizard_vers
 def test_the_asu_request_takes_asu_release_when_it_has_one(monkeypatch):
     """Live, the list is ASU's own: ASU builds only what it lists, and in a
     rollout window that is one release behind the downloads listing."""
-    fm = importlib.import_module("firmware-manager")
+    fm = importlib.import_module("firmware_manager")
     monkeypatch.setattr(fm, "_latest_versions_cache", ["25.12.6", "24.10.8"])
     assert fm.resolve_asu_version("25") == "25.12.6"
     assert fm.resolve_asu_version("24.10") == "24.10.8"

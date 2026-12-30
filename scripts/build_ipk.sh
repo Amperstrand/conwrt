@@ -75,29 +75,29 @@ mkdir -p "$CTRL_DIR"
 #   bench_consistency.py   — bench_doctor.py (imported unconditionally by conwrt/cli.py)
 #   bench_discover.py      — conwrt/discover.py (imported unconditionally by conwrt/cli.py)
 #   bench_doctor.py        — conwrt/cli.py top-level import and conwrt/__init__.py
-#   config.py              — conwrt/*, profile/*, firmware-manager.py, bench_doctor.py
+#   config.py              — conwrt/*, profile/*, firmware_manager.py, bench_doctor.py
 #   conwrt.py              — 155B shim referenced by conwrt/cmd_watch.py and router_display.py
-#   firmware-manager.py    — importlib.import_module("firmware-manager") in conwrt/firmware.py
+#   firmware_manager.py    — importlib.import_module("firmware_manager") in conwrt/firmware.py
 #   fleet_secrets.py       — use_cases/fleet_identity.py
 #   inventory.py           — conwrt/device_inventory.py, conwrt/postflash.py
 #   lldp.py                — auto_detect.py, model_match.py
 #   mac_hash.py            — conwrt/postflash.py, fleet_secrets.py
-#   model_loader.py        — conwrt/*, flash/*, profile/*, firmware-manager.py, ...
+#   model_loader.py        — conwrt/*, flash/*, profile/*, firmware_manager.py, ...
 #   model_match.py         — conwrt/cmd_watch.py, auto_detect.py, router_classify/display
 #   nostr_fetch.py         — use_cases/tollgate.py
-#   oui.py                 — router-probe.py
+#   oui.py                 — router_probe.py
 #   platform_utils.py      — conwrt/*, flash/*, auto_detect.py, probe_utils.py
-#   probe_utils.py         — auto_detect.py, router-probe.py
-#   router-fingerprint.py  — importlib.import_module("router-fingerprint") in conwrt/*
-#   router-probe.py        — importlib.import_module("router-probe") in conwrt/cmd_probe.py
+#   probe_utils.py         — auto_detect.py, router_probe.py
+#   router_fingerprint.py  — importlib.import_module("router_fingerprint") in conwrt/*
+#   router_probe.py        — importlib.import_module("router_probe") in conwrt/cmd_probe.py
 #   router_classify.py     — auto_detect.py
 #   router_display.py      — auto_detect.py
-#   rust_migration.py      — conwrt/cmd_info.py, router-probe.py
+#   rust_migration.py      — conwrt/cmd_info.py, router_probe.py
 #   serial_transport.py    — flash/serial_monitor.py (and tolerant in conwrt/*)
 #   shell_safe.py          — profile/*, use_cases/*
 #   ssh_utils.py           — conwrt/*, flash/*, profile/*, use_cases/*, auto_detect.py, ...
 #   sticker_creds.py       — conwrt/postflash.py
-#   tftp-server.py         — subprocess in conwrt/infrastructure.py (TFTPServerManager)
+#   tftp_server.py         — subprocess in conwrt/infrastructure.py (TFTPServerManager)
 #   transitions_table.py   — flash/device_profile.py (backup_required, read from the model's
 #                            transition table: the row's envelope carrying partition-backup)
 #   ubus_utils.py          — profile/apply.py
@@ -109,7 +109,7 @@ bench_discover.py
 bench_doctor.py
 config.py
 conwrt.py
-firmware-manager.py
+firmware_manager.py
 fleet_secrets.py
 inventory.py
 lldp.py
@@ -120,16 +120,16 @@ nostr_fetch.py
 oui.py
 platform_utils.py
 probe_utils.py
-router-fingerprint.py
-router-probe.py
 router_classify.py
 router_display.py
+router_fingerprint.py
+router_probe.py
 rust_migration.py
 serial_transport.py
 shell_safe.py
 ssh_utils.py
 sticker_creds.py
-tftp-server.py
+tftp_server.py
 transitions_table.py
 ubus_utils.py
 zycast.py

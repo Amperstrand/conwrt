@@ -14,7 +14,7 @@ sys.path.insert(0, str(_SCRIPTS))
 
 def _load_repack():
     spec = importlib.util.spec_from_file_location(
-        "gs1920_repack", _SCRIPTS / "gs1920-repack-firmware.py"
+        "gs1920_repack", _SCRIPTS / "gs1920_repack_firmware.py"
     )
     assert spec is not None
     assert spec.loader is not None
@@ -334,7 +334,7 @@ class TestMainSuccessPath(TestCase):
             raise FileNotFoundError(path)
 
         argv = [
-            "gs1920-repack-firmware.py",
+            "gs1920_repack_firmware.py",
             "--official", "/in/official.bin",
             "--initramfs", "/in/initramfs.bin",
             "--output", "/out/new.bin",
@@ -374,7 +374,7 @@ class TestMainVerifyFlag(TestCase):
             raise FileNotFoundError(path)
 
         argv = [
-            "gs1920-repack-firmware.py",
+            "gs1920_repack_firmware.py",
             "--official", "/in/o.bin",
             "--initramfs", "/in/k.bin",
             "--output", "/out/v.bin",
@@ -416,7 +416,7 @@ class TestMainCompressedFlag(TestCase):
             raise FileNotFoundError(path)
 
         argv = [
-            "gs1920-repack-firmware.py",
+            "gs1920_repack_firmware.py",
             "--official", "/in/o.bin",
             "--initramfs", "/in/k.bin",
             "--output", "/out/c.bin",
@@ -451,7 +451,7 @@ class TestMainSectionCountError(TestCase):
             return io.BytesIO(official) if path == "/in/o.bin" else io.BytesIO(b"K" * 32)
 
         argv = [
-            "gs1920-repack-firmware.py",
+            "gs1920_repack_firmware.py",
             "--official", "/in/o.bin",
             "--initramfs", "/in/k.bin",
             "--output", "/out/x.bin",
@@ -470,7 +470,7 @@ class TestMainWrongTypeOrdering(TestCase):
             return io.BytesIO(sections_blob) if path == "/in/o.bin" else io.BytesIO(b"K" * 32)
 
         argv = [
-            "gs1920-repack-firmware.py",
+            "gs1920_repack_firmware.py",
             "--official", "/in/o.bin",
             "--initramfs", "/in/k.bin",
             "--output", "/out/x.bin",

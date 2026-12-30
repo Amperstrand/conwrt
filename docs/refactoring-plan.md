@@ -15,8 +15,8 @@
 
 | File | Implementation | Handles carry |
 |---|---|---|
-| `gs1920-repack-firmware.py:50` | Accumulate all words, fold at end | At end |
-| `gs1920-validate-zynos-openwrt.py:20` | Fold carry inline each iteration | Inline |
+| `gs1920_repack_firmware.py:50` | Accumulate all words, fold at end | At end |
+| `gs1920_validate_zynos_openwrt.py:20` | Fold carry inline each iteration | Inline |
 
 Both produce correct results but the divergence is a maintenance risk.
 
@@ -30,10 +30,10 @@ Both produce correct results but the divergence is a maintenance risk.
 
 ### 1.2 Remove `sha256_file` wrapper indirection
 
-**Problem**: `firmware-manager.py` and `extreme_ap391x_analyze.py` each define a wrapper that just delegates to `flash.context.sha256_file`:
+**Problem**: `firmware_manager.py` and `extreme_ap391x_analyze.py` each define a wrapper that just delegates to `flash.context.sha256_file`:
 
 ```python
-# firmware-manager.py:82
+# firmware_manager.py:82
 def _sha256_file(path: Path) -> str:
     return _sha256_file_impl(str(path))  # just calls flash.context.sha256_file
 
@@ -93,7 +93,7 @@ Sequential post-flash workflow. Each function is called in order during device s
 
 Detection orchestrator. Contains: passive probes, active probes, router identification, display, main. The probes are already partially delegated to `probe_utils.py`. The identification logic is the core value and should stay with the orchestrator.
 
-### 3.4 firmware-manager.py (772 lines) — KEEP AS-IS
+### 3.4 firmware_manager.py (772 lines) — KEEP AS-IS
 
 ASU firmware client. Contains: HTTP API helpers, cache management, cache key computation, metadata, ASU request building. Tightly coupled — cache uses HTTP, CLI uses both. Natural separation exists (marked by comment separators) but splitting would create circular dependencies.
 
