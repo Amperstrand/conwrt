@@ -165,11 +165,14 @@ test-all: ## Everything `test` runs plus QEMU integration tests inline (KVM host
 	@$(MAKE) smoke
 	@$(MAKE) check-bats
 
-check-bats: ## Bats shell checks — shared by `test` and `test-all` (skips gracefully without bats-core)
+check-bats: ## Bats shell checks — shared by `test` and `test-all` (CI=true without bats-core FAILS; a local run skips, saying so)
 	@if command -v bats >/dev/null 2>&1; then \
 		bats tests/*.bats; \
+	elif [ "$${CI:-}" = "true" ]; then \
+		echo "FAIL: bats-core is not installed and CI=true: tests/*.bats must run in CI, not skip (apt: bats; brew: bats-core; or the bats-core GitHub release)" >&2; \
+		exit 1; \
 	else \
-		echo "bats-core is not installed; skipping bats tests"; \
+		echo "bats-core is not installed; skipping bats tests (under CI=true this is an error: install bats-core — apt: bats)"; \
 	fi
 
 bg-integration: ## Fire-and-forget: launch the VM suite detached; verdict lands in test-results/history.md

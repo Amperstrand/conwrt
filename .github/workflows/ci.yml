@@ -87,7 +87,14 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install OS tools
-        run: sudo apt-get update && sudo apt-get install -y jq shellcheck
+        # bats: `make ci` ends in `make test`, which ends in `make check-bats`
+        # (tests/*.bats) — it skipped silently wherever bats-core was missing,
+        # in CI too (ops #671, finding 2); the target now fails under CI=true
+        # without it. nmap: two of those legs run scripts/init-run.sh without
+        # --interface, and the script requires nmap to auto-detect the
+        # interface (its own `require_cmd`). node/npx for the ajv leg is on
+        # the runner image already.
+        run: sudo apt-get update && sudo apt-get install -y jq shellcheck bats nmap
       - name: Clear stale rustup clippy state (reused-runner conflict, #892)
         # make ci reaches cargo/clippy via the rust parity/model tests;
         # reused runners carry a stale clippy-preview that conflicts with
