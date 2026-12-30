@@ -19,7 +19,8 @@ Config (JSON) — see scripts/preflight-flash.example.json:
   "payload": {"path": "...", "sha256": "...", "size": 393216,
                "expect_magic": {"offset": 0, "hex": "55424923", "what": "UBI# EC header"}},
   "rollback": {"path": "...", "sha256": "..."},
-  "fence": {"port": 69, "rrq_probe": true},
+  "fence": {"port": 69, "rrq_probe": true,
+            "root": "/srv/tftp"},   # optional: a plain tftpd's root; see PROBE_NAME
   "exfil": {"url": "http://192.168.32.2:8080/log", "verb": "PUT", "test_payload": "preflight-probe"},
   "serial": {"attached": false, "waiver_reason": "RAM-boot path only; no boot-media write"},
   "watch_log": "/path/to/watch.log",    # must have a fresh heartbeat (mtime)
@@ -47,7 +48,14 @@ Incident → check mapping (2026-11 MF286D campaign unless noted):
   fence not actually answering .......... bench fence wedge, session-4 #6
   no verify-alive before reboot ......... device-2 brick (rules 9/10)
 """
-import argparse, hashlib, json, re, shutil, subprocess, sys, time, os, urllib.request
+import argparse, hashlib, json, re, shlex, shutil, subprocess, sys, tempfile, time, os, urllib.request
+
+# The name the RRQ probe asks the fence for. It is a TFTP filename, never a repo
+# path: `tftp -c get PROBE_NAME` writes whatever the fence serves under that
+# name into the CURRENT DIRECTORY, which is how a 38 MB copy of the fence's
+# pinned image once landed in a checkout root. The probe therefore runs from a
+# scratch directory, and nothing under the name is tracked.
+PROBE_NAME = "preflight-probe"
 
 RESULTS = []
 def check(name, status, detail=""):
@@ -64,6 +72,28 @@ def sh(cmd):
 
 def ip_out(cmd):
     return sh(cmd)
+
+def ensure_probe_payload(root):
+    """Stage the probe file a plain tftpd needs before it can answer the RRQ.
+
+    A fence that aliases every RRQ name to one pinned image (zte-blankdl-flashd)
+    answers without it. A plain tftpd (dnsmasq --enable-tftp, in.tftpd, the
+    crate's read-only server) answers "file not found" and the probe would WARN
+    although the fence is fine. Writes only inside `fence.root`, only when the
+    file is missing; never removes anything.
+    """
+    if not root:
+        return
+    path = os.path.join(root, PROBE_NAME)
+    if os.path.exists(path):
+        return
+    try:
+        with open(path, "wb") as fh:
+            fh.write(b"\xff" * 512)
+    except OSError as e:
+        check("probe file staged", "WARN", f"{path} not written: {e}")
+    else:
+        check("probe file staged", "INFO", f"{path} (512 B of 0xFF, generated)")
 
 def run(cfg, args):
     fails = warns = 0
@@ -179,7 +209,11 @@ def run(cfg, args):
         if not shutil.which("tftp"):
             check("fence answers probe RRQ", "SKIP", "tftp client not installed (apt: tftp-hpa)")
         else:
-            probe = sh(f"timeout 5 tftp {rip} -c get preflight-probe 2>&1 | tail -2")
+            ensure_probe_payload(cfg.get("fence", {}).get("root", ""))
+            # the client drops the served bytes into its cwd: run it in a
+            # scratch dir so a checkout is never the landing zone
+            with tempfile.TemporaryDirectory(prefix="preflight-rrq-") as scratch:
+                probe = sh(f"cd {shlex.quote(scratch)} && timeout 5 tftp {rip} -c get {PROBE_NAME} 2>&1 | tail -2")
             served = ("error" not in probe.lower() and "timed out" not in probe.lower())
             check("fence answers probe RRQ", "PASS" if served else "WARN", probe[:80]); warns += not served
 

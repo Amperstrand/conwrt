@@ -74,6 +74,10 @@ firmware/
 # Runtime artifacts misplaced under scripts/ (tool path bug — top-level dirs are canonical)
 scripts/captures/
 scripts/data/
+# preflight-flash's RRQ probe: `tftp -c get preflight-probe` drops whatever the
+# fence serves under that name into its cwd. The probe now runs from a scratch
+# dir; this is the backstop (a 38 MB copy of a fence image was once tracked).
+/preflight-probe
 # Real labgrid console config carries live credentials (header rule: local-only)
 labgrid/console.yaml
 

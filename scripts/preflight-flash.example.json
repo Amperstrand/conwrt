@@ -14,7 +14,7 @@
     "path": "/path/to/known-good-root_uImage",
     "sha256": "<pin>"
   },
-  "fence": {"port": 69, "rrq_probe": true},
+  "fence": {"port": 69, "rrq_probe": true, "root": "/srv/tftp"},
   "exfil": {"url": "http://<bench-host>:8080/preflight-probe", "verb": "PUT", "test_payload": "preflight"},
   "serial": {"attached": false, "waiver_reason": "state the real justification, or attach the console"},
   "watch_proc": "watch-all.py",
