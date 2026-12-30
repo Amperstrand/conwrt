@@ -805,6 +805,25 @@ baseline of zero and hand the phases a flake instead of a verdict.
 address away for real and requires that failure; mutating the primer to swallow
 it was run and observed red.
 
+### A message that names a transfer is not a review entry (conwrt#1470)
+
+The seat work above put an operator-facing message in `hostkey-probe.sh` that
+named `ssh/scp`, and rule 5 of `tests/test_scp_cmd_calls.py` — one reviewed
+entry per shell line that says `scp` — made it a red test on all four `test
+(3.1x)` legs of PR #1469. Rewording the message cleared it, which is a prose
+tax on every new shell script: the line executes nothing.
+
+The scan now reads the line's first word. A line that is one `echo`/`printf` —
+the builtins that write their arguments and cannot run them — is not a review
+entry, whatever it names. The exclusion is the whole line: `echo done; scp -O a
+b`, `printf 'scp -O a b' | sh` and `echo "$(scp -O a b)"` are still reviewed,
+and so is the word inside a string handed to `sh -c`, `eval` or `ssh`. Nine
+reviewed entries were pure-echo messages and left the set with this change; the
+ones with a separator (`echo "scp bundle failed" >&2; return 1;`) kept theirs.
+`test_a_line_that_only_writes_the_word_is_not_a_review_entry` is the red half,
+`test_a_word_that_may_run_is_still_a_review_entry` the control; disabling the
+first word check was run and observed red on all six.
+
 ## Known limits
 
 - IPv4 only: `wwand0` has no IPv6 and the STA leg is IPv4 in this deployment.

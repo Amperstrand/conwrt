@@ -63,6 +63,13 @@ hardware rings behind CI environments.
    Ring 1–2 (QEMU VMs excluded — they are the sanctioned local exception).
 5. **Non-vacuous guards:** regression tests for behavioral bugs assert the
    bug's presence pre-fix (port of 1.x lessons and the e2e-probe pattern).
+6. **A source scan reviews commands, not prose.** Rule 5 of
+   `tests/test_scp_cmd_calls.py` keeps one reviewed entry per shell line that
+   runs `scp`. A line whose whole text is one `echo`/`printf` is a message —
+   the two builtins that write their arguments and cannot run them — so it is
+   not a review entry, and a new message does not need rewording
+   (conwrt#1470). The word inside `sh -c`, `eval`, a pipe or a `$( )` still
+   is, because that line may run it.
 
 ## Consequences
 
