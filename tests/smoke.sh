@@ -6,7 +6,7 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SMOKE_TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$SMOKE_TMPDIR"' EXIT
 
-# common.sh hardcodes CONWRTER_RUNS_DIR=$CONWRTER_ROOT/runs, so we create a
+# common.sh hardcodes CONWRT_RUNS_DIR=$CONWRT_ROOT/runs, so we create a
 # shadow tree with our own runs/ directory and symlink everything else.
 mkdir "$SMOKE_TMPDIR/runs"
 for item in "$REPO_ROOT"/*; do
@@ -20,7 +20,7 @@ for item in "$REPO_ROOT"/.*; do
   ln -s "$item" "$SMOKE_TMPDIR/$base" 2>/dev/null || true
 done
 
-export CONWRTER_ROOT="$SMOKE_TMPDIR"
+export CONWRT_ROOT="$SMOKE_TMPDIR"
 
 STUB="$(mktemp)"
 chmod +x "$STUB"

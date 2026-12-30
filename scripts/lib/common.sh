@@ -7,13 +7,19 @@ set -euo pipefail
 IFS=$'\n\t'
 
 # Guard against double-sourcing
-[[ -n "${_CONWRTER_COMMON_LOADED:-}" ]] && return
-_CONWRTER_COMMON_LOADED=1
+[[ -n "${_CONWRT_COMMON_LOADED:-}" ]] && return
+_CONWRT_COMMON_LOADED=1
 
 # Absolute path to project root (the directory containing scripts/)
-CONWRTER_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-CONWRTER_RUNS_DIR="${CONWRTER_ROOT}/runs"
-CONWRTER_VERSION="${CONWRTER_VERSION:-0.1.0-dev}"
+CONWRT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+CONWRT_RUNS_DIR="${CONWRT_ROOT}/runs"
+# CONWRT_VERSION is the only one of these the environment may set. The
+# pre-rename name CONWRTER_VERSION keeps working for one release, with a warning.
+if [[ -z "${CONWRT_VERSION:-}" && -n "${CONWRTER_VERSION:-}" ]]; then
+  echo "[WARN] CONWRTER_VERSION is deprecated - use CONWRT_VERSION (the old name keeps working for one release)" >&2
+  CONWRT_VERSION="$CONWRTER_VERSION"
+fi
+CONWRT_VERSION="${CONWRT_VERSION:-0.1.0-dev}"
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -74,12 +80,12 @@ conwrt::resolve_run_id() {
 
   if [[ "$arg" == "latest" ]]; then
     # Find the most recently modified run directory
-    run_dir="$(find "${CONWRTER_RUNS_DIR}" -maxdepth 1 -mindepth 1 -type d | sort | tail -1)"
+    run_dir="$(find "${CONWRT_RUNS_DIR}" -maxdepth 1 -mindepth 1 -type d | sort | tail -1)"
     if [[ -z "$run_dir" ]]; then
-      conwrt::die "No runs found in ${CONWRTER_RUNS_DIR}. Run 'make init' first."
+      conwrt::die "No runs found in ${CONWRT_RUNS_DIR}. Run 'make init' first."
     fi
   else
-    run_dir="${CONWRTER_RUNS_DIR}/${arg}"
+    run_dir="${CONWRT_RUNS_DIR}/${arg}"
     if [[ ! -d "$run_dir" ]]; then
       conwrt::die "Run directory not found: ${run_dir}"
     fi
