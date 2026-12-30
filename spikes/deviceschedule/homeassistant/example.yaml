@@ -1,0 +1,73 @@
+# Home Assistant — per-device internet switches over the router's /ubus API.
+#
+# SPIKE PROTOTYPE, Shape A (zero HASS-side code; see design doc §5).
+# Replace <router>, the device names and the rpcd login (hass / <password> —
+# keep the password in secrets.yaml as router_ubus_password). The router
+# login must exist in /etc/config/rpcd with ONLY the luci-app-deviceschedule
+# ACL (design doc §6) — the credential then cannot do anything but these
+# three ubus calls.
+#
+# Shape B (custom integration, config flow, no secrets in YAML) is the
+# recommended end state; this file is the working-now path.
+
+shell_command:
+  # One ubus JSON-RPC call: session.login -> token -> call.
+  deviceschedule_pause_kid_pc: >-
+    sh -c 'TOKEN=$(curl -sk -X POST https://<router>/ubus -H "Content-Type: application/json"
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"call\",\"params\":[\"00000000000000000000000000000000\",\"session\",\"login\",{\"username\":\"hass\",\"password\":\"{{ password }}\"}]}"
+    | sed -n "s/.*\"ubus_rpc_session\":\"\([0-9a-f]\{32\}\)\".*/\1/p");
+    curl -sk -X POST https://<router>/ubus -H "Content-Type: application/json"
+    -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"call\",\"params\":[\"$TOKEN\",\"device-schedule\",\"pause\",{\"device\":\"kid-pc\"}]}"'
+
+  deviceschedule_resume_kid_pc: >-
+    sh -c 'TOKEN=$(curl -sk -X POST https://<router>/ubus -H "Content-Type: application/json"
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"call\",\"params\":[\"00000000000000000000000000000000\",\"session\",\"login\",{\"username\":\"hass\",\"password\":\"{{ password }}\"}]}"
+    | sed -n "s/.*\"ubus_rpc_session\":\"\([0-9a-f]\{32\}\)\".*/\1/p");
+    curl -sk -X POST https://<router>/ubus -H "Content-Type: application/json"
+    -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"call\",\"params\":[\"$TOKEN\",\"device-schedule\",\"resume\",{\"device\":\"kid-pc\"}]}"'
+
+  deviceschedule_status: >-
+    sh -c 'TOKEN=$(curl -sk -X POST https://<router>/ubus -H "Content-Type: application/json"
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"call\",\"params\":[\"00000000000000000000000000000000\",\"session\",\"login\",{\"username\":\"hass\",\"password\":\"{{ password }}\"}]}"
+    | sed -n "s/.*\"ubus_rpc_session\":\"\([0-9a-f]\{32\}\)\".*/\1/p");
+    curl -sk -X POST https://<router>/ubus -H "Content-Type: application/json"
+    -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"call\",\"params\":[\"$TOKEN\",\"device-schedule\",\"status\",{}]}"'
+
+switch:
+  - platform: template
+    switches:
+      kid_pc_internet:
+        friendly_name: "Kid PC internet"   # <- the voice handle: "Siri/Hey Google, turn off kid PC internet"
+        value_template: >-
+          {{ not (state_attr('sensor.deviceschedule_status', 'devices')
+             | selectattr('name', 'eq', 'kid-pc') | map(attribute='paused')
+             | list | first | default(false)) }}
+        turn_on:
+          service: shell_command.deviceschedule_resume_kid_pc
+          data: { password: !secret router_ubus_password }
+        turn_off:
+          service: shell_command.deviceschedule_pause_kid_pc
+          data: { password: !secret router_ubus_password }
+
+# State feedback (required for the template above): a command_line sensor polls status.
+command_line:
+  - sensor:
+      name: deviceschedule_status
+      command: >-
+        sh -c 'TOKEN=$(curl -sk -X POST https://<router>/ubus -H "Content-Type: application/json"
+        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"call\",\"params\":[\"00000000000000000000000000000000\",\"session\",\"login\",{\"username\":\"hass\",\"password\":\"<password>\"}]}"
+        | sed -n "s/.*\"ubus_rpc_session\":\"\([0-9a-f]\{32\}\)\".*/\1/p");
+        curl -sk -X POST https://<router>/ubus -H "Content-Type: application/json"
+        -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"call\",\"params\":[\"$TOKEN\",\"device-schedule\",\"status\",{}]}"'
+      value_template: "{{ value_json.result.devices | length }}"
+      scan_interval: 60
+      json_attributes:
+        - devices
+        - override_installed
+
+# From here, voice and automations are standard Home Assistant:
+#   - Assist understands the switch out of the box ("turn off kid PC internet").
+#   - HomeKit bridge integration exposes it to Siri and the Apple Home app.
+#   - Google Assistant integration (or the Matter bridge) exposes it to "Hey Google".
+#   - Automations: school hours, dinner time, a "bonus 15 minutes" button,
+#     a notification when the schedule's window opens.

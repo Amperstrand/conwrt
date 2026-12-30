@@ -37,6 +37,10 @@ WHAT
       erx_device_schedule.py render --mac <mac> --block 21:00-00:00   # offline, no router
 
 WHY NOT A LUCI TRAFFIC RULE WITH "TIME RESTRICTIONS"
+    (this section also lives, expanded and user-facing, in
+    docs/DEVICE-SCHEDULE.md — the usage guide for this tool; the remote-
+    control design — LuCI, an HTTP API, Home Assistant, voice — is
+    docs/design/device-schedule-remote-control.md)
     Both facts below were measured on the ERX (OpenWrt 25.12.4, fw4 2025.03.17,
     nftables 1.1.6) on 2026-12-07.
 
