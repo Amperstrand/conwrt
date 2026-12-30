@@ -11,10 +11,12 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Iterable
 from pathlib import Path
@@ -294,7 +296,75 @@ def _ssh(command: str, timeout: int = 30) -> subprocess.CompletedProcess:
     )
 
 
-def _prepare_image(image_path: Path) -> None:
+def _new_mount_point(work_dir: Path | None = None) -> Path:
+    """A mount point for ONE image preparation (#1389): a fresh directory
+    (mkdtemp) under *work_dir* — this session's scratch directory — or under
+    the system temp directory when none is given. Never a fixed path: two
+    preps at once used to mount over each other at /mnt/owrt."""
+    return Path(tempfile.mkdtemp(prefix="conwrt-owrt-", dir=work_dir))
+
+
+def _losetup_attach(image_path: Path) -> str:
+    """Attach *image_path* to a free loop device, partitions scanned; names it."""
+    r = subprocess.run(
+        ["sudo", "losetup", "-fP", "--show", str(image_path)],
+        capture_output=True, text=True, timeout=30,
+    )
+    lines = r.stdout.strip().splitlines()
+    loop = lines[-1].strip() if lines else ""
+    if r.returncode != 0 or not loop.startswith("/dev/loop"):
+        why = r.stderr.strip() or loop or "no loop device named"
+        pytest.fail(f"Image preparation failed (losetup {image_path}): {why}")
+    return loop
+
+
+def _mount_image(loop: str, mount_point: Path) -> None:
+    """Mount the image's root partition at *mount_point*: partition 2, else 1."""
+    stderr = ""
+    for partition in ("p2", "p1"):
+        r = subprocess.run(
+            ["sudo", "mount", loop + partition, str(mount_point)],
+            capture_output=True, text=True, timeout=30,
+        )
+        if r.returncode == 0:
+            return
+        stderr = r.stderr.strip()
+    pytest.fail(f"Image preparation failed (mount {loop} at {mount_point}): {stderr or 'both partitions refused'}")
+
+
+def _release_image(mount_point: Path, loop: str | None, *, mounted: bool) -> list[str]:
+    """Undo what the prep attached: unmount *mount_point* (only when it was
+    mounted) and detach *loop*. What could not be undone comes back as
+    strings; this never raises, so a cleanup problem cannot hide the failure
+    that brought us here (#1389)."""
+    leftover: list[str] = []
+
+    def undo(what: str, cmd: list[str]) -> None:
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            leftover.append(f"{what}: {exc}")
+            return
+        if r.returncode != 0:
+            leftover.append(f"{what}: {r.stderr.strip() or f'exit {r.returncode}'}")
+
+    if mounted:
+        undo(f"{mount_point} still mounted", ["sudo", "umount", str(mount_point)])
+    if loop:
+        undo(f"{loop} still attached", ["sudo", "losetup", "-d", loop])
+    return leftover
+
+
+def _drop_mount_point(mount_point: Path) -> None:
+    """Remove the mount point when it is empty. One that a failed unmount left
+    mounted is not empty: it stays, and _release_image has reported it."""
+    try:
+        mount_point.rmdir()
+    except OSError:
+        pass
+
+
+def _prepare_image(image_path: Path, work_dir: Path | None = None) -> None:
     """Inject SSH key and configure eth0 as LAN DHCP so QEMU NAT can reach it.
 
     OpenWrt's default config puts eth0 in the WAN zone (firewall blocks SSH)
@@ -302,6 +372,12 @@ def _prepare_image(image_path: Path) -> None:
     route to. We rewrite the network config so the single eth0 acts as LAN
     with DHCP (QEMU provides 10.0.2.15), and disable the firewall entirely
     so dropbear is reachable on port 22 via the hostfwd port forward.
+
+    #1389: the image is mounted at a fresh directory under *work_dir* (the
+    session's scratch directory), and the unmount and the loop detach sit in
+    a `finally`. A prep that dies half-way used to leave the image mounted at
+    a fixed, shared /mnt/owrt; it now unmounts what it mounted, and nothing
+    else.
     """
     # Prep is keyed on the image, not the SSH key: a version bump replaces
     # the image and must re-run injection even when the key pair persists
@@ -314,22 +390,46 @@ def _prepare_image(image_path: Path) -> None:
         subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(SSH_KEY)], capture_output=True, check=True)
     pubkey = (SSH_KEY.with_suffix(".pub")).read_text().strip()
 
+    mount_point = _new_mount_point(work_dir)
+    loop: str | None = None
+    mounted = False
+    failed = False
+    try:
+        loop = _losetup_attach(image_path)
+        _mount_image(loop, mount_point)
+        mounted = True
+        _seed_image(mount_point, pubkey)
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        leftover = _release_image(mount_point, loop, mounted=mounted)
+        _drop_mount_point(mount_point)
+        if leftover:
+            detail = "; ".join(leftover)
+            if failed:
+                print(f"  Warning: a failed prep also left {detail} — undo it by hand", flush=True)
+            else:
+                pytest.fail(f"Image preparation failed (cleanup): {detail}")
+    stamp.touch()
+
+
+def _seed_image(mount_point: Path, pubkey: str) -> None:
+    """Write the SSH key, the network/firewall/dropbear configs and the
+    pre-baked packages into the image mounted at *mount_point*."""
+    mnt = shlex.quote(str(mount_point))
     r = subprocess.run(
         [
             "bash",
             "-c",
             f"""
         set -e
-        LOOP=$(sudo losetup -fP --show {image_path})
-        sudo mkdir -p /mnt/owrt
-        sudo mount ${{LOOP}}p2 /mnt/owrt || sudo mount ${{LOOP}}p1 /mnt/owrt
-
-        sudo mkdir -p /mnt/owrt/etc/dropbear
-        echo '{pubkey}' | sudo tee -a /mnt/owrt/etc/dropbear/authorized_keys > /dev/null
-        sudo chmod 600 /mnt/owrt/etc/dropbear/authorized_keys
+        sudo mkdir -p {mnt}/etc/dropbear
+        echo '{pubkey}' | sudo tee -a {mnt}/etc/dropbear/authorized_keys > /dev/null
+        sudo chmod 600 {mnt}/etc/dropbear/authorized_keys
 
         # Replace network config: eth0 as LAN with DHCP
-        sudo tee /mnt/owrt/etc/config/network > /dev/null <<'NETCFG'
+        sudo tee {mnt}/etc/config/network > /dev/null <<'NETCFG'
 config interface 'loopback'
         option device 'lo'
         option proto 'static'
@@ -342,7 +442,7 @@ config interface 'lan'
 NETCFG
 
         # Replace firewall: open zone accepting everything
-        sudo tee /mnt/owrt/etc/config/firewall > /dev/null <<'FWCFG'
+        sudo tee {mnt}/etc/config/firewall > /dev/null <<'FWCFG'
 config defaults
         option input 'ACCEPT'
         option output 'ACCEPT'
@@ -365,7 +465,7 @@ config zone
 FWCFG
 
         # Allow root login with password and keys in dropbear
-        sudo tee /mnt/owrt/etc/config/dropbear > /dev/null <<'DROPBEAR'
+        sudo tee {mnt}/etc/config/dropbear > /dev/null <<'DROPBEAR'
 config dropbear
         option PasswordAuth 'on'
         option RootPasswordAuth 'on'
@@ -373,36 +473,33 @@ config dropbear
         option Interface 'lan'
 DROPBEAR
 
-        sudo mkdir -p /mnt/owrt/etc/uci-defaults
-        sudo tee /mnt/owrt/etc/uci-defaults/99-install-sqm > /dev/null <<'INSTALL'
+        sudo mkdir -p {mnt}/etc/uci-defaults
+        sudo tee {mnt}/etc/uci-defaults/99-install-sqm > /dev/null <<'INSTALL'
 #!/bin/sh
 apk update >/dev/null 2>&1
 apk add sqm-scripts luci-app-sqm >/dev/null 2>&1 || true
 exit 0
 INSTALL
-        sudo chmod +x /mnt/owrt/etc/uci-defaults/99-install-sqm
+        sudo chmod +x {mnt}/etc/uci-defaults/99-install-sqm
 
         # Pre-bake: inject .apk files into image — QEMU guest can't reach apk repos
-        sudo mkdir -p /mnt/owrt/tmp/prebake
+        sudo mkdir -p {mnt}/tmp/prebake
         for pkg in {" ".join(PREBAKE_PACKAGES)}; do
             apk_file=$(ls {PREBAKE_DIR}/$pkg*.apk 2>/dev/null | head -1)
             if [ -n "$apk_file" ]; then
-                sudo cp "$apk_file" /mnt/owrt/tmp/prebake/
+                sudo cp "$apk_file" {mnt}/tmp/prebake/
             fi
         done
-        if sudo ls /mnt/owrt/tmp/prebake/*.apk >/dev/null 2>&1; then
-            sudo tee /mnt/owrt/etc/uci-defaults/98-prebake-packages > /dev/null <<'PREBAKE'
+        if sudo ls {mnt}/tmp/prebake/*.apk >/dev/null 2>&1; then
+            sudo tee {mnt}/etc/uci-defaults/98-prebake-packages > /dev/null <<'PREBAKE'
 #!/bin/sh
 cd /tmp/prebake 2>/dev/null || exit 0
 apk add --allow-untrusted ./*.apk >/dev/null 2>&1 || true
 rm -rf /tmp/prebake
 exit 0
 PREBAKE
-            sudo chmod +x /mnt/owrt/etc/uci-defaults/98-prebake-packages
+            sudo chmod +x {mnt}/etc/uci-defaults/98-prebake-packages
         fi
-
-        sudo umount /mnt/owrt
-        sudo losetup -d $LOOP
         """,
         ],
         capture_output=True,
@@ -411,7 +508,6 @@ PREBAKE
     )
     if r.returncode != 0:
         pytest.fail(f"Image preparation failed: {r.stderr}")
-    stamp.touch()
 
 
 class PrebakeFetchError(Exception):
@@ -577,11 +673,16 @@ def _udp_port_free(port: int) -> bool:
 
 
 @pytest.fixture(scope="session")
-def openwrt_vm():
+def openwrt_vm(tmp_path_factory):
     if not _vm_layer_supported():
         pytest.skip("VM integration layer needs Linux with KVM (/dev/kvm) — run via `make integration`")
     if not _available("qemu-system-x86_64") or not _available("qemu-img"):
         pytest.skip("qemu-system-x86_64 / qemu-img not installed")
+
+    # #1389: this session's scratch directory (pytest's own, unique per run):
+    # the image prep's mount point is created under it, never at a path that
+    # another session on this host also uses.
+    work_dir = tmp_path_factory.mktemp("openwrt-vm")
 
     if not _image_cache_valid():
         # #460: an invalid cache (missing sidecar = legacy direct-boot era
@@ -603,7 +704,7 @@ def openwrt_vm():
         ARCHIVE_DIGEST_SIDECAR.unlink(missing_ok=True)
         print(f"OpenWrt image ready: {VM_IMAGE} ({VM_IMAGE.stat().st_size} bytes)", flush=True)
         _download_prebake_packages()
-        _prepare_image(VM_IMAGE)
+        _prepare_image(VM_IMAGE, work_dir)
         # recorded AFTER prep (prep mutates the image in place): this is
         # the digest the one-time base is built from (#460)
         DIGEST_SIDECAR.write_text(_image_digest() + "\n")
