@@ -35,9 +35,12 @@ import hashlib
 import hmac
 import json
 import sys
+from pathlib import Path
 
-# Reuse conwrt's existing secp256k1 + bech32 implementation
-sys.path.insert(0, "scripts")
+# Reuse conwrt's existing secp256k1 + bech32 implementation; the sibling
+# module is found relative to this file, so the script works from any cwd
+# (a cwd-relative "scripts" only resolved when run from the checkout root).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from generate_nostr_keypair import (
     derive_pubkey_compressed,
     bech32_encode,
