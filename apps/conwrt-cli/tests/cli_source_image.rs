@@ -4,11 +4,14 @@
 //! short-circuit. Mirrors the `conwrt image` ASU-slice test pattern:
 //! model coordinates come from the real corpus at runtime.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::Command;
 
 use httpmock::prelude::*;
-use sha2::{Digest, Sha256};
+
+use common::sha256_hex;
 
 const IMAGE_BYTES: &[u8] = b"conwrt source-image vanilla parity payload";
 
@@ -54,11 +57,6 @@ fn expected_filename(model_id: &str, release: &str) -> String {
         "openwrt-{release}-{}-{profile}-squashfs-sysupgrade.bin",
         target.replace('/', "-")
     )
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn run(server: &MockServer, model_id: &str, args: &[&str]) -> std::process::Output {

@@ -4,12 +4,15 @@
 //! short-circuit. Model coordinates are mirrored from the real corpus at
 //! runtime so the test tracks corpus drift instead of pinning copies.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::Command;
 
 use httpmock::prelude::*;
 use serde_json::json;
-use sha2::{Digest, Sha256};
+
+use common::sha256_hex;
 
 const FIRMWARE_BYTES: &[u8] = b"conwrt image parity slice stand-in firmware bytes";
 
@@ -88,11 +91,6 @@ fn mount_asu(server: &MockServer) -> httpmock::Mock<'_> {
         then.status(200).body(FIRMWARE_BYTES);
     });
     submit
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let d = Sha256::digest(bytes);
-    d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn run_image(server: &MockServer, images_root: &std::path::Path) -> std::process::Output {

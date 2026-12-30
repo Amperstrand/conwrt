@@ -211,6 +211,7 @@ fn defaults_digest(defaults: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::sha256_hex;
     use crate::types::SubmitResponse;
     use std::sync::Mutex;
     use std::time::Duration;
@@ -326,17 +327,6 @@ mod tests {
             detail: String::new(),
             message: String::new(),
         }
-    }
-
-    fn sha256_hex(data: &[u8]) -> String {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(data);
-        let mut out = String::with_capacity(64);
-        for byte in digest {
-            use std::fmt::Write;
-            let _ = write!(out, "{byte:02x}");
-        }
-        out
     }
 
     fn request() -> BuildRequest {

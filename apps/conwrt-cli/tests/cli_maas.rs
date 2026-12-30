@@ -2,6 +2,8 @@
 //! the REAL CLI against tempfiles and an httpmock region — no hardware,
 //! no live MAAS, no real network beyond the loopback mock server.
 
+mod common;
+
 use std::process::Command;
 
 use httpmock::prelude::*;
@@ -12,12 +14,6 @@ fn conwrt() -> Command {
 }
 
 const IMAGE: &[u8] = b"ubuntu raspi stand-in image bytes for the lab disk";
-
-fn sha256_hex() -> String {
-    use sha2::{Digest, Sha256};
-    let d = Sha256::digest(IMAGE);
-    d.iter().map(|b| format!("{b:02x}")).collect()
-}
 
 fn machine_json(id: &str, status: &str) -> serde_json::Value {
     json!({
@@ -45,7 +41,7 @@ fn maas_flash_writes_and_seeds_on_happy_path() {
             "--image",
             image.to_str().unwrap(),
             "--sha256",
-            &sha256_hex(),
+            &common::sha256_hex(IMAGE),
             "--target",
             target.to_str().unwrap(),
             "--user-data",
@@ -117,7 +113,7 @@ fn maas_flash_accepts_serial_whitelist_on_regular_file_target() {
             "--image",
             image.to_str().unwrap(),
             "--sha256",
-            &sha256_hex(),
+            &common::sha256_hex(IMAGE),
             "--target",
             target.to_str().unwrap(),
             "--serial-whitelist",
@@ -361,7 +357,7 @@ fn maas_flash_network_config_alone_is_a_usage_error() {
             "--image",
             image.to_str().unwrap(),
             "--sha256",
-            &sha256_hex(),
+            &common::sha256_hex(IMAGE),
             "--target",
             dir.path().join("d.img").to_str().unwrap(),
             "--network-config",
@@ -393,7 +389,7 @@ fn maas_flash_unreadable_network_config_exits_cleanly_not_panicking() {
             "--image",
             image.to_str().unwrap(),
             "--sha256",
-            &sha256_hex(),
+            &common::sha256_hex(IMAGE),
             "--target",
             dir.path().join("d.img").to_str().unwrap(),
             "--user-data",

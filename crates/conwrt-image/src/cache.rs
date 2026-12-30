@@ -46,6 +46,12 @@ pub fn defaults_sha256(script: &str) -> String {
     hex(&Sha256::digest(script.as_bytes()))
 }
 
+/// SHA-256 of in-memory bytes as lowercase hex — the digest `sha256_file`
+/// computes for a file; what the tests pin and what the gates compare.
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex(&Sha256::digest(data))
+}
+
 /// Cache key for a build request — byte-for-byte parity with
 /// `_compute_cache_key` in `scripts/firmware-manager.py`:
 ///

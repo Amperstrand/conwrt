@@ -242,14 +242,11 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::sha256_hex;
     use crate::vanilla::{DEFAULT_IMAGE_SUFFIX, DEFAULT_RELEASE};
     use std::sync::Mutex;
 
     const IMAGE_BYTES: &[u8] = b"vanilla-openwrt-image";
-
-    fn sha256_hex(data: &[u8]) -> String {
-        hex(&Sha256::digest(data))
-    }
 
     fn model() -> VanillaModel {
         VanillaModel {
