@@ -110,6 +110,8 @@ config.toml
 
 # Local env/credential files — never commit
 .env*
+# operator-private nostr config (the key is the owner's to rotate; ops #671)
+nostr-config/
 # pi_image break-glass password files (mode 0600, never commit)
 *.credentials.txt
 # per-checkout derived state; keyed by release since 062b7949 (the unversioned
