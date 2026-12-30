@@ -154,7 +154,7 @@ python3 scripts/firmware-manager.py request --profile dlink_covr-x1860-a1 --dry-
 
 ---
 
-## SUPPORTED DEVICES (21 models)
+## SUPPORTED DEVICES (29 models)
 
 | Model ID | Vendor | Target | Flash Methods |
 |----------|--------|--------|---------------|
@@ -182,7 +182,7 @@ python3 scripts/firmware-manager.py request --profile dlink_covr-x1860-a1 --dry-
 
 ---
 
-## USE CASE PRESETS (21 presets)
+## USE CASE PRESETS (51 presets)
 
 Each preset is a Python file in `scripts/use_cases/` declaring packages + first-boot uci config. Enable in `config.toml`:
 
@@ -276,7 +276,7 @@ Scripts use `sys.path.insert(0, scripts_dir)` for imports. Hyphenated filenames 
 ```python
 from model_loader import list_models, load_model, find_model_by_board_name
 
-models = list_models()                          # list[dict] — all 21 models
+models = list_models()                          # list[dict] — all 29 models
 model = load_model("dlink-covr-x1860-a1")       # dict — single model definition
 model = find_model_by_board_name("dlink,covr-x1860-a1")  # dict|None
 ```
@@ -385,7 +385,7 @@ conwrt/
 ├── config.example.toml         # Annotated config template
 ├── pyproject.toml              # Python project config (deps, ruff, pyright)
 ├── Makefile                    # CI targets: lint, typecheck, validate-models, test, ci, ipk
-├── models/                     # 21 device model JSON files (species-level, static)
+├── models/                     # 29 device model JSON files (species-level, static)
 ├── schemas/                    # JSON Schema for model validation
 ├── scripts/
 │   ├── conwrt.py               # Main CLI dispatcher
@@ -394,7 +394,7 @@ conwrt/
 │   ├── router-probe.py         # Boot state detection
 │   ├── firmware-manager.py     # ASU firmware build/download/cache
 │   ├── model_loader.py         # Shared model registry reader
-│   ├── use_cases/              # 21 use case preset plugins
+│   ├── use_cases/              # 51 use case preset plugins
 │   ├── generate_matrix.py      # Generates docs/index.html (device matrix + landing page)
 │   ├── generate_site.py        # Generates docs/wizard-bundle.json
 │   ├── ssh_utils.py            # SSH execution helpers
