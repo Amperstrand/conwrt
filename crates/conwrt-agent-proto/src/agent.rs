@@ -190,8 +190,12 @@ async fn handle_connection(
         send_response(&mut sender, id, result).await?;
         // Deliver any expiry events the ticker produced since the last
         // frame (unsolicited, one event frame each).
-        let pending =
-            std::mem::take(&mut state.lock().unwrap_or_else(|e| e.into_inner()).pending_events);
+        let pending = std::mem::take(
+            &mut state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pending_events,
+        );
         for ev in pending {
             let frame = WireFrame::Event(AgentEvent::LeaseExpired(ev));
             sender

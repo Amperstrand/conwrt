@@ -119,10 +119,12 @@ fn watch(args: WatchArgs) -> u8 {
                     *child.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
                     for line in BufReader::new(out).lines().map_while(Result::ok) {
                         if !line.trim().is_empty() {
-                            evs.lock().unwrap_or_else(|e| e.into_inner()).push(WatchEvent {
-                                t: t0.elapsed().as_secs_f64(),
-                                kind: EventKind::Passive,
-                            });
+                            evs.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(WatchEvent {
+                                    t: t0.elapsed().as_secs_f64(),
+                                    kind: EventKind::Passive,
+                                });
                         }
                     }
                 }
@@ -149,16 +151,22 @@ fn watch(args: WatchArgs) -> u8 {
             .unwrap_or(false);
         marks.push(format!("ping={}", if ping_ok { "PING" } else { ".." }));
         if ping_ok {
-            events.lock().unwrap_or_else(|e| e.into_inner()).push(WatchEvent {
-                t,
-                kind: EventKind::PingOk,
-            });
+            events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(WatchEvent {
+                    t,
+                    kind: EventKind::PingOk,
+                });
         }
         for p in PROBE_PORTS {
             let kind = tcp_result(&format!("{}:{}", args.ip, p));
             marks.push(format!(":{p}={}", kind.map(label).unwrap_or("..")));
             if let Some(k) = kind {
-                events.lock().unwrap_or_else(|e| e.into_inner()).push(WatchEvent { t, kind: k });
+                events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(WatchEvent { t, kind: k });
             }
         }
         println!("[{:5.0}s] {}", t, marks.join(" "));
