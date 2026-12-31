@@ -118,6 +118,14 @@ python -m pip install -e '.[dev,ansible]'
 make ci
 ```
 
+Two costs of `make test` are easy to misread on a small machine. `/tmp` is
+tmpfs there, so a file a test leaves in it is RAM until someone deletes it —
+the tests write their scratch under pytest's `tmp_path` (kept for three runs
+under `/tmp/pytest-of-<user>/`, then swept). And with cargo on PATH the Rust
+parity tests build `conwrt-plan-render` once per HEAD move — a cold build is
+about 1.9 GB in the target directory `cargo metadata` reports; without cargo
+those cases skip.
+
 Useful targets:
 
 | Target | What it does | Hardware safe |
@@ -125,7 +133,7 @@ Useful targets:
 | `make lint` | Ruff plus shell syntax checks | Yes |
 | `make typecheck` | Pyright static checks | Yes |
 | `make validate-models` | Validate every `models/*.json` against `schemas/model.schema.json` | Yes |
-| `make test` | Python unit tests plus the existing smoke test | Yes |
+| `make test` | Python unit tests, the smoke test and the bats legs (`tests/*.bats`: bats-core, and `nmap` + `npx` for three of them) | Yes |
 | `make ci` | lint + typecheck + schemas + models + tests | Yes |
 | `make rust-ci` | Rust workspace: fmt + clippy + tests + `no_std` cross-check (`crates/`, `apps/`) | Yes |
 | `make ipk` | Build conwrt as an arch-independent OpenWrt ipk package | Yes |
