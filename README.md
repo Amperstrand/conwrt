@@ -124,7 +124,10 @@ the tests write their scratch under pytest's `tmp_path` (kept for three runs
 under `/tmp/pytest-of-<user>/`, then swept). And with cargo on PATH the Rust
 parity tests build `conwrt-plan-render` once per HEAD move — a cold build is
 about 1.9 GB in the target directory `cargo metadata` reports; without cargo
-those cases skip.
+those cases skip. And `make test` needs a user namespace (`unshare -U`) or a
+container: on a host that refuses the namespace the runner refuses too and
+prints the container recipe (`CONWRT_TIER_PLAIN=1` overrides — AGENTS.md, "The
+Unit Tier Never Changes the Host").
 
 Useful targets:
 
