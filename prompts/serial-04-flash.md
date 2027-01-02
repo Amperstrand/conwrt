@@ -139,7 +139,7 @@ writes it to flash at the correct partition offset.
 
 1. Start TFTP server on host:
    ```bash
-   python3 scripts/tftp-server.py  # conwrt's built-in TFTP server
+   python3 scripts/tftp_server.py  # conwrt's built-in TFTP server
    # Or use dnsmasq / tftpd-hpa
    ```
 

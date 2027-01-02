@@ -1,4 +1,4 @@
-"""cmd_find + cache-hygiene tests for firmware-manager.py (#794).
+"""cmd_find + cache-hygiene tests for firmware_manager.py (#794).
 
 The 79%-coverage gap was cmd_find (the newest-entry cache lookup the
 flash flows consume) and _ensure_gitignore. All driven with a fake
@@ -17,7 +17,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-fm = importlib.import_module("firmware-manager")
+fm = importlib.import_module("firmware_manager")
 
 
 def make_entry(base: Path, profile: str, cache_key: str, *,

@@ -2,7 +2,7 @@
 """Mock ZTE ipq40xx blank-download bootloader (the `lr` recovery client).
 
 Implements the device side of the blank-download TFTP flow so the flash
-daemon (scripts/zte-blankdl-flashd.py) can be tested end-to-end without
+daemon (scripts/zte_blankdl_flashd.py) can be tested end-to-end without
 hardware. Client personalities:
 
   live  — behavior observed from the real stock U-Boot: RRQ with options

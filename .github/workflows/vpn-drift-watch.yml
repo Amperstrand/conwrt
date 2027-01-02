@@ -23,7 +23,7 @@ jobs:
       - name: Install test dependencies
         run: "python -m pip install --require-hashes --only-binary :all: -r requirements-dev.lock"
       - name: Drift watch (live contracts + gluetun scan)
-        run: python3 scripts/vpn-drift-watch.py
+        run: python3 scripts/vpn_drift_watch.py
         env:
           # optional owner-added secrets; absent → those contract tests skip
           CONWRT_LIVE_NORDVPN_TOKEN: ${{ secrets.CONWRT_LIVE_NORDVPN_TOKEN }}

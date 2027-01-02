@@ -1,4 +1,4 @@
-"""Tests for scripts/router-probe.py — router boot state identification.
+"""Tests for scripts/router_probe.py — router boot state identification.
 
 Covers RouterState dataclass, passive probes (link, ARP, broadcast capture),
 active probes (HTTP, SSH, ping), the classify_state decision tree, the
@@ -21,13 +21,13 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 
 def _load_router_probe():
-    """Load the hyphenated router-probe.py as an importable module.
+    """Load the hyphenated router_probe.py as an importable module.
 
     Registers the module in sys.modules before exec_module so that dataclass
     introspection (which calls sys.modules.get(cls.__module__)) succeeds.
     """
     spec = importlib.util.spec_from_file_location(
-        "router_probe", ROOT / "scripts" / "router-probe.py"
+        "router_probe", ROOT / "scripts" / "router_probe.py"
     )
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)

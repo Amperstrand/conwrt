@@ -55,7 +55,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-fm = importlib.import_module("firmware-manager")
+fm = importlib.import_module("firmware_manager")
 
 from config import ConwrtConfig, UseCaseConfig  # noqa: E402
 from conwrt import asu_preview, firmware  # noqa: E402
@@ -1424,7 +1424,7 @@ class TestAnEntryWrittenBeforeIsAnnounced:
         shown = capsys.readouterr()
         assert shown.err.startswith(ANNOUNCED + f"images/{PROFILE}/{OLD_KEY}/build.metadata.json\n")
         assert "written before 2026-12-26" in shown.err
-        assert "`firmware-manager.py scrub --apply`" in shown.err and "rotate it" in shown.err
+        assert "`firmware_manager.py scrub --apply`" in shown.err and "rotate it" in shown.err
         assert shown.err.count("WARNING") == 1
         for part in OLD_SECRET_PARTS:
             assert part not in shown.err and part not in shown.out, part
@@ -1500,7 +1500,7 @@ class TestScrub:
         assert f"images/{PROFILE}/{OLD_KEY}/build.metadata.json  first-boot script in clear: {len(OLD_SCRIPT.encode())} bytes\n" in out
         assert NEW_KEY not in out, "an entry written since is not one of them"
         assert "1 cached build(s) hold their first-boot script in clear." in out
-        assert "`firmware-manager.py scrub --apply` replaces each script with its sha256 digest" in out
+        assert "`firmware_manager.py scrub --apply` replaces each script with its sha256 digest" in out
         assert "rotate it" in out
         for part in OLD_SECRET_PARTS:
             assert part not in out, part

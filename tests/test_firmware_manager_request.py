@@ -21,7 +21,7 @@ from profile.target import MIN_SUPPORTED_RELEASE as MINIMUM
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-fm = importlib.import_module("firmware-manager")
+fm = importlib.import_module("firmware_manager")
 
 
 IMG_BYTES = b"IMAGEDATA-0123456789"

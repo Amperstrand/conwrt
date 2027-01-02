@@ -12,7 +12,7 @@ from serial_baud import score_baud_data, detect_boot_stage  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "serial_console",
-    _scripts / "serial-console.py",
+    _scripts / "serial_console.py",
 )
 assert _spec and _spec.loader
 _mod = importlib.util.module_from_spec(_spec)

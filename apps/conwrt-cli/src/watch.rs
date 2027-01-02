@@ -66,7 +66,7 @@ pub fn run(args: WatchArgs) -> std::process::ExitCode {
 /// tcpdump children are killed at watch end so the reader threads see EOF
 /// and the joins below cannot deadlock on a capture that never ends.
 fn kill(child: &Arc<Mutex<Option<std::process::Child>>>) {
-    if let Some(mut c) = child.lock().unwrap().take() {
+    if let Some(mut c) = child.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = c.kill();
     }
 }
@@ -91,7 +91,7 @@ fn watch(args: WatchArgs) -> u8 {
             let filter = format!("ether dst host {} and not host {ip}", local_mac(&iface));
             if let Some(mut c) = spawn_tcpdump(&iface, &filter) {
                 if let Some(out) = c.stdout.take() {
-                    *child.lock().unwrap() = Some(c);
+                    *child.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
                     if BufReader::new(out).lines().next().is_some() {
                         ok.store(true, Ordering::Relaxed);
                     }
@@ -116,13 +116,15 @@ fn watch(args: WatchArgs) -> u8 {
             let t0 = Instant::now();
             if let Some(mut c) = spawn_tcpdump(&iface, &filter) {
                 if let Some(out) = c.stdout.take() {
-                    *child.lock().unwrap() = Some(c);
+                    *child.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
                     for line in BufReader::new(out).lines().map_while(Result::ok) {
                         if !line.trim().is_empty() {
-                            evs.lock().unwrap().push(WatchEvent {
-                                t: t0.elapsed().as_secs_f64(),
-                                kind: EventKind::Passive,
-                            });
+                            evs.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .push(WatchEvent {
+                                    t: t0.elapsed().as_secs_f64(),
+                                    kind: EventKind::Passive,
+                                });
                         }
                     }
                 }
@@ -149,16 +151,22 @@ fn watch(args: WatchArgs) -> u8 {
             .unwrap_or(false);
         marks.push(format!("ping={}", if ping_ok { "PING" } else { ".." }));
         if ping_ok {
-            events.lock().unwrap().push(WatchEvent {
-                t,
-                kind: EventKind::PingOk,
-            });
+            events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(WatchEvent {
+                    t,
+                    kind: EventKind::PingOk,
+                });
         }
         for p in PROBE_PORTS {
             let kind = tcp_result(&format!("{}:{}", args.ip, p));
             marks.push(format!(":{p}={}", kind.map(label).unwrap_or("..")));
             if let Some(k) = kind {
-                events.lock().unwrap().push(WatchEvent { t, kind: k });
+                events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(WatchEvent { t, kind: k });
             }
         }
         println!("[{:5.0}s] {}", t, marks.join(" "));
@@ -166,7 +174,7 @@ fn watch(args: WatchArgs) -> u8 {
     }
 
     let ctrl = control_ok.load(Ordering::Relaxed);
-    let evs = events.lock().unwrap().clone();
+    let evs = events.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let watch_s = start.elapsed().as_secs_f64();
     let verdict = classify(&evs, watch_s, ctrl);
     println!("events: {} control_ok: {}", evs.len(), ctrl);

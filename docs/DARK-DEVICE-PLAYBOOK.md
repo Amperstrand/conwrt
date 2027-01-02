@@ -141,7 +141,7 @@ password works but keys never do).
   30 s window while its SSH door worked). `--poe on|off` (one port) is
   read back before commit and re-read after `ubus call poe reload`.
 - `scripts/gs1900-portmap.sh` — per-port identity/PoE map on the bench switch.
-- `scripts/router-probe.py` — boot-state identification once an address exists.
+- `scripts/router_probe.py` — boot-state identification once an address exists.
 - `scripts/pi_boot.py` — the ladder for a dark **Raspberry Pi**, where the
   ordering is different: its firmware never reaches a network stack, so
   credential and IP probing are wasted until the boot medium is proven

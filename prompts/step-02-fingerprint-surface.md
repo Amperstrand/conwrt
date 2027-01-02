@@ -204,9 +204,9 @@ If step-01 identified a serial port or UART header, document the serial console 
 5. **Interrupt mechanism**: Record what key interrupts autoboot (Space, Escape, Ctrl-C, Enter, or specific key sequence)
 6. **Console access**: Record whether the bootloader drops to an interactive prompt after interrupt
 
-Use `scripts/serial-console.py` for capture:
+Use `scripts/serial_console.py` for capture:
 ```bash
-python3 scripts/serial-console.py /dev/cu.usbserial-XXXX --monitor --session fingerprint-<model>
+python3 scripts/serial_console.py /dev/cu.usbserial-XXXX --monitor --session fingerprint-<model>
 ```
 
 **Safety**: Serial observation is read-only. Do NOT send keystrokes during this step. Do NOT enter bootloader commands. Just capture the boot log.

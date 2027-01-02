@@ -43,7 +43,7 @@ from flash.device_detect import (
     match_models as _match_models,
 )
 import importlib
-_router_fingerprint = importlib.import_module("router-fingerprint")
+_router_fingerprint = importlib.import_module("router_fingerprint")
 fingerprint_router = _router_fingerprint.fingerprint_router
 
 from platform_utils import (

@@ -76,7 +76,7 @@ What each original ask maps to:
    `conwrt fleet-derive --mac <unit MAC> --salt <salt>` (canonical, prints v1+v2; the deprecated `scripts/fleet_secrets.py` still works and delegates to it)
    for each target unit (from labels). Print + privately store
    (passwords, LAN IPs) for the session.
-8. **Image:** `python3 scripts/firmware-manager.py request --profile
+8. **Image:** `python3 scripts/firmware_manager.py request --profile
    zyxel_nr7101 --dry-run` (note: ASU profile uses DASHES). Then build
    for real; verify sha256. Image includes fleet SSH key (CURRENT key —
    stale baked keys lock you out).

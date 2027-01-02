@@ -12,7 +12,7 @@ sys.path.insert(0, str(_SCRIPTS))
 
 def _load_validator():
     spec = importlib.util.spec_from_file_location(
-        "gs1920_validate", _SCRIPTS / "gs1920-validate-zynos-openwrt.py"
+        "gs1920_validate", _SCRIPTS / "gs1920_validate_zynos_openwrt.py"
     )
     assert spec is not None
     assert spec.loader is not None
@@ -170,7 +170,7 @@ class TestMainImageTooLarge(TestCase):
     def test_image_exceeding_slot_gap_fails(self):
         oversized = b"\x00" * (gs.EXPECTED_SLOT_GAP + 1)
         with patch.object(Path, "read_bytes", return_value=oversized):
-            argv = ["gs1920-validate-zynos-openwrt.py", "/tmp/fake.bin"]
+            argv = ["gs1920_validate_zynos_openwrt.py", "/tmp/fake.bin"]
             with patch.object(sys, "argv", argv):
                 with self.assertRaises(SystemExit) as cm:
                     gs.main()
@@ -181,7 +181,7 @@ class TestMainWrongSectionCount(TestCase):
     def test_zero_sections_fails(self):
         data = b"\x00" * 1024
         with patch.object(Path, "read_bytes", return_value=data):
-            argv = ["gs1920-validate-zynos-openwrt.py", "/tmp/fake.bin"]
+            argv = ["gs1920_validate_zynos_openwrt.py", "/tmp/fake.bin"]
             with patch.object(sys, "argv", argv):
                 with self.assertRaises(SystemExit) as cm:
                     gs.main()
@@ -191,7 +191,7 @@ class TestMainWrongSectionCount(TestCase):
         hdr = _make_header(type_=3)
         data = hdr + b"\x00" * 1000
         with patch.object(Path, "read_bytes", return_value=data):
-            argv = ["gs1920-validate-zynos-openwrt.py", "/tmp/fake.bin"]
+            argv = ["gs1920_validate_zynos_openwrt.py", "/tmp/fake.bin"]
             with patch.object(sys, "argv", argv):
                 with self.assertRaises(SystemExit) as cm:
                     gs.main()
@@ -200,7 +200,7 @@ class TestMainWrongSectionCount(TestCase):
 
 class TestMainArgParsing(TestCase):
     def test_missing_image_argument_exits(self):
-        argv = ["gs1920-validate-zynos-openwrt.py"]
+        argv = ["gs1920_validate_zynos_openwrt.py"]
         with patch.object(sys, "argv", argv):
             with self.assertRaises(SystemExit):
                 gs.main()

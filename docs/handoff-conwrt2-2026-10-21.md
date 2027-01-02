@@ -74,7 +74,7 @@ the removal PR cites its row). Tonight's wave — final state:
    deliberately; `arpprobe-onereq` holds WIP (model JSON + flash dispatcher
    edits, Oct 17) — decide lane fate.
 4. **Parity next steps** (matrix retirement queue): `conwrt fingerprint`
-   operator-default docs swap (item 2); `firmware-manager.py` image/cache
+   operator-default docs swap (item 2); `firmware_manager.py` image/cache
    retirement once #419 + vanilla image sourcing land (item 3); §4
    use-case ports continue per-plugin behind #411's harness (sqm GAP
    documented in `tests/fixtures/parity/manifest.json` — shrink-only); §5

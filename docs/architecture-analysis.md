@@ -32,10 +32,10 @@ scripts/
 │   └── rundir.py
 ├── ssh_utils.py           # flat: SSH command builders
 ├── platform_utils.py      # flat: platform detection
-├── tftp-server.py         # flat: hyphenated, not importable by name
-├── router-fingerprint.py  # flat: hyphenated, not importable by name
-├── router-probe.py        # flat: hyphenated, not importable by name
-├── firmware-manager.py    # flat: hyphenated, not importable by name
+├── tftp_server.py         # flat: hyphenated, not importable by name
+├── router_fingerprint.py  # flat: hyphenated, not importable by name
+├── router_probe.py        # flat: hyphenated, not importable by name
+├── firmware_manager.py    # flat: hyphenated, not importable by name
 ├── model_loader.py        # flat: shared model registry
 ├── shell_safe.py          # flat: input validators
 ├── use_cases/             # auto-discovered plugin directory
@@ -59,11 +59,11 @@ scripts/
 
 ### 1. Hyphenated module names (highest friction)
 
-`tftp-server.py`, `router-fingerprint.py`, `firmware-manager.py` cannot be
+`tftp_server.py`, `router_fingerprint.py`, `firmware_manager.py` cannot be
 imported with `import tftp_server`. They require `importlib.import_module()`
 hacks or `importlib.util.spec_from_file_location()`.
 
-**Impact**: field-lab can't reuse `tftp-server.py` as a library call. The
+**Impact**: field-lab can't reuse `tftp_server.py` as a library call. The
 coordination log shows the other LLM offering to "expose tftp-server as a
 library call" — this friction is real and ongoing.
 
@@ -130,7 +130,7 @@ backward compatibility.
 
 ### Option B: Rename hyphenated modules to underscore
 
-Rename `tftp-server.py` → `tftp_server.py`, `router-fingerprint.py` →
+Rename `tftp_server.py` → `tftp_server.py`, `router_fingerprint.py` →
 `router_fingerprint.py`, etc. Add backward-compatible shims.
 
 **For**:
@@ -181,7 +181,7 @@ modules we actively import from).**
 
 Concretely:
 1. Create `scripts/network_ops.py` with platform/IP/interface primitives
-2. Rename `tftp-server.py` → `tftp_server.py` (the only hyphenated module
+2. Rename `tftp_server.py` → `tftp_server.py` (the only hyphenated module
    field-lab needs to import)
 3. Leave everything else as-is
 4. Both conwrt and fieldlab import from `network_ops.py`

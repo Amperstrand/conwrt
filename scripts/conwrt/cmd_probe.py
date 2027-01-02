@@ -17,7 +17,7 @@ from model_loader import list_models
 from conwrt.device_inventory import auto_detect_interface
 from platform_utils import configure_interface_ip, interface_has_ip, remove_interface_ip
 
-_router_probe = importlib.import_module("router-probe")
+_router_probe = importlib.import_module("router_probe")
 probe_http_get = _router_probe.probe_http_get
 probe_ssh = _router_probe.probe_ssh
 probe_ping = _router_probe.probe_ping

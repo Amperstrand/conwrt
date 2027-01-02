@@ -8,23 +8,14 @@ use conwrt_image::{
 };
 use httpmock::Method::GET;
 use httpmock::MockServer;
-use sha2::{Digest, Sha256};
+
+use conwrt_image::sha256_hex;
 
 const IMAGE_BYTES: &[u8] = b"vanilla-openwrt-image-payload";
 
 /// The model under test pins no release, so every URL follows the repo
 /// default — mock that, never a literal release.
 const RELEASE: &str = conwrt_image::DEFAULT_RELEASE;
-
-fn sha256_hex(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
 
 fn model() -> VanillaModel {
     VanillaModel {

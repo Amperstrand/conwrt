@@ -13,12 +13,15 @@
 //! Model coordinates are read from the real corpus at run time, as
 //! `cli_image.rs` reads them: the test tracks corpus drift, not a copy.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::Command;
 
 use httpmock::prelude::*;
 use serde_json::json;
-use sha2::{Digest, Sha256};
+
+use common::sha256_hex;
 
 const FIRMWARE_BYTES: &[u8] = b"conwrt image minimum slice stand-in firmware bytes";
 /// A species still qualified on 24.x — its label is `24` — whose image pin
@@ -52,11 +55,6 @@ fn coords(model_id: &str) -> Coords {
             .expect("profile")
             .into(),
     }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let d = Sha256::digest(bytes);
-    d.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The mock ASU: a build that answers for *model_id*, and a submit mock that

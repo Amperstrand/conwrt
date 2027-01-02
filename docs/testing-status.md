@@ -40,5 +40,5 @@ Preview what would be applied without touching a router:
 ```bash
 python3 scripts/conwrt.py profile plan --model-id dlink-covr-x1860-a1
 python3 scripts/conwrt.py configure --dry-run --ip 192.168.1.1
-python3 scripts/firmware-manager.py request --profile dlink_covr-x1860-a1 --dry-run
+python3 scripts/firmware_manager.py request --profile dlink_covr-x1860-a1 --dry-run
 ```

@@ -38,7 +38,7 @@ ubinize layout). **Always pin and verify the sha256 before serving.**
    (direct cable or an isolated switch — never a shared LAN).
 2. Start the hardened server (nothing else may own 192.0.0.1:69):
    ```sh
-   python3 scripts/zte-blankdl-flashd.py \
+   python3 scripts/zte_blankdl_flashd.py \
        --image root_uImage#sha256:<hex-of-your-image> \
        --log-dir runs/mf286d-<unit-tag>
    ```

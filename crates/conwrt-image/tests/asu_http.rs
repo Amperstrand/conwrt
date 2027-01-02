@@ -13,20 +13,11 @@ use conwrt_image::{
 use httpmock::Method::{GET, POST};
 use httpmock::{Mock, MockServer};
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-const FIRMWARE_BYTES: &[u8] = b"openwrt-firmware-image-payload";
+use conwrt_image::sha256_hex;
 
-fn sha256_hex(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
-    let mut out = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
+const FIRMWARE_BYTES: &[u8] = b"openwrt-firmware-image-payload";
 
 fn fast_poll() -> PollConfig {
     PollConfig {

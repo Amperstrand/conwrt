@@ -113,7 +113,7 @@ python -m pip install -e '.[dev]'</pre>
   </ul>
   <p><strong>Option B — Request a custom ASU image (recommended):</strong></p>
   <pre># Dry-run: see what would be built
-python3 scripts/firmware-manager.py request --profile dlink_covr-x1860-a1 --dry-run
+python3 scripts/firmware_manager.py request --profile dlink_covr-x1860-a1 --dry-run
 
 # Real request (bakes in your SSH key, password, use cases)
 python3 scripts/conwrt.py flash --model-id dlink-covr-x1860-a1 --request-image --ssh-key ~/.ssh/id_ed25519.pub --wan-ssh</pre>

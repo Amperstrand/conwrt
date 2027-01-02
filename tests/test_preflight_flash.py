@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 REPO = Path(__file__).resolve().parents[1]
-SCRIPT = REPO / "scripts" / "preflight-flash.py"
+SCRIPT = REPO / "scripts" / "preflight_flash.py"
 
 
 def load_module():
@@ -70,7 +70,7 @@ def _green_sh(canned, cfg):
     canned[f"ip route get {dip}"] = f"{dip} dev {nic} src {rip}"
     canned["ss -ulnp"] = ('udp UNCONN 0 0 0.0.0.0:69 '
                           'users:(("flashd",pid=4242,fd=4))')
-    canned["/proc/"] = "python3 scripts/zte-blankdl-flashd.py --image x"
+    canned["/proc/"] = "python3 scripts/zte_blankdl_flashd.py --image x"
     canned["ufw status"] = "Status: inactive"
     canned["nft list ruleset"] = "3"  # udp dport 69 rules present
     canned[f"ethtool {nic}"] = "Speed: 1000Mb/s Link detected: yes"
@@ -379,6 +379,52 @@ class TestJsonMode:
         checks = {c["check"]: c["status"] for c in payload["checks"]}
         assert checks["payload sha256 pinned"] == "FAIL"
         assert checks["serial console attached"] == "PASS"
+
+
+class TestRrqProbe:
+    """`tftp -c get preflight-probe` drops whatever the fence serves under that
+    name into the client's cwd — a 38 MB copy of a fence image was tracked that
+    way. The probe runs from a scratch dir, and a plain tftpd's root gets the
+    probe file only when it is missing."""
+
+    def test_probe_downloads_into_a_scratch_dir_never_the_cwd(self, pf, tmp_path, monkeypatch):
+        mod, _ = pf
+        cfg = _base_cfg(tmp_path, tmp_path / "t.bin")
+        cfg["fence"] = {"port": 69, "rrq_probe": True}
+        monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/tftp")
+        monkeypatch.chdir(tmp_path)
+        landing = {}
+
+        def client_sh(cmd):
+            # stand in for tftp-hpa: write the served bytes into the cwd the
+            # command names, exactly as the real client would
+            if "tftp" in cmd and cmd.startswith("cd "):
+                landing["dir"] = Path(cmd.split("&&", 1)[0][3:].strip())
+                (landing["dir"] / mod.PROBE_NAME).write_bytes(b"fence image")
+                return "Received 12 bytes"
+            return ""
+
+        monkeypatch.setattr(mod, "sh", client_sh)
+        mod.run(cfg, None)
+        assert landing, "the probe did not run"
+        assert landing["dir"] != tmp_path
+        assert not (tmp_path / mod.PROBE_NAME).exists()
+        assert not landing["dir"].exists(), "the scratch dir outlived the probe"
+
+    def test_probe_file_is_generated_only_where_missing(self, pf, tmp_path):
+        mod, _ = pf
+        root = tmp_path / "tftp"
+        root.mkdir()
+        mod.ensure_probe_payload(str(root))
+        probe = root / mod.PROBE_NAME
+        assert probe.read_bytes() == b"\xff" * 512
+        probe.write_bytes(b"operator-owned")
+        mod.ensure_probe_payload(str(root))          # present: untouched
+        mod.ensure_probe_payload("")                  # no root configured: no-op
+        assert probe.read_bytes() == b"operator-owned"
+        mod.ensure_probe_payload(str(tmp_path / "no-such-root"))
+        assert mod.RESULTS[-1]["check"] == "probe file staged"
+        assert mod.RESULTS[-1]["status"] == "WARN"   # unwritable: warn, never raise
 
 
 class TestRustNostdParityGuard:

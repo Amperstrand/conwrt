@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 def _load_firmware_manager():
     spec = importlib.util.spec_from_file_location(
-        "firmware_manager", ROOT / "scripts" / "firmware-manager.py"
+        "firmware_manager", ROOT / "scripts" / "firmware_manager.py"
     )
     module = importlib.util.module_from_spec(spec)
     assert spec and spec.loader

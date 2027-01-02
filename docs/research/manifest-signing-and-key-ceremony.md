@@ -162,7 +162,7 @@ fleet manifests ever become a public, CI-signed distribution.
    (BRANCH/DATE/MODEL lines) + `sha256 <filename>` per artifact +
    `---` separator + APPEND-ONLY signature lines. Changes
    `scripts/use_cases/tollgate.py` (the #767 TODO) and the release
-   step of `scripts/firmware-manager.py` — signing happens where the
+   step of `scripts/firmware_manager.py` — signing happens where the
    sha256 pin already exists.
 2. **Algorithm = Ed25519 via usign semantics, NOT Gluon's ecdsautils**
    (CVE-2022-24884 forgery class; usign is maintained, on every

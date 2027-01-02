@@ -400,18 +400,18 @@ to the network discovery steps (01-04) — it assumes physical access to the dev
 
 ### Tools
 
-- `scripts/serial-console.py` — interactive monitor, auto-baud, diagnose, loopback, command FIFO
-- `scripts/serial-boot-capture.py` — power-cycle-when-ready boot capture with timing analysis
+- `scripts/serial_console.py` — interactive monitor, auto-baud, diagnose, loopback, command FIFO
+- `scripts/serial_boot_capture.py` — power-cycle-when-ready boot capture with timing analysis
 - `scripts/serial_baud.py` — baud rate detection from OpenWrt source
 
 ### Boot Capture Workflow
 
 The boot sequence is the richest source of device information but only lasts
-~8-10 seconds after power-on. The `serial-boot-capture.py` tool handles timing:
+~8-10 seconds after power-on. The `serial_boot_capture.py` tool handles timing:
 
 ```bash
 # Start capture (waits indefinitely for first byte)
-python3 scripts/serial-boot-capture.py /dev/cu.usbserial-XXXX 57600 --session <model>
+python3 scripts/serial_boot_capture.py /dev/cu.usbserial-XXXX 57600 --session <model>
 
 # Power cycle the device whenever ready
 # Tool auto-detects boot start, captures everything, prints timing report
@@ -420,7 +420,7 @@ python3 scripts/serial-boot-capture.py /dev/cu.usbserial-XXXX 57600 --session <m
 For ESC interrupt (to enter bootloader):
 
 ```bash
-python3 scripts/serial-boot-capture.py /dev/cu.usbserial-XXXX 57600 --esc --session <model>-bootloader
+python3 scripts/serial_boot_capture.py /dev/cu.usbserial-XXXX 57600 --esc --session <model>-bootloader
 ```
 
 ### What Serial Reveals That Network Cannot
@@ -465,10 +465,10 @@ Device inaccessible?
 │
 ├─ Serial cable connected?
 │  ├─ YES → Serial methods (MOST RELIABLE):
-│  │   1. serial-boot-capture.py — capture boot, identify issue
-│  │   2. serial-configure.py — change IP, enable SSH via serial
-│  │   3. serial-backup.py — dump Factory partition (BEFORE flashing)
-│  │   4. serial-flash.py — transfer firmware over serial (~22 min)
+│  │   1. serial_boot_capture.py — capture boot, identify issue
+│  │   2. serial_configure.py — change IP, enable SSH via serial
+│  │   3. serial_backup.py — dump Factory partition (BEFORE flashing)
+│  │   4. serial_flash.py — transfer firmware over serial (~22 min)
 │  │   5. If SSH works now → sysupgrade to permanent image
 │  │
 │  └─ NO → Network methods:

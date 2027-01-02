@@ -29,7 +29,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-fm = importlib.import_module("firmware-manager")
+fm = importlib.import_module("firmware_manager")
 from conwrt import asu_preview, firmware  # noqa: E402
 import profile.target as target
 from conwrt import asu_preview as ap  # noqa: E402

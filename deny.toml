@@ -74,3 +74,18 @@ crate = "serialport"
 # standard exception in rustls trees.
 allow = ["CDLA-Permissive-2.0"]
 crate = "webpki-roots"
+
+[bans]
+# Visibility, not a gate: the resolved tree carries more than one major
+# version of some crates (httpmock 0.7's async-std chain among them).
+# `deny check` lists them without failing the lane.
+multiple-versions = "warn"
+
+[sources]
+# Every package in Cargo.lock resolves from crates.io — the lockfile names
+# no other registry and no git source. A new registry or a git dependency
+# entering the tree must be a deliberate, reviewed change; unknown ones are
+# reported here instead of passing silently.
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+unknown-registry = "warn"
+unknown-git = "warn"

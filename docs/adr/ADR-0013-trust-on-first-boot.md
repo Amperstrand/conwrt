@@ -160,10 +160,10 @@ script in the ASU build); default images are unchanged.
 ## Follow-up note: the opt-in shipping vehicle (2026-10-17)
 
 The flag from "What is explicitly NOT in v1" landed as `[network] tofb =
-true` in config.toml or `firmware-manager.py request --tofb`, mirroring
+true` in config.toml or `firmware_manager.py request --tofb`, mirroring
 the `wan_ssh` precedent end to end (config attr + CLI flag OR-ed in
 `cmd_request`, passed as the `tofb` build_plan kwarg —
-`scripts/firmware-manager.py`, `scripts/profile/builder.py`). Default
+`scripts/firmware_manager.py`, `scripts/profile/builder.py`). Default
 builds are unchanged: flag off → no step → identical ASU `defaults`
 payload, build request, and cache key.
 

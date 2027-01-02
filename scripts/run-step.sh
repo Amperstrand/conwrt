@@ -48,7 +48,7 @@ RUN_DIR="$(conwrt::resolve_run_id "$RUN_ARG")"
 STATE_FILE="$RUN_DIR/state.json"
 METADATA_FILE="$RUN_DIR/run-metadata.json"
 STEP_DIR="$RUN_DIR/$STEP_ID"
-PROMPT_GLOB="$CONWRTER_ROOT/prompts/${STEP_ID}-*.md"
+PROMPT_GLOB="$CONWRT_ROOT/prompts/${STEP_ID}-*.md"
 
 [[ -f "$METADATA_FILE" ]] || conwrt::die "Missing run metadata: $METADATA_FILE"
 
@@ -66,7 +66,7 @@ prompt_matches=( $PROMPT_GLOB )
 shopt -u nullglob
 
 if (( ${#prompt_matches[@]} == 0 )); then
-  conwrt::die "No prompt template found for ${STEP_ID} under ${CONWRTER_ROOT}/prompts"
+  conwrt::die "No prompt template found for ${STEP_ID} under ${CONWRT_ROOT}/prompts"
 fi
 if (( ${#prompt_matches[@]} > 1 )); then
   conwrt::die "Multiple prompt templates found for ${STEP_ID}; expected exactly one"
@@ -79,7 +79,7 @@ mkdir -p "$STEP_DIR/raw" "$STEP_DIR/redacted" "$STEP_DIR/.tmp"
 COMPOSITE_PROMPT="$STEP_DIR/.tmp/composite-prompt.md"
 RUN_ID="$(jq -r '.run_id' "$METADATA_FILE")"
 TARGET_IP="$(jq -r '.target.target_ip' "$METADATA_FILE")"
-SCHEMA_FILE="$CONWRTER_ROOT/schemas/step-findings.schema.json"
+SCHEMA_FILE="$CONWRT_ROOT/schemas/step-findings.schema.json"
 
 [[ "$RUN_ID" != "null" && -n "$RUN_ID" ]] || conwrt::die "Invalid run metadata: missing run_id"
 [[ "$TARGET_IP" != "null" && -n "$TARGET_IP" ]] || conwrt::die "Invalid run metadata: missing target.target_ip"

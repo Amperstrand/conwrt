@@ -15,7 +15,7 @@ pytest.importorskip("playwright.sync_api")
 def _load_module():
     spec = importlib.util.spec_from_file_location(
         "configure_stock_switch",
-        _SCRIPTS / "configure-stock-switch.py",
+        _SCRIPTS / "configure_stock_switch.py",
     )
     assert spec is not None
     assert spec.loader is not None
@@ -159,7 +159,7 @@ class TestMainArgparse(TestCase):
 
     @patch("configure_stock_switch.sync_playwright")
     def test_unknown_flag_exits(self, mock_pw):
-        argv = ["configure-stock-switch.py", "--bogus"]
+        argv = ["configure_stock_switch.py", "--bogus"]
         with patch.object(sys, "argv", argv):
             with self.assertRaises(SystemExit):
                 css.main()
@@ -230,7 +230,7 @@ class TestMainHappyPath(TestCase):
 
         # File write: target /tmp
         argv = [
-            "configure-stock-switch.py",
+            "configure_stock_switch.py",
             "--ip", "192.168.1.1",
             "--password", "1234",
             "--new-password", "newpass",
@@ -274,7 +274,7 @@ class TestMainHappyPath(TestCase):
         empty_loc.count.return_value = 0
         content_frame.locator.return_value = empty_loc
 
-        argv = ["configure-stock-switch.py", "--new-password", "test-pass"]
+        argv = ["configure_stock_switch.py", "--new-password", "test-pass"]
         with patch("builtins.open", create=True):
             with patch.object(sys, "argv", argv):
                 with patch(

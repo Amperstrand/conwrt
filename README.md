@@ -229,7 +229,7 @@ Related knobs:
   `scripts/bench_*.py` tools (direct is the default; see
   [Optional labgrid integration](#optional-labgrid-integration)).
 
-Do not run real flashing, sysupgrade, SSH, SCP, TFTP, tcpdump, serial, ASU, or other network-mutating commands from tests. Use mocks/stubs only. Commands such as `python3 scripts/conwrt.py ...`, `scripts/tftp-server.py`, and router SSH/SCP helpers can mutate real devices and should only be run intentionally against hardware you control.
+Do not run real flashing, sysupgrade, SSH, SCP, TFTP, tcpdump, serial, ASU, or other network-mutating commands from tests. Use mocks/stubs only. Commands such as `python3 scripts/conwrt.py ...`, `scripts/tftp_server.py`, and router SSH/SCP helpers can mutate real devices and should only be run intentionally against hardware you control.
 
 ## Supported Devices
 
@@ -243,7 +243,7 @@ Do not run real flashing, sysupgrade, SSH, SCP, TFTP, tcpdump, serial, ASU, or o
 | tftp | TFTP server for uboot network boot | Serial or uboot access | varies |
 | extreme-rdwr-tftp | SSH to stock → rdwr_boot_cfg → TFTP boot initramfs → sysupgrade | Stock Extreme firmware, SSH access | ~5 min |
 | zycast | Multicast to many devices simultaneously | Network broadcast domain | varies |
-| serial-base64 | Transfer firmware over serial via base64 encoding | Serial console + `scripts/serial-flash.py` | ~22 min |
+| serial-base64 | Transfer firmware over serial via base64 encoding | Serial console + `scripts/serial_flash.py` | ~22 min |
 | serial-xmodem | XMODEM transfer from bootloader prompt | Serial console + bootloader XMODEM support | ~22 min |
 
 ### Device Support Matrix
@@ -267,16 +267,16 @@ conwrt/
 │   └── *.json           # See device matrix for full list
 ├── scripts/             # Automated flashing and management scripts
 │   ├── conwrt.py               # Main flasher (auto-detect, sysupgrade, U-Boot recovery)
-│   ├── router-fingerprint.py  # SSH-based device fingerprinting and inventory
-│   ├── firmware-manager.py    # ASU firmware build/download/cache management
+│   ├── router_fingerprint.py  # SSH-based device fingerprinting and inventory
+│   ├── firmware_manager.py    # ASU firmware build/download/cache management
 │   ├── model_loader.py        # Shared model registry reader
-│   ├── router-probe.py        # Device boot state detection (off/uboot/openwrt)
+│   ├── router_probe.py        # Device boot state detection (off/uboot/openwrt)
 │   ├── inventory.py           # Inventory utilities
-│   ├── serial-boot-capture.py # Serial boot capture with UART break recovery
-│   ├── serial-configure.py    # Configure devices via serial (IP, SSH key, auth)
-│   ├── serial-flash.py        # Transfer firmware over serial via base64
-│   ├── serial-backup.py       # Dump partitions via serial when SSH unavailable
-│   ├── serial-console.py      # Interactive serial monitor with command FIFO
+│   ├── serial_boot_capture.py # Serial boot capture with UART break recovery
+│   ├── serial_configure.py    # Configure devices via serial (IP, SSH key, auth)
+│   ├── serial_flash.py        # Transfer firmware over serial via base64
+│   ├── serial_backup.py       # Dump partitions via serial when SSH unavailable
+│   ├── serial_console.py      # Interactive serial monitor with command FIFO
 │   ├── extreme_ap391x_analyze.py  # Extreme AP391x firmware image analysis
 │   ├── bench_discover.py     # Hypothesis-driven dark-device discovery ladder (EUI-64 v6, subnet archaeology, cred ladder)
 │   ├── bench_inventory.py    # Read-only port scan + registry reconciliation (moved routers, exporter.yaml regen)
@@ -342,16 +342,16 @@ When a device is inaccessible via network (broken firmware, wrong IP, no SSH), t
 
 ```bash
 # Capture boot sequence (auto-recovers from UART break during power cycle)
-python3 scripts/serial-boot-capture.py /dev/cu.usbserial-XXXX 57600 --session <model>
+python3 scripts/serial_boot_capture.py /dev/cu.usbserial-XXXX 57600 --session <model>
 
 # Configure device via serial (change IP, SSH key, auth)
-python3 scripts/serial-configure.py /dev/cu.usbserial-XXXX 57600 --set-ip 192.168.5.1
+python3 scripts/serial_configure.py /dev/cu.usbserial-XXXX 57600 --set-ip 192.168.5.1
 
 # Backup partitions via serial (when SSH unavailable)
-python3 scripts/serial-backup.py /dev/cu.usbserial-XXXX 57600 --partition Factory
+python3 scripts/serial_backup.py /dev/cu.usbserial-XXXX 57600 --partition Factory
 
 # Transfer firmware over serial (no network needed, ~22 min for 7.3MB)
-python3 scripts/serial-flash.py /dev/cu.usbserial-XXXX 57600 --base64 firmware.bin --verify --sysupgrade
+python3 scripts/serial_flash.py /dev/cu.usbserial-XXXX 57600 --base64 firmware.bin --verify --sysupgrade
 ```
 
 **Serial is the MOST RELIABLE recovery method.** Try it FIRST, not last. See `docs/process.md` section 12 (Recovery Decision Tree) for guidance.
@@ -399,7 +399,7 @@ Preview operator profile from `config.toml` without changing a router:
 ```bash
 python3 scripts/conwrt.py profile plan --model-id dlink-covr-x1860-a1
 python3 scripts/conwrt.py configure --dry-run --ip 192.168.1.1
-python3 scripts/firmware-manager.py request --profile dlink_covr-x1860-a1 --dry-run
+python3 scripts/firmware_manager.py request --profile dlink_covr-x1860-a1 --dry-run
 ```
 
 Use cases and packages are defined once in `scripts/use_cases/` and applied via both ASU builds and post-install SSH.
@@ -486,7 +486,7 @@ first-separator-only swap never matched multi-hyphen ids — fixed Rust-side.)
 
 ### Fingerprint a connected router
 
-**Default for OpenWrt targets** (the Python `router-fingerprint.py` is
+**Default for OpenWrt targets** (the Python `router_fingerprint.py` is
 deprecated for this flow — parity-matrix §2):
 
 ```bash
@@ -500,13 +500,13 @@ Python script:
 
 ```bash
 # Auto-detect router at default gateway
-python3 scripts/router-fingerprint.py
+python3 scripts/router_fingerprint.py
 
 # Target a specific IP
-python3 scripts/router-fingerprint.py --ip 192.168.1.1
+python3 scripts/router_fingerprint.py --ip 192.168.1.1
 
 # Save to file
-python3 scripts/router-fingerprint.py --ip 192.168.1.1 --output fingerprint.json
+python3 scripts/router_fingerprint.py --ip 192.168.1.1 --output fingerprint.json
 ```
 
 ## Key CLI Options (conwrt.py flash)
@@ -558,7 +558,7 @@ The password is also only ever set on THE unit (AGENTS.md: verify the specimen).
 
 The `fleet_identity` preset derives every unit's root password and management key from one fleet salt (its `salt` parameter) and the unit's MAC. Its script carries that salt, so an image requested with the preset enabled used to send it — inside the ASU `defaults` — to whatever `CONWRT_ASU_BASE` names, the public instance by default, and to store it in clear in the cached build's `build.metadata.json`. MACs are public, so one leak of that salt yields every unit's credentials.
 
-An image request that would put fleet-wide secret material into the `defaults` is now **refused before the ASU is contacted** — by `conwrt flash --request-image`, `conwrt asu-preview` and `firmware-manager.py request` alike, dry runs included — unless the image builder is one you declared your own. The refusal names the steps and the ways out:
+An image request that would put fleet-wide secret material into the `defaults` is now **refused before the ASU is contacted** — by `conwrt flash --request-image`, `conwrt asu-preview` and `firmware_manager.py request` alike, dry runs included — unless the image builder is one you declared your own. The refusal names the steps and the ways out:
 
 - **Your own ASU.** Point `CONWRT_ASU_BASE` at it (the existing override) and list its exact origin — scheme, host, port — in `CONWRT_SELF_HOSTED_ASU` (several: comma-separated). The public instances (`sysupgrade.openwrt.org`, `asu.openwrt.org`) are never self-hosted, listed or not.
 - **Deliver the secret at adoption.** Leave the preset out of the image (not in `[use_cases].enabled` when the image is requested) and apply it to the unit afterwards: `conwrt configure` sends the script over SSH to that one unit.
@@ -570,7 +570,7 @@ What a dry run does and does not send, precisely: it submits no build request, a
 
 The Rust `conwrt image --defaults <file>` asks a builder too, and applies the same gate: a defaults script conwrt rendered with the preset says so in its first line, `# conwrt-fleet-secret: yes`, and that file — or any file carrying a v1 fleet derivation line — is refused for a builder whose exact origin is not in `CONWRT_SELF_HOSTED_ASU`: exit 1, nothing sent, or sent with a warning under the same override. The gate refuses what it can name: a salt written in neither of those two forms is not recognised, and such a file is sent. Its cache holds the digest only. On both sides the host of `CONWRT_ASU_BASE` and of a listed origin has to be plain ASCII as a socket dials it — letters, digits, dots, underscores, hyphens (an internationalised name in punycode), or an IPv6 literal in brackets. A look-alike of a public instance (a soft hyphen, an ideographic dot, a percent-encoded dot) is never an origin, listed or not.
 
-A cache entry written before 2026-12-26 still holds the whole script in clear (`images/<profile>/<cache key>/build.metadata.json`). The Python `show`, `find`, `list` and the flash say so whenever they meet one, and `python3 scripts/firmware-manager.py scrub` lists them; `scrub --apply` replaces each script with its digest — nothing else in the entry is touched, nothing is sent anywhere; a symbolic link is followed to the file it leads to, a file with several names is scrubbed under every name, and one entry that cannot be scrubbed does not stop the rest. The Rust `conwrt cache list` reads such an entry without a word — it digests the script as it reads and never prints it — and `scrub` is Python-only, over the same `images/` tree. **A fleet salt that was ever requested from a public image builder — before the gate, or under the override — or that sits in an old cache entry, or is baked into any image, must be treated as exposed: rotate it.** Put a new `salt` in `config.toml` and apply the preset to every unit again (`conwrt configure`, or a new image): each unit's password and management key derive from the salt, so a unit keeps the old credentials until it is reconfigured.
+A cache entry written before 2026-12-26 still holds the whole script in clear (`images/<profile>/<cache key>/build.metadata.json`). The Python `show`, `find`, `list` and the flash say so whenever they meet one, and `python3 scripts/firmware_manager.py scrub` lists them; `scrub --apply` replaces each script with its digest — nothing else in the entry is touched, nothing is sent anywhere; a symbolic link is followed to the file it leads to, a file with several names is scrubbed under every name, and one entry that cannot be scrubbed does not stop the rest. The Rust `conwrt cache list` reads such an entry without a word — it digests the script as it reads and never prints it — and `scrub` is Python-only, over the same `images/` tree. **A fleet salt that was ever requested from a public image builder — before the gate, or under the override — or that sits in an old cache entry, or is baked into any image, must be treated as exposed: rotate it.** Put a new `salt` in `config.toml` and apply the preset to every unit again (`conwrt configure`, or a new image): each unit's password and management key derive from the salt, so a unit keeps the old credentials until it is reconfigured.
 
 This closes the door to the builder only. An image built with the preset still carries the salt inside, on every unit it is flashed to — the v1 derivation computes the password on the device.
 
@@ -883,10 +883,10 @@ wg_interface = "wg0"
 
 #### Manual post-flash setup
 
-`wg-setup.py` can apply WireGuard config post-flash from pre-generated server peer configs, without going through the full conwrt flash flow:
+`wg_setup.py` can apply WireGuard config post-flash from pre-generated server peer configs, without going through the full conwrt flash flow:
 
 ```bash
-python3 scripts/wg-setup.py --peer 3 --server my-vpn-host
+python3 scripts/wg_setup.py --peer 3 --server my-vpn-host
 ```
 
 ### NordVPN (vpn-nordvpn)
@@ -1125,10 +1125,10 @@ disown %1
 | sysupgrade | Supported | SSH/SCP via Dropbear, works with any sysupgrade-capable model |
 | recovery-http | Tested | Tested x1860 to x1860, polling-only mode |
 | dlink-hnap | ❌ upload OK, flash fails | HNAP auth + upload works, but GetFirmwareValidation rejects OpenWrt images — no successful flash ever recorded |
-| tftp | Untested | Uses bundled `scripts/tftp-server.py` (no dnsmasq dependency) |
+| tftp | Untested | Uses bundled `scripts/tftp_server.py` (no dnsmasq dependency) |
 | extreme-rdwr-tftp | Untested | SSH to stock → rdwr_boot_cfg writes U-Boot vars → TFTP boot initramfs → backup → sysupgrade |
 | zycast (multicast) | Untested | Pure Python fallback when C binary unavailable (OpenWrt/MIPS) |
-| serial | Tested (base64) | `scripts/serial-flash.py` + serial console |
+| serial | Tested (base64) | `scripts/serial_flash.py` + serial console |
 
 ### Monitoring Modes
 

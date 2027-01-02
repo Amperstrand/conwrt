@@ -68,7 +68,7 @@ sequences the engine can gate.
 Before connecting to the device, verify the serial adapter is healthy:
 
 ```bash
-python3 scripts/serial-console.py --diagnose
+python3 scripts/serial_console.py --diagnose
 ```
 
 This checks:
@@ -85,7 +85,7 @@ This checks:
 Verify the adapter can send AND receive by bridging TX→RX with a jumper wire:
 
 ```bash
-python3 scripts/serial-console.py /dev/cu.usbserial-XXXX --loopback
+python3 scripts/serial_console.py /dev/cu.usbserial-XXXX --loopback
 ```
 
 **If loopback fails**: The adapter itself may be faulty. Try a different adapter.
@@ -108,7 +108,7 @@ Never assume baud rate. Check these sources in order:
 
 3. **Auto-detect** (if baud rate unknown):
    ```bash
-   python3 scripts/serial-console.py /dev/cu.usbserial-XXXX --auto-baud
+   python3 scripts/serial_console.py /dev/cu.usbserial-XXXX --auto-baud
    ```
 
 ### Step 4: Capture Boot Sequence
@@ -120,7 +120,7 @@ during the first ~10 seconds after power-on.
 
 1. Start serial monitor BEFORE power-on:
    ```bash
-   python3 scripts/serial-console.py /dev/cu.usbserial-XXXX --baud <rate> --monitor --session <model>-boot
+   python3 scripts/serial_console.py /dev/cu.usbserial-XXXX --baud <rate> --monitor --session <model>-boot
    ```
 
 2. Power cycle the device (disconnect and reconnect power)
@@ -139,7 +139,7 @@ If the device is already running and not producing serial output:
 **Method C — Auto-baud capture (if baud unknown):**
 
 ```bash
-python3 scripts/serial-console.py /dev/cu.usbserial-XXXX --auto-baud
+python3 scripts/serial_console.py /dev/cu.usbserial-XXXX --auto-baud
 ```
 This sweeps common baud rates and picks the one with the most valid data.
 

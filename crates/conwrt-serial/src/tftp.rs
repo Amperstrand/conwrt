@@ -403,9 +403,10 @@ pub fn serve_until(bind: SocketAddr, root: &Path, stop: &dyn Fn() -> bool) -> Ve
     errors
 }
 
-/// Public re-export for sibling modules (watch uses it for host-side
-/// pre-gates; the implementation stays private-tested below).
-pub fn sha256_hex_pub(data: &[u8]) -> String {
+/// Lowercase hex SHA-256 of `data` — the one digest helper the crate's
+/// sibling modules share (watch's host-side pre-gates and its TFTP gate
+/// both call it). The implementation is [`crate::flash::image_sha256`].
+pub fn sha256_hex(data: &[u8]) -> String {
     crate::flash::image_sha256(data)
 }
 

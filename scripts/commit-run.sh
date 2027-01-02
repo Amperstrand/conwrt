@@ -52,9 +52,9 @@ fi
 
 # ── Step 5: Safety — verify raw/ is gitignored ─────────────────────────────
 
-git -C "$CONWRTER_ROOT" check-ignore -q "${RUN_DIR}/raw" 2>/dev/null || true
+git -C "$CONWRT_ROOT" check-ignore -q "${RUN_DIR}/raw" 2>/dev/null || true
 
-if git -C "$CONWRTER_ROOT" status --porcelain "${RUN_DIR}" | grep -q "/raw/"; then
+if git -C "$CONWRT_ROOT" status --porcelain "${RUN_DIR}" | grep -q "/raw/"; then
   conwrt::die "ABORT: raw/ artifacts are not gitignored — refusing to commit"
 fi
 
@@ -119,11 +119,11 @@ if [[ ${#_add_paths[@]} -eq 0 ]]; then
   exit 0
 fi
 
-git -C "$CONWRTER_ROOT" add -- "${_add_paths[@]}"
+git -C "$CONWRT_ROOT" add -- "${_add_paths[@]}"
 
 # ── Step 8: Check if anything staged ────────────────────────────────────────
 
-if git -C "$CONWRTER_ROOT" diff --cached --quiet; then
+if git -C "$CONWRT_ROOT" diff --cached --quiet; then
   conwrt::log "info" "Nothing to commit — already up to date"
   exit 0
 fi
@@ -142,7 +142,7 @@ fi
 
 # ── Step 10: Commit ─────────────────────────────────────────────────────────
 
-git -C "$CONWRTER_ROOT" commit -m "$COMMIT_MSG"
+git -C "$CONWRT_ROOT" commit -m "$COMMIT_MSG"
 
 # ── Step 11: Log success ────────────────────────────────────────────────────
 

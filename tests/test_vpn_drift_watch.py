@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-vdw = importlib.import_module("vpn-drift-watch")
+vdw = importlib.import_module("vpn_drift_watch")
 escalates = vdw.escalates
 provider_lines = vdw.provider_lines
 
@@ -87,7 +87,7 @@ class TestScanFailureSemantics:
     def test_scan_failure_returns_scan_failed_exit(self, monkeypatch, capsys):
         import urllib.error
 
-        monkeypatch.setattr(sys, "argv", ["vpn-drift-watch.py", "--skip-tests"])
+        monkeypatch.setattr(sys, "argv", ["vpn_drift_watch.py", "--skip-tests"])
 
         def boom(_since):
             raise urllib.error.URLError("transient DNS failure")
@@ -100,7 +100,7 @@ class TestScanFailureSemantics:
         assert "RESULT: OK" not in out
 
     def test_successful_scan_empty_window_still_ok(self, monkeypatch, capsys):
-        monkeypatch.setattr(sys, "argv", ["vpn-drift-watch.py", "--skip-tests"])
+        monkeypatch.setattr(sys, "argv", ["vpn_drift_watch.py", "--skip-tests"])
         monkeypatch.setattr(vdw, "fetch_gluetun_releases", lambda _since: [])
         rc = vdw.main()
         out = capsys.readouterr().out
@@ -111,7 +111,7 @@ class TestScanFailureSemantics:
     def test_scan_failure_dominates_live_failure(self, monkeypatch, capsys):
         import urllib.error
 
-        monkeypatch.setattr(sys, "argv", ["vpn-drift-watch.py"])
+        monkeypatch.setattr(sys, "argv", ["vpn_drift_watch.py"])
         monkeypatch.setattr(vdw, "run_live_tests", lambda: 1)
 
         def boom(_since):

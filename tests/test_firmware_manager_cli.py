@@ -15,7 +15,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-fm = importlib.import_module("firmware-manager")
+fm = importlib.import_module("firmware_manager")
 
 
 @pytest.fixture()
@@ -101,7 +101,7 @@ class TestMain:
             called[cmd] = a
             return 0
 
-        monkeypatch.setattr("sys.argv", ["firmware-manager.py", *argv])
+        monkeypatch.setattr("sys.argv", ["firmware_manager.py", *argv])
         monkeypatch.setattr(fm, cmd, fake_cmd)
         monkeypatch.setattr(fm, "_ensure_gitignore", lambda: None)  # never touch the real gitignore
         assert fm.main() == 0
@@ -117,21 +117,21 @@ class TestMain:
 
         monkeypatch.setattr(fm, "cmd_scrub", fake_scrub)
         monkeypatch.setattr(fm, "_ensure_gitignore", lambda: None)
-        monkeypatch.setattr("sys.argv", ["firmware-manager.py", "scrub"])
+        monkeypatch.setattr("sys.argv", ["firmware_manager.py", "scrub"])
         assert fm.main() == 0
         assert seen == {"apply": False, "profile": None}
-        monkeypatch.setattr("sys.argv", ["firmware-manager.py", "scrub", "--apply", "--profile", "p"])
+        monkeypatch.setattr("sys.argv", ["firmware_manager.py", "scrub", "--apply", "--profile", "p"])
         assert fm.main() == 0
         assert seen == {"apply": True, "profile": "p"}
 
     def test_unknown_command_exits_via_argparse(self, monkeypatch):
-        monkeypatch.setattr("sys.argv", ["firmware-manager.py", "bogus"])
+        monkeypatch.setattr("sys.argv", ["firmware_manager.py", "bogus"])
         monkeypatch.setattr(fm, "_ensure_gitignore", lambda: None)
         with pytest.raises(SystemExit):
             fm.main()
 
     def test_no_args_prints_help_and_returns_one(self, monkeypatch, capsys):
-        monkeypatch.setattr("sys.argv", ["firmware-manager.py"])
+        monkeypatch.setattr("sys.argv", ["firmware_manager.py"])
         monkeypatch.setattr(fm, "_ensure_gitignore", lambda: None)
         assert fm.main() == 1
         assert "subcommands" in capsys.readouterr().err

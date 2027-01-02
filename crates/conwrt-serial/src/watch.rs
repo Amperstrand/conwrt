@@ -545,7 +545,7 @@ impl Recipe {
                             // read error must REFUSE, not skip (round-3)
                             match std::fs::read(file) {
                                 Ok(bytes) => {
-                                    let got = sha256_hex_for_gate(&bytes);
+                                    let got = crate::tftp::sha256_hex(&bytes);
                                     if !got.eq_ignore_ascii_case(sha256) {
                                         errs.push(format!(
                                             "stream_chunks {file}: host sha mismatch ({got} != {sha256})"
@@ -1192,7 +1192,7 @@ fn run_actions(s: &mut Supervisor, actions: &[Action]) -> Result<(), String> {
                     let e = crate::tftp::serve_until(bind_addr, &dir, &|| {
                         stop_flag.load(std::sync::atomic::Ordering::Relaxed)
                     });
-                    *errs.lock().unwrap() = e;
+                    *errs.lock().unwrap_or_else(|e| e.into_inner()) = e;
                 });
                 // scoped: EVERY exit path (including `?` failures below)
                 // stops and joins the server thread
@@ -1220,8 +1220,9 @@ fn run_actions(s: &mut Supervisor, actions: &[Action]) -> Result<(), String> {
                 }
                 s.send_raw(format!("bootm {addr}\n").as_bytes());
                 s.read_secs(5.0);
-                if !errors.lock().unwrap().is_empty() {
-                    s.log(&format!("tftp server notes: {:?}", errors.lock().unwrap()));
+                if !errors.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                    let errors = errors.lock().unwrap_or_else(|e| e.into_inner());
+                    s.log(&format!("tftp server notes: {:?}", errors));
                 }
             }
             Action::ArmScript {
@@ -1279,7 +1280,7 @@ fn run_actions(s: &mut Supervisor, actions: &[Action]) -> Result<(), String> {
                 let data = std::fs::read(file)
                     .map_err(|e| format!("stream_chunks: cannot read {file}: {e}"))?;
                 let want = sha256.to_ascii_lowercase();
-                let got = crate::tftp::sha256_hex_pub(&data);
+                let got = crate::tftp::sha256_hex(&data);
                 if got != want {
                     return Err(format!("stream_chunks: host sha mismatch {got} != {want}"));
                 }
@@ -1434,7 +1435,7 @@ fn run_actions(s: &mut Supervisor, actions: &[Action]) -> Result<(), String> {
                     std::fs::read(file).map_err(|e| format!("stream: cannot read {file}: {e}"))?;
                 if !sha256.is_empty() {
                     let want = sha256.to_ascii_lowercase();
-                    let got = sha256_hex_for_gate(&data);
+                    let got = crate::tftp::sha256_hex(&data);
                     if got != want {
                         return Err(format!("stream: host-side sha mismatch: {got} != {want}"));
                     }
@@ -1503,12 +1504,6 @@ fn action_kind(a: &Action) -> &'static str {
         Action::ArmScript { .. } => "arm_script",
         Action::Stream { .. } => "stream",
     }
-}
-
-/// Public shim: the same SHA-256 used by gate checks, callable from
-/// sibling modules (tftp.rs re-exports it).
-pub fn sha256_hex_for_gate(data: &[u8]) -> String {
-    crate::flash::image_sha256(data)
 }
 
 /// Watch `port_spec` until `max_fires` successful recipe runs (or the
@@ -2416,15 +2411,15 @@ root@OpenWrt:~# \r\n";
     #[test]
     fn sha256_known_vectors() {
         assert_eq!(
-            sha256_hex_for_gate(b""),
+            crate::tftp::sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(
-            sha256_hex_for_gate(b"abc"),
+            crate::tftp::sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(
-            sha256_hex_for_gate(b"The quick brown fox jumps over the lazy dog"),
+            crate::tftp::sha256_hex(b"The quick brown fox jumps over the lazy dog"),
             "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
         );
     }

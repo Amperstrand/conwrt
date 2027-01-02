@@ -14,10 +14,12 @@ Access: via SSH tunnel through the bench switch (default) or --tunnel-host.
 Password from data/lab-secrets.yaml key gs108t_web (default "password").
 """
 from __future__ import annotations
-import argparse, os, re, subprocess, sys, time
+import argparse, logging, os, re, subprocess, sys, time
 from pathlib import Path
 
 import yaml
+
+log = logging.getLogger(__name__)
 
 REPO = Path(__file__).resolve().parent.parent
 BASE_LOCAL = 8095  # local tunnel port
@@ -35,8 +37,8 @@ def load_cfg():
         try:
             scfg = yaml.safe_load(secrets.read_text()) or {}
             pw = scfg.get("gs108t_web", pw)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("lab-secrets.yaml not usable (%s); keeping the default web password", exc)
     return cfg, dev, pw
 
 
@@ -119,7 +121,7 @@ def main():
 
     with_browser(run)
     print("\nNOTE: apply mode is the next increment — after 'inspect' reveals the form "
-          "shape, the selectors get baked in here (same pattern as configure-stock-switch.py).")
+          "shape, the selectors get baked in here (same pattern as configure_stock_switch.py).")
 
 
 if __name__ == "__main__":

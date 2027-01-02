@@ -1,6 +1,6 @@
 # conwrt
 
-> Safety-first OpenWrt router flashing and device discovery tooling. conwrt flashes firmware onto real hardware with hardware validation, AI-assisted discovery for new devices, and automated flashing for known ones. 21 devices supported across 7 vendors.
+> Safety-first OpenWrt router flashing and device discovery tooling. conwrt flashes firmware onto real hardware with hardware validation, AI-assisted discovery for new devices, and automated flashing for known ones. 29 devices supported across 11 vendors.
 
 conwrt is a Python 3.10+ framework with a 2-stage workflow:
 
@@ -15,7 +15,7 @@ The project lives at `https://github.com/Amperstrand/conwrt`. The device support
 
 - [Getting Started Guide](https://amperstrand.github.io/conwrt/getting-started.html): Step-by-step install through first flash (HTML, interactive)
 - [README](https://raw.githubusercontent.com/Amperstrand/conwrt/master/README.md): Full project documentation — CLI options, use cases, flash methods, WiFi config, WireGuard, router-to-router flashing
-- [Device Support Matrix](https://amperstrand.github.io/conwrt/): Live auto-generated table of all 21 supported devices with flash method status
+- [Device Support Matrix](https://amperstrand.github.io/conwrt/): Live auto-generated table of all 29 supported devices with flash method status
 - [Deployment Wizard](https://amperstrand.github.io/conwrt/wizard.html): Interactive tool — pick your router, pick a feature, get the exact shell script
 
 ## Safety Rules (READ FIRST)
@@ -25,13 +25,13 @@ The project lives at `https://github.com/Amperstrand/conwrt`. The device support
 ## CLI Reference
 
 - [conwrt.py](https://raw.githubusercontent.com/Amperstrand/conwrt/master/scripts/conwrt.py): Main CLI dispatcher. Subcommands: flash, list, list-use-cases, cache, configure, profile, probe, fingerprint, auto, reset, backup, flow. Run `python3 scripts/conwrt.py --help` for full options.
-- [router-fingerprint.py](https://raw.githubusercontent.com/Amperstrand/conwrt/master/scripts/router-fingerprint.py): SSH-based device fingerprinting. Connects to a router, collects board info, MAC, kernel, packages.
-- [router-probe.py](https://raw.githubusercontent.com/Amperstrand/conwrt/master/scripts/router-probe.py): Device boot state detection (off/uboot/openwrt) via ARP, HTTP, SSH, ICMP probing.
-- [firmware-manager.py](https://raw.githubusercontent.com/Amperstrand/conwrt/master/scripts/firmware-manager.py): ASU firmware build/download/cache management. Request custom images with baked-in SSH keys, passwords, use cases.
+- [router_fingerprint.py](https://raw.githubusercontent.com/Amperstrand/conwrt/master/scripts/router_fingerprint.py): SSH-based device fingerprinting. Connects to a router, collects board info, MAC, kernel, packages.
+- [router_probe.py](https://raw.githubusercontent.com/Amperstrand/conwrt/master/scripts/router_probe.py): Device boot state detection (off/uboot/openwrt) via ARP, HTTP, SSH, ICMP probing.
+- [firmware_manager.py](https://raw.githubusercontent.com/Amperstrand/conwrt/master/scripts/firmware_manager.py): ASU firmware build/download/cache management. Request custom images with baked-in SSH keys, passwords, use cases.
 
 ## Configuration
 
-- [config.example.toml](https://raw.githubusercontent.com/Amperstrand/conwrt/master/config.example.toml): Annotated config template. Covers SSH keys, passwords, ASU settings, network (LAN IP, WAN SSH, WiFi STA/AP), and all 21 use case presets with their parameters.
+- [config.example.toml](https://raw.githubusercontent.com/Amperstrand/conwrt/master/config.example.toml): Annotated config template. Covers SSH keys, passwords, ASU settings, network (LAN IP, WAN SSH, WiFi STA/AP), and use case presets with their parameters.
 
 ## Internal Python API (for programmatic use)
 
@@ -42,7 +42,7 @@ The project lives at `https://github.com/Amperstrand/conwrt`. The device support
 
 ## Device Models
 
-- [models/ directory](https://github.com/Amperstrand/conwrt/tree/master/models): 21 device JSON files. Each contains vendor info, OpenWrt target/device/arch, hardware specs (SoC, flash, RAM, ports, WiFi), MAC OUI prefixes, flash method definitions, and boot milestone patterns.
+- [models/ directory](https://github.com/Amperstrand/conwrt/tree/master/models): 29 device JSON files. Each contains vendor info, OpenWrt target/device/arch, hardware specs (SoC, flash, RAM, ports, WiFi), MAC OUI prefixes, flash method definitions, and boot milestone patterns.
 - [Model schema](https://raw.githubusercontent.com/Amperstrand/conwrt/master/schemas/model.schema.json): JSON Schema for validating model definitions.
 
 ## Use Case Presets

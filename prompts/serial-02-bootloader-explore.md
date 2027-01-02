@@ -75,11 +75,11 @@ The interrupt key and window are identified in serial-01 findings. Common keys:
 | CFE (Broadcom) | Ctrl-C | 2-3 seconds |
 | RedBoot | Ctrl-C | 2-5 seconds |
 
-**Using serial-console.py command FIFO:**
+**Using serial_console.py command FIFO:**
 
 ```bash
 # Start monitor
-python3 scripts/serial-console.py /dev/cu.usbserial-XXXX --baud <rate> --monitor --session bootloader-explore &
+python3 scripts/serial_console.py /dev/cu.usbserial-XXXX --baud <rate> --monitor --session bootloader-explore &
 
 # Power cycle the device, then immediately send interrupt:
 printf 'ESCAPE' > /tmp/conwrt-serial-cmd

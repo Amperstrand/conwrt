@@ -31,7 +31,7 @@ firmware first (documented painful; see forum.openwrt.org/t/175362 posts by
   here is recovery material for the modem.
 - dload transport spec + client (`~/mf286d-re/dload_client.py`,
   EXP-015/017), bootloader blank-download flash path with fence
-  (`scripts/zte-blankdl-flashd.py`, EXP-018), resolve_uboot.
+  (`scripts/zte_blankdl_flashd.py`, EXP-018), resolve_uboot.
 - Factory-mode goform entry mechanics incl. AD hash recipe
   (recipes/zte/mf286d/notes.md) — the no-Windows door into the same
   environments the ZAS tool uses.

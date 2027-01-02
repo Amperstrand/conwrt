@@ -37,7 +37,7 @@ fi
 # Sanitize target IP to slug: 192.168.1.1 → 192-168-1-1
 slug="$(echo "$target_ip" | tr '.' '-')"
 run_id="$(conwrt::new_run_id "$slug")"
-run_dir="${CONWRTER_RUNS_DIR}/${run_id}"
+run_dir="${CONWRT_RUNS_DIR}/${run_id}"
 
 if [[ -d "$run_dir" ]]; then
   conwrt::die "Run directory already exists: ${run_dir}"
@@ -54,7 +54,7 @@ jq -n \
   --arg target_ip      "$target_ip" \
   --arg interface      "$iface" \
   --arg operator       "$operator" \
-  --arg conwrt_version "$CONWRTER_VERSION" \
+  --arg conwrt_version "$CONWRT_VERSION" \
   '{
     run_id:           $run_id,
     created_at:       $created_at,

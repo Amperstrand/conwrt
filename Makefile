@@ -413,11 +413,11 @@ nr7101-storage-report: ## NR7101: read the real flash/UBI budget from the node (
 
 nr7101-image-size-check: ## NR7101: gate image(s) on the UBI fit + overlay invariants
 	@test -n "$(IMAGE)" || { echo "Usage: make nr7101-image-size-check IMAGE=<path.bin>"; echo "Budget: make nr7101-image-size-check IMAGE="; exit 1; }
-	@python3 scripts/nr7101-image-size-check.py $(IMAGE)
+	@python3 scripts/nr7101_image_size_check.py $(IMAGE)
 ## Usage: make nr7101-image-size-check IMAGE=out/...squashfs-sysupgrade.bin
 
 nr7101-image-budget: ## NR7101: print the storage budget ceiling (no network)
-	@python3 scripts/nr7101-image-size-check.py --print-budget
+	@python3 scripts/nr7101_image_size_check.py --print-budget
 ## Usage: make nr7101-image-budget
 
 nr7101-image-tests: ## NR7101: the storage-gate test suite (hardware-free)

@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/common.sh
 source "${SCRIPT_DIR}/lib/common.sh"
 
-SCHEMA_DIR="${CONWRTER_ROOT}/schemas"
+SCHEMA_DIR="${CONWRT_ROOT}/schemas"
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
 

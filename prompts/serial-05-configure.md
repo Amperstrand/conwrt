@@ -69,7 +69,7 @@ sequences the engine can gate.
 After OpenWrt boots, the serial console may need activation:
 
 ```bash
-# Via serial-boot-capture.py command FIFO:
+# Via serial_boot_capture.py command FIFO:
 printf 'ENTER' > /tmp/conwrt-serial-cmd
 
 # Or via direct pyserial:
@@ -93,7 +93,7 @@ s.write(b'\r\n')
 ### Step 2: Identify Current State
 
 ```bash
-python3 scripts/serial-configure.py /dev/cu.usbserial-XXXX 57600 --show-firmware --show-config
+python3 scripts/serial_configure.py /dev/cu.usbserial-XXXX 57600 --show-firmware --show-config
 ```
 
 Or via direct commands:
@@ -110,7 +110,7 @@ ip addr show                  # Network interfaces
 When the device's default IP (192.168.1.1) conflicts with another router:
 
 ```bash
-python3 scripts/serial-configure.py /dev/cu.usbserial-XXXX 57600 --set-ip 192.168.5.1
+python3 scripts/serial_configure.py /dev/cu.usbserial-XXXX 57600 --set-ip 192.168.5.1
 ```
 
 Or via direct commands:
@@ -130,7 +130,7 @@ uci get network.lan.ipaddr    # Must return the new IP
 Install a public key for passwordless SSH access:
 
 ```bash
-python3 scripts/serial-configure.py /dev/cu.usbserial-XXXX 57600 --install-key ~/.ssh/id_ed25519.pub
+python3 scripts/serial_configure.py /dev/cu.usbserial-XXXX 57600 --install-key ~/.ssh/id_ed25519.pub
 ```
 
 Or via direct commands (be careful with long keys over serial):
@@ -148,12 +148,12 @@ a shorter method (e.g., download via wget after enabling network).
 
 For initial access (enable password auth temporarily):
 ```bash
-python3 scripts/serial-configure.py /dev/cu.usbserial-XXXX 57600 --enable-password
+python3 scripts/serial_configure.py /dev/cu.usbserial-XXXX 57600 --enable-password
 ```
 
 After SSH key is installed (disable password for security):
 ```bash
-python3 scripts/serial-configure.py /dev/cu.usbserial-XXXX 57600 --disable-password
+python3 scripts/serial_configure.py /dev/cu.usbserial-XXXX 57600 --disable-password
 ```
 
 ### Step 6: Verify and Record

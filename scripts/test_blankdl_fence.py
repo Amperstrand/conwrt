@@ -9,7 +9,7 @@ mid-transfer duplicate-ACK (forces the resend path).
 import hashlib, os, random, socket, struct, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FENCE = os.path.join(HERE, "zte-blankdl-flashd.py")
+FENCE = os.path.join(HERE, "zte_blankdl_flashd.py")
 
 def serve_and_fetch(image_bytes, port, dup_ack_at=None, blksize=1468, timeout=20):
     """Fetch the image as a TFTP client. dup_ack_at=N duplicates the ACK for

@@ -113,13 +113,13 @@ mod std_bridge {
         }
 
         fn register(&self, waker: &Waker) {
-            *self.0.lock().unwrap() = Some(waker.clone());
+            *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(waker.clone());
         }
 
         /// Wake the task registered by the last `Pending` poll (no-op if
         /// none). Idempotent and callable from any thread.
         pub fn wake(&self) {
-            if let Some(w) = self.0.lock().unwrap().as_ref() {
+            if let Some(w) = self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 w.wake_by_ref();
             }
         }
