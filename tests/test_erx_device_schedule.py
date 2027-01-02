@@ -9,8 +9,10 @@ MACs and names below are invented examples, never bench units.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -828,13 +830,161 @@ class TestPauseResume:
             sched.cmd_pause(args("pause", "--device", "kid-pc"), fake.rt, quiet)
         assert fake.reloads == 0
 
-    def test_pause_of_an_unknown_device_or_nothing_scheduled_fails_closed(self, fake):
-        with pytest.raises(sched.ScheduleError, match="nothing is scheduled"):
-            sched.cmd_pause(args("pause", "--device", "kid-pc"), fake.rt, quiet)
-        self.scheduled(fake)
-        with pytest.raises(sched.ScheduleError, match="no device 'teen-phone'"):
+    def test_pause_with_nothing_scheduled_holds_the_pause_and_nothing_else(self, fake, monkeypatch, tmp_path):
+        """No hours, no entry: `pause` makes one that carries the pause and no window."""
+        monkeypatch.setattr(sched, "utcnow", lambda: self.NOON)
+        fake.static = {"kid-pc": MAC}
+        seen = []
+        assert sched.cmd_pause(args("pause", "--device", "kid-pc"), fake.rt, seen.append, unit_dir=str(tmp_path)) == 0
+        text = on_disk(fake)
+        marked = sched.rule_lines(text)
+        assert marked == [
+            f'oifname "eth0" ether saddr {MAC} counter reject comment "!sched: kid-pc paused to-wan"',
+            f'iifname "eth0" ether daddr {MAC} counter drop comment "!sched: kid-pc paused from-wan"',
+        ]
+        assert not any("meta hour" in r for r in marked)  # no hours were asked for, so none were written
+        [entry] = sched.blocks_from_file(text)
+        assert entry.paused and entry.windows == () and entry.to_dict() == {"name": "kid-pc", "mac": MAC, "paused": True}
+        # An older copy of the tool reads `dev["start"]` and refuses the entry for lacking one — it changes
+        # nothing — instead of re-rendering the schedule its own way. That holds only while no window key is written.
+        assert "start" not in entry.to_dict() and "stop" not in entry.to_dict()
+        assert f"# kid-pc ({MAC}): paused by hand — no internet until `resume`; no schedule, so `resume` removes the entry" in text
+        assert fake.live == text and fake.reloads == 1 and not fake.flag
+        assert seen[0] == "kid-pc: PAUSED — no internet until `resume` (no schedule: `resume` removes the entry)"
+        assert not any("timer runs" in x for x in seen)  # an empty unit dir: no timer here to drift from
+
+    def test_pause_of_a_device_with_no_entry_is_added_beside_the_others(self, fake, monkeypatch, tmp_path):
+        monkeypatch.setattr(sched, "utcnow", lambda: self.NOON)
+        self.scheduled(fake)  # kid-pc on 21:00-00:00, not paused
+        fake.leases = {"teen-phone": MAC2}  # an active lease, no static one
+        assert sched.cmd_pause(args("pause", "--device", "teen-phone"), fake.rt, quiet, unit_dir=str(tmp_path)) == 0
+        by_name = {b.name: b for b in sched.blocks_from_file(on_disk(fake))}
+        assert by_name["kid-pc"].windows and not by_name["kid-pc"].paused  # untouched
+        assert by_name["teen-phone"].paused and by_name["teen-phone"].mac == MAC2 and by_name["teen-phone"].windows == ()
+        assert fake.reloads == 1
+
+    def test_pause_fails_closed_when_the_device_has_no_lease_and_no_mac_was_given(self, fake, monkeypatch):
+        monkeypatch.setattr(sched, "utcnow", lambda: self.NOON)
+        fake.static = {"kid-pc": MAC}
+        with pytest.raises(sched.ScheduleError, match="no MAC for 'teen-phone'.*use --mac"):
             sched.cmd_pause(args("pause", "--device", "teen-phone"), fake.rt, quiet)
+        assert fake.file is None and fake.reloads == 0  # nothing was scheduled, and nothing is now
+        fake.file = fake.live = include([block()])
+        with pytest.raises(sched.ScheduleError, match="no MAC for 'teen-phone'.*use --mac"):
+            sched.cmd_pause(args("pause", "--device", "teen-phone"), fake.rt, quiet)
+        with pytest.raises(sched.ScheduleError, match="name the device: --device NAME or --mac"):
+            sched.cmd_pause(args("pause"), fake.rt, quiet)
+        with pytest.raises(sched.ScheduleError, match="bad MAC 'zz'"):
+            sched.cmd_pause(args("pause", "--mac", "zz"), fake.rt, quiet)
+        with pytest.raises(sched.ScheduleError, match="cannot go in the schedule as it is"):
+            sched.cmd_pause(args("pause", "--device", "x" * 40), fake.rt, quiet)
         assert fake.reloads == 0
+
+    def test_resume_of_a_device_that_is_not_scheduled_fails_closed(self, fake):
+        with pytest.raises(sched.ScheduleError, match=r"no device 'kid-pc' in the schedule \(have: none\)"):
+            sched.cmd_resume(args("resume", "--device", "kid-pc"), fake.rt, quiet)
+        self.scheduled(fake)
+        with pytest.raises(sched.ScheduleError, match=r"no device 'teen-phone' in the schedule \(have: kid-pc\)"):
+            sched.cmd_resume(args("resume", "--device", "teen-phone"), fake.rt, quiet)
+        assert fake.reloads == 0
+
+    def test_a_device_can_be_named_by_its_mac(self, fake, monkeypatch, tmp_path):
+        monkeypatch.setattr(sched, "utcnow", lambda: self.NOON)
+        self.scheduled(fake)
+        spelled = MAC.upper().replace(":", "-")
+        assert sched.cmd_pause(args("pause", "--mac", spelled), fake.rt, quiet, unit_dir=str(tmp_path)) == 0  # any spelling, no name
+        assert sched.blocks_from_file(on_disk(fake))[0].paused
+        fake.static = {"teen-phone": MAC2}
+        assert sched.cmd_pause(args("pause", "--mac", MAC2), fake.rt, quiet, unit_dir=str(tmp_path)) == 0  # no entry, no --device: a name is made up
+        by_name = {b.name: b for b in sched.blocks_from_file(on_disk(fake))}
+        assert by_name["device-bb02"].paused and by_name["device-bb02"].mac == MAC2
+        assert sched.cmd_resume(args("resume", "--mac", MAC2), fake.rt, quiet, unit_dir=str(tmp_path)) == 0
+        assert [b.name for b in sched.blocks_from_file(on_disk(fake))] == ["kid-pc"]
+
+    def test_a_name_and_a_mac_that_are_two_devices_are_refused(self, fake):
+        fake.file = fake.live = include([block(), block("teen-phone", MAC2)])
+        with pytest.raises(sched.ScheduleError, match=f"{MAC2} is scheduled as 'teen-phone', not as 'kid-pc' — name one device"):
+            sched.cmd_pause(args("pause", "--device", "kid-pc", "--mac", MAC2), fake.rt, quiet)
+        assert fake.reloads == 0
+
+    def test_resume_of_a_pause_with_no_hours_removes_the_entry(self, fake, monkeypatch, tmp_path):
+        monkeypatch.setattr(sched, "utcnow", lambda: self.NOON)
+        fake.static = {"teen-phone": MAC2}
+        sched.cmd_pause(args("pause", "--device", "teen-phone"), fake.rt, quiet, unit_dir=str(tmp_path))
+        seen = []
+        assert sched.cmd_resume(args("resume", "--device", "teen-phone"), fake.rt, seen.append) == 0
+        assert "teen-phone: pause lifted — it has no schedule, so its entry is removed" in seen
+        assert not any("back on its schedule" in x for x in seen)
+        assert fake.file is None and fake.live is None and fake.reloads == 2  # the last device gone: the include goes with it
+        fake.file = fake.live = include([block()])
+        sched.cmd_pause(args("pause", "--device", "teen-phone"), fake.rt, quiet, unit_dir=str(tmp_path))
+        sched.cmd_resume(args("resume", "--device", "teen-phone"), fake.rt, quiet)
+        assert sched.rule_lines(on_disk(fake)) == sched.rule_lines(include([block()]))  # beside a scheduled device, only the pause goes
+
+    def test_set_gives_a_pause_with_no_hours_its_hours_and_keeps_the_pause(self, fake, monkeypatch, tmp_path):
+        monkeypatch.setattr(sched, "utcnow", lambda: self.NOON)
+        fake.static = {"kid-pc": MAC}
+        sched.cmd_pause(args("pause", "--device", "kid-pc"), fake.rt, quiet, unit_dir=str(tmp_path))
+        assert sched.cmd_set(args("set", "--device", "kid-pc", "--block", "22:00-23:30", "--days", "fri,sat"), fake.rt, quiet) == 0
+        [entry] = sched.blocks_from_file(on_disk(fake))
+        assert entry.paused and entry.to_dict() == {"name": "kid-pc", "mac": MAC, "start": "22:00", "stop": "23:30", "days": ["fri", "sat"], "paused": True}
+        assert "# kid-pc (02:00:00:aa:bb:01): no internet 22:00-23:30 Europe/Oslo, fri,sat" in on_disk(fake)
+        sched.cmd_clear(args("clear", "--device", "kid-pc"), fake.rt, quiet)
+        sched.cmd_pause(args("pause", "--device", "kid-pc"), fake.rt, quiet, unit_dir=str(tmp_path))
+        assert sched.cmd_set(args("set", "--device", "kid-pc"), fake.rt, quiet) == 0  # no window options: the default window
+        [entry] = sched.blocks_from_file(on_disk(fake))
+        assert entry.paused and entry.start == "21:00" and entry.stop == "00:00"
+
+    def test_an_entry_with_no_window_is_a_pause_and_nothing_else(self):
+        with pytest.raises(sched.ScheduleError, match="no window is a pause, and must be paused"):
+            sched.make_block("kid-pc", MAC, None, None, ())
+        with pytest.raises(sched.ScheduleError, match="no window, so no days either"):
+            sched.make_block("kid-pc", MAC, None, None, "mon-fri", paused=True)
+        with pytest.raises(sched.ScheduleError, match="further windows need a first one"):
+            sched.make_block("kid-pc", MAC, None, None, (), paused=True, more=(("22:00", "23:00", "all"),))
+        with pytest.raises(sched.ScheduleError, match="a bonus lifts a window"):
+            sched.make_block("kid-pc", MAC, None, None, (), paused=True, allow_until="2026-12-07T20:15:00+00:00")
+        with pytest.raises(sched.ScheduleError, match="both a start and a stop"):
+            sched.make_block("kid-pc", MAC, None, "00:00", ())
+        with pytest.raises(sched.ScheduleError, match="device entry lacks 'name'"):
+            sched.blocks_from_file(include([block()]).replace('"name":"kid-pc",', ""))
+        # What an older copy of the tool says of a pause-only entry: it reads `start` as required, refuses, and so
+        # changes nothing. That holds only while no window key is written for the entry.
+        pause_only = include([sched.make_block("kid-pc", MAC, None, None, (), paused=True)])
+        [entry] = json.loads(next(line for line in pause_only.splitlines() if line.startswith("# spec-v1: "))[len("# spec-v1: ") :])["devices"]
+        assert entry == {"name": "kid-pc", "mac": MAC, "paused": True}
+        with pytest.raises(KeyError):  # the older copy's `dev["start"]`
+            entry["start"]
+
+    def test_resume_says_whether_the_hours_block_the_device_now(self, fake, monkeypatch):
+        fake.file = fake.live = include([block(paused=True)])
+        seen = []
+        monkeypatch.setattr(sched, "utcnow", lambda: self.NOON)  # Monday noon Oslo: outside the window
+        assert sched.cmd_resume(args("resume", "--device", "kid-pc"), fake.rt, seen.append) == 0
+        assert seen[:2] == ["kid-pc: back on its schedule", "  allowed now"] and len(seen) == 3 and seen[2].startswith("applied: ")
+        fake.file = fake.live = include([block(paused=True)])
+        seen = []
+        monkeypatch.setattr(sched, "utcnow", lambda: WINTER)  # Monday 21:00 Oslo: the window has just opened
+        assert sched.cmd_resume(args("resume", "--device", "kid-pc"), fake.rt, seen.append) == 0
+        assert seen[:3] == [
+            "kid-pc: back on its schedule",
+            "  BLOCKED NOW by its window 21:00-00:00 until 00:00 Europe/Oslo",
+            "  to allow it until a time of day: `extend --device kid-pc --until HH:MM`",
+        ]
+
+    def test_blocked_until_names_the_window_that_holds_now_and_when_it_ends(self):
+        sundays = block(days=("mon", "fri"), stop="23:00")
+        [window] = sundays.windows
+        assert sched.blocked_until(sundays, TZ, WINTER) == (window, WINTER + timedelta(hours=2))  # Monday's window
+        assert sched.blocked_until(sundays, TZ, self.NOON) is None  # noon is nobody's window
+        sunday_evening = datetime(2026, 12, 6, 22, 30, tzinfo=UTC)  # Sunday 23:30 Oslo
+        assert sched.blocked_until(sundays, TZ, sunday_evening) is None  # Sunday starts no Monday window
+        overnight = block()
+        assert sched.blocked_until(overnight, TZ, sunday_evening) == (overnight.windows[0], datetime(2026, 12, 6, 23, 0, tzinfo=UTC))
+        two = block(stop="23:00", more=(("22:00", "23:30", "all"),))  # both hold at 22:30: the first to end is named
+        assert sched.blocked_until(two, TZ, WINTER + timedelta(hours=1, minutes=30)) == (two.windows[0], WINTER + timedelta(hours=2))
+        [pause_only] = sched.blocks_from_file(include([sched.make_block("kid-pc", MAC, None, None, (), paused=True)]))
+        assert sched.blocked_until(pause_only, TZ, WINTER) is None and sched.is_blocked(pause_only, TZ, WINTER)
 
     def test_pause_dry_run_writes_nothing(self, fake, monkeypatch):
         monkeypatch.setattr(sched, "utcnow", lambda: self.NOON)
@@ -880,7 +1030,9 @@ class TestExtend:
         assert in_[0].endswith('counter accept comment "!sched: kid-pc bonus from-wan"')
         assert 'meta hour "20:00:00"-"22:59:59"' in out_[1]  # the window rules stay, below the bonus
         assert fake.reloads == 1 and not fake.flag
-        assert any("bonus until 21:15 Europe/Oslo" in x for x in seen) and any("BLOCKED NOW (bonus until 21:15)" in x for x in seen)
+        assert any("bonus until 21:15 Europe/Oslo" in x for x in seen)
+        # inside its window, but the bonus's accept sits ahead of the drops: the device IS allowed until then
+        assert "  allowed now (bonus until 21:15), inside its window 21:00-00:00" in seen
 
     def test_the_bonus_end_is_written_in_router_clock_time(self, fake):
         self.scheduled(fake)
@@ -1117,6 +1269,169 @@ class TestStatusTimerCli:
     def test_install_timer_requires_root(self, tmp_path):
         with pytest.raises(sched.ScheduleError, match="needs root"):
             sched.install_timer(euid=1000, unit_dir=str(tmp_path))
+
+    def test_the_timer_unit_names_its_script_and_its_router(self, tmp_path):
+        units = tmp_path / "units"
+        assert sched.timer_script(str(units)) is None and sched.timer_router(str(units)) is None  # no unit: no timer
+        units.mkdir()
+        service, _ = sched.timer_units("/repo/scripts/erx_device_schedule.py", "/usr/bin/python3", "root@192.0.2.1")
+        (units / f"{sched.TIMER}.service").write_text(service)
+        assert sched.timer_script(str(units)) == "/repo/scripts/erx_device_schedule.py"
+        assert sched.timer_router(str(units)) == "root@192.0.2.1"
+        (units / f"{sched.TIMER}.service").write_text("[Service]\nExecStart=/usr/bin/python3 /elsewhere/erx_device_schedule.py sync\n")  # unquoted
+        assert sched.timer_script(str(units)) == "/elsewhere/erx_device_schedule.py" and sched.timer_router(str(units)) is None
+        (units / f"{sched.TIMER}.service").write_text("[Service]\nType=oneshot\n")
+        assert sched.timer_script(str(units)) is None  # a unit that runs nothing of ours names nothing
+
+    def test_status_names_a_timer_that_runs_another_copy_of_the_tool(self, fake, tmp_path):
+        fake.file = fake.live = include([block()])
+        units = tmp_path / "units"
+        units.mkdir()
+        (units / f"{sched.TIMER}.timer").write_text("[Timer]\n")
+        unit = units / f"{sched.TIMER}.service"
+        elsewhere = tmp_path / "elsewhere" / "erx_device_schedule.py"
+        unit.write_text(f'[Service]\nExecStart="/usr/bin/python3" "{elsewhere}" sync --router root@192.0.2.1\n')
+        note = f"  note: the daily timer runs {elsewhere}, not this copy of the tool — every night its `sync` renders the schedule its own way; if this copy is the newer one, `install` (as root) puts it there"
+
+        def notes() -> list[str]:
+            out: list[str] = []
+            assert sched.cmd_status(args("status"), fake.rt, log=out.append, unit_dir=str(units)) == 0
+            return [line for line in out if "note:" in line]
+
+        assert notes() == [note]  # the path the timer names is no file at all yet
+        elsewhere.parent.mkdir()
+        elsewhere.write_text("# an older copy\n")  # what is installed today: the same tool, an older text
+        assert notes() == [note]
+        elsewhere.write_bytes(Path(sched.__file__).read_bytes())  # the same bytes under another name: one tool, nothing to say
+        assert notes() == []
+        elsewhere.write_text(Path(sched.__file__).read_text() + "\n")  # one byte apart is two tools
+        assert notes() == [note]
+        (units / f"{sched.TIMER}.timer").unlink()
+        assert notes() == []  # no timer: nothing drifts
+
+    def test_a_pause_that_creates_an_entry_names_a_drifting_timer_once(self, fake, monkeypatch, tmp_path):
+        monkeypatch.setattr(sched, "utcnow", lambda: TestPauseResume.NOON)
+        units = tmp_path / "units"
+        units.mkdir()
+        (units / f"{sched.TIMER}.timer").write_text("[Timer]\n")
+        (units / f"{sched.TIMER}.service").write_text('[Service]\nExecStart="/usr/bin/python3" "/elsewhere/erx_device_schedule.py" sync\n')
+        fake.static = {"teen-phone": MAC2}
+        seen = []
+        assert sched.cmd_pause(args("pause", "--device", "teen-phone"), fake.rt, seen.append, unit_dir=str(units)) == 0
+        assert [line for line in seen if "note:" in line] == [
+            "  note: the daily timer runs /elsewhere/erx_device_schedule.py, not this copy of the tool — every night its `sync` renders the schedule its own way; if this copy is the newer one, `install` (as root) puts it there"
+        ]
+        seen = []
+        assert sched.cmd_pause(args("pause", "--device", "teen-phone"), fake.rt, seen.append, unit_dir=str(units)) == 0
+        assert seen == ["teen-phone is already paused: nothing to do"]  # an entry that exists is nothing the timer can undo
+
+    def test_install_puts_the_tool_the_launcher_and_the_config_in_place(self, tmp_path):
+        lib, bin_, conf, units = tmp_path / "lib", tmp_path / "bin", tmp_path / "default" / "erx-device-schedule", tmp_path / "units"
+        place = dict(lib_dir=str(lib), bin_dir=str(bin_), config=str(conf), unit_dir=str(units), euid=0)
+        environ: dict[str, str] = {}
+        notes = sched.install_tool(router="root@192.0.2.1", environ=environ, **place)
+        copy, launcher = lib / "erx_device_schedule.py", bin_ / "erx-device-schedule"
+        assert copy.read_bytes() == Path(sched.__file__).read_bytes() and copy.stat().st_mode & 0o777 == 0o755
+        assert launcher.read_text() == sched.launcher_text(copy, str(conf)) and launcher.stat().st_mode & 0o777 == 0o755
+        assert conf.read_text() == sched.config_text("root@192.0.2.1") and conf.stat().st_mode & 0o777 == 0o644
+        assert notes == [f"written {conf} (ERX_SSH=root@192.0.2.1, from --router)", f"written {copy}", f"written {launcher}"]
+        assert not list(tmp_path.rglob("*.new"))  # nothing left staged
+        # again, with nothing to say where the router is: the config written a moment ago is the answer
+        assert sched.install_tool(environ=environ, **place) == [f"unchanged {copy}", f"unchanged {launcher}"]
+        copy.write_text("# an older text\n")
+        assert sched.install_tool(environ=environ, **place) == [f"replaced {copy}", f"unchanged {launcher}"]
+        assert copy.read_bytes() == Path(sched.__file__).read_bytes()
+        assert conf.read_text() == sched.config_text("root@192.0.2.1")  # never rewritten
+
+    def test_install_takes_the_router_from_the_flag_the_environment_or_the_timer_in_that_order(self, tmp_path):
+        lib, bin_, conf, units = tmp_path / "lib", tmp_path / "bin", tmp_path / "conf", tmp_path / "units"
+        place = dict(lib_dir=str(lib), bin_dir=str(bin_), config=str(conf), unit_dir=str(units), euid=0)
+        with pytest.raises(sched.ScheduleError, match="no router address for .*: give --router"):
+            sched.install_tool(environ={}, **place)
+        assert not conf.exists() and not lib.exists()  # nothing half-installed
+        [note] = sched.install_tool(environ={"ERX_SSH": "root@192.0.2.2"}, **place)[:1]
+        assert conf.read_text() == sched.config_text("root@192.0.2.2") and note.endswith("(ERX_SSH=root@192.0.2.2, from $ERX_SSH)")
+        conf.unlink()
+        [note] = sched.install_tool(router="root@192.0.2.1", environ={"ERX_SSH": "root@192.0.2.2"}, **place)[:1]
+        assert conf.read_text() == sched.config_text("root@192.0.2.1") and note.endswith("from --router)")
+        conf.unlink()
+        units.mkdir()
+        service, _ = sched.timer_units("/elsewhere/erx_device_schedule.py", "/usr/bin/python3", "root@192.0.2.3")
+        (units / f"{sched.TIMER}.service").write_text(service)
+        (units / f"{sched.TIMER}.timer").write_text("[Timer]\n")
+        notes = sched.install_tool(environ={}, **place)
+        assert conf.read_text() == sched.config_text("root@192.0.2.3") and notes[0].endswith("from the daily timer)")
+        # the timer still runs another copy: said, with the way out — and that is the one thing left to do by hand
+        assert notes[-1] == f"the daily timer runs /elsewhere/erx_device_schedule.py, not the installed copy — `erx-device-schedule install-timer` points it at {lib / 'erx_device_schedule.py'}"
+        service, _ = sched.timer_units(str(lib / "erx_device_schedule.py"), "/usr/bin/python3", "root@192.0.2.3")
+        (units / f"{sched.TIMER}.service").write_text(service)
+        assert sched.install_tool(environ={}, **place) == [f"unchanged {lib / 'erx_device_schedule.py'}", f"unchanged {bin_ / 'erx-device-schedule'}"]
+
+    def test_install_never_rewrites_a_config_and_says_when_it_disagrees(self, tmp_path):
+        lib, bin_, conf = tmp_path / "lib", tmp_path / "bin", tmp_path / "conf"
+        place = dict(lib_dir=str(lib), bin_dir=str(bin_), config=str(conf), unit_dir=str(tmp_path / "units"), euid=0)
+        conf.write_text("# the operator's own file\nERX_SSH='root@192.0.2.9'\nERX_WAN=eth0\n")
+        before = conf.read_bytes()
+        notes = sched.install_tool(router="root@192.0.2.1", environ={}, **place)
+        assert conf.read_bytes() == before
+        assert notes == [
+            f"config {conf} keeps root@192.0.2.9; this run named root@192.0.2.1 — edit the file to change it",
+            f"written {lib / 'erx_device_schedule.py'}",
+            f"written {bin_ / 'erx-device-schedule'}",
+        ]
+        assert sched.install_tool(environ={"ERX_SSH": "root@192.0.2.9"}, **place) == [  # agreed with: not worth a line
+            f"unchanged {lib / 'erx_device_schedule.py'}",
+            f"unchanged {bin_ / 'erx-device-schedule'}",
+        ]
+        conf.write_text("# a file that names no router\n")
+        with pytest.raises(sched.ScheduleError, match="exists but sets no ERX_SSH"):
+            sched.install_tool(router="root@192.0.2.1", environ={}, **place)
+        assert conf.read_text() == "# a file that names no router\n"
+
+    def test_install_requires_root_and_a_well_formed_address(self, tmp_path):
+        place = dict(lib_dir=str(tmp_path / "lib"), bin_dir=str(tmp_path / "bin"), config=str(tmp_path / "conf"), unit_dir=str(tmp_path / "units"))
+        with pytest.raises(sched.ScheduleError, match="install needs root"):
+            sched.install_tool(euid=1000, **place)
+        assert not (tmp_path / "lib").exists() and not (tmp_path / "conf").exists()
+        with pytest.raises(sched.ScheduleError, match="bad router address"):
+            sched.install_tool(router="root@192.0.2.1; reboot", euid=0, **place)
+        assert not (tmp_path / "conf").exists()
+
+    def test_the_launcher_is_valid_shell_reads_the_config_and_runs_the_installed_copy(self, tmp_path):
+        lib, bin_, conf = tmp_path / "lib", tmp_path / "bin", tmp_path / "conf"
+        sched.install_tool(router="root@192.0.2.1", environ={}, lib_dir=str(lib), bin_dir=str(bin_), config=str(conf), unit_dir=str(tmp_path / "units"), euid=0)
+        launcher, copy = bin_ / "erx-device-schedule", lib / "erx_device_schedule.py"
+        assert subprocess.run(["sh", "-n", str(launcher)], capture_output=True, text=True).returncode == 0
+        copy.write_text("import os, sys\nprint(os.environ.get('ERX_SSH'), os.environ.get('ERX_WAN'), sys.argv[1:])\n")  # a stand-in that reports
+        env = {"PATH": f"{Path(sys.executable).parent}:{os.environ.get('PATH', '')}", "ERX_SSH": "root@192.0.2.7"}  # set in the shell: the config wins
+        ran = subprocess.run([str(launcher), "status", "--device", "kid-pc"], env=env, capture_output=True, text=True)
+        assert (ran.returncode, ran.stderr) == (0, "")
+        assert ran.stdout == "root@192.0.2.1 None ['status', '--device', 'kid-pc']\n"
+        conf.write_text("ERX_SSH=root@192.0.2.1\nERX_WAN=eth0\n")  # every variable the file sets is exported, not only ERX_SSH
+        ran = subprocess.run([str(launcher), "pause"], env=env, capture_output=True, text=True)
+        assert ran.stdout == "root@192.0.2.1 eth0 ['pause']\n"
+
+    def test_main_hands_install_to_install_tool_without_building_a_router(self, monkeypatch, capsys):
+        seen: dict = {}
+
+        def install_tool(**kw):
+            seen.update(kw)
+            return ["done line"]
+
+        def no_router(*_, **__):
+            pytest.fail("install works on this host: it must not build a router")
+
+        monkeypatch.setattr(sched, "install_tool", install_tool)
+        monkeypatch.setattr(sched, "Router", no_router)
+        assert sched.main(["install", "--router", "root@192.0.2.1"]) == 0
+        assert seen == {"router": "root@192.0.2.1"} and capsys.readouterr().out == "done line\n"
+
+        def refused(**_):
+            raise sched.ScheduleError("install needs root (writes under /usr/local/lib)")
+
+        monkeypatch.setattr(sched, "install_tool", refused)
+        assert sched.main(["install"]) == 1
+        assert capsys.readouterr().err.strip() == "FAIL: install needs root (writes under /usr/local/lib)"
 
     def test_main_fails_closed_when_the_router_cannot_be_reached(self, monkeypatch, capsys):
         unreachable = subprocess.CompletedProcess([], 255, "", "ssh: connect to host example.invalid port 22: No route to host")
@@ -1408,6 +1723,26 @@ class TestBridgeModes:
         with pytest.raises(sched.ScheduleError, match="bridge-mode schedule already exists.*clear --all --mode bridge"):
             sched.cmd_set(args("--wan", "eth0", "set", "--device", "x", "--mac", MAC2, "--mode", "router"), ap.rt, log=quiet)
         assert ap.file is None
+        with pytest.raises(sched.ScheduleError, match="bridge-mode schedule already exists.*clear --all --mode bridge"):
+            sched.cmd_pause(args("--wan", "eth0", "pause", "--device", "x", "--mac", MAC2, "--mode", "router"), ap.rt, log=quiet, unit_dir="/nonexistent")
+        assert ap.file is None and ap.bfile == bridge([block()])  # the pause it was not allowed to add was not added
+
+    def test_pause_of_a_device_with_no_entry_on_an_ap_writes_the_bridge_ruleset_and_the_boot_loader(self, ap, tmp_path):
+        ap.static = {"teen-phone": MAC2}
+        out = []
+        assert sched.cmd_pause(args("pause", "--device", "teen-phone"), ap.rt, log=out.append, unit_dir=str(tmp_path)) == 0
+        assert ap.bfile is not None and ap.blive == ap.bfile and ap.init and ap.file is None
+        assert sorted(sched.rule_lines(ap.bfile)) == sorted(
+            [
+                f'ether saddr {MAC2} counter drop comment "!sched: teen-phone paused to-any"',
+                f'ether daddr {MAC2} counter drop comment "!sched: teen-phone paused from-any"',
+            ]
+        )
+        assert out[0] == "teen-phone: PAUSED — no internet until `resume` (no schedule: `resume` removes the entry)"
+        assert "  note: bridge mode cuts the device off from the LAN too, not only from the internet" in out
+        assert not any("note: the daily timer" in line for line in out)  # an empty unit dir: no timer here to drift from
+        assert sched.cmd_resume(args("resume", "--device", "teen-phone"), ap.rt, log=quiet, unit_dir=str(tmp_path)) == 0
+        assert ap.bfile is None and ap.blive is None and not ap.init  # the last device gone: the table and its loader go
 
     def test_an_explicit_mode_works_on_one_of_two_schedules(self, fake):
         fake.file = fake.live = include([block()])

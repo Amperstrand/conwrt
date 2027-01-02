@@ -33,8 +33,25 @@ WHAT
       erx_device_schedule.py sync             # re-render after a DST change (daily timer)
       erx_device_schedule.py extend --device kid-pc --minutes 15   # bonus time: allowed until then, tonight only
       erx_device_schedule.py pause --device kid-pc                # no internet now, until `resume`
+      erx_device_schedule.py pause --device teen-phone           # no hours yet: paused until `resume`, then its entry goes
+      erx_device_schedule.py pause --mac <mac> --device games-console
+      erx_device_schedule.py resume --device kid-pc              # back on its hours — says whether they block it NOW
       erx_device_schedule.py clear --device kid-pc
       erx_device_schedule.py render --mac <mac> --block 21:00-00:00   # offline, no router
+
+ON THE MANAGING HOST
+    `install` (needs root) puts a copy of this file where the daily timer's unit
+    expects it (/usr/local/lib/erx-device-schedule/), a launcher
+    /usr/local/bin/erx-device-schedule that reads the router's address from
+    /etc/default/erx-device-schedule, and that config file itself (from --router,
+    else from the address the timer's unit already bakes in). After that there is
+    nothing to type but:
+
+      erx-device-schedule pause --device kid-pc
+
+    One copy per host matters: the copy behind the timer re-renders the schedule
+    every night, and an older one there refuses, or undoes, what a newer one
+    writes. `status` says when the two differ; `install` makes them one again.
 
 WHY NOT A LUCI TRAFFIC RULE WITH "TIME RESTRICTIONS"
     (this section also lives, expanded and user-facing, in
@@ -95,6 +112,8 @@ single DNS / DHCP / forwarding point)
 LIMITS
     - The hours are only as current as the last render. Without the timer they
       drift by one hour after the first DST change (`status` shows the date).
+    - A pause has no end of its own: it lasts until `resume`. `extend` gives a
+      scheduled device a bonus INSIDE a window; it refuses a paused one.
     - A device that changes its MAC (Windows "random hardware addresses", a
       spoofed NIC) is not matched. Nothing here stops a phone hotspot or a VPN.
     - Flow offloading (not enabled on the ERX) would let established flows skip
@@ -107,6 +126,7 @@ LIMITS
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import json
 from dataclasses import dataclass, replace
 import os
@@ -139,6 +159,13 @@ ACCEPT_CHAIN = "accept_to_wan"
 ACCEPT_RULE = "accept wan IPv4/IPv6 traffic"
 TIMER = "erx-device-schedule-sync"
 UNIT_DIR = "/etc/systemd/system"
+# `install` (below): where the daily timer's unit and the launcher expect this tool, on the managing host
+INSTALL_NAME = "erx_device_schedule.py"
+INSTALL_DIR = "/usr/local/lib/erx-device-schedule"
+BIN_DIR = "/usr/local/bin"
+LAUNCHER = "erx-device-schedule"  # the short command `install` puts on PATH
+CONFIG = "/etc/default/erx-device-schedule"  # its ERX_SSH=root@<address> (and ERX_WAN=ifname, where the WAN is not network.wan.device)
+NAME_RE = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}"  # what an entry may be called
 DEFAULT_BLOCK = "21:00-00:00"
 MAX_BONUS_MINUTES = 720  # "a few more minutes": beyond half a day is a schedule change, not a bonus
 MAX_CLOCK_SKEW = 120  # seconds the router's clock may differ from this host's for an absolute bonus time
@@ -277,8 +304,15 @@ def now_line(block: Block, tz_name: str, now: datetime) -> str:
     if block.paused:
         return "PAUSED: no internet until `resume`"
     bonus = bonus_until(block, now)
-    bonus_text = f" (bonus until {bonus.astimezone(load_zone(tz_name)).strftime('%H:%M')})" if bonus else ""
-    return ("BLOCKED NOW" if is_blocked(block, tz_name, now) else "allowed now") + bonus_text
+    zone = load_zone(tz_name)
+    bonus_text = f" (bonus until {bonus.astimezone(zone).strftime('%H:%M')})" if bonus else ""
+    hold = blocked_until(block, tz_name, now)
+    if not hold:
+        return "allowed now" + bonus_text
+    window, end = hold
+    if bonus:  # the bonus's accept sits ahead of the drops, so for as long as it runs the device IS allowed
+        return f"allowed now{bonus_text}, inside its window {window.start}-{window.stop}"
+    return f"BLOCKED NOW by its window {window.start}-{window.stop} until {end.astimezone(zone).strftime('%H:%M')} {tz_name}"
 
 
 def load_zone(name: str) -> ZoneInfo:
@@ -381,12 +415,18 @@ class Window:
 @dataclass(frozen=True)
 class Block:
     """One device and its windows. The first is `start`/`stop`/`days` (so an entry
-    with one window reads exactly as it always did); any others are in `more`."""
+    with one window reads exactly as it always did); any others are in `more`.
+
+    A device paused by hand before it ever had hours has no window at all: `start`
+    and `stop` are None and `paused` is set (`make_block` enforces both). `resume`
+    then takes the entry out of the schedule instead of putting the device on hours
+    nobody asked for.
+    """
 
     name: str
     mac: str
-    start: str
-    stop: str
+    start: str | None = None
+    stop: str | None = None
     days: tuple[str, ...] = ()  # () = every day
     paused: bool = False  # no internet now, whatever the clock says, until `resume`
     allow_until: str | None = None  # ISO instant (UTC) a bonus runs until: internet allowed even inside a window
@@ -394,20 +434,15 @@ class Block:
 
     @property
     def windows(self) -> tuple[Window, ...]:
+        if self.start is None or self.stop is None:
+            return ()
         return (Window(self.start, self.stop, self.days), *self.more)
 
-    @property
-    def start_min(self) -> int:
-        hour, _, minute = self.start.partition(":")
-        return int(hour) * 60 + int(minute)
-
-    @property
-    def stop_min(self) -> int:
-        hour, _, minute = self.stop.partition(":")
-        return int(hour) * 60 + int(minute)
-
     def to_dict(self) -> dict:
-        d = {"name": self.name, "mac": self.mac, "start": self.start, "stop": self.stop, "days": list(self.days)}
+        d: dict = {"name": self.name, "mac": self.mac}
+        if self.windows:  # a pause-only entry carries no start/stop/days at all
+            first = self.windows[0]
+            d.update(start=first.start, stop=first.stop, days=list(first.days))
         if self.paused:
             d["paused"] = True  # only when set: an ordinary entry reads exactly as it did before pauses existed
         if self.allow_until:
@@ -417,6 +452,8 @@ class Block:
         return d
 
     def describe(self, tz_name: str, what: str = "no internet") -> str:
+        if not self.windows:
+            return f"{self.name} ({self.mac}): paused by hand — {what} until `resume`; no schedule, so `resume` removes the entry"
         days = ",".join(self.days) if self.days else "every day"
         if self.more:
             return f"{self.name} ({self.mac}): {1 + len(self.more)} windows ({tz_name})"
@@ -426,15 +463,15 @@ class Block:
 def make_block(
     name: str,
     mac: str | None,
-    start: str,
-    stop: str,
+    start: str | None,
+    stop: str | None,
     days: str | tuple[str, ...],
     *,
     paused: bool = False,
     allow_until: str | None = None,
     more: tuple[tuple[str, str, str | tuple[str, ...]], ...] = (),
 ) -> Block:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", name):
+    if not re.fullmatch(NAME_RE, name):
         raise ScheduleError(f"bad device name {name!r} (letters, digits, _ . - only)")
     normalized = normalize_mac(mac or "")
     if not normalized:
@@ -442,6 +479,21 @@ def make_block(
     if allow_until:
         parse_instant(allow_until, f"{name}: allow_until")
     extra = tuple(make_window(start_, stop_, days_, f"{name}: window {i + 2}") for i, (start_, stop_, days_) in enumerate(more))
+    if start is None and stop is None:
+        # A pause with no hours behind it. Nothing to put the device back on, so `resume` removes the entry —
+        # and every copy of this tool older than pause-only entries refuses the entry for lacking a start,
+        # which changes nothing, rather than re-rendering the schedule its own way.
+        if not paused:
+            raise ScheduleError(f"{name}: an entry with no window is a pause, and must be paused")
+        if days:
+            raise ScheduleError(f"{name}: a pause-only entry has no window, so no days either")
+        if extra:
+            raise ScheduleError(f"{name}: further windows need a first one")
+        if allow_until:
+            raise ScheduleError(f"{name}: a bonus lifts a window, and a pause-only entry has none")
+        return Block(name=name, mac=normalized, start=None, stop=None, paused=True)
+    if start is None or stop is None:
+        raise ScheduleError(f"{name}: a window needs both a start and a stop")
     return Block(
         name=name,
         mac=normalized,
@@ -466,11 +518,11 @@ def _hm(dt: datetime) -> str:
     return dt.strftime("%H:%M:%S")
 
 
-def _window(block: Block, day0: date, zone: ZoneInfo) -> tuple[datetime, datetime]:
+def _window(window: Window, day0: date, zone: ZoneInfo) -> tuple[datetime, datetime]:
     """Absolute [start, end) of the window that BEGINS on the zone-local date day0."""
-    end_day = day0 + timedelta(days=1 if block.stop_min <= block.start_min else 0)
-    start = datetime.combine(day0, parse_hm(block.start, "start"), tzinfo=zone)
-    end = datetime.combine(end_day, parse_hm(block.stop, "stop"), tzinfo=zone)
+    end_day = day0 + timedelta(days=1 if window.stop_min <= window.start_min else 0)
+    start = datetime.combine(day0, parse_hm(window.start, "start"), tzinfo=zone)
+    end = datetime.combine(end_day, parse_hm(window.stop, "stop"), tzinfo=zone)
     return start, end
 
 
@@ -509,20 +561,33 @@ def describe_ranges(groups: dict[tuple[str, str], set[int]]) -> str:
     )
 
 
-def is_blocked(block: Block, tz_name: str, instant: datetime) -> bool:
-    """Is `instant` inside one of the block's windows (today's or yesterday's start)?"""
-    if block.paused:
-        return True
+def blocked_until(block: Block, tz_name: str, instant: datetime) -> tuple[Window, datetime] | None:
+    """The window that holds `instant` and when it ends, or None when no window does.
+
+    Like `is_blocked`, it looks at today's and yesterday's start of each window. A pause
+    is not a window: it has no end of its own, and `now_line` speaks for it.
+    """
     zone = load_zone(tz_name)
     today = instant.astimezone(zone).date()
+    holding: list[tuple[datetime, Window]] = []
     for window in block.windows:
         for day0 in (today, today - timedelta(days=1)):
             if window.days and WEEKDAYS[day0.weekday()] not in window.days:
                 continue
             start, end = _window(window, day0, zone)
             if start <= instant < end:
-                return True
-    return False
+                holding.append((end, window))
+    if not holding:
+        return None
+    end, window = min(holding, key=lambda pair: pair[0])
+    return window, end
+
+
+def is_blocked(block: Block, tz_name: str, instant: datetime) -> bool:
+    """Is `instant` inside one of the block's windows (today's or yesterday's start), or under a pause?"""
+    if block.paused:
+        return True
+    return blocked_until(block, tz_name, instant) is not None
 
 
 def render(
@@ -650,8 +715,8 @@ def blocks_from_file(text: str) -> list[Block]:
                 make_block(
                     dev["name"],
                     dev.get("mac"),
-                    dev["start"],
-                    dev["stop"],
+                    dev.get("start"),
+                    dev.get("stop"),
                     tuple(dev.get("days") or ()),
                     paused=dev.get("paused"),
                     allow_until=dev.get("allow_until"),
@@ -1173,7 +1238,7 @@ def _windows_from_args(args, old: Block | None) -> tuple[Window, ...]:
     days: list[str] = list(getattr(args, "days", None) or [])
     if not specs:
         first_days = days[0] if days else None
-        if old is None:
+        if old is None or not old.windows:  # not scheduled yet, or paused by hand with no hours: the default window
             start, stop = split_block(DEFAULT_BLOCK)
             return (make_window(start, stop, first_days or "all", "window 1"),)
         first = old.windows[0]
@@ -1185,6 +1250,17 @@ def _windows_from_args(args, old: Block | None) -> tuple[Window, ...]:
         start, stop = split_block(spec)
         out.append(make_window(start, stop, days[i] if i < len(days) else "all", f"window {i + 1}"))
     return tuple(out)
+
+
+def _device_mac(rt: Router, name: str, mac: str | None) -> str:
+    """The device's MAC: --mac, else its lease (the static dhcp.<name>, else an active one). Never this host's own."""
+    if mac is None:
+        mac = rt.mac_for(name)
+    if mac is None:
+        raise ScheduleError(f"no MAC for {name!r}: no static lease dhcp.{name} and no active lease — use --mac")
+    if mac in local_macs():
+        raise ScheduleError(f"{mac} belongs to the machine this tool runs on — refusing to cut its own uplink")
+    return mac
 
 
 def cmd_set(args, rt: Router, log=print) -> int:
@@ -1204,12 +1280,7 @@ def cmd_set(args, rt: Router, log=print) -> int:
     name = args.device or (f"device-{mac.replace(':', '')[-4:]}" if mac else "")
     if not name:
         raise ScheduleError("give --device NAME (a DHCP hostname) or --mac")
-    if mac is None:
-        mac = rt.mac_for(name)
-    if mac is None:
-        raise ScheduleError(f"no MAC for {name!r}: no static lease dhcp.{name} and no active lease — use --mac")
-    if mac in local_macs():
-        raise ScheduleError(f"{mac} belongs to the machine this tool runs on — refusing to cut its own uplink")
+    mac = _device_mac(rt, name, mac)
     old = next((b for b in existing if b.name == name or b.mac == mac), None)
     windows = _windows_from_args(args, old)
     # the pause and the bonus belong to the device, not to its hours: a new window does not lift them
@@ -1277,27 +1348,79 @@ def cmd_clear(args, rt: Router, log=print) -> int:
     return 0
 
 
+def _entry(blocks: list[Block], name: str | None, mac: str | None) -> Block | None:
+    """The entry a command means: the one listed under `name`, or the one that owns `mac`.
 
-def _set_paused(args, rt: Router, log, *, paused: bool) -> int:
-    mode, text, _ = _schedule(rt, _chosen(args.mode))
+    Both given and they are two different devices: refused, since either could be meant.
+    """
+    by_mac = next((b for b in blocks if mac and b.mac == mac), None)
+    by_name = next((b for b in blocks if name and b.name == name), None)
+    if by_mac is not None and by_name is not None and by_mac is not by_name:
+        raise ScheduleError(f"{mac} is scheduled as {by_mac.name!r}, not as {name!r} — name one device")
+    return by_name or by_mac
+
+
+def _new_pause(rt: Router, name: str | None, mac: str | None) -> Block:
+    """A device that has no entry, paused: its MAC from --mac, else from its lease."""
+    if not name and not mac:
+        raise ScheduleError("name the device: --device NAME or --mac AA:BB:CC:DD:EE:FF")
+    if name and not re.fullmatch(NAME_RE, name):
+        raise ScheduleError(f"{name!r} cannot go in the schedule as it is (letters, digits, _ . -, at most 32): pause it under a shorter --device NAME, with --mac")
+    mac = _device_mac(rt, name or "", mac)
+    return make_block(name or f"device-{mac.replace(':', '')[-4:]}", mac, None, None, (), paused=True)
+
+
+def _set_paused(args, rt: Router, log, *, paused: bool, unit_dir: str = UNIT_DIR) -> int:
+    mode, text, other = _schedule(rt, _chosen(args.mode))
+    if other is not None:
+        that = _other(mode)
+        raise ScheduleError(
+            f"a {that}-mode schedule already exists on this device, and one device keeps one mode: "
+            f"`clear --all --mode {that}` first, or drop --mode"
+        )
     if text is None:
-        raise ScheduleError("nothing is scheduled — `set --device NAME` first")
+        mode = _fresh_mode(rt, _chosen(args.mode))
     tz_name, wan = _context(rt, text, None, mode)
-    blocks = blocks_from_file(text)
-    hit = next((b for b in blocks if b.name == args.device), None)
+    blocks = blocks_from_file(text) if text is not None else []
+    mac = normalize_mac(args.mac) if args.mac else None
+    if args.mac and not mac:
+        raise ScheduleError(f"bad MAC {args.mac!r}")
+    hit = _entry(blocks, args.device, mac)
+    fresh = False
     if hit is None:
-        names = ", ".join(b.name for b in blocks) or "none"
-        raise ScheduleError(f"no device {args.device!r} in the schedule (have: {names})")
+        if not paused:
+            names = ", ".join(b.name for b in blocks) or "none"
+            raise ScheduleError(f"no device {args.device or mac!r} in the schedule (have: {names})")
+        hit, fresh = _new_pause(rt, args.device, mac), True
+        blocks = [*blocks, hit]
     if hit.mac in local_macs():
         raise ScheduleError(f"{hit.mac} belongs to the machine this tool runs on — refusing to cut its own uplink")
-    word = "pause" if paused else "resume"
-    if hit.paused == paused:
+    if not fresh and hit.paused == paused:
         log(f"{hit.name} is already {'paused' if paused else 'on its schedule'}: nothing to do")
         return 0
-    changed = [replace(b, paused=paused) if b is hit else b for b in blocks]
     now = utcnow()
+    if paused:
+        after = replace(hit, paused=True)
+        changed = [replace(b, paused=True) if b is hit else b for b in blocks]
+        log(f"{hit.name}: PAUSED — no internet until `resume`" + (" (no schedule: `resume` removes the entry)" if not hit.windows else ""))
+    elif hit.windows:
+        after = replace(hit, paused=False)
+        changed = [replace(b, paused=False) if b is hit else b for b in blocks]
+        log(f"{hit.name}: back on its schedule")
+        log(f"  {now_line(after, tz_name, now)}")
+        if bonus_until(after, now) is None and blocked_until(after, tz_name, now):
+            # resumed into a window with no bonus running: the hours say no internet now, and a bonus is the way out
+            log(f"  to allow it until a time of day: `extend --device {after.name} --until HH:MM`")
+    else:
+        changed = [b for b in blocks if b is not hit]  # a pause with no hours behind it: lifted means gone
+        log(f"{hit.name}: pause lifted — it has no schedule, so its entry is removed")
+    if mode == "bridge":
+        log("  note: bridge mode cuts the device off from the LAN too, not only from the internet")
+    if fresh:
+        drift = timer_drift(unit_dir)
+        if drift:
+            log(f"  note: {drift}")
     new = render(changed, tz_name=tz_name, router_offset=rt.offset(), wan=wan, now=now, rendered_at=now, mode=mode)
-    log(f"{hit.name}: " + ("PAUSED — no internet until `resume`" if paused else "back on its schedule"))
     if args.dry_run:
         log("--- file that would be written ---")
         log(new or "(none)")
@@ -1307,12 +1430,12 @@ def _set_paused(args, rt: Router, log, *, paused: bool) -> int:
     return 0
 
 
-def cmd_pause(args, rt: Router, log=print) -> int:
-    return _set_paused(args, rt, log, paused=True)
+def cmd_pause(args, rt: Router, log=print, unit_dir: str = UNIT_DIR) -> int:
+    return _set_paused(args, rt, log, paused=True, unit_dir=unit_dir)
 
 
-def cmd_resume(args, rt: Router, log=print) -> int:
-    return _set_paused(args, rt, log, paused=False)
+def cmd_resume(args, rt: Router, log=print, unit_dir: str = UNIT_DIR) -> int:
+    return _set_paused(args, rt, log, paused=False, unit_dir=unit_dir)
 
 
 def cmd_extend(args, rt: Router, log=print) -> int:
@@ -1416,6 +1539,9 @@ def cmd_status(args, rt: Router, log=print, unit_dir: str = UNIT_DIR) -> int:
                 log(f"     {label:10s} {packets} packet(s) hit since the last reload")
     if Path(unit_dir, f"{TIMER}.timer").exists():
         log(f"DST re-render timer ({TIMER}.timer): installed")
+        drift = timer_drift(unit_dir)
+        if drift:
+            log(f"  note: {drift}")
     elif change is None:
         log(f"DST re-render timer ({TIMER}.timer): NOT installed, and not needed yet: {tz_name} keeps this offset for a year")
     else:
@@ -1495,6 +1621,153 @@ def uninstall_timer(run=subprocess.run, unit_dir: str = UNIT_DIR, *, euid: int |
     run(["systemctl", "daemon-reload"], capture_output=True, text=True)
 
 
+EXEC_START = re.compile(r'^ExecStart=(?:"([^"]+)"|(\S+))\s+(?:"([^"]+)"|(\S+))', re.M)
+
+
+def _timer_unit(unit_dir: str) -> str | None:
+    try:
+        return Path(unit_dir, f"{TIMER}.service").read_text()
+    except OSError:
+        return None
+
+
+def timer_script(unit_dir: str = UNIT_DIR) -> str | None:
+    """The script path the daily timer's ExecStart names: None when there is no unit, or none in it."""
+    unit = _timer_unit(unit_dir)
+    m = EXEC_START.search(unit) if unit else None
+    return (m[3] or m[4]) if m else None
+
+
+def timer_router(unit_dir: str = UNIT_DIR) -> str | None:
+    """The router address the daily timer's unit bakes in (`install-timer` puts it there)."""
+    unit = _timer_unit(unit_dir)
+    m = re.search(r"--router[= ](\S+)", unit) if unit else None
+    return m[1] if m else None
+
+
+def timer_drift(unit_dir: str = UNIT_DIR, me: str | None = None) -> str | None:
+    """What to say when the daily timer does not run THIS copy of the tool; None when it does, or there is no timer.
+
+    Two copies that differ render differently, and the one behind the timer re-renders the schedule every
+    night: an older one there refuses, or undoes, what a newer one wrote.
+    """
+    script = timer_script(unit_dir)
+    if script is None:
+        return None
+    here = Path(me or __file__).resolve()
+    there = Path(script).resolve()
+    try:
+        if there == here or there.read_bytes() == here.read_bytes():
+            return None
+    except OSError:
+        pass
+    return f"the daily timer runs {script}, not this copy of the tool — every night its `sync` renders the schedule its own way; if this copy is the newer one, `install` (as root) puts it there"
+
+
+def launcher_text(script: str, config: str = CONFIG) -> str:
+    return (
+        "#!/bin/sh\n"
+        f"# erx-device-schedule: the device-schedule tool from anywhere. Written by `{INSTALL_NAME} install` - DO NOT EDIT BY HAND.\n"
+        f"# The router's address is the operator's, not the repository's: it comes from {config}.\n"
+        f"if [ -r {config} ]; then\n"
+        "\tset -a\n"
+        f"\t. {config}\n"
+        "\tset +a\n"
+        "fi\n"
+        f'exec python3 {script} "$@"\n'
+    )
+
+
+def config_text(router: str, launcher: str = f"{BIN_DIR}/{LAUNCHER}") -> str:
+    return (
+        f"# erx-device-schedule: the router this host manages, read by {launcher}.\n"
+        f"# Written by `{INSTALL_NAME} install`; --router on a command line overrides it for that command.\n"
+        f"ERX_SSH={router}\n"
+    )
+
+
+CONFIG_LINE = re.compile(r"^\s*(?:export\s+)?ERX_SSH=(.*)$", re.M)
+
+
+def config_router(config: str = CONFIG) -> tuple[bool, str | None]:
+    """(the config file exists, the router address it names)."""
+    try:
+        text = Path(config).read_text()
+    except OSError:
+        return False, None
+    m = CONFIG_LINE.search(text)
+    return True, (m[1].strip().strip("'\"") or None) if m else None
+
+
+def _install_file(path: Path, data: bytes, mode: int) -> str:
+    """Write `data` to `path` in one piece (a reader never sees half of it): 'unchanged', 'written' or 'replaced'."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        if path.read_bytes() == data:
+            path.chmod(mode)
+            return "unchanged"
+        what = "replaced"
+    else:
+        what = "written"
+    staged = path.with_name(path.name + ".new")
+    staged.write_bytes(data)
+    staged.chmod(mode)
+    staged.replace(path)
+    return what
+
+
+def install_tool(
+    *,
+    router: str | None = None,
+    environ: Mapping[str, str] | None = None,
+    source: str | None = None,
+    lib_dir: str = INSTALL_DIR,
+    bin_dir: str = BIN_DIR,
+    config: str = CONFIG,
+    unit_dir: str = UNIT_DIR,
+    euid: int | None = None,
+) -> list[str]:
+    """Put this tool where the daily timer and a short command can rely on it. Returns what was done.
+
+    - a copy of this file at `lib_dir/erx_device_schedule.py`, the path the timer's unit names, replaced in one piece;
+    - `bin_dir/erx-device-schedule`, a launcher that reads the config before it runs the copy;
+    - `config` (ERX_SSH=<router>): written when the file does not exist yet, from --router / $ERX_SSH, else from
+      the address the timer's unit already bakes in. An existing config is never rewritten: to change the router,
+      edit the file.
+    """
+    if (os.geteuid() if euid is None else euid) != 0:
+        raise ScheduleError(f"install needs root (writes under {lib_dir}, {bin_dir} and {config})")
+    env = os.environ if environ is None else environ
+    baked = timer_router(unit_dir)
+    given, origin = (
+        (router, "--router") if router else (env.get(ROUTER_ENV), f"${ROUTER_ENV}") if env.get(ROUTER_ENV) else (baked, "the daily timer")
+    )
+    if given:
+        resolve_router(given)  # checked the way every command checks it
+    exists, stored = config_router(config)
+    notes = []
+    if stored is not None:
+        if given and given != stored:
+            notes.append(f"config {config} keeps {stored}; this run named {given} — edit the file to change it")
+    else:
+        if exists:
+            raise ScheduleError(f"{config} exists but sets no ERX_SSH — add the line `ERX_SSH=root@<address>`")
+        if not given:
+            raise ScheduleError(f"no router address for {config}: give --router root@<address>")
+        what = _install_file(Path(config), config_text(given).encode(), 0o644)
+        notes.append(f"{what} {config} (ERX_SSH={given}, from {origin})")
+    me = Path(source or __file__).resolve()
+    target = Path(lib_dir) / INSTALL_NAME
+    notes.append(f"{_install_file(target, me.read_bytes(), 0o755)} {target}")
+    notes.append(f"{_install_file(Path(bin_dir) / LAUNCHER, launcher_text(target, config).encode(), 0o755)} {bin_dir}/{LAUNCHER}")
+    script = timer_script(unit_dir)
+    if script and Path(script).resolve() != target.resolve():
+        notes.append(
+            f"the daily timer runs {script}, not the installed copy — `{LAUNCHER} install-timer` points it at {target}"
+        )
+    return notes
+
+
 # --------------------------------------------------------------------------- CLI
 
 
@@ -1555,11 +1828,12 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--tz", help="IANA zone the hours are given in (default: the spec's, else this host's)")
 
     for name, help_ in (
-        ("pause", "no internet for a device right now, whatever the clock says"),
-        ("resume", "lift a pause: the device's schedule applies again"),
+        ("pause", "no internet for a device right now, whatever the clock says — scheduled or not"),
+        ("resume", "lift a pause: the device's schedule applies again (and says whether it blocks it now)"),
     ):
         x = add(name, help_, common, one)
-        x.add_argument("--device", required=True, help="the name it is scheduled under")
+        x.add_argument("--device", help="the name it is scheduled under, or the DHCP hostname of a device with no entry")
+        x.add_argument("--mac", help="the device by MAC: the entry that has it, or — for a pause — a device with no lease")
 
     add("status", "spec, live rules + counters, sync state", common)
 
@@ -1576,6 +1850,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     t = add("install-timer", "systemd timer on THIS host running `sync` daily (needs root)", common)
     add("uninstall-timer", "remove that timer", common)
+    add("install", "put this tool where the daily timer and the `erx-device-schedule` command expect it (needs root)", common)
     return p
 
 
@@ -1583,6 +1858,14 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.cmd == "render":
         return cmd_render(args)  # offline: needs no router
+    if args.cmd == "install":
+        try:  # on THIS host only: the router's address may come from the config or the timer's unit, so none is required
+            for line in install_tool(router=args.router):
+                print(line)
+        except ScheduleError as exc:
+            print(f"\nFAIL: {exc}", file=sys.stderr)
+            return 1
+        return 0
     try:
         rt = Router(resolve_router(args.router), wan=args.wan or None)
         if args.cmd == "set":
