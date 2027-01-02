@@ -1185,7 +1185,12 @@ merely discourage them:
    port from an env var (`CONWRT_VM_SESSION_PORT`, `CONWRT_VM_FLASH_PORT`,
    …) so a colliding session can shift, and must fail fast with the holder
    named (`ss -tlnp` hint) instead of cascading errors. Check
-   `data/active-sessions.jsonl` before claiming.
+   `data/active-sessions.jsonl` before claiming. The VM fixture's other
+   shared paths are a variable or per-session (#1389): its hostfwd binds
+   `CONWRT_VM_HOSTFWD_BIND` (`127.0.0.1`; `0.0.0.0` only for a run that needs
+   the forward from off-host), its prebake packages go to
+   `CONWRT_VM_PREBAKE_DIR` (absolute) or a directory of the session's own,
+   and its image mount point is always the session's own.
 4. **Claim before you code.** Branch names carry the owner
    (`<session>/feat-x`), the PR opens (draft) before the work starts, and
    `scripts/dev-session.sh` appends `{session, worktree, ports, areas}` to
