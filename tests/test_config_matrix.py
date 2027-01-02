@@ -43,6 +43,7 @@ VALID_PLACEHOLDER_PARAMS: dict[str, dict] = {
         "control_plane_url": "https://ingress.example",
         "lease_id": "lease-abc123",
     },
+    "content_filter": {"block_youtube": True},
 }
 
 
